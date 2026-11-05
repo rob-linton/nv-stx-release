@@ -1,0 +1,113 @@
+//! The S3 front end's clocks (WP-D0-16 P5-3d-2, plan D4 and D6).
+//!
+//! - [`BoottimeClock`]: SEAM-06 `MonotonicClock` on `CLOCK_BOOTTIME`, as the trait specifies, for the grant cache's
+//!   5 s staleness bound and the refetch reuse window (SEAM-14 §3.8, §3.18).
+//! - [`BedClock`]: the bed's interim `QualifiedNow` producer (SEAM-06 OD-LK-25): the host's realtime clock widened by a
+//!   fixed [`BED_HALF_WIDTH_MS`] on each side. It is a named exception to SEAM-06 §3.15.4 rule 8 ("the system realtime
+//!   clock is never a source"), never a relaxation, and exists only in a `bed-file-identity` build on a `dev-<id>`
+//!   trust domain ([`BedClock::admit`]); everywhere else there is no producer and the front end answers 503
+//!   `AUZ_TIME_UNTRUSTED` (SEAM-07 §3.6.3), failing closed. Its interval serves exactly two head-time uses: CP-021's
+//!   SigV4 skew check, and the credential-validity checks that read the same interval (SEAM-07 §3.9 binding check 3;
+//!   the lb grant cache's `not_after_ms` bound in `signing.rs`). Both only refuse, credential validity at or past
+//!   `upper`, and never extend anything. It never decides a lease, retention, Object Lock, a writer lock or a
+//!   publication guard. A host clock error moves credential expiry on the bed by at most that error, which is why host
+//!   clock sync is a hard dependency of the exception, enforced by the P5-3d-5 bed launcher (SEAM-06 §3.15.6).
+
+use nv_stx_identity::names::is_dev_trust_domain;
+use nv_stx_locks::time::{MonotonicClock, QualifiedNow, TimeEvidenceId, UnixMillis};
+use nv_stx_types::generation::TimePolicyGeneration;
+use nv_stx_types::id::NodeId;
+
+use crate::config::LbConfigError;
+
+/// The clock source the bed producer names in its log line (and the admission load names, `admission::CLOCK_SOURCE`).
+pub(crate) const BED_CLOCK_SOURCE: &str = "system-bed";
+/// SEAM-06 OD-LK-25: the bed interval's half width: `[now - 1 s, now + 1 s]`.
+pub(crate) const BED_HALF_WIDTH_MS: i64 = 1_000;
+/// The open decision the bed producer embodies (its log lines name it).
+pub(crate) const OD_LK_25: &str = "OD-LK-25";
+
+/// SEAM-06 `MonotonicClock` on `CLOCK_BOOTTIME` (`time.rs`: "specified as CLOCK_BOOTTIME"), which keeps counting
+/// across a suspend, so a grant cached before one is never served as fresh after it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct BoottimeClock;
+
+impl MonotonicClock for BoottimeClock {
+    fn boottime_ns(&self) -> u64 {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        let s = u64::try_from(t.tv_sec).unwrap_or(0);
+        let ns = u64::try_from(t.tv_nsec).unwrap_or(0);
+        s.saturating_mul(1_000_000_000).saturating_add(ns)
+    }
+}
+
+/// The bed's interim `QualifiedNow` producer (module documentation). Built only by [`BedClock::admit`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BedClock {
+    node: NodeId,
+    policy: TimePolicyGeneration,
+    evidence: TimeEvidenceId,
+}
+
+impl BedClock {
+    /// The producer, for the lb of `node` whose admission-signers file names `trust_domain`.
+    ///
+    /// # Errors
+    /// [`LbConfigError::BedClock`] when `trust_domain` is not a `dev-<id>` one: the refusal is logged at error level,
+    /// naming OD-LK-25 and the refused domain, and the lb does not start (exit 78).
+    pub(crate) fn admit(trust_domain: &str, node: NodeId) -> Result<BedClock, LbConfigError> {
+        // SEAM-06 OD-LK-25: the system clock is a source only on a dev trust domain in a bed build, never a fallback
+        if !is_dev_trust_domain(trust_domain) {
+            tracing::error!(
+                rule = "DEP_CONFIG_INVALID",
+                od = OD_LK_25,
+                trust_domain,
+                clock = BED_CLOCK_SOURCE,
+                "the bed clock is refused outside a dev trust domain; lb.s3 is not served"
+            );
+            return Err(LbConfigError::BedClock {
+                trust_domain: trust_domain.to_owned(),
+            });
+        }
+        let (Some(policy), Some(evidence)) = (TimePolicyGeneration::new(1), TimeEvidenceId::new(1))
+        else {
+            return Err(LbConfigError::BedClock {
+                trust_domain: trust_domain.to_owned(),
+            });
+        };
+        tracing::info!(
+            od = OD_LK_25,
+            trust_domain,
+            clock = BED_CLOCK_SOURCE,
+            half_width_ms = BED_HALF_WIDTH_MS,
+            "bed QualifiedNow producer: the host realtime clock, for the SigV4 skew check and head-time credential validity only (refuse-only); the host clock must be synced"
+        );
+        Ok(BedClock {
+            node,
+            policy,
+            evidence,
+        })
+    }
+
+    /// `[now - 1 s, now + 1 s]` on the host's realtime clock; `None` when that clock is unreadable (before the epoch).
+    pub(crate) fn now(&self) -> Option<QualifiedNow> {
+        // SEAM-06 OD-LK-25: the named bed exception to §3.15.4 rule 8; built only by `admit` on a dev trust domain
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "SEAM-06 OD-LK-25: the bed's interim QualifiedNow producer reads the host realtime clock"
+        )]
+        let now = std::time::SystemTime::now();
+        let ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())?;
+        QualifiedNow::new(
+            UnixMillis::from_millis(ms.saturating_sub(BED_HALF_WIDTH_MS)),
+            UnixMillis::from_millis(ms.saturating_add(BED_HALF_WIDTH_MS)),
+            self.policy,
+            self.evidence,
+            self.node,
+        )
+        .ok()
+    }
+}

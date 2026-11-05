@@ -731,6 +731,7 @@ Source: [SEAM-06 §12](SEAM-06-locking-fencing.md#12-open-decisions). Skill: `nv
 | OD-LK-22 | Evidence that the old authority is fenced before DR promotion (MVP §7 L572; ADMIN §9.4 L318, L320) | The three SEAM-24 §3.15.3 kinds, each recorded by an independent authority with a security-administrator approval that is not the requester; never operator attestation alone (= SEAM-24 OD-BAK-19) | M1 (with SEAM-24, SEAM-13) | open |
 | OD-LK-23 | Value of the SEAM-02 §3.14 envelope `scope_generation` for `token_kind` 3. SEAM-02 names `EndpointGeneration` for data tokens, but an endpoint alias … | `NamespaceEpoch` at issue, repeated in the encrypted payload and compared there (§3.8 step 5) … | M0 freeze (with SEAM-02) | open |
 | OD-LK-24 | May an authenticated clock-quality source (for example authenticated PTP through `ClockQualitySource`) ever count toward qualified time? | (a): not admitted in M1; reconsider only once such a source kind is qualified | M2 (with SEAM-26) | open |
+| OD-LK-25 | The lb's `QualifiedNow` source before `TrustedClock` (the lb hosts no `time::Evaluator` yet) | (a) a bed-only system-clock producer (`bed-file-identity`, `dev-<id>` trust domain; SigV4 skew and head-time credential validity only, both refuse-only; host clock sync a hard dependency enforced by the P5-3d-5 launcher; refused at start otherwise with the SEAM-19 §6 name `DEP_CONFIG_INVALID`, not yet registered in SEAM-20), a named exception to §3.15.4 rule 8 | With SEAM-06's `TrustedClock` producer; M0 at the latest | open |
 
 ### SEAM-07 S3: External S3 protocol surface
 

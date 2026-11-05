@@ -24,7 +24,7 @@ use nv_stx_s3::sigv4::{
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::EndpointBinding;
 use nv_stx_types::generation::EndpointGeneration;
-use nv_stx_types::id::TypedId;
+use nv_stx_types::id::{NamespaceId, TypedId};
 
 use super::*;
 use crate::session::Held;
@@ -80,7 +80,7 @@ fn header(ns: [u8; 16], request_last: u8) -> MetaHeader {
     MetaHeader {
         request_id: TypedId::from_bytes(id).expect("id"),
         scope: scope(ns),
-        budget_ms: NonZeroU32::new(5_000).expect("budget"),
+        deadline: Deadline::after(std::time::Instant::now(), std::time::Duration::from_secs(5)),
         trace: [0xAA; 32],
         config_generation: NonZeroU64::new(7).expect("generation"),
     }
@@ -91,6 +91,27 @@ const NS: [u8; 16] = [0x22; 16];
 
 fn ns() -> NamespaceId {
     NamespaceId::from_bytes(NS).expect("ns")
+}
+
+/// The endpoint's scope as [`header`] binds it: tenant `[0x11; 16]`, namespace [`NS`].
+fn ep() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TypedId::from_bytes([0x11; 16]).expect("tenant"),
+        namespace: ns(),
+    }
+}
+
+/// A qualified instant at the start of the epoch: before every golden answer's `not_after_ms`.
+fn qnow() -> nv_stx_locks::time::QualifiedNow {
+    use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
+    QualifiedNow::new(
+        UnixMillis::from_millis(0),
+        UnixMillis::from_millis(1),
+        nv_stx_types::generation::TimePolicyGeneration::new(1).expect("gen"),
+        TimeEvidenceId::new(1).expect("evidence"),
+        nv_stx_types::id::NodeId::from_bytes([0x5A; 16]).expect("node"),
+    )
+    .expect("interval")
 }
 
 fn same_answer(a: &CredentialAnswer, b: &CredentialAnswer) -> bool {
@@ -125,7 +146,7 @@ fn preserve_lookup_credential_round_trip_yields_the_grant() {
         "m-lookup",
         |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
         async |m| {
-            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ep())
                 .await
         },
     );
@@ -146,10 +167,14 @@ fn preserve_lookup_credential_round_trip_yields_the_grant() {
     let h = header(NS, 1);
     assert_eq!(m.request_id, h.request_id.as_bytes().to_vec());
     assert_eq!(m.namespace, NS.to_vec());
-    assert_eq!(
-        (m.budget_ms, m.trace.clone(), m.config_generation),
-        (5_000, vec![0xAA; 32], 7)
+    // the forwarded budget (#652 review MED-1): what is left of the 5 s deadline after the 5 % hop reserve (at most
+    // 250 ms), so at most 4,750 ms and well above 4 s
+    assert!(
+        (4_000..=4_750).contains(&m.budget_ms),
+        "forwarded budget {}",
+        m.budget_ms
     );
+    assert_eq!((m.trace.clone(), m.config_generation), (vec![0xAA; 32], 7));
     assert_eq!(
         m.required,
         Some(FeatureSet::EMPTY.with(Feature::CORE_V1)),
@@ -166,10 +191,10 @@ fn deny_a_scope_namespace_other_than_the_endpoints() {
         |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
         async |m| {
             let deny = m
-                .lookup_credential(&header([0x23; 16], 1), &golden_lookup(), &ns())
+                .lookup_credential(&header([0x23; 16], 1), &golden_lookup(), &ep())
                 .await;
             let ok = m
-                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ep())
                 .await;
             (deny.err(), ok.is_ok())
         },
@@ -232,7 +257,9 @@ fn the_async_front_fills_the_cache_and_the_sync_provider_answers_from_it() {
                 client: &m,
                 header: &h,
             };
-            let front = p2.grant_for(&f, &endpoint, &akid, date, &region).await;
+            let front = p2
+                .grant_for(&f, &endpoint, &akid, date, &region, &qnow())
+                .await;
             let sync_answer = p2.signing_key(&endpoint, &akid, date, &region);
             (
                 front.map(|g| *g.k_signing),
@@ -404,7 +431,7 @@ fn a_signature_failure_refetch_goes_over_c2_and_carries_the_peers_code() {
                 header: &h,
             };
             let first = p2
-                .grant_for(&f, &endpoint, &akid, date, &region)
+                .grant_for(&f, &endpoint, &akid, date, &region, &qnow())
                 .await
                 .is_ok();
             let cached = p2.counters().0;
@@ -447,7 +474,7 @@ fn deny_read_policy_state_without_bit_15_is_never_sent() {
             );
             let deny = m.read_policy_state(&header(NS, 1), &rps).await;
             let ok = m
-                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ep())
                 .await;
             (deny.err(), ok.is_ok())
         },
@@ -473,7 +500,7 @@ fn lookup_answered(tag: &str, answer: Answer) -> (Option<MetaError>, Held) {
         tag,
         move |s| Script::meta(s, vec![answer]),
         async |m| {
-            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ep())
                 .await
                 .err()
         },
@@ -577,7 +604,7 @@ fn deny_an_answer_on_a_stream_the_lb_did_not_open() {
             )
         },
         async |m| {
-            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+            m.lookup_credential(&header(NS, 1), &golden_lookup(), &ep())
                 .await
                 .err()
         },
@@ -616,7 +643,7 @@ fn sixteen_concurrent_streams_each_get_their_own_answer() {
                 let m = m.clone();
                 set.spawn(async move {
                     let e = m
-                        .lookup_credential(&header(NS, i), &golden_lookup(), &ns())
+                        .lookup_credential(&header(NS, i), &golden_lookup(), &ep())
                         .await
                         .err();
                     (i, e)
@@ -669,7 +696,7 @@ fn a_full_stream_table_refuses_the_next_call_and_the_open_ones_complete() {
                 set.spawn(async move {
                     (
                         i,
-                        m.lookup_credential(&header(NS, i), &golden_lookup(), &ns())
+                        m.lookup_credential(&header(NS, i), &golden_lookup(), &ep())
                             .await
                             .err(),
                     )
@@ -678,7 +705,7 @@ fn a_full_stream_table_refuses_the_next_call_and_the_open_ones_complete() {
             // let the four REQUESTs go out (storage holds them until released)
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let fifth = m
-                .lookup_credential(&header(NS, 4), &golden_lookup(), &ns())
+                .lookup_credential(&header(NS, 4), &golden_lookup(), &ep())
                 .await
                 .err();
             release_tx.send(()).expect("release");
@@ -687,7 +714,7 @@ fn a_full_stream_table_refuses_the_next_call_and_the_open_ones_complete() {
                 four.push(x.expect("task"));
             }
             let sixth = m
-                .lookup_credential(&header(NS, 5), &golden_lookup(), &ns())
+                .lookup_credential(&header(NS, 5), &golden_lookup(), &ep())
                 .await
                 .err();
             (fifth, four, sixth)
@@ -745,18 +772,18 @@ fn storages_goaway_fails_the_unprocessed_call_and_refuses_new_ones() {
         async |m| {
             let m1 = m.clone();
             let first = tokio::spawn(async move {
-                m1.lookup_credential(&header(NS, 1), &golden_lookup(), &ns())
+                m1.lookup_credential(&header(NS, 1), &golden_lookup(), &ep())
                     .await
                     .err()
             });
             // the first REQUEST goes out before the second
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             let second = m
-                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ep())
                 .await
                 .err();
             let third = m
-                .lookup_credential(&header(NS, 3), &golden_lookup(), &ns())
+                .lookup_credential(&header(NS, 3), &golden_lookup(), &ep())
                 .await
                 .err();
             let first_waiting = !first.is_finished();
@@ -795,7 +822,7 @@ fn session_loss_fails_every_open_call() {
             for i in 0..3u8 {
                 let m = m.clone();
                 set.spawn(async move {
-                    m.lookup_credential(&header(NS, i), &golden_lookup(), &ns())
+                    m.lookup_credential(&header(NS, i), &golden_lookup(), &ep())
                         .await
                         .err()
                 });
@@ -863,15 +890,18 @@ fn deny_no_answer_within_the_budget_is_a_timeout() {
         },
         async |m| {
             let mut short = header(NS, 1);
-            short.budget_ms = NonZeroU32::new(300).expect("budget");
+            short.deadline = Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_millis(300),
+            );
             let t = std::time::Instant::now();
             let deny = m
-                .lookup_credential(&short, &golden_lookup(), &ns())
+                .lookup_credential(&short, &golden_lookup(), &ep())
                 .await
                 .err();
             let took = t.elapsed();
             let ok = m
-                .lookup_credential(&header(NS, 2), &golden_lookup(), &ns())
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ep())
                 .await
                 .is_ok();
             (deny, took, ok)
@@ -885,4 +915,483 @@ fn deny_no_answer_within_the_budget_is_a_timeout() {
     );
     assert!(got.2);
     assert_eq!(held, Held::Stopped);
+}
+
+// ---- P5-3d-2: #652's review items (plan §9) ------------------------------------------------------------------------
+
+/// #652 review MED-1. DENY: a META call whose stream open never completes (a session task that never runs) ends as a
+/// timeout within its forwarded budget, because the one deadline covers the open, the send and the answer. PRESERVE:
+/// the full round trip above (`preserve_lookup_credential_round_trip_yields_the_grant`) is answered within it.
+#[test]
+fn deny_a_meta_open_that_waits_past_the_budget_times_out_within_it() {
+    let (client, _queue) = crate::session::streams::Client::stalled(
+        nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1),
+    );
+    let m = MetaClient::new(client);
+    let mut h = header(NS, 1);
+    h.deadline = Deadline::after(
+        std::time::Instant::now(),
+        std::time::Duration::from_millis(300),
+    );
+    let t = std::time::Instant::now();
+    let got = crate::session::tests::rt().block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            m.lookup_credential(&h, &golden_lookup(), &ep()),
+        )
+        .await
+    });
+    let took = t.elapsed();
+    assert_eq!(
+        got.expect("the call ends by its own deadline, never by the test's cap")
+            .err(),
+        Some(MetaError::Timeout)
+    );
+    assert!(took < std::time::Duration::from_millis(1_500), "{took:?}");
+}
+
+/// #652 review nv-stx7 MED, PRESERVE: with `max_streams` 2, three calls in a row time out (storage answers each late,
+/// after the lb's forwarded budget but within its own), and each late answer releases its slot, so the next call is
+/// served on the same session. DENY: see `deny_a_stream_storage_never_ends_ends_the_session`.
+#[test]
+fn preserve_max_streams_plus_one_timed_out_calls_then_a_served_call() {
+    let late: crate::session::tests::acceptor::Responder = Arc::new(|_, n| {
+        if n < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
+        golden_exec("meta-response-credential-answer")
+    });
+    let (got, held, r) = with_meta(
+        "m-slots",
+        move |s| {
+            let mut sc = Script::meta(s, vec![]);
+            sc.max_streams = 2;
+            sc.responder = Some(late);
+            sc
+        },
+        async |m| {
+            let mut timed_out = 0;
+            for i in 0..3u8 {
+                let mut h = header(NS, i + 1);
+                h.deadline = Deadline::after(
+                    std::time::Instant::now(),
+                    std::time::Duration::from_millis(300),
+                );
+                if matches!(
+                    m.lookup_credential(&h, &golden_lookup(), &ep()).await,
+                    Err(MetaError::Timeout)
+                ) {
+                    timed_out += 1;
+                }
+            }
+            // the late answers arrive (the last about 1.1 s in); each releases its slot
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let served = m
+                .lookup_credential(&header(NS, 9), &golden_lookup(), &ep())
+                .await;
+            (timed_out, served.map(|_| ()))
+        },
+    );
+    assert_eq!(got.0, 3, "max_streams + 1 calls timed out");
+    assert_eq!(got.1, Ok(()), "the next call is served: no slot was kept");
+    assert_eq!(held, Held::Stopped);
+    assert_eq!(r.meta.len(), 4);
+}
+
+/// #652 review nv-stx7 MED, DENY: storage never ends a stream the lb stopped waiting for. The slot is never kept
+/// silently while PING keeps the session alive: the session ends (`DEADLINE_EXCEEDED`) at the budget plus the grace.
+/// PRESERVE: the call before it, answered, is served (and the timed-out call's own error is a timeout).
+#[test]
+fn deny_a_stream_storage_never_ends_ends_the_session() {
+    let (got, held, _) = with_meta(
+        "m-overdue",
+        |s| {
+            Script::meta(
+                s,
+                vec![
+                    Answer::Golden("meta-response-credential-answer"),
+                    Answer::Never,
+                ],
+            )
+        },
+        async |m| {
+            let ok = m
+                .lookup_credential(&header(NS, 1), &golden_lookup(), &ep())
+                .await
+                .is_ok();
+            let mut h = header(NS, 2);
+            h.deadline = Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_millis(200),
+            );
+            let timeout = m.lookup_credential(&h, &golden_lookup(), &ep()).await;
+            // well past the budget and the grace: the session task must have ended on its own
+            tokio::time::sleep(crate::session::streams::ANSWER_GRACE * 3).await;
+            (ok, timeout.err())
+        },
+    );
+    assert!(got.0);
+    assert_eq!(got.1, Some(MetaError::Timeout));
+    assert!(
+        matches!(
+            held,
+            Held::Lost(crate::session::SessionError::Protocol {
+                status: RpcStatus::DeadlineExceeded,
+                ..
+            })
+        ),
+        "{held:?}"
+    );
+}
+
+/// #652 review LOW-3. DENY: the envelope would bind the endpoint's namespace under another tenant: refused, nothing
+/// sent. PRESERVE: the endpoint's own tenant is sent and answered.
+#[test]
+fn deny_a_scope_tenant_other_than_the_endpoints() {
+    let (got, _, r) = with_meta(
+        "m-tenant",
+        |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
+        async |m| {
+            let mut other = header(NS, 1);
+            other.scope.tenant = vec![0x12; 16];
+            let deny = m.lookup_credential(&other, &golden_lookup(), &ep()).await;
+            let ok = m
+                .lookup_credential(&header(NS, 2), &golden_lookup(), &ep())
+                .await;
+            (deny.err(), ok.is_ok())
+        },
+    );
+    assert!(
+        matches!(
+            got.0,
+            Some(MetaError::Refused {
+                status: RpcStatus::NamespaceMismatch,
+                ..
+            })
+        ),
+        "{:?}",
+        got.0
+    );
+    assert!(got.1);
+    assert_eq!(r.meta.len(), 1, "only the endpoint-scoped request was sent");
+}
+
+/// #652 review LOW-2: each local refusal maps to its own code, never one retryable 503: load is 503
+/// `AUZ_DEPENDENCY_UNAVAILABLE`, a budget too short to forward `ERR_DEADLINE_TOO_SHORT`, the lb's own defects
+/// `ERR_INTERNAL`.
+#[test]
+fn local_refusals_map_to_their_own_codes() {
+    let r = |status| MetaError::Refused { status, rule: "t" };
+    for (status, want) in [
+        (
+            RpcStatus::ResourceExhausted,
+            auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        ),
+        (RpcStatus::Draining, auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        (RpcStatus::DeadlineExceeded, err::ERR_DEADLINE_TOO_SHORT),
+        (RpcStatus::ProtocolViolation, err::ERR_INTERNAL),
+        (RpcStatus::NamespaceMismatch, err::ERR_INTERNAL),
+    ] {
+        assert_eq!(r(status).credential_code(), want, "{status:?}");
+        assert_eq!(r(status).policy_code(), want, "{status:?}");
+    }
+    assert_eq!(
+        MetaError::Timeout.policy_code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    // fix round 3 (SEAM-14 owner review LOW-1): an answer outside its shape is CP-019's failure,
+    // AUZ_DEPENDENCY_UNAVAILABLE, on both paths; never AUZ_PROVIDER_UNAVAILABLE (an external authentication provider)
+    assert_eq!(
+        MetaError::Malformed { rule: "t" }.policy_code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+    assert_eq!(
+        MetaError::Malformed { rule: "t" }.credential_code(),
+        auz::AUZ_DEPENDENCY_UNAVAILABLE
+    );
+}
+
+/// P5-3d-2 plan D7.6. DENY: a `ReadPolicyState` answered with a code outside SEAM-03 §3.16's set (here a credential
+/// code) is `ERR_INTERNAL`, never passed through. PRESERVE: a code in the set (`MD_GUARD_KEY_UNKNOWN`) passes unchanged.
+#[test]
+fn policy_code_passes_only_the_closed_set() {
+    let rps = wire::decode_read_policy_state(&md_golden("read-policy-state")).expect("golden rps");
+    let (got, _, _) = with_meta(
+        "m-policy-code",
+        |s| {
+            let mut sc = Script::meta(
+                s,
+                vec![
+                    Answer::Code(md::MD_GUARD_KEY_UNKNOWN),
+                    Answer::Code(auz::AUZ_CREDENTIAL_UNKNOWN),
+                ],
+            );
+            sc.policy_state = true;
+            sc
+        },
+        async move |m| {
+            let a = m.read_policy_state(&header(NS, 1), &rps).await.err();
+            let b = m.read_policy_state(&header(NS, 2), &rps).await.err();
+            (a.map(|e| e.policy_code()), b.map(|e| e.policy_code()))
+        },
+    );
+    assert_eq!(got.0, Some(md::MD_GUARD_KEY_UNKNOWN));
+    assert_eq!(got.1, Some(err::ERR_INTERNAL));
+}
+
+/// Fix round 3b (SEAM-14 owner condition 2), kept by fix round 3e: the live META path tells a foreign-namespace
+/// `CredentialAnswer` (answered as an unknown key, with the rate-limited alarm) from any other unusable answer (503) by
+/// matching the decoder's reject. This pins that the decoder still refuses it with that exact rule, so the unknown-key
+/// answer and the alarm cannot silently turn back into a 503 with no alarm. DENY: the golden answer decoded for another
+/// endpoint namespace is refused with [`super::FOREIGN_NAMESPACE_REJECT`]. PRESERVE: the same bytes for the endpoint's
+/// own namespace decode.
+#[test]
+fn a_foreign_namespace_answer_is_rejected_by_its_namespace_rule() {
+    let bytes = md_golden("credential-answer-restricted");
+    let mut other = NS;
+    other[0] ^= 0x01;
+    let other = NamespaceId::from_bytes(other).expect("another namespace");
+    let e = wire::decode_credential_answer(&bytes, &other)
+        .expect_err("DENY: another namespace's answer is refused");
+    assert_eq!(
+        e.why,
+        super::FOREIGN_NAMESPACE_REJECT,
+        "the rule the lb's error log matches on"
+    );
+    wire::decode_credential_answer(&bytes, &ns())
+        .expect("PRESERVE: the endpoint's own namespace decodes");
+}
+
+/// Fix round 3e on the live META path (the SEAM-14 owner's revised ruling on G2). Over a real session, through
+/// `MetaCredentialFetch` and the provider's `grant_for`: DENY: storage answers an endpoint of namespace `OTHER` with the
+/// golden answer of namespace `NS`; SEAM-03's decoder refuses it, and the request is answered `AUZ_CREDENTIAL_UNKNOWN`
+/// with an `ErrorStatus` equal field for field to the next request's, where storage answers the same endpoint's lookup
+/// `AUZ_CREDENTIAL_UNKNOWN` itself (a real unknown key); nothing is cached, and the alarm counted it on the META path
+/// only. PRESERVE: on the same session the endpoint of namespace `NS` is granted. Mutant MF17 (a 503 at the site) turns
+/// the DENY red.
+#[test]
+fn a_foreign_namespace_meta_answer_answers_as_an_unknown_key() {
+    struct Clock;
+    impl MonotonicClock for Clock {
+        fn boottime_ns(&self) -> u64 {
+            1
+        }
+    }
+    struct NoLookup;
+    impl CredentialLookup for NoLookup {
+        fn lookup(&self, _: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+            Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
+        }
+    }
+    let mut other = NS;
+    other[0] ^= 0x01;
+    let g = golden_lookup();
+    let endpoint_of = |n: [u8; 16]| EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: g.endpoint,
+            generation: EndpointGeneration::new(g.endpoint_generation.get()).expect("gen"),
+        },
+        scope: NamespaceScope {
+            tenant: TypedId::from_bytes([0x11; 16]).expect("tenant"),
+            namespace: NamespaceId::from_bytes(n).expect("ns"),
+        },
+    };
+    let (foreign_ep, own_ep) = (endpoint_of(other), endpoint_of(NS));
+    let akid = AccessKeyId::new(&g.access_key_id).expect("akid");
+    let date = SigV4Date::new(g.date).expect("date");
+    let region = SigningRegion::new(g.region.as_bytes()).expect("region");
+    let provider = Arc::new(LbSigningKeyProvider::new(NoLookup, Clock));
+    let p2 = Arc::clone(&provider);
+    let (got, _, r) = with_meta(
+        "m-ans-foreign",
+        |s| {
+            Script::meta(
+                s,
+                vec![
+                    Answer::Golden("meta-response-credential-answer"),
+                    Answer::Code(auz::AUZ_CREDENTIAL_UNKNOWN),
+                    Answer::Golden("meta-response-credential-answer"),
+                ],
+            )
+        },
+        async move |m| {
+            let ask = async |ns: [u8; 16], last: u8, ep: &EndpointBindingRef| {
+                let h = header(ns, last);
+                let f = MetaCredentialFetch {
+                    client: &m,
+                    header: &h,
+                };
+                p2.grant_for(&f, ep, &akid, date, &region, &qnow()).await
+            };
+            let foreign = ask(other, 1, &foreign_ep)
+                .await
+                .err()
+                .map(|e| e.0.to_status());
+            let cached = p2.counters().0;
+            let unknown = ask(other, 2, &foreign_ep)
+                .await
+                .err()
+                .map(|e| e.0.to_status());
+            let own = ask(NS, 3, &own_ep).await.is_ok();
+            (foreign, cached, unknown, own)
+        },
+    );
+    let (foreign, cached, unknown, own) = got;
+    let foreign = foreign.expect("DENY: refused");
+    assert_eq!(
+        ErrorCode::from_wire(foreign.code),
+        Some(auz::AUZ_CREDENTIAL_UNKNOWN),
+        "DENY: an unknown key's code, never a 503"
+    );
+    assert_eq!(
+        Some(foreign),
+        unknown,
+        "the same ErrorStatus as storage's own unknown-key answer"
+    );
+    assert_eq!(cached, 0, "nothing of the foreign answer is cached");
+    assert_eq!(
+        provider.alarm_occurrences(crate::signing::AlarmPath::Meta),
+        1
+    );
+    assert_eq!(
+        provider.alarm_occurrences(crate::signing::AlarmPath::Cache),
+        0,
+        "the decoder refused it first; the cache check never saw it"
+    );
+    assert!(own, "PRESERVE: the endpoint's own namespace is granted");
+    assert_eq!(r.meta.len(), 3, "one C2 read per request, no refetch");
+    assert_eq!(
+        MetaError::ForeignNamespace {
+            rule: super::FOREIGN_NAMESPACE_REJECT
+        }
+        .credential_code(),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+}
+
+/// Fix round 3f, F9 (nv-stx's LOW-1 at ef3ea68a): restores the pin round 3e lost, that only the namespace refusal is
+/// classified as foreign. Over a real session, through `MetaCredentialFetch` and the provider's `grant_for`, one fixture
+/// (one access key of namespace `NS`, its endpoint, one provider), storage played by the front end's double.
+/// DENY: the double answers the endpoint's OWN namespace with a 31-byte `k_signing` (`short_key`, outside its SEAM-03
+/// shape); SEAM-03's decoder refuses it on a rule other than the namespace one, and the request is answered 503
+/// `AUZ_DEPENDENCY_UNAVAILABLE`, never `AUZ_CREDENTIAL_UNKNOWN`; the alarm counters stay at 0 on both paths, and nothing
+/// is cached. PRESERVE on the same fixture: the next answer names another namespace, and it still gets the unknown key's
+/// answer and is counted on the META path; the answer after that is healthy and granted. Mutant MF21 (every decode
+/// refusal classified as foreign) turns the DENY red.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn a_malformed_own_namespace_meta_answer_stays_a_503_with_no_alarm() {
+    use crate::pipeline::double::{Cred, CredState, Double};
+    use crate::session::tests::acceptor::MetaSeen;
+    use crate::signing::AlarmPath;
+    struct Clock;
+    impl MonotonicClock for Clock {
+        fn boottime_ns(&self) -> u64 {
+            1
+        }
+    }
+    struct NoLookup;
+    impl CredentialLookup for NoLookup {
+        fn lookup(&self, _: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+            Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
+        }
+    }
+    let g = golden_lookup();
+    let akid_text = String::from_utf8(g.access_key_id.clone()).expect("ascii akid");
+    let mut other = NS;
+    other[0] ^= 0x01;
+    let double = |short_key: bool, answer_namespace: Option<[u8; 16]>| {
+        let mut d = Double::new(
+            vec![Cred {
+                akid: akid_text.clone(),
+                secret: "f9-secret".into(),
+                principal: [0x66; 16],
+                namespace: NS,
+                state: CredState::Active,
+            }],
+            Vec::new(),
+        );
+        d.short_key = short_key;
+        d.answer_namespace = answer_namespace;
+        d
+    };
+    // request 0: a short key in the endpoint's own namespace; 1: another namespace; 2: healthy
+    let peers = Arc::new([
+        double(true, None),
+        double(false, Some(other)),
+        double(false, None),
+    ]);
+    let own_ep = EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: g.endpoint,
+            generation: EndpointGeneration::new(g.endpoint_generation.get()).expect("gen"),
+        },
+        scope: ep(),
+    };
+    let akid = AccessKeyId::new(&g.access_key_id).expect("akid");
+    let date = SigV4Date::new(g.date).expect("date");
+    let region = SigningRegion::new(g.region.as_bytes()).expect("region");
+    let provider = Arc::new(LbSigningKeyProvider::new(NoLookup, Clock));
+    let p2 = Arc::clone(&provider);
+    let (got, _, r) = with_meta(
+        "m-ans-short",
+        |s| {
+            let mut sc = Script::meta(s, Vec::new());
+            sc.responder = Some(Arc::new(move |seen: &MetaSeen, n: usize| {
+                peers[n.min(2)].respond(seen.method, &seen.namespace, &seen.body)
+            }));
+            sc
+        },
+        async move |m| {
+            let ask = async |last: u8| {
+                let h = header(NS, last);
+                let f = MetaCredentialFetch {
+                    client: &m,
+                    header: &h,
+                };
+                p2.grant_for(&f, &own_ep, &akid, date, &region, &qnow())
+                    .await
+            };
+            let short = ask(1).await.err().map(|e| e.0.to_status());
+            let after_short = (
+                p2.alarm_occurrences(AlarmPath::Meta),
+                p2.alarm_occurrences(AlarmPath::Cache),
+                p2.counters().0,
+            );
+            let foreign = ask(2).await.err().map(|e| e.0.to_status());
+            let healthy = ask(3).await.is_ok();
+            (short, after_short, foreign, healthy)
+        },
+    );
+    let (short, after_short, foreign, healthy) = got;
+    let short = short.expect("DENY: refused");
+    assert_eq!(
+        ErrorCode::from_wire(short.code),
+        Some(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        "DENY: a malformed answer in the endpoint's own namespace is 503 AUZ_DEPENDENCY_UNAVAILABLE"
+    );
+    assert_ne!(
+        ErrorCode::from_wire(short.code),
+        Some(auz::AUZ_CREDENTIAL_UNKNOWN),
+        "DENY: never the unknown key's answer"
+    );
+    assert_eq!(
+        after_short,
+        (0, 0, 0),
+        "DENY: no alarm on either path, and nothing cached"
+    );
+    let foreign = foreign.expect("PRESERVE: the foreign answer is refused");
+    assert_eq!(
+        ErrorCode::from_wire(foreign.code),
+        Some(auz::AUZ_CREDENTIAL_UNKNOWN),
+        "PRESERVE: a foreign answer still answers as an unknown key"
+    );
+    assert_eq!(
+        provider.alarm_occurrences(AlarmPath::Meta),
+        1,
+        "PRESERVE: counted on the META path"
+    );
+    assert_eq!(provider.alarm_occurrences(AlarmPath::Cache), 0);
+    assert!(healthy, "PRESERVE: a healthy answer is granted");
+    assert_eq!(r.meta.len(), 3, "one C2 read per request");
 }

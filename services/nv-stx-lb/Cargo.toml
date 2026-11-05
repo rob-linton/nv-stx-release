@@ -84,7 +84,10 @@ tracing = { workspace = true }
 # (rustls's re-export of rustls-pki-types; [library]), and the O_NOFOLLOW open and fstat of the private files (rustix
 # `fs`, as nv-stx-agent's updater-journal reader; never `libc`, and this crate stays forbid(unsafe_code))
 rustls = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true, features = ["fs", "process", "net"] }
+# WP-D0-16 P5-3d-2: rustix `time` for the S3 front end's `BoottimeClock` (`clock_gettime(CLOCK_BOOTTIME)`, the clock
+# SEAM-06 `MonotonicClock` names); rustix is optional and only `bed-file-identity` enables it, so the feature is
+# bed-only too
+rustix = { workspace = true, optional = true, features = ["fs", "process", "net", "time"] }
 # WP-D0-16 P5-3c-2, `bed-file-identity` only: the storage session (SEAM-08 §3.6 over SEAM-09's SEQPACKET helper). tokio
 # is the only async runtime (SEAM-01 §3.13; already in the graph through nv-stx-runtime): `rt` for the blocking pool
 # (connect, send), `sync` for the reader thread's channel, `time` for the start budget and the liveness tick, `macros`
@@ -120,6 +123,10 @@ nv-stx-identity = { workspace = true, features = ["bed-files", "bed-test-pki"] }
 # `attribute` since 0.59), as
 # nv-stx-storage's tests use it; a dev-dependency only, so no release graph links it
 nv-stx-alloc-count = { workspace = true }
+# P5-3d-2 tests (CT-S3-50): the independent AWS SigV4 client signer (`nv_stx_scenarios::sigv4`, #347) signs the S3
+# front end's requests, never CP-021's own verifier. A T-layer crate, a dev-dependency only (SEAM-01 `layers.toml`), as
+# CP-021's tests use it
+nv-stx-scenarios = { workspace = true }
 
 [lints]
 workspace = true

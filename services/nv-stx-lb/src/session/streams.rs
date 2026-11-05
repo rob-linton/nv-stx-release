@@ -9,9 +9,14 @@
 //!   of the machine (`TooManyStreams`, `NotReady`, `IdsExhausted`) or a body over the agreed `max_frame_body` refuses the
 //!   call before any byte is sent. With `end_stream` the lb's half closes on that frame (`local_end`): a unary META call.
 //! - **Route.** A `RESPONSE`, `EVENT` or `CANCEL` the machine accepted goes to its stream's own bounded queue
-//!   (`initial_event_credits` + 1: the machine admits no more events than the credits the caller has returned, plus the
-//!   one terminal frame). A frame of a stream whose caller has gone is dropped; a full queue fails that stream, never
-//!   grows (SEAM-08 INV-RPC-16).
+//!   (`initial_event_credits` + 1). The bound is exact (#652 review LOW-1): the machine admits an EVENT only against
+//!   the peer's allowance, which starts at `initial_event_credits` and grows only by the credits [`Stream::recv`]
+//!   returns, one per EVENT already taken off this queue; so the queue never holds more than `initial_event_credits`
+//!   EVENTs, plus the one terminal frame. A frame of a stream whose caller has gone is dropped; a full queue fails that
+//!   stream, never grows (SEAM-08 INV-RPC-16).
+//! - **Overdue (P5-3d-2).** A unary call opened with [`Client::open_unary`] carries its forwarded budget; storage must
+//!   end the stream within it (INV-RPC-27). A caller that times out leaves the stream to storage's late answer, which
+//!   releases the slot; a stream still held [`ANSWER_GRACE`] past its budget ends the session (`overdue`).
 //! - **Credit.** [`Stream::recv`] returns one control-event credit for every `EVENT` it hands over, so the peer's
 //!   allowance follows what the caller has consumed (§3.12).
 //! - **Ends.** A stream the machine hands back (`Unprocessed` after storage's GOAWAY, `Abandoned` at the drain budget or
@@ -26,10 +31,12 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::time::Duration;
 
 use nv_stx_rpc::features::FeatureSet;
 use nv_stx_rpc::frame::{END_STREAM, FrameHeader, FrameType, HEADER_LEN};
 use nv_stx_rpc::machine::{GoAwayReason, LocalError, Phase};
+use nv_stx_rpc::status::RpcStatus;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
@@ -111,6 +118,8 @@ enum Command {
     Open {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
+        /// (P5-3d-2) A unary call's forwarded budget: storage must end the stream within it plus [`ANSWER_GRACE`].
+        answer_within: Option<Duration>,
         reply: oneshot::Sender<Result<(u64, mpsc::Receiver<Item>), OpenError>>,
     },
     Credit {
@@ -155,11 +164,36 @@ impl Client {
         envelope: Zeroizing<Vec<u8>>,
         end_stream: bool,
     ) -> Result<Stream, OpenError> {
+        self.open_within(envelope, end_stream, None).await
+    }
+
+    /// (P5-3d-2) A unary call ([`Client::open`] with `end_stream`) whose forwarded budget is `budget`: storage must end
+    /// the stream within it (SEAM-08 INV-RPC-27), plus [`ANSWER_GRACE`]. The caller may stop waiting at the budget; the
+    /// stream's slot is then released by storage's late answer, and a stream storage still holds past the grace ends
+    /// the session (module documentation, "Overdue").
+    ///
+    /// # Errors
+    /// As [`Client::open`].
+    pub(crate) async fn open_unary(
+        &self,
+        envelope: Zeroizing<Vec<u8>>,
+        budget: Duration,
+    ) -> Result<Stream, OpenError> {
+        self.open_within(envelope, true, Some(budget)).await
+    }
+
+    async fn open_within(
+        &self,
+        envelope: Zeroizing<Vec<u8>>,
+        end_stream: bool,
+        answer_within: Option<Duration>,
+    ) -> Result<Stream, OpenError> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Open {
                 envelope,
                 end_stream,
+                answer_within,
                 reply,
             })
             .await
@@ -180,6 +214,14 @@ impl Client {
     /// until the session has acted on all of storage's frames.
     pub(crate) async fn closed(&self) {
         self.commands.closed().await;
+    }
+
+    /// (P5-3d-2) A client on a session task that never runs: its command queue is held open and never read, so
+    /// [`Client::open`] waits forever. The META deadline test uses it to prove the deadline covers the open (#652 review
+    /// MED-1). The returned guard keeps the queue open.
+    pub(crate) fn stalled(features: FeatureSet) -> (Client, Box<dyn core::any::Any + Send>) {
+        let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
+        (Client { commands, features }, Box::new(queue))
     }
 }
 
@@ -274,6 +316,7 @@ async fn run(
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut routes = Routes::new();
+    let mut dues = Dues::new();
     let mut callers = true;
     // SEAM-08 INV-RPC-16: a stream's queue holds the events its credits allow plus its terminal frame
     let depth = usize::try_from(r.negotiated.limits.initial_event_credits)
@@ -302,11 +345,14 @@ async fn run(
                 callers = false;
                 Ok(())
             }
-            Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, c, depth).await,
+            Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, &mut dues, c, depth).await,
             Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
             Wake::Tick => {
                 let actions = r.conn.session.poll(r.conn.now());
-                r.conn.run_actions(actions).await
+                match r.conn.run_actions(actions).await {
+                    Ok(()) => overdue(&mut r.conn, &mut dues).await,
+                    Err(e) => Err(e),
+                }
             }
         };
         hand_back(&mut r.conn, &mut routes);
@@ -327,9 +373,49 @@ fn hand_back(conn: &mut Conn, routes: &mut Routes) {
     }
 }
 
+/// (P5-3d-2) A unary stream past this long after its forwarded budget, still held open by storage, ends the session.
+pub(crate) const ANSWER_GRACE: Duration = Duration::from_secs(1);
+
+/// The instant by which storage must have ended each unary stream the lb opened, by id (bounded by `max_streams`:
+/// an entry exists only for a stream the machine holds open).
+type Dues = HashMap<u64, std::time::Instant>;
+
+/// (P5-3d-2, #652 review: a timed-out META call must not hold its stream slot) Storage answers every META call within
+/// the budget its envelope carries (SEAM-08 INV-RPC-27), so a call the lb stopped waiting for still ends, and its late
+/// answer releases the machine's slot (`reap`). The lb cannot end its side early: its half closed with the REQUEST,
+/// and SEAM-08 defines no cancel of a half-closed stream (#652 review MED-2, an open SEAM-08 item); releasing the slot
+/// on its own would break storage's per-direction `max_streams` count (§3.6 rule 9). A stream storage still holds
+/// [`ANSWER_GRACE`] past its budget is therefore a broken peer: the session ends with `DEADLINE_EXCEEDED`, never a
+/// table that fills while PING keeps the session alive.
+async fn overdue(conn: &mut Conn, dues: &mut Dues) -> Result<(), SessionError> {
+    if dues.is_empty() {
+        return Ok(());
+    }
+    let open = conn.session.open_streams();
+    dues.retain(|id, _| open.contains(id));
+    let now = std::time::Instant::now();
+    let Some(&late) = dues.iter().find(|(_, due)| now > **due).map(|(id, _)| id) else {
+        return Ok(());
+    };
+    tracing::error!(
+        stream = late,
+        "storage held a META stream past its budget and grace (SEAM-08 INV-RPC-27); the session ends"
+    );
+    let status = RpcStatus::DeadlineExceeded;
+    let actions = conn
+        .session
+        .session_error(status, &nv_stx_rpc::machine::session_error_for(status));
+    let _ = conn.run_actions(actions).await;
+    Err(SessionError::Protocol {
+        status,
+        rule: "storage held a META stream past its budget",
+    })
+}
+
 async fn command(
     conn: &mut Conn,
     routes: &mut Routes,
+    dues: &mut Dues,
     c: Command,
     depth: usize,
 ) -> Result<(), SessionError> {
@@ -337,12 +423,19 @@ async fn command(
         Command::Open {
             envelope,
             end_stream,
+            answer_within,
             reply,
         } => {
             let opened = open(conn, &envelope, end_stream).await?;
             let answer = opened.map(|id| {
                 let (tx, rx) = mpsc::channel(depth);
                 routes.insert(id, tx);
+                if let Some(d) = answer_within {
+                    let due = std::time::Instant::now()
+                        .checked_add(d.saturating_add(ANSWER_GRACE))
+                        .unwrap_or_else(std::time::Instant::now);
+                    dues.insert(id, due);
+                }
                 (id, rx)
             });
             // a caller that has gone leaves the route closed; its frames are dropped on arrival

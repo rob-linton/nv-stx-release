@@ -1,0 +1,146 @@
+//! Authentication (WP-D0-16 P5-3d-2, plan D4; SEAM-07 §3.6; SEAM-14 §3.8): after `parse_head`, the op gate and
+//! `precheck_time`, the grant is fetched once ([`LbSigningKeyProvider::grant_for`]) and CP-021's `verify` is handed that
+//! grant, pinned ([`PinnedGrant`]), never the cache. A signature mismatch refetches once and verifies once more against
+//! the refetched grant (SEAM-14 §3.8 "No recency oracle"); never more than one retry.
+
+use std::time::Duration;
+
+use nv_stx_cp_021_s3::adapter::Cp021Adapter;
+use nv_stx_errors::{NvStxError, err, s3 as s3_codes};
+use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
+use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential};
+use nv_stx_s3::adapter::{ConnectionContext, ParsedRequest, S3Error, S3ProtocolAdapter as _};
+use nv_stx_s3::op::VerifiedRequestEvidence;
+use nv_stx_s3::sigv4::{
+    AccessKeyId, CredentialRestrictionView, EndpointBindingRef, SigV4Date, SigningKeyError,
+    SigningKeyGrant, SigningKeyProvider, SigningRegion,
+};
+
+use crate::signing::{CredentialFetch, CredentialLookup, LbSigningKeyProvider};
+
+/// An authenticated request: CP-021's evidence and the restriction of the very grant `verify` accepted (the first
+/// fetch, or the refetch after a mismatch). The restriction is carried from the verified grant to the decision and is
+/// never fetched again (fix round 3, SEAM-14 owner review MED-3).
+#[derive(Debug)]
+pub(crate) struct Verified {
+    /// CP-021's evidence.
+    pub(crate) evidence: VerifiedRequestEvidence,
+    /// The verified grant's credential restriction (SEAM-14 §3.8 binding check 6); `None` is unrestricted.
+    pub(crate) restriction: Option<CredentialRestrictionView>,
+}
+
+/// The grant cache's synchronous lookup in the pipeline: never used. The pipeline fetches through the asynchronous
+/// front and pins the grant for `verify`, so a call here is a defect: `ERR_INTERNAL`, logged.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CacheOnly;
+
+impl CredentialLookup for CacheOnly {
+    fn lookup(&self, _: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+        tracing::error!("the S3 front end's grant cache was asked for a synchronous lookup");
+        Err(NvStxError::builder(err::ERR_INTERNAL).build())
+    }
+}
+
+/// One request's grant, pinned for CP-021's `verify` (plan D4 "Why a pinned grant, not the cache"): it answers only
+/// the exact (endpoint, access key, date, region) it was fetched for, so an entry aging past 5 s or evicted between the
+/// fetch and `verify` never turns a valid request into a 500.
+pub(crate) struct PinnedGrant<'a> {
+    endpoint: &'a EndpointBindingRef,
+    akid: &'a AccessKeyId,
+    date: SigV4Date,
+    region: &'a SigningRegion,
+    grant: SigningKeyGrant,
+}
+
+impl core::fmt::Debug for PinnedGrant<'_> {
+    // SEAM-14 INV-AUZ-42: no key material in diagnostics
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PinnedGrant")
+            .field("endpoint", &self.endpoint.binding.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SigningKeyProvider for PinnedGrant<'_> {
+    fn signing_key(
+        &self,
+        endpoint: &EndpointBindingRef,
+        akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        // SEAM-07 INV-S3-03: the pinned grant answers its own key only; any other is a defect, never a lookup
+        if endpoint != self.endpoint
+            || akid != self.akid
+            || date != self.date
+            || region != self.region
+        {
+            tracing::error!("CP-021 asked the pinned grant for another key than the request's");
+            return Err(SigningKeyError(
+                NvStxError::builder(err::ERR_INTERNAL).build(),
+            ));
+        }
+        Ok(SigningKeyGrant {
+            k_signing: zeroize::Zeroizing::new(*self.grant.k_signing),
+            credential: self.grant.credential,
+            principal: self.grant.principal,
+            namespace_id: self.grant.namespace_id,
+            restriction: self.grant.restriction.clone(),
+            not_after_ms: self.grant.not_after_ms,
+        })
+    }
+}
+
+/// Steps 4-6 of plan D4: the grant, `verify` against it, and on `S3_SIGNATURE_MISMATCH` one refetch (within `budget`,
+/// what is left of the request's deadline) and one more `verify` against the refetched grant.
+///
+/// # Errors
+/// The grant's or the refetch's error unchanged (unknown and revoked render alike), or `verify`'s.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one request's authentication inputs, each a borrowed part of a different owner"
+)]
+pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
+    adapter: &Cp021Adapter,
+    keys: &LbSigningKeyProvider<CacheOnly, C>,
+    fetch: &F,
+    req: &ParsedRequest<'_>,
+    ctx: &ConnectionContext<'_>,
+    now: &QualifiedNow,
+    budget: Duration,
+) -> Result<Verified, S3Error> {
+    let (endpoint, akid, date, region) =
+        (&ctx.endpoint, req.access_key_id(), req.date(), req.region());
+    let grant = keys
+        .grant_for(fetch, endpoint, akid, date, region, now)
+        .await
+        .map_err(|e| S3Error::new(e.0))?;
+    let pinned = |grant| PinnedGrant {
+        endpoint,
+        akid,
+        date,
+        region,
+        grant,
+    };
+    // binding check 6 (SEAM-14 §3.8) reads the restriction of the grant that verified the signature, never another lookup
+    let verified = |evidence, p: PinnedGrant<'_>| Verified {
+        evidence,
+        restriction: p.grant.restriction,
+    };
+    let first = pinned(grant);
+    match adapter.verify(req, ctx, &first, now) {
+        Ok(ev) => Ok(verified(ev, first)),
+        Err(e) if e.error().code() == s3_codes::S3_SIGNATURE_MISMATCH => {
+            // SEAM-14 INV-AUZ-41: a mismatch is answered from one refetch, never from the cache, and never retried twice
+            let fresh = pinned(
+                keys.refetch_with(fetch, endpoint, akid, date, region, budget)
+                    .await
+                    .map_err(|e| S3Error::new(e.0))?,
+            );
+            adapter
+                .verify(req, ctx, &fresh, now)
+                .map(|ev| verified(ev, fresh))
+        }
+        Err(e) => Err(e),
+    }
+}

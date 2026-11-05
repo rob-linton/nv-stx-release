@@ -4,10 +4,13 @@
 //! Bodies arrive with the work packages that own this crate.
 #![forbid(unsafe_code)]
 
-// D36 D7: the SEAM-07 §3.6.4 SigningKeyProvider; the lb pipeline (WP-D0-16 P5-3) wires it into CP-021
-#[allow(
-    dead_code,
-    reason = "constructed by the lb pipeline in WP-D0-16 P5-3; unit-tested here"
+// D36 D7: the SEAM-07 §3.6.4 SigningKeyProvider; the S3 front end (WP-D0-16 P5-3d-2, `pipeline`) wires it into CP-021
+#[cfg_attr(
+    not(all(feature = "provider-cp-021", feature = "bed-file-identity")),
+    allow(
+        dead_code,
+        reason = "only the S3 front end (CP-021 and bed builds) constructs it; unit-tested here"
+    )
 )]
 mod signing;
 
@@ -25,9 +28,12 @@ mod session;
 // WP-D0-16 P5-3d-1: the C2 META client on the storage session (SEAM-08 §3.20, §3.28; SEAM-03 §3.16); bed builds only,
 // like the session it runs on
 #[cfg(feature = "bed-file-identity")]
-#[allow(
-    dead_code,
-    reason = "called by the lb.s3 pipeline from WP-D0-16 P5-3d-2; unit-tested here"
+#[cfg_attr(
+    not(feature = "provider-cp-021"),
+    allow(
+        dead_code,
+        reason = "only the S3 front end (CP-021 builds) calls it; unit-tested here"
+    )
 )]
 mod meta;
 
@@ -35,6 +41,11 @@ mod meta;
 // builds only, like the session
 #[cfg(feature = "bed-file-identity")]
 mod serve;
+
+// WP-D0-16 P5-3d-2: the S3 front end up to "authenticated and authorized" (SEAM-07 §3.2-§3.6; SEAM-14 §3.11.1): CP-021
+// and bed builds only (the session, META and the listener are bed-only; without CP-021 the listener keeps the 503)
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+mod pipeline;
 
 /// SEAM-19 L553 exit codes. A clean stop (bed builds only: a production build never reaches one, XO D-R3).
 #[cfg(feature = "bed-file-identity")]
@@ -61,6 +72,11 @@ struct Start {
     /// The `lb.s3` bounds (SEAM-07 §3.3's values by default).
     #[cfg(feature = "bed-file-identity")]
     serve: serve::Limits,
+    /// (P5-3d-2, tests only) The trust domain the bed clock is admitted for, in place of the admission-signers file's:
+    /// the signers decoder refuses every non-dev domain first (SEAM-13 INV-ID-56), so the bed clock's own refusal is
+    /// reached through the start path only this way.
+    #[cfg(all(test, feature = "provider-cp-021", feature = "bed-file-identity"))]
+    trust_domain: Option<&'static str>,
 }
 
 /// The lb's start, from its arguments (SEAM-19 §3.2: `nv-stx-lb --config <path>`, nothing else).
@@ -111,9 +127,12 @@ fn config_refused(e: &config::LbConfigError) -> u8 {
 #[cfg(not(feature = "bed-file-identity"))]
 fn start_client(_cfg: &config::LbConfig, _start: &Start) -> u8 {
     // SEAM-19 INV-DEP-30: a missing capability never loops: 78 is in RestartPreventExitStatus, fail closed
+    // SEAM-06 OD-LK-25: a production build has no qualified-time producer either; the bed clock is never its fallback
     tracing::error!(
         rule = "DEP_CONFIG_INVALID",
-        "a production build has no service identity to dial storage with (XO D-R3); the storage client is not started"
+        od = "OD-LK-25",
+        "a production build has no service identity to dial storage with (XO D-R3) and no qualified-time producer \
+         (OD-LK-25: the bed clock is bed-only); the storage client is not started"
     );
     EXIT_CONFIG
 }
@@ -127,6 +146,11 @@ fn start_client(_cfg: &config::LbConfig, _start: &Start) -> u8 {
 fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
     let id = match loaded(cfg, start.session.uids) {
         Ok(id) => id,
+        Err(e) => return config_refused(&e),
+    };
+    #[cfg(feature = "provider-cp-021")]
+    let front = match front_end_inputs(cfg, &id, start) {
+        Ok(f) => f,
         Err(e) => return config_refused(&e),
     };
     let inputs = match session::Inputs::load(cfg) {
@@ -219,15 +243,30 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         }
         // The accept loop never ends by itself: when the session ends (a stop or a loss), the select drops it, which
         // closes lb.s3 and every connection
-        let serving = serve::run(bound, listener.acceptor.clone(), start.serve);
         let stop = async {
             stopped(&mut signals).await;
-            // plan §0: STOPPING=1 first, then GOAWAY (hold's stop path), then the listener
+            // plan §0: STOPPING=1 first, then GOAWAY (the session task's stop path), then the listener
             notify_stopping(&notifier);
         };
-        let held = tokio::select! {
-            h = session::hold(ready, stop) => h,
-            never = serving => match never {},
+        // P5-3d-2: with CP-021, the session's stream client goes to the S3 front end; without it, the listener keeps
+        // the not-ready 503 and the session is only held
+        #[cfg(feature = "provider-cp-021")]
+        let held = {
+            let (client, task) = session::serve(ready, stop);
+            let front = std::sync::Arc::new(front.into_pipeline(meta::MetaClient::new(client)));
+            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
+            tokio::select! {
+                h = task => h,
+                never = serving => match never {},
+            }
+        };
+        #[cfg(not(feature = "provider-cp-021"))]
+        let held = {
+            let serving = serve::run(bound, listener.acceptor.clone(), start.serve, None);
+            tokio::select! {
+                h = session::hold(ready, stop) => h,
+                never = serving => match never {},
+            }
         };
         match held {
             session::Held::Stopped => {
@@ -284,6 +323,72 @@ fn loaded(
         "admission decision verified at load (refusal-only precheck, SEAM-13 §3.15a)"
     );
     Ok(id)
+}
+
+/// The S3 front end's load-time inputs (P5-3d-2): checked before any HELLO or bind, so a refusal is exit 78.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+struct FrontInputs {
+    adapter: nv_stx_cp_021_s3::adapter::Cp021Adapter,
+    endpoints: pipeline::EndpointDirectory,
+    clock: pipeline::BedClock,
+    config_generation: core::num::NonZeroU64,
+}
+
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+impl FrontInputs {
+    /// The pipeline over the session's META client.
+    fn into_pipeline(self, meta: meta::MetaClient) -> pipeline::Pipeline {
+        pipeline::Pipeline {
+            adapter: self.adapter,
+            endpoints: self.endpoints,
+            clock: Some(self.clock),
+            meta,
+            keys: signing::LbSigningKeyProvider::new(
+                pipeline::authn::CacheOnly,
+                pipeline::BoottimeClock,
+            ),
+            config_generation: self.config_generation,
+        }
+    }
+}
+
+/// The bed clock (refused outside a dev trust domain, SEAM-06 OD-LK-25), the endpoint directory (SEAM-03 OD-MD-29) and
+/// CP-021's adapter, for the lb admitted as `id`.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+fn front_end_inputs(
+    cfg: &config::LbConfig,
+    id: &admission::BedIdentity,
+    start: &Start,
+) -> Result<FrontInputs, config::LbConfigError> {
+    let trust_domain = id.signers.trust_domain();
+    #[cfg(test)]
+    let trust_domain = start.trust_domain.unwrap_or(trust_domain);
+    #[cfg(not(test))]
+    let _ = start;
+    // SEAM-06 OD-LK-25: the named bed exception: a dev trust domain in a bed build, else exit 78 and nothing served
+    let clock = pipeline::BedClock::admit(trust_domain, id.admission_ref.service.node)?;
+    let endpoints = match &cfg.identity.endpoints {
+        Some(path) => pipeline::EndpointDirectory::load(path, trust_domain)?,
+        None => pipeline::EndpointDirectory::empty(),
+    };
+    tracing::info!(
+        endpoints = endpoints.len(),
+        "S3 front end: endpoint directory loaded (bed fixture, OD-MD-29)"
+    );
+    let config_generation =
+        core::num::NonZeroU64::new(cfg.generation).ok_or(config::field("generation", "is 0"))?;
+    // interim (P5-3d-2): the adapter is named by the role release's digest until the lb's build record is readable at
+    // run time; one CP-021 instance per process
+    let adapter = nv_stx_cp_021_s3::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest(cfg.release),
+        core::num::NonZeroU64::MIN,
+    );
+    Ok(FrontInputs {
+        adapter,
+        endpoints,
+        clock,
+        config_generation,
+    })
 }
 
 /// CT-FFI-11 (SEAM-10 §10, unit half, generic host): with or without CP-015 built in, this process maps no shim or
