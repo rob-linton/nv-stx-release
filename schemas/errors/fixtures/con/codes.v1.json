@@ -1,5 +1,5 @@
 {
-  "description": "Hand-written golden values for the CON domain (SEAM-20 §3.4 layout: domain 0x17 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in SEAM-23 §6.1 table order). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-23 §6.1 table (kind and retry columns) and SEAM-20 §3.6 (the six CON rows and the 0.17 CON registration paragraph; effect none for every code). All 32 ordinals are present; the per-code http overrides of ordinals 6, 7, 9 and 12 are not part of this layout and are checked against SEAM-23 §6.1 and SEAM-20 §3.21 by the document-oracle tests. Independent of the generator and of schemas/errors/con.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "description": "Hand-written golden values for the CON domain (SEAM-20 §3.4 layout: domain 0x17 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in SEAM-23 §6.1 table order). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-23 §6.1 table (kind and retry columns) and SEAM-20 §3.6 (the six CON rows and the 0.17 CON registration paragraph, with ordinal 33 since 0.28; effect none for every code). All 33 ordinals are present; the per-code http overrides of ordinals 6, 7, 9 and 12 are not part of this layout and are checked against SEAM-23 §6.1 and SEAM-20 §3.21 by the document-oracle tests. Independent of the generator and of schemas/errors/con.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
   "domain": "0x17",
   "codes": {
     "CON_CHANNEL_DISCONNECTED": "0x17000001 transport_failure reconcile none",
@@ -33,6 +33,7 @@
     "CON_PROTOCOL_VERSION": "0x1700001d protocol_violation no none",
     "CON_SCHEMA_UNSUPPORTED": "0x1700001e invalid_argument no none",
     "CON_SESSION_SUPERSEDED": "0x1700001f transport_failure client_restart none",
-    "CON_CACHE_EXHAUSTED": "0x17000020 resource_exhausted after_change none"
+    "CON_CACHE_EXHAUSTED": "0x17000020 resource_exhausted after_change none",
+    "CON_CLAMP_MAP_FULL": "0x17000021 resource_exhausted after_change none"
   }
 }

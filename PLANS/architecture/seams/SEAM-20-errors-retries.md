@@ -707,13 +707,18 @@ SEAM-12 §6 and `net.v1.toml`):
 
 **CON registration** [PROPOSED] (0.17):
 - **Fragment:** `schemas/errors/con.v1.toml`, domain `0x17`, header SEAM-23.
-- **What it registers:** SEAM-23 §6.1 gives a §3.3 kind and a `RetryClass` name for all 32 ordinals, and the fragment
-  registers all **32**, in the owner's table order.
+- **What it registers:** SEAM-23 §6.1 gives a §3.3 kind and a `RetryClass` name for all 33 ordinals, and the fragment
+  registers all **33**, in the owner's table order (32 at 0.17; (0.28) ordinal 33 below).
+- **Ordinal 33** [PROPOSED] (0.28): `CON_CLAMP_MAP_FULL` (SEAM-23 0.6 §6.1, OD-CON-29): the card's `ConsoleBinding`
+  clamp map is at its cap of 64 with no settled entry, so a new-binding reservation is refused alone before any
+  journal write and needs operator action (SEAM-23 §3.5.1). Kind `resource_exhausted` with its default retry
+  `after_change` (never retried automatically) and default effect `none`, so no override bullet is needed; no
+  per-code `http`, so it renders the kind's 503.
 - **Per-code `http`:** ordinals 6, 7, 9 and 12 (`CON_AUTHORIZATION_PENDING`, `CON_AUTHORIZATION_SLOW_DOWN`,
   `CON_AUTHORIZATION_EXPIRED` and `CON_ENROLLMENT_BUDGET_EXHAUSTED`) carry their §3.21 approved overrides, `http` =
-  400, 400, 410 and 429, through the 0.16 per-code support. The other 28 render their kind's §3.21 status and carry
+  400, 400, 410 and 429, through the 0.16 per-code support. The other 29 render their kind's §3.21 status and carry
   no override.
-- **Classification:** the six CON rows above agree with SEAM-23. The other 26 codes are accepted as SEAM-23 §6.1
+- **Classification:** the six CON rows above agree with SEAM-23. The other 27 codes are accepted as SEAM-23 §6.1
   proposes them.
   - The owner's retry stands over the kind default for `CON_BINDING_STALE`, `CON_CREDENTIAL_REVOKED` and
     `CON_MODE_EPOCH_STALE` (`fenced`, `no` over `refresh`): a stale binding or epoch cannot become current by
@@ -722,7 +727,7 @@ SEAM-12 §6 and `net.v1.toml`):
     (`deadline_exceeded`, `no` over `backoff`; nothing executed, and the console reconciles by `operation_key`),
     `CON_CHANNEL_DISCONNECTED` (`transport_failure`, `reconcile`, as above) and `CON_SESSION_SUPERSEDED`
     (`transport_failure`, `client_restart`).
-- **Effect:** default `none` for all 32; every row refuses before a side effect or, for `CON_REQUEST_EXPIRED`, before
+- **Effect:** default `none` for all 33; every row refuses before a side effect or, for `CON_REQUEST_EXPIRED`, before
   dispatch. `CON_CHANNEL_DISCONNECTED` also allows `unknown`, so a raise site with requests in flight reports
   `Effect::Unknown` with `ReconcileRef::ChannelOperation` (INV-ERR-13) and never `none` for work that may have run.
 - **HTTP:** the four codes above render their approved per-code status; every other CON code renders its kind's
