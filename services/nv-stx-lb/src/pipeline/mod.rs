@@ -11,9 +11,14 @@
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
-//! 6. authorization ([`authz`]): C2 `ReadPolicyState`, the verified grant's credential restriction (SEAM-14 §3.8
-//!    binding check 6), the evaluator, the decision;
-//! 7. an authorized request gets the not-ready 503 (`DEP_NOT_READY`) until P5-3d-3 dispatches it.
+//! 6. authorization ([`authz`]): two C2 `ReadPolicyState` calls (bucket-ID discovery, then the decision's five guard
+//!    keys, one retry in total), the credential's generation (CT-AUZ-26), the verified grant's credential restriction
+//!    (SEAM-14 §3.8 binding check 6), the kernel's `S3AuthorityInput::bind`, the evaluator, the kernel's
+//!    `accept_decision` (P5-3d-3a);
+//! 7. `AuthenticatedNamespaceAuthority::from_s3`: SEAM-03's `CredentialAnswer` carries no principal kind or home yet,
+//!    so it refuses `PrincipalFactsMissing` and the request gets the not-ready 503 (`DEP_NOT_READY`) with no authority
+//!    and no request context minted, until the kind and home are served and P5-3d-3b dispatches. No capability is
+//!    issued before P5-3d-3b (`tests.rs` scans this crate's sources for an issuer call).
 //!
 //! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
 
@@ -22,6 +27,7 @@ use std::time::Instant;
 
 use nv_stx_cp_021_s3::adapter::Cp021Adapter;
 use nv_stx_errors::{Deadline, ErrorCode, auz, dep, net as net_codes, s3 as s3_codes};
+use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_s3::adapter::{
     ConnectionContext, ErrorTarget, Framing, S3Error, S3ProtocolAdapter as _, S3Response,
@@ -69,6 +75,25 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.
     pub(crate) config_generation: NonZeroU64,
+    /// The cluster the lb was admitted to (its SEAM-13 admission signers'): an S3 principal acts under its authority.
+    pub(crate) cluster: nv_stx_types::id::ClusterId,
+    /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
+    #[cfg(test)]
+    pub(crate) probe: Probe,
+}
+
+/// The tests' view of the decision path (P5-3d-3a): the accepted guard pairs, read through
+/// `AcceptedDecision::guards()`, and how often `from_s3` refused or built an authority (a request context can be minted
+/// only from a built authority, so 0 built means `mint_request_context` was never reachable).
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Probe {
+    /// Per accepted decision, its pairs (key, generation), in the set's order.
+    pub(crate) accepted: std::sync::Mutex<Vec<Vec<(nv_stx_types::PolicyGuardKey, u64)>>>,
+    /// `from_s3` refused `PrincipalFactsMissing`.
+    pub(crate) facts_missing: std::sync::atomic::AtomicUsize,
+    /// `from_s3` built an authority.
+    pub(crate) authorities: std::sync::atomic::AtomicUsize,
 }
 
 impl<C> core::fmt::Debug for Pipeline<C> {
@@ -297,21 +322,77 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::Authz,
             );
         };
-        let decided = match authz::read_policy_state(&self.meta, &header, ev, bucket).await {
-            Ok(answer) => authz::decide(
-                &ep.binding.scope,
-                p.op(),
-                p.key(),
-                ev,
-                verified.restriction.as_ref(),
-                &answer,
-            ),
+        let Some(key) = p.key() else {
+            tracing::error!("a served object operation without a key passed parse_head");
+            return fail(
+                S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                Stage::Authz,
+            );
+        };
+        let parts = authz::DecideParts {
+            endpoint: &ep.binding,
+            cluster: self.cluster,
+            op: p.op(),
+            key: Some(key),
+            evidence: ev,
+            grant: verified.grant,
+            restriction: verified.restriction.as_ref(),
+        };
+        let decided = match authz::read_policy_state(&self.meta, &header, ev, bucket, key).await {
+            Ok(answer) => authz::decide(&parts, &answer),
             Err(code) => Err(code),
         };
-        if let Err(code) = decided {
-            return fail(S3Error::code(code), Stage::Authz);
+        let decided = match decided {
+            Ok(d) => d,
+            Err(code) => return fail(S3Error::code(code), Stage::Authz),
+        };
+        #[cfg(test)]
+        self.probe
+            .accepted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(
+                decided
+                    .accepted
+                    .guards()
+                    .pairs()
+                    .map(|(k, g)| (k.clone(), g.get()))
+                    .collect(),
+            );
+        // 7. The authority (P5-3d-3a): refused until SEAM-03 serves the principal's kind and home
+        match AuthenticatedNamespaceAuthority::from_s3(&decided.input) {
+            Err(refusal) => {
+                #[cfg(test)]
+                if refusal == nv_stx_kernel::authority::AuthorityRefusal::PrincipalFactsMissing {
+                    self.probe
+                        .facts_missing
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let code = authz::authority_code(refusal);
+                // SEAM-02 INV-DM-09: no authority, so no request context is minted; authorized, not ready
+                let stage = if code == dep::DEP_NOT_READY {
+                    Stage::Authorized
+                } else {
+                    Stage::Authz
+                };
+                fail(S3Error::code(code), stage)
+            }
+            Ok(_authority) => {
+                #[cfg(test)]
+                self.probe
+                    .authorities
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // the lb fills no principal kind or home before SEAM-03 serves them, so an authority here is a kernel
+                // defect; the context mint and dispatch are P5-3d-3b's. Refused, never served
+                tracing::error!(
+                    err.code = nv_stx_errors::err::ERR_INTERNAL.name(),
+                    "an S3 authority was built without served principal facts"
+                );
+                fail(
+                    S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                    Stage::Authz,
+                )
+            }
         }
-        // 7. Authorized: not ready until dispatch (P5-3d-3)
-        fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized)
     }
 }

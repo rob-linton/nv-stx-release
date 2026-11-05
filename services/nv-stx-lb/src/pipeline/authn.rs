@@ -27,6 +27,20 @@ pub(crate) struct Verified {
     pub(crate) evidence: VerifiedRequestEvidence,
     /// The verified grant's credential restriction (SEAM-14 §3.8 binding check 6); `None` is unrestricted.
     pub(crate) restriction: Option<CredentialRestrictionView>,
+    /// (P5-3d-3a) The verified grant's binding: its credential at its generation, the principal and the namespace (the
+    /// C2 `CredentialAnswer` it carried), for the kernel's `CredentialFacts`. Never fetched again.
+    pub(crate) grant: GrantFacts,
+}
+
+/// The binding of the grant `verify` accepted (SEAM-07 `SigningKeyGrant`, from SEAM-03 `CredentialAnswer`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GrantFacts {
+    /// `CredentialAnswer.credential`: its id and generation.
+    pub(crate) credential: nv_stx_types::CredentialRef,
+    /// `CredentialAnswer.principal`.
+    pub(crate) principal: nv_stx_types::id::PrincipalId,
+    /// `CredentialAnswer.namespace_id`.
+    pub(crate) namespace_id: nv_stx_types::id::NamespaceId,
 }
 
 /// The grant cache's synchronous lookup in the pipeline: never used. The pipeline fetches through the asynchronous
@@ -125,6 +139,11 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
     // binding check 6 (SEAM-14 §3.8) reads the restriction of the grant that verified the signature, never another lookup
     let verified = |evidence, p: PinnedGrant<'_>| Verified {
         evidence,
+        grant: GrantFacts {
+            credential: p.grant.credential,
+            principal: p.grant.principal,
+            namespace_id: p.grant.namespace_id,
+        },
         restriction: p.grant.restriction,
     };
     let first = pinned(grant);

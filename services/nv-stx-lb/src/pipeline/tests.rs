@@ -247,6 +247,8 @@ fn pipeline(
         meta: MetaClient::new(client),
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
+        probe: Probe::default(),
     }
 }
 
@@ -256,10 +258,20 @@ fn script(s: &StorageId, d: &Arc<Double>) -> Script {
     sc.policy_state = true;
     sc.responder = Some(Arc::new(
         move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
+            d.record_envelope(&seen.request_id, &seen.trace);
             d.respond(seen.method, &seen.namespace, &seen.body)
         },
     ));
     sc
+}
+
+/// What the pipeline's [`Probe`] saw over one run: the accepted pair lists, `from_s3`'s `PrincipalFactsMissing`
+/// refusals and its built authorities.
+#[derive(Debug)]
+struct Probed {
+    accepted: Vec<Vec<(nv_stx_types::PolicyGuardKey, u64)>>,
+    facts_missing: usize,
+    authorities: usize,
 }
 
 /// The answers to `reqs` (SNI, head), in order, on one pipeline over a real session served by `d`.
@@ -270,19 +282,42 @@ fn answers(
     clock: bool,
     reqs: Vec<(&str, Vec<u8>)>,
 ) -> (Vec<Answer>, Arc<Double>) {
+    let (out, d, _) = answers_probed(tag, d, dir, clock, reqs);
+    (out, d)
+}
+
+/// [`answers`], with what the pipeline's probe saw.
+fn answers_probed(
+    tag: &str,
+    d: Double,
+    dir: EndpointDirectory,
+    clock: bool,
+    reqs: Vec<(&str, Vec<u8>)>,
+) -> (Vec<Answer>, Arc<Double>, Probed) {
     let d = Arc::new(d);
     let (c, storage) = case(tag);
     let sc = script(&storage, &d);
-    let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
+    let ((out, probed), _, _) = with_streams(&c, storage, sc, async move |client| {
         let p = pipeline(dir, clock, client);
         let mut out = Vec::new();
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(p.answer(&facts(sni), &head, mint(), deadline).await);
         }
-        out
+        let probed = Probed {
+            accepted: p.probe.accepted.lock().unwrap().clone(),
+            facts_missing: p.probe.facts_missing.load(Ordering::Relaxed),
+            authorities: p.probe.authorities.load(Ordering::Relaxed),
+        };
+        (out, probed)
     });
-    (out, d)
+    (out, d, probed)
+}
+
+/// [`one`], with what the pipeline's probe saw.
+fn one_probed(tag: &str, d: Double, head: Vec<u8>) -> (Answer, Arc<Double>, Probed) {
+    let (mut a, d, p) = answers_probed(tag, d, directory(NAME), true, vec![(NAME, head)]);
+    (a.remove(0), d, p)
 }
 
 fn one(tag: &str, d: Double, head: Vec<u8>) -> (Answer, Arc<Double>) {
@@ -617,18 +652,30 @@ fn ct_s3_50_another_namespaces_bucket_is_an_absent_bucket() {
     );
 }
 
+/// Read budget (P5-3d-3a, plan revision 4 G3 condition 5): one retry in total per request, redoing both reads. The
+/// counts below are re-derived per path from that bound (`authz::ATTEMPTS` = 2, two reads per attempt), each exact:
+/// - twice refused: read #1 fails, the retry's read #1 fails, no third attempt: exactly 2 reads, refused;
+/// - once, then OK: read #1 fails, the retry's reads #1 and #2 answer: exactly 3 reads, authorized.
 #[test]
 fn ct_s3_50_service_not_assigned_is_retried_exactly_once() {
     let mut twice = world();
     twice.policy_codes = vec![auz::AUZ_SERVICE_NOT_ASSIGNED, auz::AUZ_SERVICE_NOT_ASSIGNED];
     let (a, d) = one("p-sna2", twice, get_own());
     assert_refused(&a, 403, "AccessDenied", "AUZ_SERVICE_NOT_ASSIGNED twice");
-    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        2,
+        "exactly two reads: read #1 of each attempt"
+    );
     let mut once = world();
     once.policy_codes = vec![auz::AUZ_SERVICE_NOT_ASSIGNED];
     let (a, d) = one("p-sna1", once, get_own());
     assert_authorized(&a, "once, then OK");
-    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        3,
+        "exactly three reads: the failed read #1, then both reads of the retry"
+    );
 }
 
 #[test]
@@ -646,7 +693,11 @@ fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
     assert_refused(&a, 403, "AccessDenied", "MD_GUARD_KEY_UNKNOWN twice");
     assert_eq!(a.code, auz::AUZ_DENIED);
     assert_eq!(a.stage, Stage::Authz);
-    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        2,
+        "exactly two reads: read #1 of each attempt (budget as for AUZ_SERVICE_NOT_ASSIGNED)"
+    );
     // the refresh rereads ReadPolicyState only, never LookupCredential (SEAM-14 owner, §11 addendum 2; mutant MF15)
     assert_eq!(
         d.calls(double::LOOKUP_CREDENTIAL),
@@ -661,12 +712,16 @@ fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
         masked(&denied),
         "rendered as the evaluator's deny"
     );
-    // PRESERVE: once, then OK, is authorized on the second read
+    // PRESERVE: once, then OK, is authorized on the retry
     let mut once = world();
     once.policy_codes = vec![nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN];
     let (a, d) = one("p-gku1", once, get_own());
     assert_authorized(&a, "once, then OK");
-    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        3,
+        "exactly three reads: the failed read #1, then both reads of the retry"
+    );
     assert_eq!(
         d.calls(double::LOOKUP_CREDENTIAL),
         1,
@@ -676,7 +731,8 @@ fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
 
 /// Fix round 3 (SEAM-14 owner review MED-1): only `AUZ_SERVICE_NOT_ASSIGNED` and `MD_GUARD_KEY_UNKNOWN` are retried.
 /// DENY: `code`, followed by an OK the double would give, is refused with its own code after exactly one read (a retry
-/// would have been authorized). PRESERVE on the same fixture: no refusal, one read, authorized (the once-then-OK cases
+/// would have been authorized). PRESERVE on the same fixture: no refusal, the happy path's two reads (P5-3d-3a's
+/// discovery read and decision read), authorized (the once-then-OK cases
 /// above are the retried codes' PRESERVE). One test per code, so a "retry any code" mutant turns each one red.
 fn never_retried(tag: &str, code: nv_stx_errors::ErrorCode, status: u16, s3: &str) {
     let mut d = world();
@@ -689,11 +745,15 @@ fn never_retried(tag: &str, code: nv_stx_errors::ErrorCode, status: u16, s3: &st
     assert_eq!(
         d.calls(double::READ_POLICY_STATE),
         1,
-        "{tag}: exactly one read"
+        "{tag}: exactly one read (read #1 fails; no read #2, no retry)"
     );
     let (a, d) = one(&format!("{tag}-ok"), world(), get_own());
     assert_authorized(&a, "no refusal");
-    assert_eq!(d.calls(double::READ_POLICY_STATE), 1, "exactly one read");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        2,
+        "exactly two reads: the happy path's #1 and #2"
+    );
 }
 
 #[test]
@@ -709,6 +769,473 @@ fn ct_s3_50_dependency_unavailable_is_never_retried() {
         503,
         "ServiceUnavailable",
     );
+}
+
+// ---- P5-3d-3a: the second read, CT-AUZ-26's lb site, the accepted set, from_s3, G3 --------------------------------
+
+/// The golden view's policy generation and the golden bucket policy's generation (the double's fixture state).
+fn golden_generations() -> (u64, u64) {
+    use nv_stx_metadata::lb_adapter::wire;
+    let req = wire::decode_read_policy_state(&double::md_golden("read-policy-state")).unwrap();
+    let a =
+        wire::decode_policy_state_answer(&double::md_golden("policy-state-answer-owners"), &req)
+            .unwrap();
+    (
+        a.namespace_authority.policy_generation.get(),
+        a.bucket_policy.unwrap().generation.get(),
+    )
+}
+
+/// SEAM-14 CT-AUZ-26, the lb site (P5-3d-3a): `Credential(c)` read by #2 one generation ahead of the evidence's, and
+/// one behind, is `AUZ_POLICY_CHANGED` (503, never retried: the evidence is fixed), with no authority built and no
+/// accepted decision. PRESERVE on the same fixture: read at the evidence's generation, the request passes to
+/// `from_s3`'s 503 `DEP_NOT_READY`.
+#[test]
+fn ct_auz_26_lb_credential_read_ahead_or_behind_is_policy_changed() {
+    for (tag, answer, guard, what) in [
+        ("p-c26-ahead", 2, 3, "one ahead"),
+        ("p-c26-behind", 3, 2, "one behind"),
+    ] {
+        let mut d = world();
+        d.answer_generation = answer;
+        d.credential_generation = guard;
+        let (a, d, p) = one_probed(tag, d, get_own());
+        assert_eq!(a.code, auz::AUZ_POLICY_CHANGED, "DENY {what}");
+        assert_eq!(
+            (a.response.status, s3_code(&a).as_str()),
+            (503, "ServiceUnavailable"),
+            "{what}"
+        );
+        assert_eq!(a.stage, Stage::Authz, "{what}");
+        assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "{what}: no retry");
+        assert!(p.accepted.is_empty(), "{what}: nothing accepted");
+        assert_eq!((p.facts_missing, p.authorities), (0, 0), "{what}");
+    }
+    let mut d = world();
+    d.answer_generation = 3;
+    d.credential_generation = 3;
+    let (a, d, p) = one_probed("p-c26-equal", d, get_own());
+    assert_authorized(&a, "Credential(c) at the evidence's generation");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
+    assert_eq!(p.facts_missing, 1, "reached from_s3");
+}
+
+/// The stripe oracle (`schemas/records/md/fixtures/policy-stripe/v1/stripes.tsv`, from `tools/fixture-ref/md_stripe.py`):
+/// the stripe of (bucket ID, key), read at test time.
+fn oracle_stripe(bucket: [u8; 16], key: &[u8]) -> u16 {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/records/md/fixtures/policy-stripe/v1/stripes.tsv");
+    let t = std::fs::read_to_string(&p).expect("harness: the stripe oracle");
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let (bh, kh) = (hex(&bucket), hex(key));
+    t.lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .find(|f| f.len() == 3 && f[0] == bh && f[1] == kh)
+        .map(|f| f[2].trim().parse().unwrap())
+        .unwrap_or_else(|| panic!("harness: no oracle row for {bh} {kh}"))
+}
+
+/// PRESERVE (plan revision 4 G3, R4-M4): an owner GET's accepted set, read through `AcceptedDecision::guards()` (the
+/// pipeline's test probe; nothing unsealed), is exactly the five pairs `NsPolicy{stripe}`, `BucketPolicy(id)`,
+/// `Credential(c)`, `PrincipalMirror(p)`, `TenantMirror`, at the generations read #2 answered; the stripe is the
+/// oracle table's, never the lb's own computation; read #2 named exactly those five keys and read #1 the three that
+/// need no bucket ID. Three (bucket ID, key) rows, two stripes.
+#[test]
+fn ct_auz_26_lb_the_accepted_set_is_exactly_the_five_pairs_at_the_oracle_stripe() {
+    use nv_stx_types::PolicyGuardKey as K;
+    use nv_stx_types::id::{BucketId, CredentialId, PrincipalId};
+    let (policy_gen, bucket_gen) = golden_generations();
+    let photos: &[u8] = b"photos/2026/11/02/img_0001.jpg";
+    for (i, (bucket, key)) in [
+        ([0x30u8; 16], &b"a"[..]),
+        ([0x30; 16], photos),
+        ([0x31; 16], photos),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut d = world();
+        d.ids = vec![(b"own".to_vec(), bucket)];
+        let path = format!("/own/{}", std::str::from_utf8(key).unwrap());
+        let (a, d, p) = one_probed(&format!("p-set{i}"), d, signed("GET", &path, &[]));
+        assert_authorized(&a, "the owner");
+        let stripe = oracle_stripe(bucket, key);
+        let b = BucketId::from_bytes(bucket).unwrap();
+        let credential = CredentialId::from_bytes(double::cred_id(OWNER_KEY)).unwrap();
+        let principal = PrincipalId::from_bytes(OWNER).unwrap();
+        let want = vec![
+            (K::NsPolicy { stripe }, policy_gen),
+            (K::BucketPolicy { bucket: b }, bucket_gen),
+            (K::Credential { credential }, 1),
+            (K::PrincipalMirror { principal }, 1),
+            (K::TenantMirror, 1),
+        ];
+        assert_eq!(p.accepted, vec![want.clone()], "row {i}");
+        let keys = d.policy_keys.lock().unwrap().clone();
+        assert_eq!(keys.len(), 2, "row {i}: two reads");
+        let by_bytes = |k: &K| nv_stx_types::Cbe::to_cbe_vec(k);
+        let mut second = keys[1].clone();
+        second.sort_by_key(by_bytes);
+        let mut want_keys: Vec<K> = want.into_iter().map(|(k, _)| k).collect();
+        want_keys.sort_by_key(by_bytes);
+        assert_eq!(
+            second, want_keys,
+            "row {i}: read #2 names exactly the five keys"
+        );
+        assert_eq!(
+            keys[0],
+            vec![
+                K::Credential { credential },
+                K::PrincipalMirror { principal },
+                K::TenantMirror
+            ],
+            "row {i}: read #1 names the three keys that need no bucket ID"
+        );
+    }
+    // the rows are not all one stripe, so a constant stripe cannot pass
+    assert_ne!(
+        oracle_stripe([0x30; 16], b"a"),
+        oracle_stripe([0x30; 16], photos)
+    );
+}
+
+/// nv-stx7's condition (SEAM-14 0.26): an owner GET that reaches `from_s3` answers the 503 `DEP_NOT_READY` document
+/// (SEAM-20's registered message) with no authority built, so `mint_request_context` (which needs one) is never
+/// reached and no context is minted; the decision was accepted first. DENY pair on the same fixture: a non-owner is
+/// 403 and never reaches `from_s3` at all.
+#[test]
+fn ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minted() {
+    let (a, _, p) = one_probed("p-nomint", world(), get_own());
+    assert_authorized(&a, "the owner GET");
+    let want = nv_stx_errors::registry::lookup(nv_stx_errors::dep::DEP_NOT_READY)
+        .unwrap()
+        .message();
+    assert_eq!(message(&a), want);
+    assert_eq!(p.accepted.len(), 1, "accepted before from_s3");
+    assert_eq!(p.facts_missing, 1, "from_s3 refused PrincipalFactsMissing");
+    assert_eq!(p.authorities, 0, "no authority, so no request context");
+    let other = signed_at("GET", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (a, _, p) = one_probed("p-nomint-deny", world(), other);
+    assert_refused(&a, 403, "AccessDenied", "a non-owner");
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (0, 0, 0)
+    );
+}
+
+/// CP-021's own rendering of `S3_SIGNATURE_MISMATCH` for `head` (the answer #701's authentication stage gives a bad
+/// signature: `fail(e, Stage::Authn)` over `parse_head`'s request), as an [`Answer`] for [`masked`].
+fn signature_mismatch_reference(head: &[u8]) -> Answer {
+    let dir = directory(NAME);
+    let ep = dir.lookup(NAME).expect("the fixture endpoint");
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let request_id = mint();
+    let ctx = ConnectionContext {
+        sni_host: NAME.as_bytes(),
+        endpoint_alias: ep.alias.as_bytes(),
+        endpoint: ep.binding,
+        signing_region: &ep.region,
+        state: ep.state,
+        transport: TransportFacts { resumed: false },
+        source: SourceAddr::V4([127, 0, 0, 1], 40_000),
+        request_id,
+    };
+    let p = adapter.parse_head(&ctx, head).expect("parsed");
+    let target = ErrorTarget::for_request(&p);
+    let code = nv_stx_errors::s3::S3_SIGNATURE_MISMATCH;
+    Answer {
+        response: adapter.render_error(&S3Error::code(code), target, &request_id),
+        head_only: target.head_only,
+        keep_alive: p.keep_alive() && matches!(p.framing(), Framing::None | Framing::Length(0)),
+        stage: Stage::Authn,
+        code,
+        op: Some(p.op()),
+    }
+}
+
+/// SEAM-14 INV-AUZ-41 (the SEAM-01/03 owner's constraint on P5-3d-3a): the `PrincipalFactsMissing` 503 is answered
+/// only after `verify` accepts the signature, never when `LookupCredential` answers.
+/// - DENY: a known key with a bad signature gets exactly #701's answer: `SignatureDoesNotMatch` 403 after its one
+///   refetch (2 lookups), byte for byte CP-021's own rendering of `S3_SIGNATURE_MISMATCH` for the same request (but
+///   for the request id), at the authentication stage; no policy read, nothing accepted, `from_s3` never reached.
+/// - PRESERVE: the same key with a good signature and no principal kind or home served (every request in 3a) gets the
+///   503 `DEP_NOT_READY`, with no authority built and so no context minted.
+#[test]
+fn inv_auz_41_the_not_ready_503_comes_only_after_verify_accepts_the_signature() {
+    let bad = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, "not-the-secret", 0);
+    let (a, d, p) = one_probed("p-order-bad", world(), bad.clone());
+    assert_refused(&a, 403, "SignatureDoesNotMatch", "a bad signature");
+    assert_eq!(a.code, nv_stx_errors::s3::S3_SIGNATURE_MISMATCH);
+    assert_eq!(a.stage, Stage::Authn);
+    assert_eq!(masked(&a), masked(&signature_mismatch_reference(&bad)));
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 2, "one refetch");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 0);
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (0, 0, 0)
+    );
+    let (a, d, p) = one_probed("p-order-good", world(), get_own());
+    assert_authorized(&a, "a good signature without kind/home facts");
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 1);
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (1, 1, 0)
+    );
+}
+
+/// G3 condition 1: only read #2 decides. The bucket's owner answered by read #1 is not the one answered by read #2:
+/// the owner (per #2) is authorized although #1 named another owner (PRESERVE), and the owner per #1 is denied when #2
+/// names another (DENY). Two reads each, no retry: an owner change is no bucket-ID change.
+#[test]
+fn g3_a_policy_change_between_the_reads_is_decided_on_the_second_read() {
+    let mut d = world();
+    d.tweaks = vec![(0, double::Tweak::Owner(OTHER))];
+    let (a, d) = one("p-g3-own2", d, get_own());
+    assert_authorized(&a, "the owner per read #2");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
+    let mut d = world();
+    d.tweaks = vec![(1, double::Tweak::Owner(OTHER))];
+    let (a, d) = one("p-g3-own1", d, get_own());
+    assert_refused(&a, 403, "AccessDenied", "the owner per read #1 only");
+    assert_eq!(a.code, auz::AUZ_DENIED);
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
+}
+
+/// G3 condition 2 with the read budget: a bucket ID (or namespace authority view) changed between the reads is
+/// re-read once. Changed once: served on the redo after exactly 4 reads (PRESERVE). Changed on both attempts:
+/// `AUZ_POLICY_CHANGED` (503, never 412) after exactly 4 reads, nothing accepted, no authority (DENY).
+#[test]
+fn g3_a_bucket_id_or_view_changed_once_is_served_and_twice_refused() {
+    let (policy_gen, _) = golden_generations();
+    let cases = [
+        (
+            "id",
+            double::Tweak::BucketId([0x77; 16]),
+            double::Tweak::BucketId([0x78; 16]),
+        ),
+        (
+            "view",
+            double::Tweak::PolicyGeneration(policy_gen + 1),
+            double::Tweak::PolicyGeneration(policy_gen + 2),
+        ),
+    ];
+    for (what, first, second) in cases {
+        let mut once = world();
+        once.tweaks = vec![(1, first)];
+        let (a, d, p) = one_probed(&format!("p-g3-{what}1"), once, get_own());
+        assert_authorized(&a, &format!("{what} changed once"));
+        assert_eq!(
+            d.calls(double::READ_POLICY_STATE),
+            4,
+            "{what}: exactly 4 reads"
+        );
+        assert_eq!(p.accepted.len(), 1);
+        let mut twice = world();
+        twice.tweaks = vec![(1, first), (3, second)];
+        let (a, d, p) = one_probed(&format!("p-g3-{what}2"), twice, get_own());
+        assert_eq!(a.code, auz::AUZ_POLICY_CHANGED, "{what} changed twice");
+        assert_eq!(
+            (a.response.status, s3_code(&a).as_str()),
+            (503, "ServiceUnavailable")
+        );
+        assert_eq!(
+            d.calls(double::READ_POLICY_STATE),
+            4,
+            "{what}: exactly 4 reads, never a fifth"
+        );
+        // the bound the pipeline states is the one counted here
+        assert_eq!(authz::POLICY_READS, 4);
+        assert_eq!(
+            (p.accepted.len(), p.facts_missing, p.authorities),
+            (0, 0, 0)
+        );
+    }
+}
+
+/// G3 condition 3: a bucket absent in read #1 and one present in #1 but absent in #2 answer byte for byte alike
+/// (404, but for the request id), after one and two reads; neither is retried.
+#[test]
+fn g3_a_missing_bucket_answers_identically_whichever_read_finds_it() {
+    let mut first = world();
+    first.tweaks = vec![(0, double::Tweak::BucketAbsent)];
+    let (a1, d1) = one("p-g3-abs1", first, get_own());
+    let mut second = world();
+    second.tweaks = vec![(1, double::Tweak::BucketAbsent)];
+    let (a2, d2) = one("p-g3-abs2", second, get_own());
+    assert_eq!(a1.code, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(a1.response.status, 404);
+    assert_eq!(masked(&a1), masked(&a2));
+    assert_eq!(d1.calls(double::READ_POLICY_STATE), 1);
+    assert_eq!(d2.calls(double::READ_POLICY_STATE), 2);
+    let (a, _) = one("p-g3-abs-ok", world(), get_own());
+    assert_authorized(&a, "present in both");
+}
+
+/// SEAM-14 OD-AUZ-28 (b), R4-M5: an `Absent` answer for a non-folder key (`TenantMirror`) is refused at decode by
+/// SEAM-03's `PolicyStateAnswer::check_against`: the meta client's malformed-answer code, `AUZ_DEPENDENCY_UNAVAILABLE`
+/// (503), never a default generation, nothing accepted. PRESERVE: the same request with the guard present.
+#[test]
+fn ct_s3_50_an_absent_non_folder_guard_is_refused_at_decode() {
+    let mut d = world();
+    d.tweaks = vec![(1, double::Tweak::TenantMirrorAbsent)];
+    let (a, d, p) = one_probed("p-absent", d, get_own());
+    assert_eq!(a.code, auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(a.response.status, 503);
+    assert_eq!(a.stage, Stage::Authz);
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
+    assert!(p.accepted.is_empty());
+    let (a, _) = one("p-absent-ok", world(), get_own());
+    assert_authorized(&a, "every guard present");
+}
+
+/// R4-M5: the snapshot takes only `Present` pairs; an `Absent` one is an error, never a generation. PRESERVE: the
+/// Present pairs, unchanged.
+#[test]
+fn present_pairs_never_default_an_absent_guard() {
+    use core::num::NonZeroU64;
+    use nv_stx_metadata::lb_adapter::GuardRead;
+    use nv_stx_types::PolicyGuardKey as K;
+    let g = |n| NonZeroU64::new(n).unwrap();
+    let present = vec![
+        (K::TenantMirror, GuardRead::Present(g(4))),
+        (K::NsPolicy { stripe: 3 }, GuardRead::Present(g(9))),
+    ];
+    let set = authz::present_pairs(&present).unwrap();
+    let pairs: Vec<_> = set.pairs().map(|(k, n)| (k.clone(), n.get())).collect();
+    assert_eq!(
+        pairs,
+        vec![(K::NsPolicy { stripe: 3 }, 9), (K::TenantMirror, 4)]
+    );
+    let mut absent = present;
+    absent.push((
+        K::BucketPolicy {
+            bucket: nv_stx_types::id::BucketId::from_bytes([1; 16]).unwrap(),
+        },
+        GuardRead::Absent,
+    ));
+    assert_eq!(authz::present_pairs(&absent).err(), Some(err::ERR_INTERNAL));
+}
+
+/// The refusal map (plan revision 5; SEAM-14 0.27 B5): a principal homed in another tenant (`NamespaceMismatch`) is
+/// `AUZ_NAMESPACE_MISMATCH`, rendered as binding check 2's `AccessDenied`; the rest as the plan maps them. The
+/// pipeline-level DENY of a foreign home waits for SEAM-03 to serve the home (the lb fills none in 3a); its kernel half
+/// is `authority::s3_input_tests::deny_a_foreign_namespace_from_each_source`.
+#[test]
+fn the_authority_and_acceptance_refusals_map_to_their_codes() {
+    use nv_stx_auth::decision::{DecisionEffect, DenyReason};
+    use nv_stx_kernel::authority::{AcceptRefusal as A, AuthorityRefusal as R};
+    assert_eq!(
+        authz::authority_code(R::NamespaceMismatch),
+        auz::AUZ_NAMESPACE_MISMATCH
+    );
+    assert_eq!(
+        authz::authority_code(R::CredentialMismatch),
+        err::ERR_INTERNAL
+    );
+    assert_eq!(
+        authz::authority_code(R::CredentialGenerationMismatch),
+        auz::AUZ_POLICY_CHANGED
+    );
+    assert_eq!(
+        authz::authority_code(R::PolicyViewInvalid),
+        err::ERR_INTERNAL
+    );
+    assert_eq!(
+        authz::authority_code(R::PrincipalFactsMissing),
+        nv_stx_errors::dep::DEP_NOT_READY
+    );
+    assert_eq!(
+        authz::accept_code(A::NotAllowed(DecisionEffect::Deny(DenyReason::NotOwner))),
+        auz::AUZ_DENIED
+    );
+    for r in [
+        A::PrincipalMismatch,
+        A::PolicyGenerationMismatch,
+        A::TargetMismatch,
+        A::GuardNotRead,
+        A::CredentialGenerationMismatch,
+    ] {
+        assert_eq!(authz::accept_code(r), auz::AUZ_POLICY_CHANGED, "{r:?}");
+    }
+    assert_eq!(authz::accept_code(A::Malformed), err::ERR_INTERNAL);
+}
+
+/// SEAM-18 INV-TEL-45 (nv-stx3 LOW): every META envelope of one request carries the lb's root trace: the trace ID is
+/// the request's `RequestId` bytes (the envelope's `ids.request_id`, whose `rq_` text is the response's
+/// `x-amz-request-id`), namespace scope, a zero parent span, no flags, version 1. Decoded by hand from the 32 bytes
+/// the acceptor received (SEAM-18 `trace-context.v1` layout), not by the lb's encoder.
+#[test]
+fn root_trace_is_the_request_id_with_namespace_scope_no_parent_no_flags() {
+    let (a, d) = one("p-trace", world(), get_own());
+    assert_authorized(&a, "the owner GET");
+    let header = a
+        .response
+        .headers
+        .iter()
+        .find(|(n, _)| *n == "x-amz-request-id")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    let envelopes = d.envelopes.lock().unwrap().clone();
+    assert_eq!(
+        envelopes.len(),
+        3,
+        "LookupCredential and two ReadPolicyState"
+    );
+    for (rid, trace) in &envelopes {
+        assert_eq!(rid, &envelopes[0].0, "one request id");
+        assert_eq!(
+            RequestId::from_bytes(rid.as_slice().try_into().unwrap())
+                .unwrap()
+                .to_string(),
+            header
+        );
+        assert_eq!(trace.len(), 32);
+        assert_eq!(trace[0], 1, "version");
+        assert_eq!(trace[1], 0, "no flags");
+        assert_eq!(trace[2], 3, "namespace scope");
+        assert_eq!(trace[3], 0, "reserved");
+        assert_eq!(&trace[4..20], rid.as_slice(), "trace_id = RequestId bytes");
+        assert_eq!(&trace[20..28], &[0u8; 8], "no parent span");
+        assert_eq!(&trace[28..32], &[0u8; 4], "sample rate 0");
+    }
+}
+
+/// K2 condition (2) (plan revision 5; nv-stx, SEAM-01): the lb issues no capability before P5-3d-3b. Every `.rs`
+/// file under this crate's `src/` is read at test time; none names the kernel issuer or its request type. The needles
+/// are split here so this file does not match itself. Removed in 3b, which adds the call.
+#[test]
+fn p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).expect("harness: read src") {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    let needles = [
+        concat!("capability", "::issue"),
+        concat!("Issue", "Request"),
+    ];
+    let mut read_answer = false;
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        read_answer |= text.contains("pub(crate) async fn answer(");
+        for n in needles {
+            assert!(!text.contains(n), "{} names {n}", f.display());
+        }
+    }
+    // the scan read the real sources (the pipeline's entry point among them), so a pass is not an empty walk
+    assert!(files.len() > 20, "harness: {} files", files.len());
+    assert!(read_answer, "harness: the pipeline's source was not read");
 }
 
 /// Fix round 3 (SEAM-14 owner review MED-3): SEAM-14 §3.8 binding check 6 at the lb. Every key here is the bucket

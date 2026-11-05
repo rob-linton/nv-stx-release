@@ -332,6 +332,7 @@ struct FrontInputs {
     endpoints: pipeline::EndpointDirectory,
     clock: pipeline::BedClock,
     config_generation: core::num::NonZeroU64,
+    cluster: nv_stx_types::id::ClusterId,
 }
 
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
@@ -348,6 +349,9 @@ impl FrontInputs {
                 pipeline::BoottimeClock,
             ),
             config_generation: self.config_generation,
+            cluster: self.cluster,
+            #[cfg(test)]
+            probe: pipeline::Probe::default(),
         }
     }
 }
@@ -377,6 +381,15 @@ fn front_end_inputs(
     );
     let config_generation =
         core::num::NonZeroU64::new(cfg.generation).ok_or(config::field("generation", "is 0"))?;
+    // SEAM-14 INV-AUZ-13: an S3 principal acts under the cluster the lb was admitted to (the admission signers', whose
+    // decoder already refuses an all-zero id), never a node's
+    let cluster =
+        nv_stx_types::id::ClusterId::from_bytes(*id.signers.cluster_id()).map_err(|_| {
+            config::field(
+                "identity.files",
+                "the admission signers name an all-zero cluster",
+            )
+        })?;
     // interim (P5-3d-2): the adapter is named by the role release's digest until the lb's build record is readable at
     // run time; one CP-021 instance per process
     let adapter = nv_stx_cp_021_s3::adapter::Cp021Adapter::new(
@@ -388,6 +401,7 @@ fn front_end_inputs(
         endpoints,
         clock,
         config_generation,
+        cluster,
     })
 }
 

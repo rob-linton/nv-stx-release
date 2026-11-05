@@ -851,7 +851,12 @@ fn cp021_a_signed_request_is_authorized_by_the_real_binary() {
         d.calls(LOOKUP_CREDENTIAL) <= lookups + 1,
         "at most one lookup (the grant may be cached from the DENY)"
     );
-    assert_eq!(d.calls(READ_POLICY_STATE), 1, "PRESERVE: authorized once");
+    // P5-3d-3a: one authorized request is exactly two policy reads (bucket-ID discovery, then the decision's keys)
+    assert_eq!(
+        d.calls(READ_POLICY_STATE),
+        2,
+        "PRESERVE: authorized once, over its two reads"
+    );
     sigterm(&lb);
     assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
 }
