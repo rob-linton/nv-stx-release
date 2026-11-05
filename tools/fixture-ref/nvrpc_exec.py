@@ -34,6 +34,10 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   SEAM-08 0.14 adds Dispatch field 13 `policy_guards`: the decision's PolicyGuardSet, encoded here from SEAM-02
   §3.13b and §3.16 (never from the Rust code), a five-pair owner set in every valid dispatch, two more ok cases (one
   pair; 32 Folder pairs, exactly 33668 bytes) and the §3.28 refusals (Length, Malformed, BadCode).
+  SEAM-08 0.14 revision 2 (nv-stx's #712 review) fixes the §3.28 order for every count: the byte bound (Length);
+  fewer than 4 bytes (Malformed); the 4-byte big-endian count, 0 or above 32 (Length), before any decode; the strict
+  decode (Malformed); the kinds (BadCode). It adds dispatch-guards-count-1025: a count of 1025 over a one-pair body,
+  Length by the count step, which comes before the decode.
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -407,6 +411,10 @@ def cases():
          envelope(18, dispatch(guards=guard_set([(gk_bucket(bytes([0x40 + i] * 16)), 1) for i in range(33)]))),
          "Length"),
         ("dispatch-guards-33669-bytes", "envelope", envelope(18, dispatch(guards=max_guards() + b"\x00")), "Length"),
+        # revision 2: the count (a 4-byte big-endian u32) is bounded before the strict decode, so a declared 1025 over
+        # a body holding one NsPolicy pair is Length, never the decoder's Malformed
+        ("dispatch-guards-count-1025", "envelope",
+         envelope(18, dispatch(guards=struct.pack(">I", 1025) + gk_ns(0) + struct.pack(">Q", 1))), "Length"),
         # the "Absent" entry: OD-AUZ-28 (b) never binds one, so it can only arrive as a generation-0 pair
         ("dispatch-guards-generation-0", "envelope",
          envelope(18, dispatch(guards=guard_set(OWNER_PAIRS[:-1] + [(gk_tenant_mirror(), 0)]))), "Malformed"),

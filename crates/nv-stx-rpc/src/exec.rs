@@ -538,18 +538,25 @@ pub fn validate_dispatch(
 /// (the strict decode refuses trailing bytes, unsorted or repeated pairs, one key twice, a generation 0, an unknown
 /// variant and a bad folder prefix), 1-32 pairs, data-decision kinds only. Nothing decoded is returned: the worker
 /// decodes the carried bytes again for §3.8 check 5, and never derives the set itself.
+///
+/// (0.14, revision 2) The order is §3.28's, for every count: the byte bound (`Length`); fewer than 4 bytes
+/// (`Malformed`); the 4-byte big-endian count, 0 or above 32 (`Length`), before any decode or allocation; the strict
+/// decode (`Malformed`); the kinds (`BadCode`).
 fn validate_policy_guards(b: &[u8]) -> Result<()> {
     bounded(b, 1, MAX_POLICY_GUARD_BYTES, "policy_guards")?;
     // SEAM-08 INV-RPC-05: a non-canonical or unknown encoding is refused, never read leniently or stripped
     let malformed = ExecError::Malformed {
         field: "policy_guards",
     };
-    let set = PolicyGuardSet::from_cbe_slice(b).map_err(|_| malformed)?;
-    if set.is_empty() || set.len() > MAX_POLICY_GUARD_PAIRS {
+    let count = b.first_chunk::<4>().ok_or(malformed)?;
+    // The declared count is bounded before the decoder reads or allocates anything for it (§3.28, revision 2)
+    let count = usize::try_from(u32::from_be_bytes(*count)).unwrap_or(usize::MAX);
+    if count == 0 || count > MAX_POLICY_GUARD_PAIRS {
         return Err(ExecError::Length {
             field: "policy_guards",
         });
     }
+    let set = PolicyGuardSet::from_cbe_slice(b).map_err(|_| malformed)?;
     // The administrative-domain kinds 0x0007-0x000A never belong to a namespace-scoped data decision (§3.28)
     if let Some(code) = set
         .pairs()

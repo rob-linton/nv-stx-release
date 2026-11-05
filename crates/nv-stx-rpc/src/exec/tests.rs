@@ -541,6 +541,14 @@ fn dispatch_policy_guards_both_halves() {
             length,
         ),
         ("33,669 bytes", over, length),
+        // (revision 2) the count is read and bounded before the strict decode: a count of 1,025 over a one-pair body
+        // is `Length`, never the decoder's `Malformed`; fewer than 4 bytes has no count and is `Malformed`
+        (
+            "count 1,025 with a one-pair body",
+            [1025u32.to_be_bytes().to_vec(), ns()].concat(),
+            length,
+        ),
+        ("3 bytes, no count", vec![0, 0, 0], malformed),
         (
             "generation 0 (an Absent read)",
             guard_set(vec![ns(), pair(0x0006, &[], 0)]),

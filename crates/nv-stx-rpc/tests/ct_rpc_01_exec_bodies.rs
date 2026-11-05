@@ -277,9 +277,10 @@ fn ct_rpc_02_exec_bodies_truncated() {
         }
         n += 1;
     }
-    // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases
+    // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
+    // 111 before 0.14's revision 2 added dispatch-guards-count-1025
     assert_eq!(
-        n, 111,
+        n, 112,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
