@@ -858,7 +858,8 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       Each needs a trait or crate-root function named like the constructor that reaches a sealed type. None exists,
       and writing one is an edit in the sealed type's owner crate, the same precondition as N3. The feature seal
       keeps it out of every artifact.
-    - A function-like proc macro that re-parses its input is outside any text scan. It can join a `:` written in a
+    - A function-like proc macro that re-parses its input is outside any text scan (though a sealed name in its
+      arguments still meets the macro-argument rule, see "The limit, stated" below). It can join a `:` written in a
       macro body to a `:` the invocation supplies, giving `::`. An attribute macro can do the same through its own
       arguments: rustc parses the annotated item first, never the attribute's arguments. `tracing::instrument`'s
       `fields(x = <expr>)` is one such argument (/check-your-work HIGH-1 on 43188b85). The feature seal covers both.
@@ -872,10 +873,13 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       the owner-receiver rule accepts it (plan check MED-1 on 9bce625a). `check-layers` still refuses that exact
       shape, because the sealed name passes through `join!`'s arguments, which the macro-argument rule reads
       (/check-your-work advisory on 43188b85);
-    - an attribute macro's arguments, which no rule reads. In CP-019, `#[tracing::instrument(fields(x = P
-      $c:LbAdapterFixture::for_test(4)))]` in a `macro_rules!` body invoked with `:=` compiles, and `check-layers`
-      reports nothing (/check-your-work HIGH-1 on 43188b85). CP-019 reaches `tracing-attributes` through tikv-client
-      and tonic.
+    - an attribute macro's arguments, which the macro-argument rule does not read (it matches `name!` invocations
+      only). There the owner-receiver rule accepts `$c:Own::ctor` as in the function-like case. In CP-019,
+      `#[tracing::instrument(fields(x = P $c:LbAdapterFixture::for_test(4)))]` in a `macro_rules!` body invoked with
+      `:=` compiles, and `check-layers` reports nothing (/check-your-work HIGH-1 on 43188b85). CP-019 reaches
+      `tracing-attributes` through tikv-client and tonic. The route is open to the owner's own row type only: the
+      dev-only name rule still reads attribute arguments, so a non-owner's, and the owner's without the `:` join, are
+      refused (/check-your-work M-1 on 009874281).
 
     Further gaps the scan does not close:
     - **An own name in a macro invocation's arguments** (`k!(P, LbAdapterFixture::for_test(x))` with the body `$p ::
