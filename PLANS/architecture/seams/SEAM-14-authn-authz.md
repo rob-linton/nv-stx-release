@@ -953,6 +953,11 @@ Every check whose answer depends on the key and renders otherwise (checks 2, 4 a
 after the signature verifies, and so does check 3's generation half, which needs `ReadPolicyState`. A caller who
 reaches them has proven the secret.
 
+One pre-signature answer is outside both conditions and is not a binding check: `derive` step 7's
+`AUZ_DEPENDENCY_UNAVAILABLE` (503, the ring member does not open) differs from the unknown-key answer during a ring
+outage. That is the outage residual OD-AUZ-29 records and the "No recency oracle" rule (below) bounds; 0.27 does not
+change it.
+
 (0.27) [PROPOSED] **Check 6, the restriction.** `restriction = None` is the only unrestricted credential. `Some(r)`
 narrows, and a request passes check 6 only if every bucket it touches is in `r.buckets` and every §3.10 action it is
 evaluated for is in `r.actions`:
@@ -963,7 +968,8 @@ evaluated for is in `r.actions`:
 - An empty list matches nothing on its axis, which fails closed. v1 cannot say "any" on one axis: an issuer lists
   the buckets or actions (at most 64 each, §3.8 `S3CredentialRecord`).
 - An operation with no answered bucket (`ListBuckets`, `CreateBucket`) fails check 6 for every `Some(r)`, so a
-  restricted credential never lists or creates buckets. `s3:ListBuckets` and `s3:CreateBucket` in `r.actions` are
+  restricted credential never lists or creates buckets. A `CreateBucket` fails even when the name it would create is
+  in `r.buckets`, whatever `ReadPolicyState` answers. `s3:ListBuckets` and `s3:CreateBucket` in `r.actions` are
   accepted by the type and never take effect in v1. Filtering `ListBuckets` candidates by `r.buckets` before
   §3.11.1 rule 3's per-candidate evaluation would be a widening, which needs its own version.
 - **Order and rendering.** nv-stx-lb applies check 6 after `ReadPolicyState` answers the bucket and before it calls
@@ -974,9 +980,10 @@ evaluated for is in `r.actions`:
   from a request field.
 - **Applied by the core, before any evaluator.** Whichever evaluator a namespace selects, a provider or
   `OwnerOnlyEvaluator`, never sees a request outside the restriction, so no evaluator can widen it. Check 6 is a
-  binding check, not a second authorization engine (INV-AUZ-53), and the kernel's "identity binding, capability
-  ceilings" cover it [ARCH] (ADMIN §1 L17).
-- **Tests.** The code and its unit and pipeline tests are #701's (nv-stx8, SEAM-07 CT-S3-50): a DENY for another
+  binding check, not a second authorization engine (INV-AUZ-53) [PROPOSED; basis: the kernel's "identity binding,
+  capability ceilings" (ADMIN §1 L17)].
+- **Tests (owed).** The code and its unit and pipeline tests are owed with #701 (nv-stx8, P5-3d-2 fix round 3, under
+  SEAM-07 CT-S3-50). At #701's head `151398f3` neither the check nor a test of it exists. Owed: a DENY for another
   bucket, another action, a no-bucket operation and a COPY source outside `r.buckets`, and a PRESERVE for the key's
   own bucket and action reaching the evaluator. The PRESERVE with real bytes is owed with P5-3d-3b. The
   pipeline-level `ListBuckets` and COPY DENYs are owed with the slices that serve those operations.
@@ -991,7 +998,9 @@ from the lb's own reading of the principal, and never as a default.
   builds no `RequestContext` and mints nothing. The request stays refused with `503 DEP_NOT_READY`, so this fails
   closed. Kernel acceptance of a decision may still run on the sealed S3 input, but no capability is issued
   without the authority the context carries.
-- A `home` of another tenant than the endpoint's is refused; a `System` home with an active membership is accepted.
+- A `home` of another tenant than the endpoint's is refused with `AUZ_NAMESPACE_MISMATCH` → `AccessDenied`, no
+  detail, like check 2 and, like check 2, only after the signature verifies (the placement rule above: the answer
+  depends on the key). A `System` home with an active membership is accepted.
 
 [PROPOSED] `nv-stx-lb` obtains guard values and bucket context through one `ReadPolicyState` request of the
 CP-019 LB adapter (SEAM-03 §3.16, OD-MD-23, default (a), which this seam shares): at most 32 §3.12 guard keys plus
@@ -1019,7 +1028,7 @@ sequenceDiagram
     end
     L->>L: CP-021 verifies signature over original bytes -> VerifiedRequestEvidence
     L->>M: C2 ReadPolicyState (method 8): guard keys (credential, principal mirror, policy stripes, bucket) + bucket context (OD-MD-23)
-    L->>L: credential binding checks 1-6; kernel mints RequestContext
+    L->>L: credential binding checks 2, 4, 6 and check 3's generation half (0.27 placement rule: checks 1 and 5 and check 3's state and expiry were answered before the signature); kernel mints RequestContext
     L->>L: CP-018 evaluate -> AuthzDecision + PolicyGuardSet; kernel accepts (§3.11)
     L->>L: hooks may add denials (put.admit/get.admit, SEAM-16)
     L->>S: Dispatch with ContextClaim + ScopedCapability (SEAM-08)
@@ -3199,7 +3208,7 @@ follow the same append-only rule.
 | (0.22) The claim attempt budget is the remote consume's only; the two replay renderings of a secret-bearing route; what `AUZ_SECRET_ALREADY_DELIVERED` answers (§3.5.1, §3.7, §6, OD-AUZ-37) | ADMIN §3 L97 (secrets returned once), L100 (repeated requests recover the same result); SEAM-17 §3.9 `secret_not_replayed`, §3.10.5, §3.17.1, INV-MGT-30; SEAM-20 §3.16; nv-stx7's #649/#650 review notes of 5 November 2026; nv-stx's OD-AUZ-37 ruling (a) as SEAM-20 co-owner, 5 November 2026 |
 | (0.23) The Windows descriptor core: the `Sid` shape, the binary-form acceptance rules, the encoder layout, the access-check details (empty DACL and the owner's implicit rights, `OWNER RIGHTS`, creator placeholders, generic mapping, no privilege, no traverse bypass) (§3.14, §10 CT-AUZ-22/-23) | MVP §13 L979-L983, L991; MS-DTYP §2.4 and §2.5.3.2 as read, qualify (DEV-3 §9 Q10); open-source layout witnesses impacket 0.12.0 `ldaptypes.py` and Linux v6.8 `fs/smb/client/cifsacl.h`; XO register of 5 November 2026 (WP-D3-07 S1) |
 | (0.25) The owed rules: the `PUBLISH` re-run (step 4 once; the step-7 list kept for the session's lifetime, never evicted); expiry at the head and withdrawal at publication through `Credential(c)`; the 409 on a reused key; the `0x8060` equal-generation order; the `0x0061` fold rule; previous-boot node sessions always rejected (§3.7, §3.8, §3.12, §3.15, §3.19, §10 CT-AUZ-01/-04/-26/-62) | nv-stx7's D9-3 Q4 ruling and #673 rulings (5 November 2026); nv-stx's t3c-2 notes on `0x8060`/`0x0061`; MVP §3 L206 (compaction keeps required security records), L278 (known revocation stops new grants); SEAM-05 G2; SEAM-20 §3.13, §3.16, INV-ERR-24; OD-AUZ-05 (b); `crates/nv-stx-auth/src/local/password.rs` `needs_rehash` and `session.rs` boot-bound expiry |
-| (0.27) Credential binding check 6 (`None` is the only unrestricted credential; every bucket and every action of a request inside `Some(r)`, a COPY's source included; an empty list matches nothing; a no-bucket operation fails; applied by nv-stx-lb after `ReadPolicyState` and before any evaluator, which neither applies nor widens it); which checks may run before the signature (the same answer for every key, or the unknown-key answer byte for byte); the lb's one `ReadPolicyState` re-read; the principal's kind and home only from `CredentialAnswer`, no mint until SEAM-03 carries them (§3.8, §3.10 L2, §3.11, §3.11.1 rule 10, §6, §13) | MVP §6 L448 (namespace-bound S3 credentials); ADMIN §1 L17 (the kernel's identity binding and capability ceilings); ADMIN §2 L89 (grants never combined across tenants); MVP §6 L450 (COPY evaluated as source read and destination write); SEAM-03 §6 `MD_GUARD_KEY_UNKNOWN`; SEAM-07 OD-S3-22, CT-S3-49, CT-S3-50; nv-stx7's #701 review (comment 6654596386) and rulings to nv-stx8, 5 November 2026; the XO's order of 3 November 2026 (the `AUZ_SERVICE_NOT_ASSIGNED` re-read) |
+| (0.27) Credential binding check 6 (`None` is the only unrestricted credential; every bucket and every action of a request inside `Some(r)`, a COPY's source included; an empty list matches nothing; a no-bucket operation fails; applied by nv-stx-lb after `ReadPolicyState` and before any evaluator, which neither applies nor widens it); which checks may run before the signature (the same answer for every key, or the unknown-key answer byte for byte); the lb's one `ReadPolicyState` re-read; the principal's kind and home only from `CredentialAnswer`, no mint until SEAM-03 carries them (§3.8, §3.10 L2, §3.11, §3.11.1 rule 10, §6, §13) | MVP §6 L448 (namespace-bound S3 credentials); ADMIN §1 L17 (the kernel's identity binding and capability ceilings); ADMIN §2 L89 (grants never combined across tenants); MVP §6 L450 (COPY and upload-part-copy resolve both buckets in the selected namespace), §7 L528 (source-read and destination-write permissions validated separately); SEAM-03 §6 `MD_GUARD_KEY_UNKNOWN`; SEAM-07 OD-S3-22, CT-S3-49, CT-S3-50; nv-stx7's #701 review (comment 6654596386) and rulings to nv-stx8, 5 November 2026; the XO's order of 3 November 2026 (the `AUZ_SERVICE_NOT_ASSIGNED` re-read) |
 
 ## Changelog
 
