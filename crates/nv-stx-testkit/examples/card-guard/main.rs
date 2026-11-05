@@ -58,6 +58,8 @@ struct Env {
 
 /// The D40 re-entry marker's file name in [`Env::thermal_state`].
 const THERMAL_MARKER: &str = "thermal-abort.json";
+/// The start-time write probe's file name in [`Env::thermal_state`] (written, then removed).
+const THERMAL_PROBE: &str = "write-probe";
 
 /// One IP accounting reading per unit (one `systemctl show` call each, so no block is attributed to another unit). A
 /// failed call is `unreadable:systemctl`, never a guard abort: the counters are a measurement, not a guard source.
@@ -340,6 +342,15 @@ fn thermal_pending(env: &Env) -> Result<bool, String> {
     }
 }
 
+/// SEAM-19 INV-DEP-68: the marker directory must take a write before the workload starts. A trip whose marker cannot be
+/// written would leave no re-entry hold, so an unwritable directory refuses the start (fail closed), never at trip time.
+fn thermal_state_writable(env: &Env) -> Result<(), String> {
+    let probe = |e: std::io::Error| format!("thermal-state-unwritable:{}", e.kind());
+    std::fs::create_dir_all(&env.thermal_state).map_err(probe)?;
+    write_atomic(&env.thermal_state, THERMAL_PROBE, "").map_err(probe)?;
+    std::fs::remove_file(env.thermal_state.join(THERMAL_PROBE)).map_err(probe)
+}
+
 /// Writes the D40 re-entry marker; a fresh run refuses to start until `thermal-clear` removes it.
 fn mark_thermal_abort(env: &Env, run_id: &str, trip: &ThermalTrip) -> std::io::Result<()> {
     std::fs::create_dir_all(&env.thermal_state)?;
@@ -361,6 +372,7 @@ fn thermal_start(
         Ok(true) => return Err(failed("thermal-reentry-pending".into())),
         Err(e) => return Err(failed(e)),
     }
+    thermal_state_writable(env).map_err(failed)?;
     let Some(margin_c) = def.thermal_margin_c else {
         return Err(failed("thermal_margin_c missing".into()));
     };
@@ -903,8 +915,11 @@ fn run(def: &RunDefinition, env: &Env, hb: Box<dyn BufRead + Send>) -> GuardResu
             nvme: smart_now,
             ..Default::default()
         };
-        // SEAM-19 INV-DEP-68: D40, every watched sensor, every tick (1 s, within the 2 s cadence); the critical rule
-        // runs before every other check and in every on_throttle mode. A watched sensor unread for more than 2 s aborts.
+        // SEAM-19 INV-DEP-68: D40, every watched sensor, every tick (1 s, within the 2 s cadence), in every on_throttle
+        // mode. It is the first of the per-tick sysfs checks (device, data disk, pressure, cooling come after it); the
+        // event checks above (kernel log, smart-log, heartbeat, max duration, workload exit) run before it in each pass.
+        // A watched sensor unread for more than 2 s aborts. A trip's `t_s` is `tnow`, seconds since card-guard started
+        // (`t0`, the stale clock's base); a sample's `t_s` is `t`, seconds since the workload started (`w0`).
         if let (Some(plan), Some(rec)) = (thermal_plan.as_ref(), result.thermal.as_mut()) {
             let rd = sys::thermal_readings(r);
             let (hot, head) = guard::thermal_headroom(plan, &rd);
@@ -1434,12 +1449,22 @@ mod tests {
 
     const SMART: &str = r#"{"critical_warning":0,"warning_temp_time":578,"critical_comp_time":0,"thm_temp1_trans_count":86774,"thm_temp2_trans_count":20922,"thm_temp1_total_time":1056803,"thm_temp2_total_time":292610}"#;
 
+    /// PF0's ASIC for the pre-D40 tests (D25, D31-D34 rules). They used to run it at 88-99 °C to show that no
+    /// temperature aborts; under D40 that is at or over the ASIC's cut (91 − 2 = 89 °C) and would end every one of them
+    /// as a thermal abort before the rule they test. 85 °C keeps it hot and 4 °C below the cut; the D40 tests set
+    /// their own readings.
+    const ASIC_BELOW_CUT: i64 = 85_000;
+
     struct Fx {
         dir: PathBuf,
     }
 
     impl Fx {
-        /// A fixture card: nvme0, meminfo, PSI, one hwmon sensor at `temp_mc`, one cooling device that cannot signal.
+        /// A fixture card shaped like fsp01's sensor tree on 5 November 2026 (D40 thresholds): nvme0 (boot) and nvme1
+        /// (data disk) in sysfs, meminfo, PSI, the acpitz hwmon and 16 thermal zones with critical trips, the nvme0
+        /// hwmon (Composite with crit and max, Sensor 1 with the sentinel max), two mlx5 hwmons (ASIC and module, with
+        /// crit), nvme1's hwmon (excluded by rule), and one cooling device that cannot signal. `temp_mc` is PF0's ASIC
+        /// reading; every other sensor sits well below its warning point.
         fn new(name: &str, temp_mc: i64) -> Fx {
             let dir =
                 std::env::temp_dir().join(format!("card-guard-{}-{name}", std::process::id()));
@@ -1607,7 +1632,7 @@ mod tests {
 
     #[test]
     fn f09_a_kernel_thermal_message_pulls_back_paired_with_clean_run() {
-        let fx = Fx::new("a", 85_000);
+        let fx = Fx::new("a", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.journalctl = fx.script("klog-hot", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature on sensors with bit set 0 1'; exec sleep 600");
         let r = run(&fx.def(&["sleep", "30"], 30), &env, hb());
@@ -1685,7 +1710,7 @@ mod tests {
     /// `not-run` window, so the runner keeps the abort's NoData instead of reporting a lost window as a harness failure.
     #[test]
     fn a_pre_workload_abort_reports_not_run_windows() {
-        let fx = Fx::new("ip-abort", 85_000);
+        let fx = Fx::new("ip-abort", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = fx.script("smart-fails", "exit 1");
         let marker = fx.dir.join("ran");
@@ -1718,7 +1743,7 @@ mod tests {
     #[test]
     fn on_throttle_label_keeps_a_functional_run_going_and_labels_it() {
         // The #47 owner re-review: a throttled functional run keeps going and keeps its outcome.
-        let fx = Fx::new("l", 85_000);
+        let fx = Fx::new("l", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.journalctl = fx.script("klog-hot-l", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature on sensors'; exec sleep 600");
         let mut d = fx.def(&["sleep", "3"], 30);
@@ -1832,7 +1857,7 @@ mod tests {
                     "while :; do echo 'not json'; echo --; sleep 0.3; done".to_owned(),
                 ),
             ] {
-                let fx = Fx::new(&format!("{name}-{mode:?}"), 85_000);
+                let fx = Fx::new(&format!("{name}-{mode:?}"), ASIC_BELOW_CUT);
                 let mut env = fx.env();
                 env.nvme_loop = fx.script(name, &body);
                 let marker = fx.dir.join("ran");
@@ -1855,7 +1880,7 @@ mod tests {
             }
         }
         // PRESERVE: a readable smart-log runs the workload (the default fixture source).
-        let fx = Fx::new("smart-ok", 85_000);
+        let fx = Fx::new("smart-ok", ASIC_BELOW_CUT);
         let env = fx.env();
         let marker = fx.dir.join("ran");
         let d = fx.def(&["touch", marker.to_str().unwrap()], 30);
@@ -1874,7 +1899,7 @@ mod tests {
         // labels in `label`, and a run never starts while it is set.
         for mode in [OnThrottle::Stop, OnThrottle::Label] {
             // Bit 1 already set at the baseline: no start, either mode.
-            let fx = Fx::new(&format!("bit1-start-{mode:?}"), 85_000);
+            let fx = Fx::new(&format!("bit1-start-{mode:?}"), ASIC_BELOW_CUT);
             let mut env = fx.env();
             env.nvme_loop = cw_series(&fx, "smart-bit1-start", 2, None);
             let mut d = fx.def(&["sleep", "5"], 30);
@@ -1890,7 +1915,7 @@ mod tests {
             assert_eq!(r.nvme_critical_warning.map(|c| c.baseline), Some(2));
         }
         // Bit 1 set after two reads.
-        let fx = Fx::new("bit1-mid-stop", 85_000);
+        let fx = Fx::new("bit1-mid-stop", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = cw_series(&fx, "smart-bit1-mid", 0, Some((2, 2)));
         let mut d = fx.def(&["sleep", "20"], 30);
@@ -1906,7 +1931,7 @@ mod tests {
         );
         let cw = r.nvme_critical_warning.expect("recorded");
         assert_eq!((cw.baseline, cw.seen_bits), (0, 2), "{cw:?}");
-        let fx = Fx::new("bit1-mid-label", 85_000);
+        let fx = Fx::new("bit1-mid-label", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = cw_series(&fx, "smart-bit1-mid-l", 0, Some((2, 2)));
         let mut d = fx.def(&["sleep", "5"], 30);
@@ -1920,7 +1945,7 @@ mod tests {
         );
         assert_eq!(r.labels, vec!["throttled".to_owned()]);
         // PRESERVE: a series that never sets bit 1 completes unlabelled.
-        let fx = Fx::new("bit1-never", 85_000);
+        let fx = Fx::new("bit1-never", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = cw_series(&fx, "smart-bit1-never", 0, None);
         let mut d = fx.def(&["sleep", "3"], 30);
@@ -1944,7 +1969,7 @@ mod tests {
         ];
         for mode in [OnThrottle::Stop, OnThrottle::Label] {
             for (bits, trigger) in cases {
-                let fx = Fx::new(&format!("cw-{bits}-{mode:?}"), 85_000);
+                let fx = Fx::new(&format!("cw-{bits}-{mode:?}"), ASIC_BELOW_CUT);
                 let mut env = fx.env();
                 // Clear at the start; after two reads the failure bit arrives together with bit 1, and the abort
                 // wins over the bit-1 pull-back (D33 before D34).
@@ -1966,7 +1991,7 @@ mod tests {
             }
         }
         // A drive that already reports reliability degraded at the baseline is not run on.
-        let fx = Fx::new("cw-baseline", 85_000);
+        let fx = Fx::new("cw-baseline", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = cw_series(&fx, "smart-cw-base", 0b100, None);
         // The kernel-log reader records its PID: an early abort must still end it (no `journalctl -f` left behind).
@@ -1992,7 +2017,7 @@ mod tests {
             "kernel-log reader {pid} outlived the guard"
         );
         // PRESERVE: in label mode an ordinary throttle signal (a kernel temp_warn) still only labels the run.
-        let fx = Fx::new("cw-label-keep", 85_000);
+        let fx = Fx::new("cw-label-keep", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.journalctl = fx.script(
             "klog-warn-cw",
@@ -2008,7 +2033,7 @@ mod tests {
     #[test]
     fn d32_a_warning_time_series_alone_does_not_trip() {
         // Operator decision, 1 November 2026 (D32): warning-temperature time is recorded, never a pull-back.
-        let fx = Fx::new("warn", 85_000);
+        let fx = Fx::new("warn", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = warning_series(&fx, "smart-warn", None);
         let mut d = fx.def(&["sleep", "6"], 30);
@@ -2033,7 +2058,7 @@ mod tests {
     fn d32_critical_time_aborts_in_stop_and_label_modes() {
         // Drive protection (D32, XO answer of 1 November 2026): critical time stops the run in every mode.
         for mode in [OnThrottle::Stop, OnThrottle::Label] {
-            let fx = Fx::new(&format!("crit-{mode:?}"), 85_000);
+            let fx = Fx::new(&format!("crit-{mode:?}"), ASIC_BELOW_CUT);
             let mut env = fx.env();
             env.nvme_loop = warning_series(&fx, "smart-crit", Some(2));
             let mut d = fx.def(&["sleep", "20"], 30);
@@ -2066,7 +2091,7 @@ mod tests {
             );
         }
         // PRESERVE: in label mode an ordinary throttle signal (a kernel temp_warn) still only labels the run.
-        let fx = Fx::new("crit-label-keep", 85_000);
+        let fx = Fx::new("crit-label-keep", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.journalctl = fx.script("klog-warn-l", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature'; exec sleep 600");
         let mut d = fx.def(&["sleep", "3"], 30);
@@ -2079,7 +2104,7 @@ mod tests {
     #[test]
     fn t2_idle_rate_series_does_not_trip() {
         // Operator decision, 1 November 2026 (13:28): T2-time growth at the pre-window idle rate is not throttling.
-        let fx = Fx::new("t2idle", 85_000);
+        let fx = Fx::new("t2idle", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = t2_growing(&fx, "smart-t2-idle");
         let mut d = fx.def(&["sleep", "6"], 30);
@@ -2104,7 +2129,7 @@ mod tests {
 
     #[test]
     fn t2_above_idle_rate_series_trips() {
-        let fx = Fx::new("t2above", 85_000);
+        let fx = Fx::new("t2above", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = t2_growing(&fx, "smart-t2-above");
         let mut d = fx.def(&["sleep", "20"], 30);
@@ -2126,7 +2151,7 @@ mod tests {
     #[test]
     fn temp_warn_still_trips_with_an_idle_rate_set() {
         // Every other trigger is unchanged: a new mlx5 temp_warn pulls back at once, idle rate or not.
-        let fx = Fx::new("t2warn", 85_000);
+        let fx = Fx::new("t2warn", ASIC_BELOW_CUT);
         let mut env = fx.env();
         env.nvme_loop = t2_growing(&fx, "smart-t2-warn");
         env.journalctl = fx.script("klog-hot-t2", "sleep 1; echo 'mlx5_core 0000:03:00.0: temp_warn:165: High temperature on sensors with bit set 0 1'; exec sleep 600");
@@ -2823,6 +2848,27 @@ mod tests {
             r.end,
             EndReason::Completed { exit_code: Some(0) },
             "PRESERVE again: {r:?}"
+        );
+        assert!(
+            !marker(&fx).parent().unwrap().join(THERMAL_PROBE).exists(),
+            "the write probe is removed after a good start"
+        );
+        // A marker directory that takes no write refuses the start: a trip could not leave its re-entry hold.
+        use std::os::unix::fs::PermissionsExt;
+        let state = marker(&fx).parent().unwrap().to_path_buf();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            fs::write(state.join("oracle"), "").is_err(),
+            "harness: the 0500 directory must refuse this uid's write (a root test run proves nothing here)"
+        );
+        fs::remove_file(fx.dir.join("ran")).unwrap();
+        refused(&ok, "thermal-state-unwritable:permission denied");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let r = run(&wd(&ok), &fx.env(), hb());
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE once writable again: {r:?}"
         );
     }
 

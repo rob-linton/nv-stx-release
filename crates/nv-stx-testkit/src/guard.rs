@@ -308,7 +308,8 @@ pub struct ThermalTrip {
     pub crit_mc: i64,
     /// Its cut.
     pub cut_mc: i64,
-    /// Seconds since run start.
+    /// Seconds since card-guard started (before the start checks, so before the workload): the stale clock's base,
+    /// not the base of a [`Sample`]'s `t_s` (the workload start). 0 for a refusal at start.
     pub t_s: f64,
 }
 
@@ -442,7 +443,18 @@ pub fn resolve_thermal(
     let margin_mc = (margin_c * 1000.0).round() as i64;
     let mut errors = Vec::new();
     let mut plan = Vec::with_capacity(readings.len());
-    for rd in readings {
+    for (i, rd) in readings.iter().enumerate() {
+        // SEAM-19 INV-DEP-68: two sensors under one key would let the tick lookup (first key match) read one of
+        // them and never the other, so a duplicate key is refused once, never resolved twice.
+        if let Some(first) = readings.iter().position(|o| o.key == rd.key)
+            && first < i
+        {
+            let e = format!("thermal-duplicate-key:{}", rd.key);
+            if !errors.contains(&e) {
+                errors.push(e);
+            }
+            continue;
+        }
         let rule = rules.iter().find(|r| sensor_matches(&r.sensor, &rd.key));
         let action = rule.map_or(ThermalAction::Watch, |r| r.action);
         let reason = rule.map_or_else(
@@ -1037,7 +1049,8 @@ pub fn f32_abort(d: &RunDefinition, p: &Pressure) -> Option<&'static str> {
 pub struct Sample {
     /// Seconds since run start (card monotonic clock).
     pub t_s: f64,
-    /// Temperatures in milli-degrees C by source (`hwmonN/<name>/<label>`, `thermal_zoneN`): information only (D25).
+    /// Temperatures in milli-degrees C by source (`hwmonN/<name>/<label>`, `thermal_zoneN`): recorded, never
+    /// judged here (D25). The D40 critical rule judges the keyed readings of [`resolve_thermal`]'s plan, not this map.
     pub temps_mc: BTreeMap<String, i64>,
     /// Boot-NVMe counters, when read this second.
     pub nvme: Option<NvmeThermal>,
@@ -2136,6 +2149,28 @@ mod tests {
         assert!(!sensor_matches("nvme:nvme1:*", "nvme:nvme10:Composite"));
         assert!(!sensor_matches("thermal_zone1", "thermal_zone15"));
         assert!(sensor_matches("*", "anything"));
+    }
+
+    /// D40: two sensors under one key refuse the start (named once, however many copies); the same readings with
+    /// distinct keys resolve.
+    #[test]
+    fn ct_dep_86_duplicate_sensor_key_refuses_the_start() {
+        let rules = default_thermal_rules();
+        let mut r = fsp01_readings();
+        assert!(
+            resolve_thermal(&r, &rules, 2.0).is_ok(),
+            "PRESERVE: the fsp01 readings resolve"
+        );
+        let mut hot = r[0].clone();
+        hot.input_mc = Some(95_000);
+        r.push(hot.clone());
+        r.push(hot);
+        let e = resolve_thermal(&r, &rules, 2.0).unwrap_err();
+        assert_eq!(
+            e,
+            vec![format!("thermal-duplicate-key:{}", r[0].key)],
+            "DENY: a duplicate key, named once"
+        );
     }
 
     /// The new result and sample fields round-trip, and an old result without them still parses.

@@ -32,7 +32,8 @@ impl Root {
     }
 }
 
-/// Temperatures in milli-degrees C, information only (D25): every hwmon `tempN_input` and thermal zone.
+/// Temperatures in milli-degrees C, recorded in each sample (D25): every hwmon `tempN_input` and thermal zone. The D40
+/// critical rule reads [`thermal_readings`] instead (keyed, with each sensor's own crit and warning point).
 pub(crate) fn temps(r: &Root) -> BTreeMap<String, i64> {
     let mut out = BTreeMap::new();
     for h in r.entries("/sys/class/hwmon") {

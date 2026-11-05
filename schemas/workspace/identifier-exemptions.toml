@@ -88,12 +88,6 @@ count  = 1
 reason = "build record written before SEAM-01 0.22; it names its builder by instance ID"
 
 [[grandfathered]]
-path   = "evidence/runs/wp-m0-03-cg-qual-20261101/README.md"
-sha256 = "8c074d8fe7a3f4250f22ce51b5074cc68dac42e7eb4ab47d94edd5e47879d5e8"
-count  = 1
-reason = "run evidence written before SEAM-01 0.22; it names a builder by instance ID"
-
-[[grandfathered]]
 path   = "evidence/runs/wp-m0-03-cg-qual-20261101/build-provenance.json.raw"
 sha256 = "5c82c70e659fe8a6a7346b1ffd984dce4f0ea74f47fcc909601f94ce994b25ea"
 count  = 1
