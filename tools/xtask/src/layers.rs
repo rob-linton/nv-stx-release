@@ -4472,7 +4472,10 @@ fn dev_only_name_sites(
     // may follow `self` or `super`). Rust never resolves a generic parameter, `Self` or an associated type through such
     // a root (E0433, E0223), so `Self::ctor`, `m::Own::ctor` and `P::Own::ctor` are refused, whatever surrounds them.
     // The root itself starts like a bare name: not after a `$` (a `$super`/`$self` metavariable, also with white space
-    // or a comment after the `$`), a non-ASCII byte, or a `>` other than in `=>`/`->`
+    // or a comment after the `$`), a non-ASCII byte, or a `>` other than in `=>`/`->`.
+    // SEAM-01 INV-WS-40: (0.62 §8.9, the gates on ccee27b4) nor after a token a macro can supply in front of it: a
+    // repetition's operator (`*`, `+`, `?`), a group's close (`)`, `]`: never before a written path, and paste's
+    // `[<$s>]`), or a metavariable (an identifier after `$`, `$c LbAdapterFixture::…`); a leading `::` needs a segment
     let rooted_receiver_start = |own_at: usize| {
         let mut segs: Vec<&str> = Vec::new();
         let mut s = own_at;
@@ -4498,7 +4501,7 @@ fn dev_only_name_sites(
         segs.reverse();
         let lower = |x: &&str| x.is_ascii() && x.starts_with(|c: char| c.is_ascii_lowercase());
         let path_ok = match segs.split_first() {
-            None => true,
+            None => !global,
             Some((root, rest)) if global => {
                 lower(root)
                     && !matches!(*root, "crate" | "self" | "super")
@@ -4518,10 +4521,17 @@ fn dev_only_name_sites(
             }
         };
         let p = skip_ws_back(b, s);
+        let metavariable = || {
+            ident_before(code, p).is_some_and(|(_, st)| {
+                let q = skip_ws_back(b, st);
+                q > 0 && b[q - 1] == b'$'
+            })
+        };
         let start_ok = p == 0
             || (b[p - 1].is_ascii()
-                && b[p - 1] != b'$'
-                && (b[p - 1] != b'>' || (p >= 2 && matches!(b[p - 2], b'=' | b'-'))));
+                && !matches!(b[p - 1], b'$' | b'*' | b'+' | b'?' | b')' | b']')
+                && (b[p - 1] != b'>' || (p >= 2 && matches!(b[p - 2], b'=' | b'-')))
+                && !metavariable());
         path_ok && start_ok
     };
     for ctor in names {
@@ -11592,11 +11602,27 @@ mod tests {
             "macro_rules! sp { ($self:ident) => { is_md($\nself::LbAdapterFixture::for_test) } }\n",
             "fn f() { let _ = crate::T::LbAdapterFixture::for_test(p); }\n",
         ];
+        // DENY, red first (§8.9, the gates on ccee27b4: /check-your-work HIGH-1, /check-your-plan HIGH-1): a token the
+        // macro supplies before the path's leftmost segment. A repetition ends in `*`, `+` or `?` (M-KLEENE); a group
+        // in `)` or `]` (M-CLOSE, paste's `[<$s>]`); a metavariable is an identifier after `$` (M-META); and a leading
+        // `::` needs a segment before the own name (M-GLOB0)
+        let pasted_prefixes = [
+            "macro_rules! k { ($($s:ident)?; $x:expr) => { $($s::)?LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:ident)+; $x:expr) => { $($s::)+LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:tt)*; $x:expr) => { $($s)*::LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:tt)*; $x:expr) => { $( $s )* :: m :: LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:tt),*; $x:expr) => { $($s),* LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($s:tt $c:tt) => { $s $c LbAdapterFixture::for_test(1) }; }\n",
+            "macro_rules! k { ($s:ident) => { paste::paste! { [<$s>]::m::LbAdapterFixture::for_test(1) } }; }\n",
+            "fn f() { let _ = (a)::m::LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = ::LbAdapterFixture::for_test(p); }\n",
+        ];
         // every DENY is checked before the assertion, so a red run names each source the scan lets through
         let passed: Vec<&str> = moved
             .iter()
             .chain(reported.iter())
             .chain(rooted_lookalikes.iter())
+            .chain(pasted_prefixes.iter())
             .filter(|src| !refused("nv-stx-cp-019-tikv-metadata", src, "for_test"))
             .copied()
             .collect();
@@ -11611,16 +11637,27 @@ mod tests {
             "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
             "fn f(o: Option<u8>) { match o { Some(p) => LbAdapterFixture::for_test(p), None => g() } }\n",
             "fn f(o: Option<u8>) { match o { Some(p) => crate::test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
+            // §8.9: the bytes a written path follows
+            "fn f() { g(LbAdapterFixture::for_test(p)); }\n",
+            "fn f() { g(a, LbAdapterFixture::for_test(p)); }\n",
+            "fn f() -> LbAdapterFixture { LbAdapterFixture::for_test(p) }\n",
+            "fn f() { let c = |p| LbAdapterFixture::for_test(p); }\n",
+            "fn f() -> LbAdapterFixture { return LbAdapterFixture::for_test(p); }\n",
+            "fn f() -> S { S { a: 1, ..LbAdapterFixture::for_test(p) } }\n",
+            "fn f() { let _ = ::nv_stx_cp_019_tikv_metadata::m::LbAdapterFixture::for_test(p); }\n",
         ] {
             let v = check("nv-stx-cp-019-tikv-metadata", src);
             assert!(v.is_empty(), "{src}: {v:#?}");
         }
-        // PRESERVE: the agent's row, as serve.rs spells it since §8.8; DENY: its former unrooted spelling
+        // PRESERVE: the agent's row, as serve.rs spells it since §8.8; DENY: its former unrooted spelling, and a
+        // repetition before a leading `::` (§8.9)
         let agent_rooted = "let prober = match r { Some(root) => super::probe::PlatformProber::bed_probe_root(root), None => g() };\n";
         let v = check("nv-stx-agent", agent_rooted);
         assert!(v.is_empty(), "{v:#?}");
         let agent_unrooted = "let prober = match r { Some(root) => probe::PlatformProber::bed_probe_root(root), None => g() };\n";
         assert!(refused("nv-stx-agent", agent_unrooted, "bed_probe_root"));
+        let agent_pasted = "macro_rules! k { ($($p:tt)?; $r:expr) => { $($p)?::PlatformProber::bed_probe_root($r) }; }\n";
+        assert!(refused("nv-stx-agent", agent_pasted, "bed_probe_root"));
     }
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file
