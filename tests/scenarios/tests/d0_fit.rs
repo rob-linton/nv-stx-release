@@ -770,7 +770,17 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     // check-your-work round 14 F1: only the sampler's three reasons are a reason (`duration`, `stop file`,
     // `heartbeat <path> older than <n> s`); "", "zzz" or a "Heartbeat" in another case scored sampling met. Exit 3.
     // PRESERVE (paired): "stop file" scores, and the heartbeat reason above is NoData
-    for bad in ["", "zzz", "Heartbeat stale", " heartbeat x"] {
+    // (check-gaps G15-2, round 15: near misses of an exact reason too, so a prefix match cannot pass)
+    for bad in [
+        "",
+        "zzz",
+        "Heartbeat stale",
+        " heartbeat x",
+        "duration ",
+        "Duration",
+        "stop-file",
+        "stop files",
+    ] {
         let mut s = samples();
         s[END]["reason"] = json!(bad);
         let (rc, _, err) = score(&run, &s);
@@ -781,6 +791,46 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     let (rc, doc, err) = score(&run, &s);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(status(&doc, "sampling"), "met", "{}", doc["conditions"]);
+    // check-security SEC-R18-1 (round 15): the sampler never writes a key twice, and the parser kept the last one, so
+    // a duplicate shadowed a stale-heartbeat reason or a memory dip and scored met. Malformed: exit 3, in the samples
+    // and (exit 2) in the run definition. PRESERVE (paired): the same records without the duplicate score above
+    for (what, from, to) in [
+        (
+            "reason",
+            r#""reason":"duration""#,
+            r#""reason":"heartbeat /hb older than 15 s","reason":"duration""#,
+        ),
+        (
+            "mem_available",
+            r#""mem_available":4294967296"#,
+            r#""mem_available":1,"mem_available":4294967296"#,
+        ),
+    ] {
+        let o = score_text(&run, &samples(), |b| {
+            assert!(b.contains(from), "the fixture has no {from}");
+            b.replace(from, to)
+        });
+        assert_eq!(o.rc, 3, "a duplicate {what}: {}", o.err);
+        assert!(o.err.contains("duplicate key"), "{}", o.err);
+    }
+    let o = score_text(&run, &samples(), |b| b);
+    assert_eq!(o.rc, 0, "{}", o.err);
+    assert_eq!(status(&o.doc, "sampling"), "met", "{}", o.doc["conditions"]);
+    let dk = scratch("dupkey-run");
+    let run_text = run.to_string();
+    let from = r#""profile":"generic-host""#;
+    assert!(run_text.contains(from), "the run definition has no {from}");
+    let run_dup = run_text.replace(from, &format!(r#""profile":"other",{from}"#));
+    let (r, s) = (dk.join("run.json"), dk.join("s.jsonl"));
+    std::fs::write(&r, &run_dup).unwrap();
+    let mut lines = samples();
+    lines[0]["run_definition_sha256"] = json!(sha256_hex(run_dup.as_bytes()));
+    let body: String = lines.iter().map(|l| l.to_string() + "\n").collect();
+    std::fs::write(&s, body).unwrap();
+    let (rc, _, err) = fit(&["score", r.to_str().unwrap(), s.to_str().unwrap()], &[]);
+    std::fs::remove_dir_all(&dk).unwrap();
+    assert_eq!(rc, 2, "a duplicate key in the run definition: {err}");
+    assert!(err.contains("duplicate key"), "{err}");
     // M1: a mistyped unit (systemctl show prints LoadState=not-found and NRestarts=0) is NoData, never met
     let mut s = samples();
     for i in [0, END] {
