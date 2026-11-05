@@ -1,5 +1,6 @@
-//! Storage opens its configured pools and hosts object-io's GET engine (D9 EXEC slice E2b; plan
-//! `/var/tmp/nvstx-nv-stx5/plan-d9-e2b.md` §2 tasks 7-8, lane nv-stx's rulings §8, §8a and §8b).
+//! Storage opens its configured pools and hosts object-io's GET engine (D9 EXEC slice E2b). Lane nv-stx's rulings,
+//! cited below as §8, §8a and §8b (Q1-Q8), are `PLANS/implementation/notes/D36-D9-E2b-rulings.md`; §7 M1-M4 are the
+//! working plan's /check-your-plan items (lane nv-stx5's plan-d9-e2b.md), recorded in PR 697.
 //!
 //! - [`Opener`] runs the open pass on the read runtime, never inline in the step-8 loop (§7 M1): one discovery
 //!   (`discover_host`), then for every configured mount its registration row (§7 M4: a mount with no row, two rows for
@@ -166,6 +167,15 @@ pub(crate) fn mount_text(m: &Path) -> String {
     format!("{m:?}")
 }
 
+/// The mount's row when exactly one row names it (what a refusal line carries before `row_for` chose a row).
+pub(crate) fn only_row<'a>(mount: &Path, rows: &'a [ConfiguredRow]) -> Option<&'a ConfiguredRow> {
+    let mut it = rows.iter().filter(|r| r.mount == mount);
+    match (it.next(), it.next()) {
+        (Some(r), None) => Some(r),
+        _ => None,
+    }
+}
+
 /// A refusal line's row fields: the row's pool ID (lowercase hex), its declared attachment class and the class
 /// discovery observed, each `none` when absent (SEAM-03 §3.16 (e): the line carries the row).
 pub(crate) fn refusal_fields(
@@ -302,11 +312,16 @@ impl<L, D> Inputs<L, D> {
         );
     }
 
-    fn unknown_attachment(&self, mount: &Path, kind: &str) {
+    fn unknown_attachment(&self, mount: &Path, kind: &str, row: &ConfiguredRow) {
         if self.log().transition(mount, kind) {
+            let (pool, declared, observed) =
+                refusal_fields(Some(row), Some(AttachmentClass::Unknown));
             tracing::warn!(
                 mount = %mount_text(mount),
                 kind,
+                pool = %pool,
+                declared = %declared,
+                observed = %observed,
                 "storage: discovery cannot classify the pool's attachment; it opens only through the full §3.4 check"
             );
         }
@@ -323,7 +338,8 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
         Ok(r) => r,
         Err(e) => {
             for m in &inp.mounts {
-                inp.refused(m, "discovery-failed", Some(e.code()), None, None);
+                let row = only_row(m, &inp.rows);
+                inp.refused(m, "discovery-failed", Some(e.code()), row, None);
             }
             return Pass::DiscoveryFailed;
         }
@@ -333,7 +349,8 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
         let row = match row_for(mount, &inp.rows, inp.own_node) {
             Ok(r) => r,
             Err(kind) => {
-                inp.refused(mount, kind, None, None, None);
+                // foreign-node and duplicate-pool have the mount's one row; no-row and duplicate-mount have none
+                inp.refused(mount, kind, None, only_row(mount, &inp.rows), None);
                 continue;
             }
         };
@@ -344,7 +361,7 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
         let attachment = match check_attachment(row.declared, mount, &records) {
             Ok((a, warn)) => {
                 if let Some(w) = warn {
-                    inp.unknown_attachment(mount, w.as_str());
+                    inp.unknown_attachment(mount, w.as_str(), row);
                 }
                 a
             }

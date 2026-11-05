@@ -363,10 +363,11 @@ fn a_mount_is_logged_escaped() {
     assert_eq!(mount_text(Path::new("/pools/a\\b")), "\"/pools/a\\\\b\"");
 }
 
-/// A refusal is logged once per (mount, kind) transition: the same kind again is silent, a new kind logs, and an
-/// opened pool forgets its last kind.
 /// nv-stx's LOW on #697: a refusal line carries the row (pool ID, declared class) and the observed class, so an
-/// attachment-differs line shows both classes; before a row is chosen every field is `none`.
+/// attachment-differs line shows both classes; with no row every field is `none`. `only_row` gives the mount's row
+/// to the lines logged before `row_for` chose one (foreign-node, duplicate-pool, discovery-failed), and none when
+/// zero or two rows name the mount. The call sites themselves are covered by construction only: storage's tests
+/// install no tracing subscriber (plan §11).
 #[test]
 fn a_refusal_line_carries_the_row_and_the_observed_class() {
     let r = row(A, 7, AttachmentClass::DpuPcie);
@@ -379,8 +380,24 @@ fn a_refusal_line_carries_the_row_and_the_observed_class() {
         refusal_fields(None, None),
         ("none".to_owned(), "none".to_owned(), "none".to_owned())
     );
+    let rows = vec![
+        r.clone(),
+        row(B, 8, AttachmentClass::DpuPcie),
+        row(B, 9, AttachmentClass::DpuPcie),
+    ];
+    assert_eq!(
+        only_row(Path::new(A), &rows).map(|x| x.pool_id),
+        Some([7; 16])
+    );
+    assert!(
+        only_row(Path::new(B), &rows).is_none(),
+        "two rows for one mount: none"
+    );
+    assert!(only_row(Path::new(C), &rows).is_none(), "no row: none");
 }
 
+/// A refusal is logged once per (mount, kind) transition: the same kind again is silent, a new kind logs, and an
+/// opened pool forgets its last kind.
 #[test]
 fn a_refusal_is_logged_once_per_transition() {
     let mut log = RefusalLog::default();
