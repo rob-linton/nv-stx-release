@@ -1722,7 +1722,9 @@ fn ct_dep_85_a_moved_tier_event_keeps_its_flags_and_still_announces() {
 
 /// T14 (CT-DEP-10's `audit-` half, unit level; the real-card half is NOT RUN). DENY: EIO reading `audit-` at open is
 /// `Err(Io)` rendered `MGT_LOCAL_PERSIST_FAILED` at open, nothing changed; a corrupt `audit-` is read-only, an append
-/// is refused and rendered `MGT_LOCAL_PERSIST_FAILED`, frames kept for diagnosis. PRESERVE: the twin opens read-write.
+/// is refused and rendered `MGT_LOCAL_PERSIST_FAILED`, frames kept for diagnosis; a real unreadable `audit-` (EISDIR, no
+/// failpoint) fails the open the same way, nothing changed. PRESERVE: the twin opens read-write, and the unreadable
+/// copy opens read-write once its file is back (the failed open is never latched; §3.20 Recovery).
 #[test]
 fn ct_dep_10_audit_half_open_failures() {
     let d = dirs("t14");
@@ -1759,6 +1761,29 @@ fn ct_dep_10_audit_half_open_failures() {
     assert!(!s.frames().is_empty(), "frames kept for diagnosis");
     let s = Store::open_settled(&d.j, NODE).unwrap();
     assert_eq!(s.read_only(), None);
+    drop(s);
+    // A real unreadable `audit-` (no failpoint; a directory under the file's name reads EISDIR, root included): DENY the
+    // open fails with Io and writes nothing; PRESERVE once the file is back the next open is writable (never latched).
+    let u = copy_dirs(&d, "t14-unreadable");
+    let before = files(&u);
+    let p = u.a.join(audit_name(big_s));
+    let bytes = fs::read(&p).unwrap();
+    fs::remove_file(&p).unwrap();
+    fs::create_dir(&p).unwrap();
+    let Err(e) = Store::open_settled(&u.j, NODE) else {
+        panic!("an unreadable audit- must fail the open")
+    };
+    assert!(
+        matches!(&e, PersistError::Io(io) if io.kind() == std::io::ErrorKind::IsADirectory),
+        "{e:?}"
+    );
+    assert_eq!(e.code(PersistPhase::Open), mgt::MGT_LOCAL_PERSIST_FAILED);
+    assert_eq!(fs::read_dir(&p).unwrap().count(), 0, "nothing written");
+    fs::remove_dir(&p).unwrap();
+    fs::write(&p, bytes).unwrap();
+    assert_eq!(files(&u), before, "the failed open changed nothing");
+    let s = Store::open_settled(&u.j, NODE).unwrap();
+    assert_eq!(s.read_only(), None, "not latched: the retry opens writable");
 }
 
 /// The max pairing of U8 (plan §8.2): the largest `0x8060` golden (273-byte frame) as a template with the offset of

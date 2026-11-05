@@ -167,16 +167,39 @@ pub(crate) struct Analysis {
     pub(crate) t: u64,
 }
 
+/// Every read error of the open passes through here (SEAM-19 §3.20 Recovery; plan Q-D5 as ruled by nv-stx, the
+/// owner): the open fails (`MGT_LOCAL_PERSIST_FAILED`), nothing is written and nothing is latched, so the next start
+/// retries it. The log names the file (a fixed journal name, never a path) and the errno class; readiness reports
+/// both once WP-D0-05 S4c-2d wires the open into readiness. The error is returned unchanged.
+fn read_failed(file: &str, e: io::Error) -> io::Error {
+    // SEAM-19 INV-DEP-09: an unreadable file fails the open, never a read-only latch and never a partial open
+    tracing::error!(
+        f.file = file,
+        f.errno_class = ?e.kind(),
+        "host journal: a file could not be read at open; the open fails and is retried at the next start"
+    );
+    e
+}
+
+/// Reads `dir/name` whole at open, through [`read_failed`] on error.
+fn read_whole(dir: &Path, name: &str) -> io::Result<Vec<u8>> {
+    fs::read(dir.join(name)).map_err(|e| read_failed(name, e))
+}
+
 fn read_dir_names(dir: &Path) -> io::Result<Vec<String>> {
+    let fail = |e: io::Error| {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        read_failed(name.as_deref().unwrap_or_default(), e)
+    };
     let mut v = Vec::new();
     match fs::read_dir(dir) {
         Ok(rd) => {
             for e in rd {
-                v.push(e?.file_name().to_string_lossy().into_owned());
+                v.push(e.map_err(fail)?.file_name().to_string_lossy().into_owned());
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(fail(e)),
     }
     v.sort();
     Ok(v)
@@ -268,12 +291,12 @@ pub(crate) fn analyse(journal: &Path, audit: &Path) -> io::Result<Analysis> {
     for s in log_seqs {
         logs.push(LogFile {
             seq: s,
-            bytes: fs::read(journal.join(log_name(s)))?,
+            bytes: read_whole(journal, &log_name(s))?,
         });
     }
     let mut snapshots = BTreeMap::new();
     for s in snap_seqs {
-        let b = fs::read(journal.join(snapshot_name(s)))?;
+        let b = read_whole(journal, &snapshot_name(s))?;
         let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
         snapshots.insert(s, (len, recover::scan_snapshot(&b, s)));
     }
@@ -281,9 +304,9 @@ pub(crate) fn analyse(journal: &Path, audit: &Path) -> io::Result<Analysis> {
     let mut prev = 0u64;
     for x in audit_seqs {
         if failpoint::fault(Fault::OpenAuditRead) {
-            return Err(io::Error::from_raw_os_error(5));
+            return Err(read_failed(&audit_name(x), io::Error::from_raw_os_error(5)));
         }
-        let b = fs::read(audit.join(audit_name(x)))?;
+        let b = read_whole(audit, &audit_name(x))?;
         let len = u64::try_from(b.len()).unwrap_or(u64::MAX);
         audits.insert(
             x,
