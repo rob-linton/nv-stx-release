@@ -808,7 +808,11 @@ fn ct_md_65_the_encoder_writes_every_principal_fact() {
         ),
     ] {
         let bytes = encode_credential_answer(&credential_answer(restricted)).unwrap();
-        assert!(bytes.ends_with(&tail), "{restricted}: {:02x?}", &*bytes);
+        assert!(
+            bytes.ends_with(&tail),
+            "{restricted}: {:02x?}",
+            bytes.as_slice()
+        );
     }
 }
 

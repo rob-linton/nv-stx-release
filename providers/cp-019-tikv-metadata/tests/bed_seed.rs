@@ -1036,11 +1036,8 @@ fn bed_lookup(
         holders: shared.clone(),
         cluster: shared.source().cluster(),
     });
-    let days = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        / 86_400;
+    // today's date on the host clock, the clock BedHostClock reads
+    let days = UnixTime::now().as_secs() / 86_400;
     let (y, m, d) = pki::civil_from_days(i64::try_from(days).unwrap());
     let date: [u8; 8] = format!("{y:04}{m:02}{d:02}")
         .into_bytes()
