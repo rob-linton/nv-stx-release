@@ -149,6 +149,53 @@ impl Bed {
     fn host_calls(&self) -> usize {
         self.calls().iter().filter(|c| c["host"] != "local").count()
     }
+
+    fn teardown(&self) -> Output {
+        let cfg = self.p("config.json");
+        let stub = self.p("stub");
+        let ob = self.p(&format!("outbox/{SESSION}"));
+        self.driver(
+            &[
+                "teardown",
+                "--config",
+                cfg.to_str().unwrap(),
+                "--outbox",
+                ob.to_str().unwrap(),
+                "--runner",
+                "local",
+                "--stub",
+                stub.to_str().unwrap(),
+            ],
+            true,
+        )
+    }
+
+    /// The Kingston watch's `lost` steps as (run id, mechanism).
+    fn kingston_lost(&self) -> Vec<(String, String)> {
+        steps(&self.ledger(), "kingston")
+            .iter()
+            .map(|s| {
+                (
+                    s["run_id"].as_str().unwrap().to_owned(),
+                    s["mechanism"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether a stub tool logged a call whose name is `tool` (an injection's own log line).
+    fn logged(&self, tool: &str) -> bool {
+        self.calls().iter().any(|c| c["tool"] == tool)
+    }
+
+    fn resources(&self) -> Vec<String> {
+        self.ledger()["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap().to_owned())
+            .collect()
+    }
 }
 
 impl Drop for Bed {
@@ -202,8 +249,9 @@ fn files_under(d: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The definitions the driver handed card-guard are the product's `RunDefinition`, valid, with the operator's margin
-/// and the D40 rules; the stub results it judged are the product's `GuardResult`.
+/// The definitions the driver handed card-guard are the product's `RunDefinition`, valid, with the bed config's margin
+/// (2, q5's, unless the case sets a larger one) and the D40 rules; the stub results it judged are the product's
+/// `GuardResult`.
 fn product_shapes(b: &Bed, ran_a_guard: bool) {
     let mut defs = Vec::new();
     files_under(&b.p("stub/shared/defs"), &mut defs);
@@ -212,12 +260,15 @@ fn product_shapes(b: &Bed, ran_a_guard: bool) {
         ran_a_guard,
         "HARNESS: the stub card-guard saw definitions exactly when a guarded step ran"
     );
+    let margin = read_json(&b.p("config.json"))["thermal_margin_c"]
+        .as_f64()
+        .expect("HARNESS: the bed config has a margin");
     let rules = serde_json::to_value(default_thermal_rules()).unwrap();
     for p in &defs {
         let d: RunDefinition = serde_json::from_str(&std::fs::read_to_string(p).unwrap())
             .unwrap_or_else(|e| panic!("{}: not a RunDefinition: {e}", p.display()));
         validate_definition(&d).unwrap_or_else(|e| panic!("{}: {e:?}", p.display()));
-        assert_eq!(d.thermal_margin_c, Some(2.0), "{}", p.display());
+        assert_eq!(d.thermal_margin_c, Some(margin), "{}", p.display());
         assert_eq!(serde_json::to_value(&d.thermal_rules).unwrap(), rules);
     }
     let mut res = Vec::new();
@@ -276,6 +327,63 @@ fn preserve_a_full_session_counts_and_tears_down() {
     for rid in ["t1-iperf", "t1-iperf-r", "t1-iperf-post"] {
         let r = read_json(&b.p(&format!("stub/shared/results/{rid}.json")));
         assert_eq!(r["run_id"], rid, "{r}");
+    }
+    // Addendum C. The stage list holds s3obj.py beside objcheck.py and the iperf3 launcher, whose PID file is in the
+    // ledger before each iperf3 run (C4, C5)
+    let stage = &steps(&l, "stage")[0]["card"];
+    for f in ["objcheck.py", "s3obj.py", "bin/iperf3-pid"] {
+        assert!(
+            stage.as_array().unwrap().contains(&json!(f)),
+            "{f}: {stage}"
+        );
+    }
+    assert_eq!(
+        b.resources().iter().filter(|k| *k == "iperf-pid").count(),
+        3,
+        "{l}"
+    );
+    // the step-2 reads (C3): T1 growth at the 1 s boundary passes, both management routes resolve
+    let pre = &steps(&l, "pre")[0];
+    assert_eq!(pre["t1_growth_s"], 1.0, "{pre}");
+    assert_eq!(
+        pre["routes"],
+        json!({"10.99.100.2": "tmfifo_net0", "10.99.1.2": "eno1"})
+    );
+    assert!(
+        b.p(&format!("outbox/{SESSION}/raw/route-host.txt"))
+            .exists()
+    );
+    // the listener delta (C2): the card's wildcard sshd rows are baseline, the one new row is MinIO's SF bind
+    let ls = &steps(&l, "listener")[0];
+    assert!(
+        ls["baseline"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("0.0.0.0:22")),
+        "{ls}"
+    );
+    assert_eq!(ls["delta"].as_array().unwrap().len(), 1, "{ls}");
+    assert!(
+        ls["delta"][0]
+            .as_str()
+            .unwrap()
+            .contains("10.99.98.2:9000 "),
+        "{ls}"
+    );
+    // the Kingston watch never reported itself lost over seven watched runs that ended normally (C1)
+    assert!(b.kingston_lost().is_empty(), "{l}");
+    // health after the tier's last window (C7), the mid-session snapshot recorded with its expected reasons and
+    // deciding nothing (C4), every MinIO run's wrapper record read and not in test mode (C5)
+    assert_eq!(steps(&l, "tier.t1.health")[0]["decision"], "ok");
+    let ps = &steps(&l, "post.snapshot")[0];
+    assert_eq!(ps["decision"], "recorded");
+    assert_eq!(
+        ps["reasons"],
+        json!(["scratch:1", "mount-root-extra:minio"])
+    );
+    for rid in ["listener", "objcheck-1", "objcheck-2", "t1-minio-1"] {
+        let w = read_json(&b.p(&format!("outbox/{SESSION}/raw/wrapper-{rid}.json.raw")));
+        assert_eq!(w["test_mode"], false, "{rid}: {w}");
     }
     let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
     assert_eq!(s["label"], LABEL);
@@ -473,7 +581,7 @@ fn deny_the_gates_stop_before_any_host_command() {
     let bad: Vec<(&str, Value, &str)> = vec![
         (
             "public",
-            json!({"sf_card_ip": "8.8.8.8"}),
+            json!({"sf_card_ip": "192.0.2.10"}),
             "sf_card_ip must be a private",
         ),
         ("iperfport", json!({"port": 5201}), "not iperf3's 5201"),
@@ -864,4 +972,588 @@ fn deny_an_incomplete_teardown_blocks_the_next_run() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     assert_eq!(b.ledger()["teardown"], "complete");
+}
+
+// ------------------------------------------------------------------------------------------- Addendum C (5 Nov 2026)
+
+/// HIGH-1 (C1): the host Kingston watch never ends silently while a run is up. Each layer has its own case: the
+/// watcher exits after one reading (stdout EOF); it dies mid-window with its pipe held open (no EOF: only the stale
+/// bound, whether or not the process exists); it dies at once with the pipe held in a short run (the end check, or
+/// the stale bound if that run outlasts it). Each stops as `host-thermal-stale` and names its mechanism.
+#[test]
+fn deny_the_kingston_watcher_never_stops_silently() {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let b = stops_at(
+                "kwexit",
+                json!({"kingston_watcher": "exit", "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert!(b.logged("kingston-watcher-killed"), "the injection fired");
+            assert_eq!(
+                b.kingston_lost(),
+                [("listener".to_owned(), "eof".to_owned())],
+                "{}",
+                b.ledger()
+            );
+        });
+        s.spawn(|| {
+            let b = stops_at(
+                "kwheld",
+                json!({"modes": {"guard": {"t1-minio-1": "kingston-watcher-held:1"}},
+                       "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert!(b.logged("kingston-watcher-killed"), "the injection fired");
+            assert_eq!(
+                b.kingston_lost(),
+                [("t1-minio-1".to_owned(), "stale".to_owned())],
+                "{}",
+                b.ledger()
+            );
+            assert!(
+                b.p("stub/shared/client-killed").exists(),
+                "the stale stop killed the fsp01 client inside the window"
+            );
+        });
+        s.spawn(|| {
+            let b = stops_at(
+                "kwheldstart",
+                json!({"kingston_watcher": "held", "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert!(b.logged("kingston-watcher-killed"), "the injection fired");
+            let lost = b.kingston_lost();
+            assert_eq!(lost.len(), 1, "{lost:?}");
+            assert_eq!(
+                lost[0].0, "listener",
+                "the first run never counted: {lost:?}"
+            );
+            assert!(["end", "stale"].contains(&lost[0].1.as_str()), "{lost:?}");
+        });
+    });
+}
+
+/// HIGH-2 (C2): against step 2's `ss -ltnpH` baseline, the listener step's delta must be exactly MinIO's SF bind. A
+/// second MinIO listener on the SF address (an extra console) stops as `listener.extra`; one on a wildcard address,
+/// on any port, as `listener.wildcard`. The full session is the PRESERVE (wildcard sshd rows in the baseline).
+#[test]
+fn deny_listener_delta_extra_and_wildcard_rows() {
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("xconsole", "10.99.98.2:9001", "listener.extra"),
+        ("xwild4", "0.0.0.0:9001", "listener.wildcard"),
+        ("xwild6", "[::]:9001", "listener.wildcard"),
+    ];
+    std::thread::scope(|s| {
+        for (name, bind, want) in cases {
+            s.spawn(move || {
+                let b = stops_at(name, json!({"modes": {"extra_listener": bind}}), want);
+                assert!(
+                    b.stop_detail().contains(&format!("{bind} ")),
+                    "{name}: the injected row is the one named: {}",
+                    b.stop_detail()
+                );
+            });
+        }
+    });
+}
+
+/// P1 (C3): the step-2 checks stop the session before anything is staged, each at its own check, with the stub's
+/// injected reading named in the stop.
+#[test]
+fn deny_the_step_2_prechecks_stop_before_staging() {
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        // M4: T1 time grew 2 s between the two idle reads (1 s is the full session's PRESERVE)
+        ("t1grow", json!({"t1_growth": 2}), "pre.t1-time", "grew 2"),
+        // M4, fail closed: no T1 reading at all
+        (
+            "t1unread",
+            json!({"t2_broken": true}),
+            "pre.t1-time",
+            "no T1 time",
+        ),
+        // L6: fsp01 cannot route to a management address
+        (
+            "route",
+            json!({"modes": {"route_fail": ["10.99.1.2"]}}),
+            "pre.route:10.99.1.2",
+            "Network is unreachable",
+        ),
+        // the open-files floor, 1024 + 16 × 4 = 1088, on fsp01 and on the card
+        (
+            "hnofile",
+            json!({"host_nofile_hard": 1024}),
+            "pre.host-nofile",
+            "nofile_hard=1024",
+        ),
+        (
+            "cnofile",
+            json!({"card_nofile_hard": 1024}),
+            "pre.nofile",
+            "nofile_hard=1024",
+        ),
+        // the bf3-cpu-limit layer missing
+        (
+            "limit",
+            json!({"modes": {"limit_missing": true}}),
+            "pre.limit",
+            "limit_enabled=disabled",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want, fired) in cases {
+            s.spawn(move || {
+                let b = stops_at(name, opts, want);
+                assert!(
+                    b.stop_detail().contains(fired),
+                    "{name}: {}",
+                    b.stop_detail()
+                );
+                assert!(
+                    !b.resources().contains(&"card-scratch".to_owned()),
+                    "{name}: nothing staged"
+                );
+            });
+        }
+    });
+}
+
+/// P2: `nproc` 7 stops at `pre.nproc` before staging; the teardown's own 8-core check then reports the card as it is.
+#[test]
+fn deny_nproc_7_stops_before_staging() {
+    let b = Bed::new("nproc7", json!({"modes": {"nproc": 7}}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.nproc"), "{l}");
+    assert!(b.stop_detail().contains("nproc=7"), "the injection fired");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+    assert!(!b.resources().contains(&"card-scratch".to_owned()), "{l}");
+    assert_eq!(l["teardown_problems"], json!(["nproc"]), "{l}");
+    product_shapes(&b, false);
+}
+
+/// P2: a second pull-back in one tier stops the tier (NO DATA) and the session, for the XO.
+#[test]
+fn deny_a_second_pull_back_stops_the_tier_and_the_session() {
+    let b = stops_at(
+        "pulled2",
+        json!({"modes": {"guard": {"t1-minio-1": "pulled-back:1", "t1-minio-2": "pulled-back:1"}}}),
+        "tier.pulled-back-twice",
+    );
+    let l = b.ledger();
+    let t: Vec<_> = steps(&l, "tier.t1")
+        .iter()
+        .map(|s| s["decision"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t, ["pulled-back", "nodata"], "{l}");
+    assert!(b.stop_detail().contains("tell the XO"));
+    assert!(
+        !b.p("stub/shared/defs/t1-minio-3.json").exists(),
+        "no third try"
+    );
+}
+
+/// P2 (C4, C5): the driver SIGKILLed mid-tier (during the tier's first iperf3 run; the stub guard ignores its
+/// heartbeat, so the iperf3 server outlives the driver) leaves a ledger that `teardown` finishes: a new `run` before
+/// it is refused with no stub call; `teardown` kills the iperf3 server by its recorded PID and removes everything;
+/// a second `teardown` is an rc-0 no-op.
+#[test]
+fn deny_a_sigkilled_driver_is_torn_down_and_a_second_teardown_is_a_no_op() {
+    let b = Bed::new(
+        "sigkill",
+        json!({"modes": {"guard": {"t1-iperf": "deaf"}}, "config": {"iperf_seconds": 20}}),
+    );
+    let cfg = b.p("config.json");
+    let stub = b.p("stub");
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg(driver())
+        .args([
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--runner",
+            "local",
+            "--stub",
+            stub.to_str().unwrap(),
+        ])
+        .current_dir(&b.dir)
+        .env("MINIO_G1_TEST", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("HARNESS: the driver starts");
+    let t0 = std::time::Instant::now();
+    while !b.p("stub/shared/defs/t1-iperf.json").exists() {
+        assert!(
+            t0.elapsed().as_secs() < 120,
+            "HARNESS: the tier never started"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "HARNESS: the driver ended before the tier"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    child.kill().unwrap(); // SIGKILL: no finally, no signal handler
+    child.wait().unwrap();
+    let pids: Vec<String> = std::fs::read_dir(b.p("stub/shared/iperf-server-pids"))
+        .expect("HARNESS: the iperf3 server started")
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 1, "HARNESS: one iperf3 server: {pids:?}");
+    let server = PathBuf::from(format!("/proc/{}", pids[0]));
+    assert!(server.exists(), "HARNESS: the server outlived the driver");
+    assert_eq!(b.ledger()["teardown"], "pending");
+    // a new run before the teardown is refused, and calls nothing
+    let n = b.calls().len();
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("has no complete teardown"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(b.calls().len(), n, "the refused run called nothing");
+    // the teardown from the ledger
+    let o = b.teardown();
+    assert_eq!(o.status.code(), Some(0), "{}\n{}", text(&o), b.ledger());
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    let gone = |p: &Path| {
+        // a killed server is gone once its parent (the stub guard, or init) reaps it
+        !p.exists()
+            || std::fs::read_to_string(p.join("status"))
+                .map(|s| {
+                    s.lines()
+                        .any(|x| x.starts_with("State:") && x.contains('Z'))
+                })
+                .unwrap_or(true)
+    };
+    let t0 = std::time::Instant::now();
+    while !gone(&server) && t0.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        gone(&server),
+        "the iperf3 server was killed by its recorded PID"
+    );
+    assert!(!b.p("stub/card/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("stub/fsp01/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("mnt/minio").exists());
+    assert!(b.p("mnt/.nvmeof-write-test").exists());
+    assert!(!b.p("tmp/nv-stx-minio-g1-g1-test").exists());
+    assert!(!b.p(&format!("{STORE}/{OWN_PARAM}")).exists());
+    assert!(
+        b.p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
+            .exists()
+    );
+    // a second teardown is a no-op: rc 0, nothing called
+    let n = b.calls().len();
+    let o = b.teardown();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("already complete"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(b.calls().len(), n, "the second teardown called nothing");
+}
+
+/// P2: an `s3obj.py` missing beside `objcheck.py` when the object check starts makes it NO DATA (`objcheck.s3obj`);
+/// the full session's stage list is the PRESERVE.
+#[test]
+fn deny_a_missing_s3obj_makes_objcheck_nodata() {
+    let b = stops_at(
+        "nos3obj",
+        json!({"modes": {"guard": {"listener": "rm-s3obj:0"}}}),
+        "objcheck.s3obj",
+    );
+    assert!(b.logged("rm-s3obj"), "the injection fired");
+    assert!(
+        !b.p("stub/shared/defs/objcheck-1.json").exists(),
+        "no objcheck run started"
+    );
+}
+
+/// P2 (C4): the Kingston cut is its own `temp1_crit` (79 850) minus the margin. Margin 2 (q5): 77 849 counts,
+/// 77 850 stops; margin 5 (§9.4's figures): 73 850 counts, 74 850 stops. Each reading is in the raw series.
+#[test]
+fn the_kingston_cut_boundary() {
+    let cases: Vec<(&str, f64, u32, bool)> = vec![
+        ("k77849", 2.0, 77_849, false),
+        ("k77850", 2.0, 77_850, true),
+        ("k73850", 5.0, 73_850, false),
+        ("k74850", 5.0, 74_850, true),
+    ];
+    std::thread::scope(|s| {
+        for (name, margin, v, stops) in cases {
+            s.spawn(move || {
+                let opts = json!({"modes": {"guard": {"t1-minio-1": format!("kingston-hot:1:{v}")}},
+                                  "config": {"thermal_margin_c": margin, "tiers": long_window()}});
+                let b = if stops {
+                    let b = stops_at(name, opts, "guard.host-thermal-abort");
+                    assert!(
+                        b.stop_detail().contains(&format!("Kingston {v} ")),
+                        "{name}: {}",
+                        b.stop_detail()
+                    );
+                    b
+                } else {
+                    let b = Bed::new(name, opts);
+                    let o = b.run();
+                    assert_eq!(o.status.code(), Some(0), "{name}: {}", text(&o));
+                    assert!(steps(&b.ledger(), "stop").is_empty(), "{name}");
+                    product_shapes(&b, true);
+                    b
+                };
+                let cut = 79_850 - (margin * 1000.0) as i64;
+                assert_eq!(steps(&b.ledger(), "pre.kingston")[0]["cut_mc"], cut);
+                let series =
+                    read_json(&b.p(&format!("outbox/{SESSION}/raw/kingston-t1-minio-1.json")));
+                assert!(
+                    series.as_array().unwrap().iter().any(|x| x[1] == json!(v)),
+                    "{name}: the injected reading was read: {series}"
+                );
+            });
+        }
+    });
+}
+
+/// P2: a Kingston that is not watchable (no NVMe with the configured model; no plausible `temp1_crit`) is recorded as
+/// not watched, no watcher is spawned, and the session runs.
+#[test]
+fn preserve_an_unwatched_kingston_is_recorded_and_the_session_runs() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "kmodel",
+            json!({"kingston_model": "SAMSUNG OTHER"}),
+            "not watched: no NVMe with the configured model on fsp01",
+        ),
+        (
+            "kcrit",
+            json!({"kingston_crit": 65_261_850}),
+            "not watched: no readable plausible temp1_crit (refusal recorded)",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want) in cases {
+            s.spawn(move || {
+                let b = Bed::new(name, opts);
+                let o = b.run();
+                assert_eq!(o.status.code(), Some(0), "{name}: {}", text(&o));
+                let l = b.ledger();
+                assert_eq!(steps(&l, "pre.kingston")[0]["decision"], want, "{name}");
+                let tr =
+                    std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/transcript.jsonl")))
+                        .unwrap();
+                assert!(
+                    !tr.lines()
+                        .any(|x| x.contains("\"spawn\"") && x.contains("temp1_input")),
+                    "{name}: no Kingston loop"
+                );
+                assert!(
+                    tr.lines()
+                        .any(|x| x.contains("\"spawn\"") && x.contains("card-guard")),
+                    "HARNESS: {name}: the transcript records spawns"
+                );
+            });
+        }
+    });
+}
+
+/// P2: the end-of-teardown snapshot decides (DENY: still `dirty` ⇒ the teardown is incomplete), while the mid-session
+/// one at step 7 is recorded and never decides (the full session's PRESERVE).
+#[test]
+fn deny_an_end_snapshot_dirty_fails_the_teardown() {
+    let b = Bed::new("snapend", json!({"snapshot_dirty_end": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert!(steps(&l, "stop").is_empty(), "the session itself ran: {l}");
+    assert_eq!(l["teardown"], "incomplete");
+    assert_eq!(l["teardown_problems"], json!(["snapshot-dirty"]), "{l}");
+    let end = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/snapshot-end.json.raw")))
+        .unwrap();
+    assert!(end.contains("\"dirty\""), "the injection fired: {end}");
+}
+
+/// P2: `ci95` and `aa` (Addendum 1: five A/A pairs, t(4) = 2.776, ±2 %) on two hand-computed 10-window fixtures.
+/// Fixture A [1.002, 0.998, 1.000, 1.000, 1.001, 0.999, 0.999, 1.001, 1.000, 1.000]: mean 1.0; pair differences 0.004,
+/// 0, 0.002, -0.002, 0 (mean 0.0008, squared deviations 20.8e-6, variance 5.2e-6, sd 0.00228035), half-width
+/// 2.776 × 0.00228035 / √5 = 0.0028310; 0.0008 + 0.0028310 ≤ 0.02 ⇒ within. Its CI: squared deviations 12e-6 over 9,
+/// sd 0.00115470, t(9) = 2.262, half-width 0.00082597 ⇒ [0.99917403, 1.00082597]. Fixture B [1.01, 0.99, 1.00, 1.00,
+/// 1.02, 0.98, 0.99, 1.01, 1.00, 1.00]: differences 0.02, 0, 0.04, -0.02, 0 (mean 0.008, sd 0.0228035), half-width
+/// 0.028310; 0.036310 > 0.02 ⇒ not within. Nine windows are too few; one window has no CI.
+#[test]
+fn the_a_a_and_ci_on_a_hand_computed_fixture() {
+    let dir = driver().parent().unwrap().to_owned();
+    let code = format!(
+        "import json, sys\nsys.path.insert(0, {dir:?})\nimport minio_session as m\n\
+         a = [1.002, 0.998, 1.000, 1.000, 1.001, 0.999, 0.999, 1.001, 1.000, 1.000]\n\
+         b = [1.01, 0.99, 1.00, 1.00, 1.02, 0.98, 0.99, 1.01, 1.00, 1.00]\n\
+         print(json.dumps({{'ci': m.ci95(a), 'in': m.aa(a), 'out': m.aa(b), 'few': m.aa(a[:9]), \
+         'one': m.ci95([1.0])}}))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .output()
+        .expect("HARNESS: python3 runs");
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let near = |x: &Value, want: f64| (x.as_f64().unwrap() - want).abs() < 1e-6;
+    assert!(near(&v["ci"][0], 0.999_174_03), "{v}");
+    assert!(near(&v["ci"][1], 1.000_825_97), "{v}");
+    assert_eq!(v["in"]["pairs"], 5);
+    assert!(near(&v["in"]["mean_rel_diff"], 0.0008), "{v}");
+    assert!(near(&v["in"]["ci_half"], 0.002_831_0), "{v}");
+    assert_eq!(v["in"]["verdict"], "within ±2 %");
+    assert!(near(&v["out"]["mean_rel_diff"], 0.008), "{v}");
+    assert!(near(&v["out"]["ci_half"], 0.028_310), "{v}");
+    assert_eq!(v["out"]["verdict"], "not within ±2 %");
+    assert_eq!(v["few"]["verdict"], "too few windows for A/A");
+    assert!(v["one"].is_null(), "{v}");
+}
+
+/// C5: a local tmpfs directory of the session's name that already exists is refused (`local.tmp-exists`) before the
+/// ledger names it, so the teardown never removes what the session did not create; nothing else runs.
+#[test]
+fn deny_an_existing_local_tmp_is_refused_and_never_removed() {
+    let b = Bed::new("tmpx", json!({"local_tmp_exists": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("local.tmp-exists"), "{l}");
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert!(b.resources().is_empty(), "{l}");
+    assert!(
+        b.p("tmp/nv-stx-minio-g1-g1-test/sentinel").exists(),
+        "the existing directory is kept"
+    );
+    assert!(b.calls().is_empty(), "nothing ran: {:?}", b.calls());
+}
+
+/// C5: a MinIO run whose wrapper record says `test_mode` (MINIO_G1_TEST=1 on the card) never counts.
+#[test]
+fn deny_a_wrapper_record_in_test_mode() {
+    let b = stops_at(
+        "wtest",
+        json!({"modes": {"wrapper_test_mode": true}}),
+        "guard.wrapper-test-mode",
+    );
+    let w = read_json(&b.p(&format!("outbox/{SESSION}/raw/wrapper-listener.json.raw")));
+    assert_eq!(w["test_mode"], true, "the injection fired: {w}");
+}
+
+fn tier4(df: Value) -> Value {
+    json!([{"name": "t1", "op": "get", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+            "warmup_s": 0},
+           {"name": "t4", "op": "get", "sizes": [1048576], "concurrency": [4], "duration_from": df, "windows": 1,
+            "warmup_s": 0}])
+}
+
+/// N1 (C6): Tier 4's window is the time to read `set_bytes` at Tier 1's counted GET mean, rounded up (rehearsal: 1 s
+/// steps): the stub's 0.5 GB/s and 1.6 GB give 3.2 s ⇒ 4 s; its summary row is labelled a random read with no CI.
+#[test]
+fn preserve_tier_4_takes_its_duration_from_the_tier_1_get_mean() {
+    let b = Bed::new(
+        "tier4",
+        json!({"config": {"tiers": tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}))}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let d = &steps(&l, "tier.t4.duration")[0];
+    assert_eq!(d["seconds"], 4, "{d}");
+    assert_eq!(d["n"], 2, "{d}");
+    assert!((d["mean_GBps"].as_f64().unwrap() - 0.5).abs() < 0.01, "{d}");
+    let t4: Vec<_> = steps(&l, "window")
+        .into_iter()
+        .filter(|w| w["name"].as_str().unwrap().starts_with("t4-"))
+        .collect();
+    assert_eq!(t4.len(), 1);
+    assert_eq!(t4[0]["seconds"], 4, "{}", t4[0]);
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    let row = s["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tier"] == "t4")
+        .unwrap()
+        .clone();
+    assert!(row["ci95"].is_null(), "{row}");
+    assert!(
+        row["label"]
+            .as_str()
+            .unwrap()
+            .contains("not a single pass; no CI"),
+        "{row}"
+    );
+}
+
+/// N1 (C6): a `duration_from` must name an earlier `get` tier with one size and one concurrency, instead of
+/// `window_s`; anything else is refused at config, before an outbox exists.
+#[test]
+fn deny_a_tier_4_reference_that_is_not_an_earlier_single_get_tier() {
+    let mut both = tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}));
+    both[1]["window_s"] = json!(1);
+    let mut put = tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}));
+    put[0]["op"] = json!("put");
+    let mut multi = tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}));
+    multi[0]["concurrency"] = json!([4, 8]);
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("both", both, "exactly one of window_s and duration_from"),
+        (
+            "unknown",
+            tier4(json!({"tier": "t9", "set_bytes": 1_600_000_000_u64})),
+            "names no earlier tier",
+        ),
+        (
+            "put",
+            put,
+            "not a get tier with one size and one concurrency",
+        ),
+        (
+            "multi",
+            multi,
+            "not a get tier with one size and one concurrency",
+        ),
+        (
+            "zero",
+            tier4(json!({"tier": "t1", "set_bytes": 0})),
+            "duration_from is",
+        ),
+    ];
+    for (name, tiers, want) in cases {
+        let b = Bed::new(&format!("t4-{name}"), json!({"config": {"tiers": tiers}}));
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(want),
+            "{name}: {}",
+            text(&o)
+        );
+        assert!(b.calls().is_empty() && !b.p("outbox").exists(), "{name}");
+    }
+}
+
+/// N2 (C7): MinIO must still answer live and cluster after the tier's last window; it does not ⇒ `tier.t1.health`.
+#[test]
+fn deny_a_failed_health_after_the_last_window() {
+    let b = stops_at(
+        "hdown",
+        json!({"modes": {"health_down_after_glue": 2}}),
+        "tier.t1.health",
+    );
+    assert!(b.logged("health-down"), "the injection fired");
+    assert_eq!(
+        steps(&b.ledger(), "window").len(),
+        2,
+        "both windows ran first"
+    );
 }

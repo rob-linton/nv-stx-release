@@ -410,7 +410,8 @@ fn deny_usage_refusals_never_start_minio() {
     for (extra, why) in [
         (vec!["--listen", "0.0.0.0:19000"], "wildcard"),
         (vec!["--listen", "127.0.0.1:19000"], "loopback"),
-        (vec!["--listen", "8.8.8.8:19000"], "public"),
+        // RFC 5737 TEST-NET-1: a public (non-RFC 1918) address that is never a real host
+        (vec!["--listen", "192.0.2.10:19000"], "public"),
         (vec!["--iface", "oob_net0"], "oob"),
         (vec!["--iface", "tmfifo_net0"], "tmfifo"),
         (vec!["--iface", "lo"], "lo"),
