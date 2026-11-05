@@ -80,7 +80,7 @@ impl BedClock {
             trust_domain,
             clock = BED_CLOCK_SOURCE,
             half_width_ms = BED_HALF_WIDTH_MS,
-            "bed QualifiedNow producer: the host realtime clock, for the SigV4 skew check only"
+            "bed QualifiedNow producer: the host realtime clock, for the SigV4 skew check and head-time credential validity only (refuse-only); the host clock must be synced"
         );
         Ok(BedClock {
             node,
