@@ -510,7 +510,9 @@ pub fn sensor_matches(pattern: &str, key: &str) -> bool {
 /// watched (fail closed). A watched sensor needs a plausible critical threshold of its own; its cut is crit − margin,
 /// and its warning point is the exposed one when plausible and below the cut, else the cut (never derived from an
 /// implausible value). Errors name each refusal: a watched sensor without a threshold, a `covered-by` sensor whose
-/// cover is not watched, no sensor at all.
+/// cover is not watched, no sensor at all, and (SEAM-19 0.49, nv-stx's ruling (2)) an `exclude` rule on a sensor with
+/// a plausible crit of its own (`thermal-exclude-plausible-crit:<key>`) and a reading of a required class with a
+/// plausible crit that is neither watched nor covered by a watched sensor (`thermal-required-unwatched:<class>:<key>`).
 pub fn resolve_thermal(
     readings: &[ThermalReading],
     rules: &[ThermalRule],
@@ -571,7 +573,13 @@ pub fn resolve_thermal(
                     p.warn_source = Some(src.to_owned());
                 }
             },
-            ThermalAction::Exclude => {}
+            // SEAM-19 INV-DEP-68: (nv-stx's ruling (2), 0.49) `exclude` only for a sensor with no plausible crit of its
+            // own (nvme1 at 0 K), for every sensor, in a required class or not.
+            ThermalAction::Exclude => {
+                if rd.crit_mc.is_some_and(plausible_mc) {
+                    errors.push(format!("thermal-exclude-plausible-crit:{}", rd.key));
+                }
+            }
             ThermalAction::CoveredBy => {
                 p.covered_by = rule.and_then(|r| r.covered_by.clone());
             }
@@ -609,6 +617,35 @@ pub fn resolve_thermal(
     for q in required {
         if !watching(&q.sensor) {
             errors.push(format!("thermal-required-unwatched:{}", q.sensor));
+        }
+    }
+    // SEAM-19 INV-DEP-68: (nv-stx's ruling (2), 0.49) per match, not per class: every reading of a required class with
+    // a plausible crit of its own is watched with a cut, or covered by a pattern that watches one. With the exclude
+    // rule and the cover check above, every reading this refuses is already refused by one of them (an `exclude` by
+    // `thermal-exclude-plausible-crit`, an unwatched cover by `thermal-cover-missing`): defence in depth.
+    for p in &plan {
+        let Some(rd) = readings.iter().find(|r| r.key == p.key) else {
+            continue;
+        };
+        if !rd.crit_mc.is_some_and(plausible_mc) {
+            continue;
+        }
+        let ok = match p.action {
+            ThermalAction::Watch => p.cut_mc.is_some(),
+            ThermalAction::CoveredBy => p
+                .covered_by
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && watching(c)),
+            ThermalAction::Exclude => false,
+        };
+        if ok {
+            continue;
+        }
+        for q in required
+            .iter()
+            .filter(|q| sensor_matches(&q.sensor, &p.key))
+        {
+            errors.push(format!("thermal-required-unwatched:{}:{}", q.sensor, p.key));
         }
     }
     if errors.is_empty() {
@@ -2307,7 +2344,35 @@ mod tests {
             reason: "everything".into(),
         }];
         let e = resolve_thermal(&fsp01_readings(), &all_out, &[], 2.0).unwrap_err();
-        assert_eq!(e, vec!["thermal-no-watched-sensor".to_owned()], "DENY");
+        // SEAM-19 0.49 (nv-stx's ruling (2)): strengthened, never weakened. The exclude rule now also names every
+        // fsp01 sensor with a plausible crit of its own (both ASICs, both modules, the Composite, the 16 zones), in
+        // reading order, and none without one (nvme1 at 0 K, Sensor 1, the acpitz view); the empty watch set is still
+        // refused.
+        let mut want: Vec<String> = [
+            "mlx5:0000:03:00.0:asic",
+            "mlx5:0000:03:00.0:Module0",
+            "mlx5:0000:03:00.1:asic",
+            "mlx5:0000:03:00.1:Module1",
+            "nvme:nvme0:Composite",
+        ]
+        .iter()
+        .map(|k| format!("thermal-exclude-plausible-crit:{k}"))
+        .chain((0..16).map(|z| format!("thermal-exclude-plausible-crit:thermal_zone{z}")))
+        .collect();
+        want.push("thermal-no-watched-sensor".to_owned());
+        assert_eq!(
+            want.len(),
+            22,
+            "harness: 21 plausible-crit sensors and the class error"
+        );
+        assert_eq!(e, want, "DENY");
+        for k in [
+            "nvme:nvme1:Composite",
+            "nvme:nvme0:Sensor 1",
+            "acpitz:thermal_zone0:temp1",
+        ] {
+            assert!(!e.iter().any(|x| x.ends_with(k)), "{k}: {e:?}");
+        }
         let mut asic_by_zone = default_thermal_rules();
         asic_by_zone.insert(
             0,
@@ -2418,6 +2483,164 @@ mod tests {
         h.guard_device = Some("/dev/nvme1n1".into());
         assert!(thermal_definition_errors(&h).is_empty(), "PRESERVE: host");
         assert!(thermal_definition_errors(&def()).is_empty(), "PRESERVE");
+    }
+
+    /// SEAM-19 0.49 §3.27, INV-DEP-68 (nv-stx's ruling (2), 6 November 2026): every reading of a required class with a
+    /// plausible crit of its own is watched or covered by a watched sensor, and `exclude` is allowed only for a sensor
+    /// with no plausible crit. Every case asserts the exact refusals, so the exclude rule (c03) and the per-match rule
+    /// (c04) are each killed by the string their own check emits.
+    #[test]
+    fn ct_dep_86_every_plausible_match_of_a_required_class_is_watched() {
+        let req = default_thermal_required();
+        let rule = |sensor: &str, action, covered_by: Option<&str>| ThermalRule {
+            sensor: sensor.to_owned(),
+            action,
+            covered_by: covered_by.map(str::to_owned),
+            reason: "a test rule".to_owned(),
+        };
+        let with = |first: Vec<ThermalRule>| {
+            let mut r = first;
+            r.extend(default_thermal_rules());
+            r
+        };
+        let cover_missing = |key: &str, cover: &str| {
+            format!("thermal-cover-missing:{key} (covered by `{cover}`, which watches nothing)")
+        };
+        let s = |x: &str| x.to_owned();
+        // DENY: a module (crit 70 °C) excluded. The other module keeps the class watched, so only the exclude rule and
+        // the per-match rule refuse it.
+        let e = resolve_thermal(
+            &fsp01_readings(),
+            &with(vec![rule("mlx5:*:Module1", ThermalAction::Exclude, None)]),
+            &req,
+            2.0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            vec![
+                s("thermal-exclude-plausible-crit:mlx5:0000:03:00.1:Module1"),
+                s("thermal-required-unwatched:mlx5:*:Module*:mlx5:0000:03:00.1:Module1"),
+            ],
+            "DENY: a module excluded"
+        );
+        // DENY (kills c03 alone): the acpitz view given a crit of its own and excluded, before the default cover rule.
+        // acpitz is in no required class, so no per-match or class error can fire: only the exclude rule refuses it.
+        let mut r = fsp01_readings();
+        r.iter_mut()
+            .find(|x| x.key == "acpitz:thermal_zone0:temp1")
+            .unwrap()
+            .crit_mc = Some(115_000);
+        let e = resolve_thermal(
+            &r,
+            &with(vec![rule("acpitz:*", ThermalAction::Exclude, None)]),
+            &req,
+            2.0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            vec![s(
+                "thermal-exclude-plausible-crit:acpitz:thermal_zone0:temp1"
+            )],
+            "DENY: a non-required sensor with a crit excluded"
+        );
+        // DENY: the second ASIC covered by its module, which is itself only covered (by the zones), so not watched.
+        let e = resolve_thermal(
+            &fsp01_readings(),
+            &with(vec![
+                rule(
+                    "mlx5:0000:03:00.1:asic",
+                    ThermalAction::CoveredBy,
+                    Some("mlx5:0000:03:00.1:Module*"),
+                ),
+                rule(
+                    "mlx5:0000:03:00.1:Module1",
+                    ThermalAction::CoveredBy,
+                    Some("thermal_zone*"),
+                ),
+            ]),
+            &req,
+            2.0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            vec![
+                cover_missing("mlx5:0000:03:00.1:asic", "mlx5:0000:03:00.1:Module*"),
+                s("thermal-required-unwatched:mlx5:*:asic:mlx5:0000:03:00.1:asic"),
+            ],
+            "DENY: a cover that is not watched"
+        );
+        // DENY: a zone (critical trip 115 °C) covered by a pattern that matches nothing.
+        let e = resolve_thermal(
+            &fsp01_readings(),
+            &with(vec![rule(
+                "thermal_zone3",
+                ThermalAction::CoveredBy,
+                Some("k10temp:*"),
+            )]),
+            &req,
+            2.0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            vec![
+                cover_missing("thermal_zone3", "k10temp:*"),
+                s("thermal-required-unwatched:thermal_zone*:thermal_zone3"),
+            ],
+            "DENY: a cover that watches nothing"
+        );
+        // DENY (kills c04): the second ASIC excluded while the first is watched. The old per-class rule passes this
+        // (the class has a watched sensor); the exclude rule alone also refuses it, so c04 is killed by the second
+        // string, never by `is_err()`.
+        let e = resolve_thermal(
+            &fsp01_readings(),
+            &with(vec![rule(
+                "mlx5:0000:03:00.1:asic",
+                ThermalAction::Exclude,
+                None,
+            )]),
+            &req,
+            2.0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            vec![
+                s("thermal-exclude-plausible-crit:mlx5:0000:03:00.1:asic"),
+                s("thermal-required-unwatched:mlx5:*:asic:mlx5:0000:03:00.1:asic"),
+            ],
+            "DENY: the second ASIC excluded"
+        );
+        // PRESERVE: the default fsp01 rules resolve, nvme1 (crit 0 K, not plausible) excluded.
+        let plan = resolve_thermal(&fsp01_readings(), &default_thermal_rules(), &req, 2.0)
+            .expect("PRESERVE: the fsp01 card");
+        assert_eq!(
+            plan.iter()
+                .find(|p| p.key == "nvme:nvme1:Composite")
+                .map(|p| p.action),
+            Some(ThermalAction::Exclude)
+        );
+        // PRESERVE: sensors with no plausible crit of their own may be excluded (the acpitz view and Sensor 1, which
+        // has only the sentinel max).
+        for (pat, key) in [
+            ("acpitz:*", "acpitz:thermal_zone0:temp1"),
+            ("nvme:nvme0:Sensor 1", "nvme:nvme0:Sensor 1"),
+        ] {
+            let plan = resolve_thermal(
+                &fsp01_readings(),
+                &with(vec![rule(pat, ThermalAction::Exclude, None)]),
+                &req,
+                2.0,
+            )
+            .unwrap_or_else(|e| panic!("PRESERVE: {key} excluded: {e:?}"));
+            assert_eq!(
+                plan.iter().find(|p| p.key == key).map(|p| p.action),
+                Some(ThermalAction::Exclude)
+            );
+        }
     }
 
     /// #703 LOW-6: a crit lowered mid-run moves the cut by the same margin; a raised or implausible one never loosens

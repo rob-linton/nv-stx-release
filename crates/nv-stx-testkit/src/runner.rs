@@ -1870,6 +1870,11 @@ pub fn wait_bit1(t: &mut dyn Transport, clock: &dyn Clock, policy: &Bit1WaitPoli
 /// waits read-only for the bit to clear ([`wait_bit1`], bounded by `policy`), then runs that item once more and goes
 /// on; if the bit does not clear within the bound, or the retry ends on it again, the set stops as for any other
 /// reason. Every other stop reason stops the set at once, unchanged.
+///
+/// nv-stx's ruling (1) as SEAM-19 owner, 6 November 2026 (SEAM-19 0.49 §3.27): the wait and the retry happen only
+/// when every required guard source of that run's result reads `ok` ([`sources_not_ok`], the `guard-sources`
+/// acceptance). The bit-1 trigger leaves `nvme-smart-log` `ok`, so a run with any required source not `ok`
+/// (`stale-after-loop`, `unreadable`, absent) stops the set at once, with no wait and no retry, for both bit-1 ends.
 pub fn run_set(
     plans: &[RunPlan],
     t: &mut dyn Transport,
@@ -1886,7 +1891,20 @@ pub fn run_set(
         let mut stop = stop_reason(&x, &r);
         let mut bit1_waits = Vec::new();
         let mut retried = false;
-        if bit1_end(&x) {
+        // SEAM-19 INV-DEP-68: (ruling (1), 0.49) a bit-1 end on a run whose required guard sources are not all `ok`
+        // ran without some guard rule; it is never waited on or retried, and the set stops.
+        let not_ok = x
+            .guard
+            .as_ref()
+            .map(|g| sources_not_ok(&plan.guard, &g.sources))
+            .unwrap_or_default();
+        if bit1_end(&x) && !not_ok.is_empty() {
+            stop = Some(format!(
+                "{} (no bit-1 retry: required guard source(s) not ok: {})",
+                stop.unwrap_or_default(),
+                not_ok.join(", ")
+            ));
+        } else if bit1_end(&x) {
             let w = wait_bit1(t, clock, policy);
             let cleared = w.cleared;
             let waited = w.ended_s - w.started_s;
@@ -1960,6 +1978,22 @@ pub fn guard_sources_probe(
     def: &RunDefinition,
     sources: &std::collections::BTreeMap<String, String>,
 ) -> ProbeRecord {
+    let missing = sources_not_ok(def, sources);
+    probe(
+        "guard-sources",
+        missing.is_empty(),
+        format!("required guard source(s) not ok: {}", missing.join(", ")),
+    )
+}
+
+/// The required guard sources of the definition's profile that do not read `ok`, each as `<source>=<value>` (`absent`
+/// when the result has none). A `host` definition with `smart_log_not_exposed_ok` also accepts
+/// [`SMART_LOG_NOT_EXPOSED`] for `nvme-smart-log`. Empty when every required source is accepted. Shared by the
+/// `guard-sources` probe and [`run_set`]'s bit-1 retry block (ruling (1), SEAM-19 0.49).
+pub fn sources_not_ok(
+    def: &RunDefinition,
+    sources: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
     let accepts = |s: &str, v: Option<&str>| {
         v == Some("ok")
             || (def.guard_profile == GuardProfile::Host
@@ -1967,15 +2001,31 @@ pub fn guard_sources_probe(
                 && s == "nvme-smart-log"
                 && v == Some(SMART_LOG_NOT_EXPOSED))
     };
-    let missing: Vec<String> = required_guard_sources(def.guard_profile)
+    required_guard_sources(def.guard_profile)
         .iter()
         .filter(|s| !accepts(s, sources.get(**s).map(String::as_str)))
         .map(|s| format!("{s}={}", sources.get(*s).map_or("absent", String::as_str)))
+        .collect()
+}
+
+/// The `units_stopped` values that count as confirmed stopped (nv-stx's L1, SEAM-19 0.49 §3.27): the stop command
+/// succeeded, or a `systemctl show` read after it found the unit not loaded or inactive. Written here independently of
+/// card-guard's own end turn, so a guard that still reported `Completed` with an unconfirmed stop is never a `Pass`.
+pub const UNIT_STOP_CONFIRMED: [&str; 3] = ["stopped", "stopped:not-loaded", "stopped:inactive"];
+
+/// The `guard-units-stopped` probe: healthy only when every stop unit in the guard's result is confirmed stopped
+/// ([`UNIT_STOP_CONFIRMED`]); an empty map (no stop units) is healthy.
+// SEAM-19 INV-DEP-68: (L1, 0.49) an unconfirmed stop unit leaves load the run created; the run is NoData, never Pass.
+pub fn units_stopped_probe(units: &std::collections::BTreeMap<String, String>) -> ProbeRecord {
+    let bad: Vec<String> = units
+        .iter()
+        .filter(|(_, v)| !UNIT_STOP_CONFIRMED.contains(&v.as_str()))
+        .map(|(u, v)| format!("{u}={v}"))
         .collect();
     probe(
-        "guard-sources",
-        missing.is_empty(),
-        format!("required guard source(s) not ok: {}", missing.join(", ")),
+        "guard-units-stopped",
+        bad.is_empty(),
+        format!("stop unit(s) not confirmed stopped: {}", bad.join(", ")),
     )
 }
 
@@ -2069,6 +2119,7 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         // that source's rules, so it is never a Pass; NoData at best.
         if let Some(g) = &x.guard {
             post.push(guard_sources_probe(&plan.guard, &g.sources));
+            post.push(units_stopped_probe(&g.units_stopped));
         }
     }
     let mut harness_failure = None;
@@ -3979,6 +4030,129 @@ mod tests {
         let f = fake(end);
         f.bit1.lock().unwrap().extend(samples.iter().copied());
         f
+    }
+
+    /// [`bit1_fake`] whose guard result carries `sources` (a JSON object) instead of [`SOURCES_OK`].
+    fn bit1_fake_src(end: &str, samples: &[u64], sources: &str) -> Fake {
+        let mut f = bit1_fake(end, samples);
+        f.guard_lines = vec![
+            "card-guard: starting".into(),
+            guard_line(end, &[]).replace(SOURCES_OK, sources),
+        ];
+        f
+    }
+
+    /// SEAM-19 0.49 §3.27 (nv-stx's ruling (1), 6 November 2026): a bit-1 end whose result has a required guard source
+    /// that is not `ok` is never waited on or retried, and the set stops naming it; the next plan never runs. Both bit-1
+    /// ends. PRESERVE: `d34_a_bit1_pull_back_waits_for_clear_retries_once_and_goes_on` (its fakes carry
+    /// [`SOURCES_OK`]).
+    #[test]
+    fn d34_no_bit1_retry_when_a_required_source_is_not_ok() {
+        let with = |k: &str, v: &str| {
+            SOURCES_OK.replace(&format!(r#""{k}":"ok""#), &format!(r#""{k}":"{v}""#))
+        };
+        for (end, src, named) in [
+            (
+                BIT1_PULLED,
+                with("temperatures", "stale-after-loop"),
+                "temperatures=stale-after-loop",
+            ),
+            (
+                BIT1_PULLED,
+                with("devlink", "unreadable"),
+                "devlink=unreadable",
+            ),
+            (
+                BIT1_REFUSED,
+                with("units", "unreadable"),
+                "units=unreadable",
+            ),
+        ] {
+            assert_ne!(src, SOURCES_OK, "harness: the source was replaced");
+            // Bit 1 would read clear at once, so only the block can stop the retry.
+            let (r, seen, t) = run_bit1(
+                2,
+                vec![bit1_fake_src(end, &[0], &src), fake(DONE), fake(DONE)],
+            );
+            assert_eq!(
+                seen,
+                vec![("set-run-0".to_owned(), 1)],
+                "DENY {named}: {r:?}"
+            );
+            assert_eq!(r.len(), 1, "{r:?}");
+            assert!(
+                r[0].bit1_waits.is_empty() && !r[0].retried,
+                "DENY {named}: no wait, no retry: {r:?}"
+            );
+            let why = r[0].stop.clone().unwrap_or_default();
+            assert!(
+                why.contains("(no bit-1 retry: required guard source(s) not ok: ")
+                    && why.contains(named),
+                "{why}"
+            );
+            assert!(
+                t.fakes[1].log.lock().unwrap().is_empty(),
+                "DENY {named}: nothing more was sent"
+            );
+            assert_eq!(
+                t.fakes[0].bit1.lock().unwrap().len(),
+                1,
+                "DENY {named}: no bit-1 sample was read"
+            );
+        }
+    }
+
+    /// SEAM-19 0.49 §3.27 (nv-stx's L1): a `Completed` guard result whose stop unit was not confirmed stopped is never a
+    /// Pass, whatever card-guard's own end says (an older binary, a regression): NoData through `guard-units-stopped`.
+    /// PRESERVE: a confirmed stop (`stopped`, and the two confirmation-read values) passes.
+    #[test]
+    fn a_completed_run_with_an_unconfirmed_unit_stop_is_never_a_pass() {
+        let run = |units: &str| {
+            let mut f = fake(DONE);
+            f.guard_lines = vec![
+                "card-guard: starting".into(),
+                guard_line(DONE, &[]).replace(
+                    r#""units_stopped":{}"#,
+                    &format!(r#""units_stopped":{units}"#),
+                ),
+            ];
+            assert!(
+                f.guard_lines[1].contains(units),
+                "harness: {:?}",
+                f.guard_lines
+            );
+            let x = execute(&plan(), &mut f, &FixedClock, &|_| {
+                Ok(b"\x7fELF-binary".to_vec())
+            });
+            assert_eq!(
+                x.guard.as_ref().map(|g| g.units_stopped.len()),
+                Some(1),
+                "harness: the guard result parsed"
+            );
+            assemble(&plan(), &x)
+        };
+        for bad in [
+            "timeout",
+            "failed:exit status: 1",
+            "not-run",
+            "stopped:maybe",
+        ] {
+            let r = run(&format!(r#"{{"u":"{bad}"}}"#));
+            assert_eq!(r.outcome, Outcome::NoData, "DENY {bad}: {r:?}");
+            let p = r
+                .health_post
+                .iter()
+                .find(|p| p.name == "guard-units-stopped")
+                .unwrap_or_else(|| panic!("the probe: {r:?}"));
+            assert!(
+                matches!(&p.result, ProbeResult::Unhealthy { reason } if reason.contains(&format!("u={bad}"))),
+                "{p:?}"
+            );
+        }
+        for ok in UNIT_STOP_CONFIRMED {
+            let r = run(&format!(r#"{{"u":"{ok}"}}"#));
+            assert_eq!(r.outcome, Outcome::Pass, "PRESERVE {ok}: {r:?}");
+        }
     }
 
     const BIT1_PULLED: &str = r#"{"kind":"PulledBack","trigger":"nvme-critical-warning-over-temperature","source":"nvme-smart-log"}"#;

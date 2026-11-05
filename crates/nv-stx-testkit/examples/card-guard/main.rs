@@ -56,6 +56,8 @@ struct Env {
     thermal_state: PathBuf,
     /// Holds the reader's first sweep back: zero except in a test.
     reader_first_delay: Duration,
+    /// The post-loop bound on each stop unit's `systemctl stop`: [`POST_UNIT_STOP`] except in a test.
+    unit_stop_limit: Duration,
 }
 
 /// The D40 re-entry marker's file name in [`Env::thermal_state`].
@@ -68,14 +70,14 @@ const THERMAL_PROBE: &str = "write-probe";
 fn ip_readings(env: &Env, units: &[String]) -> Vec<guard::IpSample> {
     units
         .iter()
-        .map(
-            |u| match capture(&env.systemctl_ip, std::slice::from_ref(u)) {
+        .map(|u| {
+            match capture_bounded(&env.systemctl_ip, std::slice::from_ref(u), IP_CAPTURE_LIMIT) {
                 Some(out) => guard::parse_ip_sample(&out),
                 None => guard::IpSample::Unavailable {
                     reason: "unreadable:systemctl".into(),
                 },
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -160,6 +162,7 @@ impl Env {
                     .join(".local/state/nv-stx-card-guard"),
             },
             reader_first_delay: Duration::ZERO,
+            unit_stop_limit: POST_UNIT_STOP,
         }
     }
 }
@@ -193,18 +196,104 @@ fn spawn_piped(cmd: &[String]) -> Option<Child> {
         .ok()
 }
 
-fn capture(cmd: &[String], extra: &[String]) -> Option<String> {
+/// The bound on one guard capture (`devlink`, `systemctl show`; nv-stx's L2 on #703, SEAM-19 0.49: "Kill it after about
+/// 2 s"). A capture still running at the bound is killed and counts as unreadable.
+const CAPTURE_LIMIT: Duration = Duration::from_secs(2);
+/// The bound on one IP accounting reading (`systemctl show -p IP…`, SEAM-19 INV-DEP-67): a measurement, not a guard
+/// source, so it is not held to the 2 s source rule, only kept from outliving card-guard.
+const IP_CAPTURE_LIMIT: Duration = Duration::from_secs(10);
+
+/// The in-flight capture of a [`CaptureReader`]: `(stopped, pgid)`. A capture is spawned only under this lock and only
+/// while `stopped` is unset, and its pgid is cleared under it once the child is reaped, so the reader's `Drop` (which
+/// sets `stopped` and kills the recorded group under the same lock) never signals a reaped, possibly reused, pgid
+/// (#703 follow-up plan R2).
+type Inflight = Arc<Mutex<(bool, Option<i32>)>>;
+
+/// [`capture_in`] with no reader slot.
+fn capture_bounded(cmd: &[String], extra: &[String], limit: Duration) -> Option<String> {
+    capture_in(cmd, extra, limit, None)
+}
+
+/// Runs `cmd extra…` in its own process group with stdout read on a helper thread, and returns its stdout when it
+/// exits 0 within `limit`. At the bound the whole group is killed (SIGKILL) and the child reaped: `None`, as for a
+/// failed or unreadable capture (SEAM-19 0.49, L2). With `slot`, the spawn and every reap run under its lock.
+fn capture_in(
+    cmd: &[String],
+    extra: &[String],
+    limit: Duration,
+    slot: Option<&Inflight>,
+) -> Option<String> {
     let (prog, args) = cmd.split_first()?;
-    let out = Command::new(prog)
-        .args(args)
+    let mut c = Command::new(prog);
+    c.args(args)
         .args(extra)
+        .process_group(0)
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = match slot {
+        Some(s) => {
+            let mut g = s.lock().ok()?;
+            if g.0 {
+                return None;
+            }
+            let child = c.spawn().ok()?;
+            g.1 = i32::try_from(child.id()).ok();
+            child
+        }
+        None => c.spawn().ok()?,
+    };
+    let pgid = Pid::from_child(&child);
+    let out = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut o) = out {
+            let _ = std::io::Read::read_to_end(&mut o, &mut buf);
+        }
+        buf
+    });
+    // One reap, under the slot's lock when there is one (R2): `try_wait` that clears the slot when the child is gone.
+    let mut reap = |child: &mut Child, kill: bool| -> Option<std::process::ExitStatus> {
+        let mut g = slot.and_then(|s| s.lock().ok());
+        if kill {
+            // SEAM-19 INV-DEP-68: (L2, 0.49) the bound: the whole group, so no `devlink` child outlives it.
+            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        }
+        let st = if kill {
+            child.wait().ok()
+        } else {
+            child.try_wait().ok().flatten()
+        };
+        if (kill || st.is_some())
+            && let Some(g) = g.as_mut()
+        {
+            g.1 = None;
+        }
+        st
+    };
+    let t = Instant::now();
+    let status = loop {
+        if let Some(st) = reap(&mut child, false) {
+            break st;
+        }
+        if t.elapsed() >= limit {
+            let _ = reap(&mut child, true);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // The output, within what is left of the bound (a pipe held open past the leader's exit is unreadable, and the
+    // helper thread is left behind).
+    while !reader.is_finished() {
+        if t.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let buf = reader.join().ok()?;
+    status
         .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Kernel-log reader: one event per line, `KlogEnded` when journalctl exits.
@@ -357,7 +446,8 @@ struct ThermalReader {
     max_sweep_us: Arc<AtomicU64>,
     /// Per sensor, when the latest good read that ended a stretch of more than 2 s without one was published (#703
     /// round-6 SEC LOW-1). The reader sees every sweep, so a stretch that ended while the main thread was not looking
-    /// (the SIGKILL wait, the IP readings) is still seen; the main thread's own view would also count its own pauses.
+    /// (inside one slow loop pass, the SIGKILL wait, the IP readings) is still seen; the main thread's own view would
+    /// also count its own pauses. Since SEAM-19 0.49 (L4) every stretch recorded since the reader's start counts.
     /// The stretch is measured as the main thread's rule sees it (round-7 GAPS F1): from the previous good read's start
     /// to the publication of the next one, so a read that starts in time but completes late, or a sweep published
     /// late, counts too.
@@ -373,10 +463,14 @@ struct ThermalReader {
 /// longer), stamps the capture with the start of its read and publishes it only when it succeeded. The loop sets the
 /// source's freshness to that stamp, so a capture outstanding, never returning or completing late ages its source
 /// until `source-stale` (2 s): with one cycle a second, a capture over about 1 s fails closed. Never joined.
+///
+/// SEAM-19 0.49 (nv-stx's L2): each capture is bounded at [`CAPTURE_LIMIT`] (its group killed and reaped there), and
+/// dropping the reader kills the capture in flight, so a hung `devlink` never outlives its bound or card-guard.
 struct CaptureReader {
     latest: Arc<Mutex<Option<(String, f64)>>>,
     stop: Arc<AtomicBool>,
     max_us: Arc<AtomicU64>,
+    inflight: Inflight,
 }
 
 impl CaptureReader {
@@ -384,12 +478,18 @@ impl CaptureReader {
         let latest = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let max_us = Arc::new(AtomicU64::new(0));
-        let (l, s, m) = (latest.clone(), stop.clone(), max_us.clone());
+        let inflight: Inflight = Arc::new(Mutex::new((false, None)));
+        let (l, s, m, inf) = (
+            latest.clone(),
+            stop.clone(),
+            max_us.clone(),
+            inflight.clone(),
+        );
         std::thread::spawn(move || {
             while !s.load(Ordering::SeqCst) {
                 let began = Instant::now();
                 let at = t0.elapsed().as_secs_f64();
-                let out = capture(&cmd, &extra);
+                let out = capture_in(&cmd, &extra, CAPTURE_LIMIT, Some(&inf));
                 let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
                 if let Some(o) = out {
                     m.fetch_max(took, Ordering::SeqCst);
@@ -404,6 +504,7 @@ impl CaptureReader {
             latest,
             stop,
             max_us,
+            inflight,
         }
     }
 
@@ -426,6 +527,15 @@ impl CaptureReader {
 impl Drop for CaptureReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // SEAM-19 INV-DEP-68: (L2, 0.49) no capture child outlives the loop that dropped its reader. Under the slot's
+        // lock: no new capture spawns after this, and a recorded pgid is never one already reaped (R2); the reader's
+        // thread still reaps the killed child, so no zombie keeps it.
+        if let Ok(mut g) = self.inflight.lock() {
+            g.0 = true;
+            if let Some(pgid) = g.1.and_then(Pid::from_raw) {
+                let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+            }
+        }
     }
 }
 
@@ -482,8 +592,9 @@ impl ThermalReader {
         }
     }
 
-    /// Whether one of `keys` came back after more than 2 s without a good read, with the good read starting after
-    /// `since` (seconds from `t0`). An unreadable record counts as yes (fail closed).
+    /// Whether one of `keys` came back after more than 2 s without a good read, with the good read published after
+    /// `since` (seconds from `t0`; the run passes the reader's start, SEAM-19 0.49 L4). An unreadable record counts as
+    /// yes (fail closed).
     fn recovered_after<'a>(&self, mut keys: impl Iterator<Item = &'a String>, since: f64) -> bool {
         match self.recovered.lock() {
             Ok(g) => keys.any(|k| g.get(k).is_some_and(|at| *at > since)),
@@ -554,7 +665,8 @@ fn thermal_stats(
 /// Runs `cmd unit` with a bound (#703 SEC MED-1: the dead man's stop units must not hang it in turn): `stopped`,
 /// `failed:<status>`, `timeout` (the command killed) or `not-run`.
 /// `watch` runs at every poll (the post-loop phase keeps judging the temperatures while a unit stops). A `timeout` kills
-/// only the stop command (`sudo`), so it means "not confirmed stopped".
+/// only the stop command (`sudo`), so it means "not confirmed stopped": after the loop, [`confirm_stopped`] reads the
+/// unit, and a `Completed` end with a unit still unconfirmed becomes `unit-stop-unconfirmed` (SEAM-19 0.49, L1).
 fn run_unit_cmd(cmd: &[String], unit: &str, limit: Duration, watch: &mut dyn FnMut()) -> String {
     let Some((p, a)) = cmd.split_first() else {
         return "not-run".to_owned();
@@ -584,6 +696,37 @@ fn run_unit_cmd(cmd: &[String], unit: &str, limit: Duration, watch: &mut dyn FnM
                 return "timeout".to_owned();
             }
         }
+    }
+}
+
+/// The end trigger of a `Completed` run with a stop unit not confirmed stopped (source `units`; SEAM-19 0.49, L1).
+const UNIT_STOP_UNCONFIRMED: &str = "unit-stop-unconfirmed";
+
+/// Confirms a stop unit whose `systemctl stop` did not report `stopped` (SEAM-19 0.49, nv-stx's L1, "not confirmed
+/// stopped"): one unprivileged `systemctl show -p LoadState,ActiveState <unit>`, bounded at [`CAPTURE_LIMIT`].
+/// `LoadState=not-found` is `stopped:not-loaded` (a transient unit already collected: `systemctl stop` then exits 5),
+/// `ActiveState=inactive` or `failed` is `stopped:inactive`. Anything else, or an unreadable show, keeps `value`.
+fn confirm_stopped(env: &Env, unit: &str, value: String) -> String {
+    if value == "stopped" {
+        return value;
+    }
+    let extra = [
+        "-p".to_owned(),
+        "LoadState,ActiveState".to_owned(),
+        unit.to_owned(),
+    ];
+    let Some(out) = capture_bounded(&env.systemctl_show, &extra, CAPTURE_LIMIT) else {
+        return value;
+    };
+    let prop = |k: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    match (prop("LoadState"), prop("ActiveState")) {
+        (Some("not-found"), _) => "stopped:not-loaded".to_owned(),
+        (_, Some("inactive" | "failed")) => "stopped:inactive".to_owned(),
+        _ => value,
     }
 }
 
@@ -928,7 +1071,10 @@ fn run_with(
     // SEAM-19 INV-DEP-59: devlink and the mlx5 fw_fatal abort are card rules; the host profile records no devlink
     // source at all (never an `ok` it did not read).
     let fw0 = if def.guard_profile == GuardProfile::Card {
-        let fw0 = capture(&env.devlink, &[]).and_then(|j| sys::devlink_fw_fatal(&j));
+        // SEAM-19 INV-DEP-68: (L2, R5, 0.49) bounded at 2 s like the loop's captures: a slower start records
+        // `unreadable`, so the run can never be a Pass (fail closed).
+        let fw0 = capture_bounded(&env.devlink, &[], CAPTURE_LIMIT)
+            .and_then(|j| sys::devlink_fw_fatal(&j));
         src.insert(
             "devlink".into(),
             if fw0.is_some() {
@@ -941,7 +1087,7 @@ fn run_with(
     } else {
         None
     };
-    let units0 = capture(&env.systemctl_show, &def.platform_units)
+    let units0 = capture_bounded(&env.systemctl_show, &def.platform_units, CAPTURE_LIMIT)
         .and_then(|o| sys::unit_states(&o, &def.platform_units));
     src.insert(
         "units".into(),
@@ -1525,10 +1671,8 @@ fn run_with(
         }
     };
     let duration = w0.elapsed().as_secs_f64();
-    // The loop's end on the reader's clock: a sensor that comes back after this from more than 2 s without a good read
-    // was blind in the post-loop phase (#703 round-6 SEC LOW-1).
-    let loop_end_t = now();
     // The captures are the loop's: none runs during the grace or the unit stops. Each kind's longest is recorded.
+    // Dropping the readers kills a capture still in flight (SEAM-19 0.49, L2).
     for (k, cr) in [("devlink", &dev_reader), ("units", &unit_reader)] {
         if let Some(s) = cr.as_ref().and_then(CaptureReader::max_s) {
             result.capture_max_s.insert(k.into(), s);
@@ -1653,7 +1797,10 @@ fn run_with(
             post_stale |= good_at.values().any(|g| guard::stale(*g, tnow));
         };
         for u in &def.stop_units {
-            let ok = run_unit_cmd(&env.systemctl_stop, u, POST_UNIT_STOP, &mut judge);
+            let ok = run_unit_cmd(&env.systemctl_stop, u, env.unit_stop_limit, &mut judge);
+            // SEAM-19 INV-DEP-68: (L1, 0.49) a stop not reported `stopped` is read once; only a unit found not loaded
+            // or inactive counts as confirmed stopped.
+            let ok = confirm_stopped(env, u, ok);
             // Once more after the stop returned (it may return before the first poll).
             judge();
             result.units_stopped.insert(u.clone(), ok);
@@ -1662,9 +1809,28 @@ fn run_with(
         // judge nothing themselves (#703 round-6 SEC LOW-1).
         judge();
     }
-    // A blind stretch that ended before the main thread looked again (in the SIGKILL wait or the IP readings): the
-    // reader saw it.
-    post_stale |= reader.recovered_after(good_at.keys(), loop_end_t);
+    // SEAM-19 INV-DEP-68: (L1, 0.49) a stop unit not confirmed stopped leaves load the run created, so a `Completed` end
+    // never counts. After the stops, before the post-loop stale turn (which then keeps its trace only); a late trip
+    // below still wins, and an end that already never counts keeps its cause.
+    if matches!(end, EndReason::Completed { .. })
+        && result.units_stopped.values().any(|v| {
+            !matches!(
+                v.as_str(),
+                "stopped" | "stopped:not-loaded" | "stopped:inactive"
+            )
+        })
+    {
+        end = EndReason::Aborted {
+            trigger: UNIT_STOP_UNCONFIRMED.into(),
+            source: "units".into(),
+        };
+    }
+    // SEAM-19 INV-DEP-68: (L4, 0.49) every blind stretch the reader recorded during the run counts, from the reader's
+    // start: one inside a single slow loop pass, which the loop never judged, as well as one in the SIGKILL wait or
+    // the IP readings. A stretch the loop saw has already ended the run, and only `Completed` is turned below. The
+    // reader judges at each publication and the loop at its pass, so a stretch of a little over 2 s can also fall
+    // between two passes of a healthy loop; counting it errs towards failing closed (plan R3).
+    post_stale |= reader.recovered_after(good_at.keys(), reader_started);
     // Recorded for every end (round-6 GAPS A2), not only the `Completed` end it turns below. It is a trace: the
     // runner's guard-sources probe runs only on a completed workload, and that end is already turned into an abort.
     if post_stale {
@@ -1879,7 +2045,7 @@ fn probes(def: &RunDefinition, env: &Env) -> Vec<ProbeRecord> {
             "meminfo or PSI unreadable".into(),
         ),
     }
-    let units = capture(&env.systemctl_show, &def.platform_units)
+    let units = capture_bounded(&env.systemctl_show, &def.platform_units, CAPTURE_LIMIT)
         .and_then(|o| sys::unit_states(&o, &def.platform_units));
     add(
         "platform-units",
@@ -2200,6 +2366,7 @@ mod tests {
                 lock_memory: false,
                 thermal_state: self.dir.join("state/nv-stx-card-guard"),
                 reader_first_delay: Duration::ZERO,
+                unit_stop_limit: POST_UNIT_STOP,
             }
         }
     }
@@ -4584,5 +4751,473 @@ mod tests {
             r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
             Some("stopped")
         );
+    }
+
+    // ---- SEAM-19 0.49: nv-stx's rulings (1) and (2), L1, L2 and L4 on #703, and #703's two owed tests ----
+
+    /// SEAM-19 0.49 (nv-stx's ruling (2): "Apply the same check at thermal-clear"): with a marker pending, a definition
+    /// that excludes a module with a plausible crit (70 °C) refuses to clear and keeps the marker, naming both the
+    /// exclude refusal and the per-match one. PRESERVE: the default definition clears (as in
+    /// `ct_dep_86_thermal_clear_waits_out_the_reentry`).
+    #[test]
+    fn ct_dep_86_thermal_clear_applies_the_required_class_check() {
+        let fx = Fx::new("d40-clear-excl", 70_000);
+        let d = fx.def(&["sleep", "1"], 30);
+        fs::create_dir_all(marker(&fx).parent().unwrap()).unwrap();
+        fs::write(marker(&fx), "{}").unwrap();
+        let mut bad = d.clone();
+        bad.thermal_rules.insert(
+            0,
+            guard::ThermalRule {
+                sensor: "mlx5:0000:03:00.1:Module1".into(),
+                action: guard::ThermalAction::Exclude,
+                covered_by: None,
+                reason: "a plausible-crit module excluded".into(),
+            },
+        );
+        let c = thermal_clear(&bad, &fx.env(), hb());
+        assert!(!c.cleared, "DENY: {c:?}");
+        let why = c.reason.clone().unwrap_or_default();
+        for want in [
+            "thermal-exclude-plausible-crit:mlx5:0000:03:00.1:Module1",
+            "thermal-required-unwatched:mlx5:*:Module*:mlx5:0000:03:00.1:Module1",
+        ] {
+            assert!(why.contains(want), "DENY {want}: {c:?}");
+        }
+        assert!(marker(&fx).exists(), "DENY: the marker stays");
+        let c = thermal_clear(&d, &fx.env(), hb());
+        assert!(c.cleared, "PRESERVE: {c:?}");
+        assert!(!marker(&fx).exists());
+    }
+
+    /// SEAM-19 0.49 §3.27 (nv-stx's L1: "A cool stop unit that times out still counts as Completed"; the follow-up
+    /// plan's H4): a stop unit counts only when confirmed stopped. The stop's bound is shortened to 1 s through
+    /// `Env::unit_stop_limit`. The `systemctl show` double answers the confirmation read (`-p LoadState,ActiveState`)
+    /// with `show`, and the platform-unit read as usual.
+    /// - DENY: a stop past its bound with an unreadable show (`timeout`), a stop exiting 1 with no LoadState in the show
+    ///   (`failed:…`), and a stop exiting 5 whose unit is still `active` each end `unit-stop-unconfirmed` (`units`).
+    /// - PRESERVE: a stop exiting 5 on a unit that is not loaded (`stopped:not-loaded`), or loaded and inactive
+    ///   (`stopped:inactive`), and a stop exiting 0 (`stopped`) complete.
+    ///
+    /// None writes a marker.
+    #[test]
+    fn ct_dep_86_a_stop_unit_not_confirmed_never_counts() {
+        let unconfirmed = EndReason::Aborted {
+            trigger: UNIT_STOP_UNCONFIRMED.into(),
+            source: "units".into(),
+        };
+        let done = EndReason::Completed { exit_code: Some(0) };
+        for (name, stop, show, want_unit, want_end) in [
+            (
+                "l1-timeout",
+                "exec sleep 5",
+                Some("exit 1"),
+                "timeout",
+                &unconfirmed,
+            ),
+            (
+                "l1-exit1",
+                "exit 1",
+                None,
+                "failed:exit status: 1",
+                &unconfirmed,
+            ),
+            (
+                "l1-exit5-active",
+                "exit 5",
+                Some("echo LoadState=loaded; echo ActiveState=active; exit 0"),
+                "failed:exit status: 5",
+                &unconfirmed,
+            ),
+            (
+                "l1-exit5-not-found",
+                "exit 5",
+                Some("echo LoadState=not-found; echo ActiveState=inactive; exit 0"),
+                "stopped:not-loaded",
+                &done,
+            ),
+            (
+                "l1-exit5-inactive",
+                "exit 5",
+                Some("echo LoadState=loaded; echo ActiveState=inactive; exit 0"),
+                "stopped:inactive",
+                &done,
+            ),
+            ("l1-exit0", "exit 0", Some("exit 1"), "stopped", &done),
+        ] {
+            let fx = Fx::new(name, 70_000);
+            let mut env = fx.env();
+            env.systemctl_stop = fx.script("sysstop-l1", stop);
+            if let Some(s) = show {
+                env.systemctl_show = fx.script(
+                    "sysshow-l1",
+                    &format!(
+                        "case \"$*\" in *LoadState*) {s};; esac\necho NRestarts=0; echo ActiveEnterTimestamp=t0"
+                    ),
+                );
+            }
+            env.unit_stop_limit = Duration::from_secs(1);
+            let mut d = fx.def(&["true"], 20);
+            d.stop_units = vec!["u".into()];
+            let r = run_bounded(d, env, Duration::from_secs(40));
+            assert_eq!(
+                r.sources.get("units").map(String::as_str),
+                Some("ok"),
+                "harness: the platform-unit read still works ({name}): {r:?}"
+            );
+            assert_eq!(
+                r.units_stopped.get("u").map(String::as_str),
+                Some(want_unit),
+                "{name}: {r:?}"
+            );
+            assert_eq!(&r.end, want_end, "{name}: {r:?}");
+            assert!(!marker(&fx).exists(), "{name}: {r:?}");
+        }
+    }
+
+    /// A capture double that writes its pid (appended to `<dir>/<name>-pids`) and then hangs from its `from`-th call
+    /// on; earlier calls answer [`DEVLINK_OK`].
+    fn hang_from(fx: &Fx, name: &str, from: u32) -> Vec<String> {
+        let d0 = fx.dir.display();
+        fx.script(
+            name,
+            &format!(
+                "n=$(cat '{d0}/{name}-n' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{d0}/{name}-n'\n\
+                 if [ $n -ge {from} ]; then echo $$ >> '{d0}/{name}-pids'; exec sleep 600; fi\n{DEVLINK_OK}"
+            ),
+        )
+    }
+
+    /// The pids a [`hang_from`] double recorded.
+    fn hung_pids(fx: &Fx, name: &str) -> Vec<i32> {
+        fs::read_to_string(fx.dir.join(format!("{name}-pids")))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    /// Polls up to `limit` for every pid in `pids` to be gone from `/proc`; the ones still there.
+    fn alive_after(pids: &[i32], limit: Duration) -> Vec<i32> {
+        let t = Instant::now();
+        loop {
+            let alive: Vec<i32> = pids
+                .iter()
+                .copied()
+                .filter(|p| Path::new(&format!("/proc/{p}")).exists())
+                .collect();
+            if alive.is_empty() || t.elapsed() >= limit {
+                return alive;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// SEAM-19 0.49 (nv-stx's L2, c08): `capture_bounded` alone, with no reader and no Drop. A capture that hangs
+    /// returns `None` at its 2 s bound, in under 3 s, with its child already reaped when the call returns (no
+    /// `/proc/<pid>`); `echo ok` returns its output and a failing command `None`.
+    #[test]
+    fn ct_dep_86_capture_bounded_kills_and_reaps_at_its_bound() {
+        let fx = Fx::new("l2-bound", 70_000);
+        let hang = hang_from(&fx, "cap-hang", 1);
+        let t = Instant::now();
+        let out = capture_bounded(&hang, &[], CAPTURE_LIMIT);
+        let took = t.elapsed();
+        let pids = hung_pids(&fx, "cap-hang");
+        assert_eq!(pids.len(), 1, "harness: the capture started: {pids:?}");
+        assert_eq!(out, None, "DENY: a hung capture is unreadable");
+        assert!(
+            took >= Duration::from_millis(1900),
+            "harness: ended by the bound, not early: {took:?}"
+        );
+        assert!(
+            took < Duration::from_secs(3),
+            "DENY: the capture outlived its bound: {took:?}"
+        );
+        assert_eq!(
+            alive_after(&pids, Duration::ZERO),
+            Vec::<i32>::new(),
+            "DENY: killed and reaped by the return"
+        );
+        assert_eq!(
+            capture_bounded(&strs(&["echo", "ok"]), &[], CAPTURE_LIMIT).as_deref(),
+            Some("ok\n"),
+            "PRESERVE"
+        );
+        assert_eq!(
+            capture_bounded(&strs(&["false"]), &[], CAPTURE_LIMIT),
+            None,
+            "a failed capture is unreadable"
+        );
+    }
+
+    /// SEAM-19 0.49 (nv-stx's L2, plan R2, c09): the Drop kill alone. A `CaptureReader` whose first capture hangs is
+    /// dropped as soon as the capture has written its pid; the child is gone (killed and reaped by the reader's
+    /// thread, so no zombie) within 0.5 s of the drop, well under the 2 s bound, so the bound cannot be what removed
+    /// it. A spawn-to-drop time over 1 s is NO DATA (`HARNESS:`), never a pass.
+    #[test]
+    fn ct_dep_86_capture_reader_drop_kills_the_inflight_capture() {
+        let fx = Fx::new("l2-drop", 70_000);
+        let hang = hang_from(&fx, "drop-hang", 1);
+        let t = Instant::now();
+        let cr = CaptureReader::spawn(hang, Vec::new(), t);
+        let mut pids = Vec::new();
+        while pids.is_empty() && t.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(5));
+            pids = hung_pids(&fx, "drop-hang");
+        }
+        let spawn_to_drop = t.elapsed();
+        drop(cr);
+        let alive = alive_after(&pids, Duration::from_millis(500));
+        assert_eq!(pids.len(), 1, "HARNESS: the capture never started: NO DATA");
+        assert!(
+            spawn_to_drop < Duration::from_secs(1),
+            "HARNESS: spawn-to-drop {spawn_to_drop:?} is over 1 s: NO DATA"
+        );
+        assert_eq!(
+            alive,
+            Vec::<i32>::new(),
+            "DENY: the in-flight capture outlived its reader (spawn-to-drop {spawn_to_drop:?})"
+        );
+    }
+
+    /// SEAM-19 0.49 (nv-stx's L2: "A hung devlink child outlives card-guard. Kill it after about 2 s"), end to end. A
+    /// `devlink` that hangs from its second call on (the first, at start, answers):
+    /// - DENY: the run ends `source-stale` (`devlink`), and every hung child is gone within 3 s of the return;
+    /// - DENY: card-guard ends first (the workload exits 0.3 s after the hang starts, `Completed`), and the hung child
+    ///   is still gone within 3 s of the return.
+    ///
+    /// Each kill path covers for the other inside the 3 s window (the follow-up plan's H3), so these are end-to-end
+    /// checks; `ct_dep_86_capture_bounded_kills_and_reaps_at_its_bound` and
+    /// `ct_dep_86_capture_reader_drop_kills_the_inflight_capture` kill each path's mutant.
+    #[test]
+    fn ct_dep_86_a_hung_capture_never_outlives_its_bound_or_the_guard() {
+        let fx = Fx::new("l2-run-stale", 70_000);
+        let mut env = fx.env();
+        env.devlink = hang_from(&fx, "dl-hang", 2);
+        let r = run_bounded(fx.def(&["sleep", "10"], 20), env, Duration::from_secs(30));
+        let pids = hung_pids(&fx, "dl-hang");
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: "source-stale".into(),
+                source: "devlink".into()
+            },
+            "DENY: {r:?}"
+        );
+        assert!(!pids.is_empty(), "harness: the capture hung");
+        assert_eq!(
+            alive_after(&pids, Duration::from_secs(3)),
+            Vec::<i32>::new(),
+            "DENY: a hung devlink outlived card-guard"
+        );
+
+        let fx = Fx::new("l2-run-first", 70_000);
+        let mut env = fx.env();
+        env.devlink = hang_from(&fx, "dl-hang", 2);
+        let r = run_bounded(fx.def(&["sleep", "0.3"], 20), env, Duration::from_secs(30));
+        let pids = hung_pids(&fx, "dl-hang");
+        assert_eq!(r.end, EndReason::Completed { exit_code: Some(0) }, "{r:?}");
+        assert_eq!(pids.len(), 1, "harness: one capture hung: {pids:?}");
+        assert_eq!(
+            alive_after(&pids, Duration::from_secs(3)),
+            Vec::<i32>::new(),
+            "DENY: the in-flight devlink outlived card-guard"
+        );
+    }
+
+    /// Releases a loop pass blocked opening the PSI FIFO, and puts a regular PSI file back at the path first, so the
+    /// next tick reads a file and the loop does not wedge again (harness; never part of a verdict). The writer opens
+    /// the FIFO (the rendezvous with the blocked reader), renames a regular file over the path, then writes the
+    /// document through the FIFO. Bounded at 3 s.
+    fn release_psi_to_file(psi: &Path) {
+        let p = psi.display();
+        let doc = "some avg10=0.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1";
+        let _ = Command::new("timeout")
+            .args([
+                "3",
+                "sh",
+                "-c",
+                &format!(
+                    "exec 3> '{p}'; printf '%s\\n' '{doc}' > '{p}.new'; mv '{p}.new' '{p}'; \
+                     printf '%s\\n' '{doc}' >&3"
+                ),
+            ])
+            .status();
+    }
+
+    /// A timeline driven from outside the workload's group, from the moment the workload has swapped the PSI file for a
+    /// FIFO (`swapped`): each `(offset, action)` runs at that offset; `None` writes the ASIC input (`Some(v)`) or
+    /// releases the PSI read. Returns the thread and the swap instant it saw (`None` if the swap never came).
+    fn timeline(
+        fx: &Fx,
+        steps: Vec<(f64, Option<&'static str>)>,
+    ) -> std::thread::JoinHandle<Option<Vec<f64>>> {
+        let (swapped, asic, psi) = (
+            fx.dir.join("swapped"),
+            fx.dir.join(ASIC0),
+            fx.dir.join(PSI),
+        );
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            while !swapped.exists() {
+                if t.elapsed() > Duration::from_secs(10) {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let s = Instant::now();
+            let mut done = Vec::new();
+            for (at, what) in steps {
+                let wait = Duration::from_secs_f64(at).saturating_sub(s.elapsed());
+                std::thread::sleep(wait);
+                match what {
+                    Some(v) => fs::write(&asic, format!("{v}\n")).unwrap(),
+                    None => release_psi_to_file(&psi),
+                }
+                done.push(s.elapsed().as_secs_f64());
+            }
+            Some(done)
+        })
+    }
+
+    /// SEAM-19 0.49 §3.27 (nv-stx's L4: "A 2-5 s blind stretch inside one slow pass is not recorded"). Timeline, from
+    /// the workload's PSI swap (about 0.01 s after the workload starts):
+    /// - the loop's next tick (about 1.0 s) blocks opening the PSI FIFO, until the release at 4.4 s (a 3.4 s pass, under
+    ///   the 5 s dead man);
+    /// - DENY: ASIC0 reads 0 (no reading) from 1.3 s and 70 °C again from 3.8 s, inside the wedge. The reader sees a
+    ///   stretch of at least 2.5 s (more than 2) and records it at about 3.8-4.1 s. When the loop comes back, the latest
+    ///   sweep (published by about 4.1 s) is good, so the loop sees the sensor fresh and never judges it stale; the
+    ///   workload exits at about 5.4 s, 1 s after the release. Only the reader's record, counted from the reader's
+    ///   start (not from the loop's end, at about 5.4 s), can turn the `Completed` end: `source-stale` with
+    ///   `stale-after-loop`, and no marker. Mutant c05 (counted from the loop's end) ends it `Completed`.
+    /// - PRESERVE: the same wedge with ASIC0 untouched completes, `temperatures: ok`.
+    #[test]
+    fn ct_dep_86_a_blind_stretch_inside_one_slow_pass_counts() {
+        let case = |name: &str, steps: Vec<(f64, Option<&'static str>)>| {
+            let fx = Fx::new(name, 70_000);
+            let d0 = fx.dir.display();
+            let w = fx.script(
+                "w-wedge",
+                &format!("rm -f '{d0}/{PSI}'; mkfifo '{d0}/{PSI}'; touch '{d0}/swapped'; sleep 5.4"),
+            );
+            let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 30);
+            let tl = timeline(&fx, steps);
+            let r = run_bounded(d, fx.env(), Duration::from_secs(40));
+            let done = tl.join().ok().flatten().expect("harness: the timeline ran");
+            (r, done, marker(&fx).exists())
+        };
+        let (r, done, marked) = case(
+            "l4-slow-pass",
+            vec![(1.3, Some("0")), (3.8, Some("70000")), (4.4, None)],
+        );
+        assert!(
+            done[1] - done[0] >= 2.4 && done[2] < 4.9,
+            "harness: the timeline kept its offsets: {done:?}"
+        );
+        assert_eq!(r.end, stale_temperatures(), "DENY: {done:?} {r:?}");
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("stale-after-loop"),
+            "{r:?}"
+        );
+        assert!(!marked, "{r:?}");
+
+        let (r, done, marked) = case("l4-slow-pass-cool", vec![(4.4, None)]);
+        assert!(done[0] < 4.9, "harness: {done:?}");
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("ok"),
+            "{r:?}"
+        );
+        assert!(!marked, "{r:?}");
+    }
+
+    /// #703's owed test, case (B) of its round-8 falsification row: a slow loop pass hides a published sweep, so only the
+    /// grace's own stale flag sees the stretch (it kills mutant m29, the grace's flag dropped). Timeline, from the
+    /// workload's PSI swap (about 0.01 s after the workload starts):
+    /// - the loop's tick at about 1.0 s blocks on the PSI FIFO; its last thermal judge, just before, leaves the main
+    ///   thread's freshness for ASIC0 at no later than about 1.1 s;
+    /// - ASIC0 reads 0 from 3.3 s and 70 °C again from 4.4 s. The reader's stretch, from its last good read's start
+    ///   (at least 3.04 s) to its next good publication (at most about 4.7 s), stays under 2 s, so it records nothing;
+    /// - the workload's main process exits at about 3.6 s and leaves a TERM-ignoring child; the PSI read is released at
+    ///   4.0 s (a 3 s pass, under the 5 s dead man). The pass that comes back ends the loop on the main process's exit
+    ///   before any thermal judge (the exit check runs before the temperatures in every pass);
+    /// - the grace starts at about 4.0 s: the latest sweep is blank (published after 3.3 s), so the main thread's
+    ///   freshness is still about 1.1 s old: at least 2.9 s, so stale. The grace escalates to SIGKILL and sets its flag;
+    /// - the IP reading after the workload's group holds about 1.5 s (judging nothing), so the last judge, after
+    ///   about 5.5 s, sees ASIC0 fresh (restored at 4.4 s).
+    ///
+    /// Only the grace's flag sees the stretch: `source-stale` with `stale-after-loop`, and no marker.
+    #[test]
+    fn ct_dep_86_a_slow_pass_that_hides_a_sweep_is_seen_by_the_grace() {
+        let fx = Fx::new("m29-case-b", 70_000);
+        let d0 = fx.dir.display();
+        let w = fx.script(
+            "w-wedge-child",
+            &format!(
+                "rm -f '{d0}/{PSI}'; mkfifo '{d0}/{PSI}'; touch '{d0}/swapped'; \
+                 ( trap '' TERM; exec sleep 20 ) & sleep 3.6"
+            ),
+        );
+        let mut env = fx.env();
+        env.systemctl_ip = fx.script(
+            "sysip-slow",
+            &format!(
+                "if [ -e '{d0}/swapped' ]; then sleep 1.5; fi\n\
+                 echo LoadState=loaded; echo InvocationID=inv; echo IPAccounting=yes\n\
+                 echo IPEgressPackets=1; echo IPIngressPackets=1; echo IPEgressBytes=1; echo IPIngressBytes=1"
+            ),
+        );
+        let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 30);
+        d.ip_accounting_units = vec!["nv-stx-fx.service".into()];
+        let tl = timeline(
+            &fx,
+            vec![(3.3, Some("0")), (4.0, None), (4.4, Some("70000"))],
+        );
+        let r = run_bounded(d, env, Duration::from_secs(40));
+        let done = tl.join().ok().flatten().expect("harness: the timeline ran");
+        assert!(
+            done[0] >= 3.3 && done[1] < 4.3 && done[2] - done[0] < 1.3,
+            "harness: the timeline kept its offsets: {done:?}"
+        );
+        assert_eq!(r.end, stale_temperatures(), "DENY: {done:?} {r:?}");
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("stale-after-loop"),
+            "{r:?}"
+        );
+        assert!(r.survivors.is_empty(), "{r:?}");
+        assert!(!marker(&fx).exists(), "{r:?}");
+    }
+
+    /// #703's owed PRESERVE for the shared baseline seed (both freshness views count from the reader's start): the
+    /// reader's first sweep held back 1.4 s, with a 3 s workload. The first publication lands at about 1.4 s plus one
+    /// sweep, under 2 s from the reader's start, so neither the loop nor the reader's record calls it stale: `Completed`,
+    /// `temperatures: ok`. It pairs with #703's DENY "blind from the start" (first delay 0.5 s, ASIC0 zeroed until
+    /// after the loop) in `ct_dep_86_a_blind_stretch_in_the_ip_readings_never_counts`.
+    #[test]
+    fn ct_dep_86_a_first_read_inside_two_seconds_of_the_reader_start_counts() {
+        let fx = Fx::new("d40-seed-1400", 70_000);
+        let mut env = fx.env();
+        env.reader_first_delay = Duration::from_millis(1400);
+        let r = run_bounded(fx.def(&["sleep", "3"], 30), env, Duration::from_secs(40));
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        assert_eq!(
+            r.sources.get("temperatures").map(String::as_str),
+            Some("ok"),
+            "{r:?}"
+        );
+        let s = r.thermal.and_then(|t| t.max_sweep_s).unwrap_or(f64::MAX);
+        assert!(s < 0.5, "harness: a fast sweep, so the first publication is near 1.4 s: {s}");
     }
 }
