@@ -2275,6 +2275,33 @@ mod tests {
         }
     }
 
+    /// #703 review MED (check-gaps 39): the runner's plan check refuses a card plan without the D40 classes, or with
+    /// one of the card's classes dropped, before anything reaches the card; the fsp01 plan passes.
+    #[test]
+    fn ct_dep_86_a_card_plan_names_its_thermal_classes() {
+        assert!(
+            validate_plan(&plan(), Target::OffCardDryRun).is_ok(),
+            "PRESERVE"
+        );
+        let mut p = plan();
+        p.guard.thermal_required.clear();
+        let e = validate_plan(&p, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter()
+                .any(|m| m.starts_with("guard.thermal_required missing")),
+            "DENY: {e:?}"
+        );
+        let mut p = plan();
+        p.guard
+            .thermal_required
+            .retain(|q| q.sensor != "mlx5:*:asic");
+        let e = validate_plan(&p, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter().any(|m| m.contains("`mlx5:*:asic`")),
+            "DENY: the ASIC class dropped: {e:?}"
+        );
+    }
+
     /// #703 review HIGH (H3): a guarded stream that never yields a result is cut at the runner's outer limit and
     /// ends with no result (the lost-stream NO DATA path), never waiting forever; a stream that yields its result in
     /// time is never cut. The limit covers max duration + grace + slack + a per-stop-unit allowance.

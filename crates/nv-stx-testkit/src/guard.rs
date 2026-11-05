@@ -376,6 +376,11 @@ pub struct ThermalRecord {
     pub min_headroom_mc: Option<i64>,
     /// The terminating reading, when the rule fired.
     pub trip: Option<ThermalTrip>,
+    /// The longest reader sweep of the run, in seconds (#703 gates: the stale rule's budget is about 0.85 s per
+    /// sweep for the first sensor of a sweep, so this is the evidence that the card's sensors fit it). Absent in
+    /// results before #703's fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sweep_s: Option<f64>,
 }
 
 /// `card-guard thermal-clear`'s answer.
@@ -431,6 +436,19 @@ pub fn thermal_definition_errors(d: &RunDefinition) -> Vec<String> {
             e.push(format!(
                 "thermal_required[{i}]: an entry names its sensor pattern and its reason"
             ));
+        }
+    }
+    // SEAM-19 INV-DEP-68: (#703 gates, CYW A1 / SEC MED-2) a definition may add classes, never drop one of the card's:
+    // every class of `default_thermal_required` is listed with its exact pattern, so no definition can widen or drop
+    // the ASIC, module, boot NVMe or zone class (a `*` entry would satisfy any rule set).
+    if !d.thermal_required.is_empty() {
+        for q in default_thermal_required() {
+            if !d.thermal_required.iter().any(|x| x.sensor == q.sensor) {
+                e.push(format!(
+                    "thermal_required lacks the card's class `{}`",
+                    q.sensor
+                ));
+            }
         }
     }
     for (i, r) in d.thermal_rules.iter().enumerate() {
@@ -2332,6 +2350,63 @@ mod tests {
             reason: " ".into(),
         }];
         assert!(!thermal_definition_errors(&d).is_empty(), "DENY: no reason");
+        // #703 gates (CYW A1, SEC MED-2): a definition may add a class, never drop or widen one of the card's.
+        for drop in 0..default_thermal_required().len() {
+            let mut d = def();
+            let gone = d.thermal_required.remove(drop).sensor;
+            assert!(
+                thermal_definition_errors(&d)
+                    .iter()
+                    .any(|m| m.contains(&format!("lacks the card's class `{gone}`"))),
+                "DENY: {gone} dropped"
+            );
+        }
+        let mut d = def();
+        d.thermal_required = vec![ThermalRequired {
+            sensor: "*".into(),
+            reason: "anything".into(),
+        }];
+        assert!(
+            thermal_definition_errors(&d).len() >= 4,
+            "DENY: a `*` class stands for none of the card's"
+        );
+        let mut d = def();
+        d.thermal_required.push(ThermalRequired {
+            sensor: "k10temp:*".into(),
+            reason: "an extra class".into(),
+        });
+        assert!(
+            thermal_definition_errors(&d).is_empty(),
+            "PRESERVE: an extra class"
+        );
+        // #703 check-gaps 38 (regression, green before the fix): an empty cover and a self-cover never resolve.
+        let mut rules = default_thermal_rules();
+        rules.insert(
+            0,
+            ThermalRule {
+                sensor: "mlx5:*:asic".into(),
+                action: ThermalAction::CoveredBy,
+                covered_by: Some("mlx5:*:asic".into()),
+                reason: "itself".into(),
+            },
+        );
+        let e = resolve_thermal(&fsp01_readings(), &rules, &[], 2.0).unwrap_err();
+        assert!(
+            e.iter()
+                .any(|x| x.starts_with("thermal-cover-missing:mlx5:0000:03:00.0:asic")),
+            "DENY: a self-cover: {e:?}"
+        );
+        rules[0].covered_by = Some(String::new());
+        let mut d = def();
+        d.thermal_rules = rules.clone();
+        assert!(
+            !thermal_definition_errors(&d).is_empty(),
+            "DENY: an empty cover in the definition"
+        );
+        assert!(
+            resolve_thermal(&fsp01_readings(), &rules, &[], 2.0).is_err(),
+            "DENY: an empty cover at resolve"
+        );
         let mut h = def();
         h.thermal_required.clear();
         h.guard_profile = GuardProfile::Host;
@@ -2401,6 +2476,7 @@ mod tests {
                 cut_mc: 89_000,
                 t_s: 3.0,
             }),
+            max_sweep_s: Some(0.012),
         };
         let back: ThermalRecord =
             serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
