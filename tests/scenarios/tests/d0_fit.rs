@@ -588,6 +588,33 @@ fn each_fits_condition_can_fail() {
             doc["conditions"][key]
         );
     }
+    // #672 round 21 (check-your-work F1 on c72698b2): a memory.peak first read mid-run, over the limit, cannot be told
+    // from a lifetime peak set before the run, nor from one that rose in it: NoData, where it scored met (the rise was
+    // measured from the first READABLE peak). PRESERVE: unread in every sample (a kernel without memory.peak) is met
+    let mut s = samples();
+    set_from(&mut s, 1, "lb", "memory_peak", Value::Null);
+    for line in &mut s[1..=3] {
+        line["units"]["lb"]["unavailable"]["memory_peak"] = json!("unreadable");
+    }
+    set_from(&mut s, 4, "lb", "memory_peak", json!(2 * GIB));
+    let (rc, doc, err) = score(&run, &s);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "NoData",
+        "a memory.peak first read mid-run: {}",
+        doc["conditions"]["memory_max:lb"]
+    );
+    let mut s = samples();
+    set_from(&mut s, 1, "lb", "memory_peak", Value::Null);
+    let (rc, doc, err) = score(&run, &s);
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "met",
+        "PRESERVE memory.peak unread in every sample: {}",
+        doc["conditions"]["memory_max:lb"]
+    );
     // L2: a charge at memory.max is not met even when memory.events is unreadable
     let mut s = samples();
     set_from(&mut s, 1, "lb", "events_max", Value::Null);
