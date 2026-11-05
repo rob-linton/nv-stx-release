@@ -318,6 +318,10 @@ password-hash = { normal = ["nv-stx-auth"], dev = ["nv-stx-identity"] }
 # SEAM-02 0.27 (SEAM-01 0.46, INV-DM-32): the seal of the kernel-only constructors. Only nv-stx-types (the type's
 # re-export) and nv-stx-kernel (the only caller of `token()`) may name it; Rust reaches only direct dependencies.
 nv-stx-mint-seal = ["nv-stx-types", "nv-stx-kernel"]
+# SEAM-01 0.63 (nv-stx ruling P1, 4 November 2026; WP-D0-05 S4c): the bounded first-party HTTP/1.1 head reader of
+# agent.mgmt.local (SEAM-17 §3.10.5) and its client in nv-stxctl. Only these three may name it; it arrives elsewhere only
+# transitively (CP-019's hyper). Its class is [library] above.
+httparse      = ["nv-stx-agent", "nv-stx-mgmt-api", "nv-stxctl"]
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart

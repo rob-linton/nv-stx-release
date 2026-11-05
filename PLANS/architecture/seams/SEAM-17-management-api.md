@@ -203,9 +203,13 @@ Authority selection rules:
    (`ClusterMgmt`), `nv-stx-mgmt:console:<console_id>` (`ConsoleMgmt`, issued only by `nv-stx-console` on its own
    API, SEAM-23 §3.22) or `nv-stx-recovery:node:<node_id>` (`Recovery`). No route of this seam issues a token with
    SEAM-14's `Audience::Dev`: development authority on a card is carried only by `DevBinding` and `DebugGrant`
-   over the console channel (§3.18.4), and SEAM-14 is asked to retire that variant (shared decision OD-AUZ-18). A
-   token whose audience does not equal the accepting endpoint's authority is rejected with kind `misdirected`
-   (`MGT_AUTHORITY_MISMATCH`, 421) before any handler runs.
+   over the console channel (§3.18.4), and SEAM-14 is asked to retire that variant (shared decision OD-AUZ-18).
+   (0.16) Two refusals come before any handler runs, and they are kept apart [PROPOSED]:
+   - A request for a route that the accepting endpoint's authority does not serve is refused with kind
+     `misdirected` (`MGT_AUTHORITY_MISMATCH`, 421). An example is a cluster-only route on the node listener.
+   - A token whose audience does not equal the accepting endpoint's authority is not a credential at that endpoint.
+     It is refused with kind `unauthenticated` (SEAM-14 `AUZ_TOKEN_INVALID`, 401), exactly as an unknown token is,
+     so the answer does not reveal that the token is valid elsewhere (SEAM-14 §3.7).
    [ARCH] basis: node-maintenance sessions have a distinct issuer/audience and cannot become cluster/tenant
    sessions (ADMIN §3.1 L116).
 3. [ARCH] A node's inventory is never presented as a complete cluster inventory, and an unavailable cluster
@@ -320,6 +324,29 @@ underscores (`plugin-installations` → `system.plugin_installations.*`, `backup
 `update`, `delete`, or an action sub-route's own name such as `start` or `fence_evidence`. No operation name contains
 a hyphen, so no `mgmt:` `ActionId` does either (SEAM-14 §3.9, OD-AUZ-09). The row in `route-registry.v1.json` is
 final; consumer seams quote the generated IDs and never define a `mgmt:` ID that has no registry row.
+
+(0.16) [PROPOSED] **MGT operation codes.** These fill field 10 `action` of every `mgt.*` audit event (SEAM-18 §3.5;
+requested by SEAM-18 0.10 §13).
+- **Assignment.** Every registry row carries a `u32` `audit_code`. It is assigned when the row is added, never
+  reused or renumbered, and never 0 (proto3 cannot tell 0 from absent; SEAM-18 §3.5 "Presence").
+- **`unrouted`.** Code 1 is reserved for `unrouted`: a request that matched no compiled row, recorded by
+  `mgt.local_only.refused` (§3.10.4).
+- **The name.** An event's `details.operation_name` is the row's operation name, and `route_registry_version` is
+  the registry's version.
+- **The `/local/v1/` spelling.** Operation names keep the `local.` prefix, so they never collide with a `/v1/` route
+  of the same path.
+- **Delivery.** The codes are published in `route-registry.v1.json` as `audit_code`. S4c-2 adds
+  `RouteSpec.audit_code` with the compiled registry.
+
+  | `audit_code` | Operation | Route |
+  |---|---|---|
+  | 1 | `unrouted` | none: no compiled row matched |
+  | 2 | `local.node.claim` | `POST /local/v1/node/claim` (§3.10.5) |
+  | 3 | `local.node.claim_info` | `POST /local/v1/node/claim-info` (§3.10.5) |
+
+  Later rows take the next free code in the order they are added (§13). The other `LocalOnly` routes (`GET
+  /local/v1/development`, `POST /local/v1/audit/external-evidence`, `POST /local/v1/recovery/policy`) get theirs
+  when their operation names are written. Until then they are not compiled rows, and S4c-2 serves none of them.
 
 Reserved prefixes [PROPOSED]: `/v1/auth/`, `/v1/me`, `/v1/recovery`, `/v1/openapi.json`, `/v1/capabilities`,
 `/v1/health`, `/v1/readiness`, `/v1/operations`, `/v1/system/plugin-packages`, `/v1/system/plugin-installations`,
@@ -619,6 +646,16 @@ INV-ERR-13; nv-stx ruling, 4 November 2026):
 - the `write()` or `fdatasync()` itself failed: the batch may or may not be durable, so the response is SEAM-20
   `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) with a
   `ReconcileRef::Operation`, and the restart replay decides the outcome. The store stays refused until that replay.
+- (0.16) **How the host tells these apart.** The host classifies by the source of the refusal, never by its text
+  [PROPOSED]:
+  - Only a refusal returned by the host-journal writer for this batch is `MGT_LOCAL_PERSIST_FAILED`: the journal
+    `ReadOnly` or damaged, the state budget, the journal lock, or a batch the writer rejected before writing.
+  - The writer's own failed `write()` or `fdatasync()` is `ERR_OUTCOME_UNKNOWN`.
+  - A dependency that fails before the batch is built is never `MGT_LOCAL_PERSIST_FAILED`. Examples are the key
+    store or the node realm read. It is rendered with the owner's code, such as SEAM-14 `AUZ_DEPENDENCY_UNAVAILABLE`
+    (kind `dependency_unavailable`, 503), with effect `none`.
+  - The audit share's reserve tier at the floor is `TEL_AUDIT_RESERVE_FULL` (SEAM-18 §3.9), checked before any side
+    effect.
 
 An administrator is never told a
 committed action was rolled back because the client cancelled [ARCH] (ADMIN §3 L101).
@@ -755,7 +792,7 @@ proposes names and meanings, SEAM-20 approves kind, retry and effect; ordinals a
 | 5 | `MGT_PATCH_PATH_INVALID` | `validation_failed` | 422 | `no` | Duplicate, overlapping, out-of-schema or protected path in a configuration change list | [ARCH] (PCFG §4 L87) |
 | 6 | `MGT_SESSION_EXPIRED` | - | - | - | **Retired before first use** (31 Oct 2026): it duplicated SEAM-14's `AUZ_TOKEN_EXPIRED`, which the auth broker raises; the ordinal is never reused | - |
 | 7 | `MGT_INVALID_CURSOR` | `invalid_argument` | 400 | `no` | Cursor failed verification for any reason; no further detail | [ARCH] scope-bound cursors (MKT §9 L302) |
-| 8 | `MGT_AUTHORITY_MISMATCH` | `misdirected` | 421 | `no` | Token audience does not match the accepting endpoint's authority (§3.1 rule 2) | [PROPOSED]; basis (ADMIN §3.1 L116) |
+| 8 | `MGT_AUTHORITY_MISMATCH` | `misdirected` | 421 | `no` | The route is not served at the accepting endpoint's authority (§3.1 rule 2). Since 0.16, a token bound to another audience is SEAM-14 `AUZ_TOKEN_INVALID` (401) instead | [PROPOSED]; basis (ADMIN §3.1 L116) |
 | 9 | `MGT_LOCAL_ONLY_OPERATION` | `permission_denied` | 403 | `no` | A `LocalOnly` route requested on a TCP listener, over the console channel or by a non-root peer | [ARCH] (ADMIN §9.5 L332; COV §3 L81) |
 | 10 | `MGT_DEV_MODE_REQUIRED` | `state_conflict` | 409 | `no` | Operation needs locally enabled development mode | [ARCH] (ADMIN §9.5 L330) |
 | 11 | `MGT_UPLOAD_RANGE_CONFLICT` | `state_conflict` | 409 | `no` | Chunk overlaps a received range with different bytes | [ARCH] (ADMIN §5.2 L202) |
@@ -853,7 +890,11 @@ reference instead of a second shape (this matches SEAM-16's `{code, text, change
 
 [PROPOSED] Other warning codes: `single_node_development` (§3.11), `development_artifact` (unsigned
 development admission), `rollout_incomplete`, `estimate_not_measured` (footprint targets versus measurements),
-`encryption_change_requires_new_bucket`. Warnings never gate a request; they are carried on the 2xx response
+`encryption_change_requires_new_bucket`, and two added in 0.16 (§3.10.5):
+- `secret_not_replayed`: a replay on a secret-bearing route omits the secret;
+- `login_required`: the claim consume is durable but no session was issued.
+
+Warnings never gate a request; they are carried on the 2xx response
 and on the resulting operation.
 
 ### 3.10 Authentication routes, sessions and node bootstrap
@@ -897,6 +938,7 @@ of a provider invalidates its sessions even when the external logout is unavaila
 | Refresh | `nvx1r_` + base64url(32 random bytes), rotated on every use | Session lifetime: node 30 min idle / 8 h absolute (absolute ≤ 12 h); cluster 60 min idle / 12 h absolute (absolute ≤ 24 h); values owned by the SEAM-14 §3.7 lifetime table (shared decision OD-AUZ-14) | SHA-256 |
 | Service-account | `nvx1s_` + base64url(32 random bytes) | per credential expiry; shown once at creation | SHA-256 + credential generation [ARCH] secrets returned once (ADMIN §3 L97) |
 | Recovery | `nvx1v_` + base64url(32 random bytes) | 10 min, not refreshable | SHA-256 in a recovery session record (§3.19) |
+| Claim secret (0.16) | `nvx1c_` + base64url(32 random bytes) (§3.10.5; SEAM-14 OD-AUZ-31) | OD-MGT-37; replaced by every local `claim-info` | Its `secret_hash` only (`0x8023` key 2, §3.10.3, §3.13.1) |
 
 ```rust
 // crates/nv-stx-mgmt-api/src/auth.rs (wire records; semantics in nv-stx-auth / SEAM-14)
@@ -930,19 +972,23 @@ grants a restricted host-maintenance session, not production attestation (ADMIN 
 credentials authorize host installation work only (PDE §2 L29; PCFG §3 L56).
 
 [PROPOSED] On first activation the host generates the card management key (SEAM-13), a self-signed management
-TLS certificate over that key and one `EnrollmentClaim` of kind `node_activation` (§3.17.1) whose secret is
-written once to a root-only file and shown by `sudo nv-stxctl node claim-info`. Two equivalent paths create
-the first node administrator:
+TLS certificate over that key and one `EnrollmentClaim` of kind `node_activation` (§3.17.1). (0.16) The secret
+is never at rest: the journal holds only its `secret_hash` (`0x8023` key 2, §3.13.1), and no file holds the
+secret. `sudo nv-stxctl node claim-info` renews it (§3.10.5): it writes a new `secret_generation`, returns the new
+secret once, and invalidates every earlier one. It never shows a stored secret. Two equivalent paths create the
+first node administrator:
 
 | Path | Steps | Authentication |
 |---|---|---|
 | Local | `sudo nv-stxctl node claim --admin <username>` prompts twice for the password on the TTY (or `--password-fd N`); the CLI calls `POST /local/v1/node/claim` on `agent.mgmt.local` | uid-0 peer credential on `agent.mgmt.local` (`node-root`) |
-| Remote (provisioning) | Operator reads the claim ID, secret and the SPKI SHA-256 fingerprint locally or from the provisioning record; `nv-stxctl --endpoint https://<addr> --pin sha256:<fp> node claim --claim-id <id> --claim-secret-fd N --admin <username>` calls `POST /v1/system/enrollment-claims/{claim_id}/consume` | Claim secret (pre-auth, rate-limited, single use) + pinned TLS identity |
+| Remote (provisioning) | Operator obtains the claim ID, a freshly renewed secret and the SPKI SHA-256 fingerprint from a local `sudo nv-stxctl node claim-info`. That call invalidates every earlier secret, including any copied into a provisioning record, and no provisioning record holds a secret at rest (0.16). The remote consume route ships with WP-D0-05 S4e; `nv-stxctl --endpoint https://<addr> --pin sha256:<fp> node claim --claim-id <id> --claim-secret-fd N --admin <username>` calls `POST /v1/system/enrollment-claims/{claim_id}/consume` | Claim secret (pre-auth, rate-limited, single use) + pinned TLS identity |
 
 Both paths consume the claim atomically, create the node-admin account in the journal, issue a
-`restricted_host_maintenance` session and append an audit record. A second consume returns `not_found`.
-Losing the claim before use is recovered locally by `sudo nv-stxctl node claim --renew` (new secret, old one
-invalidated). Consumed claims are never reset by provider removal or corrupt state [ARCH] (ADMIN §1.1 L36).
+`restricted_host_maintenance` session and append an audit record. A second consume returns `not_found`
+(SEAM-14 `AUZ_BOOTSTRAP_CLOSED`). Losing the claim secret before use is recovered locally by
+`sudo nv-stxctl node claim-info`, which issues a new secret and invalidates the old one (0.16, §3.10.5; the earlier
+`node claim --renew` verb is withdrawn and never shipped). Consumed claims are never reset or renewed, whether by
+provider removal or by corrupt state [ARCH] (ADMIN §1.1 L36).
 
 #### 3.10.4 Local sockets and the `node-root` principal
 
@@ -960,18 +1006,174 @@ rules as remote operations (MVP §15 L1071; ADMIN §3 L106).
 
 `node-root` is the built-in principal with the node-administrator role at node authority only. The audit record
 captures the peer uid/gid/pid, the login uid (`/proc/<pid>/loginuid`) and, when present, `SUDO_USER` passed by
-the CLI as an informational field. `node-root` is never accepted for cluster-authority operations, tenant routes
+the CLI as an informational field. (0.16) The CLI sends it as the request header `x-nv-stx-sudo-user` on
+`agent.mgmt.local` only: at most 32 bytes of the login-name characters, otherwise dropped. It is recorded as a hint
+and never authenticates, authorizes or names the actor. `node-root` is never accepted for cluster-authority operations, tenant routes
 or `/v1/recovery` without the recovery identity (§3.19). [ARCH] basis: cluster and tenant operations require their
 real authorities; local maintenance cannot replace quorum (MVP §20 L1420).
 
 Local-only routes (`RouteClass::LocalOnly`) on `agent.mgmt.local`, `node-root` only: `POST /local/v1/node/claim`,
-`GET /local/v1/node/claim-info`, `GET /local/v1/development` (read-only `DevelopmentModeView` with precondition
+`POST /local/v1/node/claim-info` (0.16: it renews, so it is a mutation, §3.10.5), `GET /local/v1/development` (read-only `DevelopmentModeView` with precondition
 evaluation and history), `POST /local/v1/audit/external-evidence` (§3.18.7) and `POST /local/v1/recovery/policy`
 (§3.19). `development enable|disable` are accepted only on `agent.admin.local` (SEAM-12 0x0006, SEAM-19 OD-DEP-13,
 uid 0); they do not exist on `agent.mgmt.local`, any TCP listener, the console channel, `/dev/v1` or MCP. A request
 for a local-only path on any TCP listener or over the console channel, or from a non-root peer, is rejected with
 kind `permission_denied` (`MGT_LOCAL_ONLY_OPERATION`) and audited [ARCH] (ADMIN §9.5 L332; PDE §3 L56; COV §3
 L81).
+
+(0.16) [PROPOSED] **The route side of refusal folding** (SEAM-18 §3.7 "Refusal folding"). A local-only refusal is
+audited as `mgt.local_only.refused`, with these rules:
+- **Folding.** Refusals are folded per key: the peer uid on `agent.mgmt.local`, SEAM-12's `SourceKey` (IPv4 /32,
+  IPv6 /64) on a TCP listener, and the console binding over the channel. So no transport can fill the audit share
+  one refusal at a time. Each key gets at most one record per 60 s window on the monotonic clock:
+  - The first refusal of a window is written at once, before its 403. Its `suppressed` counts the refusals of the
+    key's previous window that were folded but not yet recorded (0 for a fresh key).
+  - The later refusals of the window are counted in memory and carried into the key's next record. A clean stop
+    writes one last record for every key with a non-zero count.
+  - A crash loses at most the in-memory count since a key's last record. The record already written proves the
+    refusals happened; this is the one bounded loss (SEAM-18 0.11 §3.7 "Refusal folding").
+  - The fold table is bounded: at most 1,024 keys per transport. A key whose window has ended with nothing
+    outstanding is dropped. When the table is full, a refusal from a new key folds into that transport's single
+    overflow key, still counted. So a transport writes at most 1,025 records per 60 s, however many sources it
+    sees. A key with a count still outstanding stays until its next refusal or a clean stop, so once 1,024 such
+    keys fill the table, later sources share the overflow key: a full table loses attribution, never a count or
+    the bound.
+- **The `route` field.** It is the matched registry row's `path_template` (§3.2), never the raw request path or
+  query string. A request that matched no compiled row records the fixed token `unrouted`.
+- **The `transport` field.** It is `local_socket` for a non-root peer on `agent.mgmt.local`, `tcp_listener` for a
+  local-only path on a TCP listener, and `console_channel` for one over the channel.
+- **The refusal comes first.** It is decided before any handler runs and before the request body is read. A refused
+  request therefore costs no hash, journal write or session issue beyond its own audit record (S4 gate S4-9).
+
+#### 3.10.5 The local claim routes (0.16)
+
+[PROPOSED] (WP-D0-05 S4c; nv-stx rulings P1, P9 and P12 and nv-stx7's P5, 4 November 2026.) Both routes are
+`RouteClass::LocalOnly` on `agent.mgmt.local` (SEAM-12 0x0002), for `node-root` only. Each takes SEAM-14's
+`ClaimProof::LocalRoot` (SEAM-14 §3.19 S4-1; no second proof type is defined here), built only from the accepted socket's `SO_PEERCRED` uid 0 and never from a header, body field or
+group membership (§3.10.4). Claim-info's renewal takes the same proof as consume. Both are mutations: the claim
+change, the `Operation` (`0x0040`), the `IdempotencyRecord` (`0x0042`) and the audit record (`0x0100`) are written
+in one batch with one `fdatasync` before any 2xx (§3.13.1 batch rule, INV-MGT-07). The consume's batch also holds
+the first administrator's `LocalAccountVerifier` (`0x8060`, SEAM-14 §3.19) and the claim's consumed state (`0x8023`). Both routes are
+`RouteSpec.idempotency = Required` [ARCH] (ADMIN §3 L100; §3.6): a missing `Idempotency-Key` is 400
+`ERR_IDEMPOTENCY_KEY_REQUIRED` and a malformed one 400 `ERR_IDEMPOTENCY_KEY_INVALID`, answered before any hash or
+journal write. `nv-stxctl` mints one key per invocation and reuses it on every retry (SEAM-20 INV-ERR-14).
+
+**Framing on `agent.mgmt.local`.** This is a bounded first-party HTTP/1.1 reader (P1):
+- **Head and body.** `httparse` reads the request head. The body is framed by `Content-Length` only. The head is at
+  most 64 KiB and the body at most 16 KiB.
+- **One request per connection.** The connection closes after the response.
+- **Deadline.** The whole request must arrive within 10 s of accept.
+- **Connections.** The listener holds at most 16 concurrent connections. A non-root uid holds at most 4 of them,
+  and non-root peers together at most 15, so 1 slot is always free for uid 0 and members of `nvstx-admin` cannot
+  lock root out of the claim with slow requests. The key is SEAM-12's
+  `SourceKey::UnixUid`, and a connection over the cap is closed at accept with nothing rendered. These values are
+  [PROPOSED] here; if SEAM-21 §3.16 names this class's budgets, the owner's values win (SEAM-12 §3.7).
+- **No attempt budget, and no 429.** Neither route has an attempt budget or answers 429. The caller is proven by
+  `SO_PEERCRED` uid 0, not by a secret someone could guess, and SEAM-14 §3.5.1 never throttles `node-root`.
+  §3.17.1's consume budget (5 attempts per claim, 30 per source per hour) applies only to `POST
+  /v1/system/enrollment-claims/{claim_id}/consume`, whose claim secret can be guessed. Here a malformed or mistyped
+  body counts as no attempt and never burns the claim. The only pre-authentication limit is the connection cap
+  above: it closes an over-cap connection at accept and renders nothing, and it keeps one slot for uid 0, so other
+  uids cannot starve root. INV-MGT-30's attempt budget is the remote consume's; these routes take no secret to
+  guess, so they add no attempt surface.
+- **Refusals.** Each answers before any handler runs and allocates no more than the caps. The framing refusals
+  below apply to every peer on every route of `agent.mgmt.local` (INV-MGT-57). On the two `LocalOnly` claim routes
+  the order is fixed (CT-MGT-77):
+  1. **Head refusals, for every peer.** The head is read within its cap. A head over 64 KiB, or a malformed request
+     line or header, is refused as listed below, whatever the peer's uid.
+  2. **A non-root peer** whose head parsed and matched a claim route gets 403 `MGT_LOCAL_ONLY_OPERATION` (§3.10.4).
+  3. **The remaining refusals** below, and every route-level refusal, are reached on a claim route by uid 0 only.
+
+  The listener's other routes (an `nvstx-admin` member after local login, CT-MGT-67) skip step 2 and get every
+  refusal below. The refusals are:
+  - `Transfer-Encoding` present (chunked or any other), an `Expect` header, a `POST` with no `Content-Length`
+    (both routes require it; claim-info sends `Content-Length: 0`), a malformed request line or header, or any byte
+    already received after the declared body when the body has been read, before the handler runs (a pipelined
+    request): 400 `ERR_MALFORMED_MESSAGE`. Bytes that arrive once the handler has started are never read; the
+    connection closes after the response, so a durable consume is never answered 400;
+  - a head over 64 KiB: 400 `ERR_LIMIT_EXCEEDED`;
+  - a declared or received body over 16 KiB: 413 `ERR_LIMIT_EXCEEDED`;
+  - an expired deadline: the connection is closed and nothing is rendered (the `PreAuthGate` precedent, SEAM-20
+    §3.21), never a 408.
+
+**`POST /local/v1/node/claim`** consumes the `node_activation` claim and creates the first node administrator.
+- **Request.** `{"admin": <username>, "password": <text>}`. The password travels only in the body. `nv-stxctl` reads
+  it from the TTY, typed twice with no echo, or from `--password-fd N`, and never from an argument (INV-MGT-37).
+- **Response.** `201 {"account_id": <PrincipalId>, "session": <session> | null, "warnings": [...]}`:
+  - `session` is a §3.10.2 `LoginResponse`: an access token, a refresh token and a `SessionView` whose
+    `restricted_host_maintenance` is `true`. That flag is the wire form of SEAM-14 §3.7's `restriction =
+    HostMaintenance`. The session is minted at the credential generation the consume batch wrote
+    (`CredentialGeneration::FIRST`, SEAM-14 §3.7 equality; S4 gate S4-8).
+  - If the session issue fails after the consume is durable, the answer is still 201, with `session: null` and the
+    warning `login_required`. The consume is never reported as failed, and no error invites a retry (nv-stx7's P5).
+- **Refusals.**
+
+  | When | Status | Kind | `detail_code` |
+  |---|---|---|---|
+  | Peer uid is not 0, on any transport | 403 | `permission_denied` | `MGT_LOCAL_ONLY_OPERATION` (audited, folded §3.10.4) |
+  | No `Idempotency-Key`, or a malformed one | 400 | `invalid_argument` | `ERR_IDEMPOTENCY_KEY_REQUIRED`, `ERR_IDEMPOTENCY_KEY_INVALID` |
+  | The body is not one JSON object with exactly the members `admin` and `password` | 400 | `protocol_violation` | `ERR_MALFORMED_MESSAGE` |
+  | `admin` breaks the login-name rule, or `password` breaks the new-password rule (SEAM-14 §3.4: 15-256 bytes of UTF-8) | 422 | `validation_failed` | `MGT_FIELD_INVALID`, naming the field and never echoing its value |
+  | The same key with a different body: a non-secret member differs, or the password fails the recorded verifier (see "Binding digest" below) | 409 | `idempotency_conflict` | `ERR_IDEMPOTENCY_KEY_REUSED`; nothing runs |
+  | Claim consumed, unknown or closed (one answer for all three) | 404 | `not_found` | `AUZ_BOOTSTRAP_CLOSED` (SEAM-14 §6) |
+  | The journal refused the batch before writing it | 503 | `resource_exhausted` | `MGT_LOCAL_PERSIST_FAILED` (§3.6) |
+  | The batch's `write()` or `fdatasync()` failed | 500 | `outcome_unknown` | `ERR_OUTCOME_UNKNOWN` with `ReconcileRef::Operation` |
+  | The host-journal audit share is at its `mutation-floor` | 503 | `resource_exhausted` | `TEL_AUDIT_RESERVE_FULL` (SEAM-18 §3.9; registered by SEAM-18 in `tel.v1.toml`, S4c-1) |
+  | A dependency failed before the batch (key store, realm read) | 503 | `dependency_unavailable` | `AUZ_DEPENDENCY_UNAVAILABLE` (§3.6) |
+
+  There is no "in progress" answer. A concurrent consume with the same `Idempotency-Key` replays the winner's
+  record. One with a different key gets `AUZ_BOOTSTRAP_CLOSED` once the winner's batch is durable.
+- **Audit.** The consume is SEAM-14's `mgt.session.bootstrap_consumed` (SEAM-18 kind 0x00070001).
+
+**`POST /local/v1/node/claim-info`** renews the claim secret (P9). It has no request body.
+- **Response.** `200 {"claim_id": <EnrollmentClaimId>, "secret": <text>, "secret_generation": <decimal string>,
+  "spki_sha256": <hex>}`.
+- **Effect.** The secret is new and returned once. The batch writes the claim with the next `secret_generation`, and
+  every earlier secret stops verifying. A consumed claim is never renewed or reopened: the answer is 404
+  `AUZ_BOOTSTRAP_CLOSED`, and nothing is written ([ARCH] ADMIN §1.1 L36; the `0x8023` fold treats `consumed` →
+  `open` as corruption, §3.13.1).
+- **Other refusals.** The same as consume: the non-root, idempotency-key, persist, outcome-unknown, audit reserve
+  and dependency rows, plus 400 `ERR_MALFORMED_MESSAGE` for a non-empty body.
+- **Audit.** `mgt.claim.renewed` (SEAM-18 kind 0x00070002), with `MgtClaimRenewed` `{claim_id, secret_generation}`.
+  The secret itself is never recorded.
+
+**Secret-bearing routes** (P12; SEAM-20 §3.16 as narrowed in SEAM-20 0.26). `POST /local/v1/node/claim` (its
+session's access and refresh tokens) and `POST /local/v1/node/claim-info` (its claim secret) are the routes this seam
+names secret-bearing.
+- **What the record holds.** Their `0x0042` `IdempotencyRecord` stores the result as `{http_status, resource_id}`
+  only, with no body. Their `0x0040` `Operation` holds no token or secret either. The `0x0040` and `0x0042`
+  payload CDDL lands in `host-journal-mgt.v1.cddl` with their codec and independent reference vectors in S4c-2,
+  following the S4b precedent for `0x8023`.
+- **Binding digest.** No fast digest of a secret input is stored either. A SHA-256 of a body holding the password
+  would be an unsalted, offline-guessable hash at rest, bypassing secure password storage ([ARCH] ADMIN §3.1 L110:
+  the only stored form of a password is the `LocalAccountVerifier` under the qualified policy, SEAM-14 §3.4). So the
+  claim route's `body_digest`, one member of SEAM-20 §3.16's binding tuple, is computed over the body with
+  `password` removed before JCS canonicalization; claim-info has no body. A changed body still conflicts [ARCH]
+  (ADMIN §3 L100): on a replay, the supplied `password` is checked against the account's current `0x8060`
+  `LocalAccountVerifier` (the one the consume batch wrote, unless the password has changed since), under one of
+  SEAM-14 §3.4's hash permits. A mismatch is 409 `ERR_IDEMPOTENCY_KEY_REUSED`, like any
+  changed body, and nothing runs. A replay whose account or verifier no longer exists fails closed with the same 409,
+  never a re-run (this seam's rule for the secret-bearing routes). This adds nothing at rest.
+- **Replay.** A replay with the same key, the same non-secret body and a matching password answers the recorded
+  status and resource ID, with no secret field, after the same scope check as any replay (SEAM-20 §3.16). It carries the warning
+  `secret_not_replayed` (§3.9 `Warning`; `change` and `subject` absent). A replayed consume is
+  `201 {"account_id": <recorded resource_id>, "warnings": [secret_not_replayed]}`, with `session` omitted: only a
+  fresh consume whose session issue failed carries `session: null` with `login_required`. A replayed claim-info is
+  `200 {"claim_id": <recorded resource_id>, "warnings": [secret_not_replayed]}`.
+- **The CLI's handling.** After a replay, the CLI tells the operator to log in with the password (claim) or to run
+  `claim-info` again (claim-info).
+- **The scan.** After a consume and a claim-info, the journal file's raw bytes must not contain the issued access
+  token, refresh token or claim secret, nor the `binding_digest` the record would hold had `password` been kept in
+  the body. The scan is run against a planted marker written through the same record path, which it must find, and
+  it must find the digest computed with `password` removed (CT-MGT-78).
+
+**The claim secret's text form** (spelling owned here; it satisfies SEAM-17's half of SEAM-14 OD-AUZ-31's default
+(a), which stays open there). It is `nvx1c_` + base64url(32
+random bytes), in the §3.10.2 `nvx1` family, so secret scanners match it. The parser refuses the bare form. S4c-2
+changes `token::issue_claim_secret`, its vectors and the DENY test together.
+
+**The claim lifetime** (SEAM-14 OD-AUZ-32) is OD-MGT-37. A local consume uses no secret, so the lifetime binds only
+the remote consume (S4e).
 
 ### 3.11 Discovery, health, readiness and footprint
 
@@ -1204,7 +1406,9 @@ This seam defines every byte of it: the envelope and the kind-4 `node_activation
 
 [PROPOSED] Forbidden content, enforced by a schema lint on `host-journal-mgt.v1.cddl` and on the decoded journal:
 tenant, namespace or bucket records, object names, product local-user records, billing records, secret values or
-plaintext key material. [ARCH] basis (ADMIN §1.1 L36; CPD §1 L41; MKT §1 L33; MKT §9 L306).
+plaintext key material. (0.16) That includes session tokens and claim secrets in any `0x0040` or `0x0042` result:
+on the secret-bearing routes of §3.10.5 the `0x0042` result is `{http_status, resource_id}` only (INV-MGT-56).
+[ARCH] basis (ADMIN §1.1 L36; CPD §1 L41; MKT §1 L33; MKT §9 L306).
 
 Subsections 3.13.2 (record framing) and 3.13.3 (record types) of the first draft are retired: framing is SEAM-19
 §3.20 and the record mapping is §3.13.1.
@@ -2586,6 +2790,24 @@ fields [PROPOSED]:
 | `development_epoch` | field 21 `mode`: `ModeStamp{development{epoch, signature_policy}}`, or `production` |
 | `signature_status` (artifact admissions) | `details` |
 
+(0.16) [PROPOSED] **The `mgt.*` kinds this seam owns, and their `details`** (SEAM-18 §3.6 rows; requested by SEAM-18
+0.10 §13):
+
+| Kind | Code | Written by | `details` |
+|---|---|---|---|
+| `mgt.claim.renewed` | 0x00070002 | `POST /local/v1/node/claim-info` (§3.10.5) | `MgtClaimRenewed` {1 `common`, 2 `claim_id`, 3 `secret_generation`}; the secret is never recorded |
+| `mgt.local_only.refused` | 0x00070003 | every local-only refusal, folded per key: peer uid, TCP `SourceKey` or console binding (§3.10.4) | `MgtLocalOnlyRefused` {1 `common`, 2 `route`, 3 `transport`, 4 `suppressed`} |
+
+- **`MgtCommon`.** This seam owns it, and every `mgt.*` member carries it as field 1. Its fields are 1 `origin`
+  (`MgtOrigin`: `http_node` 1, `http_cluster` 2, `local_socket` 3, `console_channel` 4, `recovery` 5), 2
+  `operation_name` (1-64 bytes, the §3.2 name), 3 `route_registry_version` and 4 `accepted_async`.
+- **Where the bytes live.** The members' bytes are SEAM-18 0.10's, held in `schemas/telemetry/audit-event.v1.proto`.
+  S4c-2 moves them to this seam's `schemas/telemetry/mgt-audit-details.v1.proto` (header `x-nv-stx-seam: SEAM-17`)
+  with no change to any byte or member number (SEAM-18 §3.5 "Owners").
+- **The claim consume.** It is SEAM-14's `mgt.session.bootstrap_consumed` (0x00070001, `MgtBootstrapConsumed`), not
+  a kind of this seam.
+- **The `action` field.** Field 10 `action` of each of these events is the route's `audit_code` (§3.2).
+
 | Route | Authority | Content | Tag |
 |---|---|---|---|
 | `GET /v1/system/audit` | node, cluster | Filtered audit records (node: host journal; cluster: CP-019/TEL store); bounded export as an operation | [ARCH] (ADMIN §4 L152) |
@@ -2659,7 +2881,8 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 | `backup restore` | `create`, `show`, `validate`, `start`, `promote`, `abort`, `reconcile`, `evidence` (SEAM-24 §3.18); `backup restore evidence` calls the fence-evidence route | `N/restores`, `N/restores/{restore_id}/fence-evidence` |
 
 [PROPOSED] Every OpenAPI operation carries `x-nv-stxctl: {group, verb}`; `cargo xtask codegen` generates the
-command, flags and help from it. Hand-written commands are limited to: `login` (TTY/fd handling), `node claim`,
+command, flags and help from it. Hand-written commands are limited to: `login` (TTY/fd handling), `node claim`, `node claim-info` (0.16:
+prints the renewed secret once),
 `development *`, `console register` (orchestrates registration + display + wait), `plugins upload` (chunking,
 resume), `recovery login` (signing with a local key), `keys unseal-share submit`, `keys officer receive-share`
 (writes the share only to a descriptor or a 0600 file, never the terminal), `network check` (local socket
@@ -3096,7 +3319,7 @@ Each enforcement point carries `// SEAM-17 INV-MGT-NN: <reason>`.
 |---|---|---|---|
 | INV-MGT-01 | Every `Builtin` route works on an enabled card with zero installed plugins and no TiKV/PD, data disk, data-KMS, RDMA device or reachable marketplace; no dummy provider or startup auto-install exists | [ARCH] (ADMIN §1.1 L21; MVP §20 L1418; COV §3 L77; CPD §1 L35) | CT-MGT-01 |
 | INV-MGT-02 | An empty healthy host reports management ready and data readiness false/unconfigured, never appears ready to HAProxy and never restart-loops on missing optional capabilities | [ARCH] (ADMIN §1.1 L42; MVP §20 L1420) | CT-MGT-02 |
-| INV-MGT-03 | The accepting endpoint fixes `authority_scope`; a token whose audience differs is rejected with kind `misdirected` (`MGT_AUTHORITY_MISMATCH`); no header, path or body field selects authority; `node-root` is never accepted at cluster authority | [PROPOSED]; basis [ARCH] (ADMIN §2 L85; ADMIN §3.1 L116; MVP §20 L1420) | CT-MGT-03 |
+| INV-MGT-03 | The accepting endpoint fixes `authority_scope`. A route the endpoint's authority does not serve is rejected with kind `misdirected` (`MGT_AUTHORITY_MISMATCH`). A token whose audience differs is not a credential there and is rejected with kind `unauthenticated` (`AUZ_TOKEN_INVALID`), the same as an unknown token (0.16). No header, path or body field selects authority; `node-root` is never accepted at cluster authority | [PROPOSED]; basis [ARCH] (ADMIN §2 L85; ADMIN §3.1 L116; MVP §20 L1420) | CT-MGT-03 |
 | INV-MGT-04 | An unavailable cluster request never becomes a node-local mutation, an empty tenant/object list or any other success | [ARCH] (ADMIN §1.1 L34, L42; PDE §2 L33; PCFG §3 L56) | CT-MGT-04 |
 | INV-MGT-05 | Only rows of the compiled route registry are served; plugins, tenant packages and authentication providers cannot register routes or listeners; reserved host prefixes are never `ProductDispatch` | [ARCH] (ADMIN §1.1 L40; ADMIN §9.6 L350; FPC §3 L48; MKT §9 L285) | CT-MGT-05 |
 | INV-MGT-06 | Product handlers and native providers run outside the `nv-stx-agent` process; a handler crash or removal fails only its routes (`provider_unavailable`/`feature_not_installed`) while built-in routes keep serving | [ARCH] (ADMIN §1.1 L44; CPD §1 L45; COV §3 L83; MKT §9 L306) | CT-MGT-06 |
@@ -3149,6 +3372,8 @@ Each enforcement point carries `// SEAM-17 INV-MGT-NN: <reason>`.
 | INV-MGT-53 | Admission and attestation views keep hardware-measured evidence, administrator-authorized software/configuration and runtime observations as separate claim types, and the CLI shows device evidence, software authorization and service identity separately | [ARCH] (MVP §3 L262, L280; MVP §15 L1073) | CT-MGT-60 |
 | INV-MGT-54 | A restore through management re-applies saved bindings and jobs only under current revocation floors and a conservative protective hold when protection is uncertain; missing or incompatible implementations are reported explicitly | [ARCH] (MVP §14 L1013; MVP §18 L1331) | CT-MGT-61 |
 | INV-MGT-55 | Plugin/provider management never exposes root keys, device handles or a bucket-level off switch for required services; required backup cannot be disabled by a bucket owner | [ARCH] (MVP §15 L1079; MVP §14 L999; CPD §1 L53) | CT-MGT-62 |
+| INV-MGT-56 | (0.16) A secret-bearing route (§3.10.5) never writes a session token, a claim secret or a digest of a secret input at rest. Its `0x0042` result is `{http_status, resource_id}` only, its `body_digest` is computed with the secret input members (the claim's `password`) removed, a replay checks the supplied password against the account's `LocalAccountVerifier` and conflicts (409) on a mismatch, its `0x0040` carries neither, and a replay answers the status with the `secret_not_replayed` warning and no secret field | [PROPOSED]; basis [ARCH] secrets returned once (ADMIN §3 L97; ADMIN §1.1 L36) | CT-MGT-78 |
+| INV-MGT-57 | (0.16) `agent.mgmt.local` reads bounded HTTP/1.1 only (§3.10.5): a `Content-Length` body of at most 16 KiB, a head of at most 64 KiB, no `Transfer-Encoding` or `Expect`, one request per connection, a 10 s deadline, and at most 16 concurrent connections, of which a non-root uid holds at most 4 and non-root peers together at most 15. Anything else is refused before any handler runs, with no allocation above the caps | [PROPOSED] (nv-stx ruling P1, 4 November 2026) | CT-MGT-76 |
 
 ## 5 Versioning and compatibility
 
@@ -3328,7 +3553,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 |---|---|---|
 | CT-MGT-01 | Boot the real ARM64 core with an empty plugin directory and no TiKV/data disk/KMS/RDMA/marketplace; every `Builtin` route answers; `installed_count = 0`; no dummy provider | real-card |
 | CT-MGT-02 | Empty host: readiness `management.ready = true`, `data.ready = false`; HAProxy readiness endpoint absent or not ready; no restart loop over 30 min | real-card |
-| CT-MGT-03 | Node token on the cluster listener, cluster token on the node listener, forged authority header, `node-root` against a cluster route: all kind `misdirected` (`MGT_AUTHORITY_MISMATCH`) or `permission_denied`, audited | real-card |
+| CT-MGT-03 | Each case is audited:<br>- a node token on the cluster listener, or a cluster token on the node listener, is kind `unauthenticated` (`AUZ_TOKEN_INVALID`), the same answer as for an unknown token (0.16);<br>- a cluster-only route on the node listener is kind `misdirected` (`MGT_AUTHORITY_MISMATCH`);<br>- a forged authority header changes nothing;<br>- `node-root` against a cluster route is `permission_denied`. | real-card |
 | CT-MGT-04 | Remove CP-023 and stop CP-019 after configuration: tenant routes return `feature_not_installed`/`authority_unavailable`, never an empty list or a journal write; node routes keep working | real-card |
 | CT-MGT-05 | A package manifest declaring an unregistered route or a reserved prefix is rejected at admission; an authentication provider cannot override `/v1/auth/*` | unit + real-card |
 | CT-MGT-06 | Kill the CP-023 process during a request: that request fails `provider_unavailable`, discovery and package routes keep answering, idempotent retry after restart returns the stored outcome | real-card |
@@ -3401,6 +3626,10 @@ satisfy them [ARCH] (PCFG §7 L201).
 | CT-MGT-73 | Core-upgrade plan checks (§3.15 plan-check evaluation, 0.12). **Oracle:** the `plan-check-partition` table parsed from this document (exactly six rows, in order) equals the evaluator's table, and steps 1-14 each appear once. **PRESERVE:** a verified core (every step passes, equal generations, `not_required` with no data role running) gives six passes, in order, with no detail; a development acceptance at the request's epoch passes; `required` with data roles running passes. **DENY:** for every step k, k failing with the steps after it not run fails the check holding k with its code, passes every check wholly before k, and fails every later step-backed check as not evaluated; each differing generation is named with both values; a development acceptance at a stale epoch is `DEP_MODE_EPOCH_STALE`; `not_required` with lb, storage or kms running names them; a non-core kind fails `target_identity`; the all-pass predicate refuses an extra, missing, duplicated or reordered check; a detail never exceeds 1024 bytes. **Falsification:** dropping step 9 from `cpu_bsp_abi`, ignoring kms in `drain`, ignoring the epoch, or treating not run as pass fails it | unit |
 | CT-MGT-74 | Core-upgrade reconciliation after a restart (§3.15, SEAM-19 §3.18.2 and INV-DEP-63; this test is also SEAM-19's CT-DEP-77). **Oracle:** SEAM-19's `reconcile-table`, applied by the test's own first-match matcher to all 576 input combinations, equals `upgrade::reconcile`. Every resolved path replays through `next`. **DENY:** one or more per row, including an expired gate never completing and an active updater never resolving. **PRESERVE:** the ready path to `committing`, then to `completed`. **Falsification:** reordering R2 after R3, or completing on an expired gate, fails it | unit |
 | CT-MGT-75 | The `committing` gate across agent restarts (§3.15, SEAM-19 §3.18.2 and INV-DEP-64; this test is also SEAM-19's CT-DEP-78). **Crash loop:** after process 1 enters `committing` and crashes, every later process (no start), ready or not, reconciles to `activation_uncertain`, never `Defer` and never `completed`. **Boundaries:** ready at elapsed 0 and at exactly the gate gives `Ready`; one millisecond later gives `Expired`; not ready at the gate gives `Pending`; a clock that ran backwards gives `Expired`. A grid equals a second formulation. **PRESERVE:** ready within the gate completes. **Falsification:** no start giving `Pending` or `Ready` fails it | unit |
+| CT-MGT-76 | (0.16) Local framing (INV-MGT-57, S4 gate S4-10). Each of these is refused with its §3.10.5 code: an oversize head (64 KiB + 1), an oversize body (16 KiB + 1, declared and actual), a `POST` with no `Content-Length`, `Transfer-Encoding: chunked`, an `Expect: 100-continue` header, a byte after the declared body, and a slow sender past 10 s (closed, nothing rendered). No allocation exceeds the caps. **PRESERVE:** a request at exactly each cap is served | unit |
+| CT-MGT-77 | (0.16) Local-only refusal (§3.10.4, S4 gate S4-9). A uid-1000 peer on `agent.mgmt.local` gets 403 `MGT_LOCAL_ONLY_OPERATION` for both claim routes before any handler, hash or journal write. 100 refusals within 60 s give exactly one `mgt.local_only.refused` record, written at the first with `suppressed = 0` and `route` = the path template; the next refusal after the window gives the second record, with `suppressed = 99`; an unmatched path records `unrouted`. Two TCP sources (different `SourceKey`s) fold apart. **Order:** a uid-1000 peer with a malformed request line gets 400 `ERR_MALFORMED_MESSAGE` and with a 64 KiB + 1 head 400 `ERR_LIMIT_EXCEEDED`, while a uid-1000 peer with a well-formed head but no `Idempotency-Key` gets 403 `MGT_LOCAL_ONLY_OPERATION`; a uid-0 request with no `Idempotency-Key` gets 400 `ERR_IDEMPOTENCY_KEY_REQUIRED` and writes nothing. A fifth concurrent connection from one non-root uid is closed at accept, and with 15 non-root connections open (four uids) a sixteenth non-root one is closed while a uid-0 connection is still accepted. With the fold table full (1,024 keys), a refusal from a new TCP source is counted under the overflow key. **PRESERVE:** a uid-0 peer is served. A real-socket half runs as root on the builder, or reports NoData | unit + builder |
+| CT-MGT-78 | (0.16) No secret at rest (INV-MGT-56, S4 gate S4-11). After a consume and a claim-info, the journal file's raw bytes contain neither the issued access token, the refresh token, the claim secret nor the `binding_digest` computed with `password` kept in the body. **PRESERVE:** the same scan finds a planted marker written through the same record path and the `binding_digest` computed with `password` removed. A replay with the same `Idempotency-Key` and password answers the recorded status with `secret_not_replayed` and no secret field, and a consume replay omits `session`. **DENY (ADMIN §3 L100):** a replay with the same key and a different password answers 409 `ERR_IDEMPOTENCY_KEY_REUSED`, and the account's verifier is unchanged; a replay after the account's verifier is removed also answers 409 and nothing runs | unit |
+| CT-MGT-79 | (0.16) Claim routes (§3.10.5). Consume yields 201, a restricted session at `CredentialGeneration::FIRST` (S4 gate S4-8), and `mgt.session.bootstrap_consumed` in the same batch; a second consume is 404 `AUZ_BOOTSTRAP_CLOSED`. A session-issue failure after the durable consume gives 201 `session: null` with `login_required`. **No attempt budget:** 50 uid-0 consumes with a malformed body or a field that breaks §3.10.5's rules get 400 or 422, never 429, and a following valid consume still yields 201. Claim-info renews: the new secret verifies and the old one does not, with `mgt.claim.renewed`; after a consume it is 404 and writes nothing. Each journal refusal maps per §3.6 (503, 500 with `ReconcileRef::Operation`, or `TEL_AUDIT_RESERVE_FULL`) | unit |
 
 ## 11 Related seams
 
@@ -3472,6 +3701,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | OD-MGT-34 | Final names of the writer-lock routes and header (`/v1/namespaces/{id}/writer-locks`, `x-nv-stx-lock-token` are stated as proposed nv-stx extensions, MVP §7 L564) | (a) keep the ADMIN names (`N/writer-locks`, `N/writer-lock-policy`, `B/writer-lock-policy`, `B/prefix-lock-policies`) and `x-nv-stx-lock-token`; (b) rename at the freeze | (a) | M0 with SEAM-06, SEAM-07 |
 | OD-MGT-35 | Ordering of a cluster `Operation` record (admin-domain family `0x0A`, tenant or system scope only) with a namespace-scoped mutation answered 202, when one transaction carries exactly one scope (SEAM-03 §3.3) | (a) two-step: admin-domain `Operation` written `Queued` first, then the namespace transaction with mutation, namespace `Idempotency` record (holding `operation_id`) and audit; orphans reconciled to `Failed`/`effect = none`; (b) SEAM-03 adds a namespace-domain `Operation` family so both commit in one transaction | (a) as §3.7, because it needs no new record family; (b) if SEAM-03 prefers one-transaction acknowledgement | M0 with SEAM-03 |
 | OD-MGT-36 | How ADMIN's `/v1/system/recovery` (ADMIN §4 L140) relates to `/v1/recovery` and `S/recovery-plans` | (a) alias of `/v1/recovery`; (b) alias of `S/recovery-plans`; (c) a cluster-authority read-only recovery-status route linking both | (c) as §3.20: (a) and (b) are aliases two paths would serve, which the drift check forbids (COV §1 L27), and `/v1/recovery` is node-scoped with its own identity | M0 with SEAM-24 |
+| OD-MGT-37 | (0.16) The `node_activation` claim secret's lifetime (SEAM-14 OD-AUZ-32; §3.10.5). A local consume uses no secret, so the lifetime binds only the remote consume (S4e) | (a) no expiry; local `claim-info` is the recovery from a leaked secret; (b) a lifetime bound to the boot on the monotonic clock: a secret is valid for a fixed time after its generation within the boot that issued it, and a reboot expires every open secret, which a local `claim-info` replaces; (c) a wall-clock expiry checked only under trusted time | (b), as SEAM-14 recommends: it keeps the expiry off the untrusted card clock (SEAM-14 OD-AUZ-05) and meets MVP §18 L1340's expired-code check. The value (24 h proposed) and the `0x8023` field are payload version 2, decided before S4e ships. An expired secret is refused like a consumed claim (`AUZ_BOOTSTRAP_CLOSED`) | DEV-0, before WP-D0-05 S4e (owner nv-stx) |
 
 ## 13 Change protocol
 
@@ -3563,6 +3793,7 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | Cluster product records through CP-019; host state never substitutes | MKT §16 L712; COV §2 L56; ADMIN §1.1 L36 |
 | Trust-policy changes use their own separately authorized route | DIST §4 L121; ADMIN §4 L140 |
 | System recovery route named by ADMIN | ADMIN §4 L140 |
+| (0.16) Local claim routes (§3.10.5): local-only and audited; idempotency keys on the consume and the renewal; secrets returned once and never at rest, a secret input never digested; the claim yields a restricted host-maintenance session; consumed claims never reopen | ADMIN §9.5 L332, PDE §3 L56, COV §3 L81 (local-only, as §3.10.4); ADMIN §3 L100, L97; ADMIN §3.1 L110 (secure password storage); ADMIN §1.1 L36, L46 |
 
 ## Changelog
 

@@ -42,13 +42,18 @@ fn tmp(tag: &str) -> TmpDir {
 
 const NODE: [u8; 16] = [7; 16];
 
-/// The real journal, with an optional injected write failure.
+/// The real journal, with an optional injected write failure and an optional forced read-only state (the state an I/O
+/// error of another record owner leaves the shared store in).
 struct FaultJournal {
     store: Store,
     fail_next: bool,
+    force_read_only: bool,
 }
 impl Journal for FaultJournal {
     fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        if self.force_read_only {
+            return Err(PersistError::ReadOnly);
+        }
         if std::mem::take(&mut self.fail_next) {
             return Err(PersistError::Io(io::Error::other("injected")));
         }
@@ -58,8 +63,24 @@ impl Journal for FaultJournal {
         self.store.frames()
     }
     fn read_only(&self) -> bool {
-        self.store.read_only().is_some()
+        self.force_read_only || self.store.read_only().is_some()
     }
+}
+
+/// A second, independent floor store over the journal a `Card::with` handle holds (the store's flock admits one
+/// `Store`; two handles over that one store is the case the sync covers).
+fn second(j: &Arc<Mutex<FaultJournal>>, keys: Keys) -> JournalFloorStore {
+    let dynj: Arc<Mutex<dyn Journal>> = j.clone();
+    JournalFloorStore::open(dynj, keys).unwrap()
+}
+
+/// Appends one record through the open journal (never a second `Store::open`, which the flock refuses).
+fn append_through(j: &Arc<Mutex<FaultJournal>>, record_type: u16, payload: Vec<u8>) {
+    j.lock()
+        .unwrap()
+        .store
+        .append_batch(&[(record_type, PAYLOAD_VERSION, payload)])
+        .unwrap();
 }
 
 /// One card: a journal directory and an `MK` key store.
@@ -90,6 +111,7 @@ impl Card {
             // each `with` is a restart boundary: the reopen settles (Store::open_settled)
             store: Store::open_settled(&self.jdir(), NODE).unwrap(),
             fail_next: false,
+            force_read_only: false,
         }));
         let dynj: Arc<Mutex<dyn Journal>> = j.clone();
         let s = JournalFloorStore::open(dynj, keys).unwrap();
@@ -414,6 +436,18 @@ fn a_failed_write_is_outcome_unknown_and_latches() {
         // latched: the handle never answers "not applied"
         assert_eq!(s.load(), Err(FloorError::OutcomeUnknown));
         assert_eq!(s.advance(|_| Ok(())), Err(FloorError::OutcomeUnknown));
+        // the latch is per handle and sticky (SEAM-20 INV-ERR-13): another handle's later write moves the journal,
+        // and the latched handle still answers the latch, never a refold
+        let b = second(j, card.keys());
+        let before = frames_of(j);
+        b.advance(|f| {
+            f.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames_of(j), before + 1);
+        assert_eq!(s.load(), Err(FloorError::OutcomeUnknown));
+        assert_eq!(s.advance(|_| Ok(())), Err(FloorError::OutcomeUnknown));
     });
     // the restart refold decides: the injected failure wrote nothing, so the floors are the earlier ones
     assert_eq!(card.load().unwrap().role(ServiceRole::Kms), None);
@@ -482,12 +516,228 @@ fn floors_that_appear_after_open_are_never_written_twice() {
             })
         );
         assert_eq!(frames_of(j), before);
+        // PRESERVE (S4c advisory, nv-stx3 on #655): the handle now serves the other writer's floors, never
+        // "not activated", and advances from them
+        assert_eq!(s.load().unwrap().node_id, node);
+        s.advance(|f| {
+            f.set_role(ServiceRole::Kms, AdmissionGeneration::new(1).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames_of(j), before + 1);
         node
     });
-    // PRESERVE: the record the other writer wrote is the card's floors
+    // PRESERVE: the record the other writer wrote is the card's floors, and the advance landed on it
     let f = card.load().unwrap();
     assert_eq!(f.node_id, written);
     assert_eq!(f.mode, NodeMode::Production);
+    assert!(f.role(ServiceRole::Kms).is_some());
+}
+
+/// DENY on the create_initial path: a fresh card is opened, activated, and gets `payload` as a floors record before
+/// `create_initial`. The record fails the open-time checks, so the call that finds it answers that error, every later
+/// call answers it too, and nothing is written.
+fn deny_after_open(tag: &str, want: FloorError, payload: impl FnOnce(&Card) -> Vec<u8>) {
+    let card = Card::new(tag);
+    card.with(card.keys(), |j, s| {
+        assert_eq!(s.load(), Err(FloorError::NotActivated));
+        let a = activate(&*card.fks).unwrap();
+        append_through(j, RECORD_TYPE, payload(&card));
+        let before = frames_of(j);
+        assert_eq!(s.create_initial(&a), Err(want.clone()));
+        assert_eq!(s.load(), Err(want.clone()));
+        assert_eq!(s.advance(|_| Ok(())), Err(want.clone()));
+        assert_eq!(s.create_initial(&a), Err(want.clone()));
+        assert_eq!(frames_of(j), before);
+    });
+}
+
+#[test]
+fn floors_that_appear_after_open_naming_another_mk_latch() {
+    // a record sealed under this card's MAC key that names another card's MK: refused like at open, never served
+    let other = Card::new("appear-other-mk-b");
+    let b = activate(&*other.fks).unwrap();
+    deny_after_open(
+        "appear-other-mk",
+        FloorError::Damaged("a floors record does not name the current MK"),
+        |card| {
+            IdentityFloors::initial(NodeId::from_bytes(b.node_id).unwrap(), b.fingerprint)
+                .encode(&card.mac())
+                .unwrap()
+        },
+    );
+}
+
+#[test]
+fn floors_that_appear_after_open_under_a_wrong_mac_latch() {
+    let other = Card::new("appear-bad-mac-b");
+    let b = activate(&*other.fks).unwrap();
+    deny_after_open(
+        "appear-bad-mac",
+        FloorError::Damaged("floor_mac does not verify"),
+        |_| {
+            IdentityFloors::initial(NodeId::from_bytes(b.node_id).unwrap(), b.fingerprint)
+                .encode(&[0x5a; 32])
+                .unwrap()
+        },
+    );
+}
+
+#[test]
+fn a_second_handle_advances_from_the_journal_not_its_stale_view() {
+    // DENY + PRESERVE (/check-your-plan H1): two handles over one journal; B advances, then A advances from what the
+    // journal holds, never from its older view, so A's record keeps B's role and the next open is not a rollback
+    let (card, _) = Card::activated("two-handles");
+    card.with(card.keys(), |j, a| {
+        let b = second(j, card.keys());
+        b.advance(|f| {
+            f.set_role(ServiceRole::Kms, AdmissionGeneration::new(1).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert!(a.load().unwrap().role(ServiceRole::Kms).is_some());
+        let next = a
+            .advance(|f| {
+                f.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert!(next.role(ServiceRole::Kms).is_some());
+        assert!(next.role(ServiceRole::Lb).is_some());
+        // and B follows A in turn
+        assert!(b.load().unwrap().role(ServiceRole::Lb).is_some());
+    });
+    let f = card.load().unwrap();
+    assert!(f.role(ServiceRole::Kms).is_some());
+    assert!(f.role(ServiceRole::Lb).is_some());
+}
+
+#[test]
+fn an_unrelated_record_after_open_does_not_refold_the_step_3_window() {
+    // PRESERVE (/check-your-work on the S4c refold): the sync key reads only 0x8013 and 0x8050 frames. Another owner's
+    // record (here a 0x8023 claim frame) landing between activation and create_initial must not refold the handle:
+    // a refold there would read "MK without floors" and latch a card that is mid-activation
+    let card = Card::new("unrelated");
+    card.with(card.keys(), |j, s| {
+        assert_eq!(s.load(), Err(FloorError::NotActivated));
+        let a = activate(&*card.fks).unwrap();
+        append_through(j, 0x8023, vec![0xa0]);
+        let f = s.create_initial(&a).unwrap();
+        assert_eq!(s.load().unwrap(), f);
+    });
+    assert!(card.load().is_ok());
+}
+
+#[test]
+fn a_mode_record_landing_under_a_ready_handle_latches_it() {
+    // DENY: a 0x8050 frame is in the sync key, so a handle and a restart agree: both latch on it (no codec yet)
+    let (card, _) = Card::activated("mode-live");
+    card.with(card.keys(), |j, s| {
+        s.load().unwrap();
+        append_through(j, DEVELOPMENT_MODE_RECORD, vec![0xa0]);
+        let before = frames_of(j);
+        let want = FloorError::Damaged("a 0x8050 mode record is present and has no codec yet");
+        assert_eq!(s.load(), Err(want.clone()));
+        assert_eq!(s.advance(|_| Ok(())), Err(want));
+        assert_eq!(frames_of(j), before);
+    });
+}
+
+#[test]
+fn a_stale_handle_advancing_without_a_load_keeps_the_other_handles_role() {
+    // DENY + PRESERVE (/check-gaps on the S4c refold): A advances straight after B, with no load between, so only
+    // advance's own sync stands between A's stale view and a record that drops B's role (a rollback at the next open)
+    let (card, _) = Card::activated("two-handles-no-load");
+    card.with(card.keys(), |j, a| {
+        let b = second(j, card.keys());
+        b.advance(|f| {
+            f.set_role(ServiceRole::Kms, AdmissionGeneration::new(1).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        let next = a
+            .advance(|f| {
+                f.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        assert!(next.role(ServiceRole::Kms).is_some());
+    });
+    let f = card.load().unwrap();
+    assert!(f.role(ServiceRole::Kms).is_some());
+    assert!(f.role(ServiceRole::Lb).is_some());
+}
+
+#[test]
+fn an_older_record_landing_under_a_ready_handle_is_a_rollback() {
+    // DENY (/check-security MED-1 on the S4c refold): a replayed older, validly sealed record lands while a handle is
+    // open; the refold refuses it as a rollback, exactly as an open does, and latches without writing
+    let (card, a) = Card::activated("rollback-live");
+    card.with(card.keys(), |j, s| {
+        let old = s.load().unwrap();
+        s.advance(|f| {
+            f.set_role(ServiceRole::Agent, AdmissionGeneration::new(5).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        append_through(j, RECORD_TYPE, old.encode(&card.mac()).unwrap());
+        let before = frames_of(j);
+        let want = FloorError::Rollback {
+            field: FloorField::RoleAdmission(ServiceRole::Agent),
+        };
+        assert_eq!(s.load(), Err(want.clone()));
+        assert_eq!(s.advance(|_| Ok(())), Err(want.clone()));
+        assert_eq!(s.create_initial(&a), Err(want));
+        assert_eq!(frames_of(j), before);
+    });
+}
+
+#[test]
+fn a_record_landing_under_a_ready_handle_that_fails_the_checks_latches_advance() {
+    // DENY: a Ready handle; a record naming another MK lands in the journal; the next advance refolds, latches and
+    // writes nothing
+    let (card, _) = Card::activated("ready-foreign");
+    let other = Card::new("ready-foreign-b");
+    let b = activate(&*other.fks).unwrap();
+    card.with(card.keys(), |j, s| {
+        s.load().unwrap();
+        let foreign =
+            IdentityFloors::initial(NodeId::from_bytes(b.node_id).unwrap(), b.fingerprint)
+                .encode(&card.mac())
+                .unwrap();
+        append_through(j, RECORD_TYPE, foreign);
+        let before = frames_of(j);
+        let want = FloorError::Damaged("a floors record does not name the current MK");
+        assert_eq!(
+            s.advance(|f| {
+                f.set_role(ServiceRole::Lb, AdmissionGeneration::new(1).unwrap());
+                Ok(())
+            }),
+            Err(want.clone())
+        );
+        assert_eq!(s.load(), Err(want));
+        assert_eq!(frames_of(j), before);
+    });
+}
+
+#[test]
+fn a_behind_handle_on_a_read_only_journal_is_unavailable_not_latched() {
+    // /check-your-plan M3: another record owner's I/O failure turns the shared journal read-only; a handle that is
+    // behind answers Unavailable and keeps its state, and once the journal is writable again it follows the record
+    let (card, _) = Card::activated("ro-behind");
+    card.with(card.keys(), |j, a| {
+        let b = second(j, card.keys());
+        b.advance(|f| {
+            f.set_role(ServiceRole::Kms, AdmissionGeneration::new(1).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        j.lock().unwrap().force_read_only = true;
+        assert_eq!(a.load(), Err(FloorError::Unavailable));
+        assert_eq!(a.advance(|_| Ok(())), Err(FloorError::Unavailable));
+        j.lock().unwrap().force_read_only = false;
+        assert!(a.load().unwrap().role(ServiceRole::Kms).is_some());
+    });
 }
 
 #[test]

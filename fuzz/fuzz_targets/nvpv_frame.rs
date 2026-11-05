@@ -1,16 +1,19 @@
 //! SEAM-16 CT-EXT-87 (fuzz half; SEAM-16 0.22, the #540 follow-up): the host side of an `nvpv/1` session against
 //! untrusted provider bytes. The fuzz input is everything the provider sends on a real `UnixStream` pair; the host runs
-//! `HostSession::handshake` with a fixed `ProviderExpectation`, then a fixed script of `dispatch` calls (family 1, the
-//! zero-correlation probe, family 0, family 1) and `shutdown`. Properties, each a panic on violation:
+//! `HostSession::handshake` with a fixed `ProviderExpectation`, then a fixed script of `dispatch` calls (family 1,
+//! family 0, family 1) and `shutdown`. Properties, each a panic on violation:
 //! - O1: no panic, overflow or out-of-bounds anywhere (built with debug assertions, the `cargo fuzz` default);
 //! - O2 (INV-EXT-80): once a dispatch fails after its `DISPATCH` was written (`Interrupted`, `DeadlineExceeded`), the
-//!   session is closed and every later dispatch is `Err(Unavailable)`. The all-zero correlation is `InvalidRequest`
-//!   whatever the session state, and uses no stream or request ID;
+//!   session is closed and every later dispatch is `Err(Unavailable)`. Since SEAM-16 0.23 such a failure carries the
+//!   `DispatchIds` it was sent with and `to_error()` maps it to effect `unknown` with their `ReconcileRef`, never
+//!   `none`; an all-zero reconcile ID cannot become a `DispatchIds` at all: `DispatchIds::new` refuses it as
+//!   `InvalidRequest`, checked on every input;
 //! - O3: every frame the host writes is complete, decodes with `frame::decode_header`, and is a type the frame table
 //!   lets the host send (host → provider, or either), on a stream the host may use: session frames on stream 0, each
-//!   `DISPATCH` on the next odd stream (1, 3, 5, ...) with the next request ID, the caller's `correlation` and `trace`
-//!   unchanged and the family it was called with. Exactly one `HELLO_ACK` iff the handshake succeeded, first, and no
-//!   `DISPATCH` before it; one `DISPATCH` per call that reached the provider (`Ok`, `Interrupted`,
+//!   `DISPATCH` on the next odd stream (1, 3, 5, ...) with the next request ID, the `correlation` derived from the
+//!   caller's `ReconcileRef` (the operation ID's 16 big-endian bytes, computed here independently), the caller's
+//!   `trace` unchanged and the family it was called with. Exactly one `HELLO_ACK` iff the handshake succeeded, first,
+//!   and no `DISPATCH` before it; one `DISPATCH` per call that reached the provider (`Ok`, `Interrupted`,
 //!   `DeadlineExceeded`) and none for a call refused before sending;
 //! - O4: a differential header decoder written from SEAM-16 §3.19.5's frame table and the `nvwk/1` layout (magic
 //!   "NVPV", `frame_version` 1, the sixteen table types, flags within `END_STREAM | BODY_FOLLOWS`, `body_len` within
@@ -37,7 +40,7 @@ use std::time::Duration;
 use libfuzzer_sys::fuzz_target;
 use nv_stx_extension_api::provider_channel::frame::{FrameError, decode_header};
 use nv_stx_extension_api::provider_channel::host::{
-    ChannelError, DispatchIds, FamilyRef, HostSession, ProviderExpectation, Timeouts,
+    ChannelError, DispatchIds, FamilyRef, HostSession, ProviderExpectation, ReconcileRef, Timeouts,
 };
 use nv_stx_extension_api::provider_channel::proto::Dispatch;
 use prost::Message;
@@ -56,14 +59,18 @@ const CAPS: [u32; 7] = [
     u32::MAX,
 ];
 
-const IDS: DispatchIds = DispatchIds {
-    correlation: [0x5A; 16],
-    trace: [0x3C; 32],
-};
-const ZERO: DispatchIds = DispatchIds {
-    correlation: [0; 16],
-    trace: [0x3C; 32],
-};
+/// The operation every fuzzed dispatch reconciles by; its correlation on the wire is its 16 big-endian bytes. The bytes
+/// are not a palindrome, so a little-endian derivation fails O3.
+const OPERATION: [u8; 16] = [
+    0x5A, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+];
+const TRACE: [u8; 32] = [0x3C; 32];
+
+fn ids() -> DispatchIds {
+    let operation_id = u128::from_be_bytes(OPERATION);
+    DispatchIds::new(ReconcileRef::Operation { operation_id }, TRACE)
+        .unwrap_or_else(|e| panic!("harness: DispatchIds::new refused a valid operation: {e:?}"))
+}
 
 // ---- O4: the header as the frame table states it ---------------------------------------------------------------
 
@@ -200,21 +207,20 @@ fn session(input: &[u8]) {
         shutdown: Duration::from_millis(50),
     };
     let deadline = Duration::from_millis(200);
+    // O2: a caller bug is refused before any dispatch can exist: an all-zero reconcile ID builds no DispatchIds
+    let zero = DispatchIds::new(ReconcileRef::Operation { operation_id: 0 }, TRACE);
+    assert!(
+        matches!(zero, Err(ChannelError::InvalidRequest(_))),
+        "O2: an all-zero reconcile ID gave {zero:?}"
+    );
+    let ids = ids();
     let mut sent: Vec<Sent> = Vec::new();
     let established = match HostSession::handshake(host, &expect, timeouts) {
         Err(_) => false,
         Ok(mut s) => {
             let mut closed = false;
-            for (family, ids) in [(1u16, &IDS), (1, &ZERO), (0, &IDS), (1, &IDS)] {
-                let r = s.dispatch(family, 1, b"fz", deadline, ids);
-                if ids.correlation == [0; 16] {
-                    // O2: a caller bug is refused before anything else, whatever the session state
-                    assert!(
-                        matches!(r, Err(ChannelError::InvalidRequest(_))),
-                        "O2: zero correlation gave {r:?}"
-                    );
-                    continue;
-                }
+            for family in [1u16, 0, 1] {
+                let r = s.dispatch(family, 1, b"fz", deadline, &ids);
                 if closed {
                     assert!(
                         matches!(r, Err(ChannelError::Unavailable(_))),
@@ -223,9 +229,31 @@ fn session(input: &[u8]) {
                     continue;
                 }
                 match &r {
-                    Ok(_)
-                    | Err(ChannelError::Interrupted(_))
-                    | Err(ChannelError::DeadlineExceeded) => sent.push(Sent { family }),
+                    Ok(_) => sent.push(Sent { family }),
+                    Err(
+                        e @ (ChannelError::Interrupted { .. }
+                        | ChannelError::DeadlineExceeded { .. }),
+                    ) => {
+                        // O2: a post-send failure carries the ids it was sent with and maps to effect unknown
+                        // with their reconcile identity, never effect none
+                        assert_eq!(
+                            e.sent_ids(),
+                            Some(&ids),
+                            "O2: {e:?} does not carry the sent ids"
+                        );
+                        let mapped = e.to_error();
+                        assert_eq!(
+                            mapped.effect().name(),
+                            "unknown",
+                            "O2: {e:?} mapped to {mapped:?}"
+                        );
+                        assert_eq!(
+                            mapped.reconcile(),
+                            Some(&ids.reconcile()),
+                            "O2: {e:?} reconciles by another identity"
+                        );
+                        sent.push(Sent { family });
+                    }
                     Err(ChannelError::UnknownFamily(_)) | Err(ChannelError::TooLarge(_)) => {}
                     Err(e) => panic!("O2: an open session refused a valid dispatch with {e:?}"),
                 }
@@ -312,10 +340,10 @@ fn o3(mut out: &[u8], established: bool, sent: &[Sent]) {
                 k + 1
             );
             assert_eq!(
-                d.correlation, IDS.correlation,
-                "O3: correlation not carried unchanged"
+                d.correlation, OPERATION,
+                "O3: correlation is not the operation ID's bytes"
             );
-            assert_eq!(d.trace, IDS.trace, "O3: trace not carried unchanged");
+            assert_eq!(d.trace, TRACE, "O3: trace not carried unchanged");
             dispatches += 1;
         }
         first = false;

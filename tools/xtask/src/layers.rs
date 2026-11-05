@@ -36,6 +36,53 @@ pub struct KmsProvider {
     pub reason: String,
 }
 
+/// One `[attestation-boundary] allowed-literals` entry (SEAM-01 INV-WS-62, 0.51).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedLiteral {
+    /// The literal's text after escape decoding, matched by byte equality (never a substring or a prefix).
+    pub literal: String,
+    /// The only packages whose product code may hold it.
+    pub packages: Vec<String>,
+    /// Why the wire string exists.
+    pub reason: String,
+}
+
+/// `[attestation-boundary]` (SEAM-01 INV-WS-62, 0.51; SEAM-16 INV-EXT-82, CT-EXT-92).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestationBoundary {
+    /// The one package that may depend on an `[attestation-providers]` member.
+    #[serde(default)]
+    pub linker: String,
+    /// The layers whose packages form the core here; the `[core-only]` packages are added to them.
+    #[serde(rename = "scope-layers", default)]
+    pub scope_layers: Vec<String>,
+    /// A token equal to one of these is banned.
+    #[serde(rename = "banned-words", default)]
+    pub banned_words: Vec<String>,
+    /// A token that starts with one of these is banned.
+    #[serde(rename = "banned-prefixes", default)]
+    pub banned_prefixes: Vec<String>,
+    /// Product literals that carry a banned token and are allowed, each in its listed packages only.
+    #[serde(rename = "allowed-literals", default)]
+    pub allowed_literals: Vec<AllowedLiteral>,
+}
+
+impl AttestationBoundary {
+    /// The first banned token of `text` ([`attestation_tokens`]), if any: one equal to a `banned-words` entry or
+    /// starting with a `banned-prefixes` entry.
+    pub fn banned_token(&self, text: &str) -> Option<String> {
+        attestation_tokens(text).into_iter().find(|t| {
+            self.banned_words.iter().any(|w| w == t)
+                || self
+                    .banned_prefixes
+                    .iter()
+                    .any(|p| t.starts_with(p.as_str()))
+        })
+    }
+}
+
 /// `[core-only]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +114,13 @@ pub struct Layers {
     /// Providers that may depend on `nv-stx-kms-core`.
     #[serde(rename = "kms-providers", default)]
     pub kms_providers: BTreeMap<String, KmsProvider>,
+    /// Attestation providers, member → reason; only the `[attestation-boundary]` linker depends on them (SEAM-01
+    /// INV-WS-62, 0.51; SEAM-16 §3.19.6).
+    #[serde(rename = "attestation-providers", default)]
+    pub attestation_providers: BTreeMap<String, String>,
+    /// The attestation boundary: linker, scope, banned vocabulary and allowed literals (SEAM-01 INV-WS-62, 0.51).
+    #[serde(rename = "attestation-boundary", default)]
+    pub attestation_boundary: AttestationBoundary,
     /// `[mint]` incl. `kinds` and `kind-codes` subtables.
     #[serde(default)]
     pub mint: toml::Table,
@@ -431,6 +485,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_core_plugin_boundary(ws, layers));
     // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open (SEAM-16 CT-EXT-95)
     f.extend(check_cabi_prototype_absent(ws, layers));
+    // 4e. the attestation boundary: edges, features, identifiers and literals (INV-WS-62, CT-WS-63; SEAM-16 CT-EXT-92)
+    f.extend(check_attestation_boundary(ws, layers));
     // 5. mint features, dev-only sealed features and kernel features
     f.extend(check_feature_grants(ws, layers));
     f.extend(check_dev_only_features(ws, layers));
@@ -706,7 +762,8 @@ fn inline_mod_spans(code: &str) -> Vec<(usize, usize)> {
 }
 
 /// [`inline_mod_spans`] with each inline module's name, which a `mod x;` inside it joins into its directory
-/// (SEAM-01 0.53, /check-security MED-2 x7 on #614).
+/// (SEAM-01 0.53, /check-security MED-2 x7 on #614), as (opening brace, closing brace, name). [`follow_sources`]'s
+/// module resolution (SEAM-01 INV-WS-62, 0.51) reads it too.
 fn inline_mod_spans_named(code: &str) -> Vec<(usize, usize, String)> {
     let Ok(re) = Regex::new(r"\bmod\s+(\w+)\s*\{") else {
         return Vec::new();
@@ -931,6 +988,335 @@ pub fn follow_includes(
                     "{what} \"{lit}\" in {} names no readable file (fail closed)",
                     from.display()
                 )),
+            }
+        }
+    }
+    (reached, errs)
+}
+
+/// Where the out-of-line `mod x;` declarations of a file resolve (the Rust Reference, "Module source filenames").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModDir {
+    /// A crate or target root, a `mod.rs`, or a file loaded by `#[path]`: `mod x;` is `<dir>/x.rs` or
+    /// `<dir>/x/mod.rs`.
+    Owns,
+    /// Any other module file `<dir>/f.rs`: `mod x;` is `<dir>/f/x.rs` or `<dir>/f/x/mod.rs`.
+    Nested,
+}
+
+/// One file [`follow_sources`] reached.
+#[derive(Debug)]
+pub struct Reached {
+    /// Its canonical path.
+    pub path: std::path::PathBuf,
+    /// Its text.
+    pub text: String,
+    /// Whether a product build compiles it: an include inherits it, and a module declared under `#[cfg(test)]` (on
+    /// the declaration or an enclosing inline item) is test code.
+    pub product: bool,
+    /// How it was reached: `"included from"` (`include!`, `#[path]`) or `"module reached from"` (`mod x;`).
+    pub via: &'static str,
+}
+
+/// The options of [`follow_sources`].
+#[derive(Clone, Copy)]
+pub struct Follow<'a> {
+    /// Also follow every out-of-line `mod x;` (SEAM-01 INV-WS-62, 0.51), resolving the start file as given. `None`
+    /// follows only `include!` and `#[path]` (INV-WS-40's sealed-constructor scans).
+    pub modules: Option<ModDir>,
+    /// Refuse a renamed `include` macro and a `#[path]` inside an inline module in every file, test code included
+    /// (INV-WS-62); otherwise only in product code (INV-WS-40).
+    pub strict: bool,
+    /// Files the caller reads on its own (canonical path → product): they are reported when reached but not descended
+    /// into, unless reached as product while read as test code.
+    pub walked: Option<&'a BTreeMap<std::path::PathBuf, bool>>,
+}
+
+/// One file waiting in [`follow_sources`]: its path, text and product flag, the directories its `mod x;` may resolve
+/// under (in order), and whether every one is read (`union`, an `include!`d file, whose items belong to the
+/// includer's module) or only the first with a hit.
+struct FollowNode {
+    path: std::path::PathBuf,
+    text: String,
+    product: bool,
+    bases: Vec<std::path::PathBuf>,
+    union: bool,
+}
+
+/// The module directories of `file` read as `md`: the Reference's directory first, then the other reading as a
+/// fallback (a guessed reading that misses reads more files, never fewer).
+fn mod_bases(file: &Path, md: ModDir) -> Vec<std::path::PathBuf> {
+    let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    let stem = file
+        .file_stem()
+        .map(|s| dir.join(s))
+        .unwrap_or_else(|| dir.clone());
+    match md {
+        ModDir::Owns => vec![dir, stem],
+        ModDir::Nested => vec![stem, dir],
+    }
+}
+
+/// The out-of-line module declarations of `code` (stripped by [`scan_code`]), as (inline module path, name, test
+/// only, path attribute). A declaration is test only when its own attributes hold `#[cfg(test)]` or a `#[cfg(test)]`
+/// item encloses it. The path attribute is `Some(true)` for a plain `#[path]` (followed as an include, so not
+/// resolved here) and `Some(false)` for a `cfg_attr(…, path = …)` (both readings may apply).
+fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
+    let (Ok(decl), Ok(plain), Ok(cfg_attr), Ok(cfg_test)) = (
+        Regex::new(r"\bmod\s+(\w+)\s*;"),
+        Regex::new(r"#\s*\[\s*path\s*="),
+        Regex::new(r"\bcfg_attr\s*\([^\]]*?\bpath\s*="),
+        Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"),
+    ) else {
+        return Vec::new();
+    };
+    let inline = inline_mod_spans_named(code);
+    let test_spans = cfg_test_item_spans(code);
+    let mut out = Vec::new();
+    for c in decl.captures_iter(code) {
+        let (Some(m), Some(name)) = (c.get(0), c.get(1)) else {
+            continue;
+        };
+        // the attributes and visibility: back to the end of the previous item or the opening of the enclosing block
+        let lead_start = code[..m.start()]
+            .rfind([';', '{', '}'])
+            .map_or(0, |k| k + 1);
+        let lead = &code[lead_start..m.start()];
+        let path_attr = if plain.is_match(lead) {
+            Some(true)
+        } else if cfg_attr.is_match(lead) {
+            Some(false)
+        } else {
+            None
+        };
+        let test = cfg_test.is_match(lead)
+            || test_spans
+                .iter()
+                .any(|&(s, e)| s <= m.start() && m.start() <= e);
+        let mut enclosing: Vec<&(usize, usize, String)> = inline
+            .iter()
+            .filter(|(s, e, _)| *s < m.start() && m.start() < *e)
+            .collect();
+        enclosing.sort_by_key(|(s, _, _)| *s);
+        let path = enclosing.into_iter().map(|(_, _, n)| n.clone()).collect();
+        out.push((path, name.as_str().to_owned(), test, path_attr));
+    }
+    out
+}
+
+/// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively, and with [`Follow::modules`] every
+/// out-of-line `mod x;` too, and returns every reached file with the refusals.
+///
+/// Includes (SEAM-01 0.43, INV-WS-40): a computed site, a missing or unreadable target, and, when `product`, a target
+/// outside `pkg_dir` are refused; so are a renamed `include` macro and an inline-module `#[path]` in product code (in
+/// every file with [`Follow::strict`]). A reached file inherits `product` from the file that includes it.
+///
+/// Modules (SEAM-01 INV-WS-62, 0.51): `mod x;` inside inline modules `a::b` resolves to `<base>/a/b/x.rs` or
+/// `<base>/a/b/x/mod.rs`, where the base is the declaring file's directory for a root, a `mod.rs` or a `#[path]` file
+/// ([`ModDir::Owns`]) and `<dir>/<stem>` for any other module file ([`ModDir::Nested`]); an `include!`d file tries
+/// both and its includer's. A declaration that resolves to no file, or to one outside `pkg_dir`, is refused (fail
+/// closed), except under a `cfg_attr(…, path = …)`, whose path is followed as an include.
+pub fn follow_sources(
+    pkg_dir: &Path,
+    file: &Path,
+    raw: &str,
+    product: bool,
+    opts: Follow<'_>,
+) -> (Vec<Reached>, Vec<String>) {
+    let mut reached: Vec<Reached> = Vec::new();
+    let mut errs = Vec::new();
+    let root = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+    // canonical path → its index in `reached`
+    let mut seen: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
+    let mut stack = vec![FollowNode {
+        path: file.to_path_buf(),
+        text: raw.to_owned(),
+        product,
+        bases: opts.modules.map_or_else(Vec::new, |md| mod_bases(file, md)),
+        union: false,
+    }];
+    // records `target` as reached; returns whether it must be (re)descended into
+    let mut reach = |target: &std::path::PathBuf,
+                     text: &str,
+                     product: bool,
+                     via: &'static str,
+                     reached: &mut Vec<Reached>| {
+        match seen.get(target) {
+            Some(&k) if reached[k].product || !product => false,
+            Some(&k) => {
+                reached[k].product = true;
+                true
+            }
+            None => {
+                seen.insert(target.clone(), reached.len());
+                reached.push(Reached {
+                    path: target.clone(),
+                    text: text.to_owned(),
+                    product,
+                    via,
+                });
+                // a file the caller reads itself is descended into only when it is reached as product but read as test
+                opts.walked
+                    .and_then(|w| w.get(target))
+                    .is_none_or(|&own| product && !own)
+            }
+        }
+    };
+    while let Some(node) = stack.pop() {
+        let from = &node.path;
+        let dir = from.parent().unwrap_or(Path::new(""));
+        for site in include_sites(&node.text) {
+            let (what, lit) = match site {
+                IncludeSite::Computed(w) => {
+                    errs.push(format!(
+                        "a computed {w} in {}; check-layers cannot follow it, so the sealed-constructor scans cannot read its code",
+                        from.display()
+                    ));
+                    continue;
+                }
+                // SEAM-01 INV-WS-40: both forms escape the follow, so product code may not use them (0.43, #509 F1,
+                // F2); test code may, since no sealed-constructor rule reads it. SEAM-01 INV-WS-62: rule (c) reads
+                // test code too, so the attestation scan refuses them everywhere (strict)
+                IncludeSite::Aliased => {
+                    if node.product || opts.strict {
+                        errs.push(format!(
+                            "a renamed include macro (`use … include as …`) in {} {}; check-layers finds include sites by name, so it cannot follow the alias",
+                            if node.product { "product code" } else { "test code" },
+                            from.display()
+                        ));
+                    }
+                    continue;
+                }
+                IncludeSite::InlinePath => {
+                    if node.product || opts.strict {
+                        errs.push(format!(
+                            "a #[path] inside an inline module in {} {}; rustc resolves it below the inline module's directory, which check-layers does not model (fail closed)",
+                            if node.product { "product code" } else { "test code" },
+                            from.display()
+                        ));
+                    }
+                    continue;
+                }
+                IncludeSite::Literal(w, l) => (w, l),
+            };
+            let Ok(target) = std::fs::canonicalize(dir.join(&lit)) else {
+                errs.push(format!(
+                    "{what} \"{lit}\" in {} names no readable file (fail closed)",
+                    from.display()
+                ));
+                continue;
+            };
+            if node.product && !target.starts_with(&root) {
+                errs.push(format!(
+                    "{what} \"{lit}\" in product code {} reaches outside the package",
+                    from.display()
+                ));
+                continue;
+            }
+            match read(&target) {
+                Ok(t) => {
+                    if reach(&target, &t, node.product, "included from", &mut reached) {
+                        // a `#[path]` file owns its directory; an `include!`d file's items are the includer's
+                        let (bases, union) = match (opts.modules, what) {
+                            (None, _) => (Vec::new(), false),
+                            (Some(_), "#[path]") => (mod_bases(&target, ModDir::Owns), false),
+                            (Some(_), _) => {
+                                let mut b = mod_bases(&target, ModDir::Owns);
+                                b.extend(node.bases.iter().cloned());
+                                (b, true)
+                            }
+                        };
+                        stack.push(FollowNode {
+                            path: target,
+                            text: t,
+                            product: node.product,
+                            bases,
+                            union,
+                        });
+                    }
+                }
+                Err(_) => errs.push(format!(
+                    "{what} \"{lit}\" in {} names no readable file (fail closed)",
+                    from.display()
+                )),
+            }
+        }
+        if opts.modules.is_none() {
+            continue;
+        }
+        for (inline, name, test, path_attr) in mod_decls(&scan_code(&node.text)) {
+            // SEAM-01 INV-WS-62: a plain #[path] module is the include follow's; resolving it here would read a
+            // file rustc never compiles
+            if path_attr == Some(true) {
+                continue;
+            }
+            let mut found = Vec::new();
+            let mut tried = Vec::new();
+            for base in &node.bases {
+                let sub = inline.iter().fold(base.clone(), |b, n| b.join(n));
+                let cands = [
+                    sub.join(format!("{name}.rs")),
+                    sub.join(&name).join("mod.rs"),
+                ];
+                let hits: Vec<std::path::PathBuf> =
+                    cands.iter().filter(|c| c.is_file()).cloned().collect();
+                tried.extend(cands);
+                if !hits.is_empty() {
+                    found.extend(hits);
+                    if !node.union {
+                        break;
+                    }
+                }
+            }
+            if found.is_empty() {
+                // SEAM-01 INV-WS-62: a module the scan cannot find is code it cannot read (fail closed)
+                if path_attr.is_none() {
+                    errs.push(format!(
+                        "module `{name}` declared in {} resolves to no file (tried {}) (fail closed)",
+                        from.display(),
+                        tried
+                            .iter()
+                            .map(|t| t.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                continue;
+            }
+            let product = node.product && !test;
+            for cand in found {
+                let target = std::fs::canonicalize(&cand).unwrap_or(cand);
+                // SEAM-01 INV-WS-62: a module file outside the package is code the package scan does not own
+                if !target.starts_with(&root) {
+                    errs.push(format!(
+                        "module `{name}` declared in {} resolves to {}, outside the package (fail closed)",
+                        from.display(),
+                        target.display()
+                    ));
+                    continue;
+                }
+                let Ok(t) = read(&target) else {
+                    errs.push(format!(
+                        "module `{name}` declared in {} names no readable file {} (fail closed)",
+                        from.display(),
+                        target.display()
+                    ));
+                    continue;
+                };
+                if reach(&target, &t, product, "module reached from", &mut reached) {
+                    let md = if target.file_name().is_some_and(|f| f == "mod.rs") {
+                        ModDir::Owns
+                    } else {
+                        ModDir::Nested
+                    };
+                    stack.push(FollowNode {
+                        bases: mod_bases(&target, md),
+                        path: target,
+                        text: t,
+                        product,
+                        union: false,
+                    });
+                }
             }
         }
     }
@@ -3793,6 +4179,54 @@ fn is_dev_target(rel: &str) -> bool {
 /// the attribute, any further attributes, and the item up to its matching closing brace. An attribute that reaches a
 /// `;` first (an out-of-line `mod x;`) covers no span here; `test_only_src_files` follows those.
 fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
+    cfg_test_spans_where(code, |_, _| true)
+}
+
+/// SEAM-01 INV-WS-62 (d): [`cfg_test_spans`] for the attestation literal rule, where a `#[cfg(test)]` covers a span only
+/// when it is attached to an item: after its further attributes, any visibility (`pub`, `pub(…)`) and `async`, `unsafe`,
+/// `extern`, `default` or `safe`, the next word is `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`.
+/// On a struct field, an enum variant, a match arm or a statement it covers nothing, because the first brace after it
+/// can open the NEXT item, whose product literals would then escape (fail closed). The other callers keep
+/// [`cfg_test_spans`] unchanged.
+fn cfg_test_item_spans(code: &str) -> Vec<(usize, usize)> {
+    cfg_test_spans_where(code, starts_item)
+}
+
+/// Whether the stripped code `b` at `i` starts an item that [`cfg_test_item_spans`] honours a `#[cfg(test)]` on.
+fn starts_item(b: &[u8], mut i: usize) -> bool {
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let s = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        match b.get(s..i).unwrap_or_default() {
+            b"pub" => {
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b'(') {
+                    match b.get(j..).and_then(|r| r.iter().position(|&c| c == b')')) {
+                        Some(p) => i = j + p + 1,
+                        None => return false,
+                    }
+                }
+            }
+            b"async" | b"unsafe" | b"extern" | b"default" | b"safe" => {}
+            b"mod" | b"fn" | b"impl" | b"const" | b"static" | b"struct" | b"enum" | b"trait" => {
+                return true;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// [`cfg_test_spans`] with `accept(code, i)` deciding, at the first byte after the attributes, whether a `#[cfg(test)]`
+/// may cover a span at all.
+fn cfg_test_spans_where(code: &str, accept: impl Fn(&[u8], usize) -> bool) -> Vec<(usize, usize)> {
     let Ok(re) = Regex::new(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]") else {
         return Vec::new();
     };
@@ -3813,6 +4247,9 @@ fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
             } else {
                 break;
             }
+        }
+        if !accept(b, i) {
+            continue;
         }
         let Some(open) = b[i.min(b.len())..]
             .iter()
@@ -4499,6 +4936,795 @@ pub fn kms_module_violations(src: &str, modules: &[String]) -> Vec<String> {
         }
     }
     v
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The attestation boundary (SEAM-01 0.51, INV-WS-62, CT-WS-63). SEAM-16 INV-EXT-82: "No core crate, core-only artifact
+// or service implements or names a hardware device-attestation format"; this is CT-EXT-92's identifier half. INV-WS-60
+// R1 keeps the TPM and TSS crate families out of the core; this keeps the vocabulary out, for any purpose, and confines
+// the edges to the attestation providers.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// SEAM-01 INV-WS-62: the banned words `layers.toml` must keep. The list there may grow; shrinking it below this floor
+/// needs an xtask edit too, so one `layers.toml` edit cannot turn the check green (the INV-WS-58
+/// `INITIAL_IDENTIFIER_EXEMPTIONS` precedent; plan-check M6).
+pub const BANNED_WORDS_FLOOR: &[&str] = &[
+    "tpm", "tss", "pcr", "pcrs", "spdm", "redfish", "nitro", "nitrotpm", "esys", "tcti", "fapi",
+];
+/// SEAM-01 INV-WS-62: the banned prefixes `layers.toml` must keep (M6). `tpm` covers the TSS type prefixes TPMA, TPMI,
+/// TPML, TPMS, TPMT and TPMU, and the letter run of `TPM2B`.
+pub const BANNED_PREFIXES_FLOOR: &[&str] = &["tpm"];
+/// SEAM-01 INV-WS-62: the layers `scope-layers` must keep (M6 applied to the scope): L0-L4, the native adapters, the
+/// plugin SDK and the services. The `[core-only]` packages are always added.
+pub const SCOPE_LAYERS_FLOOR: &[&str] = &["L0", "L1", "L2", "L2n", "L3", "L4", "L5p", "L7"];
+/// SEAM-01 INV-WS-62: the one linker of the attestation providers (SEAM-16 §3.19.6 item 5).
+pub const ATTESTATION_LINKER: &str = "nv-stx-verifier";
+/// SEAM-01 INV-WS-62: the ceiling of `allowed-literals`, as (literal, the packages it may be allowed in). `layers.toml`
+/// may only shrink below it (M6): a new registered wire string with a banned token is an xtask edit, reviewed with it.
+pub const ALLOWED_LITERALS_CEILING: &[(&str, &[&str])] = &[
+    ("tpm-vendor", &["nv-stx-identity"]),
+    ("nv-stx-attest-tpm", &["nv-stx-identity"]),
+    (
+        "kms-custody-tpm-bootstrap",
+        &["nv-stx-kms-core", "nv-stx-kms-proto"],
+    ),
+    ("provider-attest-tpm", &["nv-stx-verifier"]),
+];
+/// The package-name prefix of every attestation provider (plan-check M2): a package carrying it must be a member.
+const ATTEST_PREFIX: &str = "nv-stx-attest-";
+/// A member's verifier half, its library feature, default off (SEAM-16 §3.19.6 item 2).
+const VERIFY_FEATURE: &str = "verify";
+/// The cargo target kinds whose root is product code (a `custom-build` script runs in every product build).
+const PRODUCT_TARGET_KINDS: &[&str] = &[
+    "lib",
+    "rlib",
+    "dylib",
+    "cdylib",
+    "staticlib",
+    "bin",
+    "proc-macro",
+    "custom-build",
+];
+
+/// SEAM-01 INV-WS-62: the tokens of `text`, one function shared by the feature (b), identifier (c) and literal (d)
+/// rules. The text is split on every non-alphanumeric character (`_`, `-`, `.`, space and so on). Each part is split
+/// into maximal runs at a lower→Upper boundary, at the end of an upper-case acronym (an Upper followed by Upper and
+/// lower: `TPMQuote` → `TPM`, `Quote`; `PCRSelection` → `PCR`, `Selection`) and at every letter↔digit boundary. Digit
+/// runs are dropped and every letter run is case-folded: `Tpm20QuoteV1` → `tpm`, `quote`, `v`; `TPM2B_DIGEST` → `tpm`,
+/// `b`, `digest`. At an acronym end the run that keeps the next upper-case letter is a token too, since that letter
+/// may close the acronym rather than open a word: `TPMv2Quote` → `tp`, `tpm`, `mv`, `quote`; `SPDMs` → `spd`, `spdm`,
+/// `ms`; `PCRs` → `pc`, `pcr`, `rs`; `SPDMResponse` → `spdm`, `spdmr`, `response` (#592 MED-1). The extra run only
+/// adds tokens, so it can only add findings.
+pub fn attestation_tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in text.split(|c: char| !c.is_alphanumeric()) {
+        let cs: Vec<char> = part.chars().collect();
+        let mut start = 0;
+        for i in 0..=cs.len() {
+            let cut = i == cs.len()
+                || (i > start && {
+                    let (a, b) = (cs[i - 1], cs[i]);
+                    a.is_alphabetic() != b.is_alphabetic()
+                        || (a.is_lowercase() && b.is_uppercase())
+                        || (a.is_uppercase()
+                            && b.is_uppercase()
+                            && cs.get(i + 1).is_some_and(|c| c.is_lowercase()))
+                });
+            if cut {
+                if cs.get(start).is_some_and(|c| c.is_alphabetic()) {
+                    out.push(cs[start..i].iter().collect::<String>().to_lowercase());
+                    // SEAM-01 INV-WS-62: an acronym end also yields the acronym with its last capital (`TPMv2` → `tpm`)
+                    if i < cs.len() && cs[i].is_uppercase() && cs[i - 1].is_uppercase() {
+                        out.push(cs[start..=i].iter().collect::<String>().to_lowercase());
+                    }
+                }
+                start = i;
+            }
+        }
+    }
+    out
+}
+
+/// The string literals of Rust source `src`, as (byte offset, text): plain, byte and C strings with their escapes
+/// decoded, raw strings as written. Comments and char literals are skipped (so `'"'` opens nothing). The offsets are
+/// those of the raw text, which [`scan_code`] keeps, so they compare with [`cfg_test_spans`] (SEAM-01 INV-WS-62 (d)).
+pub fn string_literals(src: &str) -> Vec<(usize, String)> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let ident = |x: u8| x.is_ascii_alphanumeric() || x == b'_';
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < n {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth = depth.saturating_sub(1);
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'r'
+            && matches!(b.get(i + 1), Some(b'"' | b'#'))
+            && (i == 0
+                || !ident(b[i - 1])
+                || (matches!(b[i - 1], b'b' | b'c') && (i < 2 || !ident(b[i - 2]))))
+        {
+            // a raw string r"…", r#"…"#, br"…" or cr"…"; `r#ident` (a raw identifier) is not one
+            let mut j = i + 1;
+            while j < n && b[j] == b'#' {
+                j += 1;
+            }
+            let hashes = j - i - 1;
+            if j < n && b[j] == b'"' {
+                let body = j + 1;
+                let closes = |k: usize| {
+                    b[k] == b'"'
+                        && b.get(k + 1..k + 1 + hashes)
+                            .is_some_and(|h| h.iter().all(|&x| x == b'#'))
+                };
+                let mut k = body;
+                while k < n && !closes(k) {
+                    k += 1;
+                }
+                out.push((i, src.get(body..k).unwrap_or_default().to_owned()));
+                i = (k + 1 + hashes).min(n);
+            } else {
+                i += 1;
+            }
+        } else if c == b'"' {
+            let body = i + 1;
+            let mut k = body;
+            while k < n && b[k] != b'"' {
+                k += if b[k] == b'\\' { 2 } else { 1 };
+            }
+            let k = k.min(n);
+            out.push((i, unescape(src.get(body..k).unwrap_or_default())));
+            i = k + 1;
+        } else if c == b'\'' {
+            // a char literal ('x', '\n', '\u{..}', 'é') is skipped; a lifetime ('a) is not a literal
+            let close = match b.get(i + 1) {
+                Some(b'\\') => b
+                    .get(i + 2..)
+                    .and_then(|r| r.iter().take(10).position(|&x| x == b'\''))
+                    .map(|p| i + 2 + p),
+                Some(&lead) => {
+                    let len = match lead {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    (b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 1 + len)
+                }
+                None => None,
+            };
+            i = close.map_or(i + 1, |e| e + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decodes the escapes of a plain string literal's body (`\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, `\xHH`, `\u{…}` and
+/// a line continuation). An escape it cannot decode is kept as written.
+fn unescape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut it = body.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some(e @ ('\\' | '\'' | '"')) => out.push(e),
+            Some('x') => {
+                let hex: String = [it.next(), it.next()].into_iter().flatten().collect();
+                match u8::from_str_radix(&hex, 16) {
+                    Ok(v) if hex.len() == 2 => out.push(char::from(v)),
+                    _ => {
+                        out.push_str("\\x");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some('u') if it.peek() == Some(&'{') => {
+                it.next();
+                let hex: String = it.by_ref().take_while(|&x| x != '}').collect();
+                match u32::from_str_radix(&hex.replace('_', ""), 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    Some(ch) => out.push(ch),
+                    None => {
+                        out.push_str("\\u{");
+                        out.push_str(&hex);
+                        out.push('}');
+                    }
+                }
+            }
+            Some('\n') => {
+                while it.peek().is_some_and(|x| x.is_whitespace()) {
+                    it.next();
+                }
+            }
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// What the INV-WS-62 scan saw besides its findings, so a green real tree can be shown non-vacuous (CT-WS-63).
+#[derive(Debug, Default)]
+pub struct AttestationScan {
+    /// The findings of rules (a)-(d) and of the table checks (the stale-entry check is
+    /// [`check_attestation_boundary`]'s).
+    pub findings: Findings,
+    /// The packages in scope.
+    pub scope: BTreeSet<String>,
+    /// The `allowed-literals` entries matched by a product site of one of their own packages.
+    pub literals_matched: BTreeSet<String>,
+    /// The linker's `nv_stx_attest_<x>` crate-path identifiers that rule (c) exempted, with their counts.
+    pub linker_paths: BTreeMap<String, usize>,
+    /// The distinct (package, module file) pairs an out-of-line `mod x;` resolved to, so a green tree shows the
+    /// module follow ran (#592 B1).
+    pub module_files: BTreeSet<(String, std::path::PathBuf)>,
+}
+
+/// SEAM-01 INV-WS-62: the scope, "the core": every package whose layer is in `scope-layers`, plus the `[core-only]`
+/// packages. The providers (L5, the members included), the plugins (L6), the tools other than nv-stxctl (L8) and the
+/// T layer are out of scope.
+pub fn attestation_scope(ws: &Workspace, layers: &Layers) -> BTreeSet<String> {
+    let b = &layers.attestation_boundary;
+    ws.pkgs
+        .keys()
+        .filter(|n| {
+            layers
+                .layer_of(n)
+                .is_some_and(|l| b.scope_layers.iter().any(|s| s == l))
+                || layers.core_only.packages.contains(n)
+        })
+        .cloned()
+        .collect()
+}
+
+/// SEAM-01 INV-WS-62: runs rules (a)-(d) and the table checks; [`check_attestation_boundary`] adds the stale-entry
+/// check.
+pub fn attestation_scan(ws: &Workspace, layers: &Layers) -> AttestationScan {
+    let mut scan = AttestationScan {
+        scope: attestation_scope(ws, layers),
+        ..AttestationScan::default()
+    };
+    check_attestation_table(ws, layers, &mut scan.findings);
+    check_attestation_edges(ws, layers, &mut scan.findings);
+    check_attestation_features(ws, layers, &scan.scope, &mut scan.findings);
+    for name in scan.scope.clone() {
+        if let Some(p) = ws.pkgs.get(&name) {
+            scan_attestation_sources(p, layers, &mut scan);
+        }
+    }
+    scan
+}
+
+/// SEAM-01 INV-WS-62 (CT-WS-63): the attestation boundary as `check-layers` runs it. Every `allowed-literals` entry must
+/// match at least one product site of its packages, or it is a stale entry and an error.
+pub fn check_attestation_boundary(ws: &Workspace, layers: &Layers) -> Findings {
+    let scan = attestation_scan(ws, layers);
+    let mut f = scan.findings;
+    for a in &layers.attestation_boundary.allowed_literals {
+        // SEAM-01 INV-WS-62: an allowance no product site uses is stale, so the list cannot carry dead entries
+        if !scan.literals_matched.contains(&a.literal) {
+            f.err(format!(
+                "INV-WS-62: [attestation-boundary] allowed literal {:?} matches no product site of {:?}; a stale \
+                 entry is an error (remove it)",
+                a.literal, a.packages
+            ));
+        }
+    }
+    f
+}
+
+/// SEAM-01 INV-WS-62: the tables themselves. The xtask floors and ceiling (M6); the linker is
+/// [`ATTESTATION_LINKER`] in L7 and its `[artifacts]` row lists every member; every member is in L5; every package
+/// named `nv-stx-attest-*` is a member (M2); the words and prefixes are lower-case letters (a digit would never
+/// match, since digit runs are dropped); each allowed literal carries a banned token and is listed once.
+fn check_attestation_table(ws: &Workspace, layers: &Layers, f: &mut Findings) {
+    let b = &layers.attestation_boundary;
+    let t = "INV-WS-62: [attestation-boundary]";
+    // SEAM-01 INV-WS-62: the floors and the ceiling live in xtask, a second source beside layers.toml (M6)
+    for (list, floor, key) in [
+        (&b.banned_words, BANNED_WORDS_FLOOR, "banned-words"),
+        (&b.banned_prefixes, BANNED_PREFIXES_FLOOR, "banned-prefixes"),
+        (&b.scope_layers, SCOPE_LAYERS_FLOOR, "scope-layers"),
+    ] {
+        for w in floor
+            .iter()
+            .filter(|w| !list.iter().any(|x| x.as_str() == **w))
+        {
+            f.err(format!(
+                "{t} {key} lacks {w:?}, which xtask's floor keeps (layers.rs); the list may only grow"
+            ));
+        }
+    }
+    for w in b.banned_words.iter().chain(&b.banned_prefixes) {
+        if w.is_empty() || !w.chars().all(|c| c.is_ascii_lowercase()) {
+            f.err(format!(
+                "{t} {w:?} is not a non-empty run of lower-case letters, so no token can match it"
+            ));
+        }
+    }
+    for l in &b.scope_layers {
+        if !layers.layers.contains_key(l) {
+            f.err(format!(
+                "{t} scope-layers names {l:?}, which is not a [layers] layer"
+            ));
+        }
+    }
+    if b.linker != ATTESTATION_LINKER {
+        f.err(format!(
+            "{t} linker is {:?}; xtask's ATTESTATION_LINKER is {ATTESTATION_LINKER:?} (SEAM-16 §3.19.6 item 5)",
+            b.linker
+        ));
+    }
+    if layers.layer_of(&b.linker) != Some("L7") {
+        f.err(format!(
+            "{t} the linker {:?} is not an L7 service",
+            b.linker
+        ));
+    }
+    let row = layers.artifacts.get(&b.linker);
+    for m in layers.attestation_providers.keys() {
+        // SEAM-01 INV-WS-62: a member is a provider (L5), linked only through the linker's §3.6 row
+        if layers.layer_of(m) != Some(PROVIDER_LAYER) {
+            f.err(format!(
+                "INV-WS-62: [attestation-providers] member {m} is not an L5 provider"
+            ));
+        }
+        if !row.is_some_and(|r| r.contains(m)) {
+            f.err(format!(
+                "INV-WS-62: [attestation-providers] member {m} is not in the linker {}'s [artifacts] row",
+                b.linker
+            ));
+        }
+    }
+    // SEAM-01 INV-WS-62: a new attestation provider cannot escape rule (a) by not being registered (M2)
+    for n in ws.pkgs.keys().filter(|n| n.starts_with(ATTEST_PREFIX)) {
+        if !layers.attestation_providers.contains_key(n) {
+            f.err(format!(
+                "INV-WS-62: package {n} is named like an attestation provider but is not an [attestation-providers] \
+                 member, so rule (a) would not confine its edges"
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for a in &b.allowed_literals {
+        if !seen.insert(a.literal.as_str()) {
+            f.err(format!(
+                "{t} allowed literal {:?} is listed twice",
+                a.literal
+            ));
+        }
+        if b.banned_token(&a.literal).is_none() {
+            f.err(format!(
+                "{t} allowed literal {:?} carries no banned token, so it needs no entry",
+                a.literal
+            ));
+        }
+        match ALLOWED_LITERALS_CEILING
+            .iter()
+            .find(|(l, _)| *l == a.literal)
+        {
+            None => f.err(format!(
+                "{t} allowed literal {:?} is not in xtask's ALLOWED_LITERALS_CEILING; the allowlist may only shrink",
+                a.literal
+            )),
+            Some((_, pkgs)) => {
+                for p in a.packages.iter().filter(|p| !pkgs.contains(&p.as_str())) {
+                    f.err(format!(
+                        "{t} allowed literal {:?} is allowed in {p}, which xtask's ALLOWED_LITERALS_CEILING does \
+                         not allow; the allowlist may only shrink",
+                        a.literal
+                    ));
+                }
+            }
+        }
+        if a.packages.is_empty() {
+            f.err(format!(
+                "{t} allowed literal {:?} lists no package",
+                a.literal
+            ));
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-62 rule (a): an edge to an `[attestation-providers]` member, of any kind and from any package, is
+/// refused unless it is the linker's normal edge with `optional = true`. So a dev or build edge, every other package
+/// (a T-layer crate, which the layer table lets depend on anything, included) and a non-optional linker edge are
+/// refused, and members never depend on one another.
+fn check_attestation_edges(ws: &Workspace, layers: &Layers, f: &mut Findings) {
+    let linker = &layers.attestation_boundary.linker;
+    for p in ws.pkgs.values() {
+        for d in p
+            .deps
+            .iter()
+            .filter(|d| layers.attestation_providers.contains_key(&d.name))
+        {
+            // SEAM-01 INV-WS-62: only the linker links an attestation provider, optionally (SEAM-16 INV-EXT-82)
+            if p.name != *linker {
+                f.err(format!(
+                    "INV-WS-62: (a) {} -> {} ({:?} edge): only the linker {linker} may depend on an attestation \
+                     provider (SEAM-16 INV-EXT-82, §3.19.6)",
+                    p.name, d.name, d.kind
+                ));
+            } else if d.kind != DepKind::Normal {
+                f.err(format!(
+                    "INV-WS-62: (a) {} -> {} is a {:?} edge; the linker's provider edge is a normal edge with \
+                     optional = true",
+                    p.name, d.name, d.kind
+                ));
+            } else if !d.optional {
+                f.err(format!(
+                    "INV-WS-62: (a) {} -> {} is not optional; the linker's provider edge is a normal edge with \
+                     optional = true, so an unselected format is physically absent (SEAM-16 §3.19.6 item 5)",
+                    p.name, d.name
+                ));
+            }
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-62 rule (b): no in-scope package declares a feature whose name carries a banned token, except the
+/// linker's `provider-attest-<x>` for a member `nv-stx-attest-<x>` whose closure enables `dep:nv-stx-attest-<x>`. And no
+/// member's `default` feature set enables `verify`, its verifier half (SEAM-16 §3.19.6 item 2; plan-check M7).
+fn check_attestation_features(
+    ws: &Workspace,
+    layers: &Layers,
+    scope: &BTreeSet<String>,
+    f: &mut Findings,
+) {
+    let b = &layers.attestation_boundary;
+    for p in ws.pkgs.values() {
+        if scope.contains(&p.name) {
+            for name in p.features.keys() {
+                let Some(tok) = b.banned_token(name) else {
+                    continue;
+                };
+                let provider_feature = p.name == b.linker
+                    && layers.attestation_providers.keys().any(|m| {
+                        m.strip_prefix("nv-stx-")
+                            .is_some_and(|x| *name == format!("provider-{x}"))
+                            && feature_closure(p, name).contains(&format!("dep:{m}"))
+                    });
+                // SEAM-01 INV-WS-62: a core feature never names an attestation format
+                if !provider_feature {
+                    f.err(format!(
+                        "INV-WS-62: (b) {}: feature `{name}` carries the banned token `{tok}`; attestation formats \
+                         are features of their providers only (the linker's provider-attest-<x> enabling \
+                         dep:nv-stx-attest-<x> excepted; SEAM-16 INV-EXT-82)",
+                        p.name
+                    ));
+                }
+            }
+        }
+        // SEAM-01 INV-WS-62: the verifier half stays default-off, so a default-feature dependent never links it
+        if layers.attestation_providers.contains_key(&p.name)
+            && p.features.contains_key("default")
+            && feature_closure(p, "default").contains(VERIFY_FEATURE)
+        {
+            f.err(format!(
+                "INV-WS-62: (b) {}: its `default` feature set enables `{VERIFY_FEATURE}`, the verifier half, which \
+                 stays default-off (SEAM-16 §3.19.6 item 2)",
+                p.name
+            ));
+        }
+    }
+}
+
+/// SEAM-01 INV-WS-62 rules (c) and (d) over one in-scope package: `src/`, `tests/`, `examples/`, `benches/`, `build.rs`
+/// (product code, plan-check L7), every declared target root (`Pkg::targets`, a custom `build = "…"` script and a root
+/// outside the package included) with its directory, and every file an `include!`, a `#[path]` or an out-of-line
+/// `mod x;` reaches ([`follow_sources`], #592 B1); an unreadable root, and an include or module the follow refuses, are
+/// findings (fail closed). (c) on every file: no identifier with a banned token
+/// (comments and literals blanked), except the linker's `nv_stx_attest_<x>` crate paths. (d) on product code only (not
+/// a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items, [`cfg_test_item_spans`]; a product target's
+/// root and directory are product wherever they live): no string literal with a banned token unless it equals an
+/// `allowed-literals` entry of this package exactly. Doc-test code lives in doc comments and runs only in test
+/// binaries, so it stays out, like `tests/`.
+fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan) {
+    let b = &layers.attestation_boundary;
+    let crate_paths: BTreeSet<String> = if p.name == b.linker {
+        layers
+            .attestation_providers
+            .keys()
+            .map(|m| m.replace('-', "_"))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    // a word (Unicode `\w`, the `unicode-perl` feature); one starting with a digit is a number literal, skipped below
+    let Ok(ident_re) = Regex::new(r"\b\w+") else {
+        scan.findings.err(format!(
+            "INV-WS-62: {}: the identifier pattern did not compile (fail closed)",
+            p.name
+        ));
+        return;
+    };
+    let mut out = BTreeSet::new();
+    // a path relative to the package directory, or the whole path for one outside it
+    let rel_of = |path: &Path| {
+        path.strip_prefix(&p.dir)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.display().to_string())
+    };
+    let mut files: Vec<(String, String)> = Vec::new();
+    for sub in ["src", "examples", "tests", "benches"] {
+        for (path, text) in rust_sources(&p.dir.join(sub)) {
+            files.push((rel_of(Path::new(&path)), text));
+        }
+    }
+    if let Ok(t) = read(&p.dir.join("build.rs")) {
+        files.push(("build.rs".to_owned(), t));
+    }
+    // SEAM-01 INV-WS-62: every declared target root is read too (a `[lib]`/`[[bin]]` `path`, a `build = "…"` script, a
+    // root outside the package), with the files of its directory when that is not one already walked; a product
+    // target's root and directory are product code wherever they live, a dev root's own directory is dev code
+    let (mut product_roots, mut product_dirs) = (BTreeSet::new(), Vec::new());
+    let (mut dev_roots, mut dev_dirs) = (BTreeSet::new(), Vec::new());
+    for t in &p.targets {
+        let product = t
+            .kind
+            .iter()
+            .any(|k| PRODUCT_TARGET_KINDS.contains(&k.as_str()));
+        let rel = rel_of(&t.src_path);
+        let standard = ["src/", "examples/", "tests/", "benches/"]
+            .iter()
+            .any(|d| rel.starts_with(d));
+        let dir = t
+            .src_path
+            .parent()
+            .filter(|d| *d != p.dir.as_path())
+            .map(|d| (d, format!("{}/", rel_of(d))));
+        if let (false, Some((d, _))) = (standard, &dir) {
+            for (path, text) in rust_sources(d) {
+                let r = rel_of(Path::new(&path));
+                if !files.iter().any(|(x, _)| *x == r) {
+                    files.push((r, text));
+                }
+            }
+        }
+        if !files.iter().any(|(x, _)| *x == rel) {
+            match read(&t.src_path) {
+                Ok(text) => files.push((rel.clone(), text)),
+                // SEAM-01 INV-WS-62: a target root the scan cannot read is code it cannot check (fail closed)
+                Err(_) => {
+                    out.insert(format!(
+                        "INV-WS-62: {}: target `{}` root {rel} cannot be read, so the attestation scan cannot check \
+                         it (fail closed)",
+                        p.name, t.name
+                    ));
+                }
+            }
+        }
+        if product {
+            product_roots.insert(rel.clone());
+            if let Some((_, d)) = dir.filter(|_| !rel.starts_with("src/")) {
+                product_dirs.push(d);
+            }
+        } else if !standard {
+            dev_roots.insert(rel.clone());
+            if let Some((_, d)) = dir {
+                dev_dirs.push(d);
+            }
+        }
+    }
+    let test_only = test_only_src_files(&files);
+    let product_of = |rel: &str| {
+        let under = |dirs: &[String]| dirs.iter().any(|d| rel.starts_with(d.as_str()));
+        product_roots.contains(rel)
+            || under(product_dirs.as_slice())
+            || (!dev_roots.contains(rel)
+                && !under(dev_dirs.as_slice())
+                && !is_dev_target(rel)
+                && !test_only.contains(rel))
+    };
+    // each walked file's canonical path, with whether it is product code
+    let walked: BTreeMap<std::path::PathBuf, bool> = files
+        .iter()
+        .filter_map(|(rel, _)| {
+            std::fs::canonicalize(p.dir.join(rel))
+                .ok()
+                .map(|c| (c, product_of(rel)))
+        })
+        .collect();
+    let mut src = SourceScan {
+        pkg: &p.name,
+        b,
+        crate_paths: &crate_paths,
+        ident_re: &ident_re,
+        tokens: BTreeMap::new(),
+        out: &mut out,
+        scan: &mut *scan,
+    };
+    // SEAM-01 INV-WS-62: a target root (a build script included) and a `lib.rs`, `main.rs` or `mod.rs` own their
+    // directory for `mod x;`; any other file nests its modules below its stem
+    let roots: BTreeSet<String> = p
+        .targets
+        .iter()
+        .map(|t| rel_of(&t.src_path))
+        .chain(std::iter::once("build.rs".to_owned()))
+        .collect();
+    let canon_dir = std::fs::canonicalize(&p.dir).unwrap_or_else(|_| p.dir.clone());
+    for (rel, text) in &files {
+        let product = product_of(rel);
+        src.identifiers(rel, text);
+        if product {
+            src.literals(rel, text);
+        }
+        let fname = Path::new(rel)
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or_default();
+        let md = if roots.contains(rel) || ["lib.rs", "main.rs", "mod.rs"].contains(&fname) {
+            ModDir::Owns
+        } else {
+            ModDir::Nested
+        };
+        // SEAM-01 INV-WS-62: every `include!`, `#[path]` and out-of-line `mod x;` is followed, so a module file
+        // outside the walked directories (beside a package-root `lib.rs` or `build.rs`) is read too (#592 B1)
+        let opts = Follow {
+            modules: Some(md),
+            strict: true,
+            walked: Some(&walked),
+        };
+        let (reached, errs) = follow_sources(&p.dir, &p.dir.join(rel), text, product, opts);
+        for e in errs {
+            // SEAM-01 INV-WS-62: an include or module the scan cannot follow hides code from rules (c) and (d) (fail
+            // closed)
+            src.out.insert(format!(
+                "INV-WS-62: {}: {rel}: {e}; the attestation scan cannot read it (fail closed)",
+                p.name
+            ));
+        }
+        for r in &reached {
+            if r.via == "module reached from" {
+                src.scan
+                    .module_files
+                    .insert((p.name.clone(), r.path.clone()));
+            }
+            let shown = r
+                .path
+                .strip_prefix(&canon_dir)
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| r.path.display().to_string());
+            let shown = format!("{shown} ({} {rel})", r.via);
+            let own = walked.get(&r.path);
+            if own.is_none() {
+                src.identifiers(&shown, &r.text);
+            }
+            // a dev or unwalked file pulled into product code is compiled as product, so it is read as product
+            if r.product && own != Some(&true) {
+                src.literals(&shown, &r.text);
+            }
+        }
+    }
+    let findings: Vec<String> = out.into_iter().collect();
+    for e in findings {
+        scan.findings.err(e);
+    }
+}
+
+/// The per-package state of rules (c) and (d).
+struct SourceScan<'a> {
+    pkg: &'a str,
+    b: &'a AttestationBoundary,
+    crate_paths: &'a BTreeSet<String>,
+    ident_re: &'a Regex,
+    /// identifier → its banned token, if any (identifiers repeat, so each is tokenized once)
+    tokens: BTreeMap<String, Option<String>>,
+    out: &'a mut BTreeSet<String>,
+    scan: &'a mut AttestationScan,
+}
+
+impl SourceScan<'_> {
+    /// Rule (c): the identifiers of one file, one finding per (file, identifier) at its first line.
+    fn identifiers(&mut self, rel: &str, text: &str) {
+        let code = scan_code(text);
+        let mut seen = BTreeSet::new();
+        for m in self.ident_re.find_iter(&code) {
+            let id = m.as_str();
+            if id.chars().next().is_some_and(|c| c.is_numeric()) {
+                continue;
+            }
+            // SEAM-01 INV-WS-62: the linker names its providers' crates, and only their crate paths are exempt
+            if self.crate_paths.contains(id) {
+                *self.scan.linker_paths.entry(id.to_owned()).or_default() += 1;
+                continue;
+            }
+            let b = self.b;
+            let tok = self
+                .tokens
+                .entry(id.to_owned())
+                .or_insert_with(|| b.banned_token(id))
+                .clone();
+            // SEAM-01 INV-WS-62: no core identifier names an attestation format (SEAM-16 INV-EXT-82, CT-EXT-92)
+            if let Some(tok) = tok
+                && seen.insert(id.to_owned())
+            {
+                self.out.insert(format!(
+                    "INV-WS-62: (c) {}: {rel}:{}: identifier `{id}` carries the banned token `{tok}`; hardware \
+                     attestation names stay in the attestation providers (SEAM-16 INV-EXT-82)",
+                    self.pkg,
+                    line_of(&code, m.start())
+                ));
+            }
+        }
+    }
+
+    /// Rule (d): the product string literals of one file (its `#[cfg(test)]` items excluded).
+    fn literals(&mut self, rel: &str, text: &str) {
+        // SEAM-01 INV-WS-62: only a #[cfg(test)] attached to an item excludes code (a field or arm attribute does not)
+        let spans = cfg_test_item_spans(&scan_code(text));
+        for (at, lit) in string_literals(text) {
+            if spans.iter().any(|&(s, e)| s <= at && at <= e) {
+                continue;
+            }
+            let Some(tok) = self.b.banned_token(&lit) else {
+                continue;
+            };
+            let line = line_of(text, at);
+            // SEAM-01 INV-WS-62: an allowed literal is byte-equal to its entry and used only in its packages (M1)
+            match self.b.allowed_literals.iter().find(|a| a.literal == lit) {
+                Some(a) if a.packages.iter().any(|x| x == self.pkg) => {
+                    self.scan.literals_matched.insert(lit);
+                }
+                Some(a) => {
+                    self.out.insert(format!(
+                        "INV-WS-62: (d) {}: {rel}:{line}: product literal {lit:?} carries the banned token `{tok}`; \
+                         it is an allowed literal only in {:?}",
+                        self.pkg, a.packages
+                    ));
+                }
+                None => {
+                    self.out.insert(format!(
+                        "INV-WS-62: (d) {}: {rel}:{line}: product literal {lit:?} carries the banned token `{tok}` \
+                         and equals no [attestation-boundary] allowed-literals entry (exact match)",
+                        self.pkg
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The 1-based line of byte offset `at` in `text`.
+fn line_of(text: &str, at: usize) -> usize {
+    text.as_bytes()
+        .iter()
+        .take(at)
+        .filter(|&&c| c == b'\n')
+        .count()
+        + 1
 }
 
 /// Entry point: loads the workspace and layers.toml, runs the checks, prints the report.
@@ -5440,9 +6666,10 @@ mod tests {
         );
     }
 
-    /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026) and 0.52 (XO ruling, 4 November 2026): nv-stx-agent mints exactly
-    /// these five of the kinds whose SEAM-02 §3.2 issuer cell names its management host: `PrincipalId` 0x000F, `NodeId`
-    /// 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B and `RealmId` 0x00D0. None
+    /// SEAM-01 0.29 (nv-stx ruling, 3 November 2026), 0.52 (XO ruling, 4 November 2026) and 0.63: nv-stx-agent mints
+    /// exactly these six of the kinds whose SEAM-02 §3.2 issuer cell names its management host: `PrincipalId` 0x000F,
+    /// `NodeId` 0x0010, `CredentialId` 0x0018 (SEAM-02 0.30, node realm), `EnrollmentClaimId` 0x001B, `AuditEventId`
+    /// 0x00A3 (SEAM-02 0.31: the J1 writer, SEAM-18 OD-TEL-23 (a)) and `RealmId` 0x00D0. None
     /// is kernel-issued, so `nv-stx-kernel::ids::mint` cannot draw them for it (0.53: the agent's `[mint.kernel-kinds]`
     /// row is 0x0016 only). Its sibling binaries in the same package directory (`nv-stx-helper`) get no grant.
     #[test]
@@ -5481,6 +6708,7 @@ mod tests {
             "NodeId",
             "CredentialId",
             "EnrollmentClaimId",
+            "AuditEventId",
             "RealmId",
         ] {
             for src in forms(k) {
@@ -5516,7 +6744,7 @@ mod tests {
         assert_eq!(
             l.mint_kinds().get("nv-stx-agent").cloned(),
             Some(
-                ["0x000F", "0x0010", "0x0018", "0x001B", "0x00D0"]
+                ["0x000F", "0x0010", "0x0018", "0x001B", "0x00A3", "0x00D0"]
                     .map(String::from)
                     .to_vec()
             )
@@ -7913,6 +9141,1135 @@ mod tests {
                 "{pkg} {rel}"
             );
         }
+    }
+
+    // ---- CT-WS-63 (SEAM-01 0.51, INV-WS-62; SEAM-16 CT-EXT-92's identifier half) ----
+
+    const TPM: &str = "nv-stx-attest-tpm";
+    const BF3: &str = "nv-stx-attest-bf3";
+
+    /// A synthetic package whose sources are real files in a temporary directory, so rules (c) and (d) read them
+    /// (`test_pkg` has no source directory; plan-check L5).
+    fn src_pkg(name: &str, tag: &str, files: &[(&str, &str)]) -> Pkg {
+        let mut p = test_pkg(name, meta(None), &[]);
+        p.dir = pkg_dir(&format!("ws63-{tag}"), files);
+        p
+    }
+
+    /// The INV-WS-62 scan of a synthetic workspace under the committed tables; the temporary directories are removed.
+    fn scan62(pkgs: Vec<Pkg>) -> AttestationScan {
+        let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
+        let scan = attestation_scan(&ws(pkgs), &layers());
+        for d in dirs.iter().filter(|d| d.starts_with(std::env::temp_dir())) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        scan
+    }
+
+    /// Records `want` as missed when `f` lacks it, so a DENY test reports every missing INV-WS-62 finding at once (a
+    /// mutant that disables a rule then names every DENY case it turns red, not only the first).
+    fn miss(f: &Findings, want: &str, misses: &mut Vec<String>) {
+        if !f.has(want) {
+            misses.push(format!("{want}\n    got: {:?}", f.errors));
+        }
+    }
+
+    /// Fails with every missed finding.
+    fn assert_no_misses(misses: &[String]) {
+        assert!(
+            misses.is_empty(),
+            "{} INV-WS-62 finding(s) missing:\n{}",
+            misses.len(),
+            misses.join("\n")
+        );
+    }
+
+    /// `from` with one first-party edge to `to` of the given kind.
+    fn edge(from: &str, to: &str, kind: DepKind, optional: bool) -> Pkg {
+        let mut p = test_pkg(from, meta(None), &[to]);
+        p.deps[0].kind = kind;
+        p.deps[0].optional = optional;
+        p
+    }
+
+    /// CT-WS-63 (INV-WS-62): the one tokenizer of rules (b), (c) and (d). DENY: each banned form yields its banned
+    /// token, through acronym ends, digit runs and case folding. PRESERVE: the near misses (BF3 hardware-class names
+    /// included, since `bf3` is not a banned word) yield none.
+    #[test]
+    fn ct_ws_63_tokenizer_splits_acronyms_digits_and_case() {
+        let b = layers().attestation_boundary;
+        assert_eq!(attestation_tokens("Tpm20QuoteV1"), ["tpm", "quote", "v"]);
+        assert_eq!(attestation_tokens("TPM2B_DIGEST"), ["tpm", "b", "digest"]);
+        assert_eq!(
+            attestation_tokens("SPDMResponse"),
+            ["spdm", "spdmr", "response"]
+        );
+        assert_eq!(
+            attestation_tokens("PCRSelection"),
+            ["pcr", "pcrs", "selection"]
+        );
+        // #592 MED-1: an acronym before a lower-case letter also yields the acronym with its last capital
+        assert_eq!(
+            attestation_tokens("TPMv2Quote"),
+            ["tp", "tpm", "mv", "quote"]
+        );
+        assert_eq!(attestation_tokens("SPDMs"), ["spd", "spdm", "ms"]);
+        assert_eq!(attestation_tokens("PCRs"), ["pc", "pcr", "rs"]);
+        assert_eq!(attestation_tokens("bf3-b3220"), ["bf", "b"]);
+        assert!(attestation_tokens("").is_empty() && attestation_tokens("_-3.").is_empty());
+        for (text, tok) in [
+            ("Tpm20QuoteV1", "tpm"),
+            ("tpm2", "tpm"),
+            ("PcrSelection", "pcr"),
+            ("spdm_request", "spdm"),
+            ("TPM2B_DIGEST", "tpm"),
+            ("TPMQuote", "tpm"),
+            ("SPDMResponse", "spdm"),
+            ("TPMI_ALG_HASH", "tpmi"),
+            ("TPMS_ATTEST", "tpms"),
+            ("Esys_Quote", "esys"),
+            ("tpm2-quote", "tpm"),
+            ("TPM", "tpm"),
+            ("TSSContext", "tss"),
+            ("tss2Esys", "tss"),
+            ("read_pcrs", "pcrs"),
+            ("NitroTPM", "nitro"),
+            ("nitrotpm", "nitrotpm"),
+            ("redfish.v1", "redfish"),
+            ("Tss2_Tcti_Init", "tss"),
+            ("tcti_ctx", "tcti"),
+            ("fapi_get", "fapi"),
+            ("TPMv2Quote", "tpm"),
+            ("SPDMv1Session", "spdm"),
+            ("TPMs", "tpm"),
+            ("SPDMs", "spdm"),
+            ("PCRs", "pcr"),
+        ] {
+            assert_eq!(b.banned_token(text).as_deref(), Some(tok), "{text}");
+        }
+        for near in [
+            "PcreRegex",
+            "Pcre2",
+            "nitrogen",
+            "Severity",
+            "stpm",
+            "pcrc",
+            "LookupCredential",
+            "filesystem",
+            "Bf3Dpu",
+            "bf3_dpu",
+            "bf3-b3220",
+            "nv-stx-attest-bf3",
+            "provider-attest-bf3",
+            // the acronym-end run of MED-1 on acronyms that are not attestation vocabulary
+            "HTTPServer",
+            "PCIe",
+            "TLSv13",
+            "DPUs",
+        ] {
+            assert_eq!(b.banned_token(near), None, "{near}");
+        }
+    }
+
+    /// CT-WS-63 (INV-WS-62 (d)): the literals rule (d) reads are the compiler's: comments and char literals hold none,
+    /// escapes are decoded, raw strings are read as written, and a raw identifier is not a raw string.
+    #[test]
+    fn ct_ws_63_string_literals_are_read_like_the_compiler() {
+        let src = "// \"tpm\" in a comment\n/* \"spdm\" /* nested \"pcr\" */ */\nlet a = \"plain \\\"q\\\" \\x54\\u{50}M\";\nlet b = r#\"raw \"tpm\" \"#;\nlet c = br\"bytes\";\nlet d = '\"'; let e: &'x u8; let f = \"after\";\nlet g = r#tpm;\nlet h = \"line \\\n    cont\";\nlet i = 'é';\n";
+        let lits: Vec<String> = string_literals(src).into_iter().map(|(_, s)| s).collect();
+        assert_eq!(
+            lits,
+            [
+                "plain \"q\" TPM",
+                "raw \"tpm\" ",
+                "bytes",
+                "after",
+                "line cont"
+            ]
+        );
+        // the offset is the literal's own, so a #[cfg(test)] span computed on the stripped text contains it
+        let at = string_literals("fn a() {}\nconst X: &str = \"x\";\n")[0].0;
+        assert_eq!(at, "fn a() {}\nconst X: &str = ".len());
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (c)), DENY: an identifier with a banned token in a core package is refused, in `src/`,
+    /// in `tests/`, in `build.rs` and in a non-`.rs` file an `include!` reaches. Each finding names the rule, the
+    /// package, the file and line, and the identifier.
+    #[test]
+    fn ct_ws_63_core_identifiers_with_attestation_names_are_refused() {
+        let mut misses = Vec::new();
+        for (i, (id, src)) in [
+            ("Tpm20QuoteV1", "pub enum F { Tpm20QuoteV1 }\n"),
+            ("tpm2", "use x::tpm2;\n"),
+            ("PcrSelection", "pub struct PcrSelection;\n"),
+            ("spdm_request", "fn spdm_request() {}\n"),
+            ("TPM2B_DIGEST", "const TPM2B_DIGEST: u16 = 0;\n"),
+            ("TPMQuote", "struct TPMQuote;\n"),
+            ("SPDMResponse", "struct SPDMResponse;\n"),
+            ("TPMI_ALG_HASH", "type TPMI_ALG_HASH = u16;\n"),
+            ("Esys_Quote", "fn Esys_Quote() {}\n"),
+            ("TSSContext", "struct TSSContext;\n"),
+            ("tss2Esys", "fn tss2Esys() {}\n"),
+            // #592 MED-1: an acronym before a lower-case letter
+            ("TPMv2Quote", "struct TPMv2Quote;\n"),
+            ("SPDMv1Session", "struct SPDMv1Session;\n"),
+            ("TPMs", "struct TPMs;\n"),
+            ("SPDMs", "struct SPDMs;\n"),
+            ("PCRs", "type PCRs = u8;\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = src_pkg("nv-stx-identity", &format!("c-{i}"), &[("src/lib.rs", src)]);
+            let f = scan62(vec![p]).findings;
+            let want =
+                format!("INV-WS-62: (c) nv-stx-identity: src/lib.rs:1: identifier `{id}` carries");
+            miss(&f, &want, &mut misses);
+        }
+        let p = src_pkg(
+            "nv-stx-agent",
+            "c-more",
+            &[
+                ("src/lib.rs", "include!(\"gen.in\");\n"),
+                ("src/gen.in", "fn pcr_extend() {}\n"),
+                ("tests/t.rs", "#[test]\nfn tpm_quote_roundtrip() {}\n"),
+                ("build.rs", "fn main() {\n    let spdm = 1;\n}\n"),
+            ],
+        );
+        let f = scan62(vec![p]).findings;
+        for want in [
+            "INV-WS-62: (c) nv-stx-agent: src/gen.in (included from src/lib.rs):1: identifier `pcr_extend`",
+            "INV-WS-62: (c) nv-stx-agent: tests/t.rs:2: identifier `tpm_quote_roundtrip`",
+            "INV-WS-62: (c) nv-stx-agent: build.rs:2: identifier `spdm`",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        assert_no_misses(&misses);
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (d)), DENY: a product literal with a banned token is refused unless it equals an allowed
+    /// entry of its own package: `"tpm2-quote"`, `"TPM"`, an escaped spelling, literals that contain an allowed entry
+    /// without equalling it (`"tpm-vendor-2"` in nv-stx-identity and `"x-provider-attest-tpm"` in nv-stx-verifier,
+    /// where the contained entry is allowed), an allowed literal outside its packages (plan-check M1), a literal in
+    /// `build.rs`, and one in a `tests/` file that product code pulls in with `#[path]`.
+    #[test]
+    fn ct_ws_63_core_product_literals_with_attestation_names_are_refused() {
+        let lib = "pub const A: &str = \"tpm2-quote\";\npub const B: &str = \"TPM\";\npub const C: &str = \"tpm-vendor-2\";\npub const E: &[u8] = b\"\\x54PM-quote\";\n";
+        let identity = src_pkg(
+            "nv-stx-identity",
+            "d-identity",
+            &[
+                ("src/lib.rs", lib),
+                ("build.rs", "fn main() {\n    let _ = \"spdm\";\n}\n"),
+            ],
+        );
+        let verifier = src_pkg(
+            "nv-stx-verifier",
+            "d-verifier",
+            &[(
+                "src/main.rs",
+                "fn main() {\n    let _ = \"x-provider-attest-tpm\";\n}\n",
+            )],
+        );
+        let agent = src_pkg(
+            "nv-stx-agent",
+            "d-agent",
+            &[(
+                "src/lib.rs",
+                "pub const T: &str = \"tpm-vendor\";\n#[cfg(feature = \"provider-attest-tpm\")]\npub fn f() {}\n",
+            )],
+        );
+        let kms = src_pkg(
+            "nv-stx-kms-core",
+            "d-kms",
+            &[
+                (
+                    "src/lib.rs",
+                    "#[path = \"../tests/shared.rs\"]\nmod shared;\n",
+                ),
+                ("tests/shared.rs", "pub const X: &str = \"pcr-bank\";\n"),
+            ],
+        );
+        let f = scan62(vec![identity, verifier, agent, kms]).findings;
+        let mut misses = Vec::new();
+        let none = "and equals no [attestation-boundary] allowed-literals entry (exact match)";
+        for want in [
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:1: product literal \"tpm2-quote\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:2: product literal \"TPM\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:3: product literal \"tpm-vendor-2\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: src/lib.rs:4: product literal \"TPM-quote\" carries the banned token `tpm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-identity: build.rs:2: product literal \"spdm\" carries the banned token `spdm` {none}"),
+            format!("INV-WS-62: (d) nv-stx-verifier: src/main.rs:2: product literal \"x-provider-attest-tpm\" carries the banned token `tpm` {none}"),
+            "INV-WS-62: (d) nv-stx-agent: src/lib.rs:1: product literal \"tpm-vendor\" carries the banned token `tpm`; it is an allowed literal only in [\"nv-stx-identity\"]".to_owned(),
+            "INV-WS-62: (d) nv-stx-agent: src/lib.rs:2: product literal \"provider-attest-tpm\" carries the banned token `tpm`; it is an allowed literal only in [\"nv-stx-verifier\"]".to_owned(),
+            format!("INV-WS-62: (d) nv-stx-kms-core: tests/shared.rs (included from src/lib.rs):1: product literal \"pcr-bank\" carries the banned token `pcr` {none}"),
+        ] {
+            miss(&f, &want, &mut misses);
+        }
+        assert_no_misses(&misses);
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (b)). DENY: a core feature naming a format (`verify-tpm` on nv-stx-identity,
+    /// `collect-spdm` on nv-stx-agent); the linker's `provider-attest-tpm` that does not enable the dependency, and a
+    /// `provider-attest-*` name for no member; a member whose `default` set enables `verify`, directly or through a
+    /// chain (plan-check M7). PRESERVE: a core `pcre-regex` feature, the real verifier and provider manifests, and the
+    /// features of out-of-scope packages (a tool, a CP provider).
+    #[test]
+    fn ct_ws_63_feature_names_and_the_default_off_verifier_half() {
+        let with = |name: &str, feats: &[(&str, &[&str])]| {
+            let mut p = test_pkg(name, meta(None), &[]);
+            for (k, v) in feats {
+                let vals = v.iter().map(|x| (*x).to_owned()).collect();
+                p.features.insert((*k).to_owned(), vals);
+            }
+            p
+        };
+        let mut misses = Vec::new();
+        let f = scan62(vec![
+            with("nv-stx-identity", &[("verify-tpm", &[])]),
+            with("nv-stx-agent", &[("collect-spdm", &[])]),
+            with(
+                "nv-stx-verifier",
+                &[
+                    ("provider-attest-tpm", &["nv-stx-attest-tpm/verify"]),
+                    ("provider-attest-tpm2", &["dep:nv-stx-attest-tpm"]),
+                ],
+            ),
+        ])
+        .findings;
+        for want in [
+            "INV-WS-62: (b) nv-stx-identity: feature `verify-tpm` carries the banned token `tpm`",
+            "INV-WS-62: (b) nv-stx-agent: feature `collect-spdm` carries the banned token `spdm`",
+            "INV-WS-62: (b) nv-stx-verifier: feature `provider-attest-tpm` carries the banned token `tpm`",
+            "INV-WS-62: (b) nv-stx-verifier: feature `provider-attest-tpm2` carries the banned token `tpm`",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        for default in [&["verify"][..], &["full"][..]] {
+            let p = with(
+                TPM,
+                &[("default", default), ("full", &["verify"]), ("verify", &[])],
+            );
+            let f = scan62(vec![p]).findings;
+            let want =
+                "INV-WS-62: (b) nv-stx-attest-tpm: its `default` feature set enables `verify`";
+            if !f.has(want) {
+                misses.push(format!(
+                    "{want} (default = {default:?})\n    got: {:?}",
+                    f.errors
+                ));
+            }
+        }
+        assert_no_misses(&misses);
+        let verifier = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        assert!(
+            verifier.features.contains_key("provider-attest-tpm")
+                && verifier.features.contains_key("provider-attest-bf3"),
+            "harness: the real verifier features are parsed"
+        );
+        let members = [
+            (
+                TPM,
+                include_str!("../../../providers/attest-tpm/Cargo.toml"),
+            ),
+            (
+                BF3,
+                include_str!("../../../providers/attest-bf3/Cargo.toml"),
+            ),
+        ]
+        .map(|(n, m)| service_from_manifest(n, m));
+        assert!(
+            members
+                .iter()
+                .all(|m| m.features.contains_key(VERIFY_FEATURE))
+        );
+        let mut pkgs = vec![
+            verifier,
+            with("nv-stx-format", &[("pcre-regex", &[])]),
+            with("xtask", &[("tpm-sim", &[])]),
+            with("nv-stx-cp-019-tikv-metadata", &[("tpm-seal", &[])]),
+        ];
+        pkgs.extend(members);
+        let f = scan62(pkgs).findings;
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (a)). DENY: a dev edge nv-stx-identity → attest-tpm, nv-stx-agent → attest-bf3 (even
+    /// optional), a non-optional verifier edge, the verifier's build and dev edges, nv-stx-scenarios (layer T, which
+    /// the layer table lets depend on anything) and an lb build edge, and a member → member edge; each finding names
+    /// rule (a) and the edge. Rule (a) is the only rule that refuses the T-layer and build edges, and its finding is
+    /// what the agent and non-optional verifier cases must meet (older rules refuse those two too). PRESERVE: the
+    /// verifier's optional normal edges.
+    #[test]
+    fn ct_ws_63_edges_to_attestation_providers_are_confined() {
+        let l = layers();
+        let only = "only the linker nv-stx-verifier may depend on an attestation provider";
+        let mut misses = Vec::new();
+        for (p, want) in [
+            (
+                edge("nv-stx-identity", TPM, DepKind::Dev, false),
+                format!("INV-WS-62: (a) nv-stx-identity -> nv-stx-attest-tpm (Dev edge): {only}"),
+            ),
+            (
+                edge("nv-stx-agent", BF3, DepKind::Normal, true),
+                format!("INV-WS-62: (a) nv-stx-agent -> nv-stx-attest-bf3 (Normal edge): {only}"),
+            ),
+            (
+                edge("nv-stx-verifier", TPM, DepKind::Normal, false),
+                "INV-WS-62: (a) nv-stx-verifier -> nv-stx-attest-tpm is not optional".to_owned(),
+            ),
+            (
+                edge("nv-stx-verifier", TPM, DepKind::Build, true),
+                "INV-WS-62: (a) nv-stx-verifier -> nv-stx-attest-tpm is a Build edge".to_owned(),
+            ),
+            (
+                edge("nv-stx-verifier", BF3, DepKind::Dev, false),
+                "INV-WS-62: (a) nv-stx-verifier -> nv-stx-attest-bf3 is a Dev edge".to_owned(),
+            ),
+            (
+                edge("nv-stx-scenarios", TPM, DepKind::Normal, false),
+                format!(
+                    "INV-WS-62: (a) nv-stx-scenarios -> nv-stx-attest-tpm (Normal edge): {only}"
+                ),
+            ),
+            (
+                edge("nv-stx-lb", BF3, DepKind::Build, false),
+                format!("INV-WS-62: (a) nv-stx-lb -> nv-stx-attest-bf3 (Build edge): {only}"),
+            ),
+            (
+                edge(TPM, BF3, DepKind::Normal, false),
+                format!(
+                    "INV-WS-62: (a) nv-stx-attest-tpm -> nv-stx-attest-bf3 (Normal edge): {only}"
+                ),
+            ),
+        ] {
+            let f = attestation_scan(&ws(vec![p]), &l).findings;
+            miss(&f, &want, &mut misses);
+        }
+        assert_no_misses(&misses);
+        // the older rules do not see the T-layer edge or a build edge of an artifact to a provider
+        let t = ws(vec![edge("nv-stx-scenarios", TPM, DepKind::Normal, false)]);
+        let f = only_edges(&t, &l);
+        assert!(f.ok() && check_core_plugin_boundary(&t, &l).ok(), "{f:?}");
+        let build = ws(vec![edge("nv-stx-lb", BF3, DepKind::Build, false)]);
+        assert!(check_core_plugin_boundary(&build, &l).ok() && check_forbidden(&build, &l).ok());
+        // the provider → provider rule already refuses member → member (INV-WS-07)
+        let mm = ws(vec![edge(TPM, BF3, DepKind::Normal, false)]);
+        assert!(
+            only_edges(&mm, &l).has("L5 nv-stx-attest-tpm -> L5 nv-stx-attest-bf3 is not allowed")
+        );
+        // two DENYs are refused by older rules as well, so their INV-WS-62 assertions above are what rule (a) must meet
+        let agent = ws(vec![edge("nv-stx-agent", BF3, DepKind::Normal, true)]);
+        assert!(check(&agent, &l).has(
+            "INV-WS-07: nv-stx-agent -> nv-stx-attest-bf3 is not in its [artifacts] linkage list"
+        ));
+        let strict = ws(vec![edge("nv-stx-verifier", TPM, DepKind::Normal, false)]);
+        assert!(check_core_plugin_boundary(&strict, &l).has(
+            "INV-WS-60: nv-stx-verifier depends on provider nv-stx-attest-tpm unconditionally"
+        ));
+        // PRESERVE: the linker's two optional normal edges
+        let mut v = edge("nv-stx-verifier", TPM, DepKind::Normal, true);
+        v.deps
+            .extend(edge("nv-stx-verifier", BF3, DepKind::Normal, true).deps);
+        let f = attestation_scan(&ws(vec![v]), &l).findings;
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// CT-WS-63 (INV-WS-62), PRESERVE: a member's own TPM identifiers and literals; core comments and doc comments
+    /// naming TPM, SPDM and PCR; each allowed literal in its own package; `"generic tpm"` inside `#[cfg(test)]`, a
+    /// literal in an out-of-line `#[cfg(test)] mod` file (plan-check M4) and literals in `tests/`; topology's BF3
+    /// vocabulary (`DpuClass::Bf3Dpu`, `"bf3_dpu"`, `"bf3-b3220"`); the verifier's `cfg(feature =
+    /// "provider-attest-tpm")` and `nv_stx_attest_tpm::PROVIDER`; near-miss identifiers; and out-of-scope packages (a
+    /// tool, a CP provider, the testkit) naming TPM. Each PRESERVE is paired: the same source moved into scope, out of
+    /// `#[cfg(test)]` or out of the linker is refused.
+    #[test]
+    fn ct_ws_63_preserve_comments_tests_members_allowed_literals_and_out_of_scope() {
+        let mut member = src_pkg(
+            TPM,
+            "p-member",
+            &[(
+                "src/lib.rs",
+                "pub struct Tpm20QuoteV1;\npub fn tpms_attest() -> &'static str { \"tpm2-quote\" }\n",
+            )],
+        );
+        member.features.insert(VERIFY_FEATURE.into(), vec![]);
+        let identity_lib = "//! The TPM quote format lives in nv-stx-attest-tpm (SPDM in nv-stx-attest-bf3).\n/// Verifies a TPM quote over the PCR selection (NitroTPM too).\npub fn verify() {}\n/* TPMS_ATTEST, Esys_Quote */\npub fn trust_root() -> &'static str { \"tpm-vendor\" }\npub const OWNER: &str = \"nv-stx-attest-tpm\";\npub const BF3: &str = \"nv-stx-attest-bf3\";\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let _ = \"generic tpm\"; }\n}\n#[cfg(test)]\nmod outofline;\n";
+        let identity = src_pkg(
+            "nv-stx-identity",
+            "p-identity",
+            &[
+                ("src/lib.rs", identity_lib),
+                ("src/outofline.rs", "const X: &str = \"tpm-bundle\";\n"),
+                (
+                    "tests/t.rs",
+                    "const DEV: &str = \"/dev/tpmrm0\";\nconst C: &str = \"[case v-service-generic-tpm]\";\n",
+                ),
+            ],
+        );
+        let kms_core = src_pkg(
+            "nv-stx-kms-core",
+            "p-kms-core",
+            &[(
+                "src/lib.rs",
+                "pub fn id() -> &'static str { \"kms-custody-tpm-bootstrap\" }\n",
+            )],
+        );
+        let kms_proto = src_pkg(
+            "nv-stx-kms-proto",
+            "p-kms-proto",
+            &[(
+                "src/lib.rs",
+                "pub const IDS: &[&str] = &[\"kms-custody-tpm-bootstrap\"];\n",
+            )],
+        );
+        let verifier_main = "#[cfg(feature = \"provider-attest-bf3\")]\nfn link_bluefield() -> u8 { nv_stx_attest_bf3::PROVIDER }\n#[cfg(feature = \"provider-attest-tpm\")]\nfn link_generic() -> u8 { nv_stx_attest_tpm::PROVIDER }\nfn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(cfg!(feature = \"provider-attest-tpm\"), \"format 4 iff the TPM provider is linked\"); }\n}\n";
+        let mut verifier = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]);
+        let topology = src_pkg(
+            "nv-stx-topology",
+            "p-topology",
+            &[(
+                "src/lib.rs",
+                "pub enum DpuClass { Bf3Dpu }\npub const WIRE: &str = \"bf3_dpu\";\npub const SKU: &str = \"bf3-b3220\";\n",
+            )],
+        );
+        let mut format = src_pkg(
+            "nv-stx-format",
+            "p-format",
+            &[(
+                "src/lib.rs",
+                "pub struct PcreRegex;\npub fn nitrogen() {}\npub enum Severity { Low }\npub fn stpm() {}\npub fn pcrc() {}\n",
+            )],
+        );
+        format.features.insert("pcre-regex".into(), vec![]);
+        let tool_src = "fn tpm_probe() -> &'static str { \"tpm2-quote\" }\n";
+        let outside = [
+            src_pkg("xtask", "p-xtask", &[("src/main.rs", tool_src)]),
+            src_pkg(
+                "nv-stx-plugin",
+                "p-plugin",
+                &[("src/main.rs", "fn spdm_dump() {}\n")],
+            ),
+            src_pkg(
+                "nv-stx-cp-019-tikv-metadata",
+                "p-cp019",
+                &[("src/lib.rs", "pub struct TpmSeal;\n")],
+            ),
+            src_pkg(
+                "nv-stx-testkit",
+                "p-testkit",
+                &[("src/lib.rs", "pub struct PcrBank;\n")],
+            ),
+        ];
+        let mut pkgs = vec![
+            member, identity, kms_core, kms_proto, verifier, topology, format,
+        ];
+        pkgs.extend(outside);
+        let scan = scan62(pkgs);
+        assert!(scan.findings.ok(), "{:?}", scan.findings);
+        // not vacuous: the core was read, every allowed literal matched its own package's site, and both crate paths
+        // were exempted in the linker
+        for p in [
+            "nv-stx-identity",
+            "nv-stx-kms-core",
+            "nv-stx-kms-proto",
+            "nv-stx-verifier",
+            "nv-stx-topology",
+        ] {
+            assert!(scan.scope.contains(p), "{p}");
+        }
+        for p in [
+            TPM,
+            "xtask",
+            "nv-stx-plugin",
+            "nv-stx-cp-019-tikv-metadata",
+            "nv-stx-testkit",
+        ] {
+            assert!(!scan.scope.contains(p), "{p}");
+        }
+        let all: BTreeSet<String> = ALLOWED_LITERALS_CEILING
+            .iter()
+            .map(|(l, _)| (*l).to_owned())
+            .collect();
+        assert_eq!(scan.literals_matched, all);
+        let paths: Vec<&String> = scan.linker_paths.keys().collect();
+        assert_eq!(paths, ["nv_stx_attest_bf3", "nv_stx_attest_tpm"]);
+        // the paired negatives: the tool's source as a core crate, the member's under nv-stx-identity, `"generic tpm"`
+        // outside #[cfg(test)], and the linker's crate path in another package
+        let mut misses = Vec::new();
+        let f = scan62(vec![
+            src_pkg("nv-stx-kernel", "p-neg-kernel", &[("src/lib.rs", tool_src)]),
+            src_pkg(
+                "nv-stx-identity",
+                "p-neg-identity",
+                &[(
+                    "src/lib.rs",
+                    "pub struct Tpm20QuoteV1;\nfn t() { let _ = \"generic tpm\"; }\n",
+                )],
+            ),
+            src_pkg(
+                "nv-stx-agent",
+                "p-neg-agent",
+                &[(
+                    "src/lib.rs",
+                    "fn f() -> u8 { nv_stx_attest_tpm::PROVIDER }\n",
+                )],
+            ),
+        ])
+        .findings;
+        for want in [
+            "INV-WS-62: (c) nv-stx-kernel: src/lib.rs:1: identifier `tpm_probe`",
+            "INV-WS-62: (d) nv-stx-kernel: src/lib.rs:1: product literal \"tpm2-quote\"",
+            "INV-WS-62: (c) nv-stx-identity: src/lib.rs:1: identifier `Tpm20QuoteV1`",
+            "INV-WS-62: (d) nv-stx-identity: src/lib.rs:2: product literal \"generic tpm\"",
+            "INV-WS-62: (c) nv-stx-agent: src/lib.rs:1: identifier `nv_stx_attest_tpm`",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        assert_no_misses(&misses);
+    }
+
+    /// CT-WS-63 (INV-WS-62; plan-check M2, M6): the tables. PRESERVE: the committed tables pass. DENY, each one edit to
+    /// `layers.toml` that would widen the check: a banned word, the prefix or a scope layer dropped below xtask's
+    /// floor; an allowed literal added or allowed in another package beyond xtask's ceiling; an entry without a banned
+    /// token; another linker; a member missing from the linker's `[artifacts]` row or outside L5; a word that no token
+    /// can match. And an `nv-stx-attest-*` package that is not a member is refused (it would escape rule (a)).
+    #[test]
+    fn ct_ws_63_tables_floor_ceiling_and_registration() {
+        let text = include_str!("../../../schemas/workspace/layers.toml");
+        let table = |t: &str, w: &Workspace| {
+            let mut f = Findings::default();
+            check_attestation_table(w, &Layers::parse(t).unwrap(), &mut f);
+            f
+        };
+        let none = Workspace::default();
+        let f = table(text, &none);
+        assert!(f.ok(), "{f:?}");
+        let edit = |from: &str, to: &str| {
+            assert!(
+                text.contains(from),
+                "the layers.toml text {from:?} moved; update this test"
+            );
+            text.replacen(from, to, 1)
+        };
+        let t = "INV-WS-62: [attestation-boundary]";
+        let mut misses = Vec::new();
+        for (changed, want) in [
+            (
+                edit("\"tpm\", \"tss\", \"pcr\"", "\"tpm\", \"pcr\""),
+                format!("{t} banned-words lacks \"tss\", which xtask's floor keeps"),
+            ),
+            (
+                edit("banned-prefixes = [\"tpm\"]", "banned-prefixes = []"),
+                format!("{t} banned-prefixes lacks \"tpm\""),
+            ),
+            (
+                edit("\"L1\", \"L2\", \"L2n\"", "\"L1\", \"L2n\""),
+                format!("{t} scope-layers lacks \"L2\""),
+            ),
+            (
+                edit(
+                    "{ literal = \"tpm-vendor\", packages = [\"nv-stx-identity\"]",
+                    "{ literal = \"tpm-vendor\", packages = [\"nv-stx-identity\", \"nv-stx-agent\"]",
+                ),
+                format!("{t} allowed literal \"tpm-vendor\" is allowed in nv-stx-agent, which xtask's ALLOWED_LITERALS_CEILING does not allow"),
+            ),
+            (
+                edit(
+                    "allowed-literals = [\n",
+                    "allowed-literals = [\n  { literal = \"tpm-quote\", packages = [\"nv-stx-identity\"], reason = \"x\" },\n",
+                ),
+                format!("{t} allowed literal \"tpm-quote\" is not in xtask's ALLOWED_LITERALS_CEILING"),
+            ),
+            (
+                edit(
+                    "allowed-literals = [\n",
+                    "allowed-literals = [\n  { literal = \"nv-stx-attest-bf3\", packages = [\"nv-stx-identity\"], reason = \"x\" },\n",
+                ),
+                format!("{t} allowed literal \"nv-stx-attest-bf3\" carries no banned token"),
+            ),
+            (
+                edit("linker          = \"nv-stx-verifier\"", "linker          = \"nv-stx-console\""),
+                format!("{t} linker is \"nv-stx-console\""),
+            ),
+            (
+                edit("\"nv-stx-attest-tpm\", \"nv-stx-attest-bf3\"]   # only under", "\"nv-stx-attest-bf3\"]   # only under"),
+                "INV-WS-62: [attestation-providers] member nv-stx-attest-tpm is not in the linker nv-stx-verifier's [artifacts] row".to_owned(),
+            ),
+            (
+                edit("[attestation-providers]", "[attestation-providers]\n\"nv-stx-identity\" = \"x\""),
+                "INV-WS-62: [attestation-providers] member nv-stx-identity is not an L5 provider".to_owned(),
+            ),
+            (
+                edit("banned-prefixes = [\"tpm\"]", "banned-prefixes = [\"tpm\", \"tpm2\"]"),
+                format!("{t} \"tpm2\" is not a non-empty run of lower-case letters"),
+            ),
+        ] {
+            let f = table(&changed, &none);
+            miss(&f, &want, &mut misses);
+        }
+        assert_no_misses(&misses);
+        let unregistered = ws(vec![test_pkg(
+            "nv-stx-attest-nitro",
+            meta(Some("static")),
+            &[],
+        )]);
+        assert!(table(text, &unregistered).has(
+            "INV-WS-62: package nv-stx-attest-nitro is named like an attestation provider but is not an [attestation-providers] member"
+        ));
+        // the baked lists are the ones the contract registers (SEAM-01 §3.3 and INV-WS-62)
+        assert_eq!(BANNED_WORDS_FLOOR.len(), 11);
+        assert_eq!(BANNED_PREFIXES_FLOOR, ["tpm"]);
+        assert_eq!(ALLOWED_LITERALS_CEILING.len(), 4);
+        assert_eq!(ATTESTATION_LINKER, "nv-stx-verifier");
+    }
+
+    /// CT-WS-63 (INV-WS-62): an `allowed-literals` entry that matches no product site of its packages is stale and
+    /// refused. PRESERVE: one product site per entry, each in its own package, leaves no finding at all. DENY: the
+    /// verifier's site moved into `#[cfg(test)]`, and the identity sites moved to nv-stx-agent (where they are refused
+    /// too, and do not count for the entry).
+    #[test]
+    fn ct_ws_63_a_stale_allowed_literal_is_refused() {
+        let l = layers();
+        let identity = |tag: &str, pkg: &str| {
+            src_pkg(
+                pkg,
+                tag,
+                &[(
+                    "src/lib.rs",
+                    "pub const A: &str = \"tpm-vendor\";\npub const B: &str = \"nv-stx-attest-tpm\";\n",
+                )],
+            )
+        };
+        let kms = || {
+            src_pkg(
+                "nv-stx-kms-proto",
+                "s-kms",
+                &[(
+                    "src/lib.rs",
+                    "pub const P: &str = \"kms-custody-tpm-bootstrap\";\n",
+                )],
+            )
+        };
+        let verifier =
+            |src: &str| src_pkg("nv-stx-verifier", "s-verifier", &[("src/main.rs", src)]);
+        let run = |pkgs: Vec<Pkg>| {
+            let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
+            let f = check_attestation_boundary(&ws(pkgs), &l);
+            for d in dirs {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            f
+        };
+        let product = "#[cfg(feature = \"provider-attest-tpm\")]\nfn f() {}\nfn main() {}\n";
+        let f = run(vec![
+            identity("s-identity", "nv-stx-identity"),
+            kms(),
+            verifier(product),
+        ]);
+        assert!(f.ok(), "{f:?}");
+        let in_test = "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"provider-attest-tpm\")]\n    fn f() {}\n}\n";
+        let f = run(vec![
+            identity("s-identity2", "nv-stx-identity"),
+            kms(),
+            verifier(in_test),
+        ]);
+        assert!(
+            f.has("INV-WS-62: [attestation-boundary] allowed literal \"provider-attest-tpm\" matches no product site of [\"nv-stx-verifier\"]"),
+            "{f:?}"
+        );
+        assert_eq!(f.errors.len(), 1, "{f:?}");
+        let f = run(vec![
+            identity("s-agent", "nv-stx-agent"),
+            kms(),
+            verifier(product),
+        ]);
+        for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
+            assert!(
+                f.has(&format!("INV-WS-62: [attestation-boundary] allowed literal {lit:?} matches no product site")),
+                "{lit}: {f:?}"
+            );
+            assert!(f.has("INV-WS-62: (d) nv-stx-agent: src/lib.rs"), "{f:?}");
+        }
+    }
+
+    /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
+    /// arm excludes nothing, although [`cfg_test_spans`] (unchanged for its other callers) would give it the span of the
+    /// NEXT item's braces. DENY: the product literals after each are refused. PRESERVE: a `#[cfg(test)]` on a `mod`, a
+    /// `pub(crate) unsafe fn` behind a further attribute, an `impl` and a `pub async fn` still excludes its item, with
+    /// the same spans as before.
+    #[test]
+    fn ct_ws_63_cfg_test_on_a_field_variant_or_arm_hides_no_product_literal() {
+        let deny = "pub struct S {\n    #[cfg(test)]\n    a: u8,\n    b: u8,\n}\nimpl S {\n    pub fn f() -> &'static str { \"tpm-quote\" }\n}\npub enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\npub fn g() -> &'static str { \"spdm-x\" }\npub fn h(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\npub fn k() -> &'static str { \"pcr-y\" }\n";
+        // the old span rule hides all three (that is the bypass), and the item rule gives none
+        assert_eq!(cfg_test_spans(&scan_code(deny)).len(), 3);
+        assert!(cfg_test_item_spans(&scan_code(deny)).is_empty());
+        let f = scan62(vec![src_pkg(
+            "nv-stx-identity",
+            "m1-deny",
+            &[("src/lib.rs", deny)],
+        )])
+        .findings;
+        let mut misses = Vec::new();
+        for (line, lit) in [(7, "tpm-quote"), (14, "spdm-x"), (22, "pcr-y")] {
+            let want = format!(
+                "INV-WS-62: (d) nv-stx-identity: src/lib.rs:{line}: product literal {lit:?}"
+            );
+            miss(&f, &want, &mut misses);
+        }
+        assert_no_misses(&misses);
+        let keep = "pub struct Q;\n#[cfg(test)]\nmod tests {\n    fn t() -> &'static str { \"tpm-a\" }\n}\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) unsafe fn helper() -> &'static str { \"tpm-b\" }\n#[cfg(test)]\nimpl Q {\n    fn q() -> &'static str { \"tpm-c\" }\n}\n#[cfg(test)]\npub async fn w() -> &'static str { \"tpm-d\" }\n";
+        assert_eq!(
+            cfg_test_item_spans(&scan_code(keep)),
+            cfg_test_spans(&scan_code(keep))
+        );
+        assert_eq!(cfg_test_item_spans(&scan_code(keep)).len(), 4);
+        let f = scan62(vec![src_pkg(
+            "nv-stx-identity",
+            "m1-keep",
+            &[("src/lib.rs", keep)],
+        )])
+        .findings;
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// `p` with cargo targets (kind, name, path relative to its directory).
+    fn with_targets(mut p: Pkg, targets: &[(&str, &str, &str)]) -> Pkg {
+        p.targets = targets
+            .iter()
+            .map(|(kind, name, rel)| crate::workspace::Target {
+                kind: vec![(*kind).to_owned()],
+                name: (*name).to_owned(),
+                src_path: p.dir.join(rel),
+            })
+            .collect();
+        p
+    }
+
+    /// CT-WS-63 (INV-WS-62 rules (c) and (d); check-security MED-2 and LOW-1): every declared target root is read, and an
+    /// include the follow refuses is a finding. DENY: a `[[bin]]` rooted in `tools/` (and its `mod` file there), a
+    /// `[[bin]]` rooted in `tests/` (product code, though under `tests/`), a custom `build = "gen/build_script.rs"`, an
+    /// unreadable target root, an `include!` of a missing file in `src/` and a computed `include!` in `build.rs`.
+    /// PRESERVE: a `[[test]]` rooted in `harness/` (and its `mod` file) holds test literals, and a followable `include!`
+    /// passes; paired, the same `harness/` root as a `[[bin]]` is refused.
+    #[test]
+    fn ct_ws_63_target_roots_and_unfollowable_includes_are_read() {
+        let agent = with_targets(
+            src_pkg(
+                "nv-stx-agent",
+                "m2-deny",
+                &[
+                    ("src/lib.rs", "include!(\"missing.in\");\n"),
+                    (
+                        "build.rs",
+                        "fn main() {\n    include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n}\n",
+                    ),
+                    (
+                        "tools/run.rs",
+                        "mod helper;\nfn main() { let _ = \"tpm-run\"; }\n",
+                    ),
+                    (
+                        "tools/helper.rs",
+                        "pub fn spdm_helper() {}\npub const H: &str = \"pcr-helper\";\n",
+                    ),
+                    ("tests/prod.rs", "fn main() { let _ = \"spdm-prod\"; }\n"),
+                    (
+                        "gen/build_script.rs",
+                        "fn main() { let _ = \"tss-build\"; }\n",
+                    ),
+                ],
+            ),
+            &[
+                ("lib", "nv_stx_agent", "src/lib.rs"),
+                ("bin", "run", "tools/run.rs"),
+                ("bin", "prod", "tests/prod.rs"),
+                ("custom-build", "build-script-build", "gen/build_script.rs"),
+                ("bin", "ghost", "bin/ghost.rs"),
+            ],
+        );
+        let f = scan62(vec![agent]).findings;
+        let mut misses = Vec::new();
+        for want in [
+            "INV-WS-62: (d) nv-stx-agent: tools/run.rs:2: product literal \"tpm-run\"",
+            "INV-WS-62: (c) nv-stx-agent: tools/helper.rs:1: identifier `spdm_helper`",
+            "INV-WS-62: (d) nv-stx-agent: tools/helper.rs:2: product literal \"pcr-helper\"",
+            "INV-WS-62: (d) nv-stx-agent: tests/prod.rs:1: product literal \"spdm-prod\"",
+            "INV-WS-62: (d) nv-stx-agent: gen/build_script.rs:1: product literal \"tss-build\"",
+            "INV-WS-62: nv-stx-agent: target `ghost` root bin/ghost.rs cannot be read",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        for (prefix, body) in [
+            (
+                "INV-WS-62: nv-stx-agent: src/lib.rs: ",
+                "names no readable file",
+            ),
+            ("INV-WS-62: nv-stx-agent: build.rs: ", "a computed"),
+        ] {
+            if !f
+                .errors
+                .iter()
+                .any(|e| e.starts_with(prefix) && e.contains(body))
+            {
+                misses.push(format!("{prefix}… {body}\n    got: {:?}", f.errors));
+            }
+        }
+        assert_no_misses(&misses);
+        let harness = |kind: &str, tag: &str| {
+            with_targets(
+                src_pkg(
+                    "nv-stx-identity",
+                    tag,
+                    &[
+                        ("src/lib.rs", "include!(\"ok.in\");\n"),
+                        ("src/ok.in", "pub fn fine() {}\n"),
+                        (
+                            "harness/t.rs",
+                            "mod util;\n#[test]\nfn t() { let _ = \"tpm-harness\"; }\n",
+                        ),
+                        ("harness/util.rs", "pub const U: &str = \"spdm-util\";\n"),
+                    ],
+                ),
+                &[
+                    ("lib", "nv_stx_identity", "src/lib.rs"),
+                    (kind, "t", "harness/t.rs"),
+                ],
+            )
+        };
+        let f = scan62(vec![harness("test", "m2-keep")]).findings;
+        assert!(f.ok(), "{f:?}");
+        let f = scan62(vec![harness("bin", "m2-pair")]).findings;
+        let mut misses = Vec::new();
+        for want in [
+            "INV-WS-62: (d) nv-stx-identity: harness/t.rs:3: product literal \"tpm-harness\"",
+            "INV-WS-62: (d) nv-stx-identity: harness/util.rs:1: product literal \"spdm-util\"",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        assert_no_misses(&misses);
+    }
+
+    /// CT-WS-63 (INV-WS-62 rules (c) and (d); #592 review B1): every out-of-line `mod x;` is followed from every scanned
+    /// file, under the Reference's module rules. DENY (the two probe shapes of the review, then the other resolution
+    /// rules): a `[lib] path = "lib.rs"` at the package root with `mod quote;` (`quote.rs` holds `Tpm20Quote` and
+    /// `"tpm-quote"`); a `build.rs` with `mod gen;` (`gen.rs` holds `spdm_gen` and `"tpm-gen"`); a nested `quote/inner.rs`
+    /// (a non-`mod.rs` file nests below its stem); `outer/deep.rs` declared inside an inline `mod outer { }`; a
+    /// `viadir/mod.rs` and its `viadir/leaf.rs`; a module that resolves to no file; one whose file leaves the package; a
+    /// renamed include macro and an inline-module `#[path]` in `tests/` (refused in all scanned code, review A2).
+    /// PRESERVE: the same shapes with clean names pass, as do a plain `#[path]` module (followed as an include, its
+    /// default file never required), a `cfg_attr(…, path = …)` module without a default file, and a literal in a
+    /// `#[cfg(test)] mod` file beside a package-root `lib.rs`; paired, the same file without `#[cfg(test)]` is refused.
+    #[test]
+    fn ct_ws_63_out_of_line_modules_are_followed() {
+        let agent = with_targets(
+            src_pkg(
+                "nv-stx-agent",
+                "b1-deny",
+                &[
+                    (
+                        "lib.rs",
+                        "mod quote;\nmod outer {\n    pub mod deep;\n}\nmod viadir;\nmod ghost;\n",
+                    ),
+                    (
+                        "quote.rs",
+                        "pub struct Tpm20Quote;\npub const Q: &str = \"tpm-quote\";\nmod inner;\n",
+                    ),
+                    ("quote/inner.rs", "pub fn spdm_inner() {}\n"),
+                    ("outer/deep.rs", "pub const D: &str = \"pcr-deep\";\n"),
+                    ("viadir/mod.rs", "pub fn tss_dir() {}\nmod leaf;\n"),
+                    ("viadir/leaf.rs", "pub fn esys_leaf() {}\n"),
+                    ("build.rs", "mod gen;\nfn main() {}\n"),
+                    (
+                        "gen.rs",
+                        "pub fn spdm_gen() {}\npub const G: &str = \"tpm-gen\";\n",
+                    ),
+                    (
+                        "tests/t.rs",
+                        "use std::include as inc;\nmod m {\n    #[path = \"x.rs\"]\n    mod x;\n}\n",
+                    ),
+                    ("tests/x.rs", "\n"),
+                ],
+            ),
+            &[
+                ("lib", "nv_stx_agent", "lib.rs"),
+                ("custom-build", "build-script-build", "build.rs"),
+                ("test", "t", "tests/t.rs"),
+            ],
+        );
+        let outside = std::env::temp_dir().join(format!(
+            "nvstx-ct-ws-63-b1-outside-{}.rs",
+            std::process::id()
+        ));
+        std::fs::write(&outside, "pub fn pcr_outside() {}\n").unwrap();
+        let esc = with_targets(
+            src_pkg("nv-stx-identity", "b1-escape", &[("lib.rs", "mod away;\n")]),
+            &[("lib", "nv_stx_identity", "lib.rs")],
+        );
+        std::os::unix::fs::symlink(&outside, esc.dir.join("away.rs")).unwrap();
+        let f = scan62(vec![agent, esc]).findings;
+        let _ = std::fs::remove_file(&outside);
+        let mut misses = Vec::new();
+        for want in [
+            "INV-WS-62: (c) nv-stx-agent: quote.rs (module reached from lib.rs):1: identifier `Tpm20Quote`",
+            "INV-WS-62: (d) nv-stx-agent: quote.rs (module reached from lib.rs):2: product literal \"tpm-quote\"",
+            "INV-WS-62: (c) nv-stx-agent: gen.rs (module reached from build.rs):1: identifier `spdm_gen`",
+            "INV-WS-62: (d) nv-stx-agent: gen.rs (module reached from build.rs):2: product literal \"tpm-gen\"",
+            "INV-WS-62: (c) nv-stx-agent: quote/inner.rs (module reached from lib.rs):1: identifier `spdm_inner`",
+            "INV-WS-62: (d) nv-stx-agent: outer/deep.rs (module reached from lib.rs):1: product literal \"pcr-deep\"",
+            "INV-WS-62: (c) nv-stx-agent: viadir/mod.rs (module reached from lib.rs):1: identifier `tss_dir`",
+            "INV-WS-62: (c) nv-stx-agent: viadir/leaf.rs (module reached from lib.rs):1: identifier `esys_leaf`",
+        ] {
+            miss(&f, want, &mut misses);
+        }
+        for (prefix, body) in [
+            (
+                "INV-WS-62: nv-stx-agent: lib.rs: module `ghost` declared in ",
+                "resolves to no file",
+            ),
+            (
+                "INV-WS-62: nv-stx-identity: lib.rs: module `away` declared in ",
+                "outside the package (fail closed)",
+            ),
+            (
+                "INV-WS-62: nv-stx-agent: tests/t.rs: ",
+                "a renamed include macro (`use … include as …`) in test code",
+            ),
+            (
+                "INV-WS-62: nv-stx-agent: tests/t.rs: ",
+                "a #[path] inside an inline module in test code",
+            ),
+        ] {
+            if !f
+                .errors
+                .iter()
+                .any(|e| e.starts_with(prefix) && e.contains(body))
+            {
+                misses.push(format!("{prefix}… {body}\n    got: {:?}", f.errors));
+            }
+        }
+        assert_no_misses(&misses);
+        // PRESERVE: the same shapes with clean names, a plain #[path] module, a cfg_attr path module without a
+        // default file, and a #[cfg(test)] module's literal
+        let clean = |test_attr: &str, tag: &str| {
+            with_targets(
+                src_pkg(
+                    "nv-stx-agent",
+                    tag,
+                    &[
+                        (
+                            "lib.rs",
+                            &format!(
+                                "mod quote;\nmod outer {{\n    pub mod deep;\n}}\nmod viadir;\n#[path = \"elsewhere/p.rs\"]\nmod q;\n#[cfg_attr(unix, path = \"alt.rs\")]\nmod opt;\n{test_attr}mod checks;\n"
+                            ),
+                        ),
+                        ("quote.rs", "pub struct Quote;\nmod inner;\n"),
+                        ("quote/inner.rs", "pub fn inner() {}\n"),
+                        ("outer/deep.rs", "pub const D: &str = \"deep\";\n"),
+                        ("viadir/mod.rs", "mod leaf;\n"),
+                        ("viadir/leaf.rs", "pub fn leaf() {}\n"),
+                        ("elsewhere/p.rs", "pub fn p() {}\n"),
+                        ("alt.rs", "pub fn alt() {}\n"),
+                        ("checks.rs", "const T: &str = \"generic tpm\";\n"),
+                        ("build.rs", "mod gen;\nfn main() {}\n"),
+                        ("gen.rs", "pub fn generate() {}\n"),
+                    ],
+                ),
+                &[
+                    ("lib", "nv_stx_agent", "lib.rs"),
+                    ("custom-build", "build-script-build", "build.rs"),
+                ],
+            )
+        };
+        let f = scan62(vec![clean("#[cfg(test)]\n", "b1-keep")]).findings;
+        assert!(f.ok(), "{f:?}");
+        let f = scan62(vec![clean("", "b1-pair")]).findings;
+        let mut misses = Vec::new();
+        miss(
+            &f,
+            "INV-WS-62: (d) nv-stx-agent: checks.rs (module reached from lib.rs):1: product literal \"generic tpm\"",
+            &mut misses,
+        );
+        assert_no_misses(&misses);
+        assert_eq!(f.errors.len(), 1, "{f:?}");
+    }
+
+    /// CT-WS-63 (INV-WS-62; SEAM-16 CT-EXT-92 "The real workspace is green after the move"): the real tree passes, and
+    /// not vacuously. The scope holds the core packages that carry the registered strings, every `allowed-literals`
+    /// entry matched a product site of its own packages (no stale entry), and the linker's crate-path exemption was
+    /// used for both providers. This proves consistency with the scanner only; the independent inventory
+    /// (`tools/fixture-ref/attestation_inventory.py`, its result in the verification manifest) is the second source.
+    #[test]
+    fn ct_ws_63_real_tree_is_green_and_not_vacuous() {
+        let root = crate::root();
+        let w = Workspace::load(&root).expect("workspace loads (harness)");
+        let l = Layers::load(&root).expect("layers.toml loads (harness)");
+        let scan = attestation_scan(&w, &l);
+        assert!(scan.findings.ok(), "{:?}", scan.findings);
+        for p in [
+            "nv-stx-identity",
+            "nv-stx-kms-core",
+            "nv-stx-kms-proto",
+            "nv-stx-verifier",
+            "nv-stx-agent",
+            "nv-stx-lb",
+            "nv-stx-storage",
+            "nv-stx-kms",
+            "nv-stx-console",
+            "nv-stxctl",
+            "nv-stx-kernel",
+            "nv-stx-plugin-sdk",
+            "nv-stx-nvidia",
+        ] {
+            assert!(scan.scope.contains(p), "{p} is out of scope");
+        }
+        for p in [
+            TPM,
+            BF3,
+            "xtask",
+            "nv-stx-testkit",
+            "nv-stx-scenarios",
+            "nv-stx-plugin",
+        ] {
+            assert!(!scan.scope.contains(p), "{p} is in scope");
+        }
+        let listed: BTreeSet<String> = l
+            .attestation_boundary
+            .allowed_literals
+            .iter()
+            .map(|a| a.literal.clone())
+            .collect();
+        assert_eq!(listed.len(), 4, "the committed allowlist");
+        assert_eq!(scan.literals_matched, listed);
+        for c in ["nv_stx_attest_tpm", "nv_stx_attest_bf3"] {
+            assert!(
+                scan.linker_paths.get(c).is_some_and(|&n| n >= 1),
+                "{c}: {:?}",
+                scan.linker_paths
+            );
+        }
+        // #592 B1: the module follow ran on the real tree: it resolved the out-of-line `mod x;` declarations of the
+        // in-scope crates, nv-stx-identity's and nv-stx-agent's among them (290 module files on 4 November 2026)
+        assert!(
+            scan.module_files.len() >= 250,
+            "{} module files followed",
+            scan.module_files.len()
+        );
+        for p in ["nv-stx-identity", "nv-stx-agent"] {
+            assert!(
+                scan.module_files.iter().any(|(n, _)| n == p),
+                "no module of {p} followed"
+            );
+        }
+        let members: Vec<&String> = l.attestation_providers.keys().collect();
+        assert_eq!(members, [BF3, TPM]);
+        let f = check_attestation_boundary(&w, &l);
+        assert!(f.ok(), "{f:?}");
     }
 
     /// CT-WS-65, nv-stx7 MED-1 on #614 (SEAM-01 0.53): a generic parameter or a type named after `TypedId`, a DM

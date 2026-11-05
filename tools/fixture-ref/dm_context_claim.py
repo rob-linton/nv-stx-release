@@ -22,7 +22,10 @@ Layout (every embedded value has no struct header):
                        deduplication Selection, compression Selection, encryption BucketEncryptionSummary
                        (id 16, mode u16 [+ ReprTag], security_domain 16)
   12 object            Option<ObjectTargetClaim>: u16 variant; 1 Unresolved: key (u16 len + bytes),
-                       selector (u16 [+ token 16]); 2 Resolved: ResolvedVersionClaim = ObjectIdentity
+                       selector (u16 [+ token 16]); 3 Resolved (0.33): selector (u16 [+ token 16]), then
+                       ResolvedVersionClaim; 2 is retired (0.24's Resolved without the selector: refused, never
+                       reused). The decoder checks structure only, never whether the selector names the version.
+                       ResolvedVersionClaim = ObjectIdentity
                        (tenant 16, namespace 16, bucket 16, key u16 len + bytes), generation (16), seq u64,
                        public (u16 [+ token 16]), kind u16, Option<ManifestId 16>, Option<LogicalLength u64>
   13 authorized_range  Option<ByteRange>: start u64, end_exclusive u64
@@ -95,10 +98,10 @@ KIND_LOCAL_USER, KIND_MAPPED_EXTERNAL = 0x0001, 0x0003
 HOME_SYSTEM, HOME_TENANT = 0x0001, 0x0002
 AUTH_NODE_SCOPE, AUTH_CLUSTER_SCOPE, AUTH_CONSOLE_SCOPE = 1, 2, 3
 ACCESS_READ, ACCESS_DELETE, ACCESS_LOCK_CONTROL = 0x0001, 0x0003, 0x0006
-TARGET_UNRESOLVED, TARGET_RESOLVED = 0x0001, 0x0002
+TARGET_UNRESOLVED, TARGET_RESOLVED_RETIRED, TARGET_RESOLVED = 0x0001, 0x0002, 0x0003
 SELECTION_NONE = 0x0001
 ENCRYPTION_NONE = 0x0001
-SELECTOR_ID = 0x0003
+SELECTOR_CURRENT, SELECTOR_NULL, SELECTOR_ID = 0x0001, 0x0002, 0x0003
 PUBLIC_NULL, PUBLIC_VERSIONED = 0x0001, 0x0002
 VKIND_OBJECT, VKIND_DELETE_MARKER = 0x0001, 0x0002
 
@@ -139,10 +142,15 @@ def unresolved(code=TARGET_UNRESOLVED, raw=KEY_UNRESOLVED):
     return u16(code) + key(raw) + u16(SELECTOR_ID) + TOKEN
 
 
-def resolved(kind=VKIND_OBJECT, public=None, manifest=MANIFEST, length=1048576):
+def resolved(kind=VKIND_OBJECT, public=None, manifest=MANIFEST, length=1048576, selector=None,
+             code=TARGET_RESOLVED):
     if public is None:
         public = u16(PUBLIC_VERSIONED) + GENERATION              # the token is the generation's 16 bytes (§3.4)
-    out = u16(TARGET_RESOLVED)
+    if selector is None:
+        selector = u16(SELECTOR_ID) + GENERATION                 # the request named this version
+    out = u16(code)
+    if code == TARGET_RESOLVED:                                  # 0x0002 (retired) had no selector
+        out += selector
     out += TENANT + NAMESPACE + BUCKET + key(KEY_RESOLVED)      # ObjectIdentity: BucketScope (48) then key
     out += GENERATION + u64(8) + public + u16(kind)             # generation, seq, public, kind
     out += opt(manifest)
@@ -211,7 +219,10 @@ def cases():
     c.append(("ok-resolved-delete-marker",
               join(claim(access=ACCESS_DELETE, bucket=bucket_context(),
                          obj=resolved(kind=VKIND_DELETE_MARKER, public=u16(PUBLIC_NULL), manifest=None,
-                                      length=None))), "ok"))
+                                      length=None, selector=u16(SELECTOR_NULL)))), "ok"))
+    c.append(("ok-resolved-current",
+              join(claim(bucket=bucket_context(),
+                         obj=resolved(public=u16(PUBLIC_NULL), selector=u16(SELECTOR_CURRENT)))), "ok"))
 
     # DENY, one defect each
     c.append(("x-schema-version-2", join(claim(version=2)), "err=UnsupportedSchema"))
@@ -239,9 +250,13 @@ def cases():
                   join(claim(principal=principal_context(authority=(code, AUTH_NODE)))), "err=MalformedEncoding"))
     for code, tag in ((0x0000, "0000"), (0x0007, "0007")):
         c.append((f"x-access-class-{tag}", join(claim(access=code)), "err=MalformedEncoding"))
-    for code, tag in ((0x0000, "0000"), (0x0003, "0003")):
+    for code, tag in ((0x0000, "0000"), (0x0004, "0004")):
         c.append((f"x-object-target-{tag}", join(claim(bucket=bucket_context(), obj=unresolved(code=code))),
                   "err=MalformedEncoding"))
+    # 0.33: the retired 0x0002, in its own 0.24 layout (a resolved target without the selector)
+    c.append(("x-retired-object-target-0002",
+              join(claim(bucket=bucket_context(), obj=resolved(code=TARGET_RESOLVED_RETIRED))),
+              "err=MalformedEncoding"))
     c.append(("x-extension-count-1", join(claim(extensions=u32(1))), "err=MalformedEncoding"))
     c.append(("x-extension-count-1-with-4-bytes", join(claim(extensions=u32(1) + bytes([1, 2, 3, 4]))),
               "err=MalformedEncoding"))
