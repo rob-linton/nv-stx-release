@@ -139,9 +139,10 @@ fn unit(t: u64) -> Value {
 
 /// The host at second `t`: cpu0 busy (80 %) at its maximum frequency, cpu1 idle (10 % busy) below it, as idle cores
 /// are on a real host; one cooling device that can signal (max_state 3) and one that cannot (max_state 0); the x86
-/// thermal-throttle counts steady.
+/// thermal-throttle counts steady. `stat_t`, the /proc/stat read's stamp, is the record's own stamp, as the sampler
+/// writes it (t <= stat_t < the next record's t; #672 round 18: required in every record).
 fn host(t: u64) -> Value {
-    json!({"mem_available": 4 * GIB, "disk_free": {"/data": 100 * GIB}, "oom_kill": 0,
+    json!({"mem_available": 4 * GIB, "disk_free": {"/data": 100 * GIB}, "oom_kill": 0, "stat_t": t as f64,
            "cpus": {"cpu0": {"cur_khz": 3_000_000, "max_khz": 3_000_000, "busy": 80 * t, "idle": 20 * t},
                     "cpu1": {"cur_khz": 1_200_000, "max_khz": 3_000_000, "busy": 10 * t, "idle": 90 * t}},
            "cooling": {"cooling_device0": {"cur": 0, "max": 3}, "cooling_device1": {"cur": 0, "max": 0}},
@@ -1488,6 +1489,21 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
             unit_n(2, "name", json!("lb")),
             "shares name 'lb'",
         ),
+        // round 18 (check-gaps F2 on d1ae1f82): a missing required key at each level
+        (
+            "a disk without floor_bytes",
+            Box::new(|r: &mut Value| {
+                r["disks"][0].as_object_mut().unwrap().remove("floor_bytes");
+            }),
+            "disks.0 lacks 'floor_bytes'",
+        ),
+        (
+            "a heartbeat without source",
+            Box::new(|r: &mut Value| {
+                r["heartbeat"].as_object_mut().unwrap().remove("source");
+            }),
+            "heartbeat lacks 'source'",
+        ),
     ];
     for (what, edit, want) in &run_rows {
         let mut r = run_def(&d.join("hb"));
@@ -1700,6 +1716,72 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
             at(0, |x| x["run_definition_sha256"] = json!(7)),
             "run_definition_sha256 is not a string".into(),
         ),
+        // round 18 (check-your-work F1 / check-security LOW-1 on d1ae1f82): the sampler stamps every /proc/stat
+        // read, so a record without its stamp is malformed; without it the 2 s rule fell back to the record stamps
+        (
+            "stat_t null",
+            at(3, |x| x["host"]["stat_t"] = Value::Null),
+            "record 3.host.stat_t is not a finite number".into(),
+        ),
+        (
+            "stat_t missing",
+            at(3, |x| {
+                x["host"].as_object_mut().unwrap().remove("stat_t");
+            }),
+            "record 3.host lacks 'stat_t'".into(),
+        ),
+        // round 18 (check-your-work F2): the sampler writes a count entry only with a count in it
+        (
+            "an empty count entry",
+            at(3, |x| x["host"]["throttle_counts"]["cpu0"] = json!({})),
+            "throttle_counts.cpu0 is empty".into(),
+        ),
+        // round 18 (check-gaps F1): memory_max is an integer, null or "max"
+        (
+            "memory_max another string",
+            at(3, |x| x["units"]["lb"]["memory_max"] = json!("unlimited")),
+            "units.lb.memory_max is not".into(),
+        ),
+        (
+            "memory_max a float",
+            at(3, |x| x["units"]["lb"]["memory_max"] = json!(1.5)),
+            "units.lb.memory_max is not".into(),
+        ),
+        // round 18 (check-gaps F2): a missing required key at each level
+        (
+            "a sample without phase",
+            at(3, |x| {
+                x.as_object_mut().unwrap().remove("phase");
+            }),
+            "record 3 lacks 'phase'".into(),
+        ),
+        (
+            "a cpu entry without busy",
+            at(3, |x| {
+                x["host"]["cpus"]["cpu0"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("busy");
+            }),
+            "cpus.cpu0 lacks 'busy'".into(),
+        ),
+        (
+            "a cooling entry without max",
+            at(3, |x| {
+                x["host"]["cooling"]["cooling_device0"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("max");
+            }),
+            "cooling.cooling_device0 lacks 'max'".into(),
+        ),
+        (
+            "an end record without reason",
+            at(END, |x| {
+                x.as_object_mut().unwrap().remove("reason");
+            }),
+            format!("record {END} lacks 'reason'"),
+        ),
     ];
     for (what, edit, want) in &samples_rows {
         let mut s = samples();
@@ -1727,6 +1809,34 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
         "a record that is a list names record 3 is not an object: {}",
         o.err
     );
+    // round 18 (check-security INFO-1, check-gaps F3): the sampler ends each record with "\n" and nothing else, so
+    // records split on "\n" only (str.splitlines also split on \x1e and U+2028) and a blank line is malformed
+    for (what, edit, want) in [
+        (
+            "two records joined by \\x1e",
+            Box::new(|b: String| b.replacen('\n', "\u{1e}", 1)) as Box<dyn Fn(String) -> String>,
+            "Extra data",
+        ),
+        (
+            "two records joined by U+2028",
+            Box::new(|b: String| b.replacen('\n', "\u{2028}", 1)),
+            "Extra data",
+        ),
+        (
+            "a blank line between records",
+            Box::new(|b: String| b.replacen('\n', "\n\n", 1)),
+            "line 2 is blank",
+        ),
+    ] {
+        let o = score_text(&run, &samples(), edit);
+        assert_eq!(o.rc, 3, "{what}: {}", o.err);
+        assert!(o.err.contains(want), "{what} names {want}: {}", o.err);
+    }
+    // PRESERVE (paired): a file without its final newline is the same records
+    let o = score_text(&run, &samples(), |b: String| {
+        b.trim_end_matches('\n').to_owned()
+    });
+    assert_eq!(o.rc, 0, "PRESERVE no final newline: {}", o.err);
     // M-a: an empty samples file and a start-only one are no run (placement: at least 2 records, START first, END last)
     for (what, keep) in [
         ("an empty samples file", 0),
@@ -1755,11 +1865,21 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
         line["host"]["disk_free"]["/data2"] = json!(100 * GIB);
     }
     ok(&r, &s, "two distinct disk paths");
-    let mut s = samples();
-    for line in &mut s {
-        line["host"]["stat_t"] = Value::Null;
+    // round 18 (check-your-work F1 / check-security LOW-1): was a PRESERVE in round 17; stat_t stripped from every
+    // record let the 2 s rule fall back to the record stamps and a stale source score met, so it is now malformed
+    for strip in [false, true] {
+        let mut s = samples();
+        for line in &mut s {
+            if strip {
+                line["host"].as_object_mut().unwrap().remove("stat_t");
+            } else {
+                line["host"]["stat_t"] = Value::Null;
+            }
+        }
+        let (rc, _, err) = score(&run, &s);
+        assert_eq!(rc, 3, "stat_t stripped={strip} in every record: {err}");
+        assert!(err.contains("stat_t"), "stat_t stripped={strip}: {err}");
     }
-    ok(&run, &s, "stat_t null in every record");
     let mut s = samples();
     for u in ["sshd", "lb"] {
         s[END]["systemd"][u] = Value::Null;
@@ -1797,6 +1917,103 @@ fn a_malformed_input_is_refused_by_the_closed_schema() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// #672 round 18 (check-gaps F7 and check-your-plan M2 on d1ae1f82): a charge the sampler could not read in one sample
+/// was never compared with that sample's limit, so memory_max and big_object scored met over the samples that were
+/// read. An unread sample is now NoData (memory_max) or `unavailable` (big_object), never met; a measured failure
+/// still fails whatever else is unread.
+#[test]
+fn an_unread_sample_never_hides_a_limit() {
+    let d = scratch("unread");
+    let run = run_def(&d.join("hb"));
+    let unread = |s: &mut [Value], i: usize, field: &str| {
+        s[i]["units"]["lb"][field] = Value::Null;
+        s[i]["units"]["lb"]["unavailable"][field] = json!("unreadable");
+    };
+    let scored = |s: &[Value], what: &str| -> Value {
+        let (rc, doc, err) = score(&run, s);
+        assert_eq!(rc, 0, "{what}: {err}");
+        doc
+    };
+    let cond = |doc: &Value, key: &str| doc["conditions"][key].clone();
+    // non-vacuous: the fixture compares lb's charge with its limit in every sample, met
+    let doc = scored(&samples(), "the fixture");
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "met",
+        "{}",
+        doc["conditions"]
+    );
+    // memory_max: one sample's charge unread is NoData, never met
+    let mut s = samples();
+    unread(&mut s, 5, "memory_current");
+    let doc = scored(&s, "one charge unread");
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "NoData",
+        "one charge unread: {}",
+        cond(&doc, "memory_max:lb")
+    );
+    // PRESERVE (paired): a measured memory.events max still fails with a charge unread
+    let mut s = samples();
+    unread(&mut s, 5, "memory_current");
+    set_from(&mut s, 8, "lb", "events_max", json!(1));
+    let doc = scored(&s, "events_max growth and one charge unread");
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "not met",
+        "events_max growth and one charge unread: {}",
+        cond(&doc, "memory_max:lb")
+    );
+    // PRESERVE (check-your-plan M1): a restart with a host OOM kill still fails with a charge unread
+    let mut s = samples();
+    unread(&mut s, 5, "memory_current");
+    s[END]["systemd"]["lb"]["InvocationID"] = json!("inv-lb-restarted");
+    for line in &mut s[8..] {
+        line["host"]["oom_kill"] = json!(1);
+    }
+    let doc = scored(&s, "a restart with a host OOM and one charge unread");
+    assert_eq!(
+        status(&doc, "memory_max:lb"),
+        "not met",
+        "a restart with a host OOM and one charge unread: {}",
+        cond(&doc, "memory_max:lb")
+    );
+    // big_object: the fixture has k = 3 samples per compared phase, so each row relabels s[7] (matrix) into the phase
+    // under test (matrix then has none and the verdict is NoData: the rows read only big_object)
+    let four = |phase: &str| {
+        let mut s = samples();
+        s[7]["phase"] = json!(phase);
+        s
+    };
+    let doc = scored(&four("big-put"), "four big-put samples");
+    let c = cond(&doc, "big_object:lb");
+    assert_eq!(c["status"], "met", "four big-put samples: {c}");
+    assert!(c["charge"]["big_peak"].is_u64(), "compared: {c}");
+    let mut s = four("big-put");
+    unread(&mut s, 5, "memory_current");
+    let c = cond(&scored(&s, "a big-put charge unread"), "big_object:lb");
+    assert_eq!(c["status"], "unavailable", "a big-put charge unread: {c}");
+    // a measured breach in the readable big-put samples still fails with one unread
+    let mut s = four("big-put");
+    unread(&mut s, 5, "memory_current");
+    s[6]["units"]["lb"]["memory_current"] = json!(1000 * MIB);
+    let c = cond(&scored(&s, "a breach and a charge unread"), "big_object:lb");
+    assert_eq!(c["status"], "not met", "a breach and a charge unread: {c}");
+    // the same with exactly k big-put samples (the fixture's three, one unread): an observed breach needs one readable
+    // big-put sample over k readable comparator samples, not k of its own (check-your-plan, round 18 re-verify)
+    let mut s = samples();
+    unread(&mut s, 5, "memory_current");
+    s[6]["units"]["lb"]["memory_current"] = json!(1000 * MIB);
+    let c = cond(&scored(&s, "a breach in k - 1 readable"), "big_object:lb");
+    assert_eq!(c["status"], "not met", "a breach in k - 1 readable: {c}");
+    // PRESERVE (paired): an unread comparator sample only lowers the reference, so it stays compared
+    let mut s = four("big-put-comparator");
+    unread(&mut s, 2, "memory_current");
+    let c = cond(&scored(&s, "a comparator charge unread"), "big_object:lb");
+    assert_eq!(c["status"], "met", "a comparator charge unread: {c}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// H2 and M3: every runnable phase needs samples; the compared phases need enough of them.
 #[test]
 fn a_run_that_did_not_cover_its_phases_is_never_scored_in_full() {
@@ -1807,6 +2024,7 @@ fn a_run_that_did_not_cover_its_phases_is_never_scored_in_full() {
     s.drain(3..=LAST);
     s.last_mut().unwrap()["reason"] = json!("stop file");
     s.last_mut().unwrap()["t"] = json!(3.0);
+    s.last_mut().unwrap()["host"]["stat_t"] = json!(3.0);
     let (rc, doc, err) = score(&run, &s);
     assert_eq!(rc, 0, "{err}");
     assert_eq!(
@@ -2291,10 +2509,16 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
         }
         s
     };
+    // (#672 round 18: stat_t is required in every record, so one record without it is malformed, exit 3, where it was
+    // a stale source; both are NO DATA, and the stricter one never reads the record stamps instead)
     let mut s = stamped();
     s[3]["host"].as_object_mut().unwrap().remove("stat_t");
-    let doc = nodata(&s, "one record without stat_t");
-    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let (rc, _, err) = score(&run, &s);
+    assert_eq!(rc, 3, "one record without stat_t: {err}");
+    assert!(
+        err.contains("record 3.host lacks 'stat_t'"),
+        "one record without stat_t: {err}"
+    );
     // check-security INFO-1 / check-your-work 3 (round 7): stat_t is bound to the record stamps (t[i] <= stat_t[i] <
     // t[i+1]): stamps compressed to 1 ms steps would hide cpu0's counters stopping after record 1. Stale, never met
     let mut s = stamped();
@@ -2435,7 +2659,10 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
             line["host"]["cpus"] =
                 json!({"cpu0": {"cur_khz": cur, "max_khz": 3_000_000, "busy": b, "idle": i}});
         }
+        // the end record's /proc/stat stamp moves with its own (#672 round 18: every test that edits a `t` sets its
+        // `stat_t`, as the sampler stamps each read after its record)
         s[END]["t"] = json!((END - 1) as f64 + 0.05);
+        s[END]["host"]["stat_t"] = json!((END - 1) as f64 + 0.05);
         s
     };
     let doc = nodata(
