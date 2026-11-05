@@ -789,6 +789,20 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
         .unwrap()
         .remove("systemd_unit");
     assert_eq!(score(&r, &samples()).0, 2);
+    // check-security LOW-2 (round 6): a unit cgroup with a `..`, `.` or empty component would be read outside the
+    // cgroup root: refused (exit 2); the leading-slash cgroup is the PRESERVE in the sampler test
+    for cg in [
+        "nvstx.slice/../../etc",
+        "../nvstx.slice/lb",
+        "nvstx.slice/./lb",
+        "nvstx.slice//lb",
+    ] {
+        let mut r = run_def(&d.join("hb"));
+        r["units"][0]["cgroup"] = json!(cg);
+        let (rc, _, err) = score(&r, &samples());
+        assert_eq!(rc, 2, "{cg}: {err}");
+        assert!(err.contains("cgroup"), "{cg}: {err}");
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -1314,6 +1328,48 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
         "an unjudged tail at the maximum: {}",
         doc["conditions"]["throttle"]
     );
+    // check-security LOW-1 (round 6): the tail is judged with the CPU's last judged span, so it always holds 10
+    // jiffies or more: an idle cpu1 below its maximum (1 busy in 5) with a 3-of-5-jiffy burst in its tail is met
+    let mut s = tail(false);
+    let j = END as u64;
+    s[END]["host"]["cpus"]["cpu1"]["busy"] = json!(j + 3);
+    s[END]["host"]["cpus"]["cpu1"]["idle"] = json!(4 * j + 2);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "a short burst in an idle CPU's tail: {}",
+        doc["conditions"]["throttle"]
+    );
+    // check-gaps G1 (round 6): a CPU's /proc/stat drop is measured against its previous record, not only its anchor:
+    // a mid-run cpu3 at 5 jiffies a record whose busy count drops by 1 at record 7, above its anchor, is stale
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate().skip(1) {
+        let k = k as u64;
+        let busy = if k == 7 { 23 } else { 4 * k };
+        line["host"]["cpus"]["cpu3"] =
+            json!({"cur_khz": 3_000_000, "max_khz": 3_000_000, "busy": busy, "idle": k});
+    }
+    let doc = nodata(&s, "a CPU's counters dropped above its anchor");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-gaps G2 (round 6): a top-level throttle_counts that is not a mapping, even an empty one, is stale
+    for bad in [json!([]), json!(0), Value::Null] {
+        let mut s = samples();
+        s[0]["host"]["throttle_counts"] = bad.clone();
+        let doc = nodata(&s, &format!("throttle_counts {bad} at the start"));
+        assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    }
+    // check-security INFO-3 (round 6): a count or CPU field that is present and not an integer is stale, also with no
+    // `unavailable` entry
+    let mut s = samples();
+    s[4]["host"]["throttle_counts"]["cpu2"] = json!({"core_throttle_count": "9"});
+    let doc = nodata(&s, "a count that is a string");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let mut s = samples();
+    s[4]["host"]["cpus"]["cpu3"] =
+        json!({"cur_khz": "x", "max_khz": 3_000_000, "busy": 400, "idle": 100});
+    let doc = nodata(&s, "a CPU field that is not an integer");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
     // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
     // cur_state is 0: met
     let (_, doc, _) = score(&run, &samples());
@@ -1334,6 +1390,15 @@ impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+/// Sets its flag when dropped, so a helper thread polling it stops also when a test panics first.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1486,6 +1551,8 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     // and no span reads as stopped counters (check-your-work round 5 advisory 5: one advance left a 0.78 s margin
     // under the 2 s rule). Renamed into place, so no sample reads half a file.
     let done = Arc::new(AtomicBool::new(false));
+    // set on every exit from this scope, a panic included (check-your-work round 6 A2)
+    let _stop = StopOnDrop(Arc::clone(&done));
     let ticker = {
         let (done, dir, out) = (Arc::clone(&done), d.clone(), out.clone());
         std::thread::spawn(move || {
@@ -1704,6 +1771,96 @@ fn the_start_stamp_follows_the_unit_reads() {
     assert!(
         gap < 1.0,
         "the start stamp precedes the 2 s of unit reads: {gap:.2} s to the first sample"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// check-your-work round 6 A1: a host read that stalls before the /proc/stat read (here the start record's meminfo, a
+/// FIFO the test answers after 2.5 s) is never read as stopped counters: the 2 s rule measures against the stamp of
+/// the /proc/stat read itself. The live /proc/stat, cpu0's fake cpufreq at its maximum: throttle met.
+#[test]
+fn a_stalled_host_read_is_not_stopped_counters() {
+    use std::io::Write as _;
+    assert!(
+        Path::new("/proc/stat").exists(),
+        "NO DATA: this host has no /proc/stat"
+    );
+    let d = scratch("stalled-read");
+    std::fs::create_dir_all(d.join("cg")).unwrap();
+    let cpufreq = d.join("sys/devices/system/cpu/cpu0/cpufreq");
+    std::fs::create_dir_all(&cpufreq).unwrap();
+    std::fs::write(cpufreq.join("scaling_cur_freq"), "3000000\n").unwrap();
+    std::fs::write(cpufreq.join("scaling_max_freq"), "3000000\n").unwrap();
+    std::fs::write(d.join("vmstat"), "oom_kill 0\n").unwrap();
+    let fifo = d.join("meminfo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success(), "NO DATA: mkfifo failed");
+    write_exec(
+        &d.join("systemctl"),
+        "#!/bin/sh\necho LoadState=not-found\necho ActiveState=inactive\necho InvocationID=\necho NRestarts=0\n",
+    );
+    std::fs::write(d.join("hb"), "").unwrap();
+    let mut run = run_def(&d.join("hb"));
+    run["disks"] = json!([{"path": d.display().to_string(), "floor_bytes": 1}]);
+    std::fs::write(d.join("run.json"), run.to_string()).unwrap();
+    // the first meminfo read waits 2.5 s for a writer, every later one is answered at once. The feeder is never
+    // joined: once the sampler has exited, its last open() waits for a reader that never comes, and the test process
+    // ends it
+    let done = Arc::new(AtomicBool::new(false));
+    let _stop = StopOnDrop(Arc::clone(&done));
+    {
+        let (done, fifo) = (Arc::clone(&done), fifo.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2500));
+            while !done.load(Ordering::Relaxed) {
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&fifo) {
+                    let _ = f.write_all(b"MemAvailable: 4000000 kB\n");
+                }
+            }
+        });
+    }
+    let p = |n: &str| d.join(n).display().to_string();
+    let (rc, _, err) = fit(
+        &[
+            "sample",
+            "--run-def",
+            &p("run.json"),
+            "--out",
+            &p("s.jsonl"),
+            "--cgroup-root",
+            &p("cg"),
+            "--meminfo",
+            &p("meminfo"),
+            "--vmstat",
+            &p("vmstat"),
+            "--systemctl",
+            &p("systemctl"),
+            "--sysfs-root",
+            &p("sys"),
+            "--proc-stat",
+            "/proc/stat",
+            "--duration-s",
+            "4",
+        ],
+        &[("FIT_TEST", "1")],
+    );
+    done.store(true, Ordering::Relaxed);
+    assert_eq!(rc, 0, "{err}");
+    let lines: Vec<Value> = std::fs::read_to_string(d.join("s.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let gap = lines[1]["t"].as_f64().unwrap() - lines[0]["t"].as_f64().unwrap();
+    assert!(
+        gap > 2.0,
+        "NO DATA: the start record's read did not stall ({gap:.2} s)"
+    );
+    let (_, doc, _) = fit(&["score", &p("run.json"), &p("s.jsonl")], &[]);
+    assert_eq!(
+        doc["conditions"]["throttle"]["status"], "met",
+        "a 2.5 s stall before the /proc/stat read: {}",
+        doc["conditions"]["throttle"]
     );
     std::fs::remove_dir_all(&d).unwrap();
 }
