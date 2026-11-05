@@ -646,17 +646,84 @@ static RECORD_SCHEMA_LINE: std::sync::LazyLock<Option<regex::Regex>> =
 /// stays bounded on a binary file under `lfs/` with no newline.
 const MAX_SCANNED_LINE: usize = 1 << 20;
 
-/// Whether one line of a non-record file holds a SEAM-01 record (`record_lines`).
+/// The character the escape at the start of `s` (which starts with a backslash) names, and the escape's length in
+/// bytes: `\u` and four hex digits (a UTF-16 surrogate pair as two such escapes, as JSON writes an astral character),
+/// `\u{` one to six hex digits `}`, `\U` and eight hex digits, or `\x` and two hex digits. `None` when it is none of
+/// these or names no character (a lone surrogate, a value past U+10FFFF).
+fn escape_at(s: &str) -> Option<(char, usize)> {
+    fn hex(s: &str, at: usize, n: usize) -> Option<u32> {
+        let d = s.get(at..at.checked_add(n)?)?;
+        if d.is_empty() || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(d, 16).ok()
+    }
+    match s.as_bytes().get(1)? {
+        b'u' if s.as_bytes().get(2) == Some(&b'{') => {
+            let close = s.get(3..)?.find('}')?;
+            if close > 6 {
+                return None;
+            }
+            Some((char::from_u32(hex(s, 3, close)?)?, close + 4))
+        }
+        b'u' => {
+            let v = hex(s, 2, 4)?;
+            if (0xD800..0xDC00).contains(&v) && s.get(6..8) == Some("\\u") {
+                let lo = hex(s, 8, 4)?;
+                if (0xDC00..0xE000).contains(&lo) {
+                    let c = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                    return Some((char::from_u32(c)?, 12));
+                }
+            }
+            Some((char::from_u32(v)?, 6))
+        }
+        b'U' => Some((char::from_u32(hex(s, 2, 8)?)?, 10)),
+        b'x' => Some((char::from_u32(hex(s, 2, 2)?)?, 4)),
+        _ => None,
+    }
+}
+
+/// CT-WS-40 (SEAM-01 0.74; nv-stx's MED-1 on #690): `text` with every `escape_at` escape decoded, as a JSON, TOML,
+/// YAML or Rust string reader would decode it, so an escaped `schema` key or value is found on any line, not only on
+/// a whole-line JSON value. An escape that names no character is kept as written; nothing else changes.
+fn decode_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        match escape_at(rest) {
+            Some((c, used)) => {
+                out.push(c);
+                rest = &rest[used..];
+            }
+            None => {
+                out.push('\\');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether one line of a non-record file holds a SEAM-01 record (`record_lines`). The `schema` pattern is tried on the
+/// line as written and with its escapes decoded (`decode_escapes`), each with the `is_invisible` characters removed
+/// and lower-cased.
 fn is_record_line(line: &[u8]) -> bool {
     let text = String::from_utf8_lossy(line);
     let json_record = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .is_some_and(|v| names_record(&v));
-    let kept: String = text.chars().filter(|c| !is_invisible(*c)).collect();
-    json_record
-        || RECORD_SCHEMA_LINE
+    let schema_line = |t: &str| {
+        let kept: String = t.chars().filter(|c| !is_invisible(*c)).collect();
+        RECORD_SCHEMA_LINE
             .as_ref()
             .is_none_or(|re| re.is_match(&kept.to_lowercase()))
+    };
+    json_record
+        || schema_line(&text)
+        || (text.contains('\\') && schema_line(&decode_escapes(&text)))
 }
 
 /// CT-WS-40 (SEAM-01 0.74): the 1-based numbers of the lines of a non-record file that hold a SEAM-01 record: a line
@@ -2112,6 +2179,35 @@ sha256 = "{pin}"
     }
 
     #[test]
+    fn ct_ws_40_escapes_are_decoded_before_the_schema_scan() {
+        // nv-stx's MED-1 on #690. Every backslash is `b`, so the source editor cannot decode an escape.
+        let b = '\\';
+        for l in [
+            format!("schema = \"nv-stx{b}u002Eevidence.run.v1\""),
+            format!("schema: nv-stx{b}x2Eworkspace.build-record.v1"),
+            format!("{b}u0073chema: nv-stx.evidence.run.v1"),
+            format!("[{{\"schema\": \"nv-stx{b}u002eevidence.run.v1\"}}]"),
+        ] {
+            assert!(is_record_line(l.as_bytes()), "DENY: {l}");
+        }
+        for l in [
+            format!("schema = \"nv-stx{b}u002Eother.v1\""),
+            format!("path: C:{b}x{b}users{b}u12 and schema"),
+            format!("{b}uD800 lone, {b}u{{110000}} too big, {b}x2 short, {b}u{{1234567}} too long"),
+            "a line with nothing escaped".to_string(),
+        ] {
+            assert!(!is_record_line(l.as_bytes()), "PRESERVE: {l}");
+        }
+        let smile = char::from_u32(0x1F600).unwrap();
+        assert_eq!(
+            decode_escapes(&format!(
+                "a{b}u0041{b}x42{b}U00000043{b}u{{44}}{b}uD83D{b}uDE00{b}q{b}uD800{b}u0041"
+            )),
+            format!("aABCD{smile}{b}q{b}uD800A")
+        );
+    }
+
+    #[test]
     fn ct_ws_40_a_record_in_a_non_record_file_or_an_unknown_kind_is_refused() {
         let r = Repo::new("kind-deny");
         let line = serde_json::to_string(&r.record_value("a", &[])).unwrap();
@@ -2133,6 +2229,25 @@ sha256 = "{pin}"
             ("t3.toml", b"a = 1\nschema = \"\"\"nv-stx.workspace.build-record.v1\"\"\"\n".to_vec(), "t3.toml:2: "),
             ("n.txt", br#"{" schema":"nv-stx.m0.card-guard.result.v1"}"#.to_vec(), "n.txt:1: a SEAM-01 record schema in a .txt file"),
             ("z.log", "schema: nv\u{200b}-stx.evidence.run.v1\n".as_bytes().to_vec(), "z.log:1: "),
+            // J9 (nv-stx's MED-1 on #690): an escaped `schema` key or value outside a whole-line JSON value. Every
+            // backslash is the `format!` argument, so the source editor cannot decode the escape.
+            ("e9.toml", format!("schema = \"nv-stx{0}u002Eevidence.run.v1\"\n", '\\').into_bytes(), "e9.toml:1: "),
+            ("e9.yaml", format!("schema: \"nv-stx{0}x2eevidence.run.v1\"\n", '\\').into_bytes(), "e9.yaml:1: "),
+            ("e9u.yaml", format!("sch{0}U00000065ma: nv-stx.evidence.run.v1\n", '\\').into_bytes(), "e9u.yaml:1: "),
+            (
+                "e9.jsonl",
+                format!(r#"[{{"schema":"nv-stx{0}u002eevidence.run.v1"}}]"#, '\\').into_bytes(),
+                "e9.jsonl:1: a SEAM-01 record schema in a .jsonl file",
+            ),
+            (
+                "e9.txt",
+                format!("{{\n  \"schema\": \"nv-stx{0}u002eworkspace.build-record.v1\",\n  \"x\": 1\n}}\n", '\\')
+                    .into_bytes(),
+                "e9.txt:2: a SEAM-01 record schema in a .txt file",
+            ),
+            // U+E0020 (a tag character) inside the key, as JSON writes it: a surrogate pair of two escapes
+            ("e9s.log", format!("sche{0}uDB40{0}uDC20ma: nv-stx.evidence.run.v1\n", '\\').into_bytes(), "e9s.log:1: "),
+            ("e9b.log", format!("schema: nv-stx{0}u{{2e}}evidence.run.v1\n", '\\').into_bytes(), "e9b.log:1: "),
             (
                 "k.json.raw",
                 b"{\n  \"schema\": \"nv-stx.m0.card-guard.result.v1\",\n  \"inner\": {\"schema\": \"nv-stx.evidence.run.v1\"}\n}\n"
