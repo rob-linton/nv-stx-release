@@ -739,6 +739,34 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
             doc["conditions"]["restart:agent"]
         );
     }
+    // check-security SEC-R13-1 / check-your-work F1 (round 13): systemctl prints strings; a systemd prop that is not
+    // one (an InvocationID of 7, true or [1], the same at both ends) counted as one invocation and scored restart met.
+    // Malformed: exit 3. PRESERVE (paired): the fixture's string props score, and a unit whose systemctl call failed
+    // (null, with its reason) is NoData below
+    for bad in [json!(7), json!(true), json!([1])] {
+        let mut s = samples();
+        s[0]["systemd"]["agent"]["InvocationID"] = bad.clone();
+        s[END]["systemd"]["agent"]["InvocationID"] = bad.clone();
+        let (rc, _, err) = score(&run, &s);
+        assert_eq!(rc, 3, "InvocationID {bad}: {err}");
+    }
+    let (rc, doc, err) = score(&run, &samples());
+    assert_eq!(rc, 0, "{err}");
+    assert_eq!(
+        status(&doc, "restart:agent"),
+        "met",
+        "{}",
+        doc["conditions"]["restart:agent"]
+    );
+    // check-gaps G13-2 (round 13): the sampler always writes the end record's reason (`duration`, `stop-file`,
+    // `heartbeat ...`); one that is missing skipped the heartbeat check and scored sampling met. Malformed: exit 3.
+    // PRESERVE (paired): the fixture's "duration" scores sampling met
+    let mut s = samples();
+    s[END].as_object_mut().unwrap().remove("reason");
+    let (rc, _, err) = score(&run, &s);
+    assert_eq!(rc, 3, "an end record without a reason: {err}");
+    let (_, doc, _) = score(&run, &samples());
+    assert_eq!(status(&doc, "sampling"), "met", "{}", doc["conditions"]);
     // M1: a mistyped unit (systemctl show prints LoadState=not-found and NRestarts=0) is NoData, never met
     let mut s = samples();
     for i in [0, END] {
