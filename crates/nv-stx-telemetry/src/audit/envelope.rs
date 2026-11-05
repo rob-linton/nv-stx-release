@@ -1319,9 +1319,12 @@ mod tests {
     /// reference one byte over the bound is refused before it is parsed (SEAM-08 0.13 `AuditEvidence.persisted`).
     #[test]
     fn audit_ref_bound_both_halves() {
+        // the contract's number, written out (SEAM-18 §3.5; SEAM-08 §3.28), never read from the constant under test
+        const BOUND: usize = 128;
+        assert_eq!(MAX_AUDIT_REF_BYTES, BOUND);
         let r = largest_ref();
         let bytes = encode_audit_ref(&r).unwrap();
-        assert!(bytes.len() <= MAX_AUDIT_REF_BYTES, "{}", bytes.len());
+        assert!(bytes.len() <= BOUND, "{}", bytes.len());
         assert!(
             bytes.len() >= 90,
             "the largest form is about 97 bytes: {}",
@@ -1329,16 +1332,16 @@ mod tests {
         );
         assert_eq!(decode_audit_ref(&bytes).unwrap(), r);
         let mut over = bytes.clone();
-        over.resize(MAX_AUDIT_REF_BYTES + 1, 0);
+        over.resize(BOUND + 1, 0);
         assert_eq!(
             decode_audit_ref(&over).map_err(|e| e.reason()),
             Err("RefTooLarge".to_owned())
         );
         let mut at = bytes;
         // pad with an undefined length-delimited field (99) up to exactly the bound: accepted
-        let pad = MAX_AUDIT_REF_BYTES - at.len() - 3;
+        let pad = BOUND - at.len() - 3;
         at.extend_from_slice(&[0x9A, 0x06, u8::try_from(pad).unwrap()]);
-        at.resize(MAX_AUDIT_REF_BYTES, 0x41);
+        at.resize(BOUND, 0x41);
         assert!(decode_audit_ref(&at).is_ok());
     }
 
