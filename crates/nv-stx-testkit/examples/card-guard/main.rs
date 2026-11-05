@@ -355,9 +355,12 @@ struct ThermalReader {
     latest: Arc<Mutex<Option<sys::Sweep>>>,
     stop: Arc<AtomicBool>,
     max_sweep_us: Arc<AtomicU64>,
-    /// Per sensor, the start of the latest good read that ended a stretch of more than 2 s without one (#703 round-6
-    /// SEC LOW-1). The reader sees every sweep, so a stretch that ended while the main thread was not looking (the
-    /// SIGKILL wait, the IP readings) is still seen; the main thread's own view would also count its own pauses.
+    /// Per sensor, when the latest good read that ended a stretch of more than 2 s without one was published (#703
+    /// round-6 SEC LOW-1). The reader sees every sweep, so a stretch that ended while the main thread was not looking
+    /// (the SIGKILL wait, the IP readings) is still seen; the main thread's own view would also count its own pauses.
+    /// The stretch is measured as the main thread's rule sees it (round-7 GAPS F1): from the previous good read's start
+    /// to the publication of the next one, so a read that starts in time but completes late, or a sweep published
+    /// late, counts too.
     recovered: Arc<Mutex<BTreeMap<String, f64>>>,
 }
 
@@ -446,16 +449,18 @@ impl ThermalReader {
                 let sw = sys::sweep(&root, &|| t0.elapsed().as_secs_f64());
                 let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
                 m.fetch_max(took, Ordering::SeqCst);
+                // This sweep's publication: the main thread first sees its readings now.
+                let published = t0.elapsed().as_secs_f64();
                 for (rdg, at) in &sw.readings {
                     if rdg.input_mc.is_none() {
                         continue;
                     }
                     let prev = good.get(&rdg.key).copied();
                     if let Some(p) = prev
-                        && guard::stale(p, *at)
+                        && guard::stale(p, published)
                         && let Ok(mut g) = rc.lock()
                     {
-                        g.insert(rdg.key.clone(), *at);
+                        g.insert(rdg.key.clone(), published);
                     }
                     good.insert(rdg.key.clone(), prev.map_or(*at, |p| p.max(*at)));
                 }
@@ -1655,8 +1660,8 @@ fn run_with(
     // A blind stretch that ended before the main thread looked again (in the SIGKILL wait or the IP readings): the
     // reader saw it.
     post_stale |= reader.recovered_after(good_at.keys(), loop_end_t);
-    // Recorded for every end (round-6 GAPS A2), not only the `Completed` end it turns below: the guard-sources probe
-    // then refuses a `Pass` on it too.
+    // Recorded for every end (round-6 GAPS A2), not only the `Completed` end it turns below. It is a trace: the
+    // runner's guard-sources probe runs only on a completed workload, and that end is already turned into an abort.
     if post_stale {
         result
             .sources
@@ -4311,6 +4316,7 @@ mod tests {
     /// - DENY, the input restored before it returns: the reader saw the blind stretch, so `Completed` becomes
     ///   `source-stale` and `temperatures` reads `stale-after-loop`, with no marker;
     /// - DENY, the input left at 0: the last judge after the stops sees it stale;
+    /// - DENY, a late read: no reading for 1.2 s, then a read that starts in time but completes 1.3 s later;
     /// - PRESERVE, a 3 s IP reading with the input untouched stays `Completed` (the main thread's own pause is no
     ///   blind sensor).
     #[test]
@@ -4357,6 +4363,19 @@ mod tests {
             &format!("printf '0\\n' > '@D/{ASIC0}'; sleep 3"),
         );
         assert_eq!(r.end, stale_temperatures(), "DENY (still blind): {r:?}");
+        assert!(!marked, "{r:?}");
+
+        // Round-7 GAPS F1: no reading for 1.2 s, then one read that starts in time and completes 1.3 s later (a FIFO
+        // fed then), then a regular file again, held 1 s. No two good-read starts are more than 2 s apart, but the
+        // sensor was blind for more than 2 s as the main thread's rule sees it (until that read was published).
+        let (r, marked) = case(
+            "d40-ip-late-read",
+            &format!(
+                "printf '0\\n' > '@D/{ASIC0}'; sleep 1.2; rm -f '@D/{ASIC0}'; mkfifo '@D/{ASIC0}'; sleep 1.3; \
+                 printf '70000\\n' > '@D/{ASIC0}'; rm -f '@D/{ASIC0}'; printf '70000\\n' > '@D/{ASIC0}'; sleep 1"
+            ),
+        );
+        assert_eq!(r.end, stale_temperatures(), "DENY (late read): {r:?}");
         assert!(!marked, "{r:?}");
 
         let (r, marked) = case("d40-ip-slow-fresh", "sleep 3");
