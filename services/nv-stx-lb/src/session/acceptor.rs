@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
+use nv_stx_errors::{ErrorCode, NvStxError, err};
 use nv_stx_identity::cert::{IssueTime, MgmtSan, issue_mgmt_chain};
 use nv_stx_identity::decision::AdmissionDecision;
 use nv_stx_identity::keystore::ServiceKeyStore;
@@ -28,7 +29,7 @@ use nv_stx_identity::peer_binding::{
 };
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
-    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, FrameHeader, FrameType, HEADER_LEN,
+    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, END_STREAM, FrameHeader, FrameType, HEADER_LEN,
 };
 use nv_stx_rpc::hello::{self, LocalHello, Transport};
 use nv_stx_rpc::machine::{Session, SessionConfig};
@@ -132,6 +133,105 @@ pub(crate) enum After {
     Ping,
     /// Read until the lb closes, recording a GOAWAY.
     HoldUntilEof,
+    /// (P5-3d-1) Serve the lb's META requests with [`Script::answers`] until the lb closes.
+    Meta,
+}
+
+/// (P5-3d-1) How the acceptor answers one META request. The OK bodies are SEAM-08's golden `exec.v1` META responses
+/// (`tools/fixture-ref/`, through `schemas/rpc/v1/fixtures/exec.v1/cases.tsv`) and the errors are encoded by
+/// nv-stx-errors, never by the lb's code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// The golden `exec.v1` case of this name (a `ResponseEnvelope`), as the RESPONSE with END_STREAM.
+    Golden(&'static str),
+    /// A `FAILED` response carrying this code's `ErrorStatus` (nv-stx-errors' encoder).
+    Code(ErrorCode),
+    /// A `FAILED` response whose code is [`code_for`] the request's `RequestId`: each stream's answer names its own
+    /// request.
+    CodeOfRequest,
+    /// The golden case as a RESPONSE on a stream the lb never opened (its stream id + 200).
+    ForeignStream(&'static str),
+    /// The golden case as a RESPONSE without END_STREAM.
+    NoEnd(&'static str),
+    /// This many EVENTs, each sent only with a credit of the acceptor's machine (waiting for the lb's STREAM_CREDIT),
+    /// then the golden `meta-response-credential-answer` RESPONSE with END_STREAM.
+    Events(u32),
+    /// This many EVENTs with no regard for credit (one beyond the allowance is a violation at the lb).
+    EventsUnmetered(u32),
+    /// Close the connection instead of answering.
+    Close,
+    /// Never answer this request (and go on serving the next ones).
+    Never,
+    /// Instead of answering: a GOAWAY (`DRAIN`) whose `last_accepted_stream` is the previous request's stream (0 when
+    /// there is none), so this request is unprocessed (SEAM-08 §3.6 rule 11) and the previous one stays accepted; then
+    /// read until the lb closes.
+    GoAway,
+}
+
+/// (P5-3d-1) The registered codes [`Answer::CodeOfRequest`] picks from, by the request id's last byte.
+pub(crate) const CODES: [ErrorCode; 16] = [
+    err::ERR_INTERNAL,
+    err::ERR_DEADLINE_EXCEEDED,
+    err::ERR_DEADLINE_TOO_SHORT,
+    err::ERR_CANCELLED,
+    err::ERR_FEATURE_NOT_INSTALLED,
+    err::ERR_PROVIDER_UNAVAILABLE,
+    err::ERR_DEPENDENCY_UNAVAILABLE,
+    err::ERR_UNSUPPORTED,
+    err::ERR_FEATURE_PLANNED,
+    err::ERR_FEATURE_UNQUALIFIED,
+    err::ERR_FEATURE_DISABLED,
+    err::ERR_NOT_AVAILABLE,
+    err::ERR_UNKNOWN_REQUIRED_CAPABILITY,
+    err::ERR_IDEMPOTENCY_KEY_REQUIRED,
+    err::ERR_IDEMPOTENCY_KEY_INVALID,
+    err::ERR_IDEMPOTENCY_KEY_REUSED,
+];
+
+/// The code [`Answer::CodeOfRequest`] sends for a request id.
+pub(crate) fn code_for(request_id: &[u8]) -> ErrorCode {
+    CODES[usize::from(request_id.last().copied().unwrap_or(0)) % CODES.len()]
+}
+
+/// One SEAM-08 golden `exec.v1` case's bytes (column 3 of `cases.tsv`).
+pub(crate) fn golden_exec(name: &str) -> Vec<u8> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/rpc/v1/fixtures/exec.v1/cases.tsv");
+    let t = std::fs::read_to_string(&p).expect("harness: the golden exec.v1 cases");
+    for line in t.lines().filter(|l| !l.starts_with('#')) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols[0] == name {
+            return (0..cols[2].len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&cols[2][i..i + 2], 16).expect("hex"))
+                .collect();
+        }
+    }
+    panic!("harness: no golden exec.v1 case {name}");
+}
+
+/// (P5-3d-1) One META request as the acceptor saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MetaSeen {
+    /// The stream it opened.
+    pub(crate) stream: u64,
+    /// Its REQUEST carried END_STREAM.
+    pub(crate) end_stream: bool,
+    /// `validate_meta_envelope` (the acceptor's side) on it: `None` when it passed, else the refusal's name.
+    pub(crate) refused: Option<&'static str>,
+    /// The method.
+    pub(crate) method: u32,
+    /// The SEAM-03 body bytes it carried.
+    pub(crate) body: Vec<u8>,
+    /// Its `ids.request_id`.
+    pub(crate) request_id: Vec<u8>,
+    /// Its `required` feature bits (word 0).
+    pub(crate) required: Option<FeatureSet>,
+    /// Its scope's namespace, `budget_ms`, `trace` and `config_generation`.
+    pub(crate) namespace: Vec<u8>,
+    pub(crate) budget_ms: u32,
+    pub(crate) trace: Vec<u8>,
+    pub(crate) config_generation: u64,
 }
 
 /// The acceptor's script.
@@ -150,6 +250,17 @@ pub(crate) struct Script {
     pub(crate) session_error_body: Vec<u8>,
     /// For [`After::Ping`]: the PING body.
     pub(crate) ping_body: Vec<u8>,
+    /// (P5-3d-1) Storage offers feature bit 15 `meta.policy-state` (storage's own offer, #576, does not yet).
+    pub(crate) policy_state: bool,
+    /// (P5-3d-1) Storage's `max_streams` (the agreed value is the smaller of both).
+    pub(crate) max_streams: u32,
+    /// (P5-3d-1) For [`After::Meta`]: the answer to the n-th request (the last one repeats).
+    pub(crate) answers: Vec<Answer>,
+    /// (P5-3d-1) For [`After::Meta`]: the first requests are held until this many (at least 1) have arrived, then
+    /// answered latest first; every later request is answered as it arrives.
+    pub(crate) batch: usize,
+    /// (P5-3d-1) For [`After::Meta`]: the full first batch waits for one message here before it is answered.
+    pub(crate) release: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl Script {
@@ -164,6 +275,20 @@ impl Script {
             trust_bundle_generation: 1,
             session_error_body: Vec::new(),
             ping_body: Vec::new(),
+            policy_state: false,
+            max_streams: 1_024,
+            answers: Vec::new(),
+            batch: 1,
+            release: None,
+        }
+    }
+
+    /// (P5-3d-1) A conformant META script answering with `answers`.
+    pub(crate) fn meta(id: &StorageId, answers: Vec<Answer>) -> Script {
+        Script {
+            after: After::Meta,
+            answers,
+            ..Script::conformant(id)
         }
     }
 }
@@ -194,14 +319,29 @@ pub(crate) struct Report {
     /// The cap_key_id and permit-key generation sent.
     pub(crate) cap_key_id: Option<u32>,
     pub(crate) permit_key_generation: Option<u64>,
+    /// (P5-3d-1) The HELLO_ACK's `instance` and `admission_ref` as sent.
+    pub(crate) instance: Option<(Vec<u8>, u64)>,
+    pub(crate) admission_ref: Option<([u8; 16], u64, [u8; 16])>,
+    /// (P5-3d-1) The META requests, in arrival order.
+    pub(crate) meta: Vec<MetaSeen>,
+    /// (P5-3d-1) The control-event credits the lb returned (the sum of its STREAM_CREDITs).
+    pub(crate) credits: u64,
+    /// (P5-3d-1) The EVENTs sent.
+    pub(crate) events_sent: u32,
+    /// (P5-3d-1) The META requests received when the first batch was released.
+    pub(crate) at_release: Option<usize>,
 }
 
-/// Storage's offer: as storage's own (#576), `CORE_V1` required.
-fn storage_hello() -> LocalHello {
-    let supported = FeatureSet::EMPTY
+/// Storage's offer: as storage's own (#576), `CORE_V1` required; P5-3d-1 scripts may add bit 15 and lower
+/// `max_streams`.
+fn storage_hello(s: &Script) -> LocalHello {
+    let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256);
+    if s.policy_state {
+        supported = supported.with(Feature::META_POLICY_STATE);
+    }
     LocalHello {
         role: nv_stx_types::topology::ServiceRole::Storage,
         versions: Versions {
@@ -212,7 +352,7 @@ fn storage_hello() -> LocalHello {
         offer: Offer::new(supported, FeatureSet::EMPTY.with(Feature::CORE_V1)).expect("offer"),
         limits: Limits {
             max_frame_body: DEFAULT_MAX_FRAME_BODY,
-            max_streams: 1_024,
+            max_streams: s.max_streams,
             initial_event_credits: 16,
         },
     }
@@ -365,7 +505,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
         }
     };
     r.lb_client_auth = Some(lb_chain_has_client_auth(&vh.service_cert_chain));
-    let ours = storage_hello();
+    let ours = storage_hello(s);
     let negotiated = hello::negotiate_hello(&ours, &vh).expect("negotiation");
     let rng = SystemRandom::new();
     let mut nonce = [0u8; 32];
@@ -440,7 +580,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             }),
             authorized_namespaces_generation: 1,
             max_frame_body: DEFAULT_MAX_FRAME_BODY,
-            max_streams: 1_024,
+            max_streams: s.max_streams,
             initial_event_credits: 16,
             payload_transports: vec![1],
             nonce: nonce.to_vec(),
@@ -458,6 +598,8 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
     send(sock, FrameType::HelloAck, &ack.encode_to_vec());
     r.cap_key_id = Some(cap_key_id);
     r.permit_key_generation = Some(permit.generation().get());
+    r.instance = Some((vec![0x1D; 16], 1));
+    r.admission_ref = Some((s.admission_id, STORAGE_GENERATION, STORAGE_NODE));
     machine.hello_verified(negotiated, 0).expect("hello order");
 
     // HELLO_FINISH must be the next frame (the machine refuses anything else before Ready)
@@ -511,6 +653,268 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
             }
         }
         After::HoldUntilEof => drain(sock, &mut buf, &mut r),
+        After::Meta => meta(sock, &mut machine, negotiated.features, s, &mut buf, &mut r),
     }
     r
+}
+
+/// One frame after Ready, decoded at the session's own limits; `None` when the lb closed (or a read failed).
+fn recv_live(
+    sock: &SeqpacketSocket,
+    buf: &mut [u8],
+    machine: &Session,
+) -> Option<(FrameHeader, Vec<u8>)> {
+    loop {
+        match sock.recv(buf) {
+            Ok(n) => {
+                let (h, body) = frame::decode_datagram(&buf[..n], machine.decode_limits()).ok()?;
+                return Some((h, body.to_vec()));
+            }
+            Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn send_live(
+    sock: &SeqpacketSocket,
+    machine: &Session,
+    t: FrameType,
+    flags: u16,
+    id: u64,
+    body: &[u8],
+) {
+    let h = FrameHeader::new(
+        t,
+        flags,
+        id,
+        u32::try_from(body.len()).expect("len"),
+        machine.decode_limits(),
+    )
+    .expect("header");
+    let mut p = h.encode().to_vec();
+    p.extend_from_slice(body);
+    let _ = sock.send(&p);
+}
+
+/// A `FAILED` response carrying `code`'s `ErrorStatus`, encoded by nv-stx-errors.
+fn failed(code: ErrorCode) -> Vec<u8> {
+    proto::ResponseEnvelope {
+        status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+        error: Some(NvStxError::builder(code).build().to_status().into()),
+        required: None,
+        body: None,
+    }
+    .encode_to_vec()
+}
+
+/// Feeds one frame of the lb to the acceptor's machine and records what the lb said; `false` when the session ended.
+fn take_lb_frame(machine: &mut Session, h: FrameHeader, body: &[u8], r: &mut Report) -> bool {
+    let actions = machine.on_frame(h, body, 0);
+    match h.frame_type() {
+        FrameType::SessionError => {
+            let e = proto::SessionError::decode(body).expect("SESSION_ERROR");
+            r.lb_session_error = Some((e.status, e.error.map_or(0, |s| s.code)));
+            return false;
+        }
+        FrameType::GoAway => r.goaway = true,
+        FrameType::StreamCredit => {
+            r.credits += u64::from(proto::Credit::decode(body).expect("credit").events);
+        }
+        _ => {}
+    }
+    !actions
+        .iter()
+        .any(|a| matches!(a, nv_stx_rpc::machine::Action::Close { .. }))
+}
+
+/// (P5-3d-1) Serves META requests: each REQUEST is decoded and checked with `validate_meta_envelope` (the receiver's
+/// side, independent of the lb's sender), recorded, and answered from the script once its batch is full.
+fn meta(
+    sock: &SeqpacketSocket,
+    machine: &mut Session,
+    negotiated: FeatureSet,
+    s: &Script,
+    buf: &mut [u8],
+    r: &mut Report,
+) {
+    let mut pending: Vec<(u64, usize)> = Vec::new();
+    let mut first = true;
+    while let Some((h, body)) = recv_live(sock, buf, machine) {
+        if !take_lb_frame(machine, h, &body, r) {
+            drain(sock, buf, r);
+            return;
+        }
+        if h.frame_type() != FrameType::Request {
+            continue;
+        }
+        let e = proto::Envelope::decode(body.as_slice()).expect("an Envelope");
+        let refused = nv_stx_rpc::meta::validate_meta_envelope(&e, negotiated)
+            .err()
+            .map(nv_stx_rpc::exec::ExecError::name);
+        use proto::envelope::Body;
+        let inner = match &e.body {
+            Some(Body::ResolveRead(b) | Body::LookupCredential(b) | Body::ReadPolicyState(b)) => {
+                b.clone()
+            }
+            _ => Vec::new(),
+        };
+        let ids = e.ids.clone().unwrap_or_default();
+        let scope = e.scope.clone().unwrap_or_default();
+        r.meta.push(MetaSeen {
+            stream: h.stream_id(),
+            end_stream: h.flags() & END_STREAM != 0,
+            refused,
+            method: e.method,
+            body: inner,
+            request_id: ids.request_id,
+            required: e.required.map(FeatureSet::from),
+            namespace: scope.namespace,
+            budget_ms: e.budget_ms,
+            trace: e.trace.clone(),
+            config_generation: e.config_generation,
+        });
+        pending.push((h.stream_id(), r.meta.len() - 1));
+        let batch = if first { s.batch.max(1) } else { 1 };
+        if pending.len() < batch {
+            continue;
+        }
+        if first {
+            first = false;
+            if let Some(rx) = &s.release {
+                let _ = rx.recv_timeout(Duration::from_secs(30));
+                r.at_release = Some(r.meta.len());
+            }
+        }
+        for (id, n) in pending.drain(..).rev() {
+            let answer = s
+                .answers
+                .get(n)
+                .or(s.answers.last())
+                .copied()
+                .unwrap_or(Answer::Close);
+            if !answer_one(
+                sock,
+                machine,
+                id,
+                &r.meta[n].request_id.clone(),
+                answer,
+                buf,
+                r,
+            ) {
+                return;
+            }
+        }
+    }
+}
+
+/// Sends one answer; `false` when the acceptor closes (or the lb ended the session).
+fn answer_one(
+    sock: &SeqpacketSocket,
+    machine: &mut Session,
+    id: u64,
+    request_id: &[u8],
+    answer: Answer,
+    buf: &mut [u8],
+    r: &mut Report,
+) -> bool {
+    let end = |machine: &mut Session| {
+        let _ = machine.local_end(id);
+    };
+    match answer {
+        Answer::Golden(name) => {
+            send_live(
+                sock,
+                machine,
+                FrameType::Response,
+                END_STREAM,
+                id,
+                &golden_exec(name),
+            );
+            end(machine);
+        }
+        Answer::Code(code) => {
+            send_live(
+                sock,
+                machine,
+                FrameType::Response,
+                END_STREAM,
+                id,
+                &failed(code),
+            );
+            end(machine);
+        }
+        Answer::CodeOfRequest => {
+            let body = failed(code_for(request_id));
+            send_live(sock, machine, FrameType::Response, END_STREAM, id, &body);
+            end(machine);
+        }
+        Answer::ForeignStream(name) => {
+            send_live(
+                sock,
+                machine,
+                FrameType::Response,
+                END_STREAM,
+                id + 200,
+                &golden_exec(name),
+            );
+            // the lb ends the session: read its SESSION_ERROR
+            drain(sock, buf, r);
+            return false;
+        }
+        Answer::NoEnd(name) => {
+            send_live(
+                sock,
+                machine,
+                FrameType::Response,
+                0,
+                id,
+                &golden_exec(name),
+            );
+        }
+        Answer::Events(n) => {
+            let mut sent = 0;
+            while sent < n {
+                if machine.send_event(id).is_ok() {
+                    send_live(sock, machine, FrameType::Event, 0, id, &[0xE0, sent as u8]);
+                    sent += 1;
+                    r.events_sent += 1;
+                    continue;
+                }
+                // no credit left: wait for the lb's STREAM_CREDIT
+                let Some((h, body)) = recv_live(sock, buf, machine) else {
+                    return false;
+                };
+                if !take_lb_frame(machine, h, &body, r) {
+                    drain(sock, buf, r);
+                    return false;
+                }
+            }
+            let body = golden_exec("meta-response-credential-answer");
+            send_live(sock, machine, FrameType::Response, END_STREAM, id, &body);
+            end(machine);
+        }
+        Answer::EventsUnmetered(n) => {
+            for i in 0..n {
+                send_live(sock, machine, FrameType::Event, 0, id, &[0xE1, i as u8]);
+                r.events_sent += 1;
+            }
+            drain(sock, buf, r);
+            return false;
+        }
+        Answer::Close => return false,
+        Answer::Never => {}
+        Answer::GoAway => {
+            let g = proto::GoAway {
+                last_accepted_stream: r.meta.iter().rev().nth(1).map_or(0, |m| m.stream),
+                reason: 1,
+                drain_budget_ms: 30_000,
+            }
+            .encode_to_vec();
+            send_live(sock, machine, FrameType::GoAway, 0, 0, &g);
+            drain(sock, buf, r);
+            return false;
+        }
+    }
+    true
 }
