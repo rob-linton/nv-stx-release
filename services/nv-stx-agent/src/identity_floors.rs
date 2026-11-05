@@ -207,6 +207,8 @@ fn persist_error(e: &PersistError) -> FloorError {
         | PersistError::Budget
         | PersistError::Locked
         | PersistError::Invalid => FloorError::Unavailable,
+        // a full audit share (SEAM-18 §3.9 floors) is refused before any write too: nothing happened
+        PersistError::AuditReserveFull => FloorError::Unavailable,
     }
 }
 
