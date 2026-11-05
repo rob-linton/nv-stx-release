@@ -901,6 +901,12 @@ pub fn ip_window_errors(unit: &str, w: &IpWindow) -> Vec<String> {
                 "ip_accounting {unit}: {side} reading has an empty invocation_id"
             ));
         }
+        // The schema's `minLength: 1` on `reason`: an unmeasured reading always says why (check-your-work advisory).
+        if matches!(sample, IpSample::Unavailable { reason } if reason.is_empty()) {
+            errors.push(format!(
+                "ip_accounting {unit}: {side} reading is unavailable with an empty reason"
+            ));
+        }
     }
     let derived = ip_window(w.start.clone(), w.end.clone()).delta;
     if derived != w.delta {
@@ -1674,6 +1680,23 @@ mod tests {
         let blanked = ip_window(blank(1), blank(2));
         assert!(matches!(blanked.delta, IpDelta::Measured { .. }));
         assert_eq!(ip_window_errors("u", &blanked).len(), 2);
+        // DENY: an unavailable reading with an empty reason (the schema's minLength 1); its derived delta
+        // (`start:`) is consistent, so only the reason check can refuse it. PRESERVE: the same window with a reason.
+        let mute = IpSample::Unavailable {
+            reason: String::new(),
+        };
+        let muted = ip_window(mute.clone(), e.clone());
+        let errs = ip_window_errors("u", &muted);
+        assert!(
+            errs.len() == 1
+                && errs[0].contains("start reading is unavailable with an empty reason"),
+            "{errs:?}"
+        );
+        assert_eq!(ip_window_errors("u", &ip_window(e.clone(), mute)).len(), 1);
+        let said = IpSample::Unavailable {
+            reason: "not-loaded".into(),
+        };
+        assert!(ip_window_errors("u", &ip_window(said, e)).is_empty());
     }
 
     /// The guard reads counters only of nv-stx units and slices, or units this run created (mutant M8 drops the check).
