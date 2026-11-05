@@ -1104,8 +1104,10 @@ fn mod_bases(file: &Path, md: ModDir) -> Vec<std::path::PathBuf> {
 }
 
 /// The out-of-line module declarations of `code` (stripped by [`scan_code`]), as (inline module path, name, test
-/// only, path attribute). A declaration is test only when its own attributes hold `#[cfg(test)]` or a `#[cfg(test)]`
-/// item encloses it. The path attribute is `Some(true)` for a plain `#[path]` (followed as an include, so not
+/// only, path attribute). A declaration is test only when its own attributes hold `#[cfg(test)]`; one inside an inline
+/// `#[cfg(test)]` item is not (SEAM-01 0.75: the only caller is INV-WS-62's follow, and for rule (d) an inline
+/// `#[cfg(test)]` item is product code, so the modules it declares are too; this reads no span, like
+/// [`test_only_src_files`]). The path attribute is `Some(true)` for a plain `#[path]` (followed as an include, so not
 /// resolved here) and `Some(false)` for a `cfg_attr(…, path = …)` (both readings may apply).
 fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
     let (Ok(decl), Ok(plain), Ok(cfg_attr), Ok(cfg_test)) = (
@@ -1117,7 +1119,6 @@ fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
         return Vec::new();
     };
     let inline = inline_mod_spans_named(code);
-    let test_spans = cfg_test_spans(code);
     let mut out = Vec::new();
     for c in decl.captures_iter(code) {
         let (Some(m), Some(name)) = (c.get(0), c.get(1)) else {
@@ -1135,10 +1136,8 @@ fn mod_decls(code: &str) -> Vec<(Vec<String>, String, bool, Option<bool>)> {
         } else {
             None
         };
-        let test = cfg_test.is_match(lead)
-            || test_spans
-                .iter()
-                .any(|&(s, e)| s <= m.start() && m.start() <= e);
+        // SEAM-01 INV-WS-62 (0.75): the declaration's own attribute only, never an enclosing span
+        let test = cfg_test.is_match(lead);
         let mut enclosing: Vec<&(usize, usize, String)> = inline
             .iter()
             .filter(|(s, e, _)| *s < m.start() && m.start() < *e)
@@ -4277,16 +4276,18 @@ fn is_dev_target(rel: &str) -> bool {
 /// the attribute, any further attributes, and the item up to its matching closing brace. An attribute that reaches a
 /// `;` first (an out-of-line `mod x;`) covers no span here; `test_only_src_files` follows those.
 ///
-/// SEAM-01 INV-WS-40, INV-WS-62 (d) (0.51 for rule (d); 0.73 for every scan, /check-security MED-1 on #644): the one
-/// reader of test regions. A `#[cfg(test)]` covers a span only when it is attached to an item: after its further
-/// attributes, any visibility (`pub`, `pub(…)`) and `async`, `unsafe`, `extern`, `default` or `safe`, the next word is
-/// `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`. On a struct field, an enum variant, a match
-/// arm, a statement or an expression it covers nothing, because the first brace after it can open the NEXT item, whose
-/// product code would then escape (fail closed). Stated limits (SEAM-01 §3.5, XO ruling of 5 November 2026: no further
-/// grammar rule here): only the next word is read, so a `fn`-pointer tuple field, a field, variant or arm named with
-/// any of the eight item keywords as a raw identifier (`scan_code` blanks `r#`) and a const generic parameter still
-/// read as items. For the `[mint.dev-only]` scans the `test-doubles` feature seal is the guarantee; rule (d) and the
-/// kernel funnel have no compiler backstop, so for them these are open gaps closed only by review.
+/// SEAM-01 INV-WS-40 (0.73 for every scan, /check-security MED-1 on #644): the one reader of test regions. INV-WS-62
+/// rule (d) read it from 0.51 to 0.74; since 0.75 it reads no span (an inline `#[cfg(test)]` item is product code
+/// there), so the limits below no longer apply to rule (d). A `#[cfg(test)]` covers a span only when it is attached
+/// to an item: after its further attributes, any visibility (`pub`, `pub(…)`) and `async`, `unsafe`, `extern`,
+/// `default` or `safe`, the next word is `mod`, `fn`, `impl`, `const`, `static`, `struct`, `enum` or `trait`. On a
+/// struct field, an enum variant, a match arm, a statement or an expression it covers nothing, because the first brace
+/// after it can open the NEXT item, whose product code would then escape (fail closed). Stated limits (SEAM-01 §3.5,
+/// XO ruling of 5 November 2026: no further grammar rule here): only the next word is read, so a `fn`-pointer tuple
+/// field, a field, variant or arm named with any of the eight item keywords as a raw identifier (`scan_code` blanks
+/// `r#`) and a const generic parameter still read as items. For the `[mint.dev-only]` scans the `test-doubles`
+/// feature seal is the guarantee; the kernel funnel has no compiler backstop, so for it these are open gaps closed
+/// only by review (OD-WS-24).
 fn cfg_test_spans(code: &str) -> Vec<(usize, usize)> {
     cfg_test_spans_where(code, starts_item)
 }
@@ -5599,7 +5600,7 @@ pub fn attestation_tokens(text: &str) -> Vec<String> {
 
 /// The string literals of Rust source `src`, as (byte offset, text): plain, byte and C strings with their escapes
 /// decoded, raw strings as written. Comments and char literals are skipped (so `'"'` opens nothing). The offsets are
-/// those of the raw text, which [`scan_code`] keeps, so they compare with [`cfg_test_spans`] (SEAM-01 INV-WS-62 (d)).
+/// those of the raw text, which [`scan_code`] keeps, so they give rule (d)'s line numbers (SEAM-01 INV-WS-62 (d)).
 pub fn string_literals(src: &str) -> Vec<(usize, String)> {
     let b = src.as_bytes();
     let n = b.len();
@@ -6019,10 +6020,12 @@ fn check_attestation_features(
 /// `mod x;` reaches ([`follow_sources`], #592 B1); an unreadable root, and an include or module the follow refuses, are
 /// findings (fail closed). (c) on every file: no identifier with a banned token
 /// (comments and literals blanked), except the linker's `nv_stx_attest_<x>` crate paths. (d) on product code only (not
-/// a dev target, not a test-only `src/` file, outside `#[cfg(test)]` items, [`cfg_test_spans`]; a product target's
-/// root and directory are product wherever they live): no string literal with a banned token unless it equals an
+/// a dev target, not a test-only `src/` file, the one reached only through `#[cfg(test)] mod x;` declarations; a
+/// product target's root and directory are product wherever they live; since 0.75 an inline `#[cfg(test)]` item of a
+/// product file is product code, and no span is read): no string literal with a banned token unless it equals an
 /// `allowed-literals` entry of this package exactly. Doc-test code lives in doc comments and runs only in test
-/// binaries, so it stays out, like `tests/`.
+/// binaries, so it stays out, like `tests/`. Rule (d) is a heuristic, review-backed and fail-open (0.75, OD-WS-24): a
+/// literal not written as one string token in a scanned product file (built by `concat!`, a macro or bytes) passes.
 fn scan_attestation_sources(p: &Pkg, layers: &Layers, scan: &mut AttestationScan) {
     let b = &layers.attestation_boundary;
     let crate_paths: BTreeSet<String> = if p.name == b.linker {
@@ -6253,14 +6256,13 @@ impl SourceScan<'_> {
         }
     }
 
-    /// Rule (d): the product string literals of one file (its `#[cfg(test)]` items excluded).
+    /// Rule (d): the product string literals of one file. The caller passes only product files (dev targets and
+    /// test-only `src/` files are not read); inside a product file every literal counts, an inline `#[cfg(test)]` item's
+    /// included (SEAM-01 0.75).
     fn literals(&mut self, rel: &str, text: &str) {
-        // SEAM-01 INV-WS-62: only a #[cfg(test)] attached to an item excludes code (a field or arm attribute does not)
-        let spans = cfg_test_spans(&scan_code(text));
+        // SEAM-01 INV-WS-62: rule (d) reads no #[cfg(test)] span (0.75, XO ruling of 5 November 2026), so no span-reader
+        // gap can hide a product literal; a test literal belongs in `tests/` or a test-only file
         for (at, lit) in string_literals(text) {
-            if spans.iter().any(|&(s, e)| s <= at && at <= e) {
-                continue;
-            }
             let Some(tok) = self.b.banned_token(&lit) else {
                 continue;
             };
@@ -10871,12 +10873,13 @@ mod tests {
     }
 
     /// CT-WS-63 (INV-WS-62), PRESERVE: a member's own TPM identifiers and literals; core comments and doc comments
-    /// naming TPM, SPDM and PCR; each allowed literal in its own package; `"generic tpm"` inside `#[cfg(test)]`, a
-    /// literal in an out-of-line `#[cfg(test)] mod` file (plan-check M4) and literals in `tests/`; topology's BF3
+    /// naming TPM, SPDM and PCR; each allowed literal in its own package; `"generic tpm"` and the verifier's test
+    /// message in out-of-line `#[cfg(test)] mod` files (plan-check M4) and literals in `tests/`; topology's BF3
     /// vocabulary (`DpuClass::Bf3Dpu`, `"bf3_dpu"`, `"bf3-b3220"`); the verifier's `cfg(feature =
     /// "provider-attest-tpm")` and `nv_stx_attest_tpm::PROVIDER`; near-miss identifiers; and out-of-scope packages (a
     /// tool, a CP provider, the testkit) naming TPM. Each PRESERVE is paired: the same source moved into scope, out of
-    /// `#[cfg(test)]` or out of the linker is refused.
+    /// `#[cfg(test)]` or out of the linker is refused. Since 0.75 (plan §7.2) the same two test literals inside INLINE
+    /// `#[cfg(test)]` modules are product code for rule (d): DENY, exactly one finding each.
     #[test]
     fn ct_ws_63_preserve_comments_tests_members_allowed_literals_and_out_of_scope() {
         let mut member = src_pkg(
@@ -10888,13 +10891,19 @@ mod tests {
             )],
         );
         member.features.insert(VERIFY_FEATURE.into(), vec![]);
-        let identity_lib = "//! The TPM quote format lives in nv-stx-attest-tpm (SPDM in nv-stx-attest-bf3).\n/// Verifies a TPM quote over the PCR selection (NitroTPM too).\npub fn verify() {}\n/* TPMS_ATTEST, Esys_Quote */\npub fn trust_root() -> &'static str { \"tpm-vendor\" }\npub const OWNER: &str = \"nv-stx-attest-tpm\";\npub const BF3: &str = \"nv-stx-attest-bf3\";\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let _ = \"generic tpm\"; }\n}\n#[cfg(test)]\nmod outofline;\n";
+        let identity_head = "//! The TPM quote format lives in nv-stx-attest-tpm (SPDM in nv-stx-attest-bf3).\n/// Verifies a TPM quote over the PCR selection (NitroTPM too).\npub fn verify() {}\n/* TPMS_ATTEST, Esys_Quote */\npub fn trust_root() -> &'static str { \"tpm-vendor\" }\npub const OWNER: &str = \"nv-stx-attest-tpm\";\npub const BF3: &str = \"nv-stx-attest-bf3\";\n";
+        let identity_lib = format!("{identity_head}#[cfg(test)]\nmod outofline;\n");
+        let identity_inline = format!(
+            "{identity_head}#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{ let _ = \"generic tpm\"; }}\n}}\n#[cfg(test)]\nmod outofline;\n"
+        );
+        let outofline =
+            "const X: &str = \"tpm-bundle\";\n#[test]\nfn t() { let _ = \"generic tpm\"; }\n";
         let identity = src_pkg(
             "nv-stx-identity",
             "p-identity",
             &[
-                ("src/lib.rs", identity_lib),
-                ("src/outofline.rs", "const X: &str = \"tpm-bundle\";\n"),
+                ("src/lib.rs", &identity_lib),
+                ("src/outofline.rs", outofline),
                 (
                     "tests/t.rs",
                     "const DEV: &str = \"/dev/tpmrm0\";\nconst C: &str = \"[case v-service-generic-tpm]\";\n",
@@ -10917,12 +10926,22 @@ mod tests {
                 "pub const IDS: &[&str] = &[\"kms-custody-tpm-bootstrap\"];\n",
             )],
         );
-        let verifier_main = "#[cfg(feature = \"provider-attest-bf3\")]\nfn link_bluefield() -> u8 { nv_stx_attest_bf3::PROVIDER }\n#[cfg(feature = \"provider-attest-tpm\")]\nfn link_generic() -> u8 { nv_stx_attest_tpm::PROVIDER }\nfn main() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert!(cfg!(feature = \"provider-attest-tpm\"), \"format 4 iff the TPM provider is linked\"); }\n}\n";
+        let verifier_head = "#[cfg(feature = \"provider-attest-bf3\")]\nfn link_bluefield() -> u8 { nv_stx_attest_bf3::PROVIDER }\n#[cfg(feature = \"provider-attest-tpm\")]\nfn link_generic() -> u8 { nv_stx_attest_tpm::PROVIDER }\nfn main() {}\n";
+        let verifier_test = "#[test]\nfn t() { assert!(cfg!(feature = \"provider-attest-tpm\"), \"format 4 iff the TPM provider is linked\"); }\n";
+        let verifier_main = format!("{verifier_head}#[cfg(test)]\nmod tests;\n");
+        let verifier_inline =
+            format!("{verifier_head}#[cfg(test)]\nmod tests {{\n    {verifier_test}}}\n");
         let mut verifier = service_from_manifest(
             "nv-stx-verifier",
             include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
         );
-        verifier.dir = pkg_dir("ws63-p-verifier", &[("src/main.rs", verifier_main)]);
+        verifier.dir = pkg_dir(
+            "ws63-p-verifier",
+            &[
+                ("src/main.rs", &verifier_main),
+                ("src/tests.rs", verifier_test),
+            ],
+        );
         let topology = src_pkg(
             "nv-stx-topology",
             "p-topology",
@@ -11025,6 +11044,38 @@ mod tests {
             miss(&f, want, &mut misses);
         }
         assert_no_misses(&misses);
+        // SEAM-01 0.75 (plan §7.2), DENY: the same two test literals inside INLINE #[cfg(test)] modules of the product
+        // files are product code for rule (d), one finding each and nothing else (the out-of-line file stays exempt)
+        let mut verifier = service_from_manifest(
+            "nv-stx-verifier",
+            include_str!("../../../services/nv-stx-verifier/Cargo.toml"),
+        );
+        verifier.dir = pkg_dir(
+            "ws63-p-verifier-inline",
+            &[("src/main.rs", &verifier_inline)],
+        );
+        let f = scan62(vec![
+            src_pkg(
+                "nv-stx-identity",
+                "p-identity-inline",
+                &[
+                    ("src/lib.rs", &identity_inline),
+                    ("src/outofline.rs", outofline),
+                ],
+            ),
+            verifier,
+        ])
+        .findings;
+        let want = [
+            "INV-WS-62: (d) nv-stx-identity: src/lib.rs:11: product literal \"generic tpm\" carries the banned token `tpm`",
+            "INV-WS-62: (d) nv-stx-verifier: src/main.rs:9: product literal \"format 4 iff the TPM provider is linked\" carries the banned token `tpm`",
+        ];
+        let mut misses = Vec::new();
+        for w in want {
+            miss(&f, w, &mut misses);
+        }
+        assert_no_misses(&misses);
+        assert_eq!(f.errors.len(), want.len(), "{f:?}");
     }
 
     /// CT-WS-63 (INV-WS-62; plan-check M2, M6): the tables. PRESERVE: the committed tables pass. DENY, each one edit to
@@ -11123,9 +11174,10 @@ mod tests {
     }
 
     /// CT-WS-63 (INV-WS-62): an `allowed-literals` entry that matches no product site of its packages is stale and
-    /// refused. PRESERVE: one product site per entry, each in its own package, leaves no finding at all. DENY: the
-    /// verifier's site moved into `#[cfg(test)]`, and the identity sites moved to nv-stx-agent (where they are refused
-    /// too, and do not count for the entry).
+    /// refused. PRESERVE: one product site per entry, each in its own package, leaves no finding at all; since 0.75 a
+    /// site inside an inline `#[cfg(test)]` item counts as a product site. DENY: the verifier's site moved into a
+    /// test-only file or `tests/`, and the identity sites moved to nv-stx-agent (where they are refused too, and do not
+    /// count for the entry).
     #[test]
     fn ct_ws_63_a_stale_allowed_literal_is_refused() {
         let l = layers();
@@ -11149,8 +11201,7 @@ mod tests {
                 )],
             )
         };
-        let verifier =
-            |src: &str| src_pkg("nv-stx-verifier", "s-verifier", &[("src/main.rs", src)]);
+        let verifier = |files: &[(&str, &str)]| src_pkg("nv-stx-verifier", "s-verifier", files);
         let run = |pkgs: Vec<Pkg>| {
             let dirs: Vec<std::path::PathBuf> = pkgs.iter().map(|p| p.dir.clone()).collect();
             let f = check_attestation_boundary(&ws(pkgs), &l);
@@ -11163,24 +11214,48 @@ mod tests {
         let f = run(vec![
             identity("s-identity", "nv-stx-identity"),
             kms(),
-            verifier(product),
+            verifier(&[("src/main.rs", product)]),
         ]);
         assert!(f.ok(), "{f:?}");
+        // SEAM-01 0.75 (plan §7.2): the verifier's only site inside an INLINE #[cfg(test)] item is a product site now,
+        // so the entry is not stale (a changed expectation)
         let in_test = "fn main() {}\n#[cfg(test)]\nmod tests {\n    #[cfg(feature = \"provider-attest-tpm\")]\n    fn f() {}\n}\n";
         let f = run(vec![
             identity("s-identity2", "nv-stx-identity"),
             kms(),
-            verifier(in_test),
+            verifier(&[("src/main.rs", in_test)]),
         ]);
-        assert!(
-            f.has("INV-WS-62: [attestation-boundary] allowed literal \"provider-attest-tpm\" matches no product site of [\"nv-stx-verifier\"]"),
-            "{f:?}"
-        );
-        assert_eq!(f.errors.len(), 1, "{f:?}");
+        assert!(f.ok(), "{f:?}");
+        // DENY: the only site in a test-only file (`#[cfg(test)] mod tests;`) or in `tests/` is stale, one finding each
+        let site = "#[cfg(feature = \"provider-attest-tpm\")]\nfn f() {}\n";
+        for (case, files) in [
+            (
+                "test-only file",
+                [
+                    ("src/main.rs", "fn main() {}\n#[cfg(test)]\nmod tests;\n"),
+                    ("src/tests.rs", site),
+                ],
+            ),
+            (
+                "tests/",
+                [("src/main.rs", "fn main() {}\n"), ("tests/t.rs", site)],
+            ),
+        ] {
+            let f = run(vec![
+                identity("s-identity3", "nv-stx-identity"),
+                kms(),
+                verifier(&files),
+            ]);
+            assert!(
+                f.has("INV-WS-62: [attestation-boundary] allowed literal \"provider-attest-tpm\" matches no product site of [\"nv-stx-verifier\"]"),
+                "{case}: {f:?}"
+            );
+            assert_eq!(f.errors.len(), 1, "{case}: {f:?}");
+        }
         let f = run(vec![
             identity("s-agent", "nv-stx-agent"),
             kms(),
-            verifier(product),
+            verifier(&[("src/main.rs", product)]),
         ]);
         for lit in ["tpm-vendor", "nv-stx-attest-tpm"] {
             assert!(
@@ -11191,13 +11266,19 @@ mod tests {
         }
     }
 
-    /// CT-WS-63 (INV-WS-62 rule (d); check-security MED-1): a `#[cfg(test)]` on a struct field, an enum variant or a match
-    /// arm excludes nothing, although the any-position reading (`cfg_test_spans_where(…, |_, _| true)`, every scan's
-    /// reader before 0.73) would give it the span of the NEXT item's braces. DENY: the product literals after each are
-    /// refused. PRESERVE: a `#[cfg(test)]` on a `mod`, a `pub(crate) unsafe fn` behind a further attribute, an `impl`
-    /// and a `pub async fn` still excludes its item, with the same spans as the any-position reading.
+    /// CT-WS-63 (INV-WS-62 rule (d); SEAM-01 0.75, XO ruling of 5 November 2026; earlier check-security MED-1): rule
+    /// (d) reads no `#[cfg(test)]` span, so an inline `#[cfg(test)]` item of a product file is product code. DENY: the
+    /// product literals after a `#[cfg(test)]` on a struct field, an enum variant or a match arm (which the
+    /// any-position reading `cfg_test_spans_where(…, |_, _| true)` would hide); the four literals inside a
+    /// `#[cfg(test)]` `mod`, `pub(crate) unsafe fn` behind a further attribute, `impl` and `pub async fn`, one finding
+    /// each; a module declared inside an inline `#[cfg(test)]` module (the follow reads no span either); and a module
+    /// file at the test path `src/hierarchy/tests.rs` that a plain `mod tests;` reaches, or that nothing declares (a
+    /// path alone never exempts). PRESERVE, paired: the same four literals in a test-only file (`#[cfg(test)] mod t;`)
+    /// and in `tests/`, `src/hierarchy/tests.rs` reached through `#[cfg(test)] mod tests;` (kms-core's shape), and a
+    /// `#[cfg(test)] mod helper;` declaration's file. The span reader keeps its own assertions: the kernel funnel uses
+    /// it.
     #[test]
-    fn ct_ws_63_cfg_test_on_a_field_variant_or_arm_hides_no_product_literal() {
+    fn ct_ws_63_inline_cfg_test_items_are_product_for_rule_d() {
         let deny = "pub struct S {\n    #[cfg(test)]\n    a: u8,\n    b: u8,\n}\nimpl S {\n    pub fn f() -> &'static str { \"tpm-quote\" }\n}\npub enum E {\n    #[cfg(test)]\n    A,\n    B,\n}\npub fn g() -> &'static str { \"spdm-x\" }\npub fn h(x: u8) -> u8 {\n    match x {\n        #[cfg(test)]\n        0 => 1,\n        _ => 2,\n    }\n}\npub fn k() -> &'static str { \"pcr-y\" }\n";
         // the any-position reading hides all three (that is the bypass), and the item rule gives none
         assert_eq!(cfg_test_spans_where(&scan_code(deny), |_, _| true).len(), 3);
@@ -11217,17 +11298,103 @@ mod tests {
         }
         assert_no_misses(&misses);
         let keep = "pub struct Q;\n#[cfg(test)]\nmod tests {\n    fn t() -> &'static str { \"tpm-a\" }\n}\n#[cfg(test)]\n#[allow(dead_code)]\npub(crate) unsafe fn helper() -> &'static str { \"tpm-b\" }\n#[cfg(test)]\nimpl Q {\n    fn q() -> &'static str { \"tpm-c\" }\n}\n#[cfg(test)]\npub async fn w() -> &'static str { \"tpm-d\" }\n";
+        // the span reader (still the kernel funnel's) gives these four items their spans, as the any-position reading
         assert_eq!(
             cfg_test_spans(&scan_code(keep)),
             cfg_test_spans_where(&scan_code(keep), |_, _| true)
         );
         assert_eq!(cfg_test_spans(&scan_code(keep)).len(), 4);
+        // DENY (0.75): each item-attached #[cfg(test)] literal is a product literal, exactly one finding each
         let f = scan62(vec![src_pkg(
             "nv-stx-identity",
             "m1-keep",
             &[("src/lib.rs", keep)],
         )])
         .findings;
+        let mut misses = Vec::new();
+        for (line, lit) in [(4, "tpm-a"), (8, "tpm-b"), (11, "tpm-c"), (14, "tpm-d")] {
+            let want = format!(
+                "INV-WS-62: (d) nv-stx-identity: src/lib.rs:{line}: product literal {lit:?}"
+            );
+            miss(&f, &want, &mut misses);
+        }
+        assert_no_misses(&misses);
+        assert_eq!(f.errors.len(), 4, "{f:?}");
+        // PRESERVE, paired: the same text in a test-only file and in `tests/`
+        let f = scan62(vec![src_pkg(
+            "nv-stx-identity",
+            "m1-keep-out",
+            &[
+                ("src/lib.rs", "pub struct P;\n#[cfg(test)]\nmod t;\n"),
+                ("src/t.rs", keep),
+                ("tests/t.rs", keep),
+            ],
+        )])
+        .findings;
+        assert!(f.ok(), "{f:?}");
+        // kms-core's shape (SEAM-22 owner's condition): `src/hierarchy/tests.rs` is exempt only because a
+        // `#[cfg(test)] mod tests;` reaches it; a plain `mod tests;`, or no declaration at all, leaves it product code
+        let label = "fn label() -> &'static str { \"tpm-bundle\" }\n";
+        let kms = |tag: &str, hierarchy: &str| {
+            src_pkg(
+                "nv-stx-kms-core",
+                tag,
+                &[
+                    ("src/lib.rs", "pub mod hierarchy;\n"),
+                    ("src/hierarchy.rs", hierarchy),
+                    ("src/hierarchy/tests.rs", label),
+                ],
+            )
+        };
+        let f = scan62(vec![kms(
+            "m1-kms-keep",
+            "pub fn f() {}\n#[cfg(test)]\nmod tests;\n",
+        )])
+        .findings;
+        assert!(f.ok(), "{f:?}");
+        for (case, hierarchy) in [
+            ("a plain mod tests;", "pub fn f() {}\nmod tests;\n"),
+            ("no declaration", "pub fn f() {}\n"),
+            (
+                "#[cfg(test)] on another module",
+                "pub fn f() {}\n#[cfg(test)]\nmod other {}\nmod tests;\n",
+            ),
+        ] {
+            let tag = format!("m1-kms-{}", case.len());
+            let f = scan62(vec![kms(&tag, hierarchy)]).findings;
+            assert!(
+                f.has("INV-WS-62: (d) nv-stx-kms-core: src/hierarchy/tests.rs:1: product literal \"tpm-bundle\""),
+                "{case}: {f:?}"
+            );
+            assert_eq!(f.errors.len(), 1, "{case}: {f:?}");
+        }
+        // the module follow reads no span either: a module declared inside an inline #[cfg(test)] module, in a file
+        // only the follow reaches (beside a package-root `lib.rs`), is product code; paired, a `#[cfg(test)] mod x;`
+        let agent = |tag: &str, lib: &str| {
+            with_targets(
+                src_pkg(
+                    "nv-stx-agent",
+                    tag,
+                    &[
+                        ("lib.rs", lib),
+                        ("t/helper.rs", "pub const H: &str = \"tpm-helper\";\n"),
+                        ("helper.rs", "pub const H: &str = \"tpm-helper\";\n"),
+                    ],
+                ),
+                &[("lib", "nv_stx_agent", "lib.rs")],
+            )
+        };
+        let f = scan62(vec![agent(
+            "m1-follow",
+            "#[cfg(test)]\nmod t {\n    mod helper;\n}\n",
+        )])
+        .findings;
+        assert!(
+            f.has("INV-WS-62: (d) nv-stx-agent: t/helper.rs (module reached from lib.rs):1: product literal \"tpm-helper\""),
+            "{f:?}"
+        );
+        assert_eq!(f.errors.len(), 1, "{f:?}");
+        let f = scan62(vec![agent("m1-follow-keep", "#[cfg(test)]\nmod helper;\n")]).findings;
         assert!(f.ok(), "{f:?}");
     }
 
