@@ -1115,7 +1115,8 @@ pub struct NodeReadiness {
     pub roles: Vec<RoleReadiness>,
 }
 
-pub enum FootprintState { EnabledEmpty, ActiveManagement, EnrolledMaintenance }   // also used by FootprintReport (§3.23)
+pub enum FootprintState { Absent, Dormant, EnabledEmpty, ActiveManagement, EnrolledMaintenance }   // MVP §18 L1358; SEAM-17 §3.11.1
+pub enum RunningState { EnabledEmpty, ActiveManagement, EnrolledMaintenance }   // From<RunningState> for FootprintState; what a running agent reports (§3.23)
 
 pub struct RoleReadiness {
     pub role: ServiceRole,                    // SEAM-02: Lb, Storage, Kms, Verifier, Console, MetadataTikv, MetadataPd, ...
@@ -2378,16 +2379,17 @@ helper and verification work at `CPUWeight=20`; an install burst may use the `Me
 [ARCH] (CPD §1 L37).
 
 ```rust
-// services/nv-stx-agent/src/footprint.rs (sketch; schemas/telemetry/footprint-report.v1.schema.json, shared with SEAM-18)
+// services/nv-stx-agent/src/footprint/ (0.36; schemas/telemetry/footprint-report.v1.schema.json, shared with SEAM-18)
 pub struct FootprintReport {
     pub core_version: String,
-    pub core_artifact: ArtifactDigest,
+    pub core_artifact: CoreArtifact,            // 0.36: Known { digest: ArtifactDigest } | Unavailable { reason }; no install record yet
     pub platform: PlatformFacts,
-    pub state: FootprintState,                  // EnabledEmpty | ActiveManagement | EnrolledMaintenance
-    pub interval: MeasurementInterval,          // start/end monotonic, wall clock with quality flag
+    pub state: FootprintState,                  // 0.36: built only from a RunningState, so never absent or dormant
+    pub interval: MeasurementInterval,          // start/end monotonic ms, start/end wall, wall_quality: synchronized | unknown
     pub installed_delta_bytes: Measured<u64>,
     pub rss_bytes: Measured<u64>, pub pss_bytes: Measured<u64>,
-    pub cgroup_memory_bytes: Measured<u64>, pub cgroup_memory_peak_bytes: Measured<u64>,
+    pub cgroup_memory_bytes: Measured<u64>,
+    pub cgroup_memory_peak_bytes: Measured<u64>, // 0.36: memory.peak, the high-water mark since the slice started
     pub cpu_usec: Measured<u64>, pub wakeups: Measured<u64>,
     pub write_bytes: Measured<u64>,
     pub network_bytes: Measured<u64>,           // SEAM-18 §3.30's field; method: IPEgressBytes + IPIngressBytes of
@@ -2395,8 +2397,8 @@ pub struct FootprintReport {
     pub ip_egress_packets: Measured<u64>,       // IPEgressPackets delta of nvstx-core.slice, the same rule
     pub ip_ingress_packets: Measured<u64>,      // IPIngressPackets delta of nvstx-core.slice, the same rule
     pub state_bytes: Measured<u64>, pub log_bytes: Measured<u64>, pub package_cache_bytes: Measured<u64>,
-    pub limits: ResourceLimitsView,             // configured limits and reservations
-    pub active_peaks: Vec<OperationPeak>,       // per declared operation class
+    // 0.36: `limits: ResourceLimitsView` and `active_peaks: Vec<OperationPeak>` are not in report v1; they arrive with
+    // role units and a preset in force, as footprint-report.v2 (v1 refuses unknown members)
 }
 // Measured<T> is SEAM-17's wire shape (Measured { value, interval_s, method, as_of } | Unavailable { reason }); never report unavailable as zero (COV §3 L85)
 ```
