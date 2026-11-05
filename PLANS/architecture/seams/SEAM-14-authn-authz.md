@@ -825,8 +825,10 @@ credential records (SEAM-03); it receives the credential sealing key as the SEAM
 `s3-credential-seal`, delivered only to `storage/q/cp-019` (requested from SEAM-13). `nv-stx-lb` reaches it only
 through the CP-019 LB adapter operation `LookupCredential { endpoint, endpoint_generation, access_key_id, date,
 region }` of the SEAM-03 §3.16 closed set (OD-MD-12), carried as SEAM-08 C2 method 4 on `storage.rpc.local` /
-`storage.rpc`. Its response is the SEAM-03 `CredentialAnswer`: exactly the SEAM-07 §3.6.4 `SigningKeyGrant` fields as
-plain values, which nv-stx-storage fills from the `DerivedSigningKey` and nv-stx-lb maps into the grant; so
+`storage.rpc`. Its response is the SEAM-03 `CredentialAnswer`: the SEAM-07 §3.6.4 `SigningKeyGrant` fields as plain
+values, which nv-stx-storage fills from the `DerivedSigningKey` and nv-stx-lb maps into the grant, plus (0.28; SEAM-03
+0.32, nv-stx, pending) the principal's kind and home, which nv-stx-lb keeps beside the grant for its
+`PrincipalContext`; the grant itself is unchanged. So
 no new listener or adapter method exists and `nv-stx-agent` stays off the S3 data path (SEAM-13 §3.20; OD-AUZ-01).
 
 ```rust
@@ -842,6 +844,7 @@ pub trait CredentialAuthority: Send + Sync {
 }
 /// The SEAM-07 §3.6.4 `SigningKeyGrant` fields with this seam's own `CredentialRestriction`. nv-stx-storage copies
 /// it into the SEAM-03 `CredentialAnswer` (the C2 `LookupCredential` response); nv-stx-lb builds the grant from that.
+/// (0.28) SEAM-03 0.32 (pending) adds the principal's kind and home to the answer beside these fields, not to the grant.
 pub struct DerivedSigningKey {
     pub k_signing: zeroize::Zeroizing<[u8; 32]>,   // never logged
     pub credential: CredentialRef,                 // SEAM-02: CredentialId + CredentialGeneration
