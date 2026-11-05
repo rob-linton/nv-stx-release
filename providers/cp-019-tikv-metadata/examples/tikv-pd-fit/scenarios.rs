@@ -28,10 +28,10 @@
 //!   plan and a kind-8 token that opens (PRESERVE); B's endpoint, with its own context, gets for A's key exactly the
 //!   answer it gets for a key that exists nowhere (DENY). S11 writes both namespaces' stripes itself.
 //! - S13 (SEAM-03 0.30, D9 E3): storage's exec reads (`lb_adapter::exec_reads::read_exec_facts`, §3.16 item (g)) over a
-//!   real TiKV snapshot, in the run's own namespaces D and E. D's Active bucket answers its context with D's view at
-//!   stripe 0 and D's endpoint row (PRESERVE); the same bucket ID asked under E is absent while E's own view answers,
+//!   real TiKV snapshot, in the run's own namespaces D, E, F and G. D's Active bucket answers its context with D's view
+//!   at stripe 0 and D's endpoint row (PRESERVE); the same bucket ID asked under E is absent while E's own view answers,
 //!   D's Deleting bucket is not answered, E's correctly stamped record planted at D's key is `MD_OWNERSHIP_MISMATCH`,
-//!   and a namespace with a stand-in but no stripe 0 is `MD_VALUE_MALFORMED` (DENY).
+//!   F (a stand-in but no stripe 0) is `MD_VALUE_MALFORMED`, and G (no stand-in) has no namespace (DENY).
 
 use std::time::{Duration, Instant};
 

@@ -2124,6 +2124,17 @@ mod bed_view {
         assert_eq!(v.endpoint(&ns(B), endpoint().endpoint), None);
         assert_eq!(v.endpoint(&ns(A), tid(0x0D)), None);
         assert_eq!(v.admission(&worker()), None);
+        // DENY: an admission the session holds for another service is never answered as the peer's, even when the
+        // peer itself asks (the view's second condition); PRESERVE above: the peer's own admission is
+        let foreign = AdmissionRef {
+            service: worker(),
+            ..lb_service().admission
+        };
+        let p = peer(&[A]);
+        let v = block(reads.view(&p, foreign, ns(A), Some(tid(BUCKET)))).unwrap();
+        assert_eq!(v.admission(&lb_service().issuer), None);
+        assert_eq!(v.admission(&worker()), None);
+        assert_eq!(v.namespace(&ns(A)), Some(live_a()));
     }
 
     /// DENY: a scope the peer is not authorized for reads nothing (zero snapshots) and answers nothing. PRESERVE: the
