@@ -4,7 +4,9 @@
 //! performs the netlink address check (step 5) and creates the socket (steps 7-9) consumes the plan (WP-D0-16 P4b).
 //! Since SEAM-12 0.8 its unix half exists: [`bind_unix`] opens a `Unix` plan's stream socket with the registry's mode
 //! and the SEAM-19 §3.9 group, and [`UnixListenerHandle::accept`] returns each connection with the sealed
-//! [`PeerCred`] (INV-NET-39, INV-NET-40). The IP half is still P4b.
+//! [`PeerCred`] (INV-NET-39, INV-NET-40). [`bind_unix_seqpacket`] opens a seqpacket row (0x0005 `svc.supervisor`)
+//! with the same steps, and its accepted [`SeqpacketConn`]s, like those of [`connect_unix_seqpacket`] (the connecting
+//! end), carry the sealed [`PeerCred`] of their peer. The IP half is still P4b.
 
 use core::net::{IpAddr, SocketAddr};
 
@@ -118,7 +120,11 @@ mod unix;
 #[cfg(target_os = "linux")]
 pub use nv_stx_peer_seal::PeerCred;
 #[cfg(target_os = "linux")]
-pub use unix::{UnixListenerHandle, bind_unix, group_gid, read_group_gid};
+pub use unix::{
+    PacketError, SEQPACKET_MAX_PACKET, SeqpacketConn, SeqpacketListenerHandle, UnixListenerHandle,
+    bind_unix, bind_unix_seqpacket, connect_unix_seqpacket, group_gid, read_group_gid,
+    read_user_uid, user_uid,
+};
 
 #[cfg(test)]
 mod tests;

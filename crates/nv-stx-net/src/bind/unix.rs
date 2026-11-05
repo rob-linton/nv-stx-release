@@ -1,5 +1,9 @@
-//! The unix half of the SEAM-12 §3.4 `Binder` (0.8): steps 7-9 for a [`BindPlan::Unix`] plan, the accept that builds
-//! the sealed [`PeerCred`], and the `/etc/group` reader that turns a SEAM-19 §3.9 group name into a gid.
+//! The unix half of the SEAM-12 §3.4 `Binder`: steps 7-9 for a [`BindPlan::Unix`] plan, for both local transports of
+//! the §3.3 registry. [`bind_unix`] opens an `AF_UNIX` stream row (0.8) and [`bind_unix_seqpacket`] a seqpacket row
+//! (0x0005 `svc.supervisor`, SEAM-17 §3.21.1, SEAM-19 §3.7); their accepts build the sealed [`PeerCred`];
+//! [`connect_unix_seqpacket`] is the connecting end of a seqpacket row (nv-stx-agent to a role's `svc.supervisor`),
+//! which seals the listener's credential the same way. The `/etc/group` and `/etc/passwd` readers turn a SEAM-19 §3.9
+//! group or account name into a gid or uid.
 //!
 //! Order, with nothing reachable before ownership and mode are final (nv-stx's ruling, 5 November 2026):
 //! 1. the spec's mode is checked (present, no "other" bit; no group bit when no group is asked for);
@@ -9,8 +13,12 @@
 //!    group nor others (`0o022` clear); the socket's own directory must be this process's;
 //! 3. an existing path is judged without following it: anything but a socket inode owned by this process is refused
 //!    and left untouched; a socket that accepts, or would accept once its full backlog drains (a nonblocking probe's
-//!    `EAGAIN`), is a live listener and refused; only a socket whose probe gets `ECONNREFUSED` is stale and unlinked;
-//! 4. `socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC)`, `bind`;
+//!    `EAGAIN`), is a live listener and refused; only a socket whose probe gets `ECONNREFUSED` is stale and unlinked.
+//!    The probe has the row's own socket type: the kernel answers a probe of the other type with `EPROTOTYPE` for a
+//!    live socket and `ECONNREFUSED` for a stale one, so a stream probe would read a live seqpacket listener as an OS
+//!    failure instead of in use;
+//! 4. `socket(AF_UNIX, <the row's type> | SOCK_CLOEXEC)`, `bind`: `SOCK_STREAM` for a stream row, `SOCK_SEQPACKET`
+//!    for a seqpacket row;
 //! 5. `chownat(path, keep uid, gid, AT_SYMLINK_NOFOLLOW)` when a group is asked for; the kernel's `EPERM` (this
 //!    process is not in the group) refuses, with no `CAP_CHOWN` anywhere (SEAM-19 §3.3: the agent is a supplementary
 //!    member of `nvstx-admin` and `nvstx-recovery` for exactly this);
@@ -33,14 +41,23 @@
 //! `bind` and `listen`. The role's single instance (systemd) or its lock guarantees one binder; this function does
 //! not. The mode check reads permission bits only; a POSIX ACL on the socket's directory is the directory owner's
 //! (this process's or root's) to set, and none is shipped.
+//!
+//! A seqpacket connection ([`SeqpacketConn`]) carries one message per packet, at most [`SEQPACKET_MAX_PACKET`] bytes
+//! (SEAM-17 §3.27 "Supervisor-channel message ≤ 64 KiB, one per packet"). Its `recv` asks the kernel for the packet's
+//! full length (`MSG_TRUNC`), so a packet longer than the buffer or than the bound is refused, never returned short
+//! (a plain `read` would cut it silently and the rest would be lost).
 
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
+use nv_stx_errors::ErrorCode;
 use nv_stx_peer_seal::{NetSeal, PeerCred};
 use rustix::fs::{AtFlags, CWD, FileType, Gid, Mode};
 use rustix::io::Errno;
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::net::sockopt::Timeout;
+use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType};
 
 use super::BindPlan;
 use crate::error::NetError;
@@ -50,6 +67,10 @@ use crate::registry::{ListenerSpec, ListenerTransport};
 /// The listen backlog of a local socket. Local peers are few (nv-stxctl, the role services); a full backlog makes a
 /// connect wait or fail, never queue without bound (SEAM-12 INV-NET-18).
 const BACKLOG: i32 = 64;
+
+/// The largest message a seqpacket connection sends or accepts: 64 KiB, the supervisor channel's bound (SEAM-17
+/// §3.27, §3.21.1; packetization SEAM-19 §3.7).
+pub const SEQPACKET_MAX_PACKET: usize = 65_536;
 
 /// A bound, listening local socket opened by [`bind_unix`].
 #[derive(Debug)]
@@ -65,28 +86,14 @@ impl UnixListenerHandle {
     }
 
     /// Accepts one connection and returns it with the kernel's `SO_PEERCRED` view of the peer, sealed as
-    /// [`PeerCred`] (SEAM-12 INV-NET-39): the only place a `PeerCred` is built.
+    /// [`PeerCred`] (SEAM-12 INV-NET-39).
     ///
     /// # Errors
     /// [`NetError::SocketIo`] when `accept` or `getsockopt(SO_PEERCRED)` fails; the connection is dropped, never
     /// served without a credential.
     pub fn accept(&self) -> Result<(UnixStream, PeerCred), NetError> {
         let (stream, _) = self.listener.accept().map_err(|e| io_err("accept", &e))?;
-        // HYPOTHESIS (not reproduced; a SEAM-12 §3.19 limit; owed by their owners: the no-PrivatePIDs rule of the
-        // deployment seam 19, the pin note of seam 01, the receiver rule of seam 16): rustix 1.1.5's socket_peercred is
-        // getsockopt::<UCred> ending in `value.assume_init()` (src/backend/linux_raw/net/sockopt.rs:61, :892-894), and
-        // UCred.pid is `Pid(NonZeroI32)` (src/net/types.rs:2095, src/pid.rs:19). A peer whose pid the kernel reports as
-        // 0 (outside this process's pid namespace) would be undefined behaviour there. Every bind_unix caller runs in
-        // the host pid namespace until tested; reproducing needs `unshare -p` (privileged).
-        let c =
-            rustix::net::sockopt::socket_peercred(&stream).map_err(|e| errno("SO_PEERCRED", e))?;
-        // SEAM-12 INV-NET-39: the sealed credential is built only here, from the kernel's answer for this connection
-        let cred = PeerCred::from_socket_peer(
-            NetSeal::new(),
-            c.uid.as_raw(),
-            c.gid.as_raw(),
-            c.pid.as_raw_nonzero().get(),
-        );
+        let cred = sealed_peer(&stream)?;
         Ok((stream, cred))
     }
 
@@ -95,6 +102,223 @@ impl UnixListenerHandle {
     pub fn listener(&self) -> &UnixListener {
         &self.listener
     }
+}
+
+/// A bound, listening seqpacket socket opened by [`bind_unix_seqpacket`]. Dropping it closes the listener and leaves
+/// the path, which the next bind replaces as stale.
+#[derive(Debug)]
+pub struct SeqpacketListenerHandle {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl SeqpacketListenerHandle {
+    /// The socket's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Accepts one connection (blocking) with the kernel's `SO_PEERCRED` view of the connecting peer, sealed in the
+    /// returned [`SeqpacketConn`] (SEAM-12 INV-NET-39). The handle exposes no raw listener: every accepted seqpacket
+    /// connection carries its credential.
+    ///
+    /// # Errors
+    /// [`NetError::SocketIo`] when `accept` or `getsockopt(SO_PEERCRED)` fails; the connection is dropped, never
+    /// served without a credential.
+    pub fn accept(&self) -> Result<SeqpacketConn, NetError> {
+        let fd = loop {
+            match rustix::net::accept_with(&self.fd, SocketFlags::CLOEXEC) {
+                Ok(fd) => break fd,
+                Err(Errno::INTR) => {}
+                Err(e) => return Err(errno("accept", e)),
+            }
+        };
+        let peer = sealed_peer(&fd)?;
+        Ok(SeqpacketConn { fd, peer })
+    }
+}
+
+/// One connected seqpacket socket and the sealed credential of its peer, read once when the connection was made
+/// ([`SeqpacketListenerHandle::accept`] or [`connect_unix_seqpacket`]). One message per [`SeqpacketConn::send`] and
+/// per [`SeqpacketConn::recv`], each at most [`SEQPACKET_MAX_PACKET`] bytes and never empty. Blocking; the socket is
+/// not exposed, so no read can bypass the length check.
+#[derive(Debug)]
+pub struct SeqpacketConn {
+    fd: OwnedFd,
+    peer: PeerCred,
+}
+
+/// Why a seqpacket [`SeqpacketConn::send`] or [`SeqpacketConn::recv`] failed.
+///
+/// The packet outcomes (`SendEmpty`, `SendTooLarge`, `Oversize`, `Closed`, `TimedOut`) are the session's, not a bind
+/// refusal: no `NET_*` code describes them, and the protocol on top (SEAM-17 §3.21.1 supervisor channel,
+/// `nv-stx-runtime::supervisor`) maps them to its own codes. [`PacketError::code`] is therefore `None` for them and
+/// the registered `NET_*` code only for [`PacketError::Socket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PacketError {
+    /// `send` was given an empty message; nothing was sent. A zero-length packet reads as a close at the peer.
+    SendEmpty,
+    /// `send` was given more than [`SEQPACKET_MAX_PACKET`] bytes (or the kernel refused the size, `EMSGSIZE`);
+    /// nothing was sent.
+    SendTooLarge {
+        /// The message's length.
+        len: usize,
+    },
+    /// A received packet was longer than the buffer or than [`SEQPACKET_MAX_PACKET`]. The kernel consumed it, so the
+    /// session has lost a message: the caller ends the session. Never returned as a short read.
+    Oversize {
+        /// The packet's full length, as the kernel reported it.
+        len: usize,
+    },
+    /// The peer closed the connection (a zero-length receive, `EPIPE` or `ECONNRESET`).
+    Closed,
+    /// The timeout set by [`SeqpacketConn::set_timeout`] passed with nothing sent or received.
+    TimedOut,
+    /// An OS call failed ([`NetError::SocketIo`]).
+    Socket(NetError),
+}
+
+impl PacketError {
+    /// The registered SEAM-20 code: the `NET_*` code of a [`PacketError::Socket`]; `None` for a packet outcome, which
+    /// the consuming protocol maps (see the type's documentation).
+    pub fn code(self) -> Option<ErrorCode> {
+        match self {
+            PacketError::Socket(e) => Some(e.code()),
+            PacketError::SendEmpty
+            | PacketError::SendTooLarge { .. }
+            | PacketError::Oversize { .. }
+            | PacketError::Closed
+            | PacketError::TimedOut => None,
+        }
+    }
+}
+
+impl SeqpacketConn {
+    /// The peer's credential, as the kernel reported it when the connection was made: for an accepted connection the
+    /// process that connected, for [`connect_unix_seqpacket`] the process that called `listen` on the socket.
+    pub fn peer(&self) -> &PeerCred {
+        &self.peer
+    }
+
+    /// Sets the send and receive timeouts (`SO_SNDTIMEO`, `SO_RCVTIMEO`); `None` blocks without limit. A timeout
+    /// that passes is [`PacketError::TimedOut`].
+    ///
+    /// # Errors
+    /// [`NetError::SocketIo`] when the kernel refuses the value; `Some(Duration::ZERO)` is refused (zero is the
+    /// kernel's "no limit").
+    pub fn set_timeout(&self, timeout: Option<Duration>) -> Result<(), NetError> {
+        rustix::net::sockopt::set_socket_timeout(&self.fd, Timeout::Recv, timeout)
+            .map_err(|e| errno("SO_RCVTIMEO", e))?;
+        rustix::net::sockopt::set_socket_timeout(&self.fd, Timeout::Send, timeout)
+            .map_err(|e| errno("SO_SNDTIMEO", e))
+    }
+
+    /// Sends `msg` as one packet. A seqpacket send delivers all of it or nothing.
+    ///
+    /// # Errors
+    /// [`PacketError::SendEmpty`] and [`PacketError::SendTooLarge`] before anything is sent; [`PacketError::Closed`]
+    /// when the peer is gone (`EPIPE`, `ECONNRESET`; no `SIGPIPE`); [`PacketError::TimedOut`];
+    /// [`PacketError::Socket`] for any other OS failure, or a send the kernel reports as partial.
+    pub fn send(&self, msg: &[u8]) -> Result<(), PacketError> {
+        if msg.is_empty() {
+            return Err(PacketError::SendEmpty);
+        }
+        if msg.len() > SEQPACKET_MAX_PACKET {
+            return Err(PacketError::SendTooLarge { len: msg.len() });
+        }
+        loop {
+            match rustix::net::send(&self.fd, msg, SendFlags::NOSIGNAL) {
+                Ok(n) if n == msg.len() => return Ok(()),
+                Ok(_) => {
+                    return Err(PacketError::Socket(NetError::SocketIo {
+                        op: "send partial",
+                        errno: 0,
+                    }));
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::PIPE | Errno::CONNRESET) => return Err(PacketError::Closed),
+                Err(Errno::AGAIN) => return Err(PacketError::TimedOut),
+                Err(Errno::MSGSIZE) => return Err(PacketError::SendTooLarge { len: msg.len() }),
+                Err(e) => return Err(PacketError::Socket(errno("send", e))),
+            }
+        }
+    }
+
+    /// Receives one packet into `buf` and returns its length.
+    ///
+    /// # Errors
+    /// [`PacketError::Oversize`] when the packet is longer than `buf` or than [`SEQPACKET_MAX_PACKET`] (the packet is
+    /// gone: end the session); [`PacketError::Closed`] when the peer closed (a zero-length packet reads as a close,
+    /// which is why [`SeqpacketConn::send`] refuses one); [`PacketError::TimedOut`]; [`PacketError::Socket`] for any
+    /// other OS failure.
+    pub fn recv(&self, buf: &mut [u8]) -> Result<usize, PacketError> {
+        let cap = buf.len();
+        loop {
+            // MSG_TRUNC: the kernel returns the packet's full length even when it is longer than the buffer, so an
+            // oversize packet is seen and refused instead of read short
+            match rustix::net::recv(&self.fd, &mut *buf, RecvFlags::TRUNC) {
+                Ok((_, full)) if full > cap || full > SEQPACKET_MAX_PACKET => {
+                    return Err(PacketError::Oversize { len: full });
+                }
+                Ok((_, 0)) => return Err(PacketError::Closed),
+                // `got` is the count rustix wrote into `buf`: min(buffer, packet), here the whole packet
+                Ok((got, _)) => return Ok(got),
+                Err(Errno::INTR) => {}
+                Err(Errno::CONNRESET) => return Err(PacketError::Closed),
+                Err(Errno::AGAIN) => return Err(PacketError::TimedOut),
+                Err(e) => return Err(PacketError::Socket(errno("recv", e))),
+            }
+        }
+    }
+}
+
+/// Connects to the seqpacket listener at `path` (blocking; a full backlog makes it wait) and seals the listener's
+/// `SO_PEERCRED` in the returned [`SeqpacketConn`] (SEAM-12 INV-NET-39), exactly as an accept does: the caller checks
+/// the peer's uid before it sends anything that matters (SEAM-19 §3.7: the agent expects the role account). The path
+/// is not judged here: the peer credential is the check.
+///
+/// # Errors
+/// - [`NetError::SocketPathUnsafe`]: `path` is relative or not in plain form (a `.` or `..` component, a repeated or
+///   trailing `/`);
+/// - [`NetError::SocketIo`]: the path is too long, or `socket`, `connect` (no such path, not a socket, a stale
+///   socket, a listener of another type: `ENOENT`, `ECONNREFUSED`, `EPROTOTYPE`) or `getsockopt(SO_PEERCRED)` failed.
+///   Nothing is connected then.
+pub fn connect_unix_seqpacket(path: &Path) -> Result<SeqpacketConn, NetError> {
+    if !runtime_dir_is_plain(path) {
+        return Err(NetError::SocketPathUnsafe);
+    }
+    let addr = SocketAddrUnix::new(path).map_err(|e| errno("sockaddr", e))?;
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|e| errno("socket", e))?;
+    rustix::net::connect(&fd, &addr).map_err(|e| errno("connect", e))?;
+    let peer = sealed_peer(&fd)?;
+    Ok(SeqpacketConn { fd, peer })
+}
+
+/// The kernel's `SO_PEERCRED` answer for one connected socket, sealed. The only place this crate builds a
+/// [`PeerCred`]: after `accept` (stream or seqpacket) or after a seqpacket `connect`.
+fn sealed_peer(fd: impl AsFd) -> Result<PeerCred, NetError> {
+    // HYPOTHESIS (not reproduced; a SEAM-12 §3.19 limit; owed by their owners: the no-PrivatePIDs rule of the
+    // deployment seam 19, the pin note of seam 01, the receiver rule of seam 16): rustix 1.1.5's socket_peercred is
+    // getsockopt::<UCred> ending in `value.assume_init()` (src/backend/linux_raw/net/sockopt.rs:61, :892-894), and
+    // UCred.pid is `Pid(NonZeroI32)` (src/net/types.rs:2095, src/pid.rs:19). A peer whose pid the kernel reports as
+    // 0 (outside this process's pid namespace) would be undefined behaviour there. Every bind_unix, bind_unix_seqpacket
+    // and connect_unix_seqpacket caller runs in the host pid namespace until tested; reproducing needs `unshare -p`
+    // (privileged).
+    let c = rustix::net::sockopt::socket_peercred(fd).map_err(|e| errno("SO_PEERCRED", e))?;
+    // SEAM-12 INV-NET-39: the sealed credential is built only here, from the kernel's answer for this connection
+    Ok(PeerCred::from_socket_peer(
+        NetSeal::new(),
+        c.uid.as_raw(),
+        c.gid.as_raw(),
+        c.pid.as_raw_nonzero().get(),
+    ))
 }
 
 fn errno(op: &'static str, e: Errno) -> NetError {
@@ -114,14 +338,14 @@ fn io_err(op: &'static str, e: &std::io::Error) -> NetError {
 /// The permission bits of a mode.
 const PERM: u32 = 0o7777;
 
-/// Opens `spec`'s local socket from its `plan` under `runtime_dir` (SEAM-19's `/run/nv-stx`), owned by this process,
-/// with group `group` (the gid of the socket's SEAM-19 §3.9 group, from [`read_group_gid`]) or, with `None`, the
-/// process's own group, and the spec's mode. See the module documentation for the order.
+/// Opens `spec`'s local stream socket from its `plan` under `runtime_dir` (SEAM-19's `/run/nv-stx`), owned by this
+/// process, with group `group` (the gid of the socket's SEAM-19 §3.9 group, from [`read_group_gid`]) or, with `None`,
+/// the process's own group, and the spec's mode. See the module documentation for the order.
 ///
 /// # Errors
 /// - [`NetError::SocketModeInvalid`]: the spec has no mode, a mode with an "other" bit or outside `0o777`, or a group
 ///   bit with `group == None`; `group` is `Some(u32::MAX)`; or the plan is not `Unix`, or `spec` is not a unix-stream
-///   listener;
+///   listener (a seqpacket row binds through [`bind_unix_seqpacket`]);
 /// - [`NetError::SocketPathUnsafe`]: the plan's path is absolute, empty, has a `.` or `..`, or a repeated or trailing
 ///   `/`; `runtime_dir` is relative or not in plain form (a `.` or `..` component, a repeated or trailing `/`);
 ///   `runtime_dir` or a directory under it on the way is missing, a symlink, not a directory, owned by neither this
@@ -138,14 +362,67 @@ pub fn bind_unix(
     runtime_dir: &Path,
     group: Option<u32>,
 ) -> Result<UnixListenerHandle, NetError> {
+    let (fd, path) = bind_local(
+        spec,
+        plan,
+        runtime_dir,
+        group,
+        ListenerTransport::UnixStream,
+    )?;
+    Ok(UnixListenerHandle {
+        listener: UnixListener::from(fd),
+        path,
+    })
+}
+
+/// Opens `spec`'s local seqpacket socket (SEAM-12 0x0005 `svc.supervisor`: the role binds, nv-stx-agent connects
+/// with [`connect_unix_seqpacket`]) with the same steps, checks and errors as [`bind_unix`]; the stale-socket probe
+/// and the socket are `SOCK_SEQPACKET`. Accepted connections are [`SeqpacketConn`]s.
+///
+/// # Errors
+/// As [`bind_unix`], with [`NetError::SocketModeInvalid`] also when `spec` is not a unix-seqpacket listener.
+pub fn bind_unix_seqpacket(
+    spec: &ListenerSpec,
+    plan: &BindPlan,
+    runtime_dir: &Path,
+    group: Option<u32>,
+) -> Result<SeqpacketListenerHandle, NetError> {
+    let (fd, path) = bind_local(
+        spec,
+        plan,
+        runtime_dir,
+        group,
+        ListenerTransport::UnixSeqpacket,
+    )?;
+    Ok(SeqpacketListenerHandle { fd, path })
+}
+
+/// The socket type of a local transport; any other transport has no unix socket.
+fn socket_type(t: ListenerTransport) -> Result<SocketType, NetError> {
+    match t {
+        ListenerTransport::UnixStream => Ok(SocketType::STREAM),
+        ListenerTransport::UnixSeqpacket => Ok(SocketType::SEQPACKET),
+        _ => Err(NetError::SocketModeInvalid),
+    }
+}
+
+/// Steps 1-8 for a spec whose transport must be `want`; the socket type of steps 3 and 4 follows it.
+fn bind_local(
+    spec: &ListenerSpec,
+    plan: &BindPlan,
+    runtime_dir: &Path,
+    group: Option<u32>,
+    want: ListenerTransport,
+) -> Result<(OwnedFd, PathBuf), NetError> {
     let BindPlan::Unix { path: rel } = plan else {
         return Err(NetError::SocketModeInvalid);
     };
-    // the stream half only: seqpacket listeners (storage.rpc.local, svc.supervisor) keep their own binders until
-    // they adopt this one
-    if spec.transport != ListenerTransport::UnixStream {
+    // one entry point per transport: a stream row never binds a seqpacket socket or the reverse. storage.rpc.local
+    // (0x0021, seqpacket) keeps its own binder (nv_stx_transport::local_ipc::seqpacket) until it adopts this one
+    if spec.transport != want {
         return Err(NetError::SocketModeInvalid);
     }
+    let ty = socket_type(want)?;
     // Step 1. SEAM-12 INV-NET-40: the registry's mode or nothing; never an "other" bit, never a group bit for a socket
     // that keeps the process's own group
     let mode = spec.socket_mode.ok_or(NetError::SocketModeInvalid)?;
@@ -192,10 +469,11 @@ pub fn bind_unix(
     match rustix::fs::lstat(&path) {
         Ok(st) => {
             existing_verdict(FileType::from_raw_mode(st.st_mode), st.st_uid, ids)?;
-            // nonblocking, so a live listener with a full backlog answers EAGAIN instead of hanging the binder
+            // nonblocking, so a live listener with a full backlog answers EAGAIN instead of hanging the binder; the
+            // row's own type, so a live listener answers as one (another type gets EPROTOTYPE, an OS failure here)
             let probe = rustix::net::socket_with(
                 AddressFamily::UNIX,
-                SocketType::STREAM,
+                ty,
                 SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
                 None,
             )
@@ -214,13 +492,8 @@ pub fn bind_unix(
         Err(e) => return Err(errno("lstat", e)),
     }
     // Step 4
-    let fd = rustix::net::socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .map_err(|e| errno("socket", e))?;
+    let fd = rustix::net::socket_with(AddressFamily::UNIX, ty, SocketFlags::CLOEXEC, None)
+        .map_err(|e| errno("socket", e))?;
     // another binder that won the race between step 3 and here holds the path: in use, not an OS failure. The kernel
     // answers EADDRINUSE for any inode at the path, so a non-socket appearing in the same window reads as in use too;
     // that fails closed, unlinks nothing, and only this euid or root can write there (step 2). Untested: the window
@@ -270,10 +543,7 @@ pub fn bind_unix(
         let _ = rustix::fs::unlink(&path);
         return Err(errno("listen", e));
     }
-    Ok(UnixListenerHandle {
-        listener: UnixListener::from(fd),
-        path,
-    })
+    Ok((fd, path))
 }
 
 /// Step 2 for one directory: `lstat`ed (a symlink is not a directory), owned by this process or, above the socket's
@@ -358,6 +628,14 @@ pub(super) fn verify_verdict(
     Ok(())
 }
 
+/// A decimal `u32` field of a passwd or group line: digits only (no sign, no space), not empty.
+fn decimal_u32(field: &str) -> Option<u32> {
+    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
+}
+
 /// The gid of group `name` in `etc_group`, the text of `/etc/group` (SEAM-19 §3.3 declares the groups through
 /// `sysusers.d`; no NSS: a local socket's group is a local group).
 ///
@@ -378,10 +656,10 @@ pub fn group_gid(etc_group: &str, name: &str) -> Result<u32, NetError> {
         let [n, _, gid, _] = f.as_slice() else {
             return Err(NetError::GroupUnresolved);
         };
-        if n.is_empty() || gid.is_empty() || !gid.bytes().all(|b| b.is_ascii_digit()) {
+        if n.is_empty() {
             return Err(NetError::GroupUnresolved);
         }
-        let g: u32 = gid.parse().map_err(|_| NetError::GroupUnresolved)?;
+        let g = decimal_u32(gid).ok_or(NetError::GroupUnresolved)?;
         if *n == name {
             if found.is_some() {
                 return Err(NetError::GroupUnresolved);
@@ -403,4 +681,51 @@ pub fn group_gid(etc_group: &str, name: &str) -> Result<u32, NetError> {
 pub fn read_group_gid(name: &str) -> Result<u32, NetError> {
     let text = std::fs::read_to_string("/etc/group").map_err(|_| NetError::GroupUnresolved)?;
     group_gid(&text, name)
+}
+
+/// The uid of account `name` in `etc_passwd`, the text of `/etc/passwd`: the expected peer uid of a local socket
+/// (SEAM-19 §3.7: a role expects `nvstx-agent`, the agent expects the role's account; the accounts are SEAM-19 §3.9's,
+/// declared through `sysusers.d`; no NSS: a service account is a local account).
+///
+/// # Errors
+/// [`NetError::UserUnresolved`] when any line is malformed (not seven `:` fields, an empty name, a uid or gid that is
+/// not a decimal `u32`), when `name` is absent or listed twice, or when its uid is 0 (no nv-stx peer is root) or
+/// 4294967295 (the kernel's "no uid"). Fails closed: a file it cannot read whole is not trusted for any name.
+pub fn user_uid(etc_passwd: &str, name: &str) -> Result<u32, NetError> {
+    if name.is_empty() {
+        return Err(NetError::UserUnresolved);
+    }
+    let mut found = None;
+    for line in etc_passwd.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split(':').collect();
+        let [n, _, uid, gid, _, _, _] = f.as_slice() else {
+            return Err(NetError::UserUnresolved);
+        };
+        if n.is_empty() || decimal_u32(gid).is_none() {
+            return Err(NetError::UserUnresolved);
+        }
+        let u = decimal_u32(uid).ok_or(NetError::UserUnresolved)?;
+        if *n == name {
+            if found.is_some() {
+                return Err(NetError::UserUnresolved);
+            }
+            found = Some(u);
+        }
+    }
+    match found {
+        Some(0 | u32::MAX) | None => Err(NetError::UserUnresolved),
+        Some(u) => Ok(u),
+    }
+}
+
+/// [`user_uid`] over this host's `/etc/passwd`.
+///
+/// # Errors
+/// [`NetError::UserUnresolved`] when the file cannot be read or [`user_uid`] refuses.
+pub fn read_user_uid(name: &str) -> Result<u32, NetError> {
+    let text = std::fs::read_to_string("/etc/passwd").map_err(|_| NetError::UserUnresolved)?;
+    user_uid(&text, name)
 }

@@ -27,7 +27,8 @@ pub enum NetError {
     /// An interface name that is empty, a wildcard (`any`, `*`) or longer than 15 bytes (§3.2 `IfName`).
     InterfaceName,
     /// §3.4 unix half (0.8): the listener has no registry socket mode, a mode with an "other" bit, a group bit for a
-    /// socket that keeps the process's own group, or the plan or transport is not a unix stream.
+    /// socket that keeps the process's own group, or the plan or transport is not the binder's (a unix stream for
+    /// `bind_unix`, a unix seqpacket for `bind_unix_seqpacket`).
     SocketModeInvalid,
     /// §3.4 unix half: the socket path or its directory is unsafe (absolute or `..` path; directory missing, a
     /// symlink, not ours or writable by others; a non-socket at the path, left untouched).
@@ -40,6 +41,9 @@ pub enum NetError {
     SocketVerifyFailed,
     /// §3.4 unix half: a SEAM-19 §3.9 group name is not exactly one well-formed `/etc/group` entry, or is gid 0.
     GroupUnresolved,
+    /// §3.4 unix half: a SEAM-19 §3.9 account name (a local socket's expected peer) is not exactly one well-formed
+    /// `/etc/passwd` entry, or is uid 0.
+    UserUnresolved,
     /// §3.4 unix half: an OS call failed (`op` names it; `errno` is the raw value, 0 when none). Operator detail only.
     SocketIo {
         /// The failing call.
@@ -64,7 +68,8 @@ impl NetError {
             | NetError::SocketPathUnsafe
             | NetError::SocketGroupDenied
             | NetError::SocketVerifyFailed
-            | NetError::GroupUnresolved => net::NET_BIND_SOCKET_UNSAFE,
+            | NetError::GroupUnresolved
+            | NetError::UserUnresolved => net::NET_BIND_SOCKET_UNSAFE,
             NetError::SocketIo { .. } => net::NET_BIND_SOCKET_FAILED,
         }
     }

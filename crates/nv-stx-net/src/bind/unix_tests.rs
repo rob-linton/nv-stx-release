@@ -628,3 +628,426 @@ fn ct_net_48_codes() {
         net::NET_BIND_SOCKET_FAILED
     );
 }
+
+// ---- The seqpacket half (0x0005 `svc.supervisor`): the same Binder steps with SOCK_SEQPACKET, the accepted and the
+// connected SeqpacketConn with the sealed peer credential, and the one-message-per-packet rules (SEAM-17 §3.21.1,
+// §3.27: at most 64 KiB, never cut short).
+
+/// SEAM-12 §3.3 0x0005 `svc.supervisor`, the storage role's instance, with the mode under test.
+fn supervisor(mode: Option<u32>) -> ListenerSpec {
+    ListenerSpec {
+        id: ListenerId(0x0005),
+        name: "svc.supervisor",
+        service: ServiceKind::Storage,
+        plane: crate::plane::NetworkPlane::Local,
+        transport: ListenerTransport::UnixSeqpacket,
+        default_port: None,
+        default_socket: Some("supervisor/storage/supervisor.sock"),
+        socket_mode: mode,
+        tls_policy: None,
+        preauth: PreAuthClass::Local,
+        enabled_when: EnableCondition::HostEnabled,
+    }
+}
+
+const SUP: BindPlan = BindPlan::Unix {
+    path: "supervisor/storage/supervisor.sock",
+};
+
+/// 64 KiB + 1: the smallest message over the bound (a literal, so the test does not compute it from the constant
+/// under test).
+const OVER_MAX: usize = 65_537;
+/// A receive buffer that would hold twice the bound.
+const ROOMY: usize = 131_072;
+
+/// A fresh runtime directory with `supervisor/storage/`, the role's own directory at SEAM-19's 0750 and the ones
+/// above at 0755, all ours.
+fn sup_runtime() -> PathBuf {
+    let rt = runtime();
+    let role = rt.join("supervisor/storage");
+    std::fs::create_dir_all(&role).expect("mkdir");
+    std::fs::set_permissions(
+        rt.join("supervisor"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod dir");
+    std::fs::set_permissions(&role, std::fs::Permissions::from_mode(0o750)).expect("chmod dir");
+    rt
+}
+
+/// The kernel's answer to a SOCK_STREAM connect (std, outside this crate) at `path`: the socket-type oracle.
+fn stream_connect_errno(path: &Path) -> Option<i32> {
+    UnixStream::connect(path)
+        .err()
+        .and_then(|e| e.raw_os_error())
+}
+
+/// Binds 0x0005 at 0o660 with the process's own group, connects and accepts: (listener, connected end, accepted end).
+fn sup_pair(rt: &Path) -> (SeqpacketListenerHandle, SeqpacketConn, SeqpacketConn) {
+    let gid = own_gid(rt);
+    let l = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, rt, Some(gid)).expect("bind");
+    let c = connect_unix_seqpacket(l.path()).expect("connect");
+    let a = l.accept().expect("accept");
+    (l, c, a)
+}
+
+/// PRESERVE: 0x0005 binds a SOCK_SEQPACKET socket at 0o660 with a member group; the agent end's connect and the
+/// role end's accept each seal the other side's credential, checked against independent sources (`proc_ids` for the
+/// uid, a file this test creates for the gid, `std::process::id()` for the pid); one message each way.
+#[test]
+fn ct_net_48_seqpacket_binds_and_both_ends_seal_the_peer() {
+    unprivileged();
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let l = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid)).expect("bind");
+    assert_eq!(l.path(), rt.join("supervisor/storage/supervisor.sock"));
+    assert_socket(l.path(), 0o660, gid);
+    // the kernel says it is not a stream socket: a std stream connect gets EPROTOTYPE
+    assert_eq!(
+        stream_connect_errno(l.path()),
+        Some(rustix::io::Errno::PROTOTYPE.raw_os_error()),
+        "0x0005 must be SOCK_SEQPACKET"
+    );
+    let c = connect_unix_seqpacket(l.path()).expect("connect");
+    let a = l.accept().expect("accept");
+    let pid = i32::try_from(std::process::id()).expect("pid");
+    for (side, cred) in [("connect", c.peer()), ("accept", a.peer())] {
+        assert_eq!(cred.uid(), euid(), "{side} uid");
+        assert_eq!(cred.gid(), gid, "{side} gid");
+        assert_eq!(cred.pid(), pid, "{side} pid");
+        assert!(!cred.is_root(), "{side}");
+    }
+    c.send(b"hello").expect("send");
+    let mut buf = [0u8; 64];
+    let n = a.recv(&mut buf).expect("recv");
+    assert_eq!(buf.get(..n), Some(b"hello".as_slice()));
+    a.send(b"ack").expect("send back");
+    let n = c.recv(&mut buf).expect("recv back");
+    assert_eq!(buf.get(..n), Some(b"ack".as_slice()));
+}
+
+/// PRESERVE: two sends arrive as two packets of exactly their lengths (no coalescing, no splitting), and a packet of
+/// exactly 64 KiB passes whole.
+#[test]
+fn ct_net_48_seqpacket_keeps_message_boundaries() {
+    unprivileged();
+    let rt = sup_runtime();
+    let (_l, c, a) = sup_pair(&rt);
+    // SEAM-17 §3.27: "Supervisor-channel message ≤ 64 KiB"
+    assert_eq!(SEQPACKET_MAX_PACKET, 65_536);
+    let max = vec![0x5Au8; 65_536];
+    c.send(b"abc").expect("send 1");
+    c.send(b"defghij").expect("send 2");
+    c.send(&max).expect("send max");
+    let mut buf = vec![0u8; ROOMY];
+    let n = a.recv(&mut buf).expect("recv 1");
+    assert_eq!(buf.get(..n), Some(b"abc".as_slice()));
+    let n = a.recv(&mut buf).expect("recv 2");
+    assert_eq!(buf.get(..n), Some(b"defghij".as_slice()));
+    let n = a.recv(&mut buf).expect("recv max");
+    assert_eq!(n, 65_536);
+    assert_eq!(buf.get(..n), Some(max.as_slice()));
+}
+
+/// DENY: a packet longer than the buffer is `Oversize` with its full length, never a short read, and a packet over
+/// 64 KiB from a raw peer is `Oversize` even into a buffer that would hold it. PRESERVE: the packet after each is
+/// read whole, so the boundary survives the refusal.
+#[test]
+fn ct_net_48_seqpacket_oversize_packet_is_refused_not_short() {
+    unprivileged();
+    let rt = sup_runtime();
+    let (l, c, a) = sup_pair(&rt);
+    c.send(&[7u8; 100]).expect("send 100");
+    c.send(b"next").expect("send next");
+    let mut small = [0u8; 10];
+    assert_eq!(a.recv(&mut small), Err(PacketError::Oversize { len: 100 }));
+    let mut buf = [0u8; 16];
+    let n = a.recv(&mut buf).expect("the next packet");
+    assert_eq!(buf.get(..n), Some(b"next".as_slice()));
+
+    // a peer that does not use SeqpacketConn sends 64 KiB + 1
+    let raw = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::SEQPACKET,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("socket");
+    rustix::net::connect(
+        &raw,
+        &rustix::net::SocketAddrUnix::new(l.path()).expect("addr"),
+    )
+    .expect("raw connect");
+    let r = l.accept().expect("accept raw");
+    let big = vec![1u8; OVER_MAX];
+    assert_eq!(
+        rustix::net::send(&raw, &big, rustix::net::SendFlags::empty()).expect("raw send"),
+        big.len()
+    );
+    rustix::net::send(&raw, b"after", rustix::net::SendFlags::empty()).expect("raw send 2");
+    let mut roomy = vec![0u8; ROOMY];
+    assert_eq!(
+        r.recv(&mut roomy),
+        Err(PacketError::Oversize { len: OVER_MAX })
+    );
+    let n = r.recv(&mut roomy).expect("the packet after");
+    assert_eq!(roomy.get(..n), Some(b"after".as_slice()));
+}
+
+/// DENY: an empty message and one of 64 KiB + 1 are refused before anything is sent. PRESERVE: the peer's first
+/// packet is the 64 KiB one sent next (neither refusal reached it as a packet or a close).
+#[test]
+fn ct_net_48_seqpacket_send_refuses_empty_and_oversize() {
+    unprivileged();
+    let rt = sup_runtime();
+    let (_l, c, a) = sup_pair(&rt);
+    assert_eq!(c.send(&[]), Err(PacketError::SendEmpty));
+    let over = vec![0u8; OVER_MAX];
+    assert_eq!(
+        c.send(&over),
+        Err(PacketError::SendTooLarge { len: OVER_MAX })
+    );
+    c.send(&vec![0u8; 65_536]).expect("PRESERVE: 64 KiB");
+    let mut buf = vec![0u8; ROOMY];
+    assert_eq!(a.recv(&mut buf), Ok(65_536));
+}
+
+/// PRESERVE: a packet sent before the close is read. DENY: then the close reads as `Closed`, and a send to the
+/// closed peer is `Closed` too (no SIGPIPE: the test process survives it).
+#[test]
+fn ct_net_48_seqpacket_peer_close_is_closed() {
+    unprivileged();
+    let rt = sup_runtime();
+    let (_l, c, a) = sup_pair(&rt);
+    c.send(b"last").expect("send");
+    drop(c);
+    let mut buf = [0u8; 16];
+    assert_eq!(a.recv(&mut buf), Ok(4));
+    assert_eq!(a.recv(&mut buf), Err(PacketError::Closed));
+    assert_eq!(a.send(b"x"), Err(PacketError::Closed));
+}
+
+/// DENY: with a timeout set, a silent peer is `TimedOut`, not a hang; a zero timeout is refused. PRESERVE: the same
+/// connection then receives a packet.
+#[test]
+fn ct_net_48_seqpacket_timeout() {
+    unprivileged();
+    let rt = sup_runtime();
+    let (_l, c, a) = sup_pair(&rt);
+    assert!(matches!(
+        a.set_timeout(Some(std::time::Duration::ZERO)),
+        Err(NetError::SocketIo { .. })
+    ));
+    a.set_timeout(Some(std::time::Duration::from_millis(50)))
+        .expect("timeout");
+    let mut buf = [0u8; 16];
+    assert_eq!(a.recv(&mut buf), Err(PacketError::TimedOut));
+    c.send(b"late").expect("send");
+    assert_eq!(a.recv(&mut buf), Ok(4));
+}
+
+/// DENY: a live seqpacket listener is never stolen: the stale probe has the row's type, so the kernel reports it
+/// live (a stream probe would get EPROTOTYPE and the bind would fail as an OS error instead of in use); it stays
+/// reachable. PRESERVE: once its listener is dropped the stale socket file is replaced and the new one serves.
+#[test]
+fn ct_net_48_seqpacket_refuses_a_live_socket_and_replaces_a_stale_one() {
+    unprivileged();
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let spec = supervisor(Some(0o660));
+    let live = bind_unix_seqpacket(&spec, &SUP, &rt, Some(gid)).expect("first");
+    assert_eq!(
+        bind_unix_seqpacket(&spec, &SUP, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketInUse
+    );
+    let c = connect_unix_seqpacket(live.path()).expect("the live listener still accepts");
+    live.accept().expect("accept");
+    drop(c);
+    drop(live);
+    assert!(
+        rt.join("supervisor/storage/supervisor.sock").exists(),
+        "a dropped listener leaves its path"
+    );
+    let h = bind_unix_seqpacket(&spec, &SUP, &rt, Some(gid)).expect("stale replaced");
+    assert_socket(h.path(), 0o660, gid);
+    let c = connect_unix_seqpacket(h.path()).expect("connect");
+    let a = h.accept().expect("accept");
+    c.send(b"ok").expect("send");
+    let mut buf = [0u8; 4];
+    assert_eq!(a.recv(&mut buf), Ok(2));
+}
+
+/// DENY: each binder refuses the other transport's row and a non-Unix plan; the shared steps refuse a mode with an
+/// "other" bit, a group the process is not in (the bound socket removed), a non-socket at the path (untouched) and a
+/// group-writable role directory. PRESERVE: the same directory then binds 0x0005, and the stream binder still binds
+/// its own row.
+#[test]
+fn ct_net_48_seqpacket_binder_refuses_what_the_stream_binder_refuses() {
+    unprivileged();
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let foreign = foreign_gid(&rt);
+    let path = rt.join("supervisor/storage/supervisor.sock");
+    let spec = supervisor(Some(0o660));
+
+    assert_eq!(
+        bind_unix_seqpacket(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid,
+        "a stream row"
+    );
+    assert_eq!(
+        bind_unix(&spec, &SUP, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid,
+        "a seqpacket row through the stream binder"
+    );
+    assert_eq!(
+        bind_unix_seqpacket(&spec, &BindPlan::Skip, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid
+    );
+    assert_eq!(
+        bind_unix_seqpacket(&supervisor(Some(0o666)), &SUP, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid
+    );
+    assert_eq!(
+        bind_unix_seqpacket(&supervisor(None), &SUP, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid
+    );
+    assert!(std::fs::symlink_metadata(&path).is_err());
+
+    assert_eq!(
+        bind_unix_seqpacket(&spec, &SUP, &rt, Some(foreign)).unwrap_err(),
+        NetError::SocketGroupDenied
+    );
+    assert!(
+        std::fs::symlink_metadata(&path).is_err(),
+        "the refused socket must not remain"
+    );
+
+    std::fs::write(&path, b"keep me").expect("file");
+    assert_eq!(
+        bind_unix_seqpacket(&spec, &SUP, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert_eq!(std::fs::read(&path).expect("file kept"), b"keep me");
+    std::fs::remove_file(&path).expect("rm");
+
+    let role = rt.join("supervisor/storage");
+    std::fs::set_permissions(&role, std::fs::Permissions::from_mode(0o770)).expect("chmod");
+    assert_eq!(
+        bind_unix_seqpacket(&spec, &SUP, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert!(std::fs::symlink_metadata(&path).is_err());
+    std::fs::set_permissions(&role, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+
+    let h = bind_unix_seqpacket(&spec, &SUP, &rt, Some(gid)).expect("PRESERVE");
+    assert_socket(h.path(), 0o660, gid);
+    let s = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("PRESERVE stream");
+    assert_eq!(
+        stream_connect_errno(s.path()),
+        None,
+        "the stream row stays SOCK_STREAM"
+    );
+}
+
+/// DENY: the connecting end fails closed on a missing path, a regular file, a stale seqpacket socket, a live stream
+/// listener (another socket type) and a relative or non-plain path; nothing is connected. PRESERVE: a live 0x0005
+/// listener connects.
+#[test]
+fn ct_net_48_seqpacket_connect_fails_closed() {
+    unprivileged();
+    let rt = sup_runtime();
+    let gid = own_gid(&rt);
+    let io = |r: Result<SeqpacketConn, NetError>, what: &str| match r {
+        Err(NetError::SocketIo { op: "connect", .. }) => {}
+        other => panic!("{what}: {other:?}"),
+    };
+    io(
+        connect_unix_seqpacket(&rt.join("supervisor/storage/missing.sock")),
+        "missing",
+    );
+    let file = rt.join("supervisor/storage/file.sock");
+    std::fs::write(&file, b"x").expect("file");
+    io(connect_unix_seqpacket(&file), "regular file");
+    let stale = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid)).expect("bind");
+    let stale_path = stale.path().to_path_buf();
+    drop(stale);
+    io(connect_unix_seqpacket(&stale_path), "stale");
+    let stream = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("stream bind");
+    io(connect_unix_seqpacket(stream.path()), "a stream listener");
+    for p in [
+        "relative/supervisor.sock",
+        "/run/nv-stx/../supervisor.sock",
+        "/run//nv-stx/supervisor.sock",
+    ] {
+        assert_eq!(
+            connect_unix_seqpacket(Path::new(p)).unwrap_err(),
+            NetError::SocketPathUnsafe,
+            "{p}"
+        );
+    }
+    let live = bind_unix_seqpacket(&supervisor(Some(0o660)), &SUP, &rt, Some(gid)).expect("bind");
+    let c = connect_unix_seqpacket(live.path()).expect("PRESERVE");
+    assert_eq!(c.peer().uid(), euid());
+}
+
+/// `user_uid`: PRESERVE a well-formed unique entry; DENY a missing, duplicate, uid-0 or uid-4294967295 name and any
+/// malformed line.
+#[test]
+fn ct_net_48_user_uid_fails_closed() {
+    let good = "root:x:0:0:root:/root:/bin/bash\n\
+                nvstx-agent:x:990:990::/var/lib/nv-stx:/usr/sbin/nologin\n\
+                nvstx-storage:x:991:991::/var/lib/nv-stx:/usr/sbin/nologin\n";
+    assert_eq!(user_uid(good, "nvstx-agent"), Ok(990));
+    assert_eq!(user_uid(good, "nvstx-storage"), Ok(991));
+    for (text, name) in [
+        (good, "nvstx-missing"),
+        (good, "root"),
+        (good, ""),
+        (
+            "nvstx-agent:x:990:990:::\nnvstx-agent:x:993:993:::\n",
+            "nvstx-agent",
+        ),
+        ("nvstx-agent:x:990:990::\n", "nvstx-agent"),
+        ("nvstx-agent:x:990:990::::\n", "nvstx-agent"),
+        ("nvstx-agent:x:99a:990:::\n", "nvstx-agent"),
+        ("nvstx-agent:x::990:::\n", "nvstx-agent"),
+        ("nvstx-agent:x:+990:990:::\n", "nvstx-agent"),
+        ("nvstx-agent:x:990:x:::\n", "nvstx-agent"),
+        ("nvstx-agent:x:99999999999:990:::\n", "nvstx-agent"),
+        ("nvstx-agent:x:990:990:::\n:x:5:5:::\n", "nvstx-agent"),
+        ("nvstx-agent:x:990:990:::\nbroken line\n", "nvstx-agent"),
+        ("nvstx-agent:x:4294967295:990:::\n", "nvstx-agent"),
+    ] {
+        assert_eq!(
+            user_uid(text, name),
+            Err(NetError::UserUnresolved),
+            "{text:?} {name}"
+        );
+    }
+}
+
+/// The new refusals' codes: `UserUnresolved` is a registered NET code; a socket failure under a packet operation
+/// keeps its NET code; the packet outcomes carry none (the consuming protocol maps them).
+#[test]
+fn ct_net_48_seqpacket_codes() {
+    use nv_stx_errors::net;
+    assert_eq!(NetError::UserUnresolved.code(), net::NET_BIND_SOCKET_UNSAFE);
+    let io = NetError::SocketIo {
+        op: "recv",
+        errno: 5,
+    };
+    assert_eq!(
+        PacketError::Socket(io).code(),
+        Some(net::NET_BIND_SOCKET_FAILED)
+    );
+    for e in [
+        PacketError::SendEmpty,
+        PacketError::SendTooLarge { len: 1 },
+        PacketError::Oversize { len: 1 },
+        PacketError::Closed,
+        PacketError::TimedOut,
+    ] {
+        assert_eq!(e.code(), None, "{e:?}");
+    }
+}
