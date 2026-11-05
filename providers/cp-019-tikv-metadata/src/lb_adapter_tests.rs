@@ -376,6 +376,25 @@ fn unknown_key_refusal(a: &Adapter) -> NvStxError {
     lookup(a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")).expect_err("unknown")
 }
 
+/// (SEAM-14 0.29, F6) An Active, unexpired key of namespace A (credential 0x4A, unused elsewhere) that a fault test
+/// plants beside its faulty record.
+const HEALTHY_AKID: &str = "NXHHHHHHHHHHHHHHHHHH";
+
+/// `store()` plus [`HEALTHY_AKID`]'s coupled rows.
+fn store_with_a_healthy_key() -> MemPolicyStore {
+    let mut m = store();
+    let r = record(
+        scope(0x11, 0x22),
+        HEALTHY_AKID,
+        0x4A,
+        CredentialState::Active,
+    );
+    for (k, v) in credential_rows(&r).unwrap() {
+        m.insert(k, v);
+    }
+    m
+}
+
 #[test]
 fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
     // (SEAM-14 0.28, T8 site 2; ruled by nv-stx as SEAM-03 owner, 5 November 2026) a fault confined to one record now
@@ -388,30 +407,55 @@ fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
     }
     .encode_in(&a_scope)
     .unwrap();
+    // (SEAM-14 0.29, F6) PRESERVE: an Active key in the same store as the faulty record derives the oracle's key after
+    // the fault, on the same adapter, so a fault that poisoned the store or the adapter would show here
+    let derives_after_the_fault = |a: &Adapter| {
+        let bytes = lookup(a, &lb(), &request(0x45, 7, HEALTHY_AKID)).unwrap();
+        let ans = wire::decode_credential_answer(&bytes, &a_scope.namespace).unwrap();
+        assert_eq!(
+            ans.k_signing.expose(),
+            &*sigv4_signing_key(&secret(), DATE, REGION)
+        );
+        assert_eq!(
+            ans.credential.id,
+            CredentialId::from_bytes([0x4A; 16]).unwrap()
+        );
+    };
     // (1) a value that is not a value
-    let mut m = store();
+    let mut m = store_with_a_healthy_key();
     m.insert(key.clone(), vec![0x4D, 0x44, 0x00]);
     let a = adapter_over(m);
     let malformed = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("malformed");
     assert_eq!(malformed.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
     assert_eq!(wire_form(&malformed), wire_form(&unknown_key_refusal(&a)));
     assert_eq!(a.integrity_alarm().faults(), 1, "the alarm counted it");
+    // (0.29, F4) counted under its own reason only
+    let alarm = a.integrity_alarm();
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 0);
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 0);
+    derives_after_the_fault(&a);
     // (2) namespace B's record planted at namespace A's key: the owner stamp refuses it (INV-MD-05)
     let b_rec = record(scope(0x11, 0x23), AKID, 0x43, CredentialState::Active);
     let rows = credential_rows(&b_rec).unwrap();
-    let mut m = store();
+    let mut m = store_with_a_healthy_key();
     m.insert(key, rows[0].1.clone());
     let a = adapter_over(m);
     let foreign = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("foreign-owned");
     assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
     assert_eq!(wire_form(&foreign), wire_form(&unknown_key_refusal(&a)));
     assert_eq!(a.integrity_alarm().faults(), 1);
+    let alarm = a.integrity_alarm();
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 0);
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 0);
     // PRESERVE pair: another key of the same namespace in the same store keeps its own answer, and the untouched store
     // answers the planted key
     assert_eq!(
         code(lookup(&a, &lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
         auz::AUZ_CREDENTIAL_REVOKED
     );
+    derives_after_the_fault(&a);
     let healthy = adapter();
     lookup(&healthy, &lb(), &request(0x45, 7, AKID)).unwrap();
     assert_eq!(
@@ -778,7 +822,7 @@ fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
     ))
     .unwrap();
     let mut m = store();
-    m.insert(key, foreign[0].1.clone());
+    m.insert(key.clone(), foreign[0].1.clone());
     let a = adapter_over(m);
     let log = std::sync::Arc::new(ErrorLog::default());
     let r = tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
@@ -789,6 +833,41 @@ fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
     let events = log.0.lock().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     let e = &events[0];
+    // (SEAM-14 0.29, F3) the operator-only locator, SEAM-18 0.16's record_fingerprint: the first 8 bytes of SHA-256
+    // over the stored 0x08 key bytes. Second source for the key bytes (so a shared builder fault cannot hide): SEAM-03
+    // §3.4's layout, 01 30 ‖ tenant ‖ namespace ‖ family 08 ‖ esc(akid), where esc of a key with no 0x00 is the key
+    // then 00 01
+    let mut layout = vec![0x01, 0x30];
+    layout.extend_from_slice(&[0x11; 16]);
+    layout.extend_from_slice(&[0x22; 16]);
+    layout.push(0x08);
+    layout.extend_from_slice(AKID.as_bytes());
+    layout.extend_from_slice(&[0x00, 0x01]);
+    assert_eq!(key, layout, "the stored key's bytes");
+    // the oracle is aws-lc-rs's SHA-256 here, never the adapter's helper
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &layout);
+    let want: String = digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(want.len(), 16);
+    assert!(
+        e.contains(&format!("record_fingerprint=\"{want}\";")),
+        "{e}"
+    );
+    // never the access key ID's own hash prefix either
+    let akid_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, AKID.as_bytes());
+    let akid_hex: String = akid_digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(!e.contains(&akid_hex), "{e}");
+    assert_eq!(
+        a.integrity_alarm()
+            .faults_for(IntegrityReason::ForeignOwner),
+        1
+    );
+    assert!(e.contains("faults=1;"), "{e}");
     assert!(
         e.contains("reason=\"foreign_owner\"")
             && e.contains("tenant_id=")
@@ -840,6 +919,8 @@ fn lookup_credential_without_a_ring_answers_every_key_alike_before_any_read() {
     // DENY: no s3-credential-seal ring held (RingSecretOpener::new([]), a storage restart before re-delivery): an
     // active, a revoked, an unknown and a malformed key ID answer the same AUZ_DEPENDENCY_UNAVAILABLE, and the store
     // opened no snapshot (the host gate precedes read_credential; derive's own step 3a alone would still read)
+    // (0.29) it reaches the outage warn callsite, so it takes the callsite lock with the transition test below
+    let _g = credential_callsite();
     let a = adapter_with_ring(store(), vec![]);
     let keys = [
         AKID,
@@ -892,6 +973,118 @@ fn lookup_credential_without_a_ring_answers_every_key_alike_before_any_read() {
     );
 }
 
+/// A test-only subscriber recording every WARN event's fields as text (the outage transition warn).
+#[derive(Default)]
+struct WarnLog(std::sync::Mutex<Vec<String>>);
+
+impl tracing::Subscriber for WarnLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        if *e.metadata().level() == tracing::Level::WARN {
+            let mut f = Fields(String::new());
+            e.record(&mut f);
+            self.0.lock().unwrap().push(f.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A ring holder the test can drop and re-deliver: `holds_ring` reads `held`, `open` forwards to the one-member ring
+/// (the trait has no default for `holds_ring`, so nothing here can fail open by omission).
+struct Toggle {
+    held: core::sync::atomic::AtomicBool,
+    inner: RingSecretOpener,
+}
+
+impl SecretOpener for Toggle {
+    fn holds_ring(&self, _scope: NamespaceScope) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        self.inner.open(scope, credential_id, sealed)
+    }
+}
+
+type ToggleAdapter =
+    LbAdapter<Endpoints, Assignments, MemPolicyStore, (), Toggle, FixedClock, (), ()>;
+
+fn toggle_adapter() -> ToggleAdapter {
+    LbAdapter::new(AdapterPorts {
+        endpoints: Endpoints,
+        assignments: Assignments,
+        store: store(),
+        guards: (),
+        opener: Toggle {
+            held: core::sync::atomic::AtomicBool::new(true),
+            inner: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),
+        },
+        clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
+        ring: (),
+        holders: (),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+    })
+}
+
+/// Runs one `LookupCredential` per step with the ring held (`true`) or not (`false`), and returns the WARN events.
+/// Every not-held step answers 503 and every held step derives the oracle's key.
+fn ring_outage_warns(steps: &[bool]) -> Vec<String> {
+    let a = toggle_adapter();
+    let log = std::sync::Arc::new(WarnLog::default());
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        for (i, held) in steps.iter().enumerate() {
+            a.ports().opener.held.store(*held, Ordering::SeqCst);
+            let r = run(a.lookup_credential(&lb(), &request(0x45, 7, AKID)));
+            if *held {
+                let bytes = r.unwrap_or_else(|e| panic!("step {i}: held ring refused: {e}"));
+                let ans =
+                    wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+                assert_eq!(
+                    ans.k_signing.expose(),
+                    &*sigv4_signing_key(&secret(), DATE, REGION),
+                    "step {i}"
+                );
+            } else {
+                assert_eq!(
+                    code(r),
+                    auz::AUZ_DEPENDENCY_UNAVAILABLE,
+                    "step {i}: no ring held"
+                );
+            }
+        }
+    });
+    log.0.lock().unwrap().clone()
+}
+
+#[test]
+fn the_ring_outage_warns_once_per_transition_into_the_no_ring_state() {
+    // (SEAM-14 0.29, F7) the host gate's flag: held → missing → missing → held → missing → missing is two transitions
+    // into the no-ring state, so exactly two warns, never one per refused request and never one per outage only
+    let _g = credential_callsite();
+    let events = ring_outage_warns(&[true, false, false, true, false, false]);
+    assert_eq!(events.len(), 2, "{events:?}");
+    for e in &events {
+        assert!(e.contains("reason=\"ring_not_held\""), "{e}");
+        assert!(!e.contains(AKID), "{e}");
+    }
+    // PRESERVE: a ring held throughout writes no warn at all
+    let events = ring_outage_warns(&[true, true, true]);
+    assert!(events.is_empty(), "{events:?}");
+}
+
 /// A store holding, besides `store()`'s keys, an active credential of namespace A whose sealed tag is flipped.
 const CORRUPT_AKID: &str = "NXCCCCCCCCCCCCCCCCCC";
 
@@ -932,6 +1125,11 @@ fn lookup_credential_a_corrupt_sealed_record_answers_like_an_unknown_key_and_ala
     let events = log.0.lock().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(a.integrity_alarm().faults(), 2);
+    // (SEAM-14 0.29, F4) both counted under aead, and only there
+    let alarm = a.integrity_alarm();
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 2);
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 0);
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 0);
     let e = &events[0];
     let cid = CredentialId::from_bytes([0x49; 16]).unwrap();
     assert!(
@@ -939,7 +1137,10 @@ fn lookup_credential_a_corrupt_sealed_record_answers_like_an_unknown_key_and_ala
             && e.contains(&format!("credential_id={cid:?}"))
             && e.contains("credential_generation=")
             && e.contains("tenant_id=")
-            && e.contains("namespace_id="),
+            && e.contains("namespace_id=")
+            && e.contains("faults=1;")
+            // (0.29) a record that decoded is located by its IDs; the fingerprint is the undecoded record's locator
+            && !e.contains("record_fingerprint"),
         "{e}"
     );
     // never the access key ID, the secret, or the sealed bytes
@@ -970,10 +1171,8 @@ fn the_integrity_alarm_deduplicates_per_record_and_a_new_key_after_the_cap_still
     };
     let raise = |i: usize| {
         alarm.raise(
-            AlarmKey::Credential(cid(i), generation),
+            AlarmKey::Credential(cid(i), generation, IntegrityReason::Aead),
             &s,
-            Some((cid(i), generation)),
-            IntegrityReason::Aead,
         )
     };
     let log = std::sync::Arc::new(ErrorLog::default());
@@ -1005,10 +1204,12 @@ fn the_integrity_alarm_deduplicates_per_record_and_a_new_key_after_the_cap_still
         );
         // another generation of a held credential is another record
         alarm.raise(
-            AlarmKey::Credential(cid(1), CredentialGeneration::new(4).unwrap()),
+            AlarmKey::Credential(
+                cid(1),
+                CredentialGeneration::new(4).unwrap(),
+                IntegrityReason::Aead,
+            ),
             &s,
-            None,
-            IntegrityReason::Aead,
         );
         assert_eq!(events(&log), INTEGRITY_ALARM_KEYS + 3);
         // the alarm never waits: while another fault holds the set, a held key's repeat is emitted (a possible repeat
@@ -1024,6 +1225,71 @@ fn the_integrity_alarm_deduplicates_per_record_and_a_new_key_after_the_cap_still
     });
     // every fault was counted, deduplicated or not
     assert_eq!(alarm.faults(), INTEGRITY_ALARM_KEYS as u64 + 6);
+    assert_eq!(
+        alarm.faults_for(IntegrityReason::Aead),
+        INTEGRITY_ALARM_KEYS as u64 + 6
+    );
+}
+
+#[test]
+fn the_integrity_alarm_keys_on_record_and_reason_so_a_second_reason_still_alarms() {
+    // (SEAM-14 0.29, F2) one stored key faulting first as malformed, then as foreign-owned: two events, never one
+    // suppressing the other; per-reason counters (F4)
+    let _g = credential_callsite();
+    let alarm = IntegrityAlarm::default();
+    let s = scope(0x11, 0x22);
+    let stored = |r| AlarmKey::StoredKey(s, AKID.as_bytes().to_vec(), r);
+    // DENY of suppression, at the set: two keys differing only in reason are both first sights
+    let probe = IntegrityAlarm::default();
+    assert!(probe.first_sight(&stored(IntegrityReason::Malformed)));
+    assert!(probe.first_sight(&stored(IntegrityReason::ForeignOwner)));
+    let cid = CredentialId::from_bytes([0x49; 16]).unwrap();
+    let generation = CredentialGeneration::new(3).unwrap();
+    assert!(probe.first_sight(&AlarmKey::Credential(
+        cid,
+        generation,
+        IntegrityReason::Aead
+    )));
+    assert!(probe.first_sight(&AlarmKey::Credential(
+        cid,
+        generation,
+        IntegrityReason::Malformed
+    )));
+    // PRESERVE: the same (record, reason) is still suppressed
+    assert!(!probe.first_sight(&stored(IntegrityReason::Malformed)));
+    let log = std::sync::Arc::new(ErrorLog::default());
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        alarm.raise(stored(IntegrityReason::Malformed), &s);
+        alarm.raise(stored(IntegrityReason::ForeignOwner), &s);
+    });
+    {
+        let events = log.0.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].contains("reason=\"malformed\""), "{}", events[0]);
+        assert!(
+            events[1].contains("reason=\"foreign_owner\""),
+            "{}",
+            events[1]
+        );
+        // each event logs its own reason's count
+        for e in events.iter() {
+            assert!(e.contains("faults=1;"), "{e}");
+            assert!(e.contains("record_fingerprint="), "{e}");
+        }
+    }
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 0);
+    assert_eq!(alarm.faults(), 2);
+    // PRESERVE: a repeat of either is suppressed and only counted
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        alarm.raise(stored(IntegrityReason::Malformed), &s);
+    });
+    assert_eq!(log.0.lock().unwrap().len(), 2);
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 2);
+    assert_eq!(alarm.faults(), 3);
 }
 
 // --- part 3b: ReadPolicyState (SEAM-03 0.17 §3.16 skeleton item (d); OD-MD-29, OD-MD-30) ----------------------------
