@@ -796,6 +796,43 @@ mod tests {
     }
 
     #[test]
+    fn ct_ws_40_an_exempt_record_grants_nothing() {
+        // The base record is valid, so only its named exemption can stop it listing: an exempt record is not
+        // validated by `evidence validate`, and so it is never trusted as a listing record (§3.21 condition (2)).
+        let r = Repo::new("exempt");
+        r.write(
+            "schemas/workspace/evidence-exemptions.toml",
+            br#"[[exempt]]
+path   = "evidence/runs/a/run-record.json"
+schema = "nv-stx.evidence.run.v1"
+reason = "test: an exempt listing record"
+until  = "never"
+"#,
+        );
+        let (f, n, raw) = collect(&r.root, "evidence").unwrap();
+        assert!(
+            f.warnings
+                .iter()
+                .any(|w| w.starts_with("evidence/runs/a/run-record.json: named exemption")),
+            "the record itself is exempt: {:?}",
+            f.warnings
+        );
+        assert_eq!((n, raw), (3, 0), "nothing is granted: {:?}", f.errors);
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "{:?}",
+            f.errors
+        );
+        assert!(f.has("evidence/runs/a/build-provenance.json: no `schema` ID"));
+        let f = r.findings("evidence/runs/a/result.json");
+        assert!(
+            f.has("evidence/runs/a/result.json: unknown schema"),
+            "single-file mode: {:?}",
+            f.errors
+        );
+    }
+
+    #[test]
     fn ct_ws_40_an_entry_outside_its_run_directory_grants_nothing() {
         // A sibling run directory with no record of its own.
         let r = Repo::new("sibling");
