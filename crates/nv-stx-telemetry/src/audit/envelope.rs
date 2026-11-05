@@ -1315,8 +1315,8 @@ mod tests {
         }
     }
 
-    /// SEAM-18 0.15 §3.5 `AuditRef`: the largest real form fits the 128-byte bound and round-trips; a reference one
-    /// byte over the bound is refused before it is parsed (SEAM-08 0.13 `AuditEvidence.persisted`).
+    /// The `AuditRef` bound (SEAM-18 0.15 §3.5): the largest real form fits the 128-byte bound and round-trips; a
+    /// reference one byte over the bound is refused before it is parsed (SEAM-08 0.13 `AuditEvidence.persisted`).
     #[test]
     fn audit_ref_bound_both_halves() {
         let r = largest_ref();
@@ -1342,7 +1342,7 @@ mod tests {
         assert!(decode_audit_ref(&at).is_ok());
     }
 
-    /// SEAM-18 0.15 §3.5 `AuditRef`: each refusal, paired with the valid reference it differs from.
+    /// The `AuditRef` refusals (SEAM-18 0.15 §3.5): each one paired with the valid reference it differs from.
     #[test]
     fn audit_ref_refusals_with_pairs() {
         let ok = largest_ref();
