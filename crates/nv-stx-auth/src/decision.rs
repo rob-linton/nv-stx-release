@@ -1,8 +1,9 @@
 //! The authorization-provider contract and the zero-provider owner-only evaluator (SEAM-14 §3.11, §3.11.1).
 //!
-//! `AuthorizationEvaluator` is the SEAM-16 family `nv-stx.authz.v1`: product policy (role bindings, bucket policy,
-//! credential restriction) and ACLs are evaluated by a provider package, never by core (operator directives of
-//! 3 November 2026). Core ships one evaluator, [`OwnerOnlyEvaluator`], used only when a namespace selects no
+//! `AuthorizationEvaluator` is the SEAM-16 family `nv-stx.authz.v1`: product policy (role bindings, bucket policy) and
+//! ACLs are evaluated by a provider package, never by core (operator directives of 3 November 2026). The credential
+//! restriction is not an evaluator input: nv-stx-lb applies credential binding check 6 (SEAM-14 §3.8) before any
+//! evaluator runs, and no evaluator applies or widens it (SEAM-14 0.27). Core ships one evaluator, [`OwnerOnlyEvaluator`], used only when a namespace selects no
 //! provider: owner-only, private by default, fail closed. It never parses a bucket-policy document or an ACL.
 //!
 //! Evaluation is synchronous and pure over a [`PolicySnapshot`] the caller read for this request (nv-stx-lb reads it
