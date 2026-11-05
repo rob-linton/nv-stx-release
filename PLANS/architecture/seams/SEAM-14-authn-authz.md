@@ -1227,7 +1227,15 @@ the bucket's catalog entry and record, scoped by the endpoint's namespace, at on
 fixed-shape point read, not a query interface, so the LB still has no raw database/PD credential or arbitrary query
 path [ARCH] (MVP §12 L880). SEAM-08 carries it as C2 method 8 (feature bit 15 `meta.policy-state`), and the guard
 keys cross as `PolicyGuardKey` values named through `nv-stx-types` (SEAM-03 OD-MD-25 (a)). The storage kernel's
-re-read (§3.15 step 6) and publication recheck remain the authoritative checks.
+re-read (§3.15 step 6) and publication recheck remain the authoritative checks. (0.26) Until SEAM-03 serves a
+one-call stripe read (§13), nv-stx-lb issues two such requests: #1 names the bucket only, so the lb can compute the
+stripe, and #2 names exactly the five keys. The decision is made on #2's one read timestamp (§3.11 "Kernel acceptance
+as built").
+
+(0.26) The diagram below follows the 0.26 order (§3.11 "Kernel acceptance as built"): `verify`, `ReadPolicyState` #1
+and #2, the `Credential(c)` generation check, check 6, `bind`, evaluate, `accept_decision`, then `from_s3` and the
+`RequestContext` mint. In 3a, `from_s3` answers 503 `DEP_NOT_READY` until SEAM-03 serves the principal facts (§3.8
+K-AUTH), and no capability is issued before P5-3d-3b.
 
 ```mermaid
 sequenceDiagram
@@ -1245,13 +1253,19 @@ sequenceDiagram
         A->>M: read sealed S3 credential under (tenant, namespace, akid)
         A-->>L: CredentialAnswer (k_signing, CredentialRef, not_after_ms), mapped to SigningKeyGrant
     end
-    L->>L: CP-021 verifies signature over original bytes -> VerifiedRequestEvidence
-    L->>M: C2 ReadPolicyState (method 8): guard keys (credential, principal mirror, policy stripes, bucket) + bucket context (OD-MD-23)
-    L->>L: credential binding checks 4, 6 and check 3's generation half (0.27 placement rule: checks 1 and 5 and check 3's state and expiry were answered before the signature; 0.28: check 2 is applied to the LookupCredential answer and renders as the unknown key); kernel mints RequestContext
-    L->>L: CP-018 evaluate -> AuthzDecision + PolicyGuardSet; kernel accepts (§3.11)
+    L->>L: CP-021 verifies signature over original bytes -> VerifiedRequestEvidence (verify)
+    L->>M: C2 ReadPolicyState #1 (method 8): bucket ID and bucket context (OD-MD-23)
+    L->>L: stripe = h(bucket_id ‖ key) mod K (SEAM-03 §3.8)
+    L->>M: C2 ReadPolicyState #2: exactly the five guard keys (credential, principal mirror, tenant mirror, policy stripe, bucket policy)
+    L->>L: (0.26) bucket ID or authority view changed: one retry of both reads, then AUZ_POLICY_CHANGED
+    L->>L: check 3's generation half: Credential(c) generation equals the evidence's, else AUZ_POLICY_CHANGED
+    L->>L: credential binding check 6 (restriction), then kernel S3AuthorityInput::bind (§3.8 K-AUTH; check 4's DENY is owed with SEAM-03 0.32) (0.27 placement rule: checks 1 and 5 and check 3's state and expiry were answered before the signature; 0.28: check 2 is applied to the LookupCredential answer and renders as the unknown key)
+    L->>L: evaluate -> AuthzDecision with DecisionBinding.guards
+    L->>L: kernel accept_decision -> AcceptedDecision (§3.11)
+    L->>L: kernel from_s3 -> AuthenticatedNamespaceAuthority, then kernel mints RequestContext
     L->>L: hooks may add denials (put.admit/get.admit, SEAM-16)
-    L->>S: Dispatch with ContextClaim + ScopedCapability (SEAM-08)
-    S->>S: verify capability (§3.15), re-read guard set at its read ts, re-evaluate if changed
+    L->>S: Dispatch with ContextClaim + ScopedCapability + policy_guards (SEAM-08 0.14 field 13, issuer from P5-3d-3b)
+    S->>S: verify capability (§3.15), step 6 compares the guard-set digest, then re-reads the set in one snapshot
     S->>M: publication txn re-checks guard set under the G2 guard (SEAM-05)
 ```
 
@@ -2221,7 +2235,7 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
    its generation; the adopted `PutTarget.generation`; admission, policy and `guard_digest`, re-read; the revocation
    list. So each of these still refuses publication:
    - a revoked credential (once `Credential(c)` is in the token's guard set: that binding is owed with nv-stx8's C2
-     line, P5-3d-3's request-context mint, §3.8; until then neither the re-run nor G2 catches a mid-body revocation,
+     line, P5-3d-3: (0.26) the kernel's acceptance, which precedes the request-context mint, binds it, §3.8, §3.11; until then neither the re-run nor G2 catches a mid-body revocation,
      because nothing binds `Credential(c)`);
    - a changed policy;
    - a revoked holder admission;
@@ -2981,7 +2995,7 @@ unavailable classes ARCH (ADMIN §3 L102; ADMIN §1.1 L42)]:
 | `AUZ_ESCALATION_REJECTED` | Delegation/self-grant/ceiling violation (audited) | no | n/a | 403 |
 | `AUZ_POLICY_CHANGED`, `AUZ_STALE_GENERATION` | Guard set changed between decision and use/commit, or the capability holder's instance/execution generation is stale (§3.15 steps 3b and 6) | yes (new decision; reselect for a stale holder) | `503 ServiceUnavailable` or retried internally once | 409 |
 | `AUZ_CAPABILITY_INVALID` | Capability decode, MAC, holder worker or device context (audited security event), lifetime, scope or revocation-list check failed (§3.15 steps 1-2, 3a, 4, 5, 7) | the issuing kernel re-issues once and redispatches before execution (SEAM-08 §3.8); the same token is never presented again | internal retry, then `403 AccessDenied` | n/a |
-| `AUZ_EVALUATOR_UNAVAILABLE`, `AUZ_DEPENDENCY_UNAVAILABLE` | CP-018, CP-019 or CP-023 missing/failed. Metadata quorum loss is not mapped here: it propagates `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`; management `code = dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, SEAM-20 OD-ERR-18), so recovery tests can tell no quorum from an unavailable provider or dependency (COV §3 L91) | yes | `503 ServiceUnavailable` | 503 `provider_unavailable` / `dependency_unavailable` |
+| `AUZ_EVALUATOR_UNAVAILABLE`, `AUZ_DEPENDENCY_UNAVAILABLE` | CP-018, CP-019 or CP-023 missing/failed. Metadata quorum loss is not mapped here: it propagates `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`; management `code = dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, SEAM-20 OD-ERR-18), so recovery tests can tell no quorum from an unavailable provider or dependency (COV §3 L91). That holds on every path except one. (0.26) [PROPOSED] On the holder's §3.15 step-6 guard path (the re-read of a capability's carried guard set in the `Dispatch`'s one snapshot), a failed snapshot read, quorum loss included, is `AUZ_DEPENDENCY_UNAVAILABLE` → `RpcStatus` `AUTHORITY_UNAVAILABLE` (12). `MD_QUORUM_UNAVAILABLE` is kept there only as its cause, which still tells no quorum apart (§3.15 "Guard-set carriage") | yes | `503 ServiceUnavailable` | 503 `provider_unavailable` / `dependency_unavailable` |
 | `AUZ_FEATURE_NOT_INSTALLED` | Product identity features without CP-023 | no | n/a | 501/404 `feature_not_installed` |
 | `AUZ_DESCRIPTOR_UNSUPPORTED`, `AUZ_DESCRIPTOR_REFRESH` | Unsupported descriptor form; descriptor generation catching up | no / yes | `400 InvalidArgument` / internal retry | 422 / 409 |
 | `AUZ_SECRET_ALREADY_DELIVERED` | Reserved: registered and raised nowhere. A replay of a create that returned a secret answers the recorded 2xx without the secret (§3.7) and never this code (OD-AUZ-37 (a), closed in draft); a later non-replay use needs its own §6 row and never reuses it for a replay | no | n/a | 409 |
@@ -3061,7 +3075,7 @@ It does not cover one internal re-read that nv-stx-lb makes within what is left 
 |---|---|---|
 | CP-018 (or another authorization provider) selected by the namespace's profile but absent, failed or not admitted | Data requests needing authorization fail 503 `AUZ_EVALUATOR_UNAVAILABLE`, never owner-only and never allow-all; cluster management fails `provider_unavailable`; node scope unaffected (§3.11.1 rule 8) | [ARCH] (CPD §5 L194; ADMIN §1.1 L42; MVP §12 L969); the no-fallback clause [PROPOSED] (0.14) |
 | (0.14) No authorization provider selected (an explicit `Selection::None` in the profile) | The core `OwnerOnlyEvaluator` decides (§3.11.1). A missing or undecodable selection is not "none": it denies as in the row above, or with its DM refusal | [PROPOSED] (operator directive, 3 November 2026; MVP §13 L977 as amended) |
-| Metadata quorum loss | Stop mutations; reads needing fresh authorization fail unless an explicit lease policy proves validity; product-realm logins fail; node login works; the error is `MD_QUORUM_UNAVAILABLE` (SEAM-20 OD-ERR-18), never an `AUZ_*` code | [ARCH] (MVP §6 L500; §12 L969; CPD §6 L253; COV §3 L91) |
+| Metadata quorum loss | Stop mutations; reads needing fresh authorization fail unless an explicit lease policy proves validity; product-realm logins fail; node login works; the error is `MD_QUORUM_UNAVAILABLE` (SEAM-20 OD-ERR-18), never an `AUZ_*` code. (0.26) [PROPOSED] That error rule covers every path except the holder's §3.15 step-6 guard re-read. There the failed snapshot read is `AUZ_DEPENDENCY_UNAVAILABLE` (`RpcStatus` `AUTHORITY_UNAVAILABLE` (12)), and `MD_QUORUM_UNAVAILABLE` is kept only as its cause. The request still fails, as the [ARCH] rule requires | [ARCH] (MVP §6 L500; §12 L969; CPD §6 L253; COV §3 L91) |
 | CP-023 or CP-019 removed after configuration | Node-local management stays available; no cluster roles granted, no local tenant writes, no quorum or security override | [ARCH] (CPD §6 L253; COV §3 L83) |
 | External identity-provider outage | That flow returns an explicit authentication-service error; no local fallback; existing sessions continue only within their declared revalidation/claim-freshness bound | [ARCH] (ADMIN §3.1 L118; COV §6 L163) |
 | Provider process crash | Its pending transactions fail; host login and package management continue | [ARCH] (CPD §6 L263; ADMIN §3.1 L126) |
@@ -3324,7 +3338,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | SEAM-17 management-api (MGT) | Routes, OpenAPI action requirements, `ProductDispatch(Authorization)` to CP-018 in nv-stx-storage over the SCC pair `ProductDispatch`/`ProductDispatchResult`, including the host-internal operation `internal.auz.evaluate` (§3.2.1, §3.21.1; cross-card reach OD-MGT-19), `/v1/auth`, `/v1/me`, `/v1/recovery`, `/dev/v1`; owns the token wire shape (§3.10.2), the first-node-administrator claim sequence and `POST /local/v1/node/claim` on `agent.mgmt.local` (§3.10.3), the `node-root` local principal (§3.10.4, OD-MGT-13), the CLI grammar (`--local --authority node`, groups `login`/`logout`/`me`/`user`/`role`/`identity`, §3.24) and the expanded identity `/s3-credentials` paths (§3.20); AUZ owns the session semantics and lifetimes behind them (OD-AUZ-14); every `RouteSpec.action` is `mgmt:` + `OperationName` (§3.9, OD-AUZ-09); `Audience` text forms include `Kms` and drop the retired `Dev` (OD-AUZ-18) | `ActionDescriptor`, error rendering, `LoginTransactionId` = `challenge_id`, `nvx1*_` token prefixes, `EnrollmentClaimId` |
 | SEAM-18 telemetry-audit (TEL) | Audit envelope and ordering, redaction, the kind registry `audit-kinds.v1.toml` to which AUZ contributes rows (§3.21) | `auz.*`, `s3.access.*`, `mgt.session.*`, `mgt.credential.*`, `mgt.break_glass.*` kinds; `auz-audit-details.v1.proto` |
 | SEAM-19 deployment-runtime (DEP) | Host-journal layout and record registry; AUZ is payload owner of `0x8060` `LocalAccountVerifier` and `0x0061` `SessionRevocation` and co-owner of `0x8012` `RecoveryPolicy` (§3.19) | `host-journal-auz.v1.cddl` |
-| SEAM-20 errors-retries (ERR) | Code registration and mapping; `AUZ_RATE_LIMITED` carries the `http = 429` override (registered in SEAM-20 0.16, AUZ 30); metadata quorum loss stays `MD_QUORUM_UNAVAILABLE` (OD-ERR-18) | `AUZ_*` codes |
+| SEAM-20 errors-retries (ERR) | Code registration and mapping; `AUZ_RATE_LIMITED` carries the `http = 429` override (registered in SEAM-20 0.16, AUZ 30); metadata quorum loss stays `MD_QUORUM_UNAVAILABLE` (OD-ERR-18); (0.26) at the §3.15 step-6 guard re-read it is the cause of `AUZ_DEPENDENCY_UNAVAILABLE` (§6) | `AUZ_*` codes |
 | SEAM-21 admission-quotas (ADM) | Actor attribution after identity is established; pre-authentication budgets (`ADM_PREAUTH_BUDGET`, §6), checked before the §3.5.1 login-attempt throttle, which keys its source window on the encoded SEAM-21 `SourceKey` (OD-ADM-16) without a crate edge; `budget.extend` is `CapKind::BudgetExtend` (12, §3.15), which the storage kernel mints for its in-process CP-019 `InfraCatalog` under SEAM-21 OD-ADM-09 (b1) | `PrincipalId` in reservations; `CapKind::BudgetExtend` (12), OD-ADM-09 |
 | SEAM-22 kms-service (KMS) | Key-administrator role separation; nv-stx-kms never sees AUZ sessions or tokens: every `KmsAdminRequest` carries a `KmsAdminAssertion` that the KMS verifies itself (§3.20.1; OD-AUZ-27 shared with OD-KMS-15) | `namespace.key-admin`, `system.kms-admin`, `node.kms-officer`, `Audience::Kms(KeyAuthorityId)` |
 | SEAM-23 console-distribution (CON) | Console authority, device grants (`console:` + console operation name, §3.9), delegated node grant, console enrollment claims (`EnrollmentClaimId`, §3.2) | `node.console-delegate`, `ConsoleMgmt` audience |
