@@ -1871,3 +1871,390 @@ fn ct_dep_10_the_agent_layout_is_journal_and_audit_under_the_state_root() {
     drop(d);
     drop(tmp);
 }
+
+// ---- the real 0.43 oracle (HIGH-2, §8.17 N-3, §8.19.4) ----
+
+/// The F5 state (a first compaction's snapshot renamed, no marker: rule 2) of a small journal: six `[0x8013, 0x0100]`
+/// batches in segments of 200 B. The real-0.43 golden's shape (a) was produced from exactly these bytes.
+fn f5_small() -> Dirs {
+    let t = dirs("oracle-small");
+    {
+        let mut s = Store::open_settled(&t.j, NODE).unwrap();
+        s.set_segment_max(200);
+        for k in 0..6u8 {
+            s.append_batch(&[st(k % 2, k), aud(k)]).unwrap();
+        }
+    }
+    let f5 = crash_before(&t, &[&LAST], "marker.tmp.write", 0, "oracle-f5s");
+    assert_eq!(layout::classify(&f5.j, &f5.a).unwrap(), Rule::Two);
+    f5
+}
+
+/// The F5 state of a journal whose one `log-` is 1,048,560 B (16 below [`SEGMENT_MAX`]), so 0.43's next batch rolls.
+/// The golden's shape (b) was produced from exactly these bytes.
+fn f5_big() -> Dirs {
+    let t = dirs("oracle-big");
+    {
+        let mut s = Store::open_settled(&t.j, NODE).unwrap();
+        for k in 0..3u8 {
+            s.append_batch(&[st(k % 2, k), aud(k)]).unwrap();
+        }
+        let target: u64 = (1 << 20) - 16;
+        loop {
+            let last = t.j.join(log_name(*log_seqs(&t).last().unwrap()));
+            let r = target - fs::metadata(&last).unwrap().len();
+            if r == 0 {
+                break;
+            }
+            let p = if r >= 65_568 + 33 {
+                65_536
+            } else if r > 65_568 {
+                r - 32 - 33
+            } else {
+                r - 32
+            };
+            s.append_batch(&[(0x8021, 1, vec![0x21; p as usize])])
+                .unwrap();
+        }
+        assert_eq!(log_seqs(&t).len(), 1, "harness: one segment");
+    }
+    let f5 = crash_before(&t, &[&LAST], "marker.tmp.write", 0, "oracle-f5b");
+    assert_eq!(layout::classify(&f5.j, &f5.a).unwrap(), Rule::Two);
+    f5
+}
+
+/// The W6 crash states the real 0.43 open was run over, named as in the manifest (`w6a/<k>-<step>` for the first
+/// compaction of `build(6)`, `w6b/...` for the second after `fixture(4, 30)`).
+fn oracle_states() -> Vec<(String, Dirs)> {
+    let name = |set: &str, label: &str| {
+        let (k, l) = label.split_once(':').unwrap();
+        format!("{set}/{:03}-{l}", k.parse::<u32>().unwrap())
+    };
+    let t = dirs("oracle-w6a");
+    build(&t, 6);
+    let mut out: Vec<(String, Dirs)> = crash_states(&t, &[&LAST], "oracle-w6a")
+        .into_iter()
+        .map(|(l, d)| (name("w6a", &l), d))
+        .collect();
+    let t2 = dirs("oracle-w6b");
+    build(&t2, 6);
+    {
+        let mut s = open(&t2);
+        s.compact(&[&LAST]).unwrap().unwrap();
+        fixture(&mut s, 4, 30);
+    }
+    out.extend(
+        crash_states(&t2, &[&LAST], "oracle-w6b")
+            .into_iter()
+            .map(|(l, d)| (name("w6b", &l), d)),
+    );
+    out
+}
+
+/// What the real 12bfd9671 `Store::open` made of a copy of each state (slice 1105-223343-ad4533; manifest): its
+/// `read_only()` or, when writable, its frame count and last seq.
+const REAL_043: [(&str, &str); 43] = [
+    ("f5-small", "writable n=18 last=18"),
+    ("f5-big", "writable n=23 last=23"),
+    ("w6a/001-audit.mkdir", "writable n=34 last=34"),
+    ("w6a/002-audit.tmp.write", "writable n=34 last=34"),
+    ("w6a/003-audit.tmp.sync", "writable n=34 last=34"),
+    ("w6a/004-audit.rename", "writable n=34 last=34"),
+    ("w6a/005-audit.dirsync", "writable n=34 last=34"),
+    ("w6a/006-audit.readback", "writable n=34 last=34"),
+    ("w6a/007-snapshot.tmp.write", "writable n=34 last=34"),
+    ("w6a/008-snapshot.tmp.sync", "writable n=34 last=34"),
+    ("w6a/009-snapshot.rename", "writable n=34 last=34"),
+    ("w6a/010-snapshot.dirsync", "writable n=34 last=34"),
+    ("w6a/011-snapshot.readback", "writable n=34 last=34"),
+    ("w6a/012-marker.tmp.write", "writable n=34 last=34"),
+    ("w6a/013-marker.tmp.sync", "writable n=34 last=34"),
+    ("w6a/014-marker.link", "writable n=34 last=34"),
+    (
+        "w6a/015-marker.tmp.unlink",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6a/016-marker.dirsync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6a/017-unlink.log",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6a/018-unlink.log",
+        "read-only Scan(SeqGap { segment: 2, offset: 0, expected: 23, found: 35 })",
+    ),
+    (
+        "w6a/019-unlink.log",
+        "read-only Scan(SeqGap { segment: 1, offset: 0, expected: 12, found: 35 })",
+    ),
+    (
+        "w6a/020-unlink.dirsync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/001-audit.tmp.write",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/002-audit.tmp.sync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/003-audit.rename",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/004-audit.dirsync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/005-audit.readback",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/006-snapshot.tmp.write",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/007-snapshot.tmp.sync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/008-snapshot.rename",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/009-snapshot.dirsync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/010-snapshot.readback",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/011-marker.tmp.write",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/012-marker.tmp.sync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/013-marker.link",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/014-marker.tmp.unlink",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/015-marker.dirsync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/016-unlink.log",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/017-unlink.log",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/018-unlink.log",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/019-unlink.dirsync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/020-snapshot.unlink",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+    (
+        "w6b/021-snapshot.unlink.dirsync",
+        "read-only Scan(UnknownCritical { record_type: 32770 })",
+    ),
+];
+
+/// N-3 (§8.17, §8.19.4): the hand-written 0.43 model ([`open043`]) agrees with the real 0.43 `Store::open` on every
+/// state it was run over: the same states, regenerated here, give the recorded outcome class (writable with the same
+/// frame count and last seq, or read-only), and never `Fresh`.
+#[test]
+fn ct_dep_10_the_0_43_model_agrees_with_the_real_0_43_open() {
+    let mut states = vec![
+        ("f5-small".to_owned(), f5_small()),
+        ("f5-big".to_owned(), f5_big()),
+    ];
+    states.extend(oracle_states());
+    let got: Vec<String> = states.iter().map(|(n, _)| n.clone()).collect();
+    let want: Vec<String> = REAL_043.iter().map(|(n, _)| (*n).to_owned()).collect();
+    assert_eq!(
+        got, want,
+        "harness: the same states, in the manifest's order"
+    );
+    for ((name, d), (_, real)) in states.iter().zip(REAL_043) {
+        let model = match open043(&d.j) {
+            Old::Writable(v) => format!(
+                "writable n={} last={}",
+                v.len(),
+                v.last().map_or(0, |f| f.1)
+            ),
+            Old::ReadOnly => "read-only".to_owned(),
+            Old::Fresh => "fresh".to_owned(),
+        };
+        let real_class = if real.starts_with("read-only") {
+            "read-only"
+        } else {
+            real
+        };
+        assert_eq!(
+            model, real_class,
+            "{name}: the model against the real 0.43 open"
+        );
+    }
+}
+
+/// One file of the real-0.43 golden: its path under the shape (`journal/<name>` or `audit/<name>`) and its bytes.
+type Golden = Vec<(String, String, Vec<u8>)>;
+
+/// Rebuilds the golden's files (fixtures/real-0.43-downgrade.v1.txt) as `(shape, path, bytes)`, each checked against its
+/// recorded length and git blob id.
+fn real_043_golden() -> Golden {
+    let text = include_str!("fixtures/real-0.43-downgrade.v1.txt");
+    let mut out = Vec::new();
+    let mut cur: Option<(String, usize, String, Vec<u8>)> = None;
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let mut w = line.split(' ');
+        match w.next().unwrap() {
+            "file" => {
+                let path = w.next().unwrap().to_owned();
+                let len = w.next().unwrap().parse().unwrap();
+                let blob = w.next().unwrap().to_owned();
+                cur = Some((path, len, blob, Vec::new()));
+            }
+            "h" => {
+                let hex = w.next().unwrap();
+                let b = &mut cur.as_mut().unwrap().3;
+                for i in (0..hex.len()).step_by(2) {
+                    b.push(u8::from_str_radix(&hex[i..i + 2], 16).unwrap());
+                }
+            }
+            "r" => {
+                let n: usize = w.next().unwrap().parse().unwrap();
+                let byte = u8::from_str_radix(w.next().unwrap(), 16).unwrap();
+                cur.as_mut().unwrap().3.extend(std::iter::repeat_n(byte, n));
+            }
+            "end" => {
+                let (path, len, blob, bytes) = cur.take().unwrap();
+                assert_eq!(bytes.len(), len, "{path}: length");
+                assert_eq!(
+                    crate::journal::old_reader::blob_id(&bytes),
+                    blob,
+                    "{path}: git blob id"
+                );
+                let (shape, rest) = path.split_once('/').unwrap();
+                out.push((shape.to_owned(), rest.to_owned(), bytes));
+            }
+            other => panic!("golden: unknown line kind {other:?}"),
+        }
+    }
+    assert!(cur.is_none(), "golden: an unterminated file");
+    out
+}
+
+/// HIGH-2 (§8.19.5, §8.19.6 M-c) on the REAL 0.43 bytes: a downgraded 0.43 reader opened a copy of the F5 state and
+/// appended one batch, (a) inside `log-n`, (b) in a rolled `log-<S+1>`. The golden is exactly this test's F5 plus the
+/// 0.43 append (every other file byte-equal). The 0.44 open takes rule 3 (roll back): `snapshot-S` and `audit-S` gone,
+/// read-write, frames 1..S+k contiguous and equal to the chain the 0.43 model reads, the 0.43 batch last.
+#[test]
+fn ct_dep_10_real_0_43_downgrade_appends_roll_back() {
+    let golden = real_043_golden();
+    for (shape, f5, byte, last) in [
+        ("shape-a", f5_small(), 0xA1u8, 19u64),
+        ("shape-b", f5_big(), 0xB1, 25),
+    ] {
+        let mine: Vec<&(String, String, Vec<u8>)> =
+            golden.iter().filter(|g| g.0 == shape).collect();
+        let f5_files: BTreeMap<String, Vec<u8>> = files(&f5)
+            .into_iter()
+            .map(|(n, b)| {
+                (
+                    n.replacen("j/", "journal/", 1).replacen("a/", "audit/", 1),
+                    b,
+                )
+            })
+            .collect();
+        let mut appended = 0;
+        for (_, path, bytes) in &mine {
+            match f5_files.get(path) {
+                Some(b) if b == bytes => {}
+                // the one log- 0.43 appended to: the F5 bytes, then the batch
+                Some(b) if bytes.starts_with(b) && bytes.len() > b.len() => appended += 1,
+                // the one log- 0.43 rolled to
+                None if path.starts_with("journal/log-") => appended += 1,
+                _ => panic!("{shape}/{path}: not the F5 state plus a 0.43 append"),
+            }
+        }
+        assert_eq!(appended, 1, "{shape}: one log- touched by 0.43");
+        assert_eq!(
+            mine.len(),
+            f5_files.len() + usize::from(shape == "shape-b"),
+            "{shape}: no file lost"
+        );
+        let d = dirs(&format!("real043-{shape}"));
+        fs::create_dir_all(&d.j).unwrap();
+        fs::create_dir_all(&d.a).unwrap();
+        for (_, path, bytes) in &mine {
+            let (dir, name) = path.split_once('/').unwrap();
+            let target = if dir == "journal" { &d.j } else { &d.a };
+            fs::write(target.join(name), bytes).unwrap();
+        }
+        let Old::Writable(chain) = open043(&d.j) else {
+            panic!("{shape}: the 0.43 model reads the chain")
+        };
+        assert_eq!(
+            layout::classify(&d.j, &d.a).unwrap(),
+            Rule::Three,
+            "{shape}"
+        );
+        let s = Store::open_settled(&d.j, NODE).unwrap();
+        assert_eq!(
+            (s.read_only(), s.open_rule()),
+            (None, Rule::Three),
+            "{shape}"
+        );
+        assert!(
+            snapshot_seqs(&d).is_empty() && audit_seqs(&d).is_empty(),
+            "{shape}: rolled back"
+        );
+        let seqs: Vec<u64> = s.frames().iter().map(|f| f.seq).collect();
+        assert_eq!(
+            seqs,
+            (1..=last).collect::<Vec<_>>(),
+            "{shape}: 1..S+k contiguous"
+        );
+        let frames: Vec<(u16, u64, u16, u16, Vec<u8>)> = s
+            .frames()
+            .iter()
+            .map(|f| {
+                (
+                    f.flags,
+                    f.seq,
+                    f.record_type,
+                    f.payload_version,
+                    f.payload.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(frames, chain, "{shape}: the chain 0.43 wrote");
+        assert_eq!(
+            s.frames().last().unwrap().payload,
+            vec![1, byte, 0x5A, 0x5A],
+            "{shape}: the 0.43 batch"
+        );
+    }
+}

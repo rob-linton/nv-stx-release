@@ -171,7 +171,7 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 /// The git blob id of `content` (`sha1("blob <len>\0" ++ content)`), in hex.
-fn blob_id(content: &[u8]) -> String {
+pub(crate) fn blob_id(content: &[u8]) -> String {
     let mut b = format!("blob {}\0", content.len()).into_bytes();
     b.extend_from_slice(content);
     sha1(&b).iter().map(|x| format!("{x:02x}")).collect()
