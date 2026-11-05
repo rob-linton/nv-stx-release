@@ -365,8 +365,22 @@ fn deny_a_lost_store_is_its_failure_class_never_unknown() {
     );
 }
 
+/// What an error renders as on the wire, field for field: the SEAM-20 `ErrorStatus` (the only `ErrorStatus` a C2
+/// refusal carries), its `Display` and its `Debug`. Two refusals with equal triples are indistinguishable to the lb.
+fn wire_form(e: &NvStxError) -> (nv_stx_errors::map::rpc::ErrorStatus, String, String) {
+    (e.to_status(), format!("{e}"), format!("{e:?}"))
+}
+
+/// The unknown key's refusal at endpoint 0x45, the reference every per-record fault must equal.
+fn unknown_key_refusal(a: &Adapter) -> NvStxError {
+    lookup(a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")).expect_err("unknown")
+}
+
 #[test]
 fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
+    // (SEAM-14 0.28, T8 site 2; ruled by nv-stx as SEAM-03 owner, 5 November 2026) a fault confined to one record now
+    // answers exactly like an unknown key, never AUZ_DEPENDENCY_UNAVAILABLE: only an existing key can have such a
+    // record, so a 503 here was an existence oracle. It still fails closed: the record is never used
     let _g = credential_callsite();
     let a_scope = scope(0x11, 0x22);
     let key = S3CredentialKey {
@@ -378,22 +392,33 @@ fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
     let mut m = store();
     m.insert(key.clone(), vec![0x4D, 0x44, 0x00]);
     let a = adapter_over(m);
-    assert_eq!(
-        code(lookup(&a, &lb(), &request(0x45, 7, AKID))),
-        auz::AUZ_DEPENDENCY_UNAVAILABLE
-    );
+    let malformed = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("malformed");
+    assert_eq!(malformed.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(wire_form(&malformed), wire_form(&unknown_key_refusal(&a)));
+    assert_eq!(a.integrity_alarm().faults(), 1, "the alarm counted it");
     // (2) namespace B's record planted at namespace A's key: the owner stamp refuses it (INV-MD-05)
     let b_rec = record(scope(0x11, 0x23), AKID, 0x43, CredentialState::Active);
     let rows = credential_rows(&b_rec).unwrap();
     let mut m = store();
     m.insert(key, rows[0].1.clone());
     let a = adapter_over(m);
+    let foreign = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("foreign-owned");
+    assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(wire_form(&foreign), wire_form(&unknown_key_refusal(&a)));
+    assert_eq!(a.integrity_alarm().faults(), 1);
+    // PRESERVE pair: another key of the same namespace in the same store keeps its own answer, and the untouched store
+    // answers the planted key
     assert_eq!(
-        code(lookup(&a, &lb(), &request(0x45, 7, AKID))),
-        auz::AUZ_DEPENDENCY_UNAVAILABLE
+        code(lookup(&a, &lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
+        auz::AUZ_CREDENTIAL_REVOKED
     );
-    // PRESERVE pair: the untouched store answers
-    lookup(&adapter(), &lb(), &request(0x45, 7, AKID)).unwrap();
+    let healthy = adapter();
+    lookup(&healthy, &lb(), &request(0x45, 7, AKID)).unwrap();
+    assert_eq!(
+        healthy.integrity_alarm().faults(),
+        0,
+        "no alarm without a fault"
+    );
 }
 
 // --- part 2b: the sealed fixture and the #493 review follow-ups -----------------------------------------------------
@@ -736,8 +761,9 @@ impl tracing::Subscriber for ErrorLog {
 
 #[test]
 fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
-    // namespace B's record planted at namespace A's key (an invariant break): refused and recorded with the endpoint
-    // and the code only, never the access key ID or a secret byte
+    // namespace B's record planted at namespace A's key (an invariant break): refused and recorded with IDs and the
+    // reason only (nv-stx3's interim SEAM-18 field set, 5 November 2026), never the access key ID or a secret byte.
+    // (SEAM-14 0.28, T8 site 2) the answer is the unknown key's, no longer AUZ_DEPENDENCY_UNAVAILABLE
     let _g = credential_callsite();
     let key = S3CredentialKey {
         access_key_id: AKID.as_bytes().to_vec(),
@@ -756,13 +782,20 @@ fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
     let a = adapter_over(m);
     let log = std::sync::Arc::new(ErrorLog::default());
     let r = tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
         lookup(&a, &lb(), &request(0x45, 7, AKID))
     });
-    assert_eq!(code(r), auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(code(r), auz::AUZ_CREDENTIAL_UNKNOWN);
     let events = log.0.lock().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     let e = &events[0];
-    assert!(e.contains("endpoint=") && e.contains("code="), "{e}");
+    assert!(
+        e.contains("reason=\"foreign_owner\"")
+            && e.contains("tenant_id=")
+            && e.contains("namespace_id=")
+            && e.contains("credential_id=None"),
+        "{e}"
+    );
     assert!(!e.contains(AKID) && !e.contains("NXAAAA"), "{e}");
     // the secret's text form never reaches the record either
     let text = nv_stx_auth::s3cred::secret_text(&secret());
@@ -776,6 +809,209 @@ fn follow_up_signing_key_from_bytes_copies_exactly() {
     assert_eq!(k.expose(), &*src);
     // the source stays with its owner (here a Zeroizing, wiped when it drops)
     assert_eq!(src[0], 0x2a);
+}
+
+// --- SEAM-14 0.28: the ring outage (OD-AUZ-29 (r2)) and the per-record integrity faults (T7, T8) ----------------------
+
+/// The adapter over `store` with the `s3-credential-seal` ring `members` (empty: no ring held).
+fn adapter_with_ring(store: MemPolicyStore, members: Vec<(u32, [u8; 32])>) -> Adapter {
+    LbAdapter::new(AdapterPorts {
+        endpoints: Endpoints,
+        assignments: Assignments,
+        store,
+        guards: (),
+        opener: RingSecretOpener::new(
+            members
+                .into_iter()
+                .map(|(id, k)| (id, zeroize::Zeroizing::new(k))),
+        )
+        .unwrap(),
+        clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
+        ring: (),
+        holders: (),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+    })
+}
+
+#[test]
+fn lookup_credential_without_a_ring_answers_every_key_alike_before_any_read() {
+    // DENY: no s3-credential-seal ring held (RingSecretOpener::new([]), a storage restart before re-delivery): an
+    // active, a revoked, an unknown and a malformed key ID answer the same AUZ_DEPENDENCY_UNAVAILABLE, and the store
+    // opened no snapshot (the host gate precedes read_credential; derive's own step 3a alone would still read)
+    let a = adapter_with_ring(store(), vec![]);
+    let keys = [
+        AKID,
+        "NXRRRRRRRRRRRRRRRRRR",
+        "NXZZZZZZZZZZZZZZZZZZ",
+        "nxaaaaaaaaaaaaaaaaaa",
+    ];
+    let refusals: Vec<NvStxError> = keys
+        .iter()
+        .map(|k| lookup(&a, &lb(), &request(0x45, 7, k)).expect_err("no ring"))
+        .collect();
+    for (k, e) in keys.iter().zip(&refusals) {
+        assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE, "{k}");
+        assert_eq!(wire_form(e), wire_form(&refusals[0]), "{k}: one answer");
+    }
+    assert_eq!(reads(&a), 0, "no snapshot: nothing was read for any key");
+    assert_eq!(
+        a.integrity_alarm().faults(),
+        0,
+        "an outage is not an integrity fault"
+    );
+    // the acceptance rule still answers first: an unassigned member is refused as before, not with the outage answer
+    assert_eq!(
+        code(lookup(
+            &a,
+            &peer(0x4D, ServiceRole::Lb),
+            &request(0x45, 7, AKID)
+        )),
+        auz::AUZ_SERVICE_NOT_ASSIGNED
+    );
+    // PRESERVE: the same store with the one-member ring keeps every key's own answer
+    let a = adapter_with_ring(store(), vec![(1, RING_KEY)]);
+    let bytes = lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ"))),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
+        auz::AUZ_CREDENTIAL_REVOKED
+    );
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, "nxaaaaaaaaaaaaaaaaaa"))),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+}
+
+/// A store holding, besides `store()`'s keys, an active credential of namespace A whose sealed tag is flipped.
+const CORRUPT_AKID: &str = "NXCCCCCCCCCCCCCCCCCC";
+
+fn store_with_a_corrupt_record() -> MemPolicyStore {
+    let mut m = store();
+    let mut r = record(
+        scope(0x11, 0x22),
+        CORRUPT_AKID,
+        0x49,
+        CredentialState::Active,
+    );
+    r.sealed_secret.tag[0] ^= 1;
+    for (k, v) in credential_rows(&r).unwrap() {
+        m.insert(k, v);
+    }
+    m
+}
+
+#[test]
+fn lookup_credential_a_corrupt_sealed_record_answers_like_an_unknown_key_and_alarms_once() {
+    let _g = credential_callsite();
+    let a = adapter_over(store_with_a_corrupt_record());
+    let log = std::sync::Arc::new(ErrorLog::default());
+    let (first, second, unknown) =
+        tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+            tracing::callsite::rebuild_interest_cache();
+            (
+                lookup(&a, &lb(), &request(0x45, 7, CORRUPT_AKID)).expect_err("corrupt"),
+                lookup(&a, &lb(), &request(0x45, 7, CORRUPT_AKID)).expect_err("corrupt again"),
+                unknown_key_refusal(&a),
+            )
+        });
+    // DENY: the held ring's member does not open the record; the answer equals an unknown key's, field for field
+    assert_eq!(first.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(wire_form(&first), wire_form(&unknown));
+    assert_eq!(wire_form(&second), wire_form(&unknown));
+    // PRESERVE: the alarm fired exactly once for two faults on one record, and the counter saw both
+    let events = log.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(a.integrity_alarm().faults(), 2);
+    let e = &events[0];
+    let cid = CredentialId::from_bytes([0x49; 16]).unwrap();
+    assert!(
+        e.contains("reason=\"aead\"")
+            && e.contains(&format!("credential_id=Some({cid:?})"))
+            && e.contains("credential_generation=Some(")
+            && e.contains("tenant_id=")
+            && e.contains("namespace_id="),
+        "{e}"
+    );
+    // never the access key ID, the secret, or the sealed bytes
+    assert!(!e.contains(CORRUPT_AKID) && !e.contains("NXCCCC"), "{e}");
+    let text = nv_stx_auth::s3cred::secret_text(&secret());
+    assert!(!e.contains(core::str::from_utf8(&text[..]).unwrap()), "{e}");
+    drop(events);
+    // PRESERVE: a healthy key in the same namespace of the same store still derives
+    let bytes = lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    assert_eq!(a.integrity_alarm().faults(), 2);
+}
+
+#[test]
+fn the_integrity_alarm_deduplicates_per_record_and_a_new_key_after_the_cap_still_alarms() {
+    let _g = credential_callsite();
+    let alarm = IntegrityAlarm::default();
+    let s = scope(0x11, 0x22);
+    let generation = CredentialGeneration::new(3).unwrap();
+    let cid = |i: usize| {
+        let mut b = [0x01; 16];
+        b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        CredentialId::from_bytes(b).unwrap()
+    };
+    let raise = |i: usize| {
+        alarm.raise(
+            AlarmKey::Credential(cid(i), generation),
+            &s,
+            Some((cid(i), generation)),
+            IntegrityReason::Aead,
+        )
+    };
+    let log = std::sync::Arc::new(ErrorLog::default());
+    let events = |log: &ErrorLog| log.0.lock().unwrap().len();
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        // fill the set exactly: every first sight alarms, a repeat does not
+        for i in 0..INTEGRITY_ALARM_KEYS {
+            raise(i);
+        }
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS);
+        raise(INTEGRITY_ALARM_KEYS - 1);
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS, "a repeat is suppressed");
+        // DENY of silence: a key never seen before, with the set full, still alarms
+        raise(INTEGRITY_ALARM_KEYS);
+        assert_eq!(
+            events(&log),
+            INTEGRITY_ALARM_KEYS + 1,
+            "a new key is never suppressed"
+        );
+        // the least recently seen key (0) was evicted for it, so it may repeat; key 1 is still held
+        raise(1);
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS + 1);
+        raise(0);
+        assert_eq!(
+            events(&log),
+            INTEGRITY_ALARM_KEYS + 2,
+            "an evicted key may repeat"
+        );
+        // another generation of a held credential is another record
+        alarm.raise(
+            AlarmKey::Credential(cid(1), CredentialGeneration::new(4).unwrap()),
+            &s,
+            None,
+            IntegrityReason::Aead,
+        );
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS + 3);
+    });
+    // every fault was counted, deduplicated or not
+    assert_eq!(alarm.faults(), INTEGRITY_ALARM_KEYS as u64 + 5);
 }
 
 // --- part 3b: ReadPolicyState (SEAM-03 0.17 §3.16 skeleton item (d); OD-MD-29, OD-MD-30) ----------------------------

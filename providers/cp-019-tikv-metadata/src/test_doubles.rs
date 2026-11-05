@@ -323,6 +323,11 @@ impl PolicyStateStore for MemPolicyStore {
 }
 
 impl SecretOpener for &LbAdapterFixture {
+    fn holds_ring(&self, scope: NamespaceScope) -> bool {
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) forwarded to the fixture's own ring, never a default
+        self.opener.holds_ring(scope)
+    }
+
     fn open(
         &self,
         scope: NamespaceScope,
