@@ -452,6 +452,28 @@ pub fn check_confined(
         let dev_ok = |o: &Owned| o.pkg.as_ref().is_some_and(|p| rule.allows_dev(p));
         for m in manifests {
             if m.pkg.is_none() && m.path == "Cargo.toml" {
+                // The root may pin a confined crate under its own name only. An alias key
+                // (`seal = { package = "<crate>", … }`) would let a member write `seal = { workspace = true }`, which
+                // no member-table name check sees (nv-stx's HIGH-1 on #664; the resolved check below also catches it).
+                let alias = toml::from_str::<toml::Value>(&m.text)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("workspace")?
+                            .get("dependencies")?
+                            .as_table()
+                            .map(|t| {
+                                t.iter().any(|(k, v)| {
+                                    k != krate
+                                        && v.get("package").and_then(|x| x.as_str()) == Some(krate)
+                                })
+                            })
+                    })
+                    .unwrap_or(false);
+                if alias {
+                    f.err(format!(
+                        "INV-WS-57: Cargo.toml pins `{krate}` under another key; a confined crate is pinned only under its own name; see dependency-policy.toml [first-party] confined"
+                    ));
+                }
                 continue;
             }
             let Ok(v) = toml::from_str::<toml::Value>(&m.text) else {
@@ -491,6 +513,50 @@ pub fn check_confined(
                     rule.normal().join(", ")
                 ));
             }
+        }
+    }
+}
+
+/// SEAM-01 0.69 INV-WS-57 on the resolved graph: every first-party edge to a confined crate, as `cargo metadata`
+/// resolves it (the package name, whatever key, rename or `workspace = true` the manifest used), comes from a package
+/// the rule allows for that edge kind. The manifest check above reads keys; this reads what cargo built (nv-stx's
+/// HIGH-1 on #664: a root alias key reached the seal from a provider with every check green).
+/// `edges` is (from package, to package, kind).
+pub fn check_confined_edges(
+    edges: &[(String, String, DepKind)],
+    confined: &BTreeMap<String, Confined>,
+    f: &mut Findings,
+) {
+    for (from, to, kind) in edges {
+        let Some(rule) = confined.get(to) else {
+            continue;
+        };
+        let ok = match kind {
+            DepKind::Dev => rule.allows_dev(from),
+            DepKind::Normal | DepKind::Build => rule.normal().iter().any(|n| n == from),
+        };
+        if !ok {
+            f.err(format!(
+                "INV-WS-57: {from} depends on `{to}` ({kind:?} edge, resolved by cargo metadata), which only {} may use; see dependency-policy.toml [first-party] confined",
+                rule.normal().join(", ")
+            ));
+        }
+    }
+}
+
+/// First-party packages that may have a build script (SEAM-01 §3.14: "among first-party crates only
+/// `nv-stx-nvidia-sys` has a `build.rs`"). A build script can emit `rustc-link-search` and so make an undeclared
+/// crate's rlib resolve (nv-stx's MED-1 on #664), so a new one needs SEAM-01 owner review and a row here.
+pub const FIRST_PARTY_BUILD_SCRIPTS: &[&str] = &["nv-stx-nvidia-sys"];
+
+/// SEAM-01 0.69 INV-WS-29: no first-party package outside [`FIRST_PARTY_BUILD_SCRIPTS`] has a build script.
+/// `pkgs` is (package, has a `custom-build` target in `cargo metadata`).
+pub fn check_first_party_build_scripts(pkgs: &[(String, bool)], f: &mut Findings) {
+    for (name, has) in pkgs {
+        if *has && !FIRST_PARTY_BUILD_SCRIPTS.contains(&name.as_str()) {
+            f.err(format!(
+                "INV-WS-29: first-party package {name} has a build script; only {FIRST_PARTY_BUILD_SCRIPTS:?} may (a build script can add link paths that bypass [first-party] confined)"
+            ));
         }
     }
 }
@@ -1078,6 +1144,29 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
         }
     }
     check_confined(&owned_manifests, &owned_sources, policy.confined(), &mut f);
+    let edges: Vec<(String, String, DepKind)> = ws
+        .pkgs
+        .values()
+        .flat_map(|p| {
+            p.deps
+                .iter()
+                .map(|d| (p.name.clone(), d.name.clone(), d.kind))
+        })
+        .collect();
+    check_confined_edges(&edges, policy.confined(), &mut f);
+    let build_scripts: Vec<(String, bool)> = ws
+        .pkgs
+        .values()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "custom-build")),
+            )
+        })
+        .collect();
+    check_first_party_build_scripts(&build_scripts, &mut f);
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
     check_banned_features(&manifests, policy.banned_features(), &mut f);
     check_banned_calls(&sources, policy.banned_calls(), &mut f);
@@ -1867,6 +1956,108 @@ mod tests {
                 "{path}: {f:?}"
             );
         }
+        // nv-stx's mutant B (HIGH-1 on #664): a root alias key, `seal = { package = "nv-stx-buffer-seal", … }`, and a
+        // provider's `seal = { workspace = true }`. DENY: the alias in the root manifest, and the resolved edges from
+        // the provider (normal) and from nv-stx-lb (dev) to the seal crate and the broker crate. PRESERVE: the
+        // holders' resolved edges.
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    None,
+                    "Cargo.toml",
+                    "[workspace.dependencies]\nseal = { package = \"nv-stx-buffer-seal\", path = \"crates/nv-stx-buffer-seal\", version = \"=0.1.0\" }\n",
+                ),
+                owned(
+                    Some("nv-stx-fabric-transport"),
+                    "providers/fabric-transport/Cargo.toml",
+                    "[dependencies]\nseal = { workspace = true }\n",
+                ),
+            ],
+            &[],
+            confined,
+            &mut f,
+        );
+        assert!(
+            f.has("Cargo.toml pins `nv-stx-buffer-seal` under another key"),
+            "{f:?}"
+        );
+        let edge = |from: &str, to: &str, kind| (from.to_owned(), to.to_owned(), kind);
+        let mut f = Findings::default();
+        check_confined_edges(
+            &[
+                edge("nv-stx-transport", "nv-stx-buffer-seal", DepKind::Normal),
+                edge(
+                    "nv-stx-kernel-buffers",
+                    "nv-stx-buffer-seal",
+                    DepKind::Normal,
+                ),
+                edge("nv-stx-kernel", "nv-stx-kernel-buffers", DepKind::Normal),
+                edge("nv-stx-kernel", "nv-stx-transport", DepKind::Dev),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        check_confined_edges(
+            &[
+                edge(
+                    "nv-stx-fabric-transport",
+                    "nv-stx-buffer-seal",
+                    DepKind::Normal,
+                ),
+                edge("nv-stx-lb", "nv-stx-buffer-seal", DepKind::Dev),
+                edge("nv-stx-storage", "nv-stx-kernel-buffers", DepKind::Build),
+            ],
+            confined,
+            &mut f,
+        );
+        for (from, to) in [
+            ("nv-stx-fabric-transport", "nv-stx-buffer-seal"),
+            ("nv-stx-lb", "nv-stx-buffer-seal"),
+            ("nv-stx-storage", "nv-stx-kernel-buffers"),
+        ] {
+            assert!(f.has(&format!("{from} depends on `{to}`")), "{from}: {f:?}");
+        }
+    }
+
+    /// INV-WS-29 (SEAM-01 0.69; nv-stx's MED-1 on #664, mutant C): a first-party build script could print
+    /// `cargo:rustc-link-search` to the seal's rlib. DENY: a provider with a build script. PRESERVE: nv-stx-nvidia-sys,
+    /// the one allowed, and a provider without one. The real workspace passes (check-deps).
+    #[test]
+    fn ct_ws_66_only_listed_first_party_packages_have_build_scripts() {
+        let mut f = Findings::default();
+        check_first_party_build_scripts(
+            &[
+                ("nv-stx-nvidia-sys".to_owned(), true),
+                ("nv-stx-fabric-transport".to_owned(), false),
+            ],
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        check_first_party_build_scripts(&[("nv-stx-fabric-transport".to_owned(), true)], &mut f);
+        assert!(
+            f.has("first-party package nv-stx-fabric-transport has a build script"),
+            "{f:?}"
+        );
+        let ws = Workspace::load(&crate::root()).expect("workspace metadata loads (harness)");
+        let with: Vec<&str> = ws
+            .pkgs
+            .values()
+            .filter(|p| {
+                p.targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "custom-build"))
+            })
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            with,
+            ["nv-stx-nvidia-sys"],
+            "the real workspace's build scripts"
+        );
     }
 
     /// CT-WS-28 (SEAM-01 0.41 §3.14, XO ruling of 3 November 2026): `toml` is `[library]`, so a product crate (the
