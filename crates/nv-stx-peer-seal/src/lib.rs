@@ -65,7 +65,10 @@
 /// rustc enforces that while nv-stx-net is the only dependent; once the confinement row admits another package for
 /// the [`PeerCred`] type, `check-layers` CT-WS-72 refuses the name `NetSeal` there. Limit: `unsafe` code could still
 /// forge one (`transmute`, `zeroed`); `unsafe` is confined by SEAM-01's unsafe allowlist, and no allowlisted module
-/// names it.
+/// names it. The seal is zero-sized, so SEAM-01 0.69's "Buffer seal and `unsafe`" route applies too: a generic `pub`
+/// item in an allowlisted module that returns a `T` out of nothing would let a package with an edge here produce one
+/// by inference without naming it. That rule holds it: no allowlisted module exports such an item, and every new
+/// allowlisted module gets SEAM-01 owner review.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct NetSeal(());
