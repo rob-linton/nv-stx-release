@@ -83,3 +83,18 @@ pub(crate) fn plan(base: &[Frame], owners: &[&dyn FoldOwner]) -> Result<FoldPlan
     let _ = (base, owners);
     Ok(FoldPlan::default())
 }
+
+/// The store-side post-condition (MED-1 (d)), independent of the plan's own grouping: only claimed eligible types are
+/// dropped (never `0x0100`, `0x8001`, `0x8002` or an unclaimed type), and the max-seq frame of every `(record_type,
+/// key)` group, recomputed here from the owners' keys, is kept.
+///
+/// # Errors
+/// [`FoldRefusal`] naming the first violation.
+pub(crate) fn postcondition(
+    base: &[Frame],
+    owners: &[&dyn FoldOwner],
+    dropped: &BTreeSet<(u64, u16)>,
+) -> Result<(), FoldRefusal> {
+    let _ = (base, owners, dropped);
+    Ok(())
+}

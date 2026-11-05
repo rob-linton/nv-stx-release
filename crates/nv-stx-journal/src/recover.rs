@@ -368,7 +368,12 @@ mod tests {
         let r = scan_snapshot(&seg(&good), 12).unwrap();
         assert_eq!(
             r.kept,
-            vec![good[1].clone(), good[2].clone(), good[3].clone(), good[6].clone()]
+            vec![
+                good[1].clone(),
+                good[2].clone(),
+                good[3].clone(),
+                good[6].clone()
+            ]
         );
         assert_eq!(r.tombstones.len(), 2);
         assert_eq!(r.tombstones[0].family, 0x8013);
@@ -410,9 +415,24 @@ mod tests {
             3,
             SnapshotRule::Header,
         );
-        deny("seq out of order", with(3, &|x| x.seq = 4), 3, SnapshotRule::Order);
-        deny("seq above S", with(6, &|x| x.seq = 13), 6, SnapshotRule::Range);
-        deny("header at another seq", with(0, &|x| x.seq = 11), 0, SnapshotRule::Header);
+        deny(
+            "seq out of order",
+            with(3, &|x| x.seq = 4),
+            3,
+            SnapshotRule::Order,
+        );
+        deny(
+            "seq above S",
+            with(6, &|x| x.seq = 13),
+            6,
+            SnapshotRule::Range,
+        );
+        deny(
+            "header at another seq",
+            with(0, &|x| x.seq = 11),
+            0,
+            SnapshotRule::Header,
+        );
         deny(
             "header without bit0",
             with(0, &|x| x.flags = 0),

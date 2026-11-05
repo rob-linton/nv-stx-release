@@ -1737,4 +1737,390 @@ mod tests {
             PHC
         );
     }
+
+    // ---- CT-DEP-86: the 0x8023 kind-4 and 0x8060 fold owner (SEAM-19 0.44; plan §8.10.2, §8.12 M2, §8.18) ----
+
+    /// Every file of the journal directory and its `audit/` directory, the lock aside.
+    fn dir_files(d: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut v = Vec::new();
+        for dir in [d.to_path_buf(), crate::journal::store::audit_dir_of(d)] {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd {
+                let p = e.unwrap().path();
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                if n != "journal.lock" {
+                    v.push((p.to_string_lossy().into_owned(), fs::read(&p).unwrap()));
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+    /// The state frames (type, seq, payload) of the journal, headers and audit aside.
+    fn state(j: &SharedStore) -> Vec<(u16, u64, Vec<u8>)> {
+        j.lock()
+            .unwrap()
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == CLAIM_RECORD_TYPE || f.record_type == ACCOUNT_RECORD_TYPE)
+            .map(|f| (f.record_type, f.seq, f.payload.clone()))
+            .collect()
+    }
+    /// Compacts under [`BootstrapFold`]; on a refusal asserts `Invalid`, both directories unchanged and the journal
+    /// writable.
+    fn compact_or_refused(d: &Path, j: &SharedStore, refused: bool, what: &str) {
+        let before = dir_files(d);
+        let r = j.lock().unwrap().compact(&[&BootstrapFold]);
+        if refused {
+            assert!(matches!(r, Err(PersistError::Invalid)), "{what}: {r:?}");
+            assert_eq!(dir_files(d), before, "{what}: nothing written");
+            assert!(j.lock().unwrap().read_only().is_none(), "{what}: writable");
+        } else {
+            assert!(matches!(r, Ok(Some(_))), "{what}: {r:?}");
+        }
+    }
+    /// A `0x8023` envelope of `kind` whose body is `{1: claim_id}` (kinds other than 4: any item, not interpreted).
+    fn other_kind(kind: u8, claim: EnrollmentClaimId) -> Rec {
+        let mut p = vec![0xA2, 0x01, kind, 0x02, 0xA1, 0x01, 0x50];
+        p.extend_from_slice(claim.as_bytes());
+        assert!(
+            matches!(
+                codec::decode_claim_record(&p, PAYLOAD_VERSION),
+                Ok(ClaimRecord::Other(_))
+            ),
+            "harness: kind {kind} decodes as another kind"
+        );
+        (CLAIM_RECORD_TYPE, PAYLOAD_VERSION, p)
+    }
+    fn renewed(c: &ActivationClaim) -> ActivationClaim {
+        ActivationClaim {
+            rev: c.rev + 1,
+            ..c.clone()
+        }
+    }
+
+    /// V1 (CT-DEP-86): a history whose last frame lowers a monotone field is refused by `check`, both directories
+    /// unchanged: kind-4 Consumed → Open; a kind-4 `rev` not increasing; an `0x8060` generation decrease; `0x8060`
+    /// Revoked → Active (L3).
+    #[test]
+    fn ct_dep_86_a_fold_never_lowers_a_monotone_field() {
+        let c = open_claim(1);
+        let done = consumed(&renewed(&c), principal(1));
+        let admin_at = |g: u64, s: CredentialState| {
+            account("admin1", record(1, 1, realm(), g, s), &[NODE_ADMIN_ROLE])
+        };
+        let cases: Vec<(&str, Vec<Vec<Rec>>)> = vec![
+            (
+                "consumed then open",
+                vec![
+                    vec![claim_rec(c.clone(), realm())],
+                    vec![claim_rec(done.clone(), realm())],
+                    vec![claim_rec(
+                        ActivationClaim {
+                            rev: done.rev + 1,
+                            ..c.clone()
+                        },
+                        realm(),
+                    )],
+                ],
+            ),
+            (
+                "rev not increasing",
+                vec![
+                    vec![claim_rec(renewed(&renewed(&c)), realm())],
+                    vec![claim_rec(renewed(&c), realm())],
+                ],
+            ),
+            (
+                "generation decreased",
+                vec![
+                    vec![account_rec(&admin_at(2, CredentialState::Active))],
+                    vec![account_rec(&admin_at(1, CredentialState::Active))],
+                ],
+            ),
+            (
+                "revoked then active",
+                vec![
+                    vec![account_rec(&admin_at(1, CredentialState::Revoked))],
+                    vec![account_rec(&admin_at(2, CredentialState::Active))],
+                ],
+            ),
+        ];
+        for (what, batches) in cases {
+            let (d, j) = journal_of(what, &batches);
+            compact_or_refused(&d.0, &j, true, what);
+        }
+    }
+
+    /// V3 (CT-DEP-86). DENY: after the fold, the consumed claim is still there: a new claim is refused after a reopen.
+    /// PRESERVE: open → renew → consumed folds to the consumed frame, the administrator's account kept.
+    #[test]
+    fn ct_dep_86_a_consumed_claim_never_folds_to_absence() {
+        let c = open_claim(1);
+        let r = renewed(&c);
+        let done = consumed(&r, principal(1));
+        let adm = account(
+            "admin1",
+            record(1, 1, realm(), 1, CredentialState::Active),
+            &[NODE_ADMIN_ROLE],
+        );
+        let (d, j) = journal_of(
+            "v3",
+            &[
+                vec![claim_rec(c, realm())],
+                vec![claim_rec(r, realm())],
+                vec![claim_rec(done.clone(), realm()), account_rec(&adm)],
+            ],
+        );
+        let pre = state(&j);
+        compact_or_refused(&d.0, &j, false, "v3");
+        assert_eq!(
+            state(&j),
+            pre[2..].to_vec(),
+            "the consumed frame and the account"
+        );
+        drop(j);
+        let j = open_store(&d.0);
+        let mut h = handle(&j);
+        assert_eq!(h.claim().unwrap().map(|x| x.state), Some(done.state));
+        assert_eq!(h.put_claim(open_claim(2), None), Ok(false));
+        assert_eq!(h.put_claim(open_claim(2), Some(done.rev)), Ok(false));
+    }
+
+    /// V5 (CT-DEP-86, HIGH-1, M2, LOW-5, G6). PRESERVE: generation 1 → 2 folds to generation 2 alone, and after a reopen a
+    /// generation-1 verification is stale; an equal-generation pair (today's non-monotone rehash shape) is kept whole
+    /// and the compaction succeeds. DENY: a history whose fold would hide a decrease (2, 1, 3) is refused.
+    #[test]
+    fn ct_dep_86_0x8060_folds_only_below_the_kept_generation() {
+        let at = |g: u64| {
+            account(
+                "admin1",
+                record(1, 1, realm(), g, CredentialState::Active),
+                &[NODE_ADMIN_ROLE],
+            )
+        };
+        let (d, j) = journal_of(
+            "v5",
+            &[vec![account_rec(&at(1))], vec![account_rec(&at(2))]],
+        );
+        let pre = state(&j);
+        compact_or_refused(&d.0, &j, false, "1 -> 2");
+        assert_eq!(state(&j), pre[1..].to_vec());
+        drop(j);
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        assert_eq!(
+            h.record_verified(credential(1), generation(1), None),
+            Ok(Recorded::Stale)
+        );
+        assert_eq!(
+            h.record_verified(credential(1), generation(2), None),
+            Ok(Recorded::Current)
+        );
+        let (d, j) = journal_of(
+            "v5-eq",
+            &[vec![account_rec(&at(1))], vec![account_rec(&at(1))]],
+        );
+        let pre = state(&j);
+        compact_or_refused(&d.0, &j, false, "equal generations");
+        assert_eq!(state(&j), pre, "both equal-generation frames kept");
+        let (d, j) = journal_of(
+            "v5-hide",
+            &[
+                vec![account_rec(&at(2))],
+                vec![account_rec(&at(1))],
+                vec![account_rec(&at(3))],
+            ],
+        );
+        compact_or_refused(&d.0, &j, true, "a hidden decrease");
+    }
+
+    /// V7 and V7b (CT-DEP-86; SEAM-23 consent conditions 1 and 2, mutants K1-K4). PRESERVE: kind 4 ×3 beside two
+    /// console-pairing frames, one with the kind-4 claim's own `claim_id`: kind 4 folds to its last frame and both
+    /// console frames stay verbatim. DENY: a frame whose kind or kind-4 `claim_id` does not decode refuses the
+    /// compaction, both directories unchanged.
+    #[test]
+    fn ct_dep_86_a_mixed_kind_claim_type_keeps_other_kinds() {
+        let c = open_claim(1);
+        let r = renewed(&c);
+        let done = consumed(&r, principal(1));
+        let (d, j) = journal_of(
+            "v7",
+            &[
+                vec![claim_rec(c, realm())],
+                vec![other_kind(1, claim_id(1))],
+                vec![claim_rec(r, realm())],
+                vec![other_kind(1, claim_id(7))],
+                vec![claim_rec(done, realm())],
+            ],
+        );
+        let pre = state(&j);
+        compact_or_refused(&d.0, &j, false, "v7");
+        assert_eq!(
+            state(&j),
+            vec![pre[1].clone(), pre[3].clone(), pre[4].clone()]
+        );
+        // V7b
+        let bad_kind: Rec = (
+            CLAIM_RECORD_TYPE,
+            PAYLOAD_VERSION,
+            vec![0xA2, 0x01, 0x09, 0x02, 0xA0],
+        );
+        let mut short_id = claim_rec(open_claim(2), realm());
+        let at = short_id
+            .2
+            .windows(2)
+            .position(|w| w == [0x01, 0x50])
+            .unwrap();
+        short_id.2[at + 1] = 0x4F; // claim_id as a 15-byte bstr: the payload no longer decodes
+        short_id.2.remove(at + 2);
+        for (what, rec) in [
+            ("an undecodable kind", bad_kind),
+            ("an undecodable claim_id", short_id),
+        ] {
+            let (d, j) = journal_of(what, &[vec![claim_rec(open_claim(1), realm())], vec![rec]]);
+            compact_or_refused(&d.0, &j, true, what);
+        }
+    }
+
+    /// V11 (M3): an owner keying every `0x8060` frame alike over two credentials (and dropping freely) is refused by
+    /// the bootstrap fold's `check`, nothing written; the real owner keeps one frame per credential.
+    #[test]
+    fn ct_dep_86_one_key_over_two_credentials_is_refused() {
+        struct OneKey;
+        impl FoldOwner for OneKey {
+            fn record_types(&self) -> &'static [u16] {
+                &[ACCOUNT_RECORD_TYPE]
+            }
+            fn key(&self, _: &Frame) -> Result<Option<FoldKey>, FoldError> {
+                Ok(Some(FoldKey(vec![0])))
+            }
+            fn may_drop(&self, _: &Frame, _: &Frame) -> Result<bool, FoldError> {
+                Ok(true)
+            }
+            fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
+                BootstrapFold.check(full, folded)
+            }
+        }
+        let a1 = account(
+            "admin1",
+            record(1, 1, realm(), 1, CredentialState::Active),
+            &[NODE_ADMIN_ROLE],
+        );
+        let a2 = account(
+            "op2",
+            record(2, 2, realm(), 1, CredentialState::Active),
+            &[],
+        );
+        let (d, j) = journal_of("v11", &[vec![account_rec(&a1)], vec![account_rec(&a2)]]);
+        let pre = state(&j);
+        let before = dir_files(&d.0);
+        let r = j.lock().unwrap().compact(&[&OneKey]);
+        assert!(matches!(r, Err(PersistError::Invalid)), "{r:?}");
+        assert_eq!(dir_files(&d.0), before);
+        compact_or_refused(&d.0, &j, false, "the real owner");
+        assert_eq!(state(&j), pre);
+    }
+
+    /// The bootstrap store wrapped so that a rehash's record waits at a barrier: two logins racing on the old verifier
+    /// both reach their record before either writes (deterministic, never timing-based; §8.14 N4).
+    struct Gate {
+        inner: JournalBootstrapStore,
+        barrier: Arc<std::sync::Barrier>,
+    }
+    impl LocalCredentialStore for Gate {
+        fn store_scope(&self) -> AuthorityScope {
+            self.inner.store_scope()
+        }
+        fn lookup(
+            &self,
+            realm: RealmId,
+            login: &LoginName,
+        ) -> Result<Option<LocalCredentialRecord>, StoreError> {
+            self.inner.lookup(realm, login)
+        }
+        fn record_verified(
+            &self,
+            credential: CredentialId,
+            generation: CredentialGeneration,
+            rehash: Option<PhcString>,
+        ) -> Result<Recorded, StoreError> {
+            if rehash.is_some() {
+                self.barrier.wait();
+            }
+            self.inner.record_verified(credential, generation, rehash)
+        }
+    }
+
+    /// U9 (§8.12 M2, §8.14 N4; SEAM-14 §3.4 rehash rule). After a policy raise, two successive logins write exactly one
+    /// `0x8060` frame; two logins racing on the old verifier write at most HASH_PERMITS (2) and a third login writes
+    /// none: the equal-generation frames the fold keeps are bounded per (generation, policy change).
+    #[test]
+    fn ct_dep_86_equal_generation_frames_are_bounded_per_policy_change() {
+        let raised = PasswordPolicy::new(19_456, 3, 1).unwrap();
+        let accounts = |j: &SharedStore| {
+            j.lock()
+                .unwrap()
+                .frames()
+                .iter()
+                .filter(|f| f.record_type == ACCOUNT_RECORD_TYPE)
+                .count()
+        };
+        // sequential
+        let d = tmp("u9-seq");
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        create_and_consume(&h);
+        let n = accounts(&j);
+        let auth = LocalAccountAuthenticator::new(h, raised.clone()).unwrap();
+        for _ in 0..2 {
+            auth.verify(realm(), &name("admin1"), &SecretBytes::submitted(PW))
+                .unwrap();
+        }
+        assert_eq!(
+            accounts(&j),
+            n + 1,
+            "two successive logins after a raise write one frame"
+        );
+        // racing
+        let d = tmp("u9-race");
+        let j = open_store(&d.0);
+        let h = handle(&j);
+        create_and_consume(&h);
+        let n = accounts(&j);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let auth = Arc::new(
+            LocalAccountAuthenticator::new(
+                Gate {
+                    inner: h.clone(),
+                    barrier,
+                },
+                raised.clone(),
+            )
+            .unwrap(),
+        );
+        std::thread::scope(|sc| {
+            for _ in 0..2 {
+                let auth = auth.clone();
+                sc.spawn(move || {
+                    auth.verify(realm(), &name("admin1"), &SecretBytes::submitted(PW))
+                        .unwrap();
+                });
+            }
+        });
+        let raced = accounts(&j) - n;
+        assert!(
+            (1..=nv_stx_auth::local::HASH_PERMITS).contains(&raced),
+            "raced {raced}"
+        );
+        assert_eq!(raced, 2, "harness: the barrier made both logins rehash");
+        let plain = LocalAccountAuthenticator::new(h, raised).unwrap();
+        plain
+            .verify(realm(), &name("admin1"), &SecretBytes::submitted(PW))
+            .unwrap();
+        assert_eq!(accounts(&j) - n, raced, "a third login writes none");
+        // the fold keeps the equal-generation frames, and the compaction succeeds
+        compact_or_refused(&d.0, &j, false, "u9");
+        assert_eq!(accounts(&j), n + raced);
+    }
 }

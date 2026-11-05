@@ -586,7 +586,10 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 /// The `audit/` directory of a journal opened by [`Store::open`]: `<dir>.audit` beside it (a harness convention, D10;
 /// the agent's layout is [`Store::open_agent`]'s).
 pub(crate) fn audit_dir_of(dir: &Path) -> PathBuf {
-    let mut name = dir.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+    let mut name = dir
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
     name.push(".audit");
     dir.with_file_name(name)
 }
@@ -1354,6 +1357,11 @@ impl Store {
         self.syncs
     }
 }
+
+// SEAM-19 0.44 (t3c-2): CT-DEP-10 (compaction) and CT-DEP-86 (folding) store tests
+#[cfg(test)]
+#[path = "compaction_tests.rs"]
+mod compaction_tests;
 
 #[cfg(test)]
 #[allow(
@@ -2242,7 +2250,7 @@ mod tests {
     /// bytes: the stream scope's node set to `node` and the stream kind to `kind`. The stream field is found as the
     /// one occurrence of `22 18 0a 14 08 02 12 10 <VNODE> 10 04` (field 4; scope kind Node with its 16-byte node_id;
     /// stream_kind J1); lengths are unchanged, and the result is decoded by the codec, never encoded.
-    fn restream(name: &str, node: [u8; 16], kind: StreamKind) -> DecodedAuditEvent {
+    pub(super) fn restream(name: &str, node: [u8; 16], kind: StreamKind) -> DecodedAuditEvent {
         let mut b = vector(name).0;
         let mut pat = vec![0x22, 0x18, 0x0a, 0x14, 0x08, 0x02, 0x12, 0x10];
         pat.extend_from_slice(&VNODE);
@@ -2751,7 +2759,7 @@ mod tests {
     /// `06 08 02 10 03 18 02` (length 6; from_tier 2, to_tier 3, reserve 2) patched to `from`, `to` and `reserve`
     /// (one occurrence asserted). The codec decodes the result, and the harness checks that it reads back the patched
     /// values.
-    fn tier_event(
+    pub(super) fn tier_event(
         node: [u8; 16],
         from: ReserveTier,
         to: ReserveTier,
@@ -3583,7 +3591,7 @@ mod tests {
     /// vectors file (`schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt`, reference `audit_ref.py`) that
     /// decodes and has a registered kind other than the door's (`tel.audit.reserve_tier_changed` is door-only, Q-C4
     /// (a)).
-    fn j1_mutation_events() -> Vec<(String, Vec<u8>)> {
+    pub(super) fn j1_mutation_events() -> Vec<(String, Vec<u8>)> {
         let path = format!(
             "{}/../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt",
             env!("CARGO_MANIFEST_DIR")
@@ -3615,7 +3623,7 @@ mod tests {
     /// `identity_floors_ref.py`), and the `0x8023` kind-4 claims and `0x8060` accounts
     /// (`crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt`, its `accept` lines, reference
     /// `auz_host_journal_ref.py`), the records `identity_floors.rs` and `bootstrap_store.rs` write.
-    fn state_records() -> Vec<(String, u16, Vec<u8>)> {
+    pub(super) fn state_records() -> Vec<(String, u16, Vec<u8>)> {
         let root = format!("{}/../..", env!("CARGO_MANIFEST_DIR"));
         let floors = fs::read_to_string(format!(
             "{root}/crates/nv-stx-identity/tests/vectors/identity-floors-v1.txt"

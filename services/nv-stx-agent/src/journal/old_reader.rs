@@ -102,7 +102,9 @@ pub(crate) fn assert_old_safe(dir: &Path, pre: &[Frame], what: &str) -> Old {
                 "{what}: the 0.43 reader opens writable with other frames than the uncompacted chain"
             );
         }
-        Old::Fresh => panic!("{what}: the 0.43 reader would open an empty journal (a silent reset)"),
+        Old::Fresh => {
+            panic!("{what}: the 0.43 reader would open an empty journal (a silent reset)")
+        }
     }
     old
 }
@@ -115,7 +117,13 @@ pub(crate) fn old_decodes(bytes: &[u8]) -> bool {
 /// SHA-1 (FIPS 180-4), for git blob ids only (a pin of test fixtures, never a security use).
 #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let mut msg = data.to_vec();
     let bits = (data.len() as u64).wrapping_mul(8);
     msg.push(0x80);
@@ -203,12 +211,17 @@ mod tests {
     #[test]
     fn the_0_43_oracle_is_byte_exact_at_12bfd9671() {
         let hex = |d: [u8; 20]| d.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        assert_eq!(hex(sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(
-            hex(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            hex(sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
-        assert_eq!(blob_id(b""), "e69de29bb2d1d6436b8bd5d3cfc4cba3d6b3a1fd");
+        assert_eq!(blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
         for (name, bytes, pin) in PINS {
             assert_eq!(blob_id(bytes), pin, "{name} is not 12bfd9671's");
         }
