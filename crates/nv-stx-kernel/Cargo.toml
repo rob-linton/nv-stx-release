@@ -13,8 +13,8 @@ keys = []
 # re-exported. Its only first-party dependent is this crate (SEAM-01 §3.5, 0.69; dependency-policy.toml
 # [first-party.confined]), so lb, storage and object-io reach the broker only through this feature (INV-WS-09)
 buffers = ["dep:nv-stx-kernel-buffers"]
-# the lb kernel's capability issuer (`authority::capability::issue`, SEAM-14 §3.15 "Issuer", INV-AUZ-68): the only edge
-# that enables `nv-stx-auth/mint` in a product build (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40), and only for
+# the token issuer and decision acceptance (accept_decision): `authority::capability::issue` (SEAM-14 §3.15 "Issuer",
+# INV-AUZ-68) and `authority::accept_decision` (SEAM-14 §3.11; SEAM-01 0.78). It carries the only edge that enables `nv-stx-auth/mint` in a product build (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40), and only for
 # the packages `[kernel-features]` grants it (INV-WS-09; nv-stx-lb, SEAM-01 §3.5). The kms, agent and verifier builds
 # never link the minting half of nv-stx-auth (least privilege; SEAM-14 INV-AUZ-34 is the reason)
 capabilities = ["dep:nv-stx-auth", "nv-stx-auth/mint"]
@@ -32,8 +32,10 @@ nv-stx-errors = { workspace = true }
 nv-stx-kernel-buffers = { workspace = true, optional = true }
 # feature `capabilities`: the token minter `nv_stx_auth::capability::mint` (L3 -> L2, downward) and decision acceptance
 nv-stx-auth = { workspace = true, optional = true }
-# one `tracing::warn!` per refused issuance, naming the rule (SEAM-14 §3.15 "Issuer"), and (P5-3d-3a) the K-AUTH bind's
-# warning when a principal's kind or home is not served, which is ungated, so `tracing` ([library]) is a normal edge
+# one `tracing::warn!` per refused issuance, naming the rule (SEAM-14 §3.15 "Issuer"), and (P5-3d-3a, SEAM-01 0.78) the
+# K-AUTH `S3AuthorityInput::bind` `tracing::warn!` when a principal's kind or tenant home is not served (the SEAM-14
+# owner's condition: an unserved fact is logged, never defaulted). `bind` is not behind `capabilities`, so `tracing`
+# ([library]) is a normal edge
 tracing = { workspace = true }
 
 [dev-dependencies]
