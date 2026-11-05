@@ -2197,8 +2197,9 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
      increases per worker instance (SEAM-08 §3.5), and that a duplicate `Dispatch` (the same `request_id` and
      `route_attempt`) attaches to the existing execution (§3.9's `Dispatch` row and §3.19's dedupe, CT-RPC-16). The
      draw is the SEAM-08 owner ruling of 6 November 2026, owed to SEAM-08's next version:
-     1. The SEAM-08 §3.8 checks (this table's steps 1-7) run in full first. A `Dispatch` that fails any of them
-        creates no execution, draws no generation, touches no dedupe entry and returns no `Accepted`.
+     1. The SEAM-08 §3.8 dispatch checks 1-7 run in full first (its checks 2-5 carry this seam's steps 1-7; its
+        check 8 runs at publication). A `Dispatch` that fails any of them creates no execution, draws no generation,
+        touches no dedupe entry and returns no `Accepted`.
      2. The §3.9 dedupe on (`request_id`, `route_attempt`) runs against the verified request only. A duplicate
         attaches to the existing execution and its existing `ExecutionRef`, draws nothing, and the `StagePass` its own
         head verify yielded is dropped, never taken or bound. A duplicate whose token fails `verify` is refused and
