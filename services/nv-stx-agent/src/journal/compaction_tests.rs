@@ -1068,6 +1068,44 @@ fn ct_dep_10_compaction_order_and_recovery() {
         "(4b) the unproven orphan is kept"
     );
     assert!(snapshot_seqs(&d).is_empty(), "(4b) nothing else written");
+    drop(s);
+    // (5) ENOSPC writing the snapshot temp file: before the rename, so writable (L6); no snapshot or temp file is left,
+    // the renamed audit- is an orphan the next open proves and unlinks
+    let (d, pre) = fresh("w4-snapwrite");
+    let mut s = open(&d);
+    failpoint::inject(Some(Fault::SnapshotWrite));
+    let e = s.compact(&[&LAST]);
+    failpoint::inject(None);
+    assert!(matches!(e, Err(PersistError::Io(_))), "{e:?}");
+    assert_eq!(s.read_only(), None, "(5) writable (L6)");
+    assert!(snapshot_seqs(&d).is_empty());
+    assert!(
+        files(&d).iter().all(|(n, _)| !n.ends_with(".tmp")),
+        "(5) no temp file left"
+    );
+    assert_eq!(audit_seqs(&d).len(), 1, "(5) the orphan stays");
+    drop(s);
+    let s = open(&d);
+    assert_eq!((s.read_only(), s.open_rule()), (None, Rule::Zero));
+    assert!(audit_seqs(&d).is_empty());
+    assert_eq!(s.frames(), pre.as_slice());
+    drop(s);
+    // (6) LOW-7: the snapshot read-back (step 5) differs: after the rename, so read-only until reopen, nothing past
+    // step 5 written (no marker, every log- kept); the reopen rolls forward (rule 2) from the durable snapshot
+    let (d, pre) = fresh("w4-snapreadback");
+    let logs = log_seqs(&d);
+    let mut s = open(&d);
+    failpoint::inject(Some(Fault::SnapshotReadBack));
+    let e = s.compact(&[&LAST]);
+    failpoint::inject(None);
+    assert!(matches!(e, Err(PersistError::Io(_))), "{e:?}");
+    assert_eq!(s.read_only(), Some(&ReadOnlyReason::AfterIoError));
+    assert_eq!(log_seqs(&d), logs, "(6) no marker, no unlink");
+    drop(s);
+    let s = open(&d);
+    assert_eq!((s.read_only(), s.open_rule()), (None, Rule::Two));
+    assert_eq!(values(s.frames()), values(&pre));
+    assert_eq!(audit_of(&s), audit_in(&pre));
 }
 
 /// W5 (F3) and W5b (M7, M2). DENY: a kept frame removed from the snapshot, and a run shortened with the marker's sum
