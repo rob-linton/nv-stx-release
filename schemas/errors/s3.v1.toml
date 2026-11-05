@@ -483,3 +483,16 @@ message        = "An x-nv-stx header is present but not signed."
 status         = "active"
 since          = "0.2"
 source         = "[PROPOSED] SEAM-07 §3.23 ordinal 35 (0.2; ruled by the SEAM-20 owner, 2 November 2026): an x-nv-stx-* header absent from SignedHeaders, refused at Authorization parse time before any credential or key lookup (INV-S3-25); the writer-lock token half is [ARCH] (MVP §7 L564)"
+
+[[code]]
+name           = "S3_CHUNK_FRAMING_INVALID"
+ordinal        = 36
+kind           = "payload_invalid"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.chunk_framing_invalid"
+message        = "The aws-chunked body framing is malformed."
+status         = "active"
+since          = "0.6"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 36 (C2; reviewed by the SEAM-07 and SEAM-20 owner, 5 November 2026): malformed aws-chunked framing (a header line too long, a bad size, a bad extension, a chunk signature that is not 64 lowercase hex, a missing CRLF, bytes after the final chunk, a chunk overrunning the declared decoded length); no s3 override, the payload_invalid default InvalidRequest 400 applies (SEAM-20 §3.20)"

@@ -15,9 +15,9 @@
 //!
 //! nv-stx-storage's readiness bridge (`src/engines.rs`, D9 EXEC E2a) maps this board onto SEAM-19's `DataReady`
 //! (`nv_stx_config::readiness`, §3.11): `NoLiveWorker` (or a source that is gone) is `EngineStageNoWorker`,
-//! `RespawnCapReached` is `EngineStageCapped`. Storage hosts the engines from slice E2b. A write path's ack reader
-//! already watches this board (`write::AckReader`, M2), so a dead path is reported to its caller rather than waited
-//! on.
+//! `RespawnCapReached` is `EngineStageCapped`. Since slice E2b storage hosts the GET engine (E5 the write path). A
+//! write path's ack reader already watches this board (`write::AckReader`, M2), so a dead path is reported to its
+//! caller rather than waited on.
 //!
 //! The board is allocated once, when the path starts; an update is a few atomics and one watch write, and allocates
 //! nothing.

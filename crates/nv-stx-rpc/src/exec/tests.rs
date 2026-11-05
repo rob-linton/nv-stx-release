@@ -692,15 +692,25 @@ fn permit() -> FinalValidationPermit {
     }
 }
 
+/// The session peer, the issuer of `permit()`.
+fn peer() -> InstanceRef {
+    InstanceRef {
+        instance_id: vec![0x12; 16],
+        generation: 1,
+    }
+}
+
 #[test]
 fn permit_binding_both_halves() {
     let s = scope();
     let x = exec_ref();
+    let i = peer();
     let cx = PermitContext {
         scope: &s,
         exec: &x,
         commit_id: &COMMIT,
         total_len: 5,
+        issuer: &i,
     };
     assert!(validate_permit_binding(&permit(), &cx).is_ok());
     type M = fn(&mut FinalValidationPermit);
@@ -721,6 +731,8 @@ fn permit_binding_both_halves() {
         ("non-ascii algorithm", |p| p.checksums[0].algorithm = vec![0xC3, 0xA9], "Length", RpcStatus::ProtocolViolation),
         ("unknown validated bit", |p| p.validated = 0x20, "BadCode", RpcStatus::ProtocolViolation),
         ("no issuer", |p| p.issuer = None, "Missing", RpcStatus::ProtocolViolation),
+        ("foreign issuer", |p| p.issuer.as_mut().expect("i").instance_id = vec![0x13; 16], "PermitBinding", RpcStatus::PermitMismatch),
+        ("issuer generation + 1", |p| p.issuer.as_mut().expect("i").generation += 1, "PermitBinding", RpcStatus::PermitMismatch),
         ("no auth", |p| p.auth = None, "Missing", RpcStatus::ProtocolViolation),
         ("empty auth", |p| p.auth.as_mut().expect("a").value.clear(), "Length", RpcStatus::ProtocolViolation),
     ];
@@ -738,11 +750,13 @@ fn only_the_registered_auth_algorithm_is_accepted() {
     use crate::permit::{PermitKey, sign_permit};
     let s = scope();
     let x = exec_ref();
+    let i = peer();
     let cx = PermitContext {
         scope: &s,
         exec: &x,
         commit_id: &COMMIT,
         total_len: 5,
+        issuer: &i,
     };
     let key = PermitKey::new(
         [0x6B; 16],

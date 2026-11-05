@@ -103,8 +103,23 @@ fn cancel(reason: u32) -> Cancel {
     }
 }
 
+/// The session peer, the issuer of `permit()`.
+fn peer() -> InstanceRef {
+    InstanceRef {
+        instance_id: vec![0x12; 16],
+        generation: 1,
+    }
+}
+
 fn worker() -> WorkerPut {
-    WorkerPut::new(scope(), exec_ref(), COMMIT.to_vec(), Timeouts::default(), 0)
+    WorkerPut::new(
+        scope(),
+        exec_ref(),
+        COMMIT.to_vec(),
+        peer(),
+        Timeouts::default(),
+        0,
+    )
 }
 
 fn body_received() -> WorkerPut {
@@ -218,6 +233,52 @@ fn every_permit_failure_abandons_and_never_publishes() {
     );
 }
 
+/// Rule (SEAM-08 §3.28, 0.12): the permit's issuer must be the session peer this `WorkerPut` was built with. A permit
+/// signed under the session key but issued by another instance abandons the stream (15); the peer's own permit matches.
+#[test]
+fn the_permit_issuer_is_the_session_peer() {
+    // PRESERVE: the peer's permit
+    let mut w = body_received();
+    let _ = matched(&mut w);
+    // DENY: the same permit to a worker whose session peer is another instance, or the peer at another generation
+    for (what, other) in [
+        (
+            "foreign peer",
+            InstanceRef {
+                instance_id: vec![0x13; 16],
+                generation: 1,
+            },
+        ),
+        (
+            "peer generation + 1",
+            InstanceRef {
+                instance_id: vec![0x12; 16],
+                generation: 2,
+            },
+        ),
+    ] {
+        let mut w = WorkerPut::new(
+            scope(),
+            exec_ref(),
+            COMMIT.to_vec(),
+            other,
+            Timeouts::default(),
+            0,
+        );
+        w.on_window(&posted(0, 10), 1);
+        w.on_stream_end(&StreamEnd { total_len: 10 }, 2);
+        let step = w.on_permit(&permit(10, DIGEST, &key()), &DIGEST, &key(), 4);
+        assert_eq!(
+            step,
+            PutStep::Abandon(AbandonReason::PermitMismatch(PermitFailure::Refused(
+                ExecError::PermitBinding { field: "issuer" }
+            ))),
+            "{what}"
+        );
+        assert!(!w.ready_to_publish(), "{what}");
+    }
+}
+
 #[test]
 fn order_and_byte_rules() {
     // A permit before StreamEnd abandons (the permit follows StreamEnd, §3.14 and §3.28).
@@ -329,11 +390,11 @@ fn cancel_session_loss_and_fencing() {
 fn timeouts_fire_at_their_bounds_and_not_before() {
     // §3.18: exec stream idle 60 000 ms abandons a write; permit wait 30 000 ms after the last window.
     let t = Timeouts::default();
-    let mut w = WorkerPut::new(scope(), exec_ref(), COMMIT.to_vec(), t, 1_000);
+    let mut w = WorkerPut::new(scope(), exec_ref(), COMMIT.to_vec(), peer(), t, 1_000);
     w.on_window(&posted(0, 4), 1_000);
     assert_eq!(w.poll(61_000), PutStep::Continue, "exactly at the bound");
     assert_eq!(w.poll(61_001), PutStep::Abandon(AbandonReason::IdleTimeout));
-    let mut w = WorkerPut::new(scope(), exec_ref(), COMMIT.to_vec(), t, 0);
+    let mut w = WorkerPut::new(scope(), exec_ref(), COMMIT.to_vec(), peer(), t, 0);
     w.on_window(&posted(0, 4), 0);
     w.on_stream_end(&StreamEnd { total_len: 4 }, 100);
     assert_eq!(w.poll(30_100), PutStep::Continue, "exactly at the bound");
@@ -346,7 +407,7 @@ fn timeouts_fire_at_their_bounds_and_not_before() {
     let _ = matched(&mut w);
     assert_eq!(w.poll(10_000_000), PutStep::Continue);
     // Activity refreshes the idle clock.
-    let mut w = WorkerPut::new(scope(), exec_ref(), COMMIT.to_vec(), t, 0);
+    let mut w = WorkerPut::new(scope(), exec_ref(), COMMIT.to_vec(), peer(), t, 0);
     w.on_activity(50_000);
     assert_eq!(w.poll(110_000), PutStep::Continue);
     // §3.18 bounds, each refused just outside and accepted at the edge.

@@ -176,9 +176,10 @@ impl StorageConfig {
         self.runtime_dir.join(STORAGE_PAYLOAD_SOCKET)
     }
 
-    /// `<mount>/nv-stx`, the SEAM-04 §3.4 pool root, in each configured mount. From X10b storage also writes a second
-    /// subtree, `<mount>/nv-stx-spool/storage/` on the one spool pool (SEAM-19 0.46 §3.9 spool rule); this build
-    /// writes only the pool roots.
+    /// `<mount>/nv-stx`, the SEAM-04 §3.4 pool root, written only after `PoolLifecycle::open` verified the pool;
+    /// storage start never creates it (SEAM-19 §3.12, 0.39). From X10b storage also writes a second subtree,
+    /// `<mount>/nv-stx-spool/storage/` on the one spool pool, after the same verification (SEAM-19 0.46 §3.9 spool
+    /// rule); this build writes only the pool roots.
     pub(crate) fn pool_subtrees(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.pools.iter().map(|p| p.join(POOL_SUBTREE))
     }
@@ -487,4 +488,4 @@ pub(crate) fn load(path: &Path) -> Result<StorageConfig, StorageConfigError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
