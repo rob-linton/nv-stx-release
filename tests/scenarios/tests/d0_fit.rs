@@ -934,16 +934,48 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     s[5]["units"]["agent"]["memory_current"] = json!(0);
     let (rc, _, err) = score(&r, &s);
     assert_eq!(rc, 0, "{err}");
+    // check-gaps G12-1 (round 12): a unit or host reading is an integer or null (memory_max may be "max"): a float,
+    // a string, a boolean or NaN was skipped, and an rss of 5 GiB as a float scored big_object met where the integer
+    // scored not met. Exit 3. PRESERVE (paired): null, and memory_max "max", are readings
+    for (unit, field, bad) in [
+        (true, "rss_bytes", json!(5.0 * GIB as f64)),
+        (true, "memory_current", json!("5368709120")),
+        (true, "events_max", json!(true)),
+        (false, "mem_available", json!(1.5)),
+        (false, "oom_kill", json!("0")),
+    ] {
+        let mut s = samples();
+        if unit {
+            s[5]["units"]["agent"][field] = bad.clone();
+        } else {
+            s[5]["host"][field] = bad.clone();
+        }
+        let (rc, _, err) = score(&r, &s);
+        assert_eq!(rc, 3, "{field} = {bad}: {err}");
+    }
+    let mut s = samples();
+    s[5]["host"]["disk_free"]["/data"] = json!(1.0e11);
+    let (rc, _, err) = score(&r, &s);
+    assert_eq!(rc, 3, "disk_free a float: {err}");
+    let mut s = samples();
+    s[5]["units"]["agent"]["memory_max"] = json!("max");
+    s[5]["units"]["agent"]["rss_bytes"] = Value::Null;
+    s[5]["host"]["mem_available"] = Value::Null;
+    let (rc, _, err) = score(&r, &s);
+    assert_eq!(rc, 0, "{err}");
     // check-your-work CYW-R11-2 / check-security SEC-R11-3 / check-gaps G11-3 (round 11): nesting is walked to the
-    // bottom (2**64 500 deep exits 3, 0 there is scored), and nesting past the JSON parser's depth (100 000) is NO DATA
-    // (exit 3), never a RecursionError traceback (exit 1)
+    // bottom (2**64 10 deep exits 3, 0 there is scored), never a RecursionError traceback (exit 1). Round 12
+    // (check-security SEC-R12-1/2, check-your-work CYW-R12-1/2, check-gaps G12-2/3): a record nested deeper than 32 is
+    // malformed (records are a few levels deep), exit 3 on every Python, whatever depth its JSON parser takes (40
+    // deep, 100 000 deep), so the report never echoes a value too deep to write
     for (bottom, depth, want) in [
-        ("18446744073709551616", 500, 3),
-        ("0", 500, 0),
+        ("18446744073709551616", 10, 3),
+        ("0", 10, 0),
+        ("0", 40, 3),
         ("0", 100_000, 3),
     ] {
         let mut s = samples();
-        s[5]["units"]["agent"]["extra"] = json!("DEEP");
+        s[5]["extra"] = json!("DEEP");
         let o = score_text(&r, &s, |b: String| {
             assert!(b.contains("\"DEEP\""));
             b.replace(
