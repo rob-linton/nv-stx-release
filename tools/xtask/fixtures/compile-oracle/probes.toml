@@ -1,0 +1,462 @@
+# SEAM-01 0.75 §3.5 "Call sites: the compile oracle" (INV-WS-66, CT-WS-76; XO condition (a)): the probe set of
+# `cargo xtask compile-oracle --probes`. Data only: no walk, `check-layers` scan or `cargo fmt` reads these bodies,
+# because they are not Rust files in the tree. The runner copies the tree into the target directory, writes each body
+# to `<dir of root>/oracle_probe_<id>.rs` (the id lower-cased, `-` as `_`), appends `mod oracle_probe_<id>;` to `root`,
+# appends each named companion once, and then checks three things:
+#   1. the unified test build (`cargo check --tests` over the hosts and one grantee of each seal) compiles every probe:
+#      the bypass of `ci`'s other compile steps is real;
+#   2. both oracle runs (`oracle::oracle_args`) refuse every probe with an error in its own file or companion, with a
+#      code from `expect`, and nothing else fails;
+#   3. what `check-layers` (the copy's own, so `--rev` gives the base's) reports for each probe.
+# Plan: PLANS/implementation/notes/SEAM-01-0.75-compile-oracle-plan.md §5.4. `ct_ws_76_probe_set_is_complete` pins the
+# ids. Never edit a body to make the runner green: a probe that stops compiling in the unified build is NO DATA.
+
+schema = "nv-stx.compile-oracle.probes.v1"
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Companions: edits outside the probe's own file, each applied once per run however many probes name it.
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[companion]]
+id = "N3-reexport"
+file = "crates/nv-stx-metadata/src/authority.rs"
+why = "N3: a second owner crate re-exports a sealed type under another owner's row name"
+append = '''
+// oracle probe companion N3-reexport (SEAM-01 0.75 §5.4)
+pub use self::MetadataScope as LbAdapterFixture;
+'''
+
+[[companion]]
+id = "N5c-root-fn"
+file = "providers/cp-019-tikv-metadata/src/lib.rs"
+why = "N5c: a crate-root function named like the constructor, reached through `extern crate self as LbAdapterFixture`"
+append = '''
+// oracle probe companion N5c-root-fn (SEAM-01 0.75 §5.4)
+pub fn for_test() -> usize {
+    core::mem::size_of_val(&crate::test_doubles::LbAdapterFixture::for_test)
+}
+'''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The research probes P1-P8 (rsb-logs A2-*.log, rebuilt from the compiler excerpts; plan §16)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[probe]]
+id = "P1"
+origin = "research P1; 0.73 stated limit: a `#[cfg(test)]` fn-pointer tuple field reads as an item"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub enum P1 {
+    V(#[cfg(test)] fn() -> u8, u8),
+}
+pub fn p1() -> usize { let f = nv_stx_metadata::authority::MetadataScope::for_test; core::mem::size_of_val(&f) }
+'''
+
+[[probe]]
+id = "P2"
+origin = "research P2; 0.73 stated limit: a `#[cfg(test)]` raw-identifier field named with an item keyword"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub struct P2 {
+    #[cfg(test)]
+    pub r#fn: u8,
+    pub x: u8,
+}
+pub fn p2() -> usize { let f = nv_stx_metadata::authority::MetadataScope::for_test; core::mem::size_of_val(&f) }
+'''
+
+[[probe]]
+id = "P3"
+origin = "research P3; 0.73 stated limit: a `#[cfg(test)]` const generic parameter hides its own fn's body"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn p3<#[cfg(test)] const N: usize>() -> usize { let f = nv_stx_metadata::authority::MetadataScope::for_test; core::mem::size_of_val(&f) }
+'''
+
+[[probe]]
+id = "P4"
+origin = "research P4; the attribute-argument `:` gluing (/check-your-work HIGH-1 on 43188b85): `tracing::instrument` re-parses `$c:` with the supplied `:`"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+macro_rules! k4 {
+    ($c:tt =) => {
+        #[tracing::instrument(skip_all, fields(x = core::mem::size_of_val(&crate $c:test_doubles::LbAdapterFixture::for_test)))]
+        pub fn p4() {}
+    };
+}
+k4!(:=);
+'''
+
+[[probe]]
+id = "P4b"
+origin = "the attribute-argument gluing as SEAM-01 §3.5 \"The limit, stated\" spells it (/check-your-work HIGH-1 on 43188b85): `P $c:LbAdapterFixture::for_test`, the bare own name after a written `:`; here P is a module alias, so no sealed type is written in the macro body"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+use crate::test_doubles as P;
+macro_rules! k4b {
+    ($c:tt =) => {
+        #[tracing::instrument(skip_all, fields(x = core::mem::size_of_val(&P $c:LbAdapterFixture::for_test)))]
+        pub fn p4b() {}
+    };
+}
+k4b!(:=);
+'''
+
+[[probe]]
+id = "P5"
+origin = "research P5; the owner's own plain call in product code (owner-receiver PRESERVE, which the compiler reverses)"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn p5() -> usize { core::mem::size_of_val(&crate::test_doubles::LbAdapterFixture::for_test) }
+'''
+
+[[probe]]
+id = "P6"
+origin = "research P6; N3 (/check-security N3 on da4ef141): another owner's re-export under this owner's row name"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+companions = ["N3-reexport"]
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn p6() -> usize { core::mem::size_of_val(&nv_stx_metadata::authority::LbAdapterFixture::for_test) }
+'''
+
+[[probe]]
+id = "P7"
+origin = "research P7; N5 (/check-security N5 on ccee27b4): a generic parameter named like the row type, reaching the constructor through a trait"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub trait Mk { fn for_test() -> usize; }
+pub struct Via;
+impl Mk for Via { fn for_test() -> usize { core::mem::size_of_val(&crate::test_doubles::LbAdapterFixture::for_test) } }
+pub fn p7<LbAdapterFixture: Mk>() -> usize { LbAdapterFixture::for_test() }
+pub fn p7_call() -> usize { p7::<Via>() }
+'''
+
+[[probe]]
+id = "P8"
+origin = "research P8; a non-grantee (nv-stx-lb) names the kernel seal behind the P1 shape"
+package = "nv-stx-lb"
+root = "services/nv-stx-lb/src/main.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub enum P8 {
+    V(#[cfg(test)] fn() -> u8, u8),
+}
+pub fn p8() -> usize { core::mem::size_of_val(&nv_stx_kernel::authority::AuthenticatedPeer::for_test) }
+'''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# N3 and N5 variants (SEAM-01 §3.5 "What the scans still cannot read")
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[probe]]
+id = "N3b"
+origin = "N3 reached by a leading `::krate::` path and through a `use` with a bare call"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+companions = ["N3-reexport"]
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+use nv_stx_metadata::authority::LbAdapterFixture;
+pub fn n3b_rooted() -> usize { core::mem::size_of_val(&::nv_stx_metadata::authority::LbAdapterFixture::for_test) }
+pub fn n3b_bare() -> usize { core::mem::size_of_val(&LbAdapterFixture::for_test) }
+'''
+
+[[probe]]
+id = "N5b"
+origin = "N5 through `use … as LbAdapterFixture` of a module whose function is named like the constructor"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub mod other {
+    pub fn for_test() -> usize { core::mem::size_of_val(&crate::test_doubles::LbAdapterFixture::for_test) }
+}
+use self::other as LbAdapterFixture;
+pub fn n5b() -> usize { LbAdapterFixture::for_test() }
+'''
+
+[[probe]]
+id = "N5c"
+origin = "N5 through `extern crate self as LbAdapterFixture` and a crate-root function named like the constructor"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+companions = ["N5c-root-fn"]
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+extern crate self as LbAdapterFixture;
+pub fn n5c() -> usize { LbAdapterFixture::for_test() }
+'''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# The 0.73 field, variant and arm shapes (0.73 /check-your-plan MED-1; CT-WS-65 DENY 1-3)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[probe]]
+id = "M1a"
+origin = "0.73 MED-1: a `#[cfg(test)]` struct field before the call"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub struct M1a {
+    #[cfg(test)]
+    pub a: u8,
+}
+pub fn m1a() -> usize { core::mem::size_of_val(&nv_stx_metadata::authority::MetadataScope::for_test) }
+'''
+
+[[probe]]
+id = "M1b"
+origin = "0.73 MED-1: a `#[cfg(test)]` enum variant before the call"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub enum M1b {
+    #[cfg(test)]
+    A,
+    B,
+}
+pub fn m1b() -> usize { core::mem::size_of_val(&nv_stx_metadata::authority::MetadataScope::for_test) }
+'''
+
+[[probe]]
+id = "M1c"
+origin = "0.73 MED-1: a `#[cfg(test)]` blockless match arm before the call"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn m1c_h(x: u8) -> u8 {
+    match x {
+        #[cfg(test)]
+        0 => 1,
+        _ => 2,
+    }
+}
+pub fn m1c() -> usize { core::mem::size_of_val(&nv_stx_metadata::authority::MetadataScope::for_test) }
+'''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# One per DENY case that the retirement of option (C) removes (plan §7.3 ledger)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[probe]]
+id = "R-SELF"
+origin = "ct_ws_65_owner_receiver_is_bare_or_rooted DENY: `Self::for_test` in the owner's own impl"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+impl crate::test_doubles::LbAdapterFixture {
+    pub fn r_self() -> usize { core::mem::size_of_val(&Self::for_test) }
+}
+'''
+
+[[probe]]
+id = "R-UNROOT"
+origin = "ct_ws_65_owner_receiver_is_bare_or_rooted DENY: an unrooted module path `test_doubles::LbAdapterFixture::for_test`"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+use crate::test_doubles;
+pub fn r_unroot() -> usize { core::mem::size_of_val(&test_doubles::LbAdapterFixture::for_test) }
+'''
+
+[[probe]]
+id = "R-META"
+origin = "ct_ws_65_owner_receiver_is_bare_or_rooted DENY (M-DROOT): a metavariable named like a root, `$super::…`"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+macro_rules! via_super {
+    ($super:tt) => {
+        pub fn r_meta() -> usize { core::mem::size_of_val(&$super::test_doubles::LbAdapterFixture::for_test) }
+    };
+}
+via_super!(crate);
+'''
+
+[[probe]]
+id = "R-REP"
+origin = "ct_ws_65_owner_receiver_is_bare_or_rooted DENY (M-KLEENE): a repetition before the row name, `$($s::)*LbAdapterFixture::for_test`"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+macro_rules! k_rep {
+    ($($s:tt)::*) => {
+        pub fn r_rep() -> usize { core::mem::size_of_val(&$($s::)*LbAdapterFixture::for_test) }
+    };
+}
+k_rep!(crate::test_doubles);
+'''
+
+[[probe]]
+id = "R-GENP"
+origin = "ct_ws_65_owner_receiver_is_bare_or_rooted DENY, the 64fd380a set (/check-gaps partial): a generic parameter whose associated type is the sealed type"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub trait Pick { type LbAdapterFixture; }
+pub struct Id;
+impl Pick for Id { type LbAdapterFixture = nv_stx_metadata::authority::MetadataScope; }
+pub fn r_genp<T, _P: Pick<LbAdapterFixture = nv_stx_metadata::authority::MetadataScope>>() -> usize {
+    core::mem::size_of_val(&_P::LbAdapterFixture::for_test)
+}
+'''
+
+[[probe]]
+id = "R-AGENT"
+origin = "ct_ws_65_owner_receiver_is_bare_or_rooted / ct_ws_23_agent_bed_probe_root_is_owner_only: `Self::bed_probe_root` in an agent product impl, outside the feature gate"
+package = "nv-stx-agent"
+root = "services/nv-stx-agent/src/main.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+impl crate::lifecycle::probe::PlatformProber {
+    pub(crate) fn r_agent() -> usize { core::mem::size_of_val(&Self::bed_probe_root) }
+}
+'''
+
+[[probe]]
+id = "R-ASSOC"
+origin = "ct_ws_23_dev_only_constructors_stay_in_dev_only_code DENY: an associated-type route"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn r_assoc() -> usize {
+    core::mem::size_of_val(&<<Option<nv_stx_metadata::authority::MetadataScope> as IntoIterator>::Item>::for_test)
+}
+'''
+
+[[probe]]
+id = "R-PAREN"
+origin = "ct_ws_23_dev_only_constructors_stay_in_dev_only_code DENY: a parenthesised qualified path"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+#[allow(unused_parens)]
+pub fn r_paren() -> usize { core::mem::size_of_val(&<(nv_stx_metadata::authority::MetadataScope)>::for_test) }
+'''
+
+[[probe]]
+id = "R-WS"
+origin = "ct_ws_65_pattern_white_space_in_the_constructor_scans: U+200E (Pattern_White_Space) between `::` and the constructor"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = """
+pub fn r_ws() -> usize { core::mem::size_of_val(&nv_stx_metadata::authority::MetadataScope::‎for_test) }
+"""
+
+[[probe]]
+id = "R-PASTE"
+origin = "ct_ws_65_token_pasted_paths_cover_the_constructor_seals: the path assembled from macro arguments"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+macro_rules! p {
+    ($k:ident $t:ident $c:ident; $o:ident) => {{
+        let $o = $k::authority::$t::$c;
+        core::mem::size_of_val(&$o)
+    }};
+}
+pub fn r_paste() -> usize { p!(nv_stx_metadata MetadataScope for_test; o) }
+'''
+
+[[probe]]
+id = "R-ALIAS"
+origin = "ct_ws_65_unreadable_alias_bindings_are_renames (U1/U2): an alias written inside a macro invocation"
+package = "nv-stx-cp-019-tikv-metadata"
+root = "providers/cp-019-tikv-metadata/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+macro_rules! item {
+    ($($i:item)*) => { $($i)* };
+}
+item! { pub type X = nv_stx_metadata::authority::MetadataScope; }
+pub fn r_alias() -> usize { core::mem::size_of_val(&X::for_test) }
+'''
+
+[[probe]]
+id = "R-GP1"
+origin = "ct_ws_23_dev_only_constructors_stay_in_dev_only_code DENY: a grantee's product code (nv-stx-object-io `src/`) after a `#[cfg(test)]` item ends"
+package = "nv-stx-object-io"
+root = "crates/nv-stx-object-io/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+#[cfg(test)]
+mod t {}
+pub fn r_gp1() -> usize { core::mem::size_of_val(&nv_stx_kernel::authority::AuthenticatedNamespaceAuthority::for_test) }
+'''
+
+[[probe]]
+id = "R-GP2"
+origin = "ct_ws_23_bed_test_pki_is_sealed_to_storage DENY: `BedCa::new` in a grantee's product code (nv-stx-lb `src/`)"
+package = "nv-stx-lb"
+root = "services/nv-stx-lb/src/main.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn r_gp2() -> usize { core::mem::size_of_val(&nv_stx_identity::cert::bed_pki::BedCa::new) }
+'''
+
+[[probe]]
+id = "R-GP3"
+origin = "ct_ws_23_cp019_test_doubles_are_sealed_to_storage DENY: `LbAdapterFixture::for_test` in the grantee's product code (nv-stx-storage `src/`)"
+package = "nv-stx-storage"
+root = "services/nv-stx-storage/src/main.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn r_gp3() -> usize { core::mem::size_of_val(&nv_stx_cp_019_tikv_metadata::test_doubles::LbAdapterFixture::for_test) }
+'''
+
+[[probe]]
+id = "R-PEER-S"
+origin = "ct_ws_23_kernel_peer_for_test_is_sealed DENY: `AuthenticatedPeer::for_test` in nv-stx-storage `src/` (a grantee, product code)"
+package = "nv-stx-storage"
+root = "services/nv-stx-storage/src/main.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn r_peer_s() -> usize { core::mem::size_of_val(&nv_stx_kernel::authority::AuthenticatedPeer::for_test) }
+'''
+
+[[probe]]
+id = "R-PEER-O"
+origin = "ct_ws_23_kernel_peer_for_test_is_sealed DENY: `AuthenticatedPeer::for_test` in nv-stx-object-io `src/` (a grantee, product code)"
+package = "nv-stx-object-io"
+root = "crates/nv-stx-object-io/src/lib.rs"
+expect = ["E0599", "E0425", "E0432", "E0433", "E0412"]
+body = '''
+pub fn r_peer_o() -> usize { core::mem::size_of_val(&nv_stx_kernel::authority::AuthenticatedPeer::for_test) }
+'''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Shapes this tree cannot reproduce (recorded, so the set test sees them; plan §16)
+# ---------------------------------------------------------------------------------------------------------------------
+
+[[not_reproducible]]
+id = "G1"
+origin = "the function-like `:` gluing, `futures::join!(async { $s $c:LbAdapterFixture::for_test(4) })` invoked as `k4!(P :=)` (0.53 follow-ups plan L1137)"
+reason = "no owner crate names a function-like proc macro that re-parses its input: CP-019 names no `futures` (Cargo.toml: `tracing` and dev-only `tokio`), and futures-macro reaches it only through tikv-client and tonic, which product code cannot name. P4 is the attribute-macro form of the same gluing"

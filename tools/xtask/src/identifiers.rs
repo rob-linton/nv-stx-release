@@ -319,8 +319,9 @@ pub fn check(
 /// The tree's listing. A checkout (`.git` present, a directory or a worktree file) is listed with
 /// `git ls-files -c -o --exclude-standard`, as remote-cargo syncs it; a failed `git` there is an error, never a fall
 /// back to the manifest. A tree without `.git` (the off-card runner's `git archive`) is listed by its
-/// [`TRACKED_FILES_MANIFEST`]: the committed paths of the archived revision. Without either, NO DATA.
-fn listing(root: &Path) -> Result<(String, &'static str)> {
+/// [`TRACKED_FILES_MANIFEST`]: the committed paths of the archived revision. Without either, NO DATA. The compile
+/// oracle's probe runner copies the tree from the same listing (SEAM-01 0.75 §5.4; /check-your-plan LOW-3).
+pub(crate) fn listing(root: &Path) -> Result<(String, &'static str)> {
     if std::fs::symlink_metadata(root.join(".git")).is_ok() {
         let out = run_capture(Command::new("git").current_dir(root).args([
             "ls-files",

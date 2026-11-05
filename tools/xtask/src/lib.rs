@@ -70,6 +70,11 @@ const USAGE: &str = "usage: cargo xtask <command>
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   package-core --agent DIR --helper DIR --ctl DIR --out DIR --source-date-epoch N [--version V]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16)
+  compile-oracle --probes [--rev REV] [--keep] [--target-dir DIR] [-j N]
+                                    the probe runner (SEAM-01 0.75 §3.5, CT-WS-76): the probes of
+                                    tools/xtask/fixtures/compile-oracle/probes.toml in a copy of the tree
+                                    (or of REV): each compiles in the unified test build and both oracle
+                                    runs refuse it; also records what check-layers reports
   compile-oracle [--canary-only] [--target-dir DIR] [-j N]
                                     the ci compile-oracle steps alone: no product target compiles a
                                     [mint.dev-only] constructor, and each owner gates it (§3.5, INV-WS-66)

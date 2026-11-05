@@ -16,6 +16,9 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// The probe runner (SEAM-01 0.75 §5.4; XO condition (a)): `compile-oracle --probes`.
+pub(crate) mod probes;
+
 /// Which oracle run (SEAM-01 §3.5): both are needed, since `cfg(not(feature = "x"))` code compiles only in the
 /// first and feature-gated code only in the second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,13 +140,16 @@ impl Diag {
     }
 }
 
-/// One `compiler-artifact` record: the package's manifest and the features its unit was built with.
+/// One `compiler-artifact` record: the package's manifest, the features its unit was built with, and the unit's
+/// target root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Artifact {
     /// `manifest_path`.
     pub(crate) manifest: PathBuf,
     /// `features`.
     pub(crate) features: Vec<String>,
+    /// `target.src_path`: the crate root this unit compiled (the probe runner's "the host compiled").
+    pub(crate) src_path: Option<PathBuf>,
 }
 
 /// What one JSON cargo run reported.
@@ -175,6 +181,7 @@ pub(crate) fn read_message(line: &str, m: &mut Messages) -> Option<String> {
                     .flatten()
                     .filter_map(|f| f.as_str().map(str::to_owned))
                     .collect(),
+                src_path: v["target"]["src_path"].as_str().map(PathBuf::from),
             });
             None
         }
@@ -281,17 +288,32 @@ pub(crate) fn sealed_features_off(
     let mut problems = Vec::new();
     let mut n = 0;
     for o in owners {
-        let mine: Vec<&Artifact> = artifacts
+        let mine = artifacts
             .iter()
             .filter(|a| a.manifest == o.manifest)
-            .collect();
-        if mine.is_empty() {
+            .count();
+        if mine == 0 {
             problems.push(format!(
                 "{}: no artifact of the owner {} in this run, so its seal was not observed",
                 o.key, o.pkg
             ));
         }
-        for a in &mine {
+        n += mine;
+    }
+    problems.extend(sealed_feature_leaks(artifacts, owners));
+    if problems.is_empty() {
+        Ok(n)
+    } else {
+        Err(problems)
+    }
+}
+
+/// The leak half of [`sealed_features_off`]: each owner artifact that lists its sealed feature. The probe runner uses
+/// it alone, because there an owner with a probe in it fails to compile and so has no artifact.
+pub(crate) fn sealed_feature_leaks(artifacts: &[Artifact], owners: &[SealedOwner]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for o in owners {
+        for a in artifacts.iter().filter(|a| a.manifest == o.manifest) {
             if a.features.contains(&o.feature) {
                 problems.push(format!(
                     "{}: the owner {} was built with its sealed feature {:?} (features {:?})",
@@ -299,13 +321,8 @@ pub(crate) fn sealed_features_off(
                 ));
             }
         }
-        n += mine.len();
     }
-    if problems.is_empty() {
-        Ok(n)
-    } else {
-        Err(problems)
-    }
+    problems
 }
 
 /// The `ci` step "compile oracle (product targets)" (SEAM-01 INV-WS-66): both runs, each with its sealed-feature
@@ -361,15 +378,31 @@ pub fn run_product(root: &Path, jobs: &Option<String>, target: Option<&Path>) ->
     Ok(all)
 }
 
-/// `cargo xtask compile-oracle [--canary-only] [--target-dir DIR] [-j N]` (SEAM-01 §3.21).
+/// The usage line of `compile-oracle`.
+const USAGE: &str = "usage: compile-oracle [--canary-only] [--target-dir DIR] [-j N] | compile-oracle --probes [--rev REV] [--keep] [--target-dir DIR] [-j N]";
+
+/// `cargo xtask compile-oracle [--canary-only] [--target-dir DIR] [-j N]`, and the probe runner
+/// `compile-oracle --probes [--rev REV] [--keep]` (SEAM-01 §3.21).
 pub fn run_command(root: &Path, args: &[String]) -> Result<bool> {
     let mut canary_only = false;
+    let mut probe_run = false;
+    let mut keep = false;
+    let mut rev: Option<String> = None;
     let mut target: Option<PathBuf> = None;
     let mut jobs: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--canary-only" => canary_only = true,
+            "--probes" => probe_run = true,
+            "--keep" => keep = true,
+            "--rev" => {
+                rev = Some(
+                    it.next()
+                        .context("compile-oracle: --rev needs a revision")?
+                        .clone(),
+                )
+            }
             "--target-dir" => {
                 let d = it
                     .next()
@@ -383,10 +416,25 @@ pub fn run_command(root: &Path, args: &[String]) -> Result<bool> {
                         .clone(),
                 )
             }
-            other => bail!(
-                "compile-oracle: unknown argument {other:?}; usage: compile-oracle [--canary-only] [--target-dir DIR] [-j N]"
-            ),
+            other => bail!("compile-oracle: unknown argument {other:?}; {USAGE}"),
         }
+    }
+    if probe_run {
+        if canary_only {
+            bail!("compile-oracle: --probes and --canary-only are separate runs; {USAGE}");
+        }
+        return probes::run(
+            root,
+            &probes::Opts {
+                rev,
+                keep,
+                jobs,
+                target,
+            },
+        );
+    }
+    if rev.is_some() || keep {
+        bail!("compile-oracle: --rev and --keep belong to --probes; {USAGE}");
     }
     let mut ok = true;
     if !canary_only {
@@ -1121,6 +1169,7 @@ mod tests {
         Artifact {
             manifest: PathBuf::from(dir).join("Cargo.toml"),
             features: s(features),
+            src_path: None,
         }
     }
 
