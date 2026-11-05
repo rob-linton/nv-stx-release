@@ -464,7 +464,8 @@ fn ct_pf_52_each_identity_mismatch_is_refused_with_zero_writes() {
     bed.denied(bed.fake(), &good, M::FsUuid);
     bed.udev(Some(FS_UUID_TEXT), "ext4");
     bed.denied(bed.fake(), &good, M::FsUuid);
-    bed.udev(Some("3f1c2d4e-5a6b-4c7d-8e9f-a0b1c2d3e4f6"), "xfs");
+    // another listed synthetic value (test_redact.py CP014_SYNTHETIC), not the descriptor's
+    bed.udev(Some("01020304-0506-0708-090a-0b0c0d0e0f10"), "xfs");
     bed.denied(bed.fake(), &good, M::FsUuid);
     bed.udev(Some(FS_UUID_TEXT), "xfs");
     // registration mismatches: cluster, node, pool, and a zero node (refused before any I/O)
