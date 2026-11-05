@@ -161,6 +161,9 @@ pub struct ListenerSpec {
     pub default_port: Option<u16>,
     /// The default socket path, relative to the SEAM-19 runtime directory.
     pub default_socket: Option<&'static str>,
+    /// The local socket's permission bits (§3.3.1, 0.8), for example `0o660`; `None` for an IP listener and for a
+    /// `Local` row whose mode §3.3.1 does not state yet, which `bind::bind_unix` refuses (fail closed).
+    pub socket_mode: Option<u32>,
     /// The §3.6 TLS policy name, for example `tls.s3`.
     pub tls_policy: Option<&'static str>,
     /// The §3.7 pre-authentication class.

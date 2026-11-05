@@ -6,6 +6,7 @@ resolver = "3"
 members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are nested workspaces
   # L0 base
   "crates/nv-stx-errors", "crates/nv-stx-types", "crates/nv-stx-mint-seal", "crates/nv-stx-buffer-seal",
+  "crates/nv-stx-peer-seal",
   # L1 codecs and schemas
   "crates/nv-stx-format", "crates/nv-stx-rpc", "crates/nv-stx-kms-proto", "crates/nv-stx-console-proto",
   "crates/nv-stx-mgmt-api", "crates/nv-stx-telemetry", "crates/nv-stx-config", "crates/nv-stx-billing",
@@ -59,6 +60,8 @@ nv-stx-errors                  = { path = "crates/nv-stx-errors", version = "=0.
 nv-stx-types                   = { path = "crates/nv-stx-types", version = "=0.1.0" }
 # SEAM-02 0.27: confined to nv-stx-types and nv-stx-kernel (dependency-policy.toml [first-party.confined])
 nv-stx-mint-seal               = { path = "crates/nv-stx-mint-seal", version = "=0.1.0" }
+# SEAM-12 0.8: confined to nv-stx-net (dependency-policy.toml [first-party.confined]; check-layers CT-WS-72)
+nv-stx-peer-seal               = { path = "crates/nv-stx-peer-seal", version = "=0.1.0" }
 # SEAM-09 0.14 / SEAM-01 0.69 (CT-WS-66): confined to nv-stx-transport and nv-stx-kernel-buffers
 nv-stx-buffer-seal             = { path = "crates/nv-stx-buffer-seal", version = "=0.1.0" }
 # the kernel's buffer broker (SEAM-01 0.69 §3.5): confined to nv-stx-kernel, which re-exports it as resources::buffers

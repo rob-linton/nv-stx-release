@@ -71,6 +71,7 @@ pub(crate) fn lb_s3_spec() -> ListenerSpec {
         },
         default_port: Some(LB_S3_DEFAULT_PORT),
         default_socket: None,
+        socket_mode: None,
         tls_policy: Some("tls.s3"),
         preauth: PreAuthClass::S3,
         enabled_when: EnableCondition::ProviderInstalled("cp-021"),

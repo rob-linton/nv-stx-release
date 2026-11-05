@@ -2549,7 +2549,9 @@ name = "nv-stx-net"
 version = "0.1.0"
 dependencies = [
  "nv-stx-errors",
+ "nv-stx-peer-seal",
  "nv-stx-types",
+ "rustix",
  "rustls",
  "zeroize",
 ]
@@ -2614,6 +2616,10 @@ dependencies = [
  "nv-stx-config",
  "nv-stx-mgmt-api",
 ]
+
+[[package]]
+name = "nv-stx-peer-seal"
+version = "0.1.0"
 
 [[package]]
 name = "nv-stx-platform"

@@ -26,6 +26,27 @@ pub enum NetError {
     },
     /// An interface name that is empty, a wildcard (`any`, `*`) or longer than 15 bytes (§3.2 `IfName`).
     InterfaceName,
+    /// §3.4 unix half (0.8): the listener has no registry socket mode, a mode with an "other" bit, a group bit for a
+    /// socket that keeps the process's own group, or the plan or transport is not a unix stream.
+    SocketModeInvalid,
+    /// §3.4 unix half: the socket path or its directory is unsafe (absolute or `..` path; directory missing, a
+    /// symlink, not ours or writable by others; a non-socket at the path, left untouched).
+    SocketPathUnsafe,
+    /// §3.4 unix half: a socket at the path still accepts connections; it is never stolen.
+    SocketInUse,
+    /// §3.4 unix half: the kernel refused the socket's group (`EPERM`: this process is not a member).
+    SocketGroupDenied,
+    /// §3.4 unix half: after `chmod`, the socket's type, owner, group or mode is not the one asked for.
+    SocketVerifyFailed,
+    /// §3.4 unix half: a SEAM-19 §3.9 group name is not exactly one well-formed `/etc/group` entry, or is gid 0.
+    GroupUnresolved,
+    /// §3.4 unix half: an OS call failed (`op` names it; `errno` is the raw value, 0 when none). Operator detail only.
+    SocketIo {
+        /// The failing call.
+        op: &'static str,
+        /// The raw OS error.
+        errno: i32,
+    },
 }
 
 impl NetError {
@@ -38,6 +59,13 @@ impl NetError {
             }
             NetError::AddressAbsent => net::NET_BIND_ADDRESS_ABSENT,
             NetError::PlaneForbidden { .. } => net::NET_BIND_PLANE_FORBIDDEN,
+            NetError::SocketInUse => net::NET_BIND_PORT_IN_USE,
+            NetError::SocketModeInvalid
+            | NetError::SocketPathUnsafe
+            | NetError::SocketGroupDenied
+            | NetError::SocketVerifyFailed
+            | NetError::GroupUnresolved => net::NET_BIND_SOCKET_UNSAFE,
+            NetError::SocketIo { .. } => net::NET_BIND_SOCKET_FAILED,
         }
     }
 }
