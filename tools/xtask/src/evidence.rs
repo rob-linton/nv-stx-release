@@ -310,36 +310,38 @@ pub const RECORD_NAMESPACES: [&str; 2] = ["nv-stx.evidence.", "nv-stx.workspace.
 /// variation selectors, zero-width space, joiners, every bidirectional mark, embedding, override and isolate, word
 /// joiner, the invisible operators, the byte-order mark, the tag characters and the reserved ignorables) plus the
 /// remaining format (`Cf`) characters (the Arabic and Syriac prepended marks, the interlinear annotation characters,
-/// the Kaithi number signs, the Egyptian hieroglyph format controls). `normalize_id` removes them anywhere.
+/// the Kaithi number signs, the Egyptian hieroglyph format controls), and every control (`Cc`: C0, DEL, C1; Python's
+/// `str.strip` removes U+001C-U+001F, Rust's `trim` does not). `normalize_id` removes them anywhere.
 pub fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061C}'
-            | '\u{06DD}'
-            | '\u{070F}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08E2}'
-            | '\u{115F}'..='\u{1160}'
-            | '\u{17B4}'..='\u{17B5}'
-            | '\u{180B}'..='\u{180F}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FEFF}'
-            | '\u{FFA0}'
-            | '\u{FFF0}'..='\u{FFFB}'
-            | '\u{110BD}'
-            | '\u{110CD}'
-            | '\u{13430}'..='\u{1343F}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E0FFF}'
-    )
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
 }
 
 /// An ID as a lenient reader would see it: the `is_invisible` characters removed anywhere, whitespace trimmed at
@@ -1174,7 +1176,7 @@ until  = "never"
     // schemas and keys, strict JSON for a raw grant, symlinks and skipped directories, and what counts as a
     // verification manifest. Plan PLANS/implementation/notes/WS-evidence-gate-hardening.md §3.
 
-    const NEAR_MISSES: [&str; 16] = [
+    const NEAR_MISSES: [&str; 18] = [
         " nv-stx.evidence.run.v1",
         "\tnv-stx.evidence.run.v1\n",
         "\u{FEFF}nv-stx.evidence.run.v1",
@@ -1191,6 +1193,10 @@ until  = "never"
         "nv-stx\u{FE0F}.evidence.run.v1",
         "\u{034F}nv-stx.evidence.run.v1",
         "\u{3164}nv-stx.evidence.run.v1",
+        // controls: U+001C, which Python's str.strip removes and Rust's trim keeps, and an interior NUL
+        // (/check-security LOW-1)
+        "\u{001C}nv-stx.evidence.run.v1",
+        "nv\u{0000}-stx.evidence.run.v1",
         // these two already start with a namespace, so the old code read them as records too; only the message is new
         "nv-stx.evidence.run.v1 ",
         "nv-stx.evidence.Run.v1",
