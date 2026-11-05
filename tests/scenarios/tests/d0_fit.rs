@@ -28,7 +28,8 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -1252,6 +1253,67 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
     }
     let doc = nodata(&s, "a start CPU frozen after one judged interval");
     assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-security LOW-B / check-your-work 2 (round 5): any count that goes down is stale, a start key or not
+    // (growth hidden by the drop cannot be ruled out); growth after the drop still throttles the run (above)
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate().skip(3) {
+        line["host"]["throttle_counts"]["cpu2"] =
+            json!({"core_throttle_count": if k < 6 { 6 } else { 2 }});
+    }
+    let doc = nodata(&s, "a mid-run counter that went down and stayed");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-security INFO-C (round 5): a throttle_counts entry that is not a mapping is unreadable, at the start or
+    // later: stale, never skipped
+    let mut s = samples();
+    s[0]["host"]["throttle_counts"]["cpu3"] = json!("garbage");
+    let doc = nodata(&s, "a malformed count entry at the start");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    let mut s = samples();
+    s[5]["host"]["throttle_counts"]["cpu3"] = json!([1]);
+    let doc = nodata(&s, "a malformed count entry mid-run");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-security INFO-D (round 5): a CPU whose /proc/stat counters go down is stale, a start source or not
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate().skip(1) {
+        let t = if k == 9 { 1 } else { k as u64 };
+        line["host"]["cpus"]["cpu3"] =
+            json!({"cur_khz": 3_000_000, "max_khz": 3_000_000, "busy": 10 * t, "idle": 90 * t});
+    }
+    let doc = nodata(&s, "a mid-run CPU whose counters went down");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-your-work 3 (round 5): the run's last, unjudged span (under 10 jiffies since cpu0's last judged record)
+    // with a reading below the maximum and over 50 % busy is not measured: stale, never met. cpu0 4/5 busy, judged on
+    // the odd records (10 jiffies to record 1, then 5 a record), so the end record (14) is an unjudged tail; the idle
+    // cpu1 sits below its maximum in every record
+    let tail = |below_at_end: bool| {
+        let mut s = samples();
+        for (k, line) in s.iter_mut().enumerate() {
+            let j = if k == 0 { 0 } else { k as u64 + 1 };
+            let cur = if below_at_end && k == END {
+                2_000_000
+            } else {
+                3_000_000
+            };
+            line["host"]["cpus"]["cpu0"] =
+                json!({"cur_khz": cur, "max_khz": 3_000_000, "busy": 4 * j, "idle": j});
+            line["host"]["cpus"]["cpu1"] =
+                json!({"cur_khz": 1_200_000, "max_khz": 3_000_000, "busy": j, "idle": 4 * j});
+        }
+        s
+    };
+    let doc = nodata(
+        &tail(true),
+        "below its maximum only in an unjudged busy tail",
+    );
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // PRESERVE (paired): the same tail at the maximum, and the idle cpu1's tail below it, are met
+    let (_, doc, _) = score(&run, &tail(false));
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "an unjudged tail at the maximum: {}",
+        doc["conditions"]["throttle"]
+    );
     // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
     // cur_state is 0: met
     let (_, doc, _) = score(&run, &samples());
@@ -1419,16 +1481,35 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     // file
     std::fs::write(d.join("phase"), "matrix\n").unwrap();
     let mut child = fit_cmd(&all, &[("FIT_TEST", "1")]).spawn().unwrap();
+    // the stub /proc/stat advances 30 jiffies (9 busy) every 0.3 s until the sampler exits, as a live host's does, so
+    // cpu0 gets judged intervals (a start cpufreq source never judged is NoData: check-security MED-1, #672 round 3)
+    // and no span reads as stopped counters (check-your-work round 5 advisory 5: one advance left a 0.78 s margin
+    // under the 2 s rule). Renamed into place, so no sample reads half a file.
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = {
+        let (done, dir, out) = (Arc::clone(&done), d.clone(), out.clone());
+        std::thread::spawn(move || {
+            // the first sample keeps the stub's first counters (asserted below): advance only once it is written
+            let begun = Instant::now();
+            while !done.load(Ordering::Relaxed)
+                && begun.elapsed() < Duration::from_secs(20)
+                && std::fs::read_to_string(&out).map_or(0, |t| t.lines().count()) < 2
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let mut n: u64 = 0;
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(300));
+                n += 1;
+                let line = format!("{} 0 10 {} 0 0 0 0 0 0", 10 + 9 * n, 80 + 21 * n);
+                std::fs::write(dir.join("stat.new"), format!("cpu  {line}\ncpu0 {line}\n"))
+                    .unwrap();
+                std::fs::rename(dir.join("stat.new"), dir.join("stat")).unwrap();
+            }
+        })
+    };
     std::thread::sleep(Duration::from_millis(1200));
     std::fs::write(d.join("phase"), "big-put\n").unwrap();
-    // the stub /proc/stat advances by 120 jiffies (40 busy), so cpu0 gets a judged interval: a start cpufreq source
-    // never judged is NoData (check-security MED-1, #672 round 3). Renamed into place, so no sample reads half a file.
-    std::fs::write(
-        d.join("stat.new"),
-        "cpu  30 0 30 160 0 0 0 0 0 0\ncpu0 30 0 30 160 0 0 0 0 0 0\n",
-    )
-    .unwrap();
-    std::fs::rename(d.join("stat.new"), d.join("stat")).unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     std::fs::write(d.join("stop"), "").unwrap();
     let t0 = Instant::now();
@@ -1442,6 +1523,8 @@ fn the_sampler_records_units_host_and_throttle_sources() {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    done.store(true, Ordering::Relaxed);
+    ticker.join().unwrap();
     assert_eq!(rc, Some(0));
     let lines: Vec<Value> = std::fs::read_to_string(&out)
         .unwrap()
@@ -1557,5 +1640,70 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("\"reason\": \"heartbeat"), "{text}");
     drop(stub);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// check-security LOW-A / check-your-work round 5 advisory 1: the start record is stamped after the unit reads, just
+/// before its host read, so a slow systemctl is never read by the throttle check's 2 s rule as /proc/stat counters
+/// that stopped. Four units at 0.5 s a read: the first sample follows the start stamp by well under 1 s.
+#[test]
+fn the_start_stamp_follows_the_unit_reads() {
+    let d = scratch("slow-systemctl");
+    std::fs::create_dir_all(d.join("cg")).unwrap();
+    std::fs::create_dir_all(d.join("sys")).unwrap();
+    std::fs::write(d.join("meminfo"), "MemAvailable: 4000000 kB\n").unwrap();
+    std::fs::write(d.join("vmstat"), "oom_kill 0\n").unwrap();
+    std::fs::write(
+        d.join("stat"),
+        "cpu  10 0 10 80 0 0 0 0 0 0\ncpu0 10 0 10 80 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+    write_exec(
+        &d.join("systemctl"),
+        "#!/bin/sh\nsleep 0.5\necho LoadState=not-found\necho ActiveState=inactive\necho InvocationID=\n\
+         echo NRestarts=0\n",
+    );
+    std::fs::write(d.join("hb"), "").unwrap();
+    let mut run = run_def(&d.join("hb"));
+    run["disks"] = json!([{"path": d.display().to_string(), "floor_bytes": 1}]);
+    std::fs::write(d.join("run.json"), run.to_string()).unwrap();
+    let p = |n: &str| d.join(n).display().to_string();
+    let (rc, _, err) = fit(
+        &[
+            "sample",
+            "--run-def",
+            &p("run.json"),
+            "--out",
+            &p("s.jsonl"),
+            "--cgroup-root",
+            &p("cg"),
+            "--meminfo",
+            &p("meminfo"),
+            "--vmstat",
+            &p("vmstat"),
+            "--systemctl",
+            &p("systemctl"),
+            "--sysfs-root",
+            &p("sys"),
+            "--proc-stat",
+            &p("stat"),
+            "--duration-s",
+            "1",
+        ],
+        &[("FIT_TEST", "1")],
+    );
+    assert_eq!(rc, 0, "{err}");
+    let lines: Vec<Value> = std::fs::read_to_string(d.join("s.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["kind"], "start");
+    assert_eq!(lines[1]["kind"], "sample", "{}", lines[1]);
+    let gap = lines[1]["t"].as_f64().unwrap() - lines[0]["t"].as_f64().unwrap();
+    assert!(
+        gap < 1.0,
+        "the start stamp precedes the 2 s of unit reads: {gap:.2} s to the first sample"
+    );
     std::fs::remove_dir_all(&d).unwrap();
 }
