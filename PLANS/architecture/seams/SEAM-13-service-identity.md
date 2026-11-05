@@ -1997,7 +1997,7 @@ below_binding_generation }` (mirrored from CON for verifier consumers).
 (0.32) [PROPOSED] **The `ConsoleBinding` subject** (SEAM-13's half of SEAM-23 OD-CON-29, co-decided with
 nv-stx3, 5 November 2026; it answers the question the OD-CON-29 row leaves to this seam). The subject carries no
 `console_id`. An entry's `below_binding_generation` covers every binding of `node_id` below it, whichever console
-issued it. That is correct only because a node's binding generations strictly increase across consoles, and two
+issued it. That is correct only as far as the binding generations the card accepts strictly increase, and two
 card-side rules make them do so once SEAM-23 OD-CON-29 (in flight, lane nv-stx3) closes on the binding-floor form.
 In that form the card's `MK`-signed request carries its console-binding floor (`binding_floor`, §3.6), the console
 issues every new binding above it, and the card checks the generation at redeem; it extends OD-CON-29's recorded
@@ -2014,7 +2014,7 @@ case the OD-CON-29 row leaves to SEAM-13. Until then the subject's cross-console
    `binding_generation`, so rule 1 does not apply to it. Instead, the card refuses it at redeem with
    `ID_FLOOR_ROLLBACK`, refused alone, when a `ConsoleBinding` entry for this node with `below_binding_generation`
    above that generation is in the in-memory revoked set (§3.3 item 8), an entry refused durably at the floors
-   included. The entry's bound is read by this rule only: it is not part of the console-binding floor that rule 1
+   included. Of the two card-side rules, only this one reads the entry's bound (verifier consumers read it too): it is not part of the console-binding floor that rule 1
    checks and `binding_floor` carries, which stays the floor of the non-pending `0x8021` records. The check runs in nv-stx-agent, the process whose feed applier
    holds the set, on the redeem's success body before the journal batch. The feed's state at that read:
    - the set is present: it is checked;
@@ -2036,7 +2036,8 @@ binding that a held `ConsoleBinding` entry covers is not re-authorized at redeem
   set outside the card (mirrored from CON), and a console can hold a generation the card never journalled (a claim
   that expired unredeemed, SEAM-23 0.5 §3.5.2), so a later revocation of that record can cover a binding another
   console issued above the card's floor. That case fails closed: the covered binding is not re-authorized, verifier
-  consumers deny it, and a new binding under rule 1 recovers the card.
+  consumers deny it, and only a new binding issued above the entry's bound recovers the card (rule 1 checks the
+  card's floor, not the entry, so it does not by itself put a new binding there).
 - That a covered binding gets no new credential at all. Channel renewal (`con.credential.renew`, SEAM-23 0.5 §3.6.1)
   and continuity rotation (`con.key.rotate`, §3.6.4) issue a new credential under the same `binding_generation`
   without a redeem, and neither reads the feed today.
@@ -2938,7 +2939,7 @@ endpoint misdirection and SNI selection use SEAM-12's codes (§3.18 rule 4).
 | `ID_COLLATERAL_STALE` | NVIDIA chain status or reference manifest older than allowed | `freshness_unavailable` | `backoff` (after collateral refresh) | deny new decisions | [PROPOSED] |
 | `ID_REVOCATION_FEED_STALE` | consumer feed older than `identity.feed.max_staleness_s` | `freshness_unavailable` | `backoff` (after feed catch-up) | deny new grants | [PROPOSED] |
 | `ID_SELF_APPROVAL_FORBIDDEN` | subject is the signer's own node or requester | `permission_denied` | `no` | deny + audit | [PROPOSED] (SEAM-20 §3.6 seed) |
-| `ID_FLOOR_ROLLBACK` | a stored or presented generation is below the floor; (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) for a new console binding, a `binding_generation` not strictly above the card's console-binding floor (an equal one is refused too), and for a re-authorization, a binding that a held `ConsoleBinding` revocation entry covers (§3.16 "The `ConsoleBinding` subject") | `fenced` | `no` | management-only; recovery. Exception: a §3.19 secret-ring envelope below the installed ring generation is refused alone (audited) and the role keeps its installed generation and readiness. (0.32) Exception: a redeem whose new binding's `binding_generation` is not above the card's console-binding floor, or whose re-authorized binding a `ConsoleBinding` entry covers, is refused alone: the claim fails, no state record is journalled (the refusal is an audit-only event), the received credential is dropped, and the node keeps its state and readiness (the generation comes from the console, outside the card's trust boundary) | [PROPOSED] |
+| `ID_FLOOR_ROLLBACK` | a stored or presented generation is below the floor; (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) for a new console binding, a `binding_generation` not strictly above the card's console-binding floor (an equal one is refused too), and for a re-authorization, a binding that a held `ConsoleBinding` revocation entry covers (§3.16 "The `ConsoleBinding` subject") | `fenced` | `no` | management-only; recovery. Exception: a §3.19 secret-ring envelope below the installed ring generation is refused alone (audited) and the role keeps its installed generation and readiness. (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) Exception: a redeem whose new binding's `binding_generation` is not above the card's console-binding floor, or whose re-authorized binding a `ConsoleBinding` entry covers, is refused alone: the claim fails, no state record is journalled (the refusal is an audit-only event), the received credential is dropped, and the node keeps its state and readiness (the generation comes from the console, outside the card's trust boundary) | [PROPOSED] |
 | `ID_POLICY_UNAUTHORIZED` | policy/reference/bundle change without security-admin approval | `permission_denied` | `no` | 403 problem document | [PROPOSED] |
 | `ID_ENDPOINT_AUTHORITY_MISMATCH` | **Retired** before first use: authority/SNI mismatch is SEAM-12 `NET_MISDIRECTED` (S3 `421`) | - | - | - | Retired |
 | `ID_ENDPOINT_UNKNOWN` | **Retired** before first use: unknown or missing SNI is SEAM-12 `NET_TLS_SNI_UNKNOWN` | - | - | - | Retired |
