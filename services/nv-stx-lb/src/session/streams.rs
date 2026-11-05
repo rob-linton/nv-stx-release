@@ -1,0 +1,436 @@
+//! The Ready session as a stream multiplexer (WP-D0-16 P5-3d-1; plan
+//! `PLANS/implementation/notes/WP-D0-16-P5-3d-s3-pipeline.md` §3 P5-3d-1).
+//!
+//! One task owns the socket and `machine::Session`; callers hold a [`Client`] and talk to the task over a bounded
+//! command queue. Every §3.6 rule 8-12 decision stays the machine's (`open_stream`, `local_end`, `grant_credit`,
+//! `on_frame`, `poll`, `start_drain`); this module only executes its actions and routes each stream frame it accepted:
+//!
+//! - **Open.** [`Client::open`] sends one `REQUEST` (an encoded `Envelope`) on a stream the machine opened. A refusal
+//!   of the machine (`TooManyStreams`, `NotReady`, `IdsExhausted`) or a body over the agreed `max_frame_body` refuses the
+//!   call before any byte is sent. With `end_stream` the lb's half closes on that frame (`local_end`): a unary META call.
+//! - **Route.** A `RESPONSE`, `EVENT` or `CANCEL` the machine accepted goes to its stream's own bounded queue
+//!   (`initial_event_credits` + 1: the machine admits no more events than the credits the caller has returned, plus the
+//!   one terminal frame). A frame of a stream whose caller has gone is dropped; a full queue fails that stream, never
+//!   grows (SEAM-08 INV-RPC-16).
+//! - **Credit.** [`Stream::recv`] returns one control-event credit for every `EVENT` it hands over, so the peer's
+//!   allowance follows what the caller has consumed (§3.12).
+//! - **Ends.** A stream the machine hands back (`Unprocessed` after storage's GOAWAY, `Abandoned` at the drain budget or
+//!   a SESSION_ERROR) fails with that [`Ending`]; when the session is lost, every open stream's queue is dropped
+//!   ([`Ending::Lost`]) and the task returns [`Held::Lost`] (exit 75, P5-3c §0; P5-3d-4 replaces the exit with in-place
+//!   re-establishment).
+//!
+//! The task waits only on cancel-safe futures (the reader channel, the command queue, a tick interval and the stop
+//! future) and runs each step to completion, so no machine action is ever cut short. Frame bodies travel in
+//! [`Zeroizing`] buffers (a `CredentialAnswer` holds the scoped signing key, SEAM-08 INV-RPC-19); the session's own
+//! frame buffer is wiped after every frame. Nothing here logs a body.
+
+use std::collections::HashMap;
+use std::future::Future;
+
+use nv_stx_rpc::features::FeatureSet;
+use nv_stx_rpc::frame::{END_STREAM, FrameHeader, FrameType, HEADER_LEN};
+use nv_stx_rpc::machine::{GoAwayReason, LocalError, Phase};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
+
+use super::{Conn, Held, Ready, Rx, SessionError, TICK};
+
+/// Commands queued between the callers and the session task (SEAM-08 INV-RPC-16: bounded; a full queue makes the caller
+/// wait, it never drops a command).
+pub(crate) const COMMAND_QUEUE: usize = 64;
+
+/// Why a stream ended without its terminal frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    /// The session was lost (or the task stopped): storage may or may not have processed the request.
+    Lost,
+    /// Storage's GOAWAY named it unprocessed: execution never started, safe to reselect (§3.17, §3.22).
+    Unprocessed,
+    /// The drain budget ran out, or storage ended the session with a SESSION_ERROR, with it open (§3.22).
+    Abandoned,
+}
+
+/// Why [`Client::open`] refused before sending anything (`Lost` excepted: the session ended meanwhile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    /// The session is not Ready (draining after a GOAWAY either way).
+    NotReady,
+    /// The negotiated `max_streams` of the lb's own streams are open (SEAM-08 §3.6 rule 9).
+    TooManyStreams,
+    /// The lb's stream-id space is spent; the session must be replaced.
+    IdsExhausted,
+    /// The envelope is over the agreed `max_frame_body`.
+    TooLarge,
+    /// The session ended before the request was sent.
+    Lost,
+}
+
+impl OpenError {
+    fn from_machine(e: LocalError) -> OpenError {
+        match e {
+            LocalError::TooManyStreams => OpenError::TooManyStreams,
+            LocalError::IdsExhausted => OpenError::IdsExhausted,
+            _ => OpenError::NotReady,
+        }
+    }
+}
+
+/// One stream frame from storage.
+pub(crate) enum Inbound {
+    /// A `RESPONSE` (`end`: it carried END_STREAM).
+    Response { body: Zeroizing<Vec<u8>>, end: bool },
+    /// An `EVENT`; its credit is returned as it is handed over.
+    Event { body: Zeroizing<Vec<u8>>, end: bool },
+    /// A `CANCEL`.
+    Cancel { body: Zeroizing<Vec<u8>>, end: bool },
+}
+
+impl core::fmt::Debug for Inbound {
+    // SEAM-08 INV-RPC-19: a body may hold a CredentialAnswer's signing key; lengths only
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (kind, body, end) = match self {
+            Inbound::Response { body, end } => ("Response", body, end),
+            Inbound::Event { body, end } => ("Event", body, end),
+            Inbound::Cancel { body, end } => ("Cancel", body, end),
+        };
+        f.debug_struct(kind)
+            .field("len", &body.len())
+            .field("end", end)
+            .finish()
+    }
+}
+
+/// What a stream's queue carries.
+enum Item {
+    Frame(Inbound),
+    End(Ending),
+}
+
+enum Command {
+    Open {
+        envelope: Zeroizing<Vec<u8>>,
+        end_stream: bool,
+        reply: oneshot::Sender<Result<(u64, mpsc::Receiver<Item>), OpenError>>,
+    },
+    Credit {
+        stream: u64,
+        events: u32,
+    },
+}
+
+/// A handle on the session task. Cloning it is cheap; every clone feeds the same bounded command queue.
+#[derive(Clone)]
+pub(crate) struct Client {
+    commands: mpsc::Sender<Command>,
+    features: FeatureSet,
+}
+
+impl core::fmt::Debug for Client {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Client")
+            .field("features", &self.features)
+            .finish_non_exhaustive()
+    }
+}
+
+// Until P5-3d-2 hands the client to the `lb.s3` pipeline, only the META client and the tests open streams.
+#[allow(
+    dead_code,
+    reason = "called by the lb.s3 pipeline from WP-D0-16 P5-3d-2; exercised by the session and META tests"
+)]
+impl Client {
+    /// The session's negotiated feature set.
+    pub(crate) fn features(&self) -> FeatureSet {
+        self.features
+    }
+
+    /// Opens a stream and sends `envelope` (an encoded `Envelope`) as its `REQUEST`; with `end_stream` the lb's half
+    /// closes on it. Returns once the frame is sent, or the refusal.
+    ///
+    /// # Errors
+    /// [`OpenError`]: the machine's refusal, an envelope over `max_frame_body`, or a session that ended.
+    pub(crate) async fn open(
+        &self,
+        envelope: Zeroizing<Vec<u8>>,
+        end_stream: bool,
+    ) -> Result<Stream, OpenError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Open {
+                envelope,
+                end_stream,
+                reply,
+            })
+            .await
+            .map_err(|_| OpenError::Lost)?;
+        let (id, frames) = answer.await.map_err(|_| OpenError::Lost)??;
+        Ok(Stream {
+            id,
+            frames,
+            commands: self.commands.clone(),
+            owed: 0,
+        })
+    }
+}
+
+#[cfg(test)]
+impl Client {
+    /// Resolves once the session task has ended (its command queue is gone). Lets a test hold every credit back
+    /// until the session has acted on all of storage's frames.
+    pub(crate) async fn closed(&self) {
+        self.commands.closed().await;
+    }
+}
+
+/// One of the lb's open streams: its frames, in order.
+pub(crate) struct Stream {
+    id: u64,
+    frames: mpsc::Receiver<Item>,
+    commands: mpsc::Sender<Command>,
+    /// Credits for events already handed over, returned before the next wait.
+    owed: u32,
+}
+
+impl core::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Stream")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "called by the lb.s3 pipeline from WP-D0-16 P5-3d-2; exercised by the session and META tests"
+)]
+impl Stream {
+    /// The stream id.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The next frame of this stream. Every `EVENT` handed over earns storage one control-event credit back, returned
+    /// before this call waits for the next frame (§3.12), so storage's allowance follows what the caller has consumed.
+    /// Cancel-safe: a cancelled call loses neither a frame nor a credit.
+    ///
+    /// # Errors
+    /// The [`Ending`] of a stream that ended without its terminal frame.
+    pub(crate) async fn recv(&mut self) -> Result<Inbound, Ending> {
+        if self.owed > 0 {
+            // SEAM-08 INV-RPC-16: the credit goes back only once the caller has taken the event; a session that is gone
+            // takes none, and the wait below reports it
+            if let Ok(permit) = self.commands.reserve().await {
+                permit.send(Command::Credit {
+                    stream: self.id,
+                    events: self.owed,
+                });
+            }
+            self.owed = 0;
+        }
+        match self.frames.recv().await {
+            Some(Item::Frame(f)) => {
+                if let Inbound::Event { end: false, .. } = f {
+                    self.owed = self.owed.saturating_add(1);
+                }
+                Ok(f)
+            }
+            Some(Item::End(e)) => Err(e),
+            None => Err(Ending::Lost),
+        }
+    }
+}
+
+/// [`super::serve`].
+pub(crate) fn serve(
+    r: Ready,
+    stop: impl Future<Output = ()>,
+) -> (Client, impl Future<Output = Held>) {
+    let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
+    let client = Client {
+        commands,
+        features: r.negotiated.features,
+    };
+    (client, run(r, queue, stop))
+}
+
+/// What woke the task.
+enum Wake {
+    Stop,
+    Command(Option<Command>),
+    Frame(Rx),
+    Tick,
+}
+
+/// The routes of the lb's open streams, by id.
+type Routes = HashMap<u64, mpsc::Sender<Item>>;
+
+async fn run(
+    mut r: Ready,
+    mut queue: mpsc::Receiver<Command>,
+    stop: impl Future<Output = ()>,
+) -> Held {
+    let mut stop = std::pin::pin!(stop);
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut routes = Routes::new();
+    let mut callers = true;
+    // SEAM-08 INV-RPC-16: a stream's queue holds the events its credits allow plus its terminal frame
+    let depth = usize::try_from(r.negotiated.limits.initial_event_credits)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    loop {
+        // only cancel-safe waits here; the step below always runs to completion
+        let wake = tokio::select! {
+            () = &mut stop => Wake::Stop,
+            c = queue.recv(), if callers => Wake::Command(c),
+            p = r.conn.sock.recv() => Wake::Frame(p),
+            _ = tick.tick() => Wake::Tick,
+        };
+        let step = match wake {
+            Wake::Stop => {
+                let phase = r.conn.session.phase();
+                if phase == Phase::Ready || phase == Phase::Draining {
+                    let now = r.conn.now();
+                    let goaway = r.conn.session.start_drain(GoAwayReason::Drain, now);
+                    let _ = r.conn.run_actions(goaway).await;
+                }
+                return Held::Stopped;
+            }
+            Wake::Command(None) => {
+                // every handle is gone; the session is still held until it is lost or stopped
+                callers = false;
+                Ok(())
+            }
+            Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, c, depth).await,
+            Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
+            Wake::Tick => {
+                let actions = r.conn.session.poll(r.conn.now());
+                r.conn.run_actions(actions).await
+            }
+        };
+        hand_back(&mut r.conn, &mut routes);
+        if let Err(e) = step {
+            // every route is dropped with the task: each open stream's caller sees Ending::Lost
+            return Held::Lost(e);
+        }
+    }
+}
+
+/// Fails the callers of the streams the machine handed back.
+fn hand_back(conn: &mut Conn, routes: &mut Routes) {
+    for (id, ending) in conn.ended.drain(..) {
+        if let Some(tx) = routes.remove(&id) {
+            // a full queue cannot take the ending; dropping the route still ends the stream (Lost)
+            let _ = tx.try_send(Item::End(ending));
+        }
+    }
+}
+
+async fn command(
+    conn: &mut Conn,
+    routes: &mut Routes,
+    c: Command,
+    depth: usize,
+) -> Result<(), SessionError> {
+    match c {
+        Command::Open {
+            envelope,
+            end_stream,
+            reply,
+        } => {
+            let opened = open(conn, &envelope, end_stream).await?;
+            let answer = opened.map(|id| {
+                let (tx, rx) = mpsc::channel(depth);
+                routes.insert(id, tx);
+                (id, rx)
+            });
+            // a caller that has gone leaves the route closed; its frames are dropped on arrival
+            let _ = reply.send(answer);
+            Ok(())
+        }
+        Command::Credit { stream, events } => match conn.session.grant_credit(stream, events) {
+            Ok(a) => conn.run_actions(vec![a]).await,
+            // the stream ended (or storage's half closed): a credit for it is moot
+            Err(_) => Ok(()),
+        },
+    }
+}
+
+/// Opens one stream and sends its REQUEST. The outer error ends the session; the inner one refuses the call only.
+async fn open(
+    conn: &mut Conn,
+    envelope: &[u8],
+    end_stream: bool,
+) -> Result<Result<u64, OpenError>, SessionError> {
+    let limits = conn.session.decode_limits();
+    // checked before the machine opens a stream, so a refused body never leaves a stream half open
+    let Some(len) = u32::try_from(envelope.len())
+        .ok()
+        .filter(|l| *l <= limits.body_bound())
+    else {
+        return Ok(Err(OpenError::TooLarge));
+    };
+    // SEAM-08 INV-RPC-16: the machine bounds the lb's open streams by the negotiated max_streams; a full table refuses
+    // the call, it never evicts an open stream
+    let id = match conn.session.open_stream() {
+        Ok(id) => id,
+        Err(e) => return Ok(Err(OpenError::from_machine(e))),
+    };
+    let flags = if end_stream { END_STREAM } else { 0 };
+    let header = FrameHeader::new(FrameType::Request, flags, id, len, limits)
+        .map_err(|_| SessionError::Local("a REQUEST header the session's limits refuse"))?;
+    conn.send_frame(&header, envelope).await?;
+    if end_stream {
+        // the lb's half closed with the REQUEST (a unary call)
+        conn.session
+            .local_end(id)
+            .map_err(|_| SessionError::Local("local_end on the stream just opened"))?;
+    }
+    Ok(Ok(id))
+}
+
+/// One received event: the frame is fed to the machine, then (if the machine accepted it and it is a stream frame of
+/// the lb's) routed to its stream. The session's frame buffer is wiped either way.
+async fn frame(conn: &mut Conn, routes: &mut Routes, got: Rx) -> Result<(), SessionError> {
+    let (h, n) = conn.take(got).await?;
+    let fed = conn.feed(h, n).await;
+    if fed.is_ok() {
+        route(conn, routes, h, n);
+    }
+    conn.wipe(n);
+    fed
+}
+
+fn route(conn: &Conn, routes: &mut Routes, h: FrameHeader, n: usize) {
+    let id = h.stream_id();
+    let end = h.flags() & END_STREAM != 0;
+    let make: fn(Zeroizing<Vec<u8>>, bool) -> Inbound = match h.frame_type() {
+        FrameType::Response => |body, end| Inbound::Response { body, end },
+        FrameType::Event => |body, end| Inbound::Event { body, end },
+        FrameType::Cancel => |body, end| Inbound::Cancel { body, end },
+        _ => return,
+    };
+    // the machine accepted it, so it is an open stream; one the lb did not open (storage's own REQUEST) has no route
+    let Some(tx) = routes.get(&id) else {
+        return;
+    };
+    let body = Zeroizing::new(conn.buf.get(HEADER_LEN..n).unwrap_or_default().to_vec());
+    match tx.try_send(Item::Frame(make(body, end))) {
+        Ok(()) if end => {
+            routes.remove(&id);
+        }
+        Ok(()) => {}
+        Err(TrySendError::Closed(_)) => {
+            routes.remove(&id);
+        }
+        Err(TrySendError::Full(_)) => {
+            // SEAM-08 INV-RPC-16: a stream queue never grows past its bound; that stream fails (Lost), the others go on
+            routes.remove(&id);
+            tracing::warn!(
+                stream = id,
+                "a storage stream frame found its queue full; the stream is failed"
+            );
+        }
+    }
+}

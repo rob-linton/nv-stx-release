@@ -11,18 +11,25 @@ use super::fixtures::{
 };
 use super::*;
 use crate::config::{IdentityFiles, process_uids};
+use nv_stx_net::proc_ids::ProcessIds;
 
 /// This process's own uid, and an overflow uid that never equals it: each rule is proven in every environment, the
 /// aarch64 ci leg's unmapped user namespace included (as `config/tests.rs`).
-fn mapped(key: &'static str) -> Result<(u32, u32), LbConfigError> {
-    let (me, _) = process_uids(key)?;
-    Ok((me, u32::MAX))
+fn mapped(key: &'static str) -> Result<ProcessIds, LbConfigError> {
+    let me = process_uids(key)?.euid;
+    Ok(ProcessIds {
+        euid: me,
+        overflow: u32::MAX,
+    })
 }
 
 /// The view of another uid: every file this process wrote is then foreign.
-fn other_uid(key: &'static str) -> Result<(u32, u32), LbConfigError> {
-    let (me, _) = process_uids(key)?;
-    Ok((me.wrapping_add(1), u32::MAX))
+fn other_uid(key: &'static str) -> Result<ProcessIds, LbConfigError> {
+    let me = process_uids(key)?.euid;
+    Ok(ProcessIds {
+        euid: me.wrapping_add(1),
+        overflow: u32::MAX,
+    })
 }
 
 fn scratch(tag: &str) -> PathBuf {
@@ -212,9 +219,12 @@ fn the_private_file_rule_holds_on_the_opened_file() {
         (K_KEY, "must be owned by the lb's uid")
     );
     // DENY: ownership that cannot be established (an unmapped uid reads as the overflow uid)
-    let unmapped = |key: &'static str| -> Result<(u32, u32), LbConfigError> {
-        let (me, _) = process_uids(key)?;
-        Ok((me, me))
+    let unmapped = |key: &'static str| -> Result<ProcessIds, LbConfigError> {
+        let me = process_uids(key)?.euid;
+        Ok(ProcessIds {
+            euid: me,
+            overflow: me,
+        })
     };
     assert_eq!(
         field_rule(load(&files(&b), unmapped, NOW_MS + 1).expect_err("unmapped")),

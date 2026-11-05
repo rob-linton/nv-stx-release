@@ -22,6 +22,15 @@ mod admission;
 #[cfg(feature = "bed-file-identity")]
 mod session;
 
+// WP-D0-16 P5-3d-1: the C2 META client on the storage session (SEAM-08 §3.20, §3.28; SEAM-03 §3.16); bed builds only,
+// like the session it runs on
+#[cfg(feature = "bed-file-identity")]
+#[allow(
+    dead_code,
+    reason = "called by the lb.s3 pipeline from WP-D0-16 P5-3d-2; unit-tested here"
+)]
+mod meta;
+
 // WP-D0-16 P5-3d-0: the `lb.s3` listener and its not-ready 503 (SEAM-12 §3.4, §3.6, §3.7; SEAM-07 §3.22, §3.23); bed
 // builds only, like the session
 #[cfg(feature = "bed-file-identity")]

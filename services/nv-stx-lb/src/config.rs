@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 
 use nv_stx_config::effective::{ConfigError, EffectiveConfig};
 use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
+#[cfg(feature = "bed-file-identity")]
+use nv_stx_net::proc_ids::OwnerRefusal;
+use nv_stx_net::proc_ids::{self, ProcIdsError, ProcessIds};
 use nv_stx_net::registry::ListenerId;
 use serde::Deserialize;
 
@@ -214,14 +217,14 @@ pub(crate) struct KeyFileFacts {
 }
 
 /// The private-key rule, pure so that it holds in every environment: a regular file, mode 0600 or tighter (no group or
-/// other bits), owned by this process's uid `me`. When `me` is the kernel overflow uid, this process runs in a user
-/// namespace that does not map it, and every unmapped owner (root's included) reads as that same uid, so ownership
+/// other bits), owned by this process's effective uid under `ids`, through SEAM-13's one rule
+/// ([`proc_ids::owner_rule`], INV-ID-58). When the effective uid is the kernel overflow uid, this process runs in a
+/// user namespace that does not map it, and every unmapped owner (root's included) reads as that same uid, so ownership
 /// cannot be established and the key is refused (fail closed; the aarch64 ci leg's nested unmapped `unshare -U`).
 #[cfg(feature = "bed-file-identity")]
 pub(crate) fn check_key_facts(
     f: KeyFileFacts,
-    me: u32,
-    overflow: u32,
+    ids: ProcessIds,
     key: &'static str,
 ) -> Result<(), LbConfigError> {
     if !f.regular {
@@ -232,44 +235,32 @@ pub(crate) fn check_key_facts(
     }
     // SEAM-13 INV-ID-14: a key another user controls is never accepted, and one whose owner cannot be told apart from
     // ours is not either
-    if me == overflow {
-        return Err(field(
+    // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first
+    match proc_ids::owner_rule(f.owner, ids) {
+        Ok(()) => Ok(()),
+        Err(OwnerRefusal::NotOwner) => Err(field(key, "must be owned by the lb's uid")),
+        Err(_) => Err(field(
             key,
             "cannot establish file ownership (this process's uid is unmapped)",
-        ));
+        )),
     }
-    if f.owner != me {
-        return Err(field(key, "must be owned by the lb's uid"));
-    }
-    Ok(())
 }
 
-/// Where the key-file check reads this process's view of uids: `(me, overflow)` for the key it reports against.
-/// [`process_uids`] in the product; a test may pass another view of the same process (`config/tests.rs`).
-pub(crate) type UidView = fn(&'static str) -> Result<(u32, u32), LbConfigError>;
+/// Where the key-file check reads this process's view of uids, for the key it reports against: [`process_uids`] in the
+/// product; a test may pass another view of the same process (`config/tests.rs`). Crate-private, so no caller outside
+/// the lb chooses the view (SEAM-13 §3.5 item 1: no public bypass).
+pub(crate) type UidView = fn(&'static str) -> Result<ProcessIds, LbConfigError>;
 
-/// This process's view: its effective uid, from the `Uid:` line of `/proc/self/status` (the owner of `/proc/self` would
-/// read as root for a non-dumpable process, which would let a root-owned key pass as ours), and the kernel overflow uid
-/// (`/proc/sys/kernel/overflowuid`), what an unmapped uid reads as. Either unreadable fails closed.
-pub(crate) fn process_uids(key: &'static str) -> Result<(u32, u32), LbConfigError> {
-    let status = std::fs::read_to_string("/proc/self/status")
-        .map_err(|_| field(key, "cannot read this process's uid"))?;
-    let me = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|ids| ids.split_whitespace().nth(1))
-        .and_then(|euid| euid.parse::<u32>().ok())
-        .ok_or_else(|| field(key, "cannot read this process's uid"))?;
-    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .ok_or_else(|| {
-            field(
-                key,
-                "cannot establish file ownership (the kernel overflow uid is unreadable)",
-            )
-        })?;
-    Ok((me, overflow))
+/// This process's view, from SEAM-13's one reader ([`proc_ids::current`], INV-ID-58): its effective uid and the
+/// kernel overflow uid, what an unmapped uid reads as. Either source unreadable or malformed fails closed.
+pub(crate) fn process_uids(key: &'static str) -> Result<ProcessIds, LbConfigError> {
+    proc_ids::current().map_err(|e| match e {
+        ProcIdsError::OverflowUnreadable | ProcIdsError::OverflowMalformed => field(
+            key,
+            "cannot establish file ownership (the kernel overflow uid is unreadable)",
+        ),
+        _ => field(key, "cannot read this process's uid"),
+    })
 }
 
 /// A private key file on disk, judged by [`check_key_facts`] against `uids`.
@@ -277,13 +268,13 @@ pub(crate) fn process_uids(key: &'static str) -> Result<(u32, u32), LbConfigErro
 fn private_key_file(p: &Path, key: &'static str, uids: UidView) -> Result<(), LbConfigError> {
     use std::os::unix::fs::MetadataExt;
     let md = std::fs::symlink_metadata(p).map_err(|_| field(key, "cannot be read"))?;
-    let (me, overflow) = uids(key)?;
+    let ids = uids(key)?;
     let facts = KeyFileFacts {
         regular: md.file_type().is_file(),
         mode: md.mode(),
         owner: md.uid(),
     };
-    check_key_facts(facts, me, overflow, key)
+    check_key_facts(facts, ids, key)
 }
 
 /// Reads and validates the lb's effective configuration (SEAM-19 §3.10, `nv-stx.lb-config.v1`), with this process's

@@ -1282,6 +1282,32 @@ pub struct Footprint {
 }
 ```
 
+**The JSON form of `Measured<T>`** [PROPOSED; SEAM-17 0.17]. It is an internally tagged object; the code lives in
+`nv-stx-mgmt-api::footprint`.
+- A measurement: `{"status": "measured", "value": <T>, "interval_s": <u32>, "method": <string>, "as_of":
+  <Rfc3339Millis>}`.
+- No measurement: `{"status": "unavailable", "reason": <string>}`.
+- Rules:
+  - `method` and `reason` are non-empty.
+  - `interval_s` is at least 1; `0` is refused. It is the length of the window the value belongs to. A reading taken
+    at one instant (a gauge such as `memory.current`) carries the window it was taken in, with `as_of` at that
+    window's end.
+  - `as_of` is §3.4's `Rfc3339Millis` (L489): exactly `YYYY-MM-DDTHH:MM:SS.sssZ`, UTC.
+  - Any other `status`, a missing member or an unknown member is refused.
+  - The type has no default value, so no serialization path produces a measured `0` for a failed read (INV-MGT-44).
+- **The `T`s 0.17 allows, and the JSON form of each `value`.** The form depends on the type, never on the value:
+  - `u64`: always a canonical decimal string (no sign, no leading zero, `"0"` allowed, at most `u64::MAX`), as §3.15
+    carries the expected generations and SEAM-02 §3.8 carries 64-bit values. A JSON number is refused, and so are
+    `"05"`, `"-1"`, `"+1"`, `""` and any value above `u64::MAX`.
+  - `u32`, `u16` and `u8`: a JSON integer within the type's range.
+  - `Decimal` (the `Footprint` view's ratios): §3.16's `ExactDecimal` in its canonical string form
+    (§3.16's `parse_canonical`), never a JSON number. Its `MeasuredValue` impl lands with `ExactDecimal`'s code,
+    which is not built yet; until then only the integer `T`s exist in `nv-stx-mgmt-api::footprint`.
+  - There is no float `T` in 0.17. Adding one needs a new seam version.
+- **OD-MGT-38, closed in draft (b), SEAM-17 owner ruling, 5 November 2026:** every `u64` `value` is a decimal string,
+  whatever its size. Option (a) is recorded and rejected: a JSON integer, with a measurement above 2^53 - 1 reported
+  as `unavailable` (`exceeds-json-integer`). It hides a real measurement, and its form would depend on the value.
+
 ### 3.12 Zero-plugin host route set
 
 [ARCH] With zero plugins the host authenticates a node administrator, serves its API, verifies packages under
@@ -3702,6 +3728,7 @@ satisfy them [ARCH] (PCFG §7 L201).
 | OD-MGT-35 | Ordering of a cluster `Operation` record (admin-domain family `0x0A`, tenant or system scope only) with a namespace-scoped mutation answered 202, when one transaction carries exactly one scope (SEAM-03 §3.3) | (a) two-step: admin-domain `Operation` written `Queued` first, then the namespace transaction with mutation, namespace `Idempotency` record (holding `operation_id`) and audit; orphans reconciled to `Failed`/`effect = none`; (b) SEAM-03 adds a namespace-domain `Operation` family so both commit in one transaction | (a) as §3.7, because it needs no new record family; (b) if SEAM-03 prefers one-transaction acknowledgement | M0 with SEAM-03 |
 | OD-MGT-36 | How ADMIN's `/v1/system/recovery` (ADMIN §4 L140) relates to `/v1/recovery` and `S/recovery-plans` | (a) alias of `/v1/recovery`; (b) alias of `S/recovery-plans`; (c) a cluster-authority read-only recovery-status route linking both | (c) as §3.20: (a) and (b) are aliases two paths would serve, which the drift check forbids (COV §1 L27), and `/v1/recovery` is node-scoped with its own identity | M0 with SEAM-24 |
 | OD-MGT-37 | (0.16) The `node_activation` claim secret's lifetime (SEAM-14 OD-AUZ-32; §3.10.5). A local consume uses no secret, so the lifetime binds only the remote consume (S4e) | (a) no expiry; local `claim-info` is the recovery from a leaked secret; (b) a lifetime bound to the boot on the monotonic clock: a secret is valid for a fixed time after its generation within the boot that issued it, and a reboot expires every open secret, which a local `claim-info` replaces; (c) a wall-clock expiry checked only under trusted time | (b), as SEAM-14 recommends: it keeps the expiry off the untrusted card clock (SEAM-14 OD-AUZ-05) and meets MVP §18 L1340's expired-code check. The value (24 h proposed) and the `0x8023` field are payload version 2, decided before S4e ships. An expired secret is refused like a consumed claim (`AUZ_BOOTSTRAP_CLOSED`) | DEV-0, before WP-D0-05 S4e (owner nv-stx) |
+| OD-MGT-38 | How a `u64` `Measured<T>` value travels in JSON (§3.11.1) | (a) a JSON integer, with a value above 2^53 - 1 reported as `unavailable` with reason `exceeds-json-integer`; (b) every `u64` `value` is a canonical decimal string, whatever its size, as §3.15's generations and SEAM-02 §3.8's 64-bit values are | Closed in draft (b), SEAM-17 owner ruling, 5 November 2026: (a) hides a real measurement and makes the form depend on the value | M0 (closed in draft; SEAM-17 0.17) |
 
 ## 13 Change protocol
 

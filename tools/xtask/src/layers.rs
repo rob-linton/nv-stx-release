@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One `[[forbidden]]` rule.
 #[derive(Debug, Clone, Deserialize)]
@@ -499,6 +499,24 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
         // since a feature-unified build compiles them all)
         let mut files = Vec::new();
         for sub in ["src", "examples", "tests", "benches"] {
+            // SEAM-01 INV-WS-40: the walk does not follow a symlink, so a symlinked file or directory would compile
+            // unread by every scan here (a second copy of a scanned file): refuse it.
+            let (links, unreadable) = package_symlinks(&p.dir.join(sub));
+            for s in links {
+                f.err(format!(
+                    "INV-WS-40: {}: a symlink under a package's src/, examples/, tests/ or benches/ is not read by \
+                     the source scans; replace it with the file it points to (CT-WS-66)",
+                    s.display()
+                ));
+            }
+            // fail closed: a directory the walk cannot list could hold a file no scan reads (#664 owner review L3)
+            for d in unreadable {
+                f.err(format!(
+                    "INV-WS-40: {}: could not be read under a package's src/, examples/, tests/ or benches/, so the \
+                     source scans cannot check it; make it readable (CT-WS-66)",
+                    d.display()
+                ));
+            }
             for (path, text) in rust_sources(&p.dir.join(sub)) {
                 for e in kernel_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
@@ -507,10 +525,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| path.clone());
-                // SEAM-01 INV-WS-40: the buffer broker's sealed entry points, every target (CT-WS-66; SEAM-09 INV-TR-45)
-                for e in buffer_seal_violations(&p.name, &rel, &text) {
-                    f.err(format!("INV-WS-40: {path}: {e}"));
-                }
                 files.push((rel, text));
             }
         }
@@ -552,9 +566,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 for e in kernel_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
-                for e in buffer_seal_violations(&p.name, &rel, &text) {
-                    f.err(format!("INV-WS-40: {shown}: {e}"));
-                }
                 extra_dev.insert(rel.clone(), dev);
                 files.push((rel, text));
             }
@@ -572,6 +583,18 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             for e in dev_only_constructor_violations(&p.name, rel, text, test_file, layers) {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
+        }
+        // SEAM-13 INV-ID-58: the process's uids are read only by nv_stx_net::proc_ids (SEAM-01 CT-WS-64, 0.55)
+        let shown = p
+            .dir
+            .strip_prefix(&ws.root)
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.dir.to_string_lossy().into_owned());
+        // (the walked files and every file they reach through `include!` or `#[path]`, one function the tests call)
+        for e in
+            proc_self_reader_findings(&p.name, layers.layer_of(&p.name), &shown, &p.dir, &files)
+        {
+            f.err(e);
         }
         // SEAM-01 INV-WS-40: `include!` and `#[path]` targets of any extension are compiled, so the same scans read
         // them; a computed include, an out-of-package include in product code and a missing target are refused
@@ -611,7 +634,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
             for e in errs {
                 f.err(format!("INV-WS-40: {}: {rel}: {e}", p.name));
             }
-            for (target, ttext) in &reached {
+            for (target, ttext, _) in &reached {
                 let shown = target.display();
                 let own = scanned.get(target);
                 // the kernel-only scan does not depend on the file's kind, so a walked file is already covered
@@ -621,11 +644,6 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
                     for e in mint_seal_violations(&p.name, rel, ttext) {
-                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
-                    }
-                    // an included file is read under the includer's location: only an include from the kernel's
-                    // buffers module may carry a sealed buffer entry point
-                    for e in buffer_seal_violations(&p.name, rel, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // SEAM-01 INV-WS-40: an included file is read under its includer's package and kind (0.53, G5)
@@ -869,21 +887,32 @@ fn literal_at(raw: &str, at: usize, what: &'static str) -> IncludeSite {
     }
 }
 
-/// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively and returns every reached file as
-/// (canonical path, text), with the refusals: a computed site, a renamed `include` macro, a `#[path]` in an inline
-/// module, a missing or unreadable target, and, when `product`, a target outside `pkg_dir`. A reached file inherits
-/// `product` from the file that includes it (SEAM-01 0.43, INV-WS-40). Every reached file's out-of-line `mod x;`
-/// children ([`module_children`]) are reached too, recursively, under the same checks (0.53).
+/// One file reached by [`follow_includes`]: (canonical path, text, every site that reaches it as (the file holding
+/// the site, `"include!"`, `"#[path]"` or `"mod"`)). A file is read and followed once, but every reaching site is
+/// kept, so a rule that depends on how a file is pulled in (CT-WS-64: `include!` compiles a test-only file into its
+/// includer, a `#[cfg(test)] #[path]` module or `mod x;` child does not) sees each route (SEAM-01 0.55).
+pub type ReachedFile = (
+    std::path::PathBuf,
+    String,
+    Vec<(std::path::PathBuf, &'static str)>,
+);
+
+/// Follows the `include!`/`#[path]` targets of `file` (text `raw`) recursively and returns every reached file as a
+/// [`ReachedFile`], with the refusals: a computed site, a renamed `include` macro, a `#[path]` in an inline module, a
+/// missing or unreadable target, and, when `product`, a target outside `pkg_dir`. A reached file inherits `product`
+/// from the file that includes it (SEAM-01 0.43, INV-WS-40). Every reached file's out-of-line `mod x;` children
+/// ([`module_children`]) are reached too, recursively, under the same checks (0.53), with the route `"mod"`.
 pub fn follow_includes(
     pkg_dir: &Path,
     file: &Path,
     raw: &str,
     product: bool,
-) -> (Vec<(std::path::PathBuf, String)>, Vec<String>) {
-    let mut reached = Vec::new();
+) -> (Vec<ReachedFile>, Vec<String>) {
+    let mut reached: Vec<ReachedFile> = Vec::new();
     let mut errs = Vec::new();
     let root = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
-    let mut seen = BTreeSet::new();
+    // canonical path -> index into `reached` (usize::MAX for a target refused as unreadable)
+    let mut seen: BTreeMap<std::path::PathBuf, usize> = BTreeMap::new();
     // (file, text, how its `mod x;` children resolve: None for the walked file itself, whose children the main
     // walk and `target_module_files` read; Some((resolution path, owns its directory)) for a reached file)
     type Entry = (
@@ -915,19 +944,27 @@ pub fn follow_includes(
                     ));
                     continue;
                 }
-                if !seen.insert(canon.clone()) {
+                // a file already reached gains this child declaration as another route
+                if let Some(&k) = seen.get(&canon) {
+                    if let Some(r) = reached.get_mut(k) {
+                        r.2.push((from.clone(), "mod"));
+                    }
                     continue;
                 }
                 match read(&canon) {
                     Ok(t) => {
-                        reached.push((canon.clone(), t.clone()));
+                        seen.insert(canon.clone(), reached.len());
+                        reached.push((canon.clone(), t.clone(), vec![(from.clone(), "mod")]));
                         stack.push((canon, t, Some((child, child_owns))));
                     }
-                    Err(_) => errs.push(format!(
-                        "`mod` child {} of {} is not readable (fail closed)",
-                        child.display(),
-                        from.display()
-                    )),
+                    Err(_) => {
+                        seen.insert(canon, usize::MAX);
+                        errs.push(format!(
+                            "`mod` child {} of {} is not readable (fail closed)",
+                            child.display(),
+                            from.display()
+                        ));
+                    }
                 }
             }
         }
@@ -974,20 +1011,29 @@ pub fn follow_includes(
                 ));
                 continue;
             }
-            if !seen.insert(target.clone()) {
+            // a file already reached gains this site as another route, and is not read or followed again (an
+            // unreadable one is refused once)
+            if let Some(&k) = seen.get(&target) {
+                if let Some(r) = reached.get_mut(k) {
+                    r.2.push((from.clone(), what));
+                }
                 continue;
             }
             match read(&target) {
                 Ok(t) => {
-                    reached.push((target.clone(), t.clone()));
+                    seen.insert(target.clone(), reached.len());
+                    reached.push((target.clone(), t.clone(), vec![(from.clone(), what)]));
                     // a `#[path]` target and an `include!`d file both resolve their children beside themselves
                     let at = dir.join(&lit);
                     stack.push((target, t, Some((at, true))));
                 }
-                Err(_) => errs.push(format!(
-                    "{what} \"{lit}\" in {} names no readable file (fail closed)",
-                    from.display()
-                )),
+                Err(_) => {
+                    seen.insert(target, usize::MAX);
+                    errs.push(format!(
+                        "{what} \"{lit}\" in {} names no readable file (fail closed)",
+                        from.display()
+                    ));
+                }
             }
         }
     }
@@ -1766,13 +1812,13 @@ fn in_ranges(code: u32, ranges: &[String]) -> bool {
 /// ways a name scan loses a type. Unlike [`renames`], `as` outside a `use` (a qualified path `<Name as Tr>`, a cast)
 /// is not a rename (SEAM-01 0.53).
 fn renames_by_use_or_type(code: &str, name: &str) -> bool {
-    let in_use =
-        Regex::new(&format!(r"\buse\b[^;]*\b{name}\s+as\b")).is_ok_and(|re| re.is_match(code));
-    let alias = Regex::new(&format!(
-        r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{name}\b"
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2) also `use …::Name::{self as X}`
+    let in_use = Regex::new(&format!(
+        r"\buse\b[^;]*\b{name}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"
     ))
     .is_ok_and(|re| re.is_match(code));
-    in_use || alias
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) the alias half reads every alias with its brackets
+    in_use || aliases_name(code, name)
 }
 
 /// One route to `TypedId::generate` found in scanned code (SEAM-01 0.53, G1-G8).
@@ -1960,44 +2006,508 @@ fn brace_span(b: &[u8], open: usize) -> (usize, usize) {
     (open, b.len())
 }
 
-/// The spans of every `impl … for $t { … }` (also `for path::$t`): a trait implemented for a type a macro
-/// invocation chooses, so `Self::` inside names a type the scans cannot see (`impl Tr for $t { … Self::generate(e) … }`
-/// with `$t` = `CommitId`; SEAM-01 0.53, /check-security MED-1). An inherent `impl $t { … }` is not one: rustc accepts
-/// an inherent impl only for a type of the defining crate, never for a DM registry type.
-fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
-    let Ok(re) = Regex::new(
-        // `for (T)` and `for(T)` name `T` too (0.53, /check-security LOW-1 on #614)
-        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*\$[^{;]*\{",
-    ) else {
+/// The identifier starting at `code[i]`, if one starts there (not inside a longer identifier), with its end offset.
+fn word_at(code: &str, i: usize) -> Option<(&str, usize)> {
+    let b = code.as_bytes();
+    if !b
+        .get(i)
+        .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
+        || (i > 0 && is_ident_byte(b[i - 1]))
+    {
+        return None;
+    }
+    let mut e = i;
+    while e < b.len() && is_ident_byte(b[e]) {
+        e += 1;
+    }
+    code.get(i..e).map(|w| (w, e))
+}
+
+/// The path segments a type expression starts with, read the way the scans read an implementing type or an alias's
+/// right-hand side (SEAM-01 0.62, /check-security MED-1 and MED-2 on #614). Removed first, repeatedly: blanks, a
+/// leading `::`, `&`, a lifetime, `mut`, `dyn` and redundant parentheses (`((CommitId))` reads as `CommitId`; a
+/// parenthesis holding a top-level comma is a tuple, which names no path). A segment is an identifier or a macro
+/// metavariable (`$t`, also a bare `$` before a repetition). A qualified path `<T as Tr>::X` or `<T>::X` reads as the
+/// segments of `T`, `Tr` and `X` ([`qualified_type_path`]); its value is still unknown to the scans
+/// ([`qualified_type`]). `None` when the text starts with no path: a tuple, an array, a pointer, or a
+/// `fn`/`unsafe`/`extern`/`impl` type.
+fn type_path(t: &str) -> Option<Vec<String>> {
+    let s = type_head(t)?;
+    if s.starts_with('<') {
+        return qualified_type_path(s);
+    }
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut segs = Vec::new();
+    loop {
+        i = skip_ws(b, i);
+        let seg_start = i;
+        if b.get(i) == Some(&b'$') {
+            i += 1;
+        }
+        // SEAM-01 INV-WS-40: (0.62, nv-stx7's N1 on 4ccbe9a8) a non-ASCII identifier byte is part of the segment, so
+        // `ä::CommitId` reads as the path `ä`, `CommitId` (UTF-8 continuation bytes are all non-ASCII: the cut stays on
+        // a character boundary)
+        while i < b.len() && (is_ident_byte(b[i]) || !b[i].is_ascii()) {
+            i += 1;
+        }
+        if i == seg_start {
+            break;
+        }
+        segs.push(s.get(seg_start..i).unwrap_or_default().to_owned());
+        let j = skip_ws(b, i);
+        if s.get(j..).is_some_and(|r| r.starts_with("::")) {
+            i = j + 2;
+        } else {
+            break;
+        }
+    }
+    match segs.first().map(String::as_str) {
+        None | Some("fn" | "unsafe" | "extern" | "impl") => None,
+        _ => Some(segs),
+    }
+}
+
+/// Whether the type expression `t` is a qualified path (`<T as Tr>::X`, `<T>::X`, also behind `&`, a lifetime, `mut`
+/// or parentheses): its value comes from an associated type, which the scans cannot read, so an impl for it or an
+/// alias of it names a type the scans cannot see, like a pasted one (SEAM-01 0.62, /check-security MED-D and MED-E on
+/// ac050f6f: `type Q = <CommitId as Me>::It;` in a method body, `impl Tr for <Wrap<CommitId> as Id>::It`).
+fn qualified_type(t: &str) -> bool {
+    type_head(t).is_some_and(|s| s.starts_with('<'))
+}
+
+/// `t` with blanks, a leading `::`, `&`, lifetimes, `mut`, `dyn` and redundant parentheses removed, repeatedly; `None`
+/// for a tuple (a parenthesis holding a top-level comma).
+fn type_head(t: &str) -> Option<&str> {
+    let mut s = t.trim_start();
+    loop {
+        let before = s.len();
+        if let Some(r) = s.strip_prefix("::") {
+            s = r;
+        } else if let Some(r) = s.strip_prefix('&') {
+            s = r;
+        } else if let Some(r) = s.strip_prefix('\'') {
+            // a lifetime: `'a`, `'static`, `'_`
+            s = r.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        } else if let Some((w, e)) = word_at(s, 0)
+            && matches!(w, "mut" | "dyn")
+        {
+            s = s.get(e..).unwrap_or_default();
+        } else if s.starts_with('(') {
+            // `delimited_end` is the closer's own offset (the end of the text when unbalanced)
+            let close = delimited_end(s.as_bytes(), 0);
+            let inner = s.get(1..close).unwrap_or_default();
+            if top_level_comma(inner) {
+                return None;
+            }
+            s = inner;
+        }
+        s = s.trim_start();
+        if s.len() == before {
+            break;
+        }
+    }
+    Some(s)
+}
+
+/// Whether the `for` ending at `e` opens a higher-ranked binder: `for<'a, …>` or `for<>`, the `<` followed by a
+/// lifetime or the closing `>`. Any other `<` starts a qualified-path type (`for <X as Tr>::It`).
+fn hrtb_after(b: &[u8], e: usize) -> bool {
+    let k = skip_ws(b, e);
+    b.get(k) == Some(&b'<') && matches!(b.get(skip_ws(b, k + 1)), Some(b'\'' | b'>'))
+}
+
+/// The segments of a qualified path `<T as Tr>::Rest` or `<T>::Rest`: those of `T`, then of `Tr`, then of `Rest`, so
+/// that any-segment matching ([`ImplItem::names`], [`aliases_name`]) sees the type the path names through its
+/// qualifier (SEAM-01 0.62, /check-security MED-C on 50c46ee5: `impl Tr for <super::CommitId as Id>::It`). `None` when
+/// the qualifier does not close, `T` is not a path, or no `::` segment follows (fail closed: no path).
+fn qualified_type_path(s: &str) -> Option<Vec<String>> {
+    let b = s.as_bytes();
+    let (mut depth, mut close) = (0usize, None);
+    for (k, &c) in b.iter().enumerate() {
+        match c {
+            b'<' => depth += 1,
+            b'>' if k > 0 && b[k - 1] == b'-' => {}
+            b'>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner = s.get(1..close)?;
+    // the top-level ` as ` splits the self type from the trait
+    let ib = inner.as_bytes();
+    let (mut d, mut split) = (0usize, None);
+    let mut k = 0;
+    while k < ib.len() {
+        match ib[k] {
+            b'<' | b'(' | b'[' => d += 1,
+            b'>' if k > 0 && ib[k - 1] == b'-' => {}
+            b'>' | b')' | b']' => d = d.saturating_sub(1),
+            _ if d == 0 => {
+                if let Some((w, e)) = word_at(inner, k) {
+                    if w == "as" {
+                        split = Some((k, e));
+                        break;
+                    }
+                    k = e;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    let mut segs = match split {
+        Some((a, e)) => {
+            let mut v = type_path(inner.get(..a)?)?;
+            v.extend(type_path(inner.get(e..)?).unwrap_or_default());
+            v
+        }
+        None => type_path(inner)?,
+    };
+    let rest = s.get(close + 1..)?.trim_start().strip_prefix("::")?;
+    segs.extend(type_path(rest)?);
+    Some(segs)
+}
+
+/// Whether `s` has a `,` outside every bracket it opens.
+fn top_level_comma(s: &str) -> bool {
+    let mut depth = 0usize;
+    for (k, c) in s.bytes().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b'>' if k > 0 && s.as_bytes()[k - 1] == b'-' => {}
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One `impl … for T { … }` item, its header read with its brackets (SEAM-01 0.62, /check-security MED-1a on #614).
+#[derive(Debug)]
+struct ImplItem {
+    /// The offset of `impl`.
+    start: usize,
+    /// The implementing type's path ([`type_path`]); `None` when it starts with no path (`for *const T`).
+    for_type: Option<Vec<String>>,
+    /// The implementing type is a qualified path ([`qualified_type`]), whose value the scans cannot read; also set when
+    /// the header is ambiguous (more than one header-level `for`, or a `for` after `$` or a non-ASCII byte).
+    qualified: bool,
+    /// When the header is ambiguous, the path after every header-level `for` but the last (each read up to the next
+    /// one), so a type named by any candidate counts ([`ImplItem::names`]; nv-stx7's R1 on 7fde162f).
+    other_types: Vec<Vec<String>>,
+    /// The body's (opening brace, closing brace); an unbalanced body runs to the end of the text (fail closed).
+    body: (usize, usize),
+}
+
+impl ImplItem {
+    /// The implementing type names `name` as any segment of its path (`for CommitId`, `for id::CommitId<K>`).
+    fn names(&self, name: &str) -> bool {
+        self.for_type
+            .as_ref()
+            .into_iter()
+            .chain(self.other_types.iter())
+            .any(|p| p.iter().any(|s| s == name))
+    }
+    /// A macro invocation chooses the implementing type: a segment of its path is a metavariable (`for $t`,
+    /// `for path::$t`, `for $t::Assoc`, `for $crate::X`), so `Self::` inside names a type the scans cannot see. A
+    /// qualified-path implementing type (`for <Wrap<CommitId> as Id>::It`, 0.62 MED-E) is read the same way: its value
+    /// is an associated type the scans cannot read.
+    fn pasted(&self) -> bool {
+        self.qualified
+            || self
+                .for_type
+                .as_ref()
+                .is_some_and(|p| p.iter().any(|s| s.starts_with('$')))
+    }
+}
+
+/// Every `impl … for T { … }` of `code`, read with the bracket discipline of [`angle_args`] (SEAM-01 0.62, MED-1a): a
+/// `;` or `{` inside `(…)`, `[…]`, `<…>` or a const block belongs to the bracket, so `impl Tr<[u8; 2]> for CommitId`,
+/// `impl Tr<{ 1 }> for CommitId` and `where [(); 1]: Sized` are read. At bracket and angle depth 0, a `for` that opens
+/// no binder (an HRTB `for<'a>` or `for<>` is skipped, [`hrtb_after`]; `for <X as Tr>::It` is a qualified-path type)
+/// starts the implementing type, which runs to the body (a `where` clause included; there is no `where` stop since
+/// the XO's ruling (A) on d355c151, and more than one such `for` makes the header ambiguous). A `;` or an unmatched closer at depth 0 means the `impl` was not an item (`x: impl Fn(u8) -> u8` in a
+/// parameter list, `-> impl Iterator<Item = u8>;`), and an `impl` with no header-level `for` (an inherent impl, a
+/// return-position `impl Trait { … }`) is not one either.
+fn impl_items(code: &str) -> Vec<ImplItem> {
+    let b = code.as_bytes();
+    let Ok(kw) = Regex::new(r"\bimpl\b") else {
         return Vec::new();
     };
-    re.find_iter(code)
-        .map(|m| brace_span(code.as_bytes(), m.end() - 1))
+    let mut out = Vec::new();
+    for m in kw.find_iter(code) {
+        let mut angle = 0usize;
+        let mut brackets: Vec<u8> = Vec::new();
+        let mut for_end: Option<usize> = None;
+        // every header-level `for` as (start, end) (nv-stx7's R1 on 7fde162f)
+        let mut fors: Vec<(usize, usize)> = Vec::new();
+        let mut k = m.end();
+        // (where the header stops, whether a body `{` stopped it)
+        let (stop, has_body) = loop {
+            let Some(&c) = b.get(k) else {
+                break (k, false);
+            };
+            if !brackets.is_empty() {
+                match c {
+                    b'(' | b'[' | b'{' => brackets.push(c),
+                    b')' | b']' | b'}' => {
+                        let want = match c {
+                            b')' => b'(',
+                            b']' => b'[',
+                            _ => b'{',
+                        };
+                        if brackets.pop() != Some(want) {
+                            break (k, false);
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+                continue;
+            }
+            match c {
+                b'(' | b'[' => brackets.push(c),
+                b'{' if angle > 0 => brackets.push(c),
+                b'{' => break (k, true),
+                b'<' => angle += 1,
+                b'>' if k > 0 && b[k - 1] == b'-' => {}
+                b'>' => angle = angle.saturating_sub(1),
+                b';' | b')' | b']' | b'}' => break (k, false),
+                _ if angle == 0 => {
+                    if let Some((w, e)) = word_at(code, k) {
+                        // SEAM-01 INV-WS-40: (0.62, XO ruling (A) on d355c151) the header has no `where` stop. Every
+                        // depth-0 `for` up to the body is recorded, so a `where` clause that holds one, or a raw
+                        // `r#for`/`r#where` that [`scan_code`] reads as a keyword (`impl r#for::r#where for CommitId`),
+                        // makes the header ambiguous (below): fail closed. An HRTB `for<'a>` (or `for<>`) is no
+                        // header-level `for`; `for <X as Tr>::It` is (/check-security MED-C on 50c46ee5: a
+                        // qualified-path implementing type)
+                        if w == "for" && !hrtb_after(b, e) {
+                            fors.push((k, e));
+                            for_end = Some(e)
+                        }
+                        k = e;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        };
+        // no header-level `for`: an inherent impl, or `impl` in a parameter, return or bound position
+        let Some(fe) = for_end else {
+            continue;
+        };
+        // the implementing type and any `where` clause, up to the body; [`type_path`] reads only the leading path, and a
+        // non-ASCII byte in the clause only makes `qualified` true (fail closed)
+        let ty = code.get(fe..stop).unwrap_or_default();
+        // SEAM-01 INV-WS-40: (0.62, nv-stx7's R1 on 7fde162f) a header with more than one header-level `for`, or one after
+        // `$` or a non-ASCII byte, is ambiguous: `impl Tr for CommitId where ::std::primitive::u8: r#for` (the `r#` blanked
+        // by [`scan_code`]), `äfor`, `$for`. The word readers cannot tell an identifier `for` from the keyword (N2), so
+        // every candidate's path is kept for [`ImplItem::names`] and the type is also read as unseen, fail closed
+        let ambiguous = fors.len() > 1
+            || fors
+                .iter()
+                .any(|&(s, _)| s > 0 && (b[s - 1] == b'$' || !b[s - 1].is_ascii()));
+        let other_types: Vec<Vec<String>> = if ambiguous {
+            fors.windows(2)
+                .filter_map(|w| code.get(w[0].1..w[1].0).and_then(type_path))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        out.push(ImplItem {
+            start: m.start(),
+            for_type: type_path(ty),
+            // SEAM-01 INV-WS-40: (0.62, nv-stx7's N1 on 4ccbe9a8) [`type_path`] reads a non-ASCII segment, but the
+            // other word readers are ASCII-only (N2), so a non-ASCII implementing type (`impl Tr for ä::CommitId`) is
+            // also read like a qualified one, unseen: `Self::generate` inside is refused, fail closed
+            qualified: qualified_type(ty) || !ty.is_ascii() || ambiguous,
+            other_types,
+            // a header with no literal body (`impl Tr for Ty $body` in a macro) still names its type, with an empty span
+            body: if has_body {
+                brace_span(b, stop)
+            } else {
+                (stop, stop)
+            },
+        });
+    }
+    out
+}
+
+/// The spans of every `impl … for $t { … }` ([`ImplItem::pasted`]): a trait implemented for a type a macro invocation
+/// chooses, so `Self::` inside names a type the scans cannot see (`impl Tr for $t { … Self::generate(e) … }` with `$t`
+/// = `CommitId`; SEAM-01 0.53, /check-security MED-1). An inherent `impl $t { … }` is not one: rustc accepts an
+/// inherent impl only for a type of the defining crate, never for a DM registry type.
+fn pasted_impl_spans(code: &str) -> Vec<(usize, usize)> {
+    impl_items(code)
+        .into_iter()
+        .filter(ImplItem::pasted)
+        .map(|i| i.body)
         .collect()
 }
 
 /// The byte spans (opening brace, closing brace) of every `impl … for T { … }` whose `T` reaches `TypedId::generate`
-/// (`TypedId` or a registry name), or is a macro metavariable ([`pasted_impl_spans`]): inside, `Self::generate` names
-/// that function without naming the type.
+/// (`TypedId` or a registry name as any segment of its path, also behind `&` or parentheses; SEAM-01 0.62), or is
+/// chosen by a macro ([`pasted_impl_spans`]): inside, `Self::generate` names that function without naming the type.
 fn generate_impl_spans(code: &str, kinds: &KindNames) -> Vec<(usize, usize)> {
-    let Ok(re) = Regex::new(
-        r"\bimpl\b[^{;]*\bfor\b\s*(?:\(\s*)*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*\{",
-    ) else {
+    impl_items(code)
+        .into_iter()
+        .filter(|i| {
+            i.pasted()
+                || i.for_type
+                    .as_ref()
+                    .is_some_and(|p| p.iter().any(|s| kinds.reaches_generate(s)))
+        })
+        .map(|i| i.body)
+        .collect()
+}
+
+/// One `type X … = …;` item (a free alias, or an associated type with a value), read with its brackets (SEAM-01 0.62,
+/// /check-security MED-2 on #614): its generics (`type Q<T: Into<u8>>`) and a leading `where` clause are skipped, the
+/// right-hand side starts at the first `=` outside every bracket (the `=` of `Iterator<Item = u8>` is inside one) and
+/// runs to the `;` outside every bracket. A `;` before any such `=` is a declaration (`type Key;`, `type Key: Tr;`),
+/// not an alias.
+#[derive(Debug)]
+struct TypeAlias {
+    /// The offset of `type`.
+    start: usize,
+    /// The offset just after the alias's name (SEAM-01 0.62, plan §8): [`aliases_name`] reads from here.
+    after_name: usize,
+    /// The alias's name.
+    name: String,
+    /// The right-hand side's path ([`type_path`]): `None` when the scan cannot read one (a tuple, a `fn(…)` type, an
+    /// array), or when the item does not close. A qualified path reads through its qualifier, and `X::generate` on it is
+    /// refused all the same ([`qualified_type`]).
+    path: Option<Vec<String>>,
+    /// The right-hand side's byte span (just after the `=`, the closing `;`); an item that does not close runs to the
+    /// end of the text (fail closed).
+    rhs: (usize, usize),
+    /// The right-hand side as read: from just after the `=` to where the walk stopped (the closing `;`, the closer of
+    /// the enclosing macro body or bracket, or the end of the text). [`aliases_name`] reads an unreadable right-hand side
+    /// here, so an unclosed alias does not reach the code after it (SEAM-01 0.62, plan §8).
+    rhs_read: (usize, usize),
+}
+
+/// An identifier as rustc lexes it, for the readers that must not lose a binding (SEAM-01 0.62, /check-security MED-1
+/// on 543cdfe1): ASCII letters, digits and `_`, and any non-ASCII character (wider than XID, fail closed).
+const IDENT: &str = r"[A-Za-z_\x{80}-\x{10FFFF}][A-Za-z0-9_\x{80}-\x{10FFFF}]*";
+
+/// Every [`TypeAlias`] of `code`. SEAM-01 0.62 (plan §8, U2): the name may be a macro metavariable (`type $n`) or a
+/// token-pasted name (`type [<X>]`); such an alias is read like any other, so its right-hand side is checked. A name may
+/// start with or hold a non-ASCII character (`type Ä = …;`, /check-security MED-1 on 543cdfe1): rustc accepts such
+/// identifiers and the workspace does not lint them.
+fn type_aliases(code: &str) -> Vec<TypeAlias> {
+    let b = code.as_bytes();
+    let Ok(kw) = Regex::new(&format!(r"\btype\s+(\$\s*{IDENT}|\[<[^\]]*>\]|{IDENT})")) else {
         return Vec::new();
     };
-    let b = code.as_bytes();
     let mut out = Vec::new();
-    for c in re.captures_iter(code) {
-        let (Some(all), Some(ty)) = (c.get(0), c.get(1)) else {
+    'items: for c in kw.captures_iter(code) {
+        let (Some(all), Some(name)) = (c.get(0), c.get(1)) else {
             continue;
         };
-        if !kinds.reaches_generate(ty.as_str()) {
+        let mut angle = 0usize;
+        let mut brackets: Vec<u8> = Vec::new();
+        let mut rhs_start: Option<usize> = None;
+        let mut k = all.end();
+        let rhs_end = loop {
+            let Some(&ch) = b.get(k) else {
+                break None;
+            };
+            if !brackets.is_empty() {
+                match ch {
+                    b'(' | b'[' | b'{' => brackets.push(ch),
+                    b')' | b']' | b'}' => {
+                        let want = match ch {
+                            b')' => b'(',
+                            b']' => b'[',
+                            _ => b'{',
+                        };
+                        if brackets.pop() != Some(want) {
+                            break None;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+                continue;
+            }
+            match ch {
+                b'(' | b'[' => brackets.push(ch),
+                b'{' if angle > 0 => brackets.push(ch),
+                b'<' => angle += 1,
+                b'>' if k > 0 && b[k - 1] == b'-' => {}
+                b'>' => angle = angle.saturating_sub(1),
+                b'=' if angle == 0 && rhs_start.is_none() => rhs_start = Some(k + 1),
+                b';' if angle == 0 => {
+                    if rhs_start.is_none() {
+                        // a declaration without a value
+                        continue 'items;
+                    }
+                    break Some(k);
+                }
+                b'{' | b')' | b']' | b'}' => {
+                    if rhs_start.is_none() {
+                        // not an item (`type` in some other position)
+                        continue 'items;
+                    }
+                    break None;
+                }
+                _ => {}
+            }
+            k += 1;
+        };
+        let Some(rs) = rhs_start else {
             continue;
-        }
-        out.push(brace_span(b, all.end() - 1));
+        };
+        out.push(TypeAlias {
+            start: all.start(),
+            after_name: all.end(),
+            name: name.as_str().to_owned(),
+            path: rhs_end.and_then(|re| code.get(rs..re)).and_then(type_path),
+            rhs: (rs, rhs_end.unwrap_or(b.len())),
+            // the walk stopped at `k`: the `;`, the unmatched closer, or the end of the text
+            rhs_read: (rs, k.min(b.len())),
+        });
     }
-    out.extend(pasted_impl_spans(code));
     out
+}
+
+/// Whether some alias of `code` may give `name` another name ([`type_aliases`]; SEAM-01 0.62, plan §8, nv-stx5's
+/// CHANGES REQUESTED on #644). Fail closed: an alias counts when `name` occurs as a word anywhere in its item after the
+/// alias's own name (its generics, bounds and right-hand side, to where the walk stopped), never only when the scan
+/// reads its target as a path ending in `name`. The alias's own name is not read here: a `type Storage = …;` of
+/// another type opens nothing, and a name that shadows a marker is [`shadow_declaration_sites`]'s to refuse:
+/// - a path with `name` as a segment: `type X = Name;`, `type X = (Name);`, `type X<'a> = &'a Name;`;
+/// - a right-hand side that is no path or never closes (U1): `item! { type X = path::Name }`, `item!(type X =
+///   path::Name);`, `type X = [Name; 1];`;
+/// - `name` in the header or behind a qualifier (U1): a generic default (`type X<T = Name> = T;`), an associated type's
+///   qualified value (`type O = <Option<Name> as IntoIterator>::Item;`);
+/// - a token-pasted piece (`[<…>]`, U3) anywhere in the item: the name need never appear whole, so every name counts.
+///
+/// A name a macro supplies is judged where it is written: a sealed name among a macro's arguments
+/// ([`token_paste_sites`]) or inside a `macro_rules!` body ([`macro_body_sealed_names`]) is refused on its own.
+fn aliases_name(code: &str, name: &str) -> bool {
+    let word = Regex::new(&format!(r"\b{}\b", regex::escape(name))).ok();
+    type_aliases(code).iter().any(|a| {
+        // fail closed (/check-security LOW-1 on 543cdfe1): a span the reader cannot cut is a rename
+        let Some(item) = code.get(a.after_name..a.rhs_read.1) else {
+            return true;
+        };
+        item.contains("[<")
+            || a.path.as_ref().is_some_and(|p| p.iter().any(|s| s == name))
+            // fail closed: a name the regex cannot take counts as mentioned
+            || word.as_ref().is_none_or(|re| re.is_match(item))
+    })
 }
 
 /// One macro repetition `$( … ) sep? op` in scanned code (SEAM-01 0.53, MED-1).
@@ -2181,14 +2691,13 @@ const SEALED_FNS: &[&str] = &[
     "with_resolved",
     "new",
     "for_test",
-    "seal_record",
-    "set_written",
     "bed_probe_root",
 ];
 
-/// The modules and types whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's
-/// `ids` (`ids::mint`) and the buffer broker's `mint`, `verify` and `TypedBuf` (CT-WS-66, `BUFFER_SEALED_SITES`).
-const SEALED_QUALIFIERS: &[&str] = &["ids", "mint", "verify", "TypedBuf"];
+/// The modules whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's `ids`
+/// (`ids::mint`). The buffer broker's `mint`, `verify` and `TypedBuf` left this list in SEAM-01 0.69: their entry
+/// points take a `&BufferSeal` that only the two holder crates can obtain, which rustc enforces (CT-WS-66).
+const SEALED_QUALIFIERS: &[&str] = &["ids"];
 
 /// The sealed types of [`KERNEL_ONLY_CONSTRUCTORS`] and [`DEV_ONLY_CONSTRUCTORS`].
 fn sealed_type_names() -> Vec<&'static str> {
@@ -2218,7 +2727,7 @@ const KEYWORDS_BEFORE_BANG: &[&str] = &[
 ///
 /// and these, because of the names around them:
 /// - a pasted last segment after `Self` in a trait impl for `TypedId`, a registry type or a metavariable, after a
-///   [`SEALED_QUALIFIERS`] name (`ids::$f`, `mint::$f`; #599 review B2), after a turbofish on a metavariable
+///   [`SEALED_QUALIFIERS`] name (`ids::$f`; #599 review B2), after a turbofish on a metavariable
 ///   (`$t::<K>::$f`), or after a qualified path holding a metavariable, `TypedId` or a registry name
 ///   (`<CommitId>::$f`); an unbalanced `>::$f` too;
 /// - a metavariable or repetition right before a [`SEALED_FNS`] name (`$s generate`, `$s new`: `$s` can be `::`), or
@@ -2294,7 +2803,7 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
             } else if let Some((id, _)) =
                 ident_before(code, q).filter(|(id, _)| SEALED_QUALIFIERS.contains(id))
             {
-                // `ids::$f` is also refused by `ids_mint_sites`; `mint::$f` by `BUFFER_SEALED_SITES`
+                // `ids::$f` is also refused by `ids_mint_sites`
                 Some(format!(
                     "pastes the function name after `{id}` (`{id}::$f`), which can name a sealed entry point"
                 ))
@@ -2376,8 +2885,9 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
         .chain(sealed.iter().copied())
         .collect::<Vec<_>>()
         .join("|");
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-1 on 543cdfe1) a macro named with a non-ASCII identifier is read too
     if let (Ok(inv), Ok(word)) = (
-        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*!\s*[(\[{]"),
+        Regex::new(&format!(r"\b({IDENT})\s*!\s*[(\[{{]")),
         Regex::new(&format!(r"\b(?:{in_args})\b")),
     ) {
         for c in inv.captures_iter(code) {
@@ -2460,37 +2970,45 @@ fn token_paste_sites(code: &str, kinds: &KindNames) -> Vec<(usize, String)> {
     // a free type alias (outside an `impl` or `trait` block) of a pasted type (`type Q<K> = $t<K>;`) or of a qualified
     // path (`type Z = <X as Tr>::Key;`): `Q::generate`, `Z::generate` would name TypedId unseen (/check-your-work,
     // 1ed504ac). An associated type (`type Key = $key;` in an impl, nv-stx-metadata) is judged where it is used
-    // ([`associated_type_segment`])
-    if let (Ok(blk), Ok(alias)) = (
-        // an item `impl`/`trait` (not `-> impl Trait`), at a line start or after `;`, `{`, `}` or `]`
-        Regex::new(
-            r"(?m)(?:^|[;{}\]])\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b[^{;]*\{",
-        ),
-        Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);"),
-    ) {
-        let blocks: Vec<(usize, usize)> = blk
-            .find_iter(code)
-            .map(|m| brace_span(b, m.end() - 1))
-            .collect();
-        for c in alias.captures_iter(code) {
-            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
-                continue;
-            };
+    // ([`associated_type_segment`]). SEAM-01 INV-WS-40: (0.62, /check-your-work on 0923192a) the aliases are read with
+    // their brackets ([`type_aliases`]), so `type Q<T: Into<u8>> = $t<T>;` and a leading `where` clause are read too
+    {
+        // SEAM-01 INV-WS-40: (0.62, /check-security on e69e8766, MED-1 and MED-2; on 4ccbe9a8, MED-5) only an
+        // associated type is exempt: an item at the top level of an `impl … for` body, its header read with its
+        // brackets ([`impl_items`]: `impl Tr<[u8; 2]> for W`). On stable Rust only a trait impl gives an associated
+        // type a value (inherent associated types and trait defaults are unstable), so a flat `impl`/`trait` regex is
+        // not used: it took an `impl Sized { … }` in return or argument position, or the `{` of a const generic
+        // argument in a header, for an impl body. An alias in a function body, or anywhere else, is a free alias
+        // (`fn f() { type Q = <W as Tr>::It; <Q>::generate(e) }`), and the right-hand side is read through redundant
+        // parentheses, `&` and lifetimes ([`qualified_type`]: `type Z = (<X as Tr>::Key);`)
+        let blocks: Vec<(usize, usize)> = impl_items(code).into_iter().map(|i| i.body).collect();
+        let depth = |o: usize, at: usize| {
+            b.get(o..at)
+                .unwrap_or_default()
+                .iter()
+                .fold(0isize, |d, &c| match c {
+                    b'{' => d + 1,
+                    b'}' => d - 1,
+                    _ => d,
+                })
+        };
+        for a in type_aliases(code) {
             if blocks
                 .iter()
-                .any(|&(o, e)| o < all.start() && all.start() < e)
+                .any(|&(o, e)| o < a.start && a.start < e && depth(o, a.start) == 1)
             {
                 continue;
             }
-            let pasted = rhs
-                .as_str()
-                .match_indices('$')
-                .any(|(k, _)| not_crate(rhs.start() + k));
-            if pasted || rhs.as_str().trim_start().starts_with('<') {
+            // the right-hand side as read: an unclosed alias stops at its closer (plan §8, /check-your-plan LOW-1)
+            let (rs, re) = a.rhs_read;
+            let rhs = code.get(rs..re).unwrap_or_default();
+            let pasted = rhs.match_indices('$').any(|(k, _)| not_crate(rs + k));
+            if pasted || rhs.trim_start().starts_with('<') || qualified_type(rhs) {
                 out.push((
-                    all.start(),
+                    a.start,
                     "a free type alias of a pasted type or a qualified path (`type Q<K> = $t<K>;`, `type Z = <X as \
-                     Tr>::Key;`): a call through it names a type the scans cannot see"
+                     Tr>::Key;`; one in a function body counts as free): a call through it names a type the scans cannot \
+                     see"
                         .to_owned(),
                 ));
             }
@@ -2586,7 +3104,8 @@ pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
     if pkg == KERNEL || pkg == TYPES {
         return Vec::new();
     }
-    token_paste_sites(&scan_code(src), &layers.kinds)
+    let code = scan_code(src);
+    let mut v: Vec<String> = token_paste_sites(&code, &layers.kinds)
         .into_iter()
         .map(|(_, w)| {
             format!(
@@ -2594,7 +3113,61 @@ pub fn token_paste_violations(pkg: &str, src: &str, layers: &Layers) -> Vec<Stri
                  constructor out of the scans' sight)"
             )
         })
-        .collect()
+        .collect();
+    // SEAM-01 INV-WS-40: (0.62, plan §8) a sealed type a non-owner's macro body names reaches its constructor unseen
+    v.extend(
+        macro_body_sealed_names(&code, pkg)
+            .into_iter()
+            .map(|(_, w)| format!("{pkg} {w} (SEAM-01 0.62)")),
+    );
+    v
+}
+
+/// SEAM-01 0.62 (plan §8; /check-your-plan HIGH-1 on 6403e16c): a sealed type name ([`sealed_type_names`]) inside the
+/// body of a `macro_rules!` definition of `code` (already [`scan_code`] text), with its offset. The body's tokens are
+/// emitted wherever the macro is invoked, in any position: a type macro (`macro_rules! m { () => { path::Ty } }` with
+/// `type X = m!();` or `<m!()>::ctor`), a pasted keyword (`$kw X = path::Ty;` with `k!(type)`). The scans read neither
+/// as a rename, so the name is refused where it is written, as among a macro's arguments ([`token_paste_sites`]). The
+/// owner of a `[mint.dev-only]` type ([`DEV_ONLY_CONSTRUCTORS`]) may name its own type (nv-stx-metadata's
+/// `authority.rs` does); the kernel-only types' owners, the kernel and `nv-stx-types`, are not scanned here.
+fn macro_body_sealed_names(code: &str, pkg: &str) -> Vec<(usize, String)> {
+    let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
+        .iter()
+        .filter(|(sealed, _, _)| sealed.split_once('/').map_or(*sealed, |(o, _)| o) == pkg)
+        .map(|(_, t, _)| *t)
+        .collect();
+    let names: Vec<&str> = sealed_type_names()
+        .into_iter()
+        .filter(|t| !own.contains(t))
+        .collect();
+    let mut out = Vec::new();
+    if names.is_empty() {
+        return out;
+    }
+    let (Ok(def), Ok(word)) = (
+        Regex::new(&format!(r"\bmacro_rules\s*!\s*{IDENT}\s*[(\[{{]")),
+        Regex::new(&format!(r"\b(?:{})\b", names.join("|"))),
+    ) else {
+        // fail closed: no reader, no pass
+        return vec![(0, "has a macro_rules! body the scan cannot read".to_owned())];
+    };
+    let b = code.as_bytes();
+    for m in def.find_iter(code) {
+        let open = m.end() - 1;
+        let close = delimited_end(b, open);
+        let body = code.get(open..close).unwrap_or_default();
+        for w in word.find_iter(body) {
+            out.push((
+                open + w.start(),
+                format!(
+                    "names `{}` inside a macro_rules! body, which can emit it as a type the scans never read (a type \
+                     macro, a pasted `type`); write the type outside the macro",
+                    w.as_str()
+                ),
+            ));
+        }
+    }
+    out
 }
 
 /// Every route to `TypedId::generate` that `code` (already [`scan_code`] text) spells with a literal `::generate`
@@ -2618,10 +3191,10 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
     let b = code.as_bytes();
     let mut out = Vec::new();
     let impls = generate_impl_spans(code, kinds);
-    let (Ok(word_re), Ok(id_re), Ok(head_re)) = (
+    let aliases = type_aliases(code);
+    let (Ok(word_re), Ok(id_re)) = (
         Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\b"),
         Regex::new(r"^[A-Z][A-Za-z0-9]*Id$"),
-        Regex::new(r"^(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)"),
     ) else {
         return out;
     };
@@ -2706,6 +3279,15 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                     }
                 } else if ident_before(code, before).is_some_and(|(id, _)| id == "TypedId") {
                     refuse("a generic path TypedId<…>::generate")
+                } else if word_re.find(inner).is_some_and(|w| w.as_str() == "Self")
+                    && impls.iter().any(|&(o, e)| o < m.start() && m.start() < e)
+                {
+                    // SEAM-01 INV-WS-40: `<Self>::generate`, `< Self >::generate` and `<Self as Tr>::generate` inside an
+                    // impl for TypedId, a registry type or a pasted type (0.62, /check-security MED-1b on #614); the
+                    // last conservatively, as `<CommitId as Tr>::generate` is
+                    refuse(
+                        "a qualified path <Self…>::generate inside an impl for TypedId or a DM registry type",
+                    )
                 } else if inner.contains('$') {
                     refuse("a qualified path <$t>::generate (a macro metavariable)")
                 } else if word_re
@@ -2749,6 +3331,18 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
                 } else if id_re.is_match(last) {
                     GenRoute::Refused(format!(
                         "{last}::generate, and {last} is not in the DM registry (schemas/records/dm/id-kinds.v1.json)"
+                    ))
+                } else if aliases.iter().any(|a| {
+                    a.name == last
+                        && (a.path.is_none()
+                            || code.get(a.rhs.0..a.rhs.1).is_some_and(qualified_type))
+                }) {
+                    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) a local alias whose right-hand side the
+                    // scan cannot read as a path names a type it cannot see, so its `::generate` is refused, fail closed;
+                    // so does a qualified-path right-hand side, an associated type's value (MED-D on ac050f6f:
+                    // `type Q = <CommitId as Me>::It;` in a method body)
+                    GenRoute::Refused(format!(
+                        "{last}::generate on a local type alias the scan cannot resolve to a path"
                     ))
                 } else if associated_type_segment(code, s) {
                     // `<X as Tr>::Key::generate`, `T::Key::generate`, `Self::Key::generate`: an associated type, whose
@@ -2830,25 +3424,18 @@ fn generate_routes(code: &str, kinds: &KindNames) -> Vec<(usize, GenRoute)> {
             }
         }
     }
-    if let Ok(re) = Regex::new(r"\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*([^;]*);") {
-        for c in re.captures_iter(code) {
-            let (Some(all), Some(rhs)) = (c.get(0), c.get(1)) else {
-                continue;
-            };
-            let head = head_re
-                .captures(rhs.as_str().trim())
-                .and_then(|x| x.get(1))
-                .map(|x| x.as_str().to_owned());
-            if let Some(h) = head
-                && kinds.reaches_generate(&h)
-            {
-                out.push((
-                    all.start(),
-                    GenRoute::Refused(format!(
-                        "a type alias of {h} (`type … = {h}…`); the scan reads names, so no alias is allowed"
-                    )),
-                ));
-            }
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) every alias read with its brackets ([`type_aliases`]):
+    // generics with a nested `>`, a leading `where` clause and redundant parentheses no longer hide its target
+    for a in &aliases {
+        if let Some(h) = a.path.as_ref().and_then(|p| p.last())
+            && kinds.reaches_generate(h)
+        {
+            out.push((
+                a.start,
+                GenRoute::Refused(format!(
+                    "a type alias of {h} (`type … = {h}…`); the scan reads names, so no alias is allowed"
+                )),
+            ));
         }
     }
     out
@@ -2953,7 +3540,8 @@ fn ids_mint_sites(
         Regex::new(r"\bids\b"),
         Regex::new(r"\bmint\b"),
         Regex::new(r"\bids\s*::\s*\*"),
-        Regex::new(r"\bids\s*::\s*\{[^}]*\bself\s+as\b"),
+        // SEAM-01 INV-WS-40: (0.62, /check-gaps on 13291be7) read to the statement's end, past an inner group
+        Regex::new(r"\bids\s*::\s*\{[^;]*\bself\s+as\b"),
     ) {
         for m in re.find_iter(code) {
             use_spans.push((m.start(), m.end()));
@@ -3017,8 +3605,7 @@ fn ids_mint_sites(
                 v.push((
                     m.start(),
                     format!(
-                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids or the buffer \
-                         broker's mint module (SEAM-01 0.53, \
+                        "{who} names `::mint` after {p}, which can expand to nv-stx-kernel::ids (SEAM-01 0.53, \
                          MED-1)"
                     ),
                 ));
@@ -3853,7 +4440,18 @@ pub fn dev_only_constructor_violations(
         let granted = grants
             .get(*sealed)
             .is_some_and(|g| g.iter().any(|x| x == pkg));
-        if renames(&code, ty) {
+        // SEAM-01 INV-WS-40: (0.62, after the rebase onto e448fe34) in a grantee's whole-test file, which may reach the
+        // constructor by any route, the type named only as a generic argument of a readable alias's right-hand side is
+        // no rename (`type FxHost = MetaHost<&'static LbAdapterFixture>;` in nv-stx-storage's
+        // `src/meta_host/tests.rs`, #656); a `use … as`, an alias whose path or own generics name it, and an unreadable
+        // alias are still renames there, and everywhere else the whole-item rule decides
+        let grantee_test_file = granted && (is_dev_target(rel) || test_only_file);
+        let renamed = if grantee_test_file {
+            renames_beyond_generic_args(&code, ty)
+        } else {
+            renames(&code, ty)
+        };
+        if renamed {
             v.push(format!(
                 "{pkg} renames {ty}; the {sealed} constructor is checked by name, so no alias is allowed"
             ));
@@ -3880,7 +4478,141 @@ pub fn dev_only_constructor_violations(
             }
         }
     }
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2, /check-your-plan HIGH-1 and MED-1 on 543cdfe1) a distinctive dev-only
+    // constructor name (every one but `new`) is refused on any receiver in product code: the type of `<(Ty)>::ctor`,
+    // `<<I as IntoIterator>::Item>::ctor` or `T::Item::ctor` is not text the scan reads, the name is
+    v.extend(dev_only_name_sites(pkg, rel, &code, &spans, test_only_file));
     v
+}
+
+/// SEAM-01 0.62 (plan §8.2): every `::ctor` or `.ctor` of `code` (already [`scan_code`] text) in product code, for each
+/// distinctive constructor name of [`DEV_ONLY_CONSTRUCTORS`] (every one but `new`), whatever the receiver. Product code
+/// is any file that is not a dev target, not a test-only file and not inside a `#[cfg(test)]` span. The one receiver
+/// read is a row owner's own (0.62 §8.8): one of its row types written bare (`Own::ctor`) or by a root-anchored module
+/// path (`crate::`, `self::`, `super::`, a leading `::`); every other receiver, `Self` and an unrooted path included,
+/// is refused. In test code the type-named routes of [`dev_only_constructor_violations`] still apply.
+fn dev_only_name_sites(
+    pkg: &str,
+    rel: &str,
+    code: &str,
+    spans: &[(usize, usize)],
+    test_only_file: bool,
+) -> Vec<String> {
+    if is_dev_target(rel) || test_only_file {
+        return Vec::new();
+    }
+    let owner_of = |s: &str| s.split_once('/').map_or(s, |(o, _)| o).to_owned();
+    let names: BTreeSet<&str> = DEV_ONLY_CONSTRUCTORS
+        .iter()
+        .map(|(_, _, c)| *c)
+        .filter(|c| *c != "new")
+        .collect();
+    let mut out = Vec::new();
+    let b = code.as_bytes();
+    // SEAM-01 INV-WS-40: (0.62 §8.8, the two-strike reframe after the gates on 64fd380a) the owner's receiver is read
+    // by where its path starts, never by which impl or generic parameter list surrounds it. Walking back from the own
+    // type over `ident ::` (white space between), the path's leftmost segment is the root: none (the bare form), or
+    // `crate`, `self`, `super` or a leading `::`, every segment after it a lower-case-led ASCII identifier (`super`
+    // may follow `self` or `super`). Rust never resolves a generic parameter, `Self` or an associated type through such
+    // a root (E0433, E0223), so `Self::ctor`, `m::Own::ctor` and `P::Own::ctor` are refused, whatever surrounds them.
+    // The root itself starts like a bare name: not after a `$` (a `$super`/`$self` metavariable, also with white space
+    // or a comment after the `$`), a non-ASCII byte, or a `>` other than in `=>`/`->`.
+    // SEAM-01 INV-WS-40: (0.62 §8.9, the gates on ccee27b4) nor after a token a macro can supply in front of it: a
+    // repetition's operator (`*`, `+`, `?`), a group's close (`)`, `]`: never before a written path, and paste's
+    // `[<$s>]`), or a metavariable (an identifier after `$`, `$c LbAdapterFixture::…`); a leading `::` needs a segment
+    let rooted_receiver_start = |own_at: usize| {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut s = own_at;
+        let mut global = false;
+        loop {
+            let e = skip_ws_back(b, s);
+            if e >= 2 && &b[e - 2..e] == b"::" {
+                match ident_before(code, e - 2) {
+                    Some((seg, s2)) => {
+                        segs.push(seg);
+                        s = s2;
+                    }
+                    None => {
+                        global = true;
+                        s = e - 2;
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        segs.reverse();
+        let lower = |x: &&str| x.is_ascii() && x.starts_with(|c: char| c.is_ascii_lowercase());
+        let path_ok = match segs.split_first() {
+            None => !global,
+            Some((root, rest)) if global => {
+                lower(root)
+                    && !matches!(*root, "crate" | "self" | "super")
+                    && rest
+                        .iter()
+                        .all(|x| lower(x) && !matches!(*x, "crate" | "self" | "super"))
+            }
+            Some((root, rest)) => {
+                matches!(*root, "crate" | "self" | "super")
+                    && rest.iter().enumerate().all(|(i, x)| {
+                        if *x == "super" {
+                            segs[..=i].iter().all(|y| matches!(*y, "self" | "super"))
+                        } else {
+                            lower(x) && !matches!(*x, "crate" | "self" | "Self")
+                        }
+                    })
+            }
+        };
+        let p = skip_ws_back(b, s);
+        let metavariable = || {
+            ident_before(code, p).is_some_and(|(_, st)| {
+                let q = skip_ws_back(b, st);
+                q > 0 && b[q - 1] == b'$'
+            })
+        };
+        let start_ok = p == 0
+            || (b[p - 1].is_ascii()
+                && !matches!(b[p - 1], b'$' | b'*' | b'+' | b'?' | b')' | b']')
+                && (b[p - 1] != b'>' || (p >= 2 && matches!(b[p - 2], b'=' | b'-')))
+                && !metavariable());
+        path_ok && start_ok
+    };
+    for ctor in names {
+        // SEAM-01 INV-WS-40: (0.62, re-verify of 251c0683; §8.8) an owner is exempt for its own types only: a site whose
+        // receiver is one of them (`Own::ctor`, read as a whole identifier), bare or root-anchored, passes; any other
+        // receiver, `Self`, an unrooted path, a qualified path or a method call is refused like a non-owner's (CP-019
+        // owns `LbAdapterFixture`, never `MetadataScope`)
+        let own: Vec<&str> = DEV_ONLY_CONSTRUCTORS
+            .iter()
+            .filter(|(s, _, c)| *c == ctor && owner_of(s) == pkg)
+            .map(|(_, t, _)| *t)
+            .collect();
+        let Ok(re) = Regex::new(&format!(r"(?:::|\.)\s*{ctor}\b")) else {
+            out.push(format!("{pkg} has a `{ctor}` route the scan cannot read"));
+            continue;
+        };
+        // the receiver right before `::ctor` is a whole identifier naming an own type, and its path is bare or
+        // root-anchored ([`rooted_receiver_start`] above): `<W<MetadataScope> as Pick>::LbAdapterFixture::for_test`,
+        // `Self::for_test`, `test_doubles::LbAdapterFixture::for_test` and `$super::LbAdapterFixture::for_test` are
+        // refused
+        let own_receiver = |at: usize| {
+            !own.is_empty()
+                && code.get(at..).is_some_and(|r| r.starts_with("::"))
+                && ident_before(code, at)
+                    .is_some_and(|(id, s)| own.contains(&id) && rooted_receiver_start(s))
+        };
+        if re.find_iter(code).any(|m| {
+            !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e)
+                && !own_receiver(m.start())
+        }) {
+            out.push(format!(
+                "{pkg} calls `{ctor}` in product code: a [mint.dev-only] constructor name, refused on any receiver, since \
+                 the scan cannot always read the type (`<(Ty)>::{ctor}`, `<<I as IntoIterator>::Item>::{ctor}`)"
+            ));
+        }
+    }
+    out
 }
 
 /// The byte offsets in `code` (stripped of comments and literals) of every route to the associated function `ctor` of
@@ -3891,15 +4623,21 @@ pub fn dev_only_constructor_violations(
 fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static str)> {
     // the constructor's name, or a macro metavariable or repetition standing in for it (`Ty::$c`, #463 review F4)
     let name = format!(r"(?:{ctor}\b|\$\s*[A-Za-z_(])");
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2, /check-your-plan HIGH-1 on 543cdfe1) a turbofish on the type
+    // (`Ty::<>::ctor`), and a qualified path with parentheses or a leading `::` (`<(path::Ty)>::ctor`,
+    // `<::path::Ty>::ctor`); generic arguments on the type, two levels deep (`<Ty<>>::ctor`, `<Ty<A<B>>>::ctor`; the
+    // re-verify of 251c0683), also after a `::` (`<Ty::<>>::ctor`, `<Ty::<> as Tr>::ctor`; the re-verify of 6002f7fc)
+    let generics = r"(?:(?:::\s*)?<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*)?";
     let forms = [
-        ("a path", format!(r"\b{ty}\s*::\s*{name}")),
         (
-            "a qualified path",
-            format!(r"<\s*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b[^<>]*>\s*::\s*{name}"),
+            "a path",
+            format!(r"\b{ty}\s*{generics}(?:::\s*<[^<>]*(?:<[^<>]*>[^<>]*)*>\s*)?::\s*{name}"),
         ),
         (
-            "an impl for the type",
-            format!(r"\bimpl\b[^{{;]*\bfor\b\s*(?:\(\s*)*(?:[A-Za-z0-9_]+\s*::\s*)*{ty}\b"),
+            "a qualified path",
+            format!(
+                r"<[\s(]*(?:::\s*)?(?:{IDENT}\s*::\s*)*{ty}\b\s*{generics}[^<>]*>\s*::\s*{name}"
+            ),
         ),
     ];
     let mut out = Vec::new();
@@ -3908,8 +4646,19 @@ fn sealed_ctor_sites(code: &str, ty: &str, ctor: &str) -> Vec<(usize, &'static s
             out.extend(re.find_iter(code).map(|m| (m.start(), form)));
         }
     }
-    // `Self::ctor` (or `Self::$c`) inside `impl … for $t`, whose type the invocation chooses (SEAM-01 0.53, MED-1)
-    if let Ok(re) = Regex::new(&format!(r"\bSelf\s*::\s*{name}")) {
+    // `impl … for Ty`, its header read with its brackets (SEAM-01 0.62, /check-security MED-1a on #614:
+    // `impl Tr<[u8; 2]> for RequestContext` hid from a `[^{;]*` header), `Ty` any segment of the implementing type's path
+    out.extend(
+        impl_items(code)
+            .iter()
+            .filter(|i| i.names(ty))
+            .map(|i| (i.start, "an impl for the type")),
+    );
+    // `Self::ctor` (or `Self::$c`), and `<Self>::ctor` / `<Self as Tr>::ctor` (0.62, MED-1b), inside `impl … for $t`,
+    // whose type the invocation chooses (SEAM-01 0.53, MED-1)
+    if let Ok(re) = Regex::new(&format!(
+        r"\bSelf\s*::\s*{name}|<\s*Self\b[^<>]*>\s*::\s*{name}"
+    )) {
         for (o, e) in pasted_impl_spans(code) {
             let body = code.get(o..e).unwrap_or_default();
             out.extend(
@@ -3948,10 +4697,52 @@ fn scan_code(src: &str) -> String {
 
 /// Whether `code` renames `ty` (`Ty as X`, `type X = Ty`): a renamed path escapes a name scan.
 fn renames(code: &str, ty: &str) -> bool {
-    Regex::new(&format!(
-        r"\b{ty}\s+as\b|\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{ty}\b"
-    ))
-    .is_ok_and(|re| re.is_match(code))
+    // SEAM-01 INV-WS-40: (0.62, /check-security MED-2 on #614) aliases are read with their brackets ([`type_aliases`])
+    // SEAM-01 INV-WS-40: (0.62, plan §8.2) also `use …::Ty::{self as X}`
+    Regex::new(&format!(r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"))
+        .is_ok_and(|re| re.is_match(code))
+        || aliases_name(code, ty)
+}
+
+/// [`renames`], except that an alias naming `ty` only inside the generic arguments of its readable right-hand side
+/// (`type FxHost = MetaHost<&'static Ty>;`) is no rename: a `use … as`, an alias whose path has `ty` as a segment, one
+/// that names `ty` in its own generics or a leading `where` clause (`type X<T = Ty> = T;`), a qualified-path right-hand side
+/// naming it (`<Wrap<Ty> as Pick>::Out`), a `[<…>]` piece and an alias the reader cannot cut or read as a path still
+/// are (SEAM-01 0.62). Only a grantee's whole-test file uses it, where the
+/// constructor is allowed on every route.
+fn renames_beyond_generic_args(code: &str, ty: &str) -> bool {
+    let in_use = Regex::new(&format!(r"\b{ty}(?:\s+as\b|\s*::\s*\{{[^;]*\bself\s+as\b)"))
+        .is_ok_and(|re| re.is_match(code));
+    let word = Regex::new(&format!(r"\b{}\b", regex::escape(ty))).ok();
+    let mentions = |s: &str| word.as_ref().is_none_or(|re| re.is_match(s));
+    in_use
+        || type_aliases(code).iter().any(|a| {
+            let (Some(head), Some(item)) = (
+                code.get(a.after_name..a.rhs.0),
+                code.get(a.after_name..a.rhs_read.1),
+            ) else {
+                return true;
+            };
+            // a qualified-path right-hand side's value is an associated type the scan cannot read (fail closed)
+            let rhs = code.get(a.rhs.0..a.rhs_read.1).unwrap_or(item);
+            if item.contains("[<") || mentions(head) || (qualified_type(rhs) && mentions(rhs)) {
+                return true;
+            }
+            match &a.path {
+                Some(p) => p.iter().any(|s| s == ty),
+                None => mentions(item),
+            }
+        })
+}
+
+/// CT-WS-64's rename pattern for `ty`, a regex so that each site's offset can be reported: a `use` (or qualified-path)
+/// `Ty as`, a grouped self-rename `Ty::{self as X}` (the form SEAM-01 0.62 added to [`renames`]), and a type alias
+/// `type X = path::Ty` (with generics on the alias). [`renames`] itself reads aliases with their brackets since SEAM-01
+/// 0.62 (#644); CT-WS-64 keeps this regex, so an alias form only [`renames`] reads is a named CT-WS-64 evasion.
+fn rename_pattern(ty: &str) -> String {
+    format!(
+        r"\b{ty}\s+as\b|\b{ty}\s*::\s*\{{[^;]*\bself\s+as\b|\btype\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:<[^>]*>)?\s*=\s*[A-Za-z0-9_:]*\b{ty}\b"
+    )
 }
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12), as (type, associated function).
@@ -4093,49 +4884,38 @@ pub fn mint_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
     v
 }
 
-/// The buffer broker's sealed entry points (SEAM-09 0.12 §3.4; SEAM-01 INV-WS-40, CT-WS-66), as (what, pattern over
-/// [`scan_code`] text). `nv-stx-transport/mint` exposes them, and the kernel's `buffers` feature enables it, so feature
-/// unification compiles them into every crate whose graph links the kernel with `buffers` (lb, storage, object-io): the
-/// cfg gate is not a seal and this scan is. Each is matched by its name, so an imported or re-exported path is caught at
-/// the `use` and at the call alike; the module `mint` is matched on any path segment after it (`mint::mint`,
-/// `mint::{..}`, `mint::*`, and since 0.53 a macro metavariable `mint::$f`), but not on a turbofish (`mint::<K>`, the
-/// kernel's SEAM-02 ID minter `ids::mint`), and a rename (`mint as x`) is refused. Since 0.53 (#599 review B2), a
-/// metavariable before `::mint`, `::seal_record` or `::set_written` is refused too (`$m::mint::<Raw>` with `g!(mint)`):
-/// a metavariable counts against every seal (§3.5).
-pub const BUFFER_SEALED_SITES: &[(&str, &str)] = &[
-    ("verify::seal_record", r"\bseal_record\b"),
-    ("TypedBuf::set_written", r"\bset_written\b"),
-    ("the mint module", r"\bmint\s*::\s*[A-Za-z_{*$]"),
-    ("a rename of mint", r"\bmint\s+as\b"),
-    (
-        "a sealed entry point after a macro metavariable",
-        r"\$\s*[A-Za-z_][A-Za-z0-9_]*\s*::\s*(?:mint|seal_record|set_written)\b",
-    ),
-];
-
-/// SEAM-01 INV-WS-40 (CT-WS-66; SEAM-09 INV-TR-45): only `nv-stx-transport` (the owner) and the kernel's
-/// `resources::buffers` module (`src/resources/buffers/`, the broker and `HostLease::into_verified`) may reach the
-/// broker's sealed entry points: the record verifier `verify::seal_record`, the constructor `mint::mint` and the write
-/// count `TypedBuf::set_written`. Every target counts (tests and examples too: a feature-unified build compiles them),
-/// and the rest of the kernel is refused like any other package. `rel` is the file's path relative to the package
-/// directory.
-pub fn buffer_seal_violations(pkg: &str, rel: &str, src: &str) -> Vec<String> {
-    if pkg == "nv-stx-transport"
-        || (pkg == "nv-stx-kernel" && rel.starts_with("src/resources/buffers/"))
-    {
-        return Vec::new();
+/// Every symlink (file or directory) under `dir`, without following any, and every directory or entry under it that
+/// could not be read (CT-WS-66, SEAM-01 0.69), as (symlinks, unreadable). The source walk skips both, so check-layers
+/// refuses them instead of reading past them: a directory the walk cannot list could hold a file no scan reads (fail
+/// closed, #664 owner review L3). An absent `dir` (a package without `benches/`) is neither.
+fn package_symlinks(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut links, mut unreadable) = (Vec::new(), Vec::new());
+    if std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return (links, unreadable);
     }
-    let code = scan_code(src);
-    let mut v = BTreeSet::new();
-    for (what, pat) in BUFFER_SEALED_SITES {
-        if Regex::new(pat).is_ok_and(|re| re.is_match(&code)) {
-            v.insert(format!(
-                "{pkg} reaches {what}: the buffer broker's sealed entry points are the kernel's resources::buffers \
-                 only (SEAM-09 INV-TR-45)"
-            ));
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            unreadable.push(d);
+            continue;
+        };
+        for e in rd {
+            let Ok(e) = e else {
+                unreadable.push(d.clone());
+                continue;
+            };
+            match e.file_type() {
+                Ok(t) if t.is_symlink() => links.push(e.path()),
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(_) => {}
+                Err(_) => unreadable.push(e.path()),
+            }
         }
     }
-    v.into_iter().collect()
+    links.sort();
+    unreadable.sort();
+    unreadable.dedup();
+    (links, unreadable)
 }
 
 /// A `[kms-providers]` package may name only its listed `nv_stx_kms_core` modules (CT-WS-37).
@@ -4157,6 +4937,515 @@ pub fn kms_module_violations(src: &str, modules: &[String]) -> Vec<String> {
         }
     }
     v
+}
+
+/// The package and file of SEAM-13's one process-uid reader, `nv_stx_net::proc_ids` (SEAM-13 §3.5 item 1, INV-ID-58;
+/// SEAM-01 §3.21 `check-layers`, CT-WS-64, 0.55). It is the only product file allowed the forms below.
+pub const PROC_IDS_PACKAGE: &str = "nv-stx-net";
+/// [`PROC_IDS_PACKAGE`]'s reader file, relative to the package directory.
+pub const PROC_IDS_FILE: &str = "src/proc_ids.rs";
+/// The one allowlisted file, relative to the repository root (`ct_ws_64_the_allowlist_is_one_real_file`).
+pub const PROC_IDS_READER: &str = "crates/nv-stx-net/src/proc_ids.rs";
+
+/// The string literals (plain, raw, byte or C, compared after unescaping) that mean "this code reads the process's
+/// uids itself": the status file and its `Uid:` key, the overflow uid, and `/proc/self` (whose owner was the old
+/// fail-open idiom). A longer literal that merely contains one (a harness message, `/proc/self/fd`) is not refused.
+pub const PROC_SELF_LITERALS: &[&str] = &[
+    "/proc/self/status",
+    "/proc/sys/kernel/overflowuid",
+    "Uid:",
+    "/proc/self",
+    "/proc/self/",
+];
+
+/// Every string literal of `src` outside comments, as (byte offset of its first byte, including any `b`/`r`/`c` prefix;
+/// its content, unescaped). Comments are skipped and literals kept at their source offsets, so an offset can be tested
+/// against [`cfg_test_spans`], which runs on [`scan_code`] (same offsets). Handles `"…"`, `b"…"`, `c"…"`, raw `r"…"`,
+/// `r#"…"#`, `br…`, `cr…`, char literals (so `'"'` opens no string) and lifetimes (SEAM-01 0.55, CT-WS-64).
+pub fn proc_self_string_literals(src: &str) -> Vec<(usize, String)> {
+    literals(src)
+        .into_iter()
+        .filter(|(_, _, ch)| !ch)
+        .map(|(at, text, _)| (at, text))
+        .collect()
+}
+
+/// [`proc_self_string_literals`] plus the char literals (unescaped), in source order, as (offset, content, is a char
+/// literal). `concat!` takes both, so its join reads both (CT-WS-64 (e)).
+fn literals(src: &str) -> Vec<(usize, String, bool)> {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let ident = |k: usize| k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_');
+    while i < n {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < n {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth = depth.saturating_sub(1);
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // an optional `b` or `c` prefix, then an optional `r`, then the hashes of a raw string; a letter inside an
+        // identifier (`crate`, `for"`) starts no literal
+        let start = i;
+        let fresh = !ident(i);
+        let prefixed =
+            fresh && (c == b'b' || c == b'c') && matches!(b.get(i + 1), Some(b'"' | b'r'));
+        let j = if prefixed { i + 1 } else { i };
+        if fresh && b.get(j) == Some(&b'r') {
+            let mut k = j + 1;
+            while k < n && b[k] == b'#' {
+                k += 1;
+            }
+            if b.get(k) == Some(&b'"') {
+                let hashes = k - (j + 1);
+                let body = k + 1;
+                let closes = |e: usize| {
+                    b[e] == b'"'
+                        && b.get(e + 1..e + 1 + hashes)
+                            .is_some_and(|h| h.iter().all(|&x| x == b'#'))
+                };
+                let mut e = body;
+                while e < n && !closes(e) {
+                    e += 1;
+                }
+                out.push((
+                    start,
+                    String::from_utf8_lossy(&b[body..e]).into_owned(),
+                    false,
+                ));
+                i = (e + 1 + hashes).min(n);
+                continue;
+            }
+            // `r#ident` (a raw identifier), `br`/`cr` as an identifier, or a plain `r`: code
+            i = j + 1;
+            continue;
+        }
+        if b.get(j) == Some(&b'"') {
+            let (text, end) = unescape_string(b, j + 1);
+            out.push((start, text, false));
+            i = end;
+            continue;
+        }
+        if c == b'\'' {
+            // a char literal ('x', '\n', '\'', '\u{..}', a multi-byte char) or a lifetime ('a)
+            let close = if b.get(i + 1) == Some(&b'\\') {
+                b.get(i + 3..)
+                    .unwrap_or_default()
+                    .iter()
+                    .take(10)
+                    .position(|&x| x == b'\'')
+                    .map(|p| i + 3 + p)
+            } else {
+                let len = b.get(i + 1).map_or(1, |&f| utf8_char_len(f));
+                (b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 1 + len)
+            };
+            if let Some(e) = close {
+                // the content: an escape is unescaped as in a string (`'\''`, `'\x66'`, `'\u{66}'`), else read as is
+                let inner = &b[i + 1..e];
+                let text = if inner.first() == Some(&b'\\') {
+                    let mut quoted = inner.to_vec();
+                    quoted.push(b'"');
+                    unescape_string(&quoted, 0).0
+                } else {
+                    String::from_utf8_lossy(inner).into_owned()
+                };
+                out.push((start, text, true));
+            }
+            i = close.map_or(i + 1, |e| e + 1);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn utf8_char_len(first: u8) -> usize {
+    match first {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    }
+}
+
+/// The content of a non-raw string literal whose body starts at `from`, unescaped (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`,
+/// `\"`, `\xHH`, `\u{…}`, and a line continuation), with the offset just past its closing quote.
+fn unescape_string(b: &[u8], from: usize) -> (String, usize) {
+    let n = b.len();
+    let mut bytes = Vec::new();
+    let mut i = from;
+    while i < n && b[i] != b'"' {
+        if b[i] != b'\\' || i + 1 >= n {
+            bytes.push(b[i]);
+            i += 1;
+            continue;
+        }
+        let e = b[i + 1];
+        i += 2;
+        match e {
+            b'n' => bytes.push(b'\n'),
+            b't' => bytes.push(b'\t'),
+            b'r' => bytes.push(b'\r'),
+            b'0' => bytes.push(0),
+            b'\\' | b'\'' | b'"' => bytes.push(e),
+            b'x' => {
+                let hex = b.get(i..i + 2).and_then(|h| std::str::from_utf8(h).ok());
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(v) => {
+                        bytes.extend(char::from(v).to_string().as_bytes());
+                        i += 2;
+                    }
+                    None => bytes.extend_from_slice(b"\\x"),
+                }
+            }
+            b'u' if b.get(i) == Some(&b'{') => {
+                let close = b[i..].iter().position(|&x| x == b'}').map(|p| i + p);
+                let ch = close
+                    .and_then(|c| std::str::from_utf8(&b[i + 1..c]).ok())
+                    .and_then(|h| u32::from_str_radix(&h.replace('_', ""), 16).ok())
+                    .and_then(char::from_u32);
+                match (ch, close) {
+                    (Some(ch), Some(c)) => {
+                        bytes.extend(ch.to_string().as_bytes());
+                        i = c + 1;
+                    }
+                    _ => bytes.extend_from_slice(b"\\u"),
+                }
+            }
+            b'\n' | b'\r' => {
+                while i < n && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+            other => {
+                bytes.push(b'\\');
+                bytes.push(other);
+            }
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), (i + 1).min(n))
+}
+
+/// Every `concat!` invocation of `code` (the stripped text, offsets equal to `src`'s), as (offset of `concat`, the
+/// string and char literals between its delimiters joined in source order, unescaped). The closing delimiter is found
+/// by depth on the stripped text, where literal contents are blank; an unbalanced invocation runs to the end (fail
+/// closed). A computed piece (`env!`, `stringify!`, an integer or bool) adds nothing, and a nested macro's literal
+/// arguments join too (CT-WS-64 (e)).
+fn concat_joins(code: &str, src: &str) -> Vec<(usize, String)> {
+    let Ok(re) = Regex::new(r"\bconcat\s*!\s*[\(\[\{]") else {
+        return Vec::new();
+    };
+    let lits = literals(src);
+    let b = code.as_bytes();
+    re.find_iter(code)
+        .map(|m| {
+            let open = m.end() - 1;
+            let mut depth = 0usize;
+            let mut end = b.len();
+            for (k, &c) in b.iter().enumerate().skip(open) {
+                match c {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            end = k;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let joined = lits
+                .iter()
+                .filter(|(at, _, _)| open < *at && *at < end)
+                .map(|(_, text, _)| text.as_str())
+                .collect();
+            (m.start(), joined)
+        })
+        .collect()
+}
+
+/// The CT-WS-64 sites of one file of package `pkg` (`rel` relative to the package directory), as (1-based line,
+/// what was found). Exempt: the allowlisted reader, dev targets (`tests/`, `benches/`, `examples/`), a test-only
+/// `src/` file and any site inside an inline `#[cfg(test)]` item, so tests may read `/proc` as an independent oracle
+/// and build simulated `ProcessIds`. Refused elsewhere (SEAM-01 §3.21 `check-layers`):
+/// - a [`PROC_SELF_LITERALS`] literal (plain, raw, byte or C, after unescaping);
+/// - a `ProcessIds` struct literal or `impl` block (every product `ProcessIds` comes from `proc_ids::current()`), and
+///   `proc_ids::parse`;
+/// - (0.55 rev 7, nv-stx's N2 (c)) a rename, `ProcessIds as …` (also a qualified path `<ProcessIds as Tr>`) or a type
+///   alias `type X = …ProcessIds`, and (rev 16) a grouped `ProcessIds::{self as …}` ([`rename_pattern`], the regex
+///   form of the pre-0.62 [`renames`] plus its `{self as}` case), since a renamed path escapes the name scan;
+/// - (d) the forms above with any Pattern_White_Space between their tokens ([`scan_code`]'s
+///   [`crate::util::map_rust_whitespace`], one space per byte, since SEAM-01 0.53);
+/// - (e) a `concat!` whose string and char literals join to a [`PROC_SELF_LITERALS`] entry or to any text starting
+///   with `/proc/self`. That prefix rule is wider than the plain-literal rule on purpose: the literal
+///   `"/proc/self/fd"` passes, `concat!("/proc/sel", "f/fd")` is refused, since a split path exists only to hide;
+/// - (f) a field write `.euid =` or `.overflow =`, compound assignments (`^=`, `&=`, `<<=`, …) included, on any
+///   type with a field of that name (a comparison `==`, `!=`, `<=`, `>=`, a match arm's `=>` and a read pass);
+/// - (0.55 rev 10, U1) any trait impl for `ProcessIds` (`impl Tr for ProcessIds where Self: Sized { .. }`), whose
+///   `Self { .. }` builds one with no `ProcessIds {` in sight; (rev 11) also with a parenthesised self type
+///   (`for (ProcessIds)`) or a root path (`for ::nv_stx_net::proc_ids::ProcessIds`);
+/// - (rev 11) any inherent impl of `ProcessIds` (`impl ProcessIds where Self: Sized { .. }`, `impl (ProcessIds) {`),
+///   which only nv-stx-net itself can write;
+/// - (0.55 rev 10, U2) a renamed `concat` macro (`use std::concat as cc;`), which the (e) join cannot follow.
+///
+/// [`proc_self_reader_findings`] adds the files reached through `include!` and `#[path]` ((a), (b)).
+///
+/// A heuristic, not a security boundary. Named evasions (SEAM-01 §3.21): `format!("/proc/{}/status", pid)` and any
+/// runtime-built path (`push_str`, `[..].concat()`, `Path::join`); `/proc/thread-self`; a computed `strip_prefix`
+/// key; `rustix`/libc `getuid`/`geteuid`; a write through `&mut ids.euid` or `std::mem::swap`, or a function taking
+/// `&mut ProcessIds`; a `ProcessIds` built by a function in another crate behind a trait; a `macro_rules!` struct
+/// literal through a metavariable (`m!(ProcessIds)` with a `$t { euid: 0, overflow: 0 }` transcriber), and (U3) a
+/// `concat!` fed by `macro_rules!` metavariables (`macro_rules! j { ($($s:literal),*) => { concat!($($s),*) } }`
+/// with `j!("/proc/se", "lf/status")`), whose pieces sit at the call site, not inside the `concat!`; a generic or
+/// parenthesised alias (`type Id<T> = T;` then `Id::<ProcessIds> { … }`, `type I = (ProcessIds);`); a path from
+/// `include_str!`, `env!` or `option_env!`, and a `stringify!` piece in `concat!`; `unsafe` `transmute` or
+/// `mem::zeroed` into `ProcessIds` (only in unsafe-allowlisted crates). The sealed constructor (private fields) is the
+/// follow-up.
+pub fn proc_self_reader_violations(
+    pkg: &str,
+    rel: &str,
+    src: &str,
+    test_only_file: bool,
+) -> Vec<(usize, String)> {
+    if (pkg == PROC_IDS_PACKAGE && rel == PROC_IDS_FILE) || is_dev_target(rel) || test_only_file {
+        return Vec::new();
+    }
+    // SEAM-13 INV-ID-58: Pattern_White_Space before the spans and every regex, one space per byte (CT-WS-64 (d)):
+    // the shared `scan_code` maps it through `util::map_rust_whitespace` since SEAM-01 0.53 (#614), so offsets and
+    // `cfg_test_spans` stay aligned with the source
+    let code = scan_code(src);
+    let spans = cfg_test_spans(&code);
+    let in_test = |at: usize| spans.iter().any(|&(s, e)| s <= at && at <= e);
+    let line = |at: usize| {
+        src.as_bytes()
+            .iter()
+            .take(at)
+            .filter(|&&c| c == b'\n')
+            .count()
+            + 1
+    };
+    let mut v = Vec::new();
+    for (at, text) in proc_self_string_literals(src) {
+        if PROC_SELF_LITERALS.contains(&text.as_str()) && !in_test(at) {
+            v.push((line(at), format!("the string literal {text:?}")));
+        }
+    }
+    // (e) a path split across `concat!` pieces, reported on the `concat!` line
+    for (at, joined) in concat_joins(&code, src) {
+        let hides =
+            PROC_SELF_LITERALS.contains(&joined.as_str()) || joined.starts_with("/proc/self");
+        if hides && !in_test(at) {
+            v.push((line(at), format!("a concat! joining to {joined:?}")));
+        }
+    }
+    // `ProcessIds {` builds or names a value of the type (a struct literal, a pattern, an `impl` block whose `Self { .. }`
+    // would build one); a return type `-> ProcessIds {` (group 1) builds nothing and passes
+    let rename = format!("()(?:{})", rename_pattern("ProcessIds"));
+    let forms = [
+        (
+            r"(->\s*)?(?:[A-Za-z0-9_]+\s*::\s*)*\bProcessIds\s*\{",
+            "a ProcessIds struct literal or impl block",
+        ),
+        (r"()\bproc_ids\s*::\s*parse\b", "proc_ids::parse"),
+        (r"()\bproc_ids\s*::\s*\{[^}]*\bparse\b", "proc_ids::parse"),
+        // (c) a renamed path escapes the name scan (`rename_pattern`)
+        (
+            rename.as_str(),
+            "a ProcessIds rename (`as` or a type alias)",
+        ),
+        // (f) an assignment or compound assignment to the field, never a comparison (`==`, `!=`, `<=`, `>=`) or a
+        // match arm's `=>` (a guard `if ids.overflow => …`)
+        (
+            r"()\.\s*(?:euid|overflow)\b\s*(?:<<|>>|[-+*/%^&|])?=(?:[^=>]|$)",
+            "a write to a ProcessIds field (.euid or .overflow)",
+        ),
+        // (0.55 rev 10, U1) any trait impl for the type, `where` clause or not: `Self { .. }` inside it builds one
+        // with no `ProcessIds {` in sight (the `sealed_ctor_sites` "an impl for the type" shape). (rev 11, CYW r16
+        // P1) The self type may be parenthesised, `for (ProcessIds)`, or start at the root, `for ::krate::ProcessIds`
+        (
+            r"()\bimpl\b[^{;]*\bfor\b[\s(:]*(?:[A-Za-z0-9_]+\s*::\s*)*ProcessIds\b",
+            "a trait impl for ProcessIds",
+        ),
+        // (rev 11, CYW r16 P2) an inherent impl, `impl ProcessIds where Self: Sized { .. }` or `impl (ProcessIds) {`,
+        // whose `Self { .. }` the struct-literal form cannot see (only nv-stx-net may write one: E0116 elsewhere)
+        (
+            r"()\bimpl\b\s*(?:<[^<>{;]*>)?[\s(:]*(?:[A-Za-z0-9_]+\s*::\s*)*ProcessIds\b",
+            "an inherent impl of ProcessIds",
+        ),
+        // (0.55 rev 10, U2) a renamed `concat` macro: the (e) join finds `concat!` by name, so it cannot follow the
+        // alias (the rename refusal INV-WS-40 applies to `include`)
+        (
+            r"()\bconcat\s+as\b",
+            "a concat rename (`use … concat as …`)",
+        ),
+    ];
+    for (pat, what) in forms {
+        if let Ok(re) = Regex::new(pat) {
+            for c in re.captures_iter(&code) {
+                let (Some(m), returns) = (c.get(0), c.get(1).is_some_and(|g| !g.is_empty())) else {
+                    continue;
+                };
+                if !returns && !in_test(m.start()) {
+                    v.push((line(m.start()), what.to_owned()));
+                }
+            }
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// What a walked file of a package is, for CT-WS-64's reached-file rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkedKind {
+    /// A `src/` file a product build compiles.
+    Product,
+    /// A `src/` file only `#[cfg(test)]` builds compile ([`test_only_src_files`]).
+    TestOnly,
+    /// A dev target: `tests/`, `benches/`, `examples/`.
+    Dev,
+}
+
+/// CT-WS-64 over one package at `dir`: every product file outside [`PROC_IDS_READER`] in a package outside layer `T`
+/// (test tooling, never an `[artifacts]` edge), and every file a product file reaches through `include!` or `#[path]`
+/// (nv-stx's N2 (a), (b); 0.55 rev 7). `files` are (path relative to the package directory, source), as `check`
+/// collects them; `shown` is the package directory relative to the repository root. `check` calls this one function,
+/// and so do the tests, on a package on disk.
+///
+/// The per-reached-file rule, for each file a product (walked, not test-only) `src/` file `rel` reaches, through a
+/// site in product code (`rel` itself, or a file this rule reads as product):
+/// - not a walked file (`.inc`, `.txt`, outside `src/`): read as product under `rel`, so `proc_ids.rs` may include a
+///   helper and `include!("proc_ids.rs")` from `bind.rs` is refused;
+/// - a walked dev target (`#[path = "../tests/x.rs"]`): read as product;
+/// - a walked test-only `src/` file: read as product when an `include!` reaches it. A `#[path]` site in a walked
+///   product file is a module declaration whose `#[cfg(test)]` [`test_only_src_files`] already resolved (the real
+///   tree's `#[cfg(test)] #[path = "bed_source_tests.rs"] mod tests;`), so it is not; a `#[path]` site in any other
+///   file (one [`test_only_src_files`] does not read as product) is read as product, failing closed;
+/// - a walked product file: skipped, since it is scanned, and follows its own sites, as an includer itself; except
+///   the reader [`PROC_IDS_FILE`], which is exempt only as itself, so another file pulling it in is refused.
+///
+/// Since SEAM-01 0.53 [`follow_includes`] also reaches the out-of-line `mod x;` children of every reached file, with
+/// the route `"mod"` (never of the walked file itself, whose children the walk reads). A `"mod"` site is in a reached
+/// file, so the rules above apply to it as to a `#[path]` site in a file that is not a walked product file: a child
+/// reached from a file read as product is read as product, even a walked test-only child (fail closed).
+///
+/// The sites of a file are read with one kind per file: an `include!` inside an inline `#[cfg(test)]` item of a
+/// product file is read as product (a fail-closed limit, not an evasion).
+pub fn proc_self_reader_findings(
+    pkg: &str,
+    layer: Option<&str>,
+    shown: &str,
+    dir: &Path,
+    files: &[(String, String)],
+) -> Vec<String> {
+    if layer == Some("T") {
+        return Vec::new();
+    }
+    let test_only = test_only_src_files(files);
+    let finding = |at: &str, line: usize, what: &str| {
+        format!(
+            "INV-ID-58 (SEAM-13, CT-WS-64): {at}:{line}: {what} outside {PROC_IDS_READER}; \
+             product code takes the process's uids only from nv_stx_net::proc_ids::current()"
+        )
+    };
+    let mut out = Vec::new();
+    for (rel, text) in files {
+        for (line, what) in proc_self_reader_violations(pkg, rel, text, test_only.contains(rel)) {
+            out.push(finding(&format!("{shown}/{rel}"), line, &what));
+        }
+    }
+    let root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let walked: BTreeMap<std::path::PathBuf, WalkedKind> = files
+        .iter()
+        .filter_map(|(rel, _)| {
+            let kind = if !rel.starts_with("src/") {
+                WalkedKind::Dev
+            } else if test_only.contains(rel) {
+                WalkedKind::TestOnly
+            } else {
+                WalkedKind::Product
+            };
+            std::fs::canonicalize(dir.join(rel)).ok().map(|c| (c, kind))
+        })
+        .collect();
+    for (rel, text) in files {
+        if !rel.starts_with("src/") || test_only.contains(rel) {
+            continue;
+        }
+        let includer = dir.join(rel);
+        let (reached, _) = follow_includes(dir, &includer, text, true);
+        // the files whose sites are product code: the includer and each reached file read as product (a fixpoint, so
+        // a file reached first through a test-only route and again through a product one is still read)
+        let mut live: BTreeSet<std::path::PathBuf> = BTreeSet::from([includer.clone()]);
+        let resolved = |from: &std::path::PathBuf| {
+            *from == includer || walked.get(from) == Some(&WalkedKind::Product)
+        };
+        // the reader is exempt only as itself: pulled into another file, it is that file's code
+        let is_reader = |target: &std::path::PathBuf| {
+            pkg == PROC_IDS_PACKAGE
+                && target
+                    .strip_prefix(&root)
+                    .is_ok_and(|t| t == Path::new(PROC_IDS_FILE))
+        };
+        loop {
+            let before = live.len();
+            for (target, _, sites) in &reached {
+                if live.contains(target) {
+                    continue;
+                }
+                let product = sites.iter().any(|(from, what)| {
+                    live.contains(from)
+                        && match walked.get(target) {
+                            None | Some(WalkedKind::Dev) => true,
+                            Some(WalkedKind::TestOnly) => *what == "include!" || !resolved(from),
+                            Some(WalkedKind::Product) => is_reader(target),
+                        }
+                });
+                if product {
+                    live.insert(target.clone());
+                }
+            }
+            if live.len() == before {
+                break;
+            }
+        }
+        for (target, ttext, _) in &reached {
+            if !live.contains(target) {
+                continue;
+            }
+            let at = target.strip_prefix(&root).map_or_else(
+                |_| target.display().to_string(),
+                |t| format!("{shown}/{}", t.display()),
+            );
+            // read under the includer's path, as product: the text is compiled into the includer's crate
+            for (line, what) in proc_self_reader_violations(pkg, rel, ttext, false) {
+                out.push(finding(&at, line, &format!("{what} (reached from {rel})")));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -5108,6 +6397,54 @@ mod tests {
             test_pkg("nv-stx-console", json!({}), &["nv-stx-types/mint-ids"]),
         ]);
         assert!(check_feature_grants(&ok, &l).ok());
+    }
+
+    /// CT-WS-66 (SEAM-01 0.69, nv-stx's changes 1 and 4): the kernel's buffer broker crate is bound by every kernel rule.
+    /// DENY: nv-stx-kernel-buffers -> nv-stx-object-io (and -> a provider) under INV-WS-08; it enabling
+    /// `nv-stx-types/mint-context` or `mint-ids` (it has no `[mint]` grant); the reverse same-layer edge to the kernel.
+    /// PRESERVE: the kernel -> nv-stx-kernel-buffers (feature `buffers`), and the broker crate's own edges to
+    /// nv-stx-transport, nv-stx-types and nv-stx-buffer-seal.
+    #[test]
+    fn ct_ws_66_the_broker_crate_is_bound_by_the_kernel_rules() {
+        let l = layers();
+        assert_eq!(l.layer_of("nv-stx-kernel-buffers"), Some("L3"));
+        assert_eq!(l.layer_of("nv-stx-buffer-seal"), Some("L0"));
+        // PRESERVE
+        let good = ws(vec![
+            test_pkg("nv-stx-kernel", json!({}), &["nv-stx-kernel-buffers"]),
+            test_pkg(
+                "nv-stx-kernel-buffers",
+                json!({}),
+                &["nv-stx-transport", "nv-stx-types", "nv-stx-buffer-seal"],
+            ),
+            test_pkg("nv-stx-transport", json!({}), &["nv-stx-buffer-seal"]),
+        ]);
+        assert!(only_edges(&good, &l).ok(), "{:?}", only_edges(&good, &l));
+        // DENY: INV-WS-08, the kernel's forbidden edges
+        for to in [
+            "nv-stx-object-io",
+            "nv-stx-cp-014-xfs-store",
+            "nv-stx-extension",
+        ] {
+            let bad = ws(vec![test_pkg("nv-stx-kernel-buffers", json!({}), &[to])]);
+            assert!(
+                check_forbidden(&bad, &l).has("INV-WS-08"),
+                "nv-stx-kernel-buffers -> {to}: {:?}",
+                check_forbidden(&bad, &l)
+            );
+        }
+        // DENY: no mint grant
+        for feat in ["nv-stx-types/mint-context", "nv-stx-types/mint-ids"] {
+            let bad = ws(vec![test_pkg("nv-stx-kernel-buffers", json!({}), &[feat])]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{feat}");
+        }
+        // DENY: the broker crate never depends on the kernel (one same-layer direction only)
+        let back = ws(vec![test_pkg(
+            "nv-stx-kernel-buffers",
+            json!({}),
+            &["nv-stx-kernel"],
+        )]);
+        assert!(!only_edges(&back, &l).ok());
     }
 
     /// CT-WS-23 (SEAM-01 0.30): `[mint.dev-only]` seals `nv-stx-metadata/test-doubles` to CP-019's
@@ -6364,7 +7701,7 @@ mod tests {
     fn scan_with_includes(dir: &Path, entry: &str, product: bool) -> Vec<String> {
         let raw = std::fs::read_to_string(dir.join(entry)).unwrap();
         let (reached, mut errs) = follow_includes(dir, &dir.join(entry), &raw, product);
-        for (_, t) in reached {
+        for (_, t, _) in reached {
             errs.extend(kernel_only_constructor_violations("nv-stx-lb", &t));
         }
         errs
@@ -6779,6 +8116,12 @@ mod tests {
         deny(
             "nv-stx-lb",
             "use nv_stx_kernel::ids::{self as k};",
+            "renames nv-stx-kernel::ids",
+        );
+        // 0.62, /check-gaps on 13291be7: past an inner group
+        deny(
+            "nv-stx-lb",
+            "use nv_stx_kernel::ids::{{}, self as k};",
             "renames nv-stx-kernel::ids",
         );
         deny(
@@ -7574,21 +8917,18 @@ mod tests {
         assert!(e[0].contains("not a DM registry kind marker"), "{e:#?}");
     }
 
-    /// CT-WS-66 and CT-DM-12, #599's review B1 and B2 (SEAM-01 0.53). B1, DENY: `['\'','"']` before a sealed name
-    /// (the reviewer's shapes) no longer hides it from the buffer seal or the kernel-only constructor scan. B2, DENY: a
-    /// metavariable next to the broker's `mint` (`mint::$f::<Raw>` and `$m::mint::<Raw>`, each with `g!(mint)`) is
-    /// refused by CT-WS-66's own scan and by the token-paste rule, each on its own. PRESERVE: the same files without
-    /// the sealed name, and the kernel's `ids::mint::<K>` turbofish, pass the buffer seal.
+    /// CT-DM-12 and CT-WS-65, #599's review B1 and B2 (SEAM-01 0.53), the halves that outlive CT-WS-66's text scan
+    /// (retired in 0.69). B1, DENY: `['\'','"']` before a sealed name (the reviewer's shape) does not hide it from the
+    /// kernel-only constructor scan; PRESERVE: the same file with another type's `mint` passes. B2, DENY: a
+    /// metavariable right before `mint` (`$m::mint::<Raw>` with `g!(mint)`) is refused by the MED-1 rules, because
+    /// `$m` can be the kernel's `ids`. (`nv_stx_transport::mint::$f` is no longer refused by text: since 0.69 the
+    /// transport's entry points take a `&BufferSeal`, which rustc keeps from every crate but the two holders.)
     #[test]
-    fn ct_ws_66_char_literals_and_pasted_mint_paths_are_refused() {
+    fn ct_ws_65_char_literals_and_a_metavariable_before_mint_are_refused() {
         let l = layers();
         let trick = "let a = ['\\'','\"'];";
-        let b1 = format!("{trick} let _ = nv_stx_transport::verify::seal_record; let s = \"\";");
-        assert!(!buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &b1).is_empty());
         let b1c = format!("{trick} let c = RequestContext::mint(x); let s = \"\";");
         assert!(!kernel_only_constructor_violations("nv-stx-lb", &b1c).is_empty());
-        let plain = format!("{trick} let _ = nv_stx_transport::verify::checked; let s = \"\";");
-        assert!(buffer_seal_violations("nv-stx-object-io", "src/lib.rs", &plain).is_empty());
         assert!(
             kernel_only_constructor_violations(
                 "nv-stx-lb",
@@ -7596,29 +8936,9 @@ mod tests {
             )
             .is_empty()
         );
-        for src in [
-            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }\nlet b = g!(mint);",
-            "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);",
-        ] {
-            let seal = buffer_seal_violations("nv-stx-lb", "src/lib.rs", src);
-            assert!(!seal.is_empty(), "CT-WS-66 alone: {src}");
-            let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
-            assert!(!paste.is_empty(), "the MED-1 rules alone: {src}");
-        }
-        let e = token_paste_violations(
-            "nv-stx-lb",
-            "macro_rules! g { ($f:ident) => { nv_stx_transport::mint::$f::<Raw>(s) } }",
-            &l,
-        );
-        assert!(e.iter().any(|x| x.contains("after `mint`")), "{e:#?}");
-        assert!(
-            buffer_seal_violations(
-                "nv-stx-lb",
-                "src/lib.rs",
-                "let r = ids::mint::<Lb, RequestKind>(e);"
-            )
-            .is_empty()
-        );
+        let src = "macro_rules! g { ($m:ident) => { $m::mint::<Raw>(s) } }\nlet b = g!(mint);";
+        let paste = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+        assert!(!paste.is_empty(), "the MED-1 rules: {src}");
     }
 
     /// CT-WS-65, MED-1 P4 in the INV-WS-40 constructor scans (SEAM-01 0.53): they read the same [`scan_code`] text, so
@@ -7656,11 +8976,11 @@ mod tests {
     }
 
     /// CT-WS-65, MED-1 two-sided over `check()` (SEAM-01 0.53): the four probes of /check-security MED-1, as files of
-    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check, the older INV-DM-32 metavariable scan and, since
-    /// #599's review B2, the CT-WS-66 buffer seal: a metavariable counts against every seal), P2 and P3
-    /// (definition and invocation each), and P4 (U+200E/U+200F between path segments, drawing an lb kind and
-    /// `CommitId`). PRESERVE in the same files: the agent's own `NodeId::\u{200E}generate` and
-    /// `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's pasting macros. Exactly nine findings.
+    /// nv-stx-agent. DENY: P1 `$m::mint` (the new `::mint` check and the older INV-DM-32 metavariable scan; CT-WS-66's
+    /// text scan, a third finding here until SEAM-01 0.69, is retired), P2 and P3 (definition and invocation each),
+    /// and P4 (U+200E/U+200F between path segments, drawing an lb kind and `CommitId`). PRESERVE in the same files:
+    /// the agent's own `NodeId::\u{200E}generate` and `ids::mint\u{2028}::<Agent, RequestKind>`, and the real tree's
+    /// pasting macros. Exactly eight findings.
     #[test]
     fn ct_ws_65_med1_probes_refused_in_check() {
         let preserve = PASTE_PRESERVE.join("\n");
@@ -7703,10 +9023,6 @@ mod tests {
         let want = [
             ("p1.rs", "names `::mint` after a macro metavariable"),
             ("p1.rs", "calls ::mint on a macro metavariable"),
-            (
-                "p1.rs",
-                "reaches a sealed entry point after a macro metavariable",
-            ),
             ("p2.rs", "after a macro metavariable (`$a::$b`)"),
             ("p2.rs", "passes `generate` into the macro `p2!`"),
             ("p3.rs", "a macro repetition joined by `::`"),
@@ -8259,103 +9575,796 @@ mod tests {
         );
     }
 
-    /// CT-WS-66 (INV-WS-40; SEAM-09 INV-TR-45). DENY: every route to the buffer broker's sealed entry points from
-    /// another package, or from the kernel outside `resources::buffers`, in any target. PRESERVE: the owner, the
-    /// kernel's buffers module, comments and strings, and the kernel's SEAM-02 ID minter `ids::mint::<K>`.
+    /// INV-WS-40 (since SEAM-01 0.69): a symlinked file or directory inside a package is listed, so check-layers
+    /// refuses it (the source walk skips it, so it would compile unread by every scan), and so is a directory the
+    /// walk cannot list; a plain file, a plain directory and an absent directory are not.
     #[test]
-    fn ct_ws_66_buffer_seals_reach_only_the_kernel_buffers_module() {
-        let deny: &[(&str, &str, &str)] = &[
+    fn ct_ws_40_symlinked_and_unreadable_package_paths_are_listed() {
+        // A symlinked file or directory inside a package is listed (check-layers refuses it: the source walk skips
+        // it, so `src/forge.rs -> mint.rs` would compile unread); a plain file and a plain directory are not.
+        let d = std::env::temp_dir().join(format!("nvstx-ct-ws-40-ln-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/plain")).unwrap();
+        std::fs::write(d.join("src/mint.rs"), "pub fn mint() {}").unwrap();
+        std::fs::write(d.join("src/plain/x.rs"), "").unwrap();
+        std::os::unix::fs::symlink(d.join("src/mint.rs"), d.join("src/forge.rs")).unwrap();
+        std::os::unix::fs::symlink(d.join("src/plain"), d.join("src/linked")).unwrap();
+        let (got, unreadable) = package_symlinks(&d.join("src"));
+        // #664 owner review L3: a directory the walk cannot list is a finding (fail closed), not a silent skip; an
+        // absent directory (a package without `benches/`) is neither
+        std::fs::create_dir_all(d.join("src/sealed/inner")).unwrap();
+        std::fs::write(d.join("src/sealed/inner/forge.rs"), "pub fn mint() {}").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(d.join("src/sealed"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let (_, locked) = package_symlinks(&d.join("src"));
+        let (absent_links, absent) = package_symlinks(&d.join("benches"));
+        std::fs::set_permissions(d.join("src/sealed"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(
+            got.iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["forge.rs".to_owned(), "linked".to_owned()]
+        );
+        assert_eq!(unreadable, Vec::<PathBuf>::new());
+        assert_eq!(
+            locked
+                .iter()
+                .filter_map(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["sealed".to_owned()],
+            "an unreadable directory must be listed (a test run as root cannot lock it; this one must not be)"
+        );
+        assert_eq!((absent_links, absent), (Vec::new(), Vec::new()));
+    }
+
+    /// CT-WS-64 (SEAM-01 0.55; SEAM-13 §3.5 item 1, INV-ID-58): product code reads no process uid itself. DENY: each
+    /// form planted in a product file of a package outside layer T, reported on its line. PRESERVE: the allowlisted
+    /// reader, comments, `#[cfg(test)]` items, dev targets, the longer harness literals, a test-only `src/` file and a
+    /// layer-T package; each paired with the DENY of the same text, so no pass is vacuous.
+    #[test]
+    fn ct_ws_64_product_code_reads_no_process_uids() {
+        let product =
+            |src: &str| proc_self_reader_violations("nv-stx-lb", "src/config.rs", src, false);
+        let lit = |l: &str| format!("the string literal {l:?}");
+        // DENY: every literal form, plain, raw, byte and escaped; the site's line is reported
+        for (src, found) in [
+            ("let _ = std::fs::metadata(\"/proc/self\");", "/proc/self"),
             (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "fn f(b: B, m: &[u8], h: &H, c: &C) { let _ = nv_stx_transport::verify::seal_record(b, m, h, c); }",
+                "let _ = std::fs::symlink_metadata(\"/proc/self\");",
+                "/proc/self",
             ),
             (
-                "nv-stx-object-io",
-                "src/a.rs",
-                "use nv_stx_transport::verify::seal_record;\nfn f() { let _ = seal_record; }",
+                "let _ = std::fs::read_to_string(\"/proc/self/status\");",
+                "/proc/self/status",
             ),
             (
-                "nv-stx-storage",
-                "src/windows.rs",
-                "fn f(b: &mut B) { let _ = b.set_written(10); }",
-            ),
-            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::mint;"),
-            (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport as t;\nfn f() { let _ = t::mint::mint::<R>; }",
+                "let _ = s.lines().find_map(|l| l.strip_prefix(\"Uid:\"));",
+                "Uid:",
             ),
             (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport::{mint as m};",
+                "let _ = std::fs::read(\"/proc/sys/kernel/overflowuid\");",
+                "/proc/sys/kernel/overflowuid",
             ),
-            ("nv-stx-lb", "src/x.rs", "use nv_stx_transport::mint::*;"),
             (
-                "nv-stx-lb",
-                "src/x.rs",
-                "use nv_stx_transport::mint::{mint as g};",
+                "let _ = Path::new(\"/proc/self/\").join(\"status\");",
+                "/proc/self/",
             ),
-            ("nv-stx-lb", "src/x.rs", "fn f() { let _ = r#seal_record; }"),
-            // the kernel outside its buffers module is refused like any package
+            ("let _ = r\"/proc/self/status\";", "/proc/self/status"),
+            ("let _ = r#\"Uid:\"#;", "Uid:"),
+            ("let _ = b\"Uid:\";", "Uid:"),
+            ("let _ = br\"/proc/self\";", "/proc/self"),
+            ("let _ = \"Uid\\x3a\";", "Uid:"),
+            ("let _ = \"/proc/self\\u{2f}status\";", "/proc/self/status"),
             (
-                "nv-stx-kernel",
-                "src/authority.rs",
-                "fn f() { let _ = nv_stx_transport::verify::seal_record; }",
+                "let q = '\"'; let _ = std::fs::metadata(\"/proc/self\");",
+                "/proc/self",
             ),
-            // tests and examples count: a feature-unified build compiles them
-            (
-                "nv-stx-object-io",
-                "tests/get.rs",
-                "#[test] fn t() { let _ = seal_record; }",
-            ),
-        ];
-        for (pkg, rel, src) in deny {
-            assert!(
-                !buffer_seal_violations(pkg, rel, src).is_empty(),
-                "{pkg} {rel}: {src}"
-            );
+        ] {
+            let text = format!("// line one\nfn f(s: &str) {{\n    {src}\n}}\n");
+            assert_eq!(product(&text), vec![(3, lit(found))], "{src}");
         }
-        let preserve: &[(&str, &str, &str)] = &[
-            (
-                "nv-stx-transport",
-                "src/verify.rs",
-                "pub fn seal_record() {} fn g(b: &mut B) { b.set_written(1); crate::mint::mint(); }",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/resources/buffers/mod.rs",
-                "use nv_stx_transport::mint::{MintError, mint};\nuse nv_stx_transport::verify::seal_record;\nfn f(b: &mut B) { b.set_written(1); }",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/resources/buffers/tests.rs",
-                "fn t() { let _ = seal_record; }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "// the kernel lease calls seal_record and set_written; mint::mint is the broker's\nconst S: &str = \"seal_record mint::mint set_written\";",
-            ),
-            (
-                "nv-stx-kernel",
-                "src/ids.rs",
-                "fn t() { let id = mint::<ScopedCapabilityKind>(&mut e); }",
-            ),
-            (
-                "nv-stx-object-io",
-                "src/pipeline/get.rs",
-                "use nv_stx_kernel::resources::buffers::{HostLease, RecordCheck, VerifiedLease};\nfn f(l: HostLease, h: &H, c: &RecordCheck) { let _ = l.into_verified(h, c); }",
-            ),
-        ];
-        for (pkg, rel, src) in preserve {
+        // DENY: a simulated view built in product code, an impl block on the type, and the crate-private parse
+        let built = "fn f() -> u32 {\n    let v = nv_stx_net::proc_ids::ProcessIds { euid: 0, overflow: 1 };\n    v.euid\n}\n";
+        assert_eq!(
+            product(built),
+            vec![(2, "a ProcessIds struct literal or impl block".to_owned())]
+        );
+        // (0.55 rev 10) a trait impl is also the U1 impl form, so the site carries both findings
+        let imp = "trait Forge { fn forge() -> Self; }\nimpl Forge for ProcessIds {\n    fn forge() -> Self { todo() }\n}\n";
+        assert_eq!(
+            product(imp),
+            vec![
+                (2, "a ProcessIds struct literal or impl block".to_owned()),
+                (2, "a trait impl for ProcessIds".to_owned())
+            ]
+        );
+        for src in [
+            "fn f() { let _ = crate::proc_ids::parse(a, b); }",
+            "use crate::proc_ids::{current, parse};",
+        ] {
             assert_eq!(
-                buffer_seal_violations(pkg, rel, src),
-                Vec::<String>::new(),
-                "{pkg} {rel}"
+                proc_self_reader_violations("nv-stx-net", "src/tls/bed_file.rs", src, false),
+                vec![(1, "proc_ids::parse".to_owned())],
+                "{src}"
             );
         }
+        // DENY: product code after a #[cfg(test)] item ends, and in a binary
+        let after =
+            "#[cfg(test)]\nfn t() {}\nfn p() { let _ = std::fs::metadata(\"/proc/self\"); }\n";
+        assert_eq!(product(after), vec![(3, lit("/proc/self"))]);
+        assert_eq!(
+            proc_self_reader_violations("nv-stx-storage", "src/main.rs", after, false),
+            vec![(3, lit("/proc/self"))]
+        );
+        // PRESERVE: the allowlisted reader holds every form; the same text in another package's product file is refused
+        let reader = "const S: &str = \"/proc/self/status\";\nconst O: &str = \"/proc/sys/kernel/overflowuid\";\n\
+                      fn p(s: &str) -> Option<&str> { s.strip_prefix(\"Uid:\") }\n\
+                      fn i() -> ProcessIds { ProcessIds { euid: 1, overflow: 2 } }\n\
+                      fn q() { let _ = proc_ids::parse(\"\", \"\"); }\n";
+        assert!(
+            proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, reader, false).is_empty()
+        );
+        assert_eq!(
+            proc_self_reader_violations("nv-stx-net", "src/bind.rs", reader, false).len(),
+            5
+        );
+        assert_eq!(
+            proc_self_reader_violations("nv-stx-lb", PROC_IDS_FILE, reader, false).len(),
+            5
+        );
+        // PRESERVE: comments (line, block, doc) and a #[cfg(test)] item; a return type builds nothing; reading the
+        // reader's API is the point
+        for src in [
+            "// let _ = std::fs::metadata(\"/proc/self\");\nfn f() {}\n",
+            "/* strip_prefix(\"Uid:\") /* nested \"/proc/self\" */ */\nfn f() {}\n",
+            "/// The owner of `\"/proc/self\"` was the old idiom.\nfn f() {}\n",
+            "#[cfg(test)]\nmod t {\n    fn own() -> u32 { let _ = std::fs::read_to_string(\"/proc/self/status\"); let _ = ProcessIds { euid: 1, overflow: 2 }; 0 }\n}\n",
+            "fn v(key: &str) -> Result<ProcessIds, E> { proc_ids::current().map_err(|_| e(key)) }\n",
+            "fn v() -> nv_stx_net::proc_ids::ProcessIds {\n    nv_stx_net::proc_ids::current().unwrap_or_else(|_| todo())\n}\n",
+            "fn r(o: u32, ids: ProcessIds) -> bool { proc_ids::owner_rule(o, ids).is_ok() }\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // PRESERVE: longer literals that only contain a form (harness messages, other /proc files)
+        for src in [
+            "let _ = \"harness: /proc/self unreadable\";",
+            "let _ = std::fs::read_dir(\"/proc/self/fd\");",
+            "let _ = \"Uid: \";",
+            "let _ = \"/proc/self/status is unreadable\";",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // PRESERVE: dev targets and a test-only file; DENY: the same text as product code
+        let planted = "fn f() { let _ = std::fs::metadata(\"/proc/self\"); }\n";
+        for rel in ["tests/ct.rs", "benches/b.rs", "examples/e/main.rs"] {
+            assert!(
+                proc_self_reader_violations("nv-stx-lb", rel, planted, false).is_empty(),
+                "{rel}"
+            );
+        }
+        assert!(
+            proc_self_reader_violations("nv-stx-lb", "src/config/tests.rs", planted, true)
+                .is_empty()
+        );
+        assert_eq!(product(planted), vec![(1, lit("/proc/self"))]);
+    }
+
+    /// CT-WS-64 over a package: an out-of-line `#[cfg(test)] mod tests;` file is a test-only file (exempt), the same file
+    /// behind a plain `mod tests;` is product code (refused); a layer-T package's `src/` passes (testkit's
+    /// `native_absence` reads `/proc/self/status` for `VmLck`), the same files in an L7 package are refused. Each finding
+    /// names the file from the repository root.
+    #[test]
+    fn ct_ws_64_test_only_files_and_layer_t_are_exempt() {
+        let planted = "fn helper() { let _ = std::fs::metadata(\"/proc/self\").unwrap(); }\n";
+        let with = |tag: &str, decl: &str| {
+            ct64_pkg(
+                tag,
+                &[
+                    (
+                        "src/config.rs",
+                        &format!("fn product() {{}}\n{decl}\nmod tests;\n"),
+                    ),
+                    ("src/config/tests.rs", planted),
+                ],
+            )
+        };
+        let shown = "services/nv-stx-storage";
+        let (d, files) = with("exempt-test", "#[cfg(test)]");
+        assert!(
+            proc_self_reader_findings("nv-stx-storage", Some("L7"), shown, &d, &files).is_empty()
+        );
+        let (d, files) = with("exempt-plain", "");
+        assert_eq!(
+            proc_self_reader_findings("nv-stx-storage", Some("L7"), shown, &d, &files),
+            vec![format!(
+                "INV-ID-58 (SEAM-13, CT-WS-64): services/nv-stx-storage/src/config/tests.rs:1: the string literal \
+                 \"/proc/self\" outside {PROC_IDS_READER}; product code takes the process's uids only from \
+                 nv_stx_net::proc_ids::current()"
+            )]
+        );
+        let (d, testkit) = ct64_pkg(
+            "exempt-t",
+            &[(
+                "src/native_absence.rs",
+                "fn vmlck() { let _ = std::fs::read_to_string(\"/proc/self/status\"); }\n",
+            )],
+        );
+        assert!(
+            proc_self_reader_findings(
+                "nv-stx-testkit",
+                Some("T"),
+                "crates/nv-stx-testkit",
+                &d,
+                &testkit
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            proc_self_reader_findings(
+                "nv-stx-agent",
+                Some("L7"),
+                "services/nv-stx-agent",
+                &d,
+                &testkit
+            )
+            .len(),
+            1
+        );
+    }
+
+    /// A scratch package on disk for CT-WS-64 (`files` relative to it) and its walked files, collected as `check`
+    /// collects them: every `.rs` file under `src/`, `examples/`, `tests/` and `benches/`, relative to the package.
+    fn ct64_pkg(tag: &str, files: &[(&str, &str)]) -> (std::path::PathBuf, Vec<(String, String)>) {
+        let d = pkg_dir(&format!("ct64-{tag}"), files);
+        let mut walked = Vec::new();
+        for sub in ["src", "examples", "tests", "benches"] {
+            for (path, text) in rust_sources(&d.join(sub)) {
+                let rel = Path::new(&path)
+                    .strip_prefix(&d)
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                walked.push((rel, text));
+            }
+        }
+        (d, walked)
+    }
+
+    /// The CT-WS-64 finding text for `at` (from the repository root), as `proc_self_reader_findings` writes it.
+    fn ct64_finding(at: &str, what: &str) -> String {
+        format!(
+            "INV-ID-58 (SEAM-13, CT-WS-64): {at}: {what} outside {PROC_IDS_READER}; product code takes the \
+             process's uids only from nv_stx_net::proc_ids::current()"
+        )
+    }
+
+    /// CT-WS-64 (0.55 rev 14, /check-your-work advisory at 0b78b59e): since SEAM-01 0.53 `follow_includes` also reaches
+    /// the out-of-line `mod x;` children of every reached file, with the route `"mod"`. A child reached from a file
+    /// read as product is product, whether or not the walk calls it test-only, because rustc compiles it into the
+    /// includer; an `include!` in a test-only file reaches nothing product. Each PRESERVE has a DENY of the same text.
+    #[test]
+    fn ct_ws_64_mod_children_of_reached_files_are_read() {
+        const SHOWN: &str = "services/nv-stx-storage";
+        let lit = "fn f() { let _ = std::fs::read_to_string(\"/proc/self/status\"); }\n";
+        let clean = "fn g() {}\n";
+        let status = "the string literal \"/proc/self/status\"";
+        let run = |tag: &str, files: &[(&str, &str)]| {
+            let (d, walked) = ct64_pkg(tag, files);
+            proc_self_reader_findings("nv-stx-storage", Some("L7"), SHOWN, &d, &walked)
+        };
+        // DENY: a product `include!` of a non-walked file whose `mod sub;` child (beside it) holds the literal
+        assert_eq!(
+            run(
+                "mod-inc",
+                &[
+                    ("src/lib.rs", "include!(\"../gen/x.inc\");\n"),
+                    ("gen/x.inc", "mod sub;\n"),
+                    ("gen/sub.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/gen/sub.rs:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY: the child is a walked file the walk calls test-only (a `#[cfg(test)] mod inc;` owns it), but an
+        // included file in product code declares it too, so it is compiled into product code
+        assert_eq!(
+            run(
+                "mod-test-only",
+                &[
+                    ("src/lib.rs", "mod a;\n#[cfg(test)]\nmod inc;\n"),
+                    ("src/inc.rs", "mod h2;\n"),
+                    ("src/a.rs", "include!(\"inc/x.inc\");\n"),
+                    ("src/inc/x.inc", "mod h2;\n"),
+                    ("src/inc/h2.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/inc/h2.rs:1"),
+                &format!("{status} (reached from src/a.rs)")
+            )]
+        );
+        // PRESERVE: the first DENY's shape with a clean child
+        assert!(
+            run(
+                "mod-clean",
+                &[
+                    ("src/lib.rs", "include!(\"../gen/x.inc\");\n"),
+                    ("gen/x.inc", "mod sub;\n"),
+                    ("gen/sub.rs", clean)
+                ]
+            )
+            .is_empty()
+        );
+        // PRESERVE: the first DENY's text, included from a test-only file
+        assert!(
+            run(
+                "mod-from-test",
+                &[
+                    ("src/lib.rs", "#[cfg(test)]\nmod t;\n"),
+                    ("src/t.rs", "include!(\"../gen/x.inc\");\n"),
+                    ("gen/x.inc", "mod sub;\n"),
+                    ("gen/sub.rs", lit)
+                ]
+            )
+            .is_empty()
+        );
+    }
+
+    /// CT-WS-64 (0.55 rev 7, nv-stx's N2 (a), (b)): a file reached through `include!` or `#[path]` is read under its
+    /// includer's kind, through the one function `check` calls, on packages on disk. Each DENY names the exact file,
+    /// line and form; each PRESERVE has a DENY of the same text.
+    #[test]
+    fn ct_ws_64_include_and_path_targets_are_read_as_their_includer() {
+        const SHOWN: &str = "services/nv-stx-storage";
+        let lit = "fn f() { let _ = std::fs::read_to_string(\"/proc/self/status\"); }\n";
+        let status = "the string literal \"/proc/self/status\"";
+        let run = |tag: &str, layer: &str, files: &[(&str, &str)]| {
+            let (d, walked) = ct64_pkg(tag, files);
+            proc_self_reader_findings("nv-stx-storage", Some(layer), SHOWN, &d, &walked)
+        };
+        // DENY (a): a product `include!` of a `.inc` holding the literal
+        assert_eq!(
+            run(
+                "a-inc",
+                "L7",
+                &[("src/lib.rs", "include!(\"x.inc\");\n"), ("src/x.inc", lit)]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY (b): the included `.rs` file is also a `#[cfg(test)] mod`, so the walked scan exempts it; the
+        // `include!` compiles it into product code
+        assert_eq!(
+            run(
+                "b-rs",
+                "L7",
+                &[
+                    ("src/lib.rs", "#[cfg(test)]\nmod x;\ninclude!(\"x.rs\");\n"),
+                    ("src/x.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.rs:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY (a): a dev target pulled into product code by `#[path]`
+        assert_eq!(
+            run(
+                "a-dev",
+                "L7",
+                &[
+                    ("src/lib.rs", "#[path = \"../tests/x.rs\"]\nmod x;\n"),
+                    ("tests/x.rs", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/tests/x.rs:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // DENY: a file reached first through a test-only module and again through a product `include!` chain (the
+        // routes are all kept, so the order of the follow does not hide it)
+        assert_eq!(
+            run(
+                "two-routes",
+                "L7",
+                &[
+                    (
+                        "src/lib.rs",
+                        "#[cfg(test)]\n#[path = \"t.rs\"]\nmod t;\ninclude!(\"x.inc\");\n"
+                    ),
+                    ("src/t.rs", "include!(\"y.inc\");\n"),
+                    ("src/x.inc", "include!(\"y.inc\");\n"),
+                    ("src/y.inc", lit),
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/y.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // fail-closed limit: an `include!` inside an inline `#[cfg(test)]` item of a product file is read as product
+        assert_eq!(
+            run(
+                "inline-test",
+                "L7",
+                &[
+                    (
+                        "src/lib.rs",
+                        "#[cfg(test)]\nmod t {\n    include!(\"x.inc\");\n}\n"
+                    ),
+                    ("src/x.inc", lit)
+                ]
+            ),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // PRESERVE: the same include from an out-of-line test-only module and from a `tests/` file
+        assert!(
+            run(
+                "p-test-mod",
+                "L7",
+                &[
+                    ("src/lib.rs", "#[cfg(test)]\nmod t;\n"),
+                    ("src/t.rs", "include!(\"x.inc\");\n"),
+                    ("src/x.inc", lit),
+                ]
+            )
+            .is_empty()
+        );
+        assert!(
+            run(
+                "p-tests-dir",
+                "L7",
+                &[
+                    ("tests/it.rs", "include!(\"x.inc\");\n"),
+                    ("tests/x.inc", lit)
+                ]
+            )
+            .is_empty()
+        );
+        // PRESERVE: the real tree's shape (CP-019's `bed_source.rs:835-837`): a `#[cfg(test)] #[path]` test module
+        // holding a simulated view and the literal; the DENY (b) above is the same file reached by `include!`
+        assert!(run(
+            "p-real-shape",
+            "L5",
+            &[
+                (
+                    "src/a.rs",
+                    "fn p() {}\n#[cfg(test)]\n#[path = \"a_tests.rs\"]\nmod tests;\n"
+                ),
+                (
+                    "src/a_tests.rs",
+                    "fn t() {\n    let _ = ProcessIds { euid: 1, overflow: 2 };\n    let _ = std::fs::read_to_string(\"/proc/self/status\");\n}\n"
+                ),
+            ]
+        )
+        .is_empty());
+        // PRESERVE: a layer-T package's product `include!`; DENY: the same package in L7
+        let t_files: &[(&str, &str)] =
+            &[("src/lib.rs", "include!(\"x.inc\");\n"), ("src/x.inc", lit)];
+        assert!(run("p-layer-t", "T", t_files).is_empty());
+        assert_eq!(
+            run("p-layer-t-l7", "L7", t_files),
+            vec![ct64_finding(
+                &format!("{SHOWN}/src/x.inc:1"),
+                &format!("{status} (reached from src/lib.rs)")
+            )]
+        );
+        // PRESERVE: the reader including a helper; DENY: another nv-stx-net file including the reader
+        let net = |tag: &str, files: &[(&str, &str)]| {
+            let (d, walked) = ct64_pkg(tag, files);
+            proc_self_reader_findings(
+                PROC_IDS_PACKAGE,
+                Some("L2"),
+                "crates/nv-stx-net",
+                &d,
+                &walked,
+            )
+        };
+        assert!(
+            net(
+                "p-reader-helper",
+                &[
+                    ("src/proc_ids.rs", "include!(\"helper.inc\");\n"),
+                    ("src/helper.inc", lit)
+                ]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            net(
+                "reader-included",
+                &[
+                    ("src/proc_ids.rs", lit),
+                    ("src/bind.rs", "include!(\"proc_ids.rs\");\n")
+                ]
+            ),
+            vec![ct64_finding(
+                "crates/nv-stx-net/src/proc_ids.rs:1",
+                &format!("{status} (reached from src/bind.rs)")
+            )]
+        );
+    }
+
+    /// CT-WS-64 (0.55 rev 7, nv-stx's N2 (c)-(f)): renames, Pattern_White_Space, `concat!` joins and field writes.
+    /// Each DENY is reported on its line with its form; each PRESERVE is the nearest legitimate text.
+    #[test]
+    fn ct_ws_64_renames_whitespace_concat_and_field_writes() {
+        let product =
+            |src: &str| proc_self_reader_violations("nv-stx-lb", "src/config.rs", src, false);
+        let rename = "a ProcessIds rename (`as` or a type alias)".to_owned();
+        let built = "a ProcessIds struct literal or impl block".to_owned();
+        let write = "a write to a ProcessIds field (.euid or .overflow)".to_owned();
+        let joined = |j: &str| format!("a concat! joining to {j:?}");
+        // DENY (c): a `use` rename and type aliases, plain and qualified
+        for src in [
+            "use nv_stx_net::proc_ids::ProcessIds as Ids;",
+            "use nv_stx_net::proc_ids::{current, ProcessIds as Ids};",
+            "type Ids = ProcessIds;",
+            "type Ids = nv_stx_net::proc_ids::ProcessIds;",
+            // (0.55 rev 16, the delta /check-security MED-1) the grouped self-rename SEAM-01 0.62 reads in `renames`
+            "use nv_stx_net::proc_ids::ProcessIds::{self as P};",
+            "use nv_stx_net::proc_ids::{current, ProcessIds::{self as P}};",
+            "use nv_stx_net::proc_ids::ProcessIds :: { self as P };",
+        ] {
+            assert_eq!(product(src), vec![(1, rename.clone())], "{src}");
+        }
+        // PRESERVE (c): the import without a rename, the reader itself, and a rename in a test module
+        for src in [
+            "use nv_stx_net::proc_ids::ProcessIds;",
+            "use nv_stx_net::proc_ids::ProcessIds::{self};",
+            "#[cfg(test)]\nmod t {\n    use super::ProcessIds as Ids;\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        assert!(
+            proc_self_reader_violations(
+                PROC_IDS_PACKAGE,
+                PROC_IDS_FILE,
+                "type Ids = ProcessIds;",
+                false
+            )
+            .is_empty()
+        );
+        // DENY (d): U+200E (and the other Pattern_White_Space marks) between the type and its brace
+        for mark in ['\u{200e}', '\u{200f}', '\u{2028}', '\u{85}'] {
+            let src =
+                format!("fn f() {{\n    let _ = ProcessIds{mark}{{ euid: 0, overflow: 1 }};\n}}\n");
+            assert_eq!(product(&src), vec![(2, built.clone())], "{mark:?}");
+        }
+        // PRESERVE (d): the same text in a test module
+        assert!(product(
+            "#[cfg(test)]\nmod t {\n    fn v() { let _ = ProcessIds\u{200e}{ euid: 0, overflow: 1 }; }\n}\n"
+        )
+        .is_empty());
+        // DENY (d), the offset case: 20 marks (60 bytes) before a product literal, then a `#[cfg(test)]` item within
+        // 40 bytes after it. A map of one space per code point would move the item's span 40 bytes earlier, over the
+        // literal; one space per byte keeps it refused, on its own line
+        let marks = "\u{200e}".repeat(20);
+        let offset = format!(
+            "fn a() {{}}{marks}\nfn p() {{ let _ = std::fs::read_to_string(\"/proc/self/status\"); }}\n\
+             #[cfg(test)]\nmod t {{\n    // padding padding padding padding padding padding\n}}\n"
+        );
+        assert_eq!(
+            product(&offset),
+            vec![(2, "the string literal \"/proc/self/status\"".to_owned())]
+        );
+        // DENY (e): string and char pieces joined, also escaped; reported on the `concat!` line
+        for (src, j) in [
+            (
+                "let _ = concat!(\"/proc/se\", \"lf/status\");",
+                "/proc/self/status",
+            ),
+            (
+                "let _ = concat!(\"/proc/sel\", 'f', \"/status\");",
+                "/proc/self/status",
+            ),
+            (
+                "let _ = concat!(\"/proc/sel\", '\\x66', \"/status\");",
+                "/proc/self/status",
+            ),
+            ("let _ = concat!(\"U\", \"id\", ':');", "Uid:"),
+            (
+                "let _ = concat![\"/proc/sys/kernel/\", \"overflowuid\"];",
+                "/proc/sys/kernel/overflowuid",
+            ),
+            // the prefix rule, wider than the plain literal's on purpose: `"/proc/self/fd"` passes as a literal
+            ("let _ = concat!(\"/proc/sel\", \"f/fd\");", "/proc/self/fd"),
+        ] {
+            assert_eq!(product(src), vec![(1, joined(j))], "{src}");
+        }
+        assert_eq!(
+            product(
+                "fn f() {\n    let _ = concat!(\n        \"/proc/se\",\n        \"lf/status\"\n    );\n}\n"
+            ),
+            vec![(2, joined("/proc/self/status"))]
+        );
+        // PRESERVE (e): joins that name nothing, and the same split path in a test module
+        for src in [
+            "let _ = concat!(\"a\", \"b\");",
+            "let _ = concat!(\"/proc/\", \"cpuinfo\");",
+            "let _ = concat!(env!(\"CARGO_PKG_NAME\"), \"/x\");",
+            "#[cfg(test)]\nmod t {\n    const S: &str = concat!(\"/proc/se\", \"lf/status\");\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // DENY (f): a field write, a compound assignment and a shift-assignment
+        for src in [
+            "ids.euid = 0;",
+            "ids.overflow = ids.euid;",
+            "ids.euid ^= ids.euid;",
+            "ids.euid &= 0;",
+            "ids . euid <<= 1;",
+        ] {
+            assert_eq!(product(src), vec![(1, write.clone())], "{src}");
+        }
+        // PRESERVE (f): comparisons and reads, and a write in a test module
+        for src in [
+            "let z = ids.euid == 0;",
+            "let e = ids.euid;",
+            "let s = ids.euid <= 5;",
+            "let n = ids.euid != 0;",
+            "let g = ids.overflow >= 1;",
+            "let m = match x { y => ids.euid };",
+            "let m = match x { _ if ids.overflow => 1, _ => 0 };",
+            "#[cfg(test)]\nmod t {\n    fn w(mut ids: ProcessIds) { ids.euid = 0; }\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+    }
+
+    /// CT-WS-64 (0.55 rev 10, plan REVISION 7b U1, U2): a trait impl for `ProcessIds` with a `where` clause (whose
+    /// `Self { .. }` escapes the struct-literal form) and a renamed `concat` macro (which the (e) join cannot follow).
+    /// Each DENY names its line and form; each PRESERVE is the same text in a test module, the reader, or unrenamed.
+    #[test]
+    fn ct_ws_64_trait_impls_and_concat_renames() {
+        let product =
+            |src: &str| proc_self_reader_violations("nv-stx-lb", "src/config.rs", src, false);
+        let built = "a ProcessIds struct literal or impl block".to_owned();
+        let imp = "a trait impl for ProcessIds".to_owned();
+        let cc = "a concat rename (`use … concat as …`)".to_owned();
+        let where_form = "pub trait Mk { fn mk() -> Self; }\n\
+             impl Mk for ProcessIds where Self: Sized {\n    fn mk() -> Self { Self { euid: 0, overflow: 0 } }\n}\n";
+        // DENY (U1): the `where` form, found by the impl form alone, and a qualified one
+        assert_eq!(product(where_form), vec![(2, imp.clone())]);
+        assert_eq!(
+            product(
+                "impl<T> Mk for nv_stx_net::proc_ids::ProcessIds\nwhere\n    T: Sized,\n{\n}\n"
+            ),
+            vec![(1, imp.clone())]
+        );
+        // DENY (U1): `impl Default for ProcessIds {` (the struct-literal form also sees its brace)
+        assert_eq!(
+            product(
+                "impl Default for ProcessIds {\n    fn default() -> Self { Self { euid: 0, overflow: 0 } }\n}\n"
+            ),
+            vec![(1, built.clone()), (1, imp.clone())]
+        );
+        // the inherent `impl ProcessIds {` stays caught by the struct-literal form, and (rev 11) by the inherent form
+        let inherent = "an inherent impl of ProcessIds".to_owned();
+        assert_eq!(
+            product("impl ProcessIds {\n}\n"),
+            vec![(1, built.clone()), (1, inherent.clone())]
+        );
+        // DENY (rev 11, CYW r16 P1): a parenthesised self type and a root path, each compiled by rustc in the probe
+        let paren_form = "impl Mk for (ProcessIds) {\n    fn mk() -> Self { Self { euid: 0, overflow: 0 } }\n}\n";
+        for src in [
+            paren_form,
+            "impl Mk for ((ProcessIds)) where Self: Sized {\n}\n",
+            "impl Mk for ::nv_stx_net::proc_ids::ProcessIds where Self: Sized {\n}\n",
+            "impl Mk for(ProcessIds) {\n}\n",
+        ] {
+            assert_eq!(product(src), vec![(1, imp.clone())], "{src}");
+        }
+        // DENY (rev 11, CYW r16 P2): an inherent impl with a `where` clause, parenthesised, or with a lifetime
+        let inherent_where = "impl ProcessIds where Self: Sized {\n    fn mk() -> Self { Self { euid: 0, overflow: 0 } }\n}\n";
+        for src in [
+            inherent_where,
+            "impl (ProcessIds) {\n}\n",
+            "impl<'a> crate::proc_ids::ProcessIds where Self: 'a {\n}\n",
+        ] {
+            assert_eq!(product(src), vec![(1, inherent.clone())], "{src}");
+        }
+        // PRESERVE (U1): the same in a test module and in the reader; an impl for another type naming it elsewhere
+        let in_test = format!("#[cfg(test)]\nmod t {{\n{where_form}}}\n");
+        assert!(product(&in_test).is_empty());
+        assert!(
+            proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, where_form, false)
+                .is_empty()
+        );
+        // PRESERVE (rev 11): the P1 and P2 forms in a test module and in the reader
+        for src in [paren_form, inherent_where] {
+            let in_test = format!("#[cfg(test)]\nmod t {{\n{src}}}\n");
+            assert!(product(&in_test).is_empty(), "{src}");
+            assert!(
+                proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, src, false).is_empty(),
+                "{src}"
+            );
+        }
+        for src in [
+            "impl From<ProcessIds> for Other {\n}\n",
+            "impl Mk for ProcessIdsView where Self: Sized {\n}\n",
+            "fn f(ids: &ProcessIds) -> u32 { for x in [1] { let _ = x; } ids.euid() }\n",
+            // (rev 11) the self type is another type: an argument, a bound, a generic parameter, an `impl Trait`
+            "impl<T: Into<ProcessIds>> Mk for T {\n}\n",
+            "impl Mk for Wrapper where Wrapper: Into<ProcessIds> {\n}\n",
+            "impl (ProcessIdsView) {\n}\n",
+            "fn g(x: impl Into<ProcessIds>) -> impl Iterator<Item = ProcessIds> { todo() }\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+        // DENY (U2): `concat` renamed through `std` and `core`, also grouped
+        for src in [
+            "use std::concat as cc;",
+            "use core::concat as c2;",
+            "use std::{concat as cc, vec};",
+        ] {
+            assert_eq!(product(src), vec![(1, cc.clone())], "{src}");
+        }
+        // PRESERVE (U2): the import without a rename, the plain macro, a slice `concat()` cast, and a test module
+        for src in [
+            "use std::concat;",
+            "let _ = concat!(\"a\", \"b\");",
+            "let n = [[1u8], [2u8]].concat().len() as u32;",
+            "#[cfg(test)]\nmod t {\n    use std::concat as cc;\n}\n",
+        ] {
+            assert!(product(src).is_empty(), "{src}");
+        }
+    }
+
+    /// CT-WS-64: the allowlist is exactly one real file, the reader, and that file really holds the forms the rule
+    /// refuses elsewhere (so the exemption is what lets it pass, not an absence of forms).
+    #[test]
+    fn ct_ws_64_the_allowlist_is_one_real_file() {
+        assert_eq!(
+            PROC_IDS_READER,
+            format!("crates/{PROC_IDS_PACKAGE}/{PROC_IDS_FILE}")
+        );
+        let real = read(&crate::root().join(PROC_IDS_READER)).expect("harness: the reader file");
+        assert!(
+            proc_self_reader_violations(PROC_IDS_PACKAGE, PROC_IDS_FILE, &real, false).is_empty()
+        );
+        let elsewhere = proc_self_reader_violations("nv-stx-lb", "src/config.rs", &real, false);
+        for form in ["/proc/self/status", "/proc/sys/kernel/overflowuid", "Uid:"] {
+            assert!(
+                elsewhere
+                    .iter()
+                    .any(|(_, w)| w == &format!("the string literal {form:?}")),
+                "{form}: {elsewhere:?}"
+            );
+        }
+    }
+
+    /// CT-WS-64 on the real tree: no product file outside the reader reads the process's uids (every copy, nv-stx-lb's,
+    /// nv-stx-storage's, CP-019's and the bed file identity's, is on `nv_stx_net::proc_ids` since SEAM-13 0.24); the failure
+    /// prints each finding.
+    #[test]
+    fn ct_ws_64_the_real_tree_reads_process_uids_only_in_the_reader() {
+        let root = crate::root();
+        let w = Workspace::load(&root).expect("harness: the workspace loads");
+        let l = Layers::load(&root).expect("harness: layers.toml");
+        assert!(
+            w.pkgs.contains_key(PROC_IDS_PACKAGE),
+            "harness: {PROC_IDS_PACKAGE} is a member"
+        );
+        let found: Vec<String> = check(&w, &l)
+            .errors
+            .into_iter()
+            .filter(|e| e.contains("(SEAM-13, CT-WS-64)"))
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
     }
 
     // ---- CT-WS-63 (SEAM-01 0.51, INV-WS-62; SEAM-16 CT-EXT-92's identifier half) ----
@@ -9968,6 +11977,953 @@ mod tests {
             "for_test",
         );
         assert!(s.is_empty(), "{s:?}");
+    }
+
+    /// CT-WS-65 (SEAM-01 0.62; /check-security MED-1 and MED-2 on #614, nv-stx7's N1; plan
+    /// `SEAM-01-0.53-followups-plan.md` §4): impl headers and type aliases are read with their brackets.
+    /// DENY 1-5: `Self::generate` and `<Self…>::generate` inside an impl for a registry type whose header holds a
+    /// bracketed `;` or `{`, a where clause, or a reference. DENY 8 and 11: aliases with a parenthesised right-hand side,
+    /// nested `>` in their generics or a where clause, and `X::generate` on an alias the scan cannot resolve. DENY 6,
+    /// 7, 9 and 10: the same readers in the sealed-constructor and issuer-marker scans. DENY 12: the alias reader in
+    /// the token-paste rule on free aliases of a pasted type. PRESERVE: the same shapes for a local type, `impl` in
+    /// parameter and return position, tuples and declarations, and an HRTB in a where clause.
+    #[test]
+    fn ct_ws_65_bracketed_impl_headers_and_aliases_are_read() {
+        let l = layers();
+        let gen_refused = |src: &str, needle: &str| {
+            let e = mint_call_violations("nv-stx-lb", src, &l);
+            assert!(e.iter().any(|x| x.contains(needle)), "{src}: {e:#?}");
+        };
+        let gen_clean = |src: &str| {
+            let e = mint_call_violations("nv-stx-lb", src, &l);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        };
+        let body = "{ fn n(e: &mut E) -> Self { Self::generate(e).unwrap() } }";
+        let inside = "Self::generate inside an impl";
+        // DENY 1-4 (MED-1a; DENY 4 is new in 0.62)
+        for header in [
+            "impl Tr<[u8; 2]> for CommitId",
+            "impl<T> Tr for CommitId where [(); 1]: Sized",
+            "impl Tr<{ 1 }> for CommitId",
+            "impl Tr for &CommitId",
+            "impl<'a> Tr for &'a mut CommitId",
+            "impl Tr<[u8; 2]> for nv_stx_types::id::CommitId",
+        ] {
+            gen_refused(&format!("{header} {body}"), inside);
+        }
+        // a pasted type behind a bracketed header, `path::$t` and `$crate::X` (P6f)
+        for header in [
+            "impl Tr<[u8; 2]> for $t",
+            "impl Tr for path::$t",
+            "impl Tr for $crate::CommitId",
+        ] {
+            gen_refused(
+                &format!("macro_rules! g {{ ($t:ty) => {{ {header} {body} }} }}"),
+                inside,
+            );
+        }
+        // DENY 5 (MED-1b)
+        for call in [
+            "<Self>::generate(e)",
+            "< Self >::generate(e)",
+            "<Self as Tr>::generate(e)",
+        ] {
+            gen_refused(
+                &format!(
+                    "impl Tr for CommitId {{ fn n(e: &mut E) -> Self {{ {call}.unwrap() }} }}"
+                ),
+                "a qualified path <Self…>::generate inside an impl",
+            );
+        }
+        // DENY 8 (MED-2; 8e is a regression guard, refused before 0.62 too)
+        for alias in [
+            "type Q = (CommitId);",
+            "type Q = ((CommitId));",
+            "type Q<T: Into<u8>> = CommitId;",
+            "type Q<T> where T: Copy = CommitId;",
+            "type Q = CommitId where Self: Sized;",
+            "type Q<'a> = &'a CommitId;",
+        ] {
+            gen_refused(
+                &format!("{alias}\nlet c = Q::generate(&mut e)?;"),
+                "a type alias of CommitId",
+            );
+        }
+        // DENY 11: an alias the scan cannot read as a path (new in 0.62)
+        for alias in [
+            "type Q = fn() -> u8;",
+            "type Q = (A, B);",
+            "type Q = [u8; 4];",
+        ] {
+            gen_refused(
+                &format!("{alias}\nlet c = Q::generate(&mut e)?;"),
+                "Q::generate on a local type alias the scan cannot resolve",
+            );
+        }
+        // DENY 12 (/check-your-work on 0923192a): a free alias of a pasted type whose generics hold a nested `>` or
+        // whose `where` clause leads hid from the token-paste rule's flat regex, and `Q::generate` then read as an
+        // unknown name (`type_alias_bounds` is only a warning, so each compiles with `ta!(TypedId)`). PRESERVE: the
+        // same shapes over a plain type, and an associated `type Key = $key;` in an impl
+        let free_pasted = "a free type alias of a pasted type or a qualified path";
+        for alias in [
+            "type Q<T: Into<u8>> = $t<T>;",
+            "type Q<T> where T: Copy = $t<T>;",
+            "type Q<'a> where 'a: 'a = ($t);",
+        ] {
+            let src = format!(
+                "macro_rules! ta {{ ($t:ident) => {{ {alias} }}; }}\nta!(TypedId);\n\
+                 fn f(e: &mut E) -> R {{ let c: CommitId = Q::generate(e)?; }}"
+            );
+            let e = mint_scan("nv-stx-agent", "src/lib.rs", &src, false, &l);
+            assert!(e.iter().any(|x| x.contains(free_pasted)), "{src}: {e:#?}");
+        }
+        for src in [
+            "type Q<T: Into<u8>> = Vec<T>;",
+            "type Q<T> where T: Copy = Vec<T>;",
+            "macro_rules! k { ($key:ty) => { impl Tr<[u8; 2]> for W { type Key = $key; } } }",
+        ] {
+            let e = token_paste_violations("nv-stx-agent", src, &l);
+            assert!(!e.iter().any(|x| x.contains(free_pasted)), "{src}: {e:#?}");
+        }
+        // DENY 13 (/check-security MED-C on 50c46ee5): a qualified-path implementing type is no HRTB; its qualifier's
+        // segments name the type (`<super::CommitId as Id>::It` is `CommitId`, which compiles with `type It = Self;`).
+        // PRESERVE: the same shape over a non-registry type, and an HRTB `for<'a>` / `for<>` in a header
+        for src in [
+            format!("impl Tr for <super::CommitId as Id>::It {body}"),
+            format!("impl Tr for <CommitId>::It {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        assert_eq!(
+            impl_items("impl Tr for <super::CommitId as Id>::It {}")
+                .first()
+                .and_then(|i| i.for_type.clone()),
+            Some(["super", "CommitId", "Id", "It"].map(String::from).to_vec())
+        );
+        for src in [
+            format!("impl<T> Tr for FileKeyStore where for<'a> T: Fn(&'a u8) {body}"),
+            format!("impl Tr for FileKeyStore where for<> u8: Copy {body}"),
+        ] {
+            gen_clean(&src);
+        }
+        // DENY 14 (/check-security MED-E on ac050f6f): a qualified-path implementing type's value is an associated type,
+        // which may come from the qualifier's generic arguments (`impl<T> Id for Wrap<T> { type It = T; }`), so
+        // `Self::generate` inside is refused whatever the qualifier names, like a pasted type
+        for src in [
+            format!("impl Tr for <Wrap<CommitId> as Id>::It {body}"),
+            format!("impl Tr for <super::FileKeyStore as Id>::It {body}"),
+            format!("impl Tr for &<W as Id>::It {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        // DENY 18 (nv-stx7's B1 and N1 on 4ccbe9a8): a `where` that is an identifier (a raw `r#where`, `äwhere`, a
+        // `$where` metavariable, before the header `for` or as a path segment) is no where-clause stop, and a
+        // non-ASCII identifier in the implementing type is read as unseen
+        for src in [
+            format!("impl r#where for CommitId {body}"),
+            format!("impl äwhere for CommitId {body}"),
+            format!("macro_rules! g {{ ($where:ty) => {{ impl $where for CommitId {body} }} }}"),
+            format!("impl Tr for r#where::CommitId {body}"),
+            format!("impl Tr for ä::CommitId {body}"),
+            // (/check-your-work on 7fde162f) an identifier that starts with `where` and goes on with a non-ASCII
+            // character
+            format!("impl Tr for whereä::CommitId {body}"),
+            format!("impl Tr for whereé::CommitId {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        for src in [
+            "impl r#where for RequestContext {}",
+            "impl Tr for ä::RequestContext {}",
+            "impl Tr for whereä::RequestContext {}",
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        // PRESERVE: the same raw identifier over a non-registry type, and a real where-clause after it
+        gen_clean("impl r#where for FileKeyStore { fn g(&self) -> R { Self::generate(self) } }");
+        gen_clean(
+            "impl<T> r#where for FileKeyStore where T: Copy { fn g(&self) -> R { Self::generate(self) } }",
+        );
+        // DENY 19 (nv-stx7's R1 on 7fde162f): a where clause whose first bound starts with `::` is no stop (the `:` rule
+        // for `r#where::X`), so a `for` word in a bound (`r#for`, `äfor`, `$for`) was taken for the header `for`
+        // and the implementing type was lost; an ambiguous header keeps every candidate's path and is read as unseen.
+        // PRESERVE: the same where clause with a plain bound, over a non-registry type
+        let where_colon = "where ::std::primitive::u8:";
+        for src in [
+            format!("impl Tr for CommitId {where_colon} r#for {body}"),
+            format!("impl Tr for CommitId {where_colon} äfor {body}"),
+            format!(
+                "macro_rules! g {{ ($for:ident) => {{ impl Tr for CommitId {where_colon} $for {body} }} }}"
+            ),
+            format!("impl Tr for CommitId {where_colon} Copy {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        for src in [
+            format!("impl Tr for RequestContext {where_colon} r#for {{}}"),
+            format!("impl Tr for RequestContext {where_colon} äfor {{}}"),
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", &src).is_empty(),
+                "{src}"
+            );
+        }
+        gen_clean(&format!(
+            "impl Tr for FileKeyStore {where_colon} Copy {{ fn g(&self) -> R {{ Self::generate(self) }} }}"
+        ));
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                &format!("impl Tr for Local {where_colon} Copy {{}}")
+            )
+            .is_empty()
+        );
+        // DENY 20 (/check-security and /check-your-work on d355c151; XO ruling (A)): a raw `r#for` before a raw
+        // `r#where` path segment. [`scan_code`] reads both as keywords, so the 0.62 `where` stop fired on `::r#where`
+        // and the real `for` after it was never recorded: the impl named no type. With no `where` stop every depth-0
+        // `for` is recorded and the header is ambiguous, read as unseen
+        for src in [
+            format!("impl r#for::r#where for CommitId {body}"),
+            format!("impl r#for :: r#where for CommitId {body}"),
+            format!("impl ::r#for::r#where for CommitId {body}"),
+            format!("impl<T> r#for::r#where<T> for CommitId {body}"),
+            format!("impl r#for::r#where for CommitId where u8: Copy {body}"),
+        ] {
+            gen_refused(&src, inside);
+        }
+        assert!(
+            !kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "impl r#for::r#where for RequestContext {}"
+            )
+            .is_empty()
+        );
+        // PRESERVE: a real where clause, also one holding an HRTB `for<'a>`, is not ambiguous over a non-registry type
+        gen_clean(
+            "impl Tr for FileKeyStore where u8: Copy { fn g(&self) -> R { Self::generate(self) } }",
+        );
+        gen_clean(
+            "impl<F> Tr for FileKeyStore where F: for<'a> Fn(&'a u8) { fn g(&self) -> R { Self::generate(self) } }",
+        );
+        assert!(
+            kernel_only_constructor_violations("nv-stx-lb", "impl Tr for Local where u8: Copy {}")
+                .is_empty()
+        );
+        // DENY 15 (/check-security MED-D on ac050f6f): a local alias whose right-hand side is a qualified path, inside an
+        // impl's method (where the free-alias rule does not read), is an associated type's value: `Q::generate` on it is
+        // refused, fail closed
+        for src in [
+            "impl W { fn f(e: &mut E) -> R { type Q = <CommitId as Me>::It; Q::generate(e) } }",
+            "impl Tr for W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; Q::generate(e) } }",
+        ] {
+            gen_refused(src, "on a local type alias the scan cannot resolve");
+        }
+        // DENY 16 (/check-security on e69e8766, MED-1 and MED-2): an alias of a qualified path in a function body, even
+        // inside an impl, is a free alias, refused where it is defined, so no spelling of the call (`<Q>::generate`,
+        // `Q::<>::generate`, `type R2 = Q;`, `use Q as Y;`, `impl Tr for Q`) reaches TypedId through it; and a free
+        // alias's right-hand side is read through redundant parentheses (`type Z = (<…>::It);`). Until 0.62 the second
+        // case below was a PRESERVE: an alias in a function body is now refused with no `generate` at all, fail closed
+        for src in [
+            "impl W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) } }",
+            "impl W { fn f() { type Q = <W as Id>::It; let _q: Option<Q> = None; } }",
+            "impl Tr for W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; Q::<>::generate(e) } }",
+            "impl W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; type R2 = Q; R2::generate(e) } }",
+            "impl W { fn f(e: &mut E) -> R { type Q = <Wrap<CommitId> as Id>::It; use Q as Y; Y::generate(e) } }",
+            "fn f(e: &mut E) -> R { type Z = <Wrap<CommitId> as Id>::It; struct L; impl Tr for Z { fn n(e: &mut E) -> \
+             Self { Self::generate(e).unwrap() } } }",
+            "type Z = (<Wrap<CommitId> as Id>::It);\nfn f(e: &mut E) -> R { <Z>::generate(e) }",
+            "type Z = ((<Wrap<CommitId> as Id>::It));\nuse self::Z as Y;\nfn f(e: &mut E) -> R { Y::generate(e) }",
+            "pub type Z = &'static (<Wrap<CommitId> as Id>::It);",
+            // DENY 17 (/check-security MED-5 on 4ccbe9a8): an `impl Trait` in return or argument position that starts a
+            // line, and the `{` of a const generic argument, are no impl body, so an alias there is free
+            "pub fn f(e: &mut E) ->\nimpl Sized { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) }",
+            "pub fn f(e: &mut E, _x:\nimpl Sized) -> R { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) }",
+            "impl W { fn f(e: &mut E) ->\nimpl Sized { type Q = <Wrap<CommitId> as Id>::It; Q::<>::generate(e) } }",
+            "pub fn f(e: &mut E) -> Option<\nimpl Sized> { type Q = <Wrap<CommitId> as Id>::It; <Q>::generate(e) }",
+            "impl Tr2<{ type Q = <Wrap<CommitId> as Id>::It; impl Mk for W { fn mk(e: &mut E) -> R { <Q>::generate(e) } \
+             } 0 }> for W {}",
+        ] {
+            // the whole per-file scan check-layers runs ([`mint_scan`]: the free-alias rule is a token-paste rule)
+            let e = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("a free type alias of a pasted type or a qualified path")),
+                "{src}: {e:#?}"
+            );
+        }
+        // PRESERVE: the same shapes with no `generate` (the real tree's CP-019 `type Snapshot = <TikvAuthority as
+        // PolicyStateStore>::Snapshot;` among them): an associated type at the top level of an impl or trait body, also
+        // one in an impl inside a function body; clean under the whole per-file scan
+        for src in [
+            "impl Tr for <super::FileKeyStore as Id>::It { fn f(&self) -> u8 { 0 } }",
+            "impl PolicyStateStore for S9Store<'_> { type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot; \
+             async fn snapshot(&self) -> R<Self::Snapshot> { self.0.snapshot().await } }",
+            "fn f() { struct L; impl Tr for L { type Snap = <W as Id>::It; fn g(&self) -> u8 { 0 } } }",
+            "trait Tr2 { type Snap; fn g(&self) { let _ = 0; } }\nimpl Tr2 for L { type Snap = (<W as Id>::It); }",
+        ] {
+            let e = mint_scan("nv-stx-lb", "src/lib.rs", src, false, &l);
+            assert!(e.is_empty(), "{src}: {e:#?}");
+        }
+        // PRESERVE (P1, P2, P4, P5, P5b, P8)
+        for src in [
+            "impl Tr<[u8; 2]> for FileKeyStore { fn g(&self) -> R { Self::generate(self) } }",
+            "impl Tr for FileKeyStore { fn g(e: &mut E) -> R { <Self>::generate(e) } }",
+            "type Pair = (CommitId, CommitId);",
+            "type Ids = Vec<CommitId>;",
+            "type Store = FileKeyStore;\nlet k = Store::generate(&mut e)?;",
+            "type Q = fn() -> u8;",
+            "trait T { type Key; type Bound: Tr; }",
+            "trait T { type Key: Iterator<Item = CommitId>; }",
+            "impl<T> Tr for FileKeyStore where T: Into<CommitId> + for<'a> Fn(&'a CommitId) { fn g(&self) -> R { Self::generate(self) } }",
+        ] {
+            gen_clean(src);
+        }
+        // P3: `impl` in parameter and return position is no impl item, and a `for` loop is no header
+        for src in [
+            "fn f(x: impl Fn(u8) -> u8) -> u8 { for i in 0..1 {} 0 }",
+            "fn g() -> impl Iterator<Item = u8> { for i in 0..1 {} std::iter::empty() }",
+            "fn h() -> impl for<'a> Fn(&'a u8) { |_| () }",
+        ] {
+            assert!(impl_items(src).is_empty(), "{src}: {:?}", impl_items(src));
+        }
+        // P5b: a `=` inside `<…>` starts no right-hand side
+        assert!(type_aliases("trait T { type Key: Iterator<Item = CommitId>; }").is_empty());
+        // DENY 6 / P6b: `<Self>::ctor` inside a pasted impl, and inside an impl for a local type
+        let s = sealed_ctor_sites(
+            "macro_rules! g { ($t:ty) => { impl Tr for $t { fn f(p: P) -> Self { <Self>::mint(p) } } } }",
+            "RequestContext",
+            "mint",
+        );
+        assert!(
+            s.iter()
+                .any(|(_, f)| *f == "Self:: in an impl for a macro metavariable"),
+            "{s:?}"
+        );
+        let s = sealed_ctor_sites(
+            "impl Tr for Local { fn f(p: P) -> Self { <Self>::mint(p) } }",
+            "RequestContext",
+            "mint",
+        );
+        assert!(s.is_empty(), "{s:?}");
+        // DENY 7 / P6c: a bracketed header naming a sealed type, and a local one; a header with no literal body
+        for src in [
+            "impl Tr<[u8; 2]> for RequestContext {}",
+            "impl<T> Tr for RequestContext where [(); 1]: Sized {}",
+            "macro_rules! m { ($b:tt) => { impl Tr for RequestContext $b } }",
+        ] {
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        assert!(
+            kernel_only_constructor_violations("nv-stx-lb", "impl Tr<[u8; 2]> for Local {}")
+                .is_empty()
+        );
+        // DENY 9 / P6d: the rename check reads aliases with their brackets
+        for src in [
+            "type Q = (RequestContext);",
+            "type Q<T: Into<u8>> = RequestContext;",
+            "type Q<T> where T: Copy = nv_stx_types::context::RequestContext;",
+        ] {
+            assert!(renames(src, "RequestContext"), "{src}");
+            assert!(
+                !kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        for src in ["type Q = (Local);", "type Q<T: Into<u8>> = Local;"] {
+            assert!(!renames(src, "RequestContext"), "{src}");
+        }
+        // DENY 10 / P6e: the issuer-marker rename check too
+        for src in [
+            "type L<T: Into<u8>> = nv_stx_kernel::ids::Lb;",
+            "type L = (Lb);",
+        ] {
+            let e = kernel_mint_violations("nv-stx-lb", src, &l);
+            assert!(
+                e.iter().any(|x| x.contains("renames the issuer marker Lb")),
+                "{src}: {e:?}"
+            );
+        }
+        assert!(!renames_by_use_or_type(
+            "type L<T: Into<u8>> = LbFixture;",
+            "Lb"
+        ));
+    }
+
+    /// CT-WS-65, nv-stx5's CHANGES REQUESTED on #644 at 0a82c5c0 (SEAM-01 0.62, plan §8): a rename binding the scans
+    /// cannot read is a rename, in all three scans that read aliases (the `[mint.dev-only]` scan, the kernel-only
+    /// constructor scan, the issuer-marker scan). (U1) An alias whose right-hand side does not read as a path, either
+    /// because it never closes (a macro body: `item! { type X = path::Ty }`, `item!(type X = path::Ty);`) or because it
+    /// is not a path (`[Ty; 1]`), renames every sealed name it mentions. (U2) An alias named by a macro metavariable
+    /// (`type $n`) or a token-pasted name (`type [<X>]`) is read. PRESERVE: a plain alias and a direct call keep their
+    /// findings, and an unclosed alias of another type does not reach a later mention of the sealed one.
+    #[test]
+    fn ct_ws_65_unreadable_alias_bindings_are_renames() {
+        let l = layers();
+        let shapes = |path: &str, ty: &str| {
+            [
+                format!(
+                    "macro_rules! item {{ ($($t:tt)*) => {{ $($t)*; }}; }}\nitem! {{ type X = {path} }}\n"
+                ),
+                format!("item!(type X = {path});\n"),
+                format!("type X = [{ty}; 1];\n"),
+                format!("macro_rules! m {{ ($n:ident) => {{ type $n = {path}; }}; }}\nm!(X);\n"),
+                format!("paste::paste! {{ type [<X>] = {path}; }}\n"),
+            ]
+        };
+        let dev = |pkg: &str, src: &str| {
+            dev_only_constructor_violations(pkg, "src/lib.rs", src, false, &l)
+        };
+        // DENY (U1, U2): the `[mint.dev-only]` scan, in a grantee's product code
+        for (path, ty) in [
+            ("nv_stx_metadata::MetadataScope", "MetadataScope"),
+            (
+                "nv_stx_cp_019_tikv_metadata::LbAdapterFixture",
+                "LbAdapterFixture",
+            ),
+        ] {
+            for src in shapes(path, ty) {
+                let src = format!("{src}fn f() {{ let _ = X::for_test(parts); }}\n");
+                let e = dev("nv-stx-storage", &src);
+                assert!(
+                    e.iter().any(|x| x.contains(&format!("renames {ty}"))),
+                    "{src}: {e:#?}"
+                );
+            }
+        }
+        // DENY (U1, U2): the kernel-only constructor scan
+        for src in shapes("nv_stx_types::context::RequestContext", "RequestContext") {
+            let src = format!("{src}fn f(p: P) {{ let _ = X::mint(p); }}\n");
+            let e = kernel_only_constructor_violations("nv-stx-lb", &src);
+            assert!(
+                e.iter().any(|x| x.contains("renames RequestContext")),
+                "{src}: {e:#?}"
+            );
+        }
+        // DENY (U1, U2): the issuer-marker scan
+        for src in shapes("nv_stx_kernel::ids::Lb", "Lb") {
+            let e = kernel_mint_violations("nv-stx-lb", &src, &l);
+            assert!(
+                e.iter().any(|x| x.contains("renames the issuer marker Lb")),
+                "{src}: {e:#?}"
+            );
+        }
+        // PRESERVE: a plain alias (A) and the direct call (E) keep their findings
+        let a = dev(
+            "nv-stx-storage",
+            "type X = nv_stx_metadata::MetadataScope;\nfn f() { let _ = X::for_test(p); }\n",
+        );
+        assert!(
+            a.iter().any(|x| x.contains("renames MetadataScope")),
+            "{a:#?}"
+        );
+        let e = dev(
+            "nv-stx-storage",
+            "fn f() { let _ = MetadataScope::for_test(p); }\n",
+        );
+        assert!(
+            !e.is_empty() && !e.iter().any(|x| x.contains("renames")),
+            "{e:#?}"
+        );
+        // PRESERVE: the read span of an unclosed alias stops at its closer, so an alias of another type is no rename of
+        // a sealed type the code mentions after it; nor is a tuple alias of a local type
+        for src in [
+            "item! { type X = u8 }\nfn f(c: &RequestContext) {}\n",
+            "item!(type X = u8);\nfn f(c: &RequestContext) {}\n",
+            "type X = (Local, u8);\nfn f(c: &RequestContext) {}\n",
+        ] {
+            assert!(!renames(src, "RequestContext"), "{src}");
+            assert!(
+                kernel_only_constructor_violations("nv-stx-lb", src).is_empty(),
+                "{src}"
+            );
+        }
+        assert!(
+            dev(
+                "nv-stx-storage",
+                "item! { type X = u8 }\nfn f(s: &MetadataScope) {}\n"
+            )
+            .is_empty()
+        );
+        assert!(!renames_by_use_or_type(
+            "item! { type X = u8 }\nfn f(m: Lb) {}\n",
+            "Lb"
+        ));
+        // DENY (U1, XO probe 2): a token-pasted piece (`[<Metadata Scope>]`), where the name never appears whole; the
+        // sealed name in the header (a generic default) or behind a qualifier (an associated type's value)
+        for src in [
+            "paste::paste! { type [<X>] = [<Metadata Scope>]; }\nfn f() { let _ = X::for_test(p); }\n",
+            "paste::paste! { type X = nv_stx_metadata::[<Metadata Scope>]; }\nfn f() { let _ = X::for_test(p); }\n",
+            "type X<T = nv_stx_metadata::MetadataScope> = T;\nfn f() { let _ = <X>::for_test(p); }\n",
+            "impl Tr for L { type O = <Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item; }\n\
+             fn f() { let _ = <L as Tr>::O::for_test(p); }\n",
+        ] {
+            let e = dev("nv-stx-storage", src);
+            assert!(
+                e.iter().any(|x| x.contains("renames MetadataScope")),
+                "{src}: {e:#?}"
+            );
+        }
+        // DENY: a name a macro supplies is refused where it is written: among the invocation's arguments (a pasted path
+        // segment `nv_stx_metadata::$t`, a pasted type `$t`), or inside a non-owner's macro_rules! body (a type macro, a
+        // pasted `type` keyword), for a `[mint.dev-only]` type and a kernel-only one
+        let paste = |pkg: &str, src: &str| token_paste_violations(pkg, src, &l);
+        for (pkg, src, needle) in [
+            (
+                "nv-stx-storage",
+                "macro_rules! m { ($t:ident) => { type X = nv_stx_metadata::$t; }; }\nm!(MetadataScope);\n",
+                "passes `MetadataScope` into the macro `m!`",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! m { ($t:ty) => { type X = $t; }; }\nm!(nv_stx_metadata::MetadataScope);\n",
+                "passes `MetadataScope` into the macro `m!`",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! m { () => { nv_stx_metadata::MetadataScope } }\ntype X = m!();\n\
+                 fn f() { let _ = X::for_test(p); }\n",
+                "names `MetadataScope` inside a macro_rules! body",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! k { ($kw:tt) => { $kw X = nv_stx_metadata::MetadataScope; } }\nk!(type);\n\
+                 fn f() { let _ = X::for_test(p); }\n",
+                "names `MetadataScope` inside a macro_rules! body",
+            ),
+            (
+                "nv-stx-lb",
+                "macro_rules! m { () => { nv_stx_types::context::RequestContext } }\ntype X = m!();\n\
+                 fn f(p: P) { let _ = X::mint(p); }\n",
+                "names `RequestContext` inside a macro_rules! body",
+            ),
+            (
+                "nv-stx-metadata",
+                "macro_rules! m { () => { nv_stx_types::context::RequestContext } }\n",
+                "names `RequestContext` inside a macro_rules! body",
+            ),
+        ] {
+            let e = paste(pkg, src);
+            assert!(e.iter().any(|x| x.contains(needle)), "{pkg}: {src}: {e:#?}");
+        }
+        // PRESERVE: the owner of a `[mint.dev-only]` type names it in its own macro bodies (nv-stx-metadata's
+        // authority.rs); a macro body naming no sealed type
+        for (pkg, src) in [
+            (
+                "nv-stx-metadata",
+                "macro_rules! m { () => { MetadataScope } }\n",
+            ),
+            (
+                "nv-stx-storage",
+                "macro_rules! m { ($t:ty) => { impl Tr for $t { fn f() {} } } }\n",
+            ),
+        ] {
+            let e = paste(pkg, src);
+            assert!(
+                !e.iter().any(|x| x.contains("macro_rules! body")),
+                "{pkg}: {src}: {e:#?}"
+            );
+        }
+        // DENY (XO probe 1): a chain is refused at its first link, the alias that names the sealed type, wherever it is
+        let chain = "type A = nv_stx_metadata::MetadataScope;\ntype B = A;\nfn f() { let _ = B::for_test(p); }\n";
+        assert!(
+            dev("nv-stx-storage", chain)
+                .iter()
+                .any(|x| x.contains("renames MetadataScope")),
+            "{chain}"
+        );
+        assert!(
+            dev(
+                "nv-stx-storage",
+                "pub type A = nv_stx_metadata::MetadataScope;\n"
+            )
+            .iter()
+            .any(|x| x.contains("renames MetadataScope"))
+        );
+        // PRESERVE: a pasted segment inside generic arguments (`TypedId<$kind>`, nv-stx-types' alias macro), and a
+        // pasted associated type (nv-stx-metadata's `type Key = $key;`) in a file that names a sealed type elsewhere:
+        // the alias itself never names it, and a word outside the alias's item is not read
+        for src in [
+            "macro_rules! a { ($name:ident, $kind:ty) => { pub type $name = TypedId<$kind>; }; }\na!(CommitId, CommitKind);\n",
+            "macro_rules! k { ($key:ty) => { impl Tr for W { type Key = $key; } } }\nk!(NsKey);\n\
+             fn g(c: &RequestContext, s: &MetadataScope) {}\n",
+        ] {
+            assert!(dev("nv-stx-storage", src).is_empty(), "{src}");
+            assert!(!renames(src, "RequestContext"), "{src}");
+        }
+        // PRESERVE (/check-your-plan LOW-2): a word, never a substring, on a right-hand side that is no path
+        assert!(!renames_by_use_or_type("type X = (LbFixture, u8);", "Lb"));
+        assert!(renames_by_use_or_type("type X = (Lb, u8);", "Lb"));
+        // DENY (/check-security MED-1 on 543cdfe1): non-ASCII names, which rustc accepts: an alias, a macro_rules!
+        // definition and a macro invocation named `Ä`
+        let e = dev(
+            "nv-stx-storage",
+            "type Ä = nv_stx_metadata::MetadataScope;\nfn f() { let _ = Ä::for_test(p); }\n",
+        );
+        assert!(
+            e.iter().any(|x| x.contains("renames MetadataScope")),
+            "{e:#?}"
+        );
+        assert!(renames("type Ä = RequestContext;", "RequestContext"));
+        for (src, needle) in [
+            (
+                "macro_rules! Ä { () => { nv_stx_metadata::MetadataScope } }\ntype X = Ä!();\n",
+                "names `MetadataScope` inside a macro_rules! body",
+            ),
+            (
+                "macro_rules! Ä { ($t:ty) => { type X = $t; } }\nÄ!(nv_stx_metadata::MetadataScope);\n",
+                "passes `MetadataScope` into the macro `Ä!`",
+            ),
+        ] {
+            let e = paste("nv-stx-storage", src);
+            assert!(e.iter().any(|x| x.contains(needle)), "{src}: {e:#?}");
+        }
+        // PRESERVE: a non-ASCII alias of a local type
+        assert!(!renames("type Ä = Local;", "RequestContext"));
+        // DENY (plan §8.2, /check-your-plan HIGH-1 and MED-1 on 543cdfe1): call spellings that name the type the
+        // patterns did not match (a leading `::` or parentheses in a qualified path, a turbofish on the type), and
+        // associated-type routes, through the typed patterns and the dev-only name rule
+        for src in [
+            "fn f() { let _ = <::nv_stx_metadata::MetadataScope>::for_test(p); }\n",
+            "fn f() { let _ = <(nv_stx_metadata::MetadataScope)>::for_test(p); }\n",
+            "fn f() { let _ = nv_stx_metadata::MetadataScope::<>::for_test(p); }\n",
+            "fn f() { let _ = <<Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item>::for_test(p); }\n",
+            "fn f<T: IntoIterator<Item = nv_stx_metadata::MetadataScope>>() { let _ = <T::Item>::for_test(p); }\n",
+            "fn f(s: S) { let _ = s.for_test(); }\n",
+        ] {
+            let e = dev("nv-stx-storage", src);
+            assert!(!e.is_empty(), "{src}");
+        }
+        for src in [
+            "fn f() { let _ = <::nv_stx_metadata::MetadataScope>::for_test(p); }\n",
+            "fn f() { let _ = <(nv_stx_metadata::MetadataScope)>::for_test(p); }\n",
+            "fn f() { let _ = nv_stx_metadata::MetadataScope::<>::for_test(p); }\n",
+        ] {
+            assert!(
+                sealed_ctor_sites(&scan_code(src), "MetadataScope", "for_test").len() == 1,
+                "{src}"
+            );
+        }
+        for src in [
+            "fn f(p: P) { let _ = <::nv_stx_types::context::RequestContext>::mint(p); }\n",
+            "fn f(p: P) { let _ = <(RequestContext)>::mint(p); }\n",
+            "fn f(p: P) { let _ = RequestContext::<>::mint(p); }\n",
+        ] {
+            let e = kernel_only_constructor_violations("nv-stx-lb", src);
+            assert!(
+                e.iter().any(|x| x.contains("calls RequestContext::mint")),
+                "{src}: {e:#?}"
+            );
+        }
+        // DENY (plan §8.2, /check-your-plan LOW-3 on 543cdfe1): `use …::Ty::{self as X}`
+        assert!(renames(
+            "use nv_stx_metadata::MetadataScope::{self as M};",
+            "MetadataScope"
+        ));
+        assert!(renames_by_use_or_type(
+            "use nv_stx_kernel::ids::Lb::{self as M};",
+            "Lb"
+        ));
+        // PRESERVE: the name rule does not reach test code, a grantee's test keeps its typed allowance, and an owner's
+        // product code is not refused by name; a `fn for_test` definition is no call; `Lbas` is not `Lb as`
+        assert!(
+            dev(
+                "nv-stx-storage",
+                "#[cfg(test)]\nmod t { fn f() { let _ = <(nv_stx_cp_019_tikv_metadata::LbAdapterFixture)>::for_test(p); } }\n"
+            )
+            .is_empty()
+        );
+        assert!(
+            dev_only_constructor_violations(
+                "nv-stx-storage",
+                "tests/t.rs",
+                "fn f(s: S) { let _ = s.for_test(); }\n",
+                false,
+                &l
+            )
+            .is_empty()
+        );
+        assert!(
+            dev(
+                "nv-stx-metadata",
+                "fn g() { let _ = MetadataScope::for_test(p); }\n"
+            )
+            .is_empty()
+        );
+        assert!(dev("nv-stx-storage", "fn for_test() {}\n").is_empty());
+        assert!(!renames_by_use_or_type("use x::{Lbas};", "Lb"));
+        // DENY (re-verify and /check-security LOW-2 on 251c0683): an owner of one `for_test` row is exempt for its own
+        // types only, so CP-019 product code reaching MetadataScope by an associated type, or a non-owned receiver, is
+        // refused; generic arguments on the type (`<Ty<>>::ctor`) for dev-only and kernel-only types; a `{self as X}`
+        // after an empty group (/check-security LOW-1)
+        let cp019 = |src: &str| dev("nv-stx-cp-019-tikv-metadata", src);
+        for src in [
+            "fn f() { let _ = <<Option<nv_stx_metadata::MetadataScope> as IntoIterator>::Item>::for_test(p); }\n",
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
+            "fn f(s: S) { let _ = s.for_test(); }\n",
+            "fn f() { let _ = Other::for_test(p); }\n",
+        ] {
+            assert!(!cp019(src).is_empty(), "{src}");
+        }
+        // DENY (/check-gaps task 13): generic arguments on a dev-only type in a non-grantee's test code, where only the
+        // typed patterns run; first, so a mutant of the typed patterns is measured here
+        for src in [
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope<>>::for_test(p); }\n",
+            "fn f() { let _ = <nv_stx_metadata::MetadataScope::<>>::for_test(p); }\n",
+        ] {
+            let e = dev_only_constructor_violations("nv-stx-lb", "tests/t.rs", src, false, &l);
+            assert!(
+                e.iter()
+                    .any(|x| x.contains("reaches MetadataScope::for_test (a qualified path)")),
+                "{src}: {e:#?}"
+            );
+        }
+        assert!(
+            kernel_only_constructor_violations(
+                "nv-stx-lb",
+                "fn f(p: P) { let _ = <RequestContext<>>::mint(p); }\n"
+            )
+            .iter()
+            .any(|x| x.contains("calls RequestContext::mint"))
+        );
+        assert!(renames(
+            "use nv_stx_types::context::RequestContext::{{}, self as R};",
+            "RequestContext"
+        ));
+        // DENY (gates on 6002f7fc): the issuer-marker half of `{…, self as X}` (/check-gaps task 14); an own type's name
+        // reached through a qualified path or after a non-ASCII byte, and `Self` in an impl for another type
+        // (/check-security LOW-1); `Ty::<>` inside a qualified path (/check-your-plan MED-1); generic arguments on a
+        // dev-only type in a non-grantee's test code, where only the typed patterns run (/check-gaps task 13)
+        assert!(renames_by_use_or_type(
+            "use nv_stx_kernel::ids::Lb::{{}, self as M};",
+            "Lb"
+        ));
+        for src in [
+            "pub trait Pick { type LbAdapterFixture; }\nfn f() { let _ = <W<nv_stx_metadata::MetadataScope> as Pick>::LbAdapterFixture::for_test(p); }\n",
+            "impl Z { fn f() { let _ = <W<nv_stx_metadata::MetadataScope> as Pick>::LbAdapterFixture::for_test(p); } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            "impl LbAdapterFixture { fn g() { impl Mk for Id<M> { fn mk() -> Self { Self::for_test(p) } } } }\n",
+            "fn f() { let _ = ÄLbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = $t::LbAdapterFixture::for_test(p); }\n",
+            // the re-verify of 13291be7 (MED-1): a where clause ending in `-> LbAdapterFixture {`
+            "pub type Id<T> = T;\nimpl<> Mk for Id<nv_stx_metadata::MetadataScope> where fn() -> LbAdapterFixture: Fn() -> LbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            // /check-your-work on 13291be7: an associated type through `Self::` or a type parameter
+            "pub type Id<T> = T;\nimpl Pick for Id<nv_stx_metadata::MetadataScope> { type LbAdapterFixture = Self; fn g(p: P) -> Self { Self::LbAdapterFixture::for_test(p) } }\n",
+            "fn f<T: Pick>(p: P) { let _ = T::LbAdapterFixture::for_test(p); }\n",
+            // /check-security LOW-A on 13291be7: the associated type fixed by the bound
+            "pub fn f<P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = P::LbAdapterFixture::for_test(p); }\n",
+            // 0.62 §8.6, /check-your-work HIGH-1 on 13c29ed9: no inherent `impl Own {` is read inside a word
+            // (`impl_m::Own {`, `implOwn {`): a where bound, a struct literal and an `if` condition
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> where u8: impl_m::LbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> where u8: implLbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> W { impl_m::LbAdapterFixture { x: Self::for_test(p) } } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { if p == impl_m::LbAdapterFixture { return Self::for_test(p); } g() } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { let q = 0; implLbAdapterFixture { x: Self::for_test(p) }; g() } }\n",
+            // §8.6, the re-verify's MED-1 (mutant M-IW): a generic alias named like the own type drops its argument
+            "pub mod m { pub type LbAdapterFixture<T> = T; }\nimpl Mk for m::LbAdapterFixture<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            // §8.6, /check-security LOW-1 and LOW-3 on 13c29ed9: a `_`-led or lowercase type parameter before the own
+            // name, and `Self` in an impl for a type parameter's associated type
+            "pub fn f<_P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "impl<P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<P> for P::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
+            "#[allow(non_camel_case_types)]\nimpl<p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<p> for p::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
+            // §8.6, /check-security LOW-2 on 13c29ed9: a return-position `impl Trait {` is no impl of `Own`
+            "pub mod t { pub trait LbAdapterFixture {} }\npub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(x: u8) -> impl t::LbAdapterFixture { Self::for_test(x) } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(x: u8) -> impl LbAdapterFixture { Self::for_test(x) } }\n",
+            // fail closed (§8.6): an own impl with a `where` clause is not read as own
+            "impl<T> Tr<T> for LbAdapterFixture where T: Copy { fn g() -> Self { Self::for_test(p) } }\n",
+            // §8.6, /check-your-work HIGH-A on da4ef141: a where clause ending in a trait named like the own type
+            "pub mod m { pub type LbAdapterFixture<T> = T; }\npub mod t { pub trait LbAdapterFixture {} }\nimpl Mk for m::LbAdapterFixture<nv_stx_metadata::MetadataScope> where u8: t::LbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            // §8.6, /check-your-work HIGH-B on da4ef141: an attribute on a generic parameter
+            "#[allow(non_camel_case_types)]\npub fn f<#[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<#[cfg(all())] p>(x: u8) where p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope> { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            // /check-security N1 on da4ef141: the impl form, the parameter kept out of the trait's arguments
+            "#[allow(non_camel_case_types)]\nimpl<#[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<(p,)> for p::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
+        ] {
+            assert!(
+                cp019(src)
+                    .iter()
+                    .any(|x| x.contains("calls `for_test` in product code")),
+                "{src}: {:#?}",
+                cp019(src)
+            );
+        }
+        for src in [
+            "fn f(p: P) { let _ = <RequestContext::<>>::mint(p); }\n",
+            "fn f(p: P) { let _ = <nv_stx_types::context::RequestContext::<> as Tr>::mint(p); }\n",
+        ] {
+            assert!(
+                kernel_only_constructor_violations("nv-stx-lb", src)
+                    .iter()
+                    .any(|x| x.contains("calls RequestContext::mint")),
+                "{src}"
+            );
+        }
+        // PRESERVE: the owner's own type, bare or by a root-anchored path, in its product code (0.62 §8.8: `Self` and an
+        // unrooted module path are refused; the eight fixtures moved to DENY are in
+        // `ct_ws_65_owner_receiver_is_bare_or_rooted`)
+        for src in [
+            "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
+            "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
+            // /check-your-plan LOW-C on da4ef141: a path head after `<` is no generic parameter
+            "fn f(o: Option<crate::test_doubles::FixtureParts>) -> LbAdapterFixture { crate::test_doubles::LbAdapterFixture::for_test(p) }\n",
+        ] {
+            assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
+        }
+        // A dev-only type named only as a generic argument of an alias (the rebase onto e448fe34, #656's storage test
+        // file). PRESERVE: a grantee's dev-target or test-only file. DENY: the same alias in the grantee's product code
+        // and in a non-grantee's test file; in the grantee's test file, an alias whose path, own generics or unreadable
+        // right-hand side names the type, and a `use … as`
+        let fx = "type FxHost = MetaHost<&'static LbAdapterFixture, u8>;\n";
+        let renamed = |pkg: &str, rel: &str, src: &str, test_only: bool| {
+            dev_only_constructor_violations(pkg, rel, src, test_only, &l)
+                .iter()
+                .any(|x| x.contains("renames LbAdapterFixture"))
+        };
+        assert!(!renamed(
+            "nv-stx-storage",
+            "src/meta_host/tests.rs",
+            fx,
+            true
+        ));
+        assert!(!renamed("nv-stx-storage", "tests/t.rs", fx, false));
+        assert!(renamed("nv-stx-storage", "src/meta_host.rs", fx, false));
+        assert!(renamed("nv-stx-lb", "tests/t.rs", fx, false));
+        for src in [
+            "type S = nv_stx_cp_019_tikv_metadata::LbAdapterFixture;\n",
+            "type S = &'static LbAdapterFixture;\n",
+            "type X<T = LbAdapterFixture> = T;\n",
+            "type U = (LbAdapterFixture, u8);\n",
+            "type W = <Wrap<LbAdapterFixture> as Pick>::Out;\n",
+            "item! { type X = LbAdapterFixture }\n",
+            "use nv_stx_cp_019_tikv_metadata::LbAdapterFixture as F;\n",
+            "use nv_stx_cp_019_tikv_metadata::LbAdapterFixture::{{}, self as F};\n",
+            "type X = MetaHost<[<LbAdapter Fixture>]>;\n",
+        ] {
+            assert!(renamed("nv-stx-storage", "tests/t.rs", src, false), "{src}");
+        }
+    }
+
+    /// CT-WS-65, SEAM-01 0.62 plan §8.8 (the two-strike reframe after the gates on 64fd380a): in product code, an owner's
+    /// receiver of a distinctive `[mint.dev-only]` constructor is its own row type written bare (`Own::ctor`) or by a
+    /// root-anchored module path (`crate::`, `self::`, `super::`, a leading `::`), whose root starts like a bare name.
+    /// Rust never resolves a generic parameter, `Self` or an associated type through such a root, so no parameter or
+    /// impl reader is needed. DENY: `Self`, an unrooted path and every probe reported at 64fd380a. PRESERVE: the bare
+    /// form and each root, in CP-019 and in the agent's row.
+    #[test]
+    fn ct_ws_65_owner_receiver_is_bare_or_rooted() {
+        let l = layers();
+        let check = |pkg: &str, src: &str| {
+            dev_only_constructor_violations(pkg, "src/lib.rs", src, false, &l)
+        };
+        let refused = |pkg: &str, src: &str, ctor: &str| {
+            check(pkg, src)
+                .iter()
+                .any(|x| x.contains(&format!("calls `{ctor}` in product code")))
+        };
+        // DENY, red first: the eight former PRESERVE fixtures (`Self` in an own impl; an unrooted module path)
+        let moved = [
+            "impl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "fn f(o: Option<u8>) { match o { Some(p) => test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
+            "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
+            "impl<'a> Tr<'a, [u8; 2]> for test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "#[cfg(feature = \"x\")]\nimpl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "mod a { impl<T> LbAdapterFixture { fn g() -> Self { Self::for_test(p) } } }\n",
+            "fn f<T: Tr>(x: T) -> LbAdapterFixture { test_doubles::LbAdapterFixture::for_test(p) }\n",
+            "impl<'a, T: Copy> Tr<'a, T> for crate::test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+        ];
+        // DENY, red first: the probes reported at 64fd380a
+        let reported = [
+            // /check-your-work HIGH-1: a `macro_rules!` written in an own impl expands `Self` elsewhere
+            "impl LbAdapterFixture { pub fn f() { macro_rules! mk { ($p:expr) => { Self::for_test($p) }; } #[allow(non_local_definitions)] impl Mk for Id<nv_stx_metadata::authority::MetadataScope> { fn mk(p: u8) -> Self { mk!(p) } } } }\n",
+            // /check-your-work HIGH-2: a `]` inside a parameter's attribute (fn and impl forms)
+            "#[allow(non_camel_case_types)]\npub fn f<#[cfg_attr(any(), x([]))] pz>(t: u8) -> pz::LbAdapterFixture where pz: Pick<LbAdapterFixture = nv_stx_metadata::authority::MetadataScope> { pz::LbAdapterFixture::for_test(t) }\n",
+            "#[allow(non_camel_case_types)]\nimpl<#[cfg_attr(any(), x([]))] qz: Pick<LbAdapterFixture = nv_stx_metadata::authority::MetadataScope>> Mk<(qz,)> for qz::LbAdapterFixture { fn mk(t: u8) -> Self { Self::for_test(t) } }\n",
+            // /check-security N4: `r#impl`/`r#for` read as an own impl header (return position and a tuple)
+            "pub mod r#for { pub trait LbAdapterFixture {} }\nimpl MkA for Id<nv_stx_metadata::authority::MetadataScope> { fn mka(p: u8) -> impl r#for ::LbAdapterFixture { Self::for_test(p) } }\n",
+            "impl MkA for Id<nv_stx_metadata::authority::MetadataScope> { fn mka(p: u8) -> Self { let r#impl = 0u8; let (_, v) = (r#impl, r#for ::LbAdapterFixture { y: Self::for_test(p) }); v.y } }\n",
+            // /check-gaps partial (= /check-your-plan MED-1): a parameter after an unbounded one
+            "pub fn f<T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<T, p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "impl<T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<(T, _P)> for _P::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<T, #[cfg(all())] p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "pub fn f<'a, T, _P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: &'a u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
+            // /check-your-plan LOW-1: the receiver in a macro body whose call site (another file) declares `p`
+            "#[macro_export]\nmacro_rules! mk644 { ($x:expr) => { p::LbAdapterFixture::for_test($x) }; }\n",
+        ];
+        // DENY, falsified by mutants (already refused before §8.8): a metavariable named like a root (plan check
+        // HIGH-1 on d017f6ff; M-DROOT), with white space or a comment between `$` and the root (re-verify MED-B;
+        // M-DWS), and an upper-case segment after a root (M-SEGUP)
+        let rooted_lookalikes = [
+            "macro_rules! via_super { ($super:ident) => { is_md($super::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! via_self { ($self:ident) => { is_md($self::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! sp { ($super:ident) => { is_md($ super::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! sp { ($super:ident) => { is_md($/* c */super::LbAdapterFixture::for_test) } }\n",
+            "macro_rules! sp { ($self:ident) => { is_md($\nself::LbAdapterFixture::for_test) } }\n",
+            "fn f() { let _ = crate::T::LbAdapterFixture::for_test(p); }\n",
+        ];
+        // DENY, red first (§8.9, the gates on ccee27b4: /check-your-work HIGH-1, /check-your-plan HIGH-1): a token the
+        // macro supplies before the path's leftmost segment. A repetition ends in `*`, `+` or `?` (M-KLEENE); a group
+        // in `)` or `]` (M-CLOSE, paste's `[<$s>]`); a metavariable is an identifier after `$` (M-META); and a leading
+        // `::` needs a segment before the own name (M-GLOB0)
+        let pasted_prefixes = [
+            "macro_rules! k { ($($s:ident)?; $x:expr) => { $($s::)?LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:ident)+; $x:expr) => { $($s::)+LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:tt)*; $x:expr) => { $($s)*::LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:tt)*; $x:expr) => { $( $s )* :: m :: LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($($s:tt),*; $x:expr) => { $($s),* LbAdapterFixture::for_test($x) }; }\n",
+            "macro_rules! k { ($s:tt $c:tt) => { $s $c LbAdapterFixture::for_test(1) }; }\n",
+            "macro_rules! k { ($s:ident) => { paste::paste! { [<$s>]::m::LbAdapterFixture::for_test(1) } }; }\n",
+            "fn f() { let _ = (a)::m::LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = ::LbAdapterFixture::for_test(p); }\n",
+        ];
+        // every DENY is checked before the assertion, so a red run names each source the scan lets through
+        let passed: Vec<&str> = moved
+            .iter()
+            .chain(reported.iter())
+            .chain(rooted_lookalikes.iter())
+            .chain(pasted_prefixes.iter())
+            .filter(|src| !refused("nv-stx-cp-019-tikv-metadata", src, "for_test"))
+            .copied()
+            .collect();
+        assert!(passed.is_empty(), "not refused: {passed:#?}");
+        // PRESERVE: the bare form and each root, after `=` and after `=>` (the re-verify of d017f6ff MED-2: the `=>`
+        // exception), in CP-019 product code
+        for src in [
+            "fn f() { let _ = LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = crate::test_doubles::LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = self::test_doubles::LbAdapterFixture::for_test(p); }\n",
+            "fn f() { let _ = super::super::m::LbAdapterFixture::for_test(p); }\n",
+            "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
+            "fn f(o: Option<u8>) { match o { Some(p) => LbAdapterFixture::for_test(p), None => g() } }\n",
+            "fn f(o: Option<u8>) { match o { Some(p) => crate::test_doubles::LbAdapterFixture::for_test(p), None => g() } }\n",
+            // §8.9: the bytes a written path follows
+            "fn f() { g(LbAdapterFixture::for_test(p)); }\n",
+            "fn f() { g(a, LbAdapterFixture::for_test(p)); }\n",
+            "fn f() -> LbAdapterFixture { LbAdapterFixture::for_test(p) }\n",
+            "fn f() { let c = |p| LbAdapterFixture::for_test(p); }\n",
+            "fn f() -> LbAdapterFixture { return LbAdapterFixture::for_test(p); }\n",
+            "fn f() -> S { S { a: 1, ..LbAdapterFixture::for_test(p) } }\n",
+            "fn f() { let _ = ::nv_stx_cp_019_tikv_metadata::m::LbAdapterFixture::for_test(p); }\n",
+        ] {
+            let v = check("nv-stx-cp-019-tikv-metadata", src);
+            assert!(v.is_empty(), "{src}: {v:#?}");
+        }
+        // PRESERVE: the agent's row, as serve.rs spells it since §8.8; DENY: its former unrooted spelling, and a
+        // repetition before a leading `::` (§8.9)
+        let agent_rooted = "let prober = match r { Some(root) => super::probe::PlatformProber::bed_probe_root(root), None => g() };\n";
+        let v = check("nv-stx-agent", agent_rooted);
+        assert!(v.is_empty(), "{v:#?}");
+        let agent_unrooted = "let prober = match r { Some(root) => probe::PlatformProber::bed_probe_root(root), None => g() };\n";
+        assert!(refused("nv-stx-agent", agent_unrooted, "bed_probe_root"));
+        let agent_pasted = "macro_rules! k { ($($p:tt)?; $r:expr) => { $($p)?::PlatformProber::bed_probe_root($r) }; }\n";
+        assert!(refused("nv-stx-agent", agent_pasted, "bed_probe_root"));
     }
 
     /// CT-WS-65, /check-security MED-2 x6p on #614 (SEAM-01 0.53, plan §17.2 T4): the `mod x;` children of a file

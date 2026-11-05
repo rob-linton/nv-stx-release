@@ -98,6 +98,7 @@ use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
 };
 use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcIdsError, ProcessIds};
 use nv_stx_types::generation::{
     BucketGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch, PipelineGeneration,
     ProfileVersion, ProviderProfileGeneration,
@@ -522,18 +523,19 @@ fn duplicate<T: PartialEq>(items: &[T]) -> bool {
         .any(|(i, a)| items[..i].contains(a))
 }
 
-// SEAM-03 INV-MD-61 OD-MD-29: (11) the bed pool registration; leaves with the Pool 0x08 / Node 0x07 records
+// SEAM-03 OD-MD-29: (11) the bed pool registration; leaves with the InfraCatalog Pool 0x08 / Node 0x07 records
 
 /// The longest `pools[].mount` accepted, in bytes (`PATH_MAX` less its NUL).
 const MAX_MOUNT_LEN: usize = 4095;
 
-/// A mount path in its one normalized spelling: absolute, not `/`, no NUL, at most [`MAX_MOUNT_LEN`] bytes, and no
-/// empty, `.` or `..` segment (so no `//` and no trailing `/`). Checked on the raw `/`-split text, because
-/// `Path::components` silently drops an interior `.` and repeated or trailing separators. Stricter than storage's
-/// `pools` rule, which normalizes: two spellings of one mount can never pass the duplicate and nesting checks.
+/// A mount path in its one normalized spelling: absolute, not `/`, no control character (NUL, newline, tab, ...), at
+/// most [`MAX_MOUNT_LEN`] bytes, and no empty, `.` or `..` segment (so no `//` and no trailing `/`). Checked on the
+/// raw `/`-split text, because `Path::components` silently drops an interior `.` and repeated or trailing separators.
+/// Stricter than storage's `pools` rule, which normalizes: two spellings of one mount can never pass the duplicate
+/// and nesting checks. A space or a backslash stays legal (both are path bytes); log lines render the mount escaped.
 fn bed_mount(s: &str) -> Option<PathBuf> {
     let rest = s.strip_prefix('/')?;
-    if rest.is_empty() || s.len() > MAX_MOUNT_LEN || s.contains('\0') {
+    if rest.is_empty() || s.len() > MAX_MOUNT_LEN || s.chars().any(char::is_control) {
         return None;
     }
     if rest
@@ -694,49 +696,40 @@ pub fn read_private_file(path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>, 
     read_private_file_with(path, max, process_uids)
 }
 
-/// Where a private-file check reads this process's uids, `(me, overflow)`, or the rule that refuses when it cannot.
-/// The product always passes [`process_uids`]; only this crate's own tests pass another view. It is never part of a
-/// public signature, so no caller outside this crate can supply a view that makes another user's file pass (R1-T6;
-/// nv-stx-lb keeps its `parse_with` seam `pub(crate)` for the same reason).
-pub(crate) type UidView = fn() -> Result<(u32, u32), &'static str>;
+/// Where a private-file check reads this process's uids, or the rule that refuses when it cannot. The product always
+/// passes [`process_uids`]; only this crate's own tests pass another view. It is never part of a public signature, so
+/// no caller outside this crate can supply a view that makes another user's file pass (R1-T6; nv-stx-lb and
+/// nv-stx-storage keep their `parse_with` seams `pub(crate)` for the same reason).
+pub(crate) type UidView = fn() -> Result<ProcessIds, &'static str>;
 
-/// This process's view: its effective uid, read explicitly from field 2 of the `Uid:` line of `/proc/self/status`
-/// (never inferred from the owner of a `/proc` entry), and the kernel overflow uid (`/proc/sys/kernel/overflowuid`),
-/// which this process's uid and every file owner read as in a user namespace that does not map them. Either file
-/// unreadable fails closed. The rule nv-stx-lb's `config::process_uids` keeps.
+/// This process's view, from SEAM-13's one reader ([`proc_ids::current`], INV-ID-58): its effective uid and the
+/// kernel overflow uid, which this process's uid and every file owner read as in a user namespace that does not map
+/// them. Either source unreadable or malformed fails closed.
 ///
 /// # Errors
 /// The rule naming which view could not be read.
-pub(crate) fn process_uids() -> Result<(u32, u32), &'static str> {
-    let me = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|l| l.strip_prefix("Uid:"))
-                .and_then(|ids| ids.split_whitespace().nth(1))
-                .and_then(|euid| euid.parse::<u32>().ok())
-        })
-        .ok_or("cannot read this process's uid")?;
-    let overflow = std::fs::read_to_string("/proc/sys/kernel/overflowuid")
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .ok_or("cannot establish file ownership (the kernel overflow uid is unreadable)")?;
-    Ok((me, overflow))
+pub(crate) fn process_uids() -> Result<ProcessIds, &'static str> {
+    // SEAM-13 INV-ID-58: the process's ids come only from nv_stx_net::proc_ids, and a reader refusal refuses the file
+    proc_ids::current().map_err(|e| match e {
+        ProcIdsError::OverflowUnreadable | ProcIdsError::OverflowMalformed => {
+            "cannot establish file ownership (the kernel overflow uid is unreadable)"
+        }
+        _ => "cannot read this process's uid",
+    })
 }
 
-/// The owner rule, pure so that it holds in every environment: the file's `owner` is this process's uid `me`. When
-/// `me` is the overflow uid, this process runs in a user namespace that does not map it, and every unmapped owner
-/// (root's included) reads as that same uid, so ownership cannot be established and the file is refused.
-pub(crate) fn check_owner(owner: u32, me: u32, overflow: u32) -> Result<(), &'static str> {
+/// The owner rule, pure so that it holds in every environment: SEAM-13's one rule ([`proc_ids::owner_rule`]), the
+/// file's `owner` against `ids`. When the effective uid is the overflow uid, this process runs in a user namespace that
+/// does not map it, and every owner the kernel reports (root's and this process's own included) reads as that same
+/// uid, so ownership cannot be established and the file is refused.
+pub(crate) fn check_owner(owner: u32, ids: ProcessIds) -> Result<(), &'static str> {
     // SEAM-13 INV-ID-14: a key another user controls is never accepted, nor one whose owner cannot be told from ours
-    if me == overflow {
-        return Err("cannot establish file ownership (this process's uid is unmapped)");
+    // SEAM-13 INV-ID-58: the one owner rule, the unmapped refusal first; any refusal refuses the file
+    match proc_ids::owner_rule(owner, ids) {
+        Ok(()) => Ok(()),
+        Err(OwnerRefusal::NotOwner) => Err("must be owned by this process's uid"),
+        Err(_) => Err("cannot establish file ownership (this process's uid is unmapped)"),
     }
-    if owner != me {
-        return Err("must be owned by this process's uid");
-    }
-    Ok(())
 }
 
 /// [`read_private_file`], with ownership judged against `uids` (crate-private: see [`UidView`]).
@@ -762,8 +755,8 @@ pub(crate) fn read_private_file_with(
     if before.mode() & 0o077 != 0 {
         return Err(bad("must be mode 0600 or tighter"));
     }
-    let (me, overflow) = uids().map_err(bad)?;
-    check_owner(before.uid(), me, overflow).map_err(bad)?;
+    let ids = uids().map_err(bad)?;
+    check_owner(before.uid(), ids).map_err(bad)?;
     let f = std::fs::File::open(path).map_err(|_| bad("cannot be read"))?;
     // the file opened is the file checked: a swap between the check and the open changes the inode
     let after = f.metadata().map_err(|_| bad("cannot be read"))?;

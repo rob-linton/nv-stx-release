@@ -169,7 +169,6 @@ impl SlotRef {
     pub fn owner_gen(&self) -> OwnershipGeneration {
         self.owner_gen
     }
-    #[cfg(any(test, feature = "mint"))]
     pub(crate) fn new(index: u32, owner_gen: OwnershipGeneration) -> Self {
         Self { index, owner_gen }
     }
@@ -288,9 +287,8 @@ impl<C: BufferClass> TypedBuf<C, Verified> {
         })
     }
 
-    /// Re-types a buffer the sealed record verifier has just checked (`crate::verify::seal_record`). Crate-private and
-    /// behind `mint`: no other path to `Verified` exists.
-    #[cfg(any(test, feature = "mint"))]
+    /// Re-types a buffer the sealed record verifier has just checked (`crate::verify::seal_record`). Crate-private: no
+    /// other path to `Verified` exists.
     pub(crate) fn sealed_from(b: TypedBuf<C, Unverified>) -> Self {
         Self {
             slot: b.slot,
@@ -312,7 +310,6 @@ pub enum NarrowError {
 
 impl<C: BufferClass> TypedBuf<C, Unverified> {
     /// The broker constructor's body (`crate::mint::mint`): `Unverified` only, so no build can mint `Verified`.
-    #[cfg(any(test, feature = "mint"))]
     pub(crate) fn unverified(slot: SlotRef, scope: OwnerScope, len: u64, capacity: u64) -> Self {
         Self {
             slot,
@@ -326,8 +323,9 @@ impl<C: BufferClass> TypedBuf<C, Unverified> {
 
     /// The kernel broker's write count (§3.4 rule (g), 0.9): raises `len` to `n`, the bytes the broker has now written
     /// for this owner, when `len ≤ n ≤ capacity` (the capacity `mint` recorded). A decrease or a value above the
-    /// capacity is refused and the buffer is unchanged. Only on `Unverified` buffers and only behind `mint` (so only
-    /// the kernel can call it); `&mut self`, so no view of this buffer is outstanding while `len` moves.
+    /// capacity is refused and the buffer is unchanged. Only on `Unverified` buffers and only with a
+    /// `&BufferSeal` (SEAM-09 0.14, INV-TR-45: only this crate and the kernel's buffer broker can obtain one);
+    /// `&mut self`, so no view of this buffer is outstanding while `len` moves.
     ///
     /// The buffer cannot know which bytes were written: the kernel raises `len` only over bytes it wrote for this
     /// owner, and the INV-TR-05 clear before every `mint` means even a wrong value exposes only zeros or this owner's
@@ -335,8 +333,11 @@ impl<C: BufferClass> TypedBuf<C, Unverified> {
     ///
     /// # Errors
     /// [`crate::mint::MintError::WrittenBelowLen`] or [`crate::mint::MintError::LenExceedsCapacity`].
-    #[cfg(any(test, feature = "mint"))]
-    pub fn set_written(&mut self, n: u64) -> Result<(), crate::mint::MintError> {
+    pub fn set_written(
+        &mut self,
+        _seal: &nv_stx_buffer_seal::BufferSeal,
+        n: u64,
+    ) -> Result<(), crate::mint::MintError> {
         // Rule (g) of §3.4 (0.9): the length only grows, so bytes already handed to this owner's readers never shrink.
         if n < self.len {
             return Err(crate::mint::MintError::WrittenBelowLen { len: self.len, n });

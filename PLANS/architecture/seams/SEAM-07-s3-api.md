@@ -560,6 +560,11 @@ resolve(listener, sni, authority, raw_target) -> Result<(EndpointAliasBinding, A
 
 Rules:
 
+- **Interim note for step 4 [PROPOSED] (0.6):** virtual-hosted requests are answered 501
+  S3_OPERATION_UNSUPPORTED until P5-3d-2 (the lb's endpoint binding, which also supplies the endpoint's
+  `styles` bitset) serves them; a style the endpoint does not enable is then 421. Until then CP-021 still runs
+  step 3 (`Host` == SNI, else 421) before addressing, never classifies a virtual-hosted request from its path,
+  and answers a host that is neither the alias nor `<label>.<alias>` with one dot-free label 421 (CT-S3-49).
 - A virtual-hosted bucket label must be a single DNS label; dotted bucket names use path-style where
   wildcard certificate coverage is insufficient [ARCH] (MVP §6 L448).
 - A host that is not an ASCII A-label name is rejected [PROPOSED].
@@ -989,66 +994,145 @@ pub enum OperationOutcome {
 }
 ```
 
-`ProtocolAdapter` trait (owned by this seam in `nv-stx-s3`, SEAM-01 §3.4; SEAM-16 lists it as extension
-point `nv-stx.protocol.s3.v1`, static in nv-stx-lb) [ARCH] contract family (MVP §20 L1492); shape
-[PROPOSED]:
+`ProtocolAdapter` trait family (owned by this seam in `nv-stx-s3`, SEAM-01 §3.4; SEAM-16 lists its S3 binding
+`S3ProtocolAdapter` as extension point `nv-stx.protocol.s3.v1`, static in nv-stx-lb) [ARCH] contract family
+(MVP §20 L1492); shape [PROPOSED] (0.6, implemented in `crates/nv-stx-s3/src/adapter.rs`; CP-021's
+implementation is `Cp021Adapter` in `providers/cp-021-s3/src/adapter.rs`):
 
 ```rust
-// crates/nv-stx-s3/src/adapter.rs  (sketch)
-/// The protocol-adapter contract. Associated types bind one wire protocol; S3 (CP-021) is the only
-/// binding in the MVP. CP-021 implements it and depends on contract crates only, never on
-/// `nv-stx-extension` (SEAM-01 §3.3). The kernel accepts evidence only from the configured trusted
-/// adapter, and evidence is not authority (MVP §20 L1492; MVP §4 L333).
+// crates/nv-stx-s3/src/adapter.rs (0.6; doc comments abridged)
+/// The family: what every protocol adapter reports about itself.
 pub trait ProtocolAdapter: Send + Sync {
-    type Parsed: Send;                  // S3: ParsedRequest
-    type Evidence: Send;                // S3: VerifiedRequestEvidence (§3.6.5)
-    type Control: Send;                 // S3: ControlBody (bounded XML envelope, §3.3)
-    type Operation: Send;               // S3: NormalizedOperation
-    type Validator: ?Sized + Send;      // S3: dyn BodyValidator
-    type Outcome: Send;                 // S3: OperationOutcome
-    type Response: Send;                // S3: S3Response
-    type Error: Send + Sync + 'static;  // S3: S3Error (carries the SEAM-20 code, §3.23)
-
-    fn parse_head(&self, conn: &ConnectionContext, head: &RawRequestHead)
-        -> Result<Self::Parsed, Self::Error>;
-    /// Signing keys come through `SigningKeyProvider` (§3.6.4); qualified time from SEAM-06
-    /// `nv_stx_locks::time::TrustedTime` (§3.6.3) over the listed edge nv-stx-s3 -> nv-stx-locks (SEAM-01 §3.3).
-    fn verify(&self, req: &Self::Parsed, keys: &dyn SigningKeyProvider, clock: &dyn TrustedTime)
-        -> Result<Self::Evidence, Self::Error>;
-    fn normalize(&self, req: Self::Parsed, ev: Self::Evidence, control: Option<Self::Control>)
-        -> Result<Self::Operation, Self::Error>;
-    /// Stateful validator for the request body: aws-chunked framing, chunk signatures,
-    /// Content-MD5, x-amz-checksum-*, trailers, exact length. Never buffers a whole object.
-    fn body_validator(&self, op: &Self::Operation) -> Box<Self::Validator>;
-    fn render(&self, op: &Self::Operation, outcome: Self::Outcome) -> Self::Response;
-    fn render_error(&self, req: Option<&Self::Parsed>, err: &Self::Error) -> Self::Response;
+    fn adapter_digest(&self) -> ArtifactDigest;   // SEAM-19 digest of the lb artifact, given at construction
+    fn instance_generation(&self) -> NonZeroU64;  // SEAM-16
 }
 
-/// The S3 associated types (this seam's). nv-stx-lb holds CP-021 as `Box<dyn S3ProtocolAdapter>`.
-pub trait S3ProtocolAdapter:
-    ProtocolAdapter<Parsed = ParsedRequest, Evidence = VerifiedRequestEvidence, Control = ControlBody,
-                    Operation = NormalizedOperation, Validator = dyn BodyValidator,
-                    Outcome = OperationOutcome, Response = S3Response, Error = S3Error> {}
-impl<T> S3ProtocolAdapter for T where
-    T: ProtocolAdapter<Parsed = ParsedRequest, Evidence = VerifiedRequestEvidence, Control = ControlBody,
-                       Operation = NormalizedOperation, Validator = dyn BodyValidator,
-                       Outcome = OperationOutcome, Response = S3Response, Error = S3Error> {}
+/// The S3 binding. Object safe: nv-stx-lb holds CP-021 as `Box<dyn S3ProtocolAdapter>`.
+pub trait S3ProtocolAdapter: ProtocolAdapter {
+    fn parse_head<'a>(&self, conn: &ConnectionContext<'_>, head: &'a [u8])
+        -> Result<ParsedRequest<'a>, S3Error>;
+    fn precheck_time(&self, req: &ParsedRequest<'_>, now: &QualifiedNow) -> Result<(), S3Error>;
+    fn verify(&self, req: &ParsedRequest<'_>, conn: &ConnectionContext<'_>,
+              keys: &dyn SigningKeyProvider, now: &QualifiedNow)
+        -> Result<VerifiedRequestEvidence, S3Error>;
+    fn normalize(&self, req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence)
+        -> Result<NormalizedOperation, S3Error>;
+    fn body_validator(&self, req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence,
+                      keys: &dyn SigningKeyProvider) -> Result<Box<dyn BodyValidator>, S3Error>;
+    fn normalize_control(&self, req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence, control: &[u8])
+        -> Result<NormalizedOperation, S3Error> { /* default: 501 S3_OPERATION_UNSUPPORTED */ }
+    fn render_error(&self, err: &S3Error, target: ErrorTarget, request_id: &RequestId) -> S3Response;
+}
+
+pub enum EndpointStateView { Pending, Active, Suspended, Retired }   // SEAM-12 §3.8.1, value for value
+
+pub struct ConnectionContext<'a> {
+    pub sni_host: &'a [u8],                // lower-case SNI
+    pub endpoint_alias: &'a [u8],          // the alias the lb's SNI/authority binding matched
+    pub endpoint: EndpointBindingRef,      // §3.6.4
+    pub signing_region: &'a SigningRegion, // the endpoint's region, beside the ref
+    pub state: EndpointStateView,          // read by the lb per request
+    pub transport: TransportFacts,
+    pub source: SourceAddr,
+    pub request_id: RequestId,             // minted by the lb (SEAM-18)
+}
+
+pub struct ParsedRequest<'a> { /* private; built by an adapter only (#[doc(hidden)] ParsedRequest::new) */ }
+// Accessors: method, raw_path, raw_query, headers (wire order), header, authority, framing
+// (None | Length(u64) | Chunked), expect_continue, keep_alive, op (S3OperationId), bucket, key,
+// addressing, access_key_id, date, region, request_id, version_selected.
+
+pub struct ErrorTarget { pub head_only: bool, pub op: Option<S3OperationId>, pub version_selected: bool }
+pub struct S3Error(NvStxError);            // carries the SEAM-20 code (§3.23)
+pub struct S3Response { pub status: u16, pub headers: Vec<(&'static str, String)>, pub body: Vec<u8> }
 
 pub trait BodyValidator: Send {
-    /// Feed the next received bytes (wire form); returns decoded logical windows.
-    fn feed(&mut self, wire: &[u8], out: &mut DecodedWindows) -> Result<(), S3Error>;
-    /// Called at end of stream; succeeds only if framing, length, every chunk signature,
-    /// every checksum and the trailer validated.
+    /// Decode the next wire bytes into `out`; `consumed` never passes the declared wire length.
+    fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed /* { consumed, produced } */, S3Error>;
+    /// Succeeds only if the framing, the length, every chunk signature and the signed digest validated.
     fn finish(self: Box<Self>) -> Result<FinalValidation, S3Error>;
 }
 
 pub struct FinalValidation {
     pub decoded_length: u64,
-    pub content_md5: [u8; 16],                   // drives the ETag (§3.11)
-    pub checksums: ChecksumSet,                  // validated x-amz-checksum-* values
-    pub received_digest: [u8; 32],               // SHA-256 of decoded bytes, bound into the permit
+    pub received_digest: [u8; 32],         // SHA-256 of decoded bytes, bound into the permit
 }
 ```
+
+Rules [PROPOSED] (0.6):
+
+- **Shape.** The methods are lifetime-generic instead of the earlier sketch's eight associated types: a parsed
+  request that borrows the head would need a generic associated type, which is not dyn-compatible. Success
+  rendering (`OperationOutcome` → `S3Response`) arrives with P5-3d-3 and -4 as an additive method.
+  `FinalValidation.content_md5` arrives with C3 (W13) and `checksums: ChecksumSet` when OD-MD-33 closes, each an
+  additive minor version.
+- **Trust.** `adapter_digest()` is reporting, not enforcement. What makes CP-021 the "configured trusted module"
+  (MVP §20 L1492) is the static link (SEAM-16, "Static in nv-stx-lb"): no other adapter exists. The value is the
+  SEAM-19 `ArtifactDigest` of the lb's build record, passed in at construction; the kernel (P5-3d-3,
+  `mint_request_context`) compares the evidence's `adapter_digest` with its own configured value, never with the
+  adapter's claim. Evidence is not authority (MVP §4 L333).
+- **Order, with every step of `parse_head` and `precheck_time` before any lookup.** Neither takes a key
+  provider, so the order is a fact of the signatures. The lb bounds the head (`HEAD_MAX`) before `parse_head`,
+  which then runs, in this order:
+  1. the HTTP head parse;
+  2. `Host` == SNI, else 421 `NET_MISDIRECTED` (§3.5 step 3);
+  3. the endpoint state: `Suspended` → 403 `S3_ENDPOINT_SUSPENDED`, `Pending`/`Retired` → 421 (§3.5 step 5);
+  4. `parse_authorization` in its existing order (§3.6.1): presigned 501, trailer mode 501, unsupported form
+     400, anonymous 403, malformed 400, unsigned `x-nv-stx-*` 400;
+  5. the scope checks: service `s3`, region == `conn.signing_region`, scope date == the `x-amz-date` day, each
+     400 `S3_AUTH_HEADER_MALFORMED`;
+  6. the addressing (§3.5 step 4 and its interim note);
+  7. `classify`: anything not served → 501 `S3_OPERATION_UNSUPPORTED`.
+
+  `precheck_time` applies the ±15 min bound on both sides of the qualified interval (§3.6.3), so a skewed
+  request costs no grant lookup; `verify` checks it again through the same function. The lb then fetches the
+  grant (`grant_for`, §3.6.4) and calls `verify`, which reads the signing key synchronously from that cache and
+  parses the `Authorization` again from the same stored head.
+- **Time.** `verify` and `precheck_time` take SEAM-06 `nv_stx_locks::time::QualifiedNow` (§3.6.3), over the
+  listed edge nv-stx-s3 → nv-stx-locks (SEAM-01 §3.3), not a `&dyn TrustedTime`. Grant expiry is SEAM-14 binding
+  check 3 (§3.8), decided once, at the head, in `verify`. A grant whose `not_after_ms <= QualifiedNow.upper` (the
+  protective side) is refused as `AUZ_CREDENTIAL_REVOKED`, which renders exactly as an unknown key. `not_after_ms` is
+  a validity bound, not a deadline (SEAM-14 §3.8 L834), so a body that outlives it is not refused for that.
+  Withdrawal during the body (revoke, disable, an expiry change) bumps `Credential(c)` and is caught by G2 at
+  publication (SEAM-14 INV-AUZ-28). For that, the kernel's `mint_request_context` (P5-3d-3) binds
+  `Credential(evidence.credential)` at `evidence.credential_generation` into the request's `PolicyGuardSet`
+  [PROPOSED].
+- **Body.** `body_validator` fetches the grant again, after the decision, and refuses fail closed when it no longer
+  matches the evidence:
+  - another namespace is `AUZ_NAMESPACE_MISMATCH` (binding check 2), checked first, so a foreign grant never reads as
+    a retryable change;
+  - another credential or generation is `AUZ_POLICY_CHANGED` (SEAM-14 §3.12 and §6: a guard change after the
+    decision; 503, refresh and retry). Binding check 3's `AUZ_CREDENTIAL_REVOKED` is the head-time answer; after
+    the decision the §6 row applies;
+  - another principal under the same credential and generation cannot happen by contract, and is refused the same
+    way as defence in depth;
+  - a refusal from the provider passes through unchanged.
+
+  The validator's codes:
+  - a body ending short of the decoded length is `S3_INCOMPLETE_BODY`;
+  - a well-formed chunk signature that does not verify is `S3_CHUNK_SIGNATURE_MISMATCH`;
+  - malformed aws-chunked framing is `S3_CHUNK_FRAMING_INVALID` (§3.23 ordinal 36): an over-long chunk header, a
+    bad size or extension, a chunk-signature value that is not 64 lower-case hex, a missing CRLF, bytes after the
+    final chunk, or a decoded total over the declared length;
+  - trailer mode stays `S3_PAYLOAD_MODE_NOT_IMPLEMENTED`.
+- **Control bodies.** `normalize` takes no control body. Operations that need one (the bounded XML envelope,
+  §3.3) arrive by overriding `normalize_control`, whose default answers 501, so `normalize`'s signature never
+  changes.
+- **Errors.** `S3Error` wraps the SEAM-20 `NvStxError`. `render_error` takes the S3 code, status and
+  `Retry-After` rule from SEAM-20 §3.20 (`nv_stx_errors::map::s3::to_s3`), under the resource that
+  `ErrorTarget::resource()` picks with an exhaustive match over `S3OperationId`:
+  - ListBuckets → `Service`;
+  - bucket operations, DeleteObjects and ListMultipartUploads → `Bucket`;
+  - Get/Head with `versionId` → `Version`;
+  - other object operations and CreateMultipartUpload → `Object`;
+  - operations naming an `uploadId` → `Upload`;
+  - Object Lock configuration and setting → their own resources;
+  - a request that failed before classification → `Service`.
+
+  `Retry-After` is `ceil(hint_ms / 1000)` clamped to 1..=3600. `Always` without a hint sends 1; `WhenHintKnown`
+  without a hint, and `Never`, send none. The document is §3.22's; `head_only` drops the body.
+- **Redaction (INV-S3-39).** `ConnectionContext`, `ParsedRequest` and `S3Error` implement `Debug` by hand and
+  show shapes only: lengths, the operation ID, the registered code name.
 
 #### 3.9.1 Wire form v1 (0.3)
 
@@ -1162,6 +1246,16 @@ emitted: node names, internal generation IDs (other than as the opaque SEAM-02 e
 `PublicVersionId`, §3.12), chunk locations, placement hints, RDMA tokens or descriptors,
 foreign namespace data [ARCH] hints never appear in public responses and logs redact secrets, key material
 and raw RDMA/lock capabilities (MVP §12 L882; §16 L1089) [PROPOSED list].
+
+Stored user metadata on GET and HEAD (Q7) [PROPOSED] (0.6; `cp_021_s3::adapter::render_user_metadata`,
+CT-S3-49):
+
+| Rule | Detail |
+|---|---|
+| A name is rendered only if it is an RFC 9110 token | `tchar` = `!#$%&'*+-.^_`` ` ``|~`, DIGIT, ALPHA; the header is `x-amz-meta-<name>` |
+| A value is rendered only if it matches the RFC 9110 field-value grammar | VCHAR, obs-text, and SP or HTAB inside only; no leading or trailing whitespace, no CR, LF, NUL or other control byte |
+| Any other entry is omitted and counted | The response gains `x-amz-missing-meta: <n>` when `n` is non-zero |
+| The GET never fails on stored metadata, and bytes are never escaped or rewritten | Stricter than "no CR, LF or NUL", so no proxy on the path can fail the response |
 
 ### 3.11 Conditional requests, ranges and validators
 
@@ -1458,9 +1552,10 @@ This seam's rules [PROPOSED]:
 | HEAD errors | Status only, no body | [PROPOSED] |
 | `x-amz-request-id` | The canonical SEAM-02 text form of the request's `RequestId` (kind 0x0016: `rq_` + 26 lowercase Crockford base32 characters, 29 characters; SEAM-02 §3.2), whose 16 bytes are the TEL root trace ID (SEAM-18 §3.13); the same spelling as the log `req` field and the XML `<RequestId>`; present on every response including errors | [PROPOSED]; [ARCH] request IDs (MVP §7 L508) |
 | `x-amz-id-2` | base64 of HMAC-SHA256(member secret, request_id) truncated to 24 bytes; lets support correlate the member without revealing node names. Emitted once the SEAM-13 member secret exists; until then absent (0.4). While it is absent, no response carries `x-amz-id-2` and the XML `<HostId/>` of a non-HEAD error body is empty, and `x-amz-request-id` and `<RequestId>` are still always present. Neither `x-amz-id-2` nor `HostId` is ever derived from a substitute for the member secret: not the request ID alone, not a node name, not a hard-coded key | [PROPOSED] |
-| `Message` | Fixed per code plus safe detail; never contains foreign names, internal IDs, node names, paths or secrets | [ARCH] no disclosure (MVP §18 test 2 L1298); [PROPOSED] text |
-| `Resource` | The request path as sent by this caller | [PROPOSED] |
-| nv-stx detail | `x-nv-stx-error-code` response header (shared name with SEAM-06 OD-LK-02) and, in XML error bodies, an optional `<NvStxDetail>` element, both carrying a registered `ErrorCode` name (SEAM-20 §3.4, for example `TR_PATH_UNAVAILABLE` or `S3_LIST_SCAN_BUDGET_EXHAUSTED`), never free-form text, only when the manifest lists that code | [PROPOSED] (OD-S3-02) |
+| `Message` | Fixed per code plus safe detail; never contains foreign names, internal IDs, node names, paths or secrets. Since 0.6 it is the registered code's own template (`CodeEntry::message()`, SEAM-20 §3.20), with no per-code or per-domain special case in CP-021. Placeholder fail-safe: a template that contains `{` (a `{param}` placeholder, whose `SafeDetail` renderer is a later SEAM-20 slice) renders the kind's title (`ErrorKind::title()`) instead and logs `warn!`, so no placeholder or parameter value ever reaches the client. Every response mapped to `InternalError` (500) renders the `ERR_INTERNAL` template "Internal error." whatever the code, with `<RequestId>` and nothing else: no registered-code name, no resource, no detail; the renderer logs it at `error!` with the SEAM-18 `err.*` fields | [ARCH] no disclosure (MVP §18 test 2 L1298); [PROPOSED] text |
+| `Resource` | The request path as sent by this caller. Until P5-3d-3 renders it, `<Resource/>` stays empty (0.6) | [PROPOSED] |
+| nv-stx detail | `x-nv-stx-error-code` response header (shared name with SEAM-06 OD-LK-02) and, in XML error bodies, an optional `<NvStxDetail>` element, both carrying a registered `ErrorCode` name (SEAM-20 §3.4, for example `TR_PATH_UNAVAILABLE` or `S3_LIST_SCAN_BUDGET_EXHAUSTED`), never free-form text, only when the manifest lists that code; never the two credential codes `AUZ_CREDENTIAL_UNKNOWN` and `AUZ_CREDENTIAL_REVOKED` (SEAM-14 §6), the two binding codes `AUZ_NAMESPACE_MISMATCH` and `AUZ_SERVICE_NOT_ASSIGNED` (INV-S3-03; SEAM-14 §6 "no foreign detail") nor an `ERR_CONCEALED_*` name, checked by `exposure::check_exposable` (`nv_stx_s3::exposure`, 0.6; `check_manifest_codes` for a manifest's list). CP-021 emits neither the header nor the element in 0.6 | [PROPOSED] (OD-S3-02) |
+| Missing bucket on an object operation (interim, 0.6) | Until P5-3d-2 supplies the bucket-existence fact, an absent bucket on an object operation renders the operation's resource (`NoSuchKey`); OD-S3-22's default is 404 `NoSuchBucket`. P5-3d-2 is the change that flips it (CT-S3-49 pins the interim) | [PROPOSED] |
 
 ### 3.23 S3 error catalogue
 
@@ -1573,6 +1668,46 @@ SEAM-21's `PreAuthBudgets` in `nv-stx-admission` while this seam keeps the value
 | 33 | `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` | `unsupported_feature` | `NotImplemented` | A `STREAMING-*-TRAILER` payload mode before DEV-1 (§3.6.1, OD-S3-15) (0.2) |
 | 34 | `S3_PRESIGNED_NOT_IMPLEMENTED` | `unsupported_feature` | `NotImplemented` | Presigned query authentication before DEV-1 (§3.6.1, §9) (0.2) |
 | 35 | `S3_AUTHORITY_HEADER_UNSIGNED` | `invalid_argument` | `InvalidRequest` | An `x-nv-stx-*` request header absent from `SignedHeaders`, refused at Authorization parse time before any credential or key lookup (INV-S3-25) (0.2) |
+| 36 | `S3_CHUNK_FRAMING_INVALID` | `payload_invalid` | `InvalidRequest` | Malformed `aws-chunked` framing: an over-long chunk header, a bad chunk size or extension, a chunk-signature value that is not 64 lower-case hex, a missing CRLF, bytes after the final chunk, or a decoded total over the declared length (§3.9) (0.6) |
+
+Ordinal 36 (0.6) carries no `s3` field: `payload_invalid`'s SEAM-20 §3.20 default is `InvalidRequest` 400. A
+well-formed chunk signature that does not verify stays 18, and a body ending short of the decoded length stays 24.
+
+**OD-MD-33 interim for PutObject (0.6) [PROPOSED].** Until OD-MD-33 closes and the object record stores them,
+`normalize` refuses a PutObject carrying `x-amz-checksum-*`, `x-amz-sdk-checksum-algorithm`, `Cache-Control`,
+`Content-Disposition`, `Content-Language`, `Expires`, or a `Content-Encoding` that still names a coding once
+`aws-chunked` is removed, with ordinal 27 `S3_HEADER_UNSUPPORTED` (501 `NotImplemented`), never storing a
+header it would then drop (INV-S3-22). `aws-chunked` alone is accepted. The same refusal covers the conditional
+headers (`If-*`) and a `Range` other than one byte-range spec, which the 0.3 operation model cannot carry.
+`x-amz-checksum-mode: ENABLED` on GetObject is accepted and returns no checksum, which is true while this interim
+refuses every checksum on PutObject. The change that stores checksums makes every GET-serving member return them,
+or refuse `x-amz-checksum-mode` with 501, before any member stores one (a required capability or a version floor
+across a rolling upgrade), so a GET never silently omits a stored checksum (INV-S3-22).
+
+**Other §3.10 headers in 0.6 [PROPOSED].** `normalize` also refuses, never ignores, the §3.10 headers this version
+does not serve:
+- on PutObject, with ordinal 27 (501):
+  - `x-amz-server-side-encryption*` (§3.10, until FF-023);
+  - `x-amz-grant-*`, and an `x-amz-acl` other than `private` (OD-S3-08; `private` is accepted);
+  - the three Object Lock headers (§3.17) and `x-amz-tagging` (OD-S3-25), which the 0.3 operation model cannot carry;
+  - `x-amz-website-redirect-location` and `x-amz-mfa` (`fields.rejected[]`);
+  - `x-amz-expected-bucket-owner` and `x-amz-source-expected-bucket-owner`, until P5-3d-2 supplies the bucket owner
+    they are compared with (a mismatch is then 403);
+- on PutObject, an `x-amz-storage-class` other than `STANDARD`, with ordinal 12 `S3_STORAGE_CLASS_INVALID`
+  (`400 InvalidStorageClass`, §3.10);
+- on GetObject, with ordinal 27 (501): `x-amz-server-side-encryption*` (SSE-C included), `x-amz-grant-*` and the two
+  expected-owner headers, which §3.10 lists for any operation;
+- on PutObject and GetObject, `x-amz-rdma-token` and `x-amz-rdma-reply` with ordinal 30 `S3_CUOBJECT_NOT_QUALIFIED`
+  (501, §3.20 "Before qualification", INV-S3-33: never a silent HTTPS body);
+- a signed `x-nv-stx-lock-token` on PutObject and a signed `x-nv-stx-processing-state` on GetObject with ordinal 27
+  (501): the 0.3 model has no field to carry either to the kernel (§3.17, §3.19).
+
+A PutObject carrying several refused headers gets one code by precedence, not by header order: cuObject (501
+`S3_CUOBJECT_NOT_QUALIFIED`), then a named-header refusal (501 `S3_HEADER_UNSUPPORTED`: the OD-MD-33 interim, the
+conditionals and the headers listed above), then a storage class other than `STANDARD` (400), then the
+user-metadata checks.
+
+Each refusal is a CT-S3-49 DENY paired with the same request without the header.
 
 Ordinals 33-35 (0.2) were ruled by the SEAM-20 owner on 2 November 2026. Each is non-retryable (`retry = no`,
 `effect = none`). No existing code has exactly their meaning: 27 is a rejected header, not a payload-mode value; 15
@@ -2049,8 +2184,9 @@ that stage.
 | CT-S3-44 | Crash/retry correctness: original bytes, checksums, ETags, ranges, conditional requests, COPY, multipart assembly and retained versions stay correct through crashes and retries; quarantine, binding revocation and core ACLs hold on HTTPS, direct endpoints, every accelerated path, exports and derived processing (MKT §17 L745, L747) | real-card; multi-card for accelerated paths |
 | CT-S3-45 | Telemetry isolation: drop or congest the 30 Hz fast channel while running S3 load; S3 stays available and unstarved (MVP §16 L1173, L1193) | real-card |
 | CT-S3-46 | CP-021 physical-card integration: combined load, ownership collisions, restart/drain, stale observations, namespace-sensitive logs, TLS/SigV4 behaviour and actual RDMA coverage; NVIDIA integration TLS/SigV4 compatibility and truthful inspection coverage (CPD §4 L183; MVP §18 test 43 L1360; NVI §6 L175; CHECK §Follow-up L29) | real-card; multi-card for RDMA |
-| CT-S3-47 | INV-S3-25 for every `x-nv-stx-*` header (0.2), both halves on one signed request: with an `x-nv-stx-*` header outside `SignedHeaders`, Authorization parsing itself refuses with `S3_AUTHORITY_HEADER_UNSIGNED` (`400 InvalidRequest`) and no credential lookup happens; the same request with the header listed in `SignedHeaders` (and signed) parses and verifies. Also: every CP-021 refusal's registered code name and S3 code/HTTP status equal this document's §3.23 rows and `schemas/errors/s3.v1.toml` (read from both files, never from the code under test) | unit |
+| CT-S3-47 | INV-S3-25 for every `x-nv-stx-*` header (0.2), both halves on one signed request: with an `x-nv-stx-*` header outside `SignedHeaders`, Authorization parsing itself refuses with `S3_AUTHORITY_HEADER_UNSIGNED` (`400 InvalidRequest`) and no credential lookup happens; the same request with the header listed in `SignedHeaders` (and signed) parses and verifies. Also: every CP-021 refusal's registered code name and S3 code/HTTP status equal this document's §3.23 rows and `schemas/errors/s3.v1.toml` (read from both files, never from the code under test). Since 0.6 the INV-S3-25 pair also runs through the trait (`S3ProtocolAdapter::parse_head`, CT-S3-49): the unsigned header is refused before any key provider is reachable, and the signed one verifies | unit |
 | CT-S3-48 | (0.3) `NormalizedOperation` wire form v1 (§3.9.1; INV-S3-10, INV-S3-22, INV-S3-36, INV-S3-39; SEAM-08 INV-RPC-20; SEAM-02 INV-DM-24). Oracle: `crates/nv-stx-s3/tests/vectors/normalized-operation-v1.txt`, written by the independent `tools/fixture-ref/s3_operation_ref.py` (its own deterministic-CBOR encoder; `--check` reproduces it). **PRESERVE:** an unsigned PUT, a signed PUT with MD5, content-type, metadata and required capabilities, a whole GET, GET ranges of all three forms (one with a versioned selector and one with `null`), a non-ASCII UTF-8 key byte-exact, a virtual-hosted IPv6 presigned streaming PUT, a metadata entry with an empty value (as S3 accepts), a 1,024-byte key and 2,048 bytes of metadata all decode, and our encoder reproduces each byte for byte. **DENY:** version 2, unknown key 15, key 14 present, reserved key 9, a non-map, op 22 (`UnsupportedOperation`) and 999, arguments of another op, a PUT body length unlike `content_length`, a GET with a relay body, an all-zero request or principal ID, a zero endpoint generation, an empty, invalid-UTF-8 or 1,025-byte key, an upper-case or too-short bucket, unsorted, host-less or upper-case signed headers, a backwards range, suffix 0, unsorted metadata or more than 2,048 bytes of it, a present but empty `required_capabilities` or metadata array (one encoding per operation), TLS 1.2, `null` as versioned text, more than 16,384 bytes, every truncation; the encoder refuses the same; `Debug` shows no bucket, key, host or metadata value. **Falsification (run):** dropping the body/args pairing accepts a PUT body length unlike `content_length`; sorting unsorted signed headers instead of refusing them accepts the unsorted case; accepting any TLS version accepts TLS 1.2; accepting an empty optional array accepts both empty-array cases | unit / golden-vector |
+| CT-S3-49 | (0.6) The protocol adapter through the trait (§3.9; §3.5 step 4 interim; §3.10 Q7; §3.22; §3.23 ordinal 36; INV-S3-02, INV-S3-14, INV-S3-22, INV-S3-25, INV-S3-39, INV-S3-40). `providers/cp-021-s3/tests/ct_s3_49_adapter.rs` plus the in-crate units of `cp_021_s3::adapter` and `nv_stx_s3::exposure`. Oracles: the AWS aws-chunked example and a header-signed variant signed by the independent `nv_stx_scenarios::sigv4` signer; RFC 9110 token and field-value sets written as literals; this document's §3.23 through SEAM-20's mapping. **PRESERVE:** the example and the header-signed variant verify and normalize; `Host` equal to SNI (port and case aside); path-style addressing gives bucket and key from the path; an `Active` endpoint; a signed request; an in-scope region, service and date; ±14 min with a narrow qualified interval; GetObject; a plain PUT and `aws-chunked` alone; the example body decodes into the caller's slots with the signed digest and consumes exactly its wire length; well-formed framing; the same grant generation; a token name with a VCHAR/SP value renders byte-exact; every non-500 registered code's `<Message>` equals its template; `NoSuchVersion` with `versionId`; a `Bucket`-scoped `not_found` renders `NoSuchBucket`; a GET error carries the §3.22 body with `x-amz-request-id` equal to `<RequestId>` and no `x-amz-id-2`; `TR_REQUIRES_HTTPS` and `LK_FENCED` are exposable; `x-amz-checksum-mode: ENABLED` on GetObject normalizes like the GET without it, while a checksum on PutObject is 501. **DENY:** a flipped signature (403 `SignatureDoesNotMatch`); `Host` ≠ SNI (421); virtual-hosted `mybucket.<alias>` + `/a/b` (501, never bucket `a`, until P5-3d-2); a host that is neither the alias nor one label under it (421); `Suspended` (403), `Pending` and `Retired` (421); presigned (501, not 403); no `Authorization` (403); an unsigned `x-nv-stx-*` (400); a region, service or date out of scope (400 `AuthorizationHeaderMalformed`); ±16 min and two wide intervals (`RequestTimeTooSkewed`); DeleteObject and `normalize_control` (501); each OD-MD-33 header (501); SSE (PUT and SSE-C on GET), grants, an ACL other than `private`, the Object Lock headers, `x-amz-tagging`, `x-amz-website-redirect-location`, `x-amz-mfa` and the expected-owner headers (501), and a storage class other than `STANDARD` (400 `InvalidStorageClass`), each against the same request without it (`private` and `STANDARD` PRESERVE); a grant answered for another namespace (`AUZ_NAMESPACE_MISMATCH`, only after a valid signature) and a re-fetched grant naming another credential or principal (`AUZ_POLICY_CHANGED`, 503) or another namespace (`AUZ_NAMESPACE_MISMATCH`, 403, also when the generation changed too); a refused re-fetch passes its code through; a grant at or past its `not_after_ms` on the protective side (`AUZ_CREDENTIAL_REVOKED`, rendered byte for byte as an unknown key), against one valid past `upper`; a PutObject with two refused headers gets the precedence code in either order (cuObject over a named-header 501, a named-header 501 over a storage class, a storage class over a metadata refusal); `x-amz-rdma-token`/`x-amz-rdma-reply` on PUT and GET (501 `S3_CUOBJECT_NOT_QUALIFIED`); a signed `x-nv-stx-lock-token` on PUT and `x-nv-stx-processing-state` on GET (501); six malformed framings including an upper-case and a 63-character chunk signature (`S3_CHUNK_FRAMING_INVALID`, 400 `InvalidRequest`); a flipped chunk byte, one byte short, a decoded total under the declared one, a wrong signed SHA-256; wire bytes past the body are not consumed; a changed grant generation (`AUZ_POLICY_CHANGED`, 503); five invalid metadata entries omitted with `x-amz-missing-meta: 5`; a placeholder template renders the kind title; a 500 from `MD_KEY_MALFORMED` or `MD_AMBIGUOUS_COMMIT` renders only "Internal error." and the request ID; `NoSuchKey` without `versionId`; an absent bucket on GetObject renders `NoSuchKey` until P5-3d-2 (§3.22 interim); a HEAD error has no body; `Debug` shows no path, header value or access key ID; `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED`, `AUZ_NAMESPACE_MISMATCH`, `AUZ_SERVICE_NOT_ASSIGNED` and an `ERR_CONCEALED_*` name are refused alone and inside a list. `Retry-After`: `Always` without a hint sends 1, a 2,500 ms hint sends 3, `WhenHintKnown` without a hint and `Never` with a hint send none. Unknown and revoked keys render byte-identical documents except `<RequestId>`, both from the renderer and through `verify` with a refusing provider (since SEAM-14 0.21's template parity) | unit |
 
 Every negative test is paired with a positive operation on the same fixture, and harness failures are
 reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1291).

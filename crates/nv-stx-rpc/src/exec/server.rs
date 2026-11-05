@@ -181,6 +181,7 @@ pub struct WorkerPut {
     scope: proto::EnvelopeScope,
     exec: px::ExecutionRef,
     commit_id: Vec<u8>,
+    peer: proto::InstanceRef,
     timeouts: Timeouts,
     received: u64,
     last_activity_ms: u64,
@@ -191,11 +192,13 @@ pub struct WorkerPut {
 }
 
 impl WorkerPut {
-    /// After the worker sent `Accepted(exec, commit_id)` for this stream.
+    /// After the worker sent `Accepted(exec, commit_id)` for this stream. `peer` is the session peer's verified HELLO
+    /// `instance`, the only issuer a permit for this stream may name (§3.28).
     pub fn new(
         scope: proto::EnvelopeScope,
         exec: px::ExecutionRef,
         commit_id: Vec<u8>,
+        peer: proto::InstanceRef,
         timeouts: Timeouts,
         now_ms: u64,
     ) -> Self {
@@ -204,6 +207,7 @@ impl WorkerPut {
             scope,
             exec,
             commit_id,
+            peer,
             timeouts,
             received: 0,
             last_activity_ms: now_ms,
@@ -304,6 +308,7 @@ impl WorkerPut {
             exec: &self.exec,
             commit_id: &self.commit_id,
             total_len: self.received,
+            issuer: &self.peer,
         };
         // SEAM-08 INV-RPC-06: no publication without a permit verified under the session key and matched to the
         // worker's own length and digest

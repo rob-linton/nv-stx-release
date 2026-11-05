@@ -20,6 +20,12 @@
 //!   successful refetch replaces the cached grant (generation-checked); an unknown or revoked answer evicts it. Waiters
 //!   past the request's head budget get `AUZ_DEPENDENCY_UNAVAILABLE`, the same 503 as the uncached path in an outage.
 //!   The seam's two named residuals (first-probe timing, the 1 s reuse window) are not claimed closed.
+//! - **Asynchronous front (WP-D0-16 P5-3d-1).** The lb's META client is asynchronous, CP-021's provider call is not:
+//!   [`LbSigningKeyProvider::grant_for`] awaits one C2 read through a [`CredentialFetch`] on a miss and admits the
+//!   answer through the same checks and cache update as the synchronous path, so `signing_key` then answers from the
+//!   cache. A signature failure's refetch has its asynchronous front too, [`LbSigningKeyProvider::refetch_with`]: the
+//!   same flight table, reuse, budget and guard (`flight_step`, `finish_flight`), with its waiters woken by a runtime
+//!   `Notify` (bed builds, where the META client exists).
 //! - **Lock scope.** The cache and flight locks are held only to read or update, never across the C2 lookup, so one
 //!   slow lookup delays no other key. Two concurrent misses for one key on the signing path may both look up; both
 //!   grants are valid.
@@ -29,6 +35,7 @@
 //!   request time against it under SEAM-06 `TrustedTime`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +73,22 @@ impl<T: CredentialLookup + ?Sized> CredentialLookup for &T {
     fn lookup(&self, req: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
         (**self).lookup(req)
     }
+}
+
+/// The asynchronous C2 `LookupCredential` (WP-D0-16 P5-3d-1): the lb's META client over the storage session
+/// (`crate::meta`). [`LbSigningKeyProvider::grant_for`] awaits it on a miss and fills the cache, so CP-021's
+/// synchronous [`SigningKeyProvider::signing_key`] then answers from the cache (the lb fetches the grant before
+/// `verify`, plan C2).
+pub(crate) trait CredentialFetch {
+    /// As [`CredentialLookup::lookup`], awaited; `namespace` is the endpoint's, the one the answer must carry.
+    ///
+    /// # Errors
+    /// The error the C2 answer carried, unchanged, or the lb's own code for a call that got no answer.
+    fn fetch(
+        &self,
+        req: &LookupCredential,
+        namespace: &NamespaceId,
+    ) -> impl Future<Output = Result<CredentialAnswer, NvStxError>> + Send;
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -196,12 +219,18 @@ pub(crate) struct LbSigningKeyProvider<L, C> {
     cache: Mutex<GrantCache>,
     flights: Mutex<HashMap<Key, Flight>>,
     flight_done: Condvar,
+    /// (P5-3d-1) Wakes the asynchronous refetch's waiters, as `flight_done` wakes the synchronous ones.
+    #[cfg(feature = "bed-file-identity")]
+    refetch_done: tokio::sync::Notify,
 }
 
-/// Clears a `Running` flight that ends without an outcome (an unwinding lookup), so its key is never wedged.
+/// Clears a `Running` flight that ends without an outcome (an unwinding lookup, or a cancelled asynchronous one), so
+/// its key is never wedged.
 struct FlightGuard<'a> {
     flights: &'a Mutex<HashMap<Key, Flight>>,
     done: &'a Condvar,
+    #[cfg(feature = "bed-file-identity")]
+    async_done: &'a tokio::sync::Notify,
     key: Option<Key>,
 }
 
@@ -214,6 +243,52 @@ impl Drop for FlightGuard<'_> {
             }
             drop(f);
             self.done.notify_all();
+            #[cfg(feature = "bed-file-identity")]
+            self.async_done.notify_waiters();
+        }
+    }
+}
+
+/// What one look at the flight table decided (both refetch fronts).
+enum Step {
+    /// A refetch of this key finished within [`REFETCH_REUSE_NS`]: its outcome.
+    Reuse(Result<SigningKeyGrant, SigningKeyError>),
+    /// A refetch of this key is running: wait for it.
+    Wait,
+    /// This caller runs the refetch (the key is now `Running`).
+    Lead,
+}
+
+/// The flight-table rule for one key at `now_ns`, shared by both refetch fronts (SEAM-14 §3.8 "No recency oracle").
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` when the table is full of live refetches.
+fn flight_step(
+    flights: &mut HashMap<Key, Flight>,
+    key: &Key,
+    now_ns: u64,
+) -> Result<Step, SigningKeyError> {
+    match flights.get(key) {
+        Some(Flight::Done { at_ns, outcome })
+            if now_ns.saturating_sub(*at_ns) <= REFETCH_REUSE_NS =>
+        {
+            Ok(Step::Reuse(match outcome {
+                Ok(entry) => Ok(entry.grant()),
+                Err(code) => Err(refuse(*code)),
+            }))
+        }
+        Some(Flight::Running) => Ok(Step::Wait),
+        _ => {
+            flights.retain(|_, f| match f {
+                Flight::Running => true,
+                Flight::Done { at_ns, .. } => now_ns.saturating_sub(*at_ns) <= REFETCH_REUSE_NS,
+            });
+            if flights.len() >= MAX_FLIGHTS && !flights.contains_key(key) {
+                // fail closed: a full table never evicts a live refetch or skips the refetch rule
+                return Err(refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+            }
+            flights.insert(key.clone(), Flight::Running);
+            Ok(Step::Lead)
         }
     }
 }
@@ -248,7 +323,40 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             cache: Mutex::new(GrantCache::default()),
             flights: Mutex::new(HashMap::new()),
             flight_done: Condvar::new(),
+            #[cfg(feature = "bed-file-identity")]
+            refetch_done: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Arms the guard of a flight this caller leads.
+    fn guard(&self, key: Key) -> FlightGuard<'_> {
+        FlightGuard {
+            flights: &self.flights,
+            done: &self.flight_done,
+            #[cfg(feature = "bed-file-identity")]
+            async_done: &self.refetch_done,
+            key: Some(key),
+        }
+    }
+
+    /// Records a led refetch's outcome for reuse and wakes every waiter (both fronts).
+    fn finish_flight(&self, key: Key, result: &Result<Entry, NvStxError>) {
+        let shared = match result {
+            Ok(entry) => Ok(entry.duplicate()),
+            Err(e) => Err(e.code()),
+        };
+        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        flights.insert(
+            key,
+            Flight::Done {
+                at_ns: self.clock.boottime_ns(),
+                outcome: shared,
+            },
+        );
+        drop(flights);
+        self.flight_done.notify_all();
+        #[cfg(feature = "bed-file-identity")]
+        self.refetch_done.notify_waiters();
     }
 
     /// (entries, hits, misses, evictions), for the lb's telemetry (no labels; SEAM-18 rows are P5-3's).
@@ -306,14 +414,47 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         key: &Key,
         asked_at_ns: u64,
     ) -> Result<Entry, NvStxError> {
-        let req = LookupCredential {
-            endpoint: endpoint.binding.endpoint,
-            endpoint_generation: endpoint.binding.generation,
-            access_key_id: key.akid.as_bytes().to_vec(),
-            date: key.date,
-            region: key.region.to_string(),
-        };
-        let answer = match self.lookup.lookup(&req) {
+        let answer = self.lookup.lookup(&request_of(endpoint, key));
+        self.admit(endpoint, key, asked_at_ns, answer)
+    }
+
+    /// The asynchronous front (WP-D0-16 P5-3d-1): a fresh cached grant, else one awaited C2 read through `f`, checked
+    /// and cached exactly as the synchronous path does ([`Self::admit`]). Called before CP-021's `verify`, so the
+    /// synchronous `signing_key` answers from the cache. No lock is held across the await.
+    ///
+    /// # Errors
+    /// As [`SigningKeyProvider::signing_key`]: the C2 answer's error unchanged, or the shape and namespace refusals.
+    pub(crate) async fn grant_for<F: CredentialFetch>(
+        &self,
+        f: &F,
+        endpoint: &EndpointBindingRef,
+        akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        let key = key_of(endpoint, akid, date, region);
+        // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, as on the synchronous path
+        let asked_at_ns = self.clock.boottime_ns();
+        if let Some(grant) = self.cached(&key, asked_at_ns) {
+            return Ok(grant);
+        }
+        let answer = f
+            .fetch(&request_of(endpoint, &key), &endpoint.scope.namespace)
+            .await;
+        self.admit(endpoint, &key, asked_at_ns, answer)
+            .map(|entry| entry.grant())
+            .map_err(SigningKeyError)
+    }
+
+    /// The checks of one C2 answer, then the cache update (both fronts).
+    fn admit(
+        &self,
+        endpoint: &EndpointBindingRef,
+        key: &Key,
+        asked_at_ns: u64,
+        answer: Result<CredentialAnswer, NvStxError>,
+    ) -> Result<Entry, NvStxError> {
+        let answer = match answer {
             Ok(a) => a,
             Err(e) => {
                 if evicts(e.code()) {
@@ -383,17 +524,10 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         let deadline = Instant::now().checked_add(budget);
         let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            let now_ns = self.clock.boottime_ns();
-            match flights.get(&key) {
-                Some(Flight::Done { at_ns, outcome })
-                    if now_ns.saturating_sub(*at_ns) <= REFETCH_REUSE_NS =>
-                {
-                    return match outcome {
-                        Ok(entry) => Ok(entry.grant()),
-                        Err(code) => Err(refuse(*code)),
-                    };
-                }
-                Some(Flight::Running) => {
+            match flight_step(&mut flights, &key, self.clock.boottime_ns())? {
+                Step::Reuse(outcome) => return outcome,
+                Step::Lead => break,
+                Step::Wait => {
                     let left = deadline
                         .map(|d| d.saturating_duration_since(Instant::now()))
                         .unwrap_or(Duration::ZERO);
@@ -406,50 +540,85 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
                         .map(|(g, _)| g)
                         .unwrap_or_else(|p| p.into_inner().0);
                 }
-                _ => {
-                    flights.retain(|_, f| match f {
-                        Flight::Running => true,
-                        Flight::Done { at_ns, .. } => {
-                            now_ns.saturating_sub(*at_ns) <= REFETCH_REUSE_NS
-                        }
-                    });
-                    if flights.len() >= MAX_FLIGHTS && !flights.contains_key(&key) {
-                        // fail closed: a full table never evicts a live refetch or skips the refetch rule
-                        return Err(refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE));
-                    }
-                    flights.insert(key.clone(), Flight::Running);
-                    break;
-                }
             }
         }
         drop(flights);
-        let mut guard = FlightGuard {
-            flights: &self.flights,
-            done: &self.flight_done,
-            key: Some(key.clone()),
-        };
+        let mut guard = self.guard(key.clone());
         // the flight lock is released: the C2 lookup never runs under it
         let asked_at_ns = self.clock.boottime_ns();
         let result = self.fetch(endpoint, &key, asked_at_ns);
-        let shared = match &result {
-            Ok(entry) => Ok(entry.duplicate()),
-            Err(e) => Err(e.code()),
-        };
-        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-        flights.insert(
-            key,
-            Flight::Done {
-                at_ns: self.clock.boottime_ns(),
-                outcome: shared,
-            },
-        );
-        drop(flights);
+        self.finish_flight(key, &result);
         guard.key = None;
-        self.flight_done.notify_all();
         match result {
             Ok(entry) => Ok(entry.grant()),
             Err(e) => Err(SigningKeyError(e)),
         }
+    }
+
+    /// (WP-D0-16 P5-3d-1) [`Self::refetch_after_mismatch`] over the asynchronous C2 read: the same rule (SEAM-14 §3.8
+    /// "No recency oracle during a ring outage"), the same flight table and outcome reuse, and the same checks and cache
+    /// update ([`Self::admit`]); waiters sleep on the runtime, never on a thread. A caller still waiting when `budget`
+    /// runs out gets `AUZ_DEPENDENCY_UNAVAILABLE`; a leader whose future is dropped mid-read clears its flight (the
+    /// guard), so the key is never wedged. Bed builds only, as the META client it serves.
+    ///
+    /// # Errors
+    /// As [`Self::refetch_after_mismatch`].
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) async fn refetch_with<F: CredentialFetch>(
+        &self,
+        f: &F,
+        endpoint: &EndpointBindingRef,
+        akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+        budget: Duration,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        let key = key_of(endpoint, akid, date, region);
+        let deadline = tokio::time::Instant::now().checked_add(budget);
+        loop {
+            // registered before the table is read, so a refetch that finishes between the read and the wait still
+            // wakes this caller
+            let notified = self.refetch_done.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            let step = {
+                let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+                flight_step(&mut flights, &key, self.clock.boottime_ns())?
+            };
+            match step {
+                Step::Reuse(outcome) => return outcome,
+                Step::Lead => break,
+                Step::Wait => {
+                    let Some(d) = deadline else {
+                        return Err(refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+                    };
+                    if tokio::time::timeout_at(d, notified).await.is_err() {
+                        return Err(refuse(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+                    }
+                }
+            }
+        }
+        let mut guard = self.guard(key.clone());
+        // no lock is held across the C2 read
+        let asked_at_ns = self.clock.boottime_ns();
+        let answer = f
+            .fetch(&request_of(endpoint, &key), &endpoint.scope.namespace)
+            .await;
+        let result = self.admit(endpoint, &key, asked_at_ns, answer);
+        self.finish_flight(key, &result);
+        guard.key = None;
+        result.map(|entry| entry.grant()).map_err(SigningKeyError)
+    }
+}
+
+/// The C2 request for one grant-cache key (SEAM-03 §3.16: all five fields, always present).
+fn request_of(endpoint: &EndpointBindingRef, key: &Key) -> LookupCredential {
+    LookupCredential {
+        endpoint: endpoint.binding.endpoint,
+        endpoint_generation: endpoint.binding.generation,
+        access_key_id: key.akid.as_bytes().to_vec(),
+        date: key.date,
+        region: key.region.to_string(),
     }
 }
 
@@ -1100,5 +1269,265 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("entries: 1"), "{shown}");
+    }
+
+    // --- WP-D0-16 P5-3d-1: the asynchronous refetch (bed builds, where the META client exists) ---------------------
+
+    /// The asynchronous C2 read over a [`Double`]: it records that it started, then waits for the gate's permit (when
+    /// gated), then answers as the double does.
+    #[cfg(feature = "bed-file-identity")]
+    struct AsyncDouble<'a> {
+        d: &'a Double,
+        gate: Option<tokio::sync::Semaphore>,
+        started: tokio::sync::Notify,
+    }
+
+    #[cfg(feature = "bed-file-identity")]
+    impl<'a> AsyncDouble<'a> {
+        fn new(d: &'a Double, gated: bool) -> Self {
+            Self {
+                d,
+                gate: gated.then(|| tokio::sync::Semaphore::new(0)),
+                started: tokio::sync::Notify::new(),
+            }
+        }
+        fn release(&self, n: usize) {
+            if let Some(g) = &self.gate {
+                g.add_permits(n);
+            }
+        }
+    }
+
+    #[cfg(feature = "bed-file-identity")]
+    impl CredentialFetch for AsyncDouble<'_> {
+        async fn fetch(
+            &self,
+            req: &LookupCredential,
+            _namespace: &NamespaceId,
+        ) -> Result<CredentialAnswer, NvStxError> {
+            self.started.notify_one();
+            if let Some(g) = &self.gate {
+                g.acquire().await.unwrap().forget();
+            }
+            self.d.lookup(req)
+        }
+    }
+
+    #[cfg(feature = "bed-file-identity")]
+    async fn refetch_async<L: CredentialLookup, C: MonotonicClock>(
+        p: &LbSigningKeyProvider<L, C>,
+        f: &AsyncDouble<'_>,
+        ep: &EndpointBindingRef,
+        akid: &str,
+        budget: Duration,
+    ) -> Result<SigningKeyGrant, SigningKeyError> {
+        p.refetch_with(
+            f,
+            ep,
+            &AccessKeyId::new(akid.as_bytes()).unwrap(),
+            SigV4Date::new(*b"20261103").unwrap(),
+            &SigningRegion::new(b"us-east-1").unwrap(),
+            budget,
+        )
+        .await
+    }
+
+    /// The longest an async test may run before it is a failure: 10× `BUDGET`, and twice the longest wait a mutant
+    /// is meant to provoke (a waiter outwaiting its budget by 10 s), so no passing test comes near it.
+    #[cfg(feature = "bed-file-identity")]
+    const TEST_HANG_CAP: Duration = Duration::from_secs(20);
+
+    /// Runs an async test body on a current-thread runtime. A body still pending after [`TEST_HANG_CAP`] (a wedged
+    /// flight or a waiter nobody wakes) fails the test instead of hanging it. Only an async wedge is caught: a body
+    /// that blocks the thread starves the timer too.
+    #[cfg(feature = "bed-file-identity")]
+    fn block_on<T>(f: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            // the timeout is created inside the runtime (on the first poll), never before it exists
+            .block_on(async move { tokio::time::timeout(TEST_HANG_CAP, f).await })
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the test's future did not finish within TEST_HANG_CAP ({TEST_HANG_CAP:?}): a wedged flight or \
+                     waiter"
+                )
+            })
+    }
+
+    /// PRESERVE (async front): a signature failure's refetch is answered from the C2 read, never the cache, and
+    /// replaces the cached grant, which the synchronous path then serves.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn an_async_refetch_replaces_the_cached_grant() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let f = AsyncDouble::new(&d, false);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert_eq!(gen_of(ask(&p, &endpoint(2), "AK")), 4);
+        d.generation.store(5, Ordering::SeqCst);
+        let g = block_on(refetch_async(&p, &f, &endpoint(2), "AK", BUDGET)).unwrap();
+        assert_eq!(
+            g.credential.generation.get(),
+            5,
+            "answered from the refetch, never the cache"
+        );
+        assert_eq!(gen_of(ask(&p, &endpoint(2), "AK")), 5);
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(feature = "bed-file-identity")]
+    fn gen_of(r: Result<SigningKeyGrant, SigningKeyError>) -> u64 {
+        r.unwrap().credential.generation.get()
+    }
+
+    /// DENY (async front): an unknown or revoked refetch evicts the cached grant at once.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn an_async_unknown_or_revoked_refetch_evicts_at_once() {
+        for (reply, want) in [
+            (Reply::Unknown, auz::AUZ_CREDENTIAL_UNKNOWN),
+            (Reply::Revoked, auz::AUZ_CREDENTIAL_REVOKED),
+        ] {
+            let clock = Clock::default();
+            let d = Double::new(OK2);
+            let f = AsyncDouble::new(&d, false);
+            let p = LbSigningKeyProvider::new(&d, &clock);
+            assert!(ask(&p, &endpoint(2), "AK").is_ok());
+            d.set(reply);
+            assert_eq!(
+                code(block_on(refetch_async(&p, &f, &endpoint(2), "AK", BUDGET))),
+                want
+            );
+            assert_eq!(p.counters().0, 0, "evicted");
+        }
+    }
+
+    /// The async refetch's outcome is reused for at most 1 s per key, like the synchronous one's.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn an_async_refetch_outcome_is_reused_for_one_second() {
+        let clock = Clock::default();
+        let d = Double::new(Reply::Down);
+        let f = AsyncDouble::new(&d, false);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(block_on(refetch_async(&p, &f, &endpoint(2), "AK", BUDGET)).is_err());
+        clock.advance(REFETCH_REUSE_NS);
+        d.set(OK2);
+        assert!(
+            block_on(refetch_async(&p, &f, &endpoint(2), "AK", BUDGET)).is_err(),
+            "the outcome of the last second is reused"
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1);
+        clock.advance(1);
+        assert!(block_on(refetch_async(&p, &f, &endpoint(2), "AK", BUDGET)).is_ok());
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Concurrent async refetches for one key make one C2 read and share its outcome; the waiters sleep on the
+    /// runtime (one thread here) and are woken by the leader's finish.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn concurrent_async_refetches_are_single_flight() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let f = AsyncDouble::new(&d, true);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        let ep = endpoint(2);
+        let (a, b, c) = block_on(async {
+            let leader = refetch_async(&p, &f, &ep, "SLOW", BUDGET);
+            let rest = async {
+                f.started.notified().await; // the leader is inside its read
+                let w = tokio::join!(
+                    refetch_async(&p, &f, &ep, "SLOW", BUDGET),
+                    refetch_async(&p, &f, &ep, "SLOW", BUDGET),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        f.release(1);
+                    }
+                );
+                (w.0, w.1)
+            };
+            let (l, (w1, w2)) = tokio::join!(leader, rest);
+            (l, w1, w2)
+        });
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            1,
+            "one C2 read for all three"
+        );
+    }
+
+    /// DENY (async front): a waiter whose budget runs out gets `AUZ_DEPENDENCY_UNAVAILABLE`, never the cached grant;
+    /// PRESERVE: the leader still completes.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn an_async_waiter_past_its_budget_gets_the_outage_503() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let f = AsyncDouble::new(&d, true);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(
+            ask(&p, &endpoint(2), "SLOW").is_ok(),
+            "a cached grant exists"
+        );
+        let ep = endpoint(2);
+        let (leader, waiter) = block_on(async {
+            let leader = refetch_async(&p, &f, &ep, "SLOW", BUDGET);
+            let waiter = async {
+                f.started.notified().await;
+                let t = std::time::Instant::now();
+                let w = refetch_async(&p, &f, &ep, "SLOW", Duration::from_millis(30)).await;
+                let waited = t.elapsed();
+                f.release(1);
+                (w, waited)
+            };
+            tokio::join!(leader, waiter)
+        });
+        let (waiter, waited) = waiter;
+        assert_eq!(code(waiter), auz::AUZ_DEPENDENCY_UNAVAILABLE);
+        assert!(
+            waited < Duration::from_millis(1_000),
+            "the waiter gave up at its own budget: {waited:?}"
+        );
+        assert!(leader.is_ok());
+    }
+
+    /// A leader whose future is dropped mid-read clears its flight and wakes its waiters, so the key is never wedged:
+    /// the waiter then leads its own read and succeeds within its budget.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn a_cancelled_async_leader_does_not_wedge_the_key() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let f = AsyncDouble::new(&d, true);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        let ep = endpoint(2);
+        let (cancelled, waiter) = block_on(async {
+            let leader = tokio::time::timeout(
+                Duration::from_millis(100),
+                refetch_async(&p, &f, &ep, "SLOW", BUDGET),
+            );
+            let waiter = async {
+                f.started.notified().await;
+                let w = refetch_async(&p, &f, &ep, "SLOW", BUDGET);
+                let release = async {
+                    // after the leader is cancelled, the waiter's own read may pass
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    f.release(1);
+                };
+                tokio::join!(w, release).0
+            };
+            tokio::join!(leader, waiter)
+        });
+        assert!(cancelled.is_err(), "the leader was cancelled mid-read");
+        assert!(waiter.is_ok(), "the waiter led its own read: {waiter:?}");
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            1,
+            "only the waiter's read reached C2"
+        );
     }
 }

@@ -161,9 +161,9 @@ fn read_private(
     too_large: &'static str,
 ) -> Result<Zeroizing<Vec<u8>>, LbConfigError> {
     let (f, facts) = open_regular(p, key)?;
-    let (me, overflow) = uids(key)?;
+    let ids = uids(key)?;
     // SEAM-13 INV-ID-56: the trust root and the decision are as private as the key: no other user can replace them
-    check_key_facts(facts, me, overflow, key)?;
+    check_key_facts(facts, ids, key)?;
     read_bounded(f, cap, key, too_large)
 }
 

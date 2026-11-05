@@ -5,6 +5,7 @@
 //! model ([`plane`]), the §3.3 registry row types ([`registry`]), the pure half of the §3.4 bind procedure ([`bind`])
 //! and the `NET_*` refusals ([`error`]). The generated `LISTENERS` table and the socket-creating `Binder` follow.
 //! SEAM-12 0.5 adds the listener `rustls::ServerConfig` builders for `tls.mgmt` and `tls.s3` ([`tls`]).
+//! [`proc_ids`] is SEAM-13's one process-uid reader (§3.5 item 1, INV-ID-58), hosted here for layering.
 #![forbid(unsafe_code)]
 // Pure modules that judge configuration must not panic on it (SEAM-01 §3.11).
 #![deny(clippy::indexing_slicing, clippy::arithmetic_side_effects)]
@@ -12,6 +13,7 @@
 pub mod bind;
 pub mod error;
 pub mod plane;
+pub mod proc_ids;
 pub mod registry;
 pub mod tls;
 

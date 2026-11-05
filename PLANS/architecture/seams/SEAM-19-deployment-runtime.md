@@ -1115,7 +1115,8 @@ pub struct NodeReadiness {
     pub roles: Vec<RoleReadiness>,
 }
 
-pub enum FootprintState { EnabledEmpty, ActiveManagement, EnrolledMaintenance }   // also used by FootprintReport (§3.23)
+pub enum FootprintState { Absent, Dormant, EnabledEmpty, ActiveManagement, EnrolledMaintenance }   // MVP §18 L1358; SEAM-17 §3.11.1
+pub enum RunningState { EnabledEmpty, ActiveManagement, EnrolledMaintenance }   // From<RunningState> for FootprintState; what a running agent reports (§3.23)
 
 pub struct RoleReadiness {
     pub role: ServiceRole,                    // SEAM-02: Lb, Storage, Kms, Verifier, Console, MetadataTikv, MetadataPd, ...
@@ -1161,6 +1162,7 @@ stateDiagram-v2
 | (0.37) `NotReady { reasons }` means the role's own preconditions are not met yet (starting, not opened, not admitted); `Unavailable { dependency }` means a required external dependency is down or failing. One fact has one shape: metadata being down is `Unavailable { dependency: Metadata }`, never a reason; pools not opened yet is the reason `PoolsNotOpen`, and a pool failing after it opened is `Unavailable { dependency: Pools }` | [PROPOSED] (lane nv-stx's ruling, 5 November 2026) |
 | (0.37) A configured role is never `Unconfigured`: that state is the empty host's (no data function configured). A storage role whose configuration names its pools reports `NotReady { reasons: [PoolsNotOpen] }` until they are open | [PROPOSED] |
 | (0.37) Only `Ready` is ready. A `ReasonCode` or `DependencyRef` a reader does not know is kept as unknown and never reads as ready | [PROPOSED] |
+| (0.39) `UnknownCode` applies to both `ReasonCode` and `DependencyRef`: their `Unknown` variant carries a private non-zero code that only `from_code` builds. `from_code` maps every known code to its named variant, so `Unknown` never holds a known code, and an unknown code reads as not ready | [PROPOSED] (lane nv-stx's ruling, 5 November 2026) |
 | (0.37) nv-stx-storage maps its hosted engines' health (nv-stx-object-io `Health`) onto `DataReady`: a stage with no live worker, or an engine whose health source is gone, is `EngineStageNoWorker`; a stage past its respawn cap is `EngineStageCapped`; an open role with no engine is `EngineStageNoWorker`. The bridge is event-driven and publishes only changes | [PROPOSED] |
 | (0.37) **Interim** until the supervisor channel (§3.7, SEAM-17 SCC `service-control.proto`; WP-M0-08 task 5): a role's `DataReady` stays in its own process (an in-process value, a log line on each change, and sd_notify `STATUS=` text for display only, never a readiness signal, L547). WP-M0-08 task 5 lifts this; no other wire form is defined meanwhile | [PROPOSED] (XO ruling, 5 November 2026) |
 | (0.37) The lb listener's readiness (SEAM-12 `ReasonCode`) reads the lb role's `DataReady`; where a data-readiness reason has a listener counterpart it carries the same name (`ClockUntrusted`). The two enums stay separate: different subjects (a role's data readiness, a listener's readiness to HAProxy) and owners | [PROPOSED] |
@@ -1233,6 +1235,13 @@ sequenceDiagram
   L-->>A: Readiness(ready) → eligible for HAProxy (SEAM-12)
   A->>H: UnitControl start nv-stx-provider@cp-020
 ```
+
+(0.39) Storage start writes nothing to a pool [PROPOSED] (lane nv-stx's ruling, 5 November 2026). A pool root is
+created only by adoption (SEAM-04 OD-PF-06; on the development bed, its init tool). "Pools verified" above is SEAM-04's
+`PoolLifecycle::open`, which runs the §3.4 checks before its first write, the pool's `LOCK`. A missing
+`<mount>/nv-stx/` therefore means the pool is not open: the role reports `NotReady { reasons: [PoolsNotOpen] }`, the
+start is not refused, and the unit stays up. Storage start still refuses a configured mount that is not a real
+directory, and an `nv-stx` that exists but is not one.
 
 Role startup rules: each role selects its codec/crypto/provider implementations once at service
 initialization where practical, not per request [ARCH] (MVP §4 L343); `nv-stx-lb` and `nv-stx-storage` run
@@ -2713,16 +2722,17 @@ helper and verification work at `CPUWeight=20`; an install burst may use the `Me
 [ARCH] (CPD §1 L37).
 
 ```rust
-// services/nv-stx-agent/src/footprint.rs (sketch; schemas/telemetry/footprint-report.v1.schema.json, shared with SEAM-18)
+// services/nv-stx-agent/src/footprint/ (0.36; schemas/telemetry/footprint-report.v1.schema.json, shared with SEAM-18)
 pub struct FootprintReport {
     pub core_version: String,
-    pub core_artifact: ArtifactDigest,
+    pub core_artifact: CoreArtifact,            // 0.36: Known { digest: ArtifactDigest } | Unavailable { reason }; no install record yet
     pub platform: PlatformFacts,
-    pub state: FootprintState,                  // EnabledEmpty | ActiveManagement | EnrolledMaintenance
-    pub interval: MeasurementInterval,          // start/end monotonic, wall clock with quality flag
+    pub state: FootprintState,                  // 0.36: built only from a RunningState, so never absent or dormant
+    pub interval: MeasurementInterval,          // start/end monotonic ms, start/end wall, wall_quality: synchronized | unknown
     pub installed_delta_bytes: Measured<u64>,
     pub rss_bytes: Measured<u64>, pub pss_bytes: Measured<u64>,
-    pub cgroup_memory_bytes: Measured<u64>, pub cgroup_memory_peak_bytes: Measured<u64>,
+    pub cgroup_memory_bytes: Measured<u64>,
+    pub cgroup_memory_peak_bytes: Measured<u64>, // 0.36: memory.peak, the high-water mark since the slice started
     pub cpu_usec: Measured<u64>, pub wakeups: Measured<u64>,
     pub write_bytes: Measured<u64>,
     pub network_bytes: Measured<u64>,           // SEAM-18 §3.30's field; method: IPEgressBytes + IPIngressBytes of
@@ -2730,8 +2740,8 @@ pub struct FootprintReport {
     pub ip_egress_packets: Measured<u64>,       // IPEgressPackets delta of nvstx-core.slice, the same rule
     pub ip_ingress_packets: Measured<u64>,      // IPIngressPackets delta of nvstx-core.slice, the same rule
     pub state_bytes: Measured<u64>, pub log_bytes: Measured<u64>, pub package_cache_bytes: Measured<u64>,
-    pub limits: ResourceLimitsView,             // configured limits and reservations
-    pub active_peaks: Vec<OperationPeak>,       // per declared operation class
+    // 0.36: `limits: ResourceLimitsView` and `active_peaks: Vec<OperationPeak>` are not in report v1; they arrive with
+    // role units and a preset in force, as footprint-report.v2 (v1 refuses unknown members)
 }
 // Measured<T> is SEAM-17's wire shape (Measured { value, interval_s, method, as_of } | Unavailable { reason }); never report unavailable as zero (COV §3 L85)
 ```

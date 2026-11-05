@@ -1,11 +1,11 @@
 //! The sealed record verifier (SEAM-09 §3.4 "Record verifier", 0.12): the only path by which a stored record read
 //! back for a client becomes `TypedBuf<Raw, Verified>`.
 //!
-//! Behind Cargo feature `mint`, which only `nv-stx-kernel` may enable (SEAM-01 `[mint]`). Feature unification would
-//! still compile it into any graph that links the kernel's `buffers`, so SEAM-01's call-site scan (CT-WS-66) confines
-//! every path to [`seal_record`] to the kernel's `resources::buffers`, whose `HostLease::into_verified` passes the
-//! lease's own slot memory. Every check, including the agreement between the record header and the RecordDirectoryEntry,
-//! happens inside this function, so all of it is on the sealed path. Pure: no I/O, no allocation.
+//! Sealed since SEAM-09 0.14 by a `&BufferSeal` argument (INV-TR-45): only crates that declare `nv-stx-buffer-seal`
+//! can obtain one, and SEAM-01 `[first-party.confined]` allows only this crate and `nv-stx-kernel-buffers`, whose
+//! `HostLease::into_verified` passes the lease's own slot memory (CT-WS-66). Every check, including the agreement
+//! between the record header and the RecordDirectoryEntry, happens inside this function, so all of it is on the sealed
+//! path. Pure: no I/O, no allocation.
 //!
 //! What it proves, and what it does not (rule (e)): the bytes equal what the store committed for this record, as the
 //! committed RecordDirectoryEntry (or, for a sub-record range, the record's own CRC-protected block table, SEAM-05
@@ -32,7 +32,7 @@
 //!     header: &RecordFacts,
 //!     c: &RecordCheck<'_>,
 //! ) -> Result<TypedBuf<Raw, Verified>, (TypedBuf<Raw, Unverified>, VerifyError)> {
-//!     seal_record(b, mem, header, c)
+//!     seal_record(&nv_stx_buffer_seal::issue(), b, mem, header, c)
 //! }
 //! ```
 
@@ -133,6 +133,7 @@ pub enum VerifyError {
               boxing it would allocate on the no-allocation data path"
 )]
 pub fn seal_record(
+    _seal: &nv_stx_buffer_seal::BufferSeal,
     buf: TypedBuf<Raw, Unverified>,
     slot_mem: &[u8],
     header: &RecordFacts,
@@ -236,6 +237,7 @@ mod tests {
     use crate::class::OwnerScope;
     use crate::mint::mint;
     use crate::state::Slot;
+    use nv_stx_buffer_seal::issue;
     use nv_stx_types::generation::Generation;
     use nv_stx_types::id::{NamespaceId, RequestId, TenantId};
 
@@ -247,7 +249,7 @@ mod tests {
             execution_gen: Generation::FIRST,
             owner_gen: Generation::FIRST,
         };
-        mint::<Raw>(&mut Slot::new(), 0, 1 << 20, scope, len).unwrap()
+        mint::<Raw>(&issue(), &mut Slot::new(), 0, 1 << 20, scope, len).unwrap()
     }
 
     fn record(n: usize) -> Vec<u8> {
@@ -286,13 +288,13 @@ mod tests {
     fn ct_tr_56_whole_record_seals_only_on_a_matching_crc() {
         let mem = record(10_000);
         let h = facts(10_000);
-        let v = seal_record(buf(10_000), &mem, &h, &whole(&mem)).unwrap();
+        let v = seal_record(&issue(), buf(10_000), &mem, &h, &whole(&mem)).unwrap();
         assert_eq!(v.len(), 10_000);
         assert_eq!(v.view(&mem).unwrap(), &mem[..]);
 
         let mut flipped = mem.clone();
         flipped[4321] ^= 0x01;
-        let (back, e) = seal_record(buf(10_000), &flipped, &h, &whole(&mem))
+        let (back, e) = seal_record(&issue(), buf(10_000), &flipped, &h, &whole(&mem))
             .err()
             .unwrap();
         assert!(matches!(e, VerifyError::Crc { block: None, .. }), "{e:?}");
@@ -303,11 +305,14 @@ mod tests {
             ..whole(&mem)
         };
         assert!(matches!(
-            seal_record(buf(10_000), &mem, &h, &wrong).err().unwrap().1,
+            seal_record(&issue(), buf(10_000), &mem, &h, &wrong)
+                .err()
+                .unwrap()
+                .1,
             VerifyError::Crc { .. }
         ));
 
-        let (_, e) = seal_record(buf(9_999), &mem, &h, &whole(&mem))
+        let (_, e) = seal_record(&issue(), buf(9_999), &mem, &h, &whole(&mem))
             .err()
             .unwrap();
         assert_eq!(
@@ -318,7 +323,7 @@ mod tests {
             }
         );
         // slot memory shorter than the buffer is refused, never read short
-        let (_, e) = seal_record(buf(10_000), &mem[..9_999], &h, &whole(&mem))
+        let (_, e) = seal_record(&issue(), buf(10_000), &mem[..9_999], &h, &whole(&mem))
             .err()
             .unwrap();
         assert_eq!(e, VerifyError::SlotMemory);
@@ -351,13 +356,13 @@ mod tests {
                 ..base
             },
         ] {
-            let (_, e) = seal_record(buf(4096), &mem, &header, &whole(&mem))
+            let (_, e) = seal_record(&issue(), buf(4096), &mem, &header, &whole(&mem))
                 .err()
                 .unwrap();
             assert_eq!(e, VerifyError::HeaderMismatch);
         }
         // the paired positive: an agreeing header seals
-        assert!(seal_record(buf(4096), &mem, &base, &whole(&mem)).is_ok());
+        assert!(seal_record(&issue(), buf(4096), &mem, &base, &whole(&mem)).is_ok());
     }
 
     // CT-TR-56 (rule (c)): any representation other than all-none is refused even when header, directory and CRC
@@ -387,11 +392,13 @@ mod tests {
                 directory: f,
                 ..whole(&mem)
             };
-            let (_, e) = seal_record(buf(4096), &mem, &f, &check).err().unwrap();
+            let (_, e) = seal_record(&issue(), buf(4096), &mem, &f, &check)
+                .err()
+                .unwrap();
             assert_eq!(e, VerifyError::Representation(repr));
         }
         // the paired positive: the same bytes and CRC with all-none seal
-        assert!(seal_record(buf(4096), &mem, &facts(4096), &whole(&mem)).is_ok());
+        assert!(seal_record(&issue(), buf(4096), &mem, &facts(4096), &whole(&mem)).is_ok());
     }
 
     const BS: usize = 4096;
@@ -419,16 +426,16 @@ mod tests {
         // window = blocks 1..=2 of the record, placed at the start of the slot
         let window = rec[BS..3 * BS].to_vec();
         let check = blocks(stored, 1, &table[1..3]);
-        assert!(seal_record(buf(2 * BS as u64), &window, &h, &check).is_ok());
+        assert!(seal_record(&issue(), buf(2 * BS as u64), &window, &h, &check).is_ok());
         // a flip in block 0 or in the last block is outside the window: the window still seals
         let mut rec2 = rec.clone();
         rec2[10] ^= 1;
         rec2[4 * BS + 5] ^= 1;
-        assert!(seal_record(buf(2 * BS as u64), &rec2[BS..3 * BS], &h, &check).is_ok());
+        assert!(seal_record(&issue(), buf(2 * BS as u64), &rec2[BS..3 * BS], &h, &check).is_ok());
         // a flip in the second covering block is refused as block 1 of the window
         let mut w = window.clone();
         w[BS + 7] ^= 0x80;
-        let (_, e) = seal_record(buf(2 * BS as u64), &w, &h, &check)
+        let (_, e) = seal_record(&issue(), buf(2 * BS as u64), &w, &h, &check)
             .err()
             .unwrap();
         assert!(
@@ -447,14 +454,14 @@ mod tests {
         let h = facts(stored as u64);
         let check = blocks(stored, 3, &table[3..5]);
         // blocks 3 and 4: one full block and the 100-byte tail
-        assert!(seal_record(buf((BS + 100) as u64), &rec[3 * BS..], &h, &check).is_ok());
+        assert!(seal_record(&issue(), buf((BS + 100) as u64), &rec[3 * BS..], &h, &check).is_ok());
         // the tail alone
         let tail = blocks(stored, 4, &table[4..5]);
-        assert!(seal_record(buf(100), &rec[4 * BS..], &h, &tail).is_ok());
+        assert!(seal_record(&issue(), buf(100), &rec[4 * BS..], &h, &tail).is_ok());
         // padded to a full block: refused, never sealed over bytes past the record's end
         let mut padded = rec[3 * BS..].to_vec();
         padded.resize(2 * BS, 0);
-        let (_, e) = seal_record(buf(2 * BS as u64), &padded, &h, &check)
+        let (_, e) = seal_record(&issue(), buf(2 * BS as u64), &padded, &h, &check)
             .err()
             .unwrap();
         assert_eq!(
@@ -487,16 +494,33 @@ mod tests {
             blocks(stored, u64::MAX, &table[..1]), // overflowing block number
         ];
         for c in bad {
-            let (_, e) = seal_record(buf(BS as u64), &rec, &h, &c).err().unwrap();
+            let (_, e) = seal_record(&issue(), buf(BS as u64), &rec, &h, &c)
+                .err()
+                .unwrap();
             assert_eq!(e, VerifyError::BlockCoverage, "{c:?}");
         }
         for len in [3 * BS - 1, 3 * BS + 1] {
-            let (_, e) = seal_record(buf(len as u64), &rec, &h, &blocks(stored, 0, &table))
-                .err()
-                .unwrap();
+            let (_, e) = seal_record(
+                &issue(),
+                buf(len as u64),
+                &rec,
+                &h,
+                &blocks(stored, 0, &table),
+            )
+            .err()
+            .unwrap();
             assert!(matches!(e, VerifyError::Length { .. }), "{e:?}");
         }
         // the paired positive: exactly the three blocks seal
-        assert!(seal_record(buf(stored as u64), &rec, &h, &blocks(stored, 0, &table)).is_ok());
+        assert!(
+            seal_record(
+                &issue(),
+                buf(stored as u64),
+                &rec,
+                &h,
+                &blocks(stored, 0, &table)
+            )
+            .is_ok()
+        );
     }
 }

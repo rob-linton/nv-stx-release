@@ -422,8 +422,9 @@ pub struct Owned {
 /// `plugins/` and `fuzz/` roots, and every other package's source, is refused.
 ///
 /// The manifest half carries the rule: a crate cannot use a library its manifest does not declare. The source half
-/// (`<crate>::` outside comments and strings) is defence in depth only, and it misses renames such as
-/// `use coset as c;`, which the manifest half catches because the dependency must still be declared.
+/// (the crate's name as a whole word outside comments and strings, since 0.69: a path, `use <crate> as c;` or
+/// `extern crate <crate>`) is defence in depth against a `-L` or `--extern` flag that makes an undeclared crate
+/// resolve. A third-party macro that writes the name is not read.
 ///
 /// Since 0.29 a `{ normal, dev }` entry allows a normal or build dependency only for `normal`, and a dev-dependency
 /// for `normal` or `dev`.
@@ -451,6 +452,28 @@ pub fn check_confined(
         let dev_ok = |o: &Owned| o.pkg.as_ref().is_some_and(|p| rule.allows_dev(p));
         for m in manifests {
             if m.pkg.is_none() && m.path == "Cargo.toml" {
+                // The root may pin a confined crate under its own name only. An alias key
+                // (`seal = { package = "<crate>", … }`) would let a member write `seal = { workspace = true }`, which
+                // no member-table name check sees (nv-stx's HIGH-1 on #664; the resolved check below also catches it).
+                let alias = toml::from_str::<toml::Value>(&m.text)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("workspace")?
+                            .get("dependencies")?
+                            .as_table()
+                            .map(|t| {
+                                t.iter().any(|(k, v)| {
+                                    k != krate
+                                        && v.get("package").and_then(|x| x.as_str()) == Some(krate)
+                                })
+                            })
+                    })
+                    .unwrap_or(false);
+                if alias {
+                    f.err(format!(
+                        "INV-WS-57: Cargo.toml pins `{krate}` under another key; a confined crate is pinned only under its own name; see dependency-policy.toml [first-party] confined"
+                    ));
+                }
                 continue;
             }
             let Ok(v) = toml::from_str::<toml::Value>(&m.text) else {
@@ -473,11 +496,11 @@ pub fn check_confined(
             }
         }
         let ok = dev_ok;
-        let uses = Regex::new(&format!(
-            r"\b{}\s*::",
-            regex::escape(&krate.replace('-', "_"))
-        ))
-        .ok();
+        // The crate's name as a whole word anywhere in code (CT-WS-66, nv-stx8's LOW on #664), not only as a
+        // `<crate>::` path: `extern crate <crate>` and `use <crate> as x;` name it too, and a `-L` link path or a
+        // `--extern` flag would let them resolve without any manifest edge.
+        let ident = regex::escape(&krate.replace('-', "_"));
+        let uses = Regex::new(&format!(r"\b{ident}\b")).ok();
         for s in sources {
             if !ok(s)
                 && uses
@@ -490,6 +513,50 @@ pub fn check_confined(
                     rule.normal().join(", ")
                 ));
             }
+        }
+    }
+}
+
+/// SEAM-01 0.69 INV-WS-57 on the resolved graph: every first-party edge to a confined crate, as `cargo metadata`
+/// resolves it (the package name, whatever key, rename or `workspace = true` the manifest used), comes from a package
+/// the rule allows for that edge kind. The manifest check above reads keys; this reads what cargo built (nv-stx's
+/// HIGH-1 on #664: a root alias key reached the seal from a provider with every check green).
+/// `edges` is (from package, to package, kind).
+pub fn check_confined_edges(
+    edges: &[(String, String, DepKind)],
+    confined: &BTreeMap<String, Confined>,
+    f: &mut Findings,
+) {
+    for (from, to, kind) in edges {
+        let Some(rule) = confined.get(to) else {
+            continue;
+        };
+        let ok = match kind {
+            DepKind::Dev => rule.allows_dev(from),
+            DepKind::Normal | DepKind::Build => rule.normal().iter().any(|n| n == from),
+        };
+        if !ok {
+            f.err(format!(
+                "INV-WS-57: {from} depends on `{to}` ({kind:?} edge, resolved by cargo metadata), which only {} may use; see dependency-policy.toml [first-party] confined",
+                rule.normal().join(", ")
+            ));
+        }
+    }
+}
+
+/// First-party packages that may have a build script (SEAM-01 §3.14: "among first-party crates only
+/// `nv-stx-nvidia-sys` has a `build.rs`"). A build script can emit `rustc-link-search` and so make an undeclared
+/// crate's rlib resolve (nv-stx's MED-1 on #664), so a new one needs SEAM-01 owner review and a row here.
+pub const FIRST_PARTY_BUILD_SCRIPTS: &[&str] = &["nv-stx-nvidia-sys"];
+
+/// SEAM-01 0.69 INV-WS-29: no first-party package outside [`FIRST_PARTY_BUILD_SCRIPTS`] has a build script.
+/// `pkgs` is (package, has a `custom-build` target in `cargo metadata`).
+pub fn check_first_party_build_scripts(pkgs: &[(String, bool)], f: &mut Findings) {
+    for (name, has) in pkgs {
+        if *has && !FIRST_PARTY_BUILD_SCRIPTS.contains(&name.as_str()) {
+            f.err(format!(
+                "INV-WS-29: first-party package {name} has a build script; only {FIRST_PARTY_BUILD_SCRIPTS:?} may (a build script can add link paths that bypass [first-party] confined)"
+            ));
         }
     }
 }
@@ -1077,6 +1144,29 @@ pub fn run(root: &Path, opts: &Opts) -> Result<bool> {
         }
     }
     check_confined(&owned_manifests, &owned_sources, policy.confined(), &mut f);
+    let edges: Vec<(String, String, DepKind)> = ws
+        .pkgs
+        .values()
+        .flat_map(|p| {
+            p.deps
+                .iter()
+                .map(|d| (p.name.clone(), d.name.clone(), d.kind))
+        })
+        .collect();
+    check_confined_edges(&edges, policy.confined(), &mut f);
+    let build_scripts: Vec<(String, bool)> = ws
+        .pkgs
+        .values()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "custom-build")),
+            )
+        })
+        .collect();
+    check_first_party_build_scripts(&build_scripts, &mut f);
     check_banned_direct(&manifests, &sources, policy.banned_direct(), &mut f);
     check_banned_features(&manifests, policy.banned_features(), &mut f);
     check_banned_calls(&sources, policy.banned_calls(), &mut f);
@@ -1675,6 +1765,298 @@ mod tests {
         assert!(
             f.has("crates/nv-stx-auth/src/x.rs calls the `nv-stx-mint-seal` API"),
             "{f:?}"
+        );
+    }
+
+    /// CT-WS-66 (SEAM-01 0.69 INV-WS-57; SEAM-09 INV-TR-45): the manifest half of the buffer seal and of the broker
+    /// crate's confinement. The committed policy confines `nv-stx-buffer-seal` to nv-stx-transport and
+    /// nv-stx-kernel-buffers, and `nv-stx-kernel-buffers` to nv-stx-kernel (the XO's Q1 condition (a)). DENY: the
+    /// kernel and nv-stx-lb naming the seal; nv-stx-lb naming the broker crate as a normal, a dev and a renamed
+    /// dependency (condition (b): the kernel re-export is the only path); a source use outside the holders. PRESERVE:
+    /// the root pins, the two seal holders' edges, the kernel's optional edge to the broker crate, and their sources.
+    #[test]
+    fn ct_ws_66_buffer_seal_and_broker_crate_are_confined() {
+        let policy = Policy::load(&crate::root()).unwrap();
+        let confined = policy.confined();
+        assert_eq!(
+            confined.get("nv-stx-buffer-seal"),
+            Some(&Confined::All(vec![
+                "nv-stx-transport".to_owned(),
+                "nv-stx-kernel-buffers".to_owned()
+            ])),
+            "nv-stx-buffer-seal must be confined to nv-stx-transport and nv-stx-kernel-buffers"
+        );
+        assert_eq!(
+            confined.get("nv-stx-kernel-buffers"),
+            Some(&Confined::All(vec!["nv-stx-kernel".to_owned()])),
+            "nv-stx-kernel-buffers must be confined to nv-stx-kernel"
+        );
+        // PRESERVE
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    None,
+                    "Cargo.toml",
+                    "[workspace.dependencies]\nnv-stx-buffer-seal = { path = \"crates/nv-stx-buffer-seal\", version = \"=0.1.0\" }\nnv-stx-kernel-buffers = { path = \"crates/nv-stx-kernel-buffers\", version = \"=0.1.0\" }\n",
+                ),
+                owned(
+                    Some("nv-stx-transport"),
+                    "crates/nv-stx-transport/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-kernel-buffers"),
+                    "crates/nv-stx-kernel-buffers/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/Cargo.toml",
+                    "[dependencies]\nnv-stx-kernel-buffers = { workspace = true, optional = true }\n",
+                ),
+            ],
+            &[
+                owned(
+                    Some("nv-stx-kernel-buffers"),
+                    "crates/nv-stx-kernel-buffers/src/lib.rs",
+                    "use nv_stx_buffer_seal::issue;",
+                ),
+                owned(
+                    Some("nv-stx-transport"),
+                    "crates/nv-stx-transport/src/mint.rs",
+                    "use nv_stx_buffer_seal::BufferSeal;",
+                ),
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/src/resources/buffers/mod.rs",
+                    "pub use nv_stx_kernel_buffers::*;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        // DENY
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/Cargo.toml",
+                    "[dependencies]\nnv-stx-buffer-seal = { workspace = true }\nnv-stx-kernel-buffers = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/Cargo.toml",
+                    "[dev-dependencies]\nnv-stx-kernel-buffers = { workspace = true }\n",
+                ),
+                owned(
+                    Some("nv-stx-object-io"),
+                    "crates/nv-stx-object-io/Cargo.toml",
+                    "[dependencies]\nkb = { package = \"nv-stx-kernel-buffers\", path = \"../nv-stx-kernel-buffers\" }\n",
+                ),
+            ],
+            &[
+                owned(
+                    Some("nv-stx-kernel"),
+                    "crates/nv-stx-kernel/src/lib.rs",
+                    "let s = nv_stx_buffer_seal::issue();",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/x.rs",
+                    "use nv_stx_kernel_buffers::HostPool;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        for (path, krate) in [
+            ("crates/nv-stx-kernel/Cargo.toml", "nv-stx-buffer-seal"),
+            ("services/nv-stx-lb/Cargo.toml", "nv-stx-buffer-seal"),
+            ("services/nv-stx-lb/Cargo.toml", "nv-stx-kernel-buffers"),
+            (
+                "services/nv-stx-storage/Cargo.toml",
+                "nv-stx-kernel-buffers",
+            ),
+            (
+                "crates/nv-stx-object-io/Cargo.toml",
+                "nv-stx-kernel-buffers",
+            ),
+        ] {
+            assert!(f.has(&format!("{path} names `{krate}`")), "{path}: {f:?}");
+        }
+        for (path, krate) in [
+            ("crates/nv-stx-kernel/src/lib.rs", "nv-stx-buffer-seal"),
+            ("services/nv-stx-lb/src/x.rs", "nv-stx-kernel-buffers"),
+        ] {
+            assert!(
+                f.has(&format!("{path} calls the `{krate}` API")),
+                "{path}: {f:?}"
+            );
+        }
+        // `extern crate` and `use … as` (nv-stx8's LOW on #664). DENY: an undeclared crate that names the seal crate
+        // without a `::` path, as a `-L` or `--extern` flag would let it. PRESERVE: the same line in a holder, and a
+        // lookalike crate name in lb.
+        let mut f = Findings::default();
+        check_confined(
+            &[],
+            &[
+                owned(
+                    Some("nv-stx-transport"),
+                    "crates/nv-stx-transport/src/lib.rs",
+                    "extern crate nv_stx_buffer_seal as s;",
+                ),
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/y.rs",
+                    "extern crate nv_stx_buffer_seal_x;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        check_confined(
+            &[],
+            &[
+                owned(
+                    Some("nv-stx-lb"),
+                    "services/nv-stx-lb/src/e.rs",
+                    "extern crate nv_stx_buffer_seal as s;",
+                ),
+                owned(
+                    Some("nv-stx-storage"),
+                    "services/nv-stx-storage/src/e.rs",
+                    "extern  crate\n    nv_stx_buffer_seal;",
+                ),
+                owned(
+                    Some("nv-stx-object-io"),
+                    "crates/nv-stx-object-io/src/e.rs",
+                    "use nv_stx_buffer_seal as s;",
+                ),
+            ],
+            confined,
+            &mut f,
+        );
+        for path in [
+            "services/nv-stx-lb/src/e.rs",
+            "services/nv-stx-storage/src/e.rs",
+            "crates/nv-stx-object-io/src/e.rs",
+        ] {
+            assert!(
+                f.has(&format!("{path} calls the `nv-stx-buffer-seal` API")),
+                "{path}: {f:?}"
+            );
+        }
+        // nv-stx's mutant B (HIGH-1 on #664): a root alias key, `seal = { package = "nv-stx-buffer-seal", … }`, and a
+        // provider's `seal = { workspace = true }`. DENY: the alias in the root manifest, and the resolved edges from
+        // the provider (normal) and from nv-stx-lb (dev) to the seal crate and the broker crate. PRESERVE: the
+        // holders' resolved edges.
+        let mut f = Findings::default();
+        check_confined(
+            &[
+                owned(
+                    None,
+                    "Cargo.toml",
+                    "[workspace.dependencies]\nseal = { package = \"nv-stx-buffer-seal\", path = \"crates/nv-stx-buffer-seal\", version = \"=0.1.0\" }\n",
+                ),
+                owned(
+                    Some("nv-stx-fabric-transport"),
+                    "providers/fabric-transport/Cargo.toml",
+                    "[dependencies]\nseal = { workspace = true }\n",
+                ),
+            ],
+            &[],
+            confined,
+            &mut f,
+        );
+        assert!(
+            f.has("Cargo.toml pins `nv-stx-buffer-seal` under another key"),
+            "{f:?}"
+        );
+        let edge = |from: &str, to: &str, kind| (from.to_owned(), to.to_owned(), kind);
+        let mut f = Findings::default();
+        check_confined_edges(
+            &[
+                edge("nv-stx-transport", "nv-stx-buffer-seal", DepKind::Normal),
+                edge(
+                    "nv-stx-kernel-buffers",
+                    "nv-stx-buffer-seal",
+                    DepKind::Normal,
+                ),
+                edge("nv-stx-kernel", "nv-stx-kernel-buffers", DepKind::Normal),
+                edge("nv-stx-kernel", "nv-stx-transport", DepKind::Dev),
+            ],
+            confined,
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        check_confined_edges(
+            &[
+                edge(
+                    "nv-stx-fabric-transport",
+                    "nv-stx-buffer-seal",
+                    DepKind::Normal,
+                ),
+                edge("nv-stx-lb", "nv-stx-buffer-seal", DepKind::Dev),
+                edge("nv-stx-storage", "nv-stx-kernel-buffers", DepKind::Build),
+            ],
+            confined,
+            &mut f,
+        );
+        for (from, to) in [
+            ("nv-stx-fabric-transport", "nv-stx-buffer-seal"),
+            ("nv-stx-lb", "nv-stx-buffer-seal"),
+            ("nv-stx-storage", "nv-stx-kernel-buffers"),
+        ] {
+            assert!(f.has(&format!("{from} depends on `{to}`")), "{from}: {f:?}");
+        }
+    }
+
+    /// INV-WS-29 (SEAM-01 0.69; nv-stx's MED-1 on #664, mutant C): a first-party build script could print
+    /// `cargo:rustc-link-search` to the seal's rlib. DENY: a provider with a build script. PRESERVE: nv-stx-nvidia-sys,
+    /// the one allowed, and a provider without one. The real workspace passes (check-deps).
+    #[test]
+    fn ct_ws_66_only_listed_first_party_packages_have_build_scripts() {
+        let mut f = Findings::default();
+        check_first_party_build_scripts(
+            &[
+                ("nv-stx-nvidia-sys".to_owned(), true),
+                ("nv-stx-fabric-transport".to_owned(), false),
+            ],
+            &mut f,
+        );
+        assert!(f.ok(), "{f:?}");
+        let mut f = Findings::default();
+        check_first_party_build_scripts(&[("nv-stx-fabric-transport".to_owned(), true)], &mut f);
+        assert!(
+            f.has("first-party package nv-stx-fabric-transport has a build script"),
+            "{f:?}"
+        );
+        let ws = Workspace::load(&crate::root()).expect("workspace metadata loads (harness)");
+        let with: Vec<&str> = ws
+            .pkgs
+            .values()
+            .filter(|p| {
+                p.targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "custom-build"))
+            })
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(
+            with,
+            ["nv-stx-nvidia-sys"],
+            "the real workspace's build scripts"
         );
     }
 
