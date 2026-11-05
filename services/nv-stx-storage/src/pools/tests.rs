@@ -739,3 +739,119 @@ async fn an_open_role_whose_host_pool_fails_is_engine_stage_no_worker() {
     assert_eq!(r.statuses, vec![not_open(), no_worker()]);
     assert!(!r.hosted.expect("hosted").is::<GetEngine<NoMeta>>());
 }
+
+// ---- Q5: no stub value reaches disk ---------------------------------------------------------------------------
+
+/// Q5's guard (lane nv-stx's condition, owned by nv-stx; XO ruling (a) on #697, D9 E3's first commit). While
+/// `STUB_PROVIDER_DIGEST_UNTIL_E5` and `STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8` stand, no write may reach an opened
+/// pool. So, outside test files, storage's source names no `EncodedStore` write and no object-io write path, and the
+/// opened store is moved once, into the GET engine, and never cloned. The harness first checks that each needle is
+/// the API its defining crate declares (an independent source), so a rename cannot make the scan vacuous. Comment
+/// lines are skipped, and the needles are split with `concat!` so this file never matches itself.
+#[test]
+fn no_write_path_reaches_an_opened_pool() {
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    // A file's product lines: comment lines dropped, and the file cut at a top-level inline `#[cfg(test)] mod tests {`
+    // (engines.rs), which must be the file's last item: after it, only its own closing brace may sit at column 0, so
+    // the cut can never hide product code.
+    let code_lines = |src: &str| -> Vec<(usize, String)> {
+        let lines: Vec<&str> = src.lines().collect();
+        let cut = lines
+            .windows(2)
+            .position(|w| w[0] == "#[cfg(test)]" && w[1] == concat!("mod tests ", "{"))
+            .unwrap_or(lines.len());
+        for l in lines.iter().skip(cut + 2) {
+            assert!(
+                l.is_empty() || l.starts_with(' ') || *l == "}",
+                "harness: an item after the inline test module: {l}"
+            );
+        }
+        lines
+            .iter()
+            .take(cut)
+            .enumerate()
+            .filter(|(_, l)| !l.trim_start().starts_with("//"))
+            .map(|(i, l)| (i + 1, (*l).to_string()))
+            .collect()
+    };
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ws = crate_dir.join("../..");
+    // (needle, its defining file, the declaration that makes it the real API)
+    let needles = [
+        (
+            concat!(".write", "_records("),
+            "crates/nv-stx-encoded-store/src/store.rs",
+            concat!("fn write", "_records("),
+        ),
+        (
+            concat!("start", "_write_path"),
+            "crates/nv-stx-object-io/src/pipeline/write.rs",
+            concat!("pub fn start", "_write_path"),
+        ),
+        (
+            concat!("Put", "Session"),
+            "crates/nv-stx-object-io/src/pipeline/put.rs",
+            concat!("pub struct Put", "Session"),
+        ),
+        (
+            concat!("spawn", "_batch_stage"),
+            "crates/nv-stx-object-io/src/pipeline/durable.rs",
+            concat!("pub fn spawn", "_batch_stage"),
+        ),
+    ];
+    for (_, file, decl) in needles {
+        let src = std::fs::read_to_string(ws.join(file)).unwrap();
+        assert!(src.contains(decl), "harness: {file} declares {decl}");
+    }
+    let mut files = Vec::new();
+    rs_files(&crate_dir.join("src"), &mut files);
+    let mut scanned = 0;
+    for f in files
+        .iter()
+        .filter(|f| f.file_name().is_some_and(|n| n != "tests.rs"))
+    {
+        scanned += 1;
+        for (n, line) in code_lines(&std::fs::read_to_string(f).unwrap()) {
+            for (needle, _, _) in needles {
+                assert!(
+                    !line.contains(needle),
+                    "{}:{n}: a write path outside tests ({needle}): {line}",
+                    f.display()
+                );
+            }
+        }
+    }
+    assert!(scanned >= 10, "harness: scanned {scanned} source files");
+    // the opened store: moved once, into the GET engine, and never cloned
+    let pools = code_lines(&std::fs::read_to_string(crate_dir.join("src/pools.rs")).unwrap());
+    let moved = pools
+        .iter()
+        .filter(|(_, l)| l.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")))
+        .count();
+    assert_eq!(
+        moved, 1,
+        "harness: the store's one hand-off to the GET engine"
+    );
+    for (n, line) in &pools {
+        for needle in [
+            concat!("store", ".clone()"),
+            concat!("Arc::clone(&", "store"),
+            concat!("Arc::new(", "store)"),
+        ] {
+            assert!(
+                !line.contains(needle)
+                    || line.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")),
+                "src/pools.rs:{n}: the opened store is cloned or shared again: {line}"
+            );
+        }
+    }
+}
