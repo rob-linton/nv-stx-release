@@ -122,32 +122,26 @@ mod tests {
     use nv_stx_types::id::{NamespaceId, RequestId, TenantId};
 
     type Sealed = Result<TypedBuf<Raw, Verified>, (TypedBuf<Raw, Unverified>, VerifyError)>;
+    type MintFn = fn(
+        &BufferSeal,
+        &mut Slot,
+        u32,
+        u64,
+        OwnerScope,
+        u64,
+    ) -> Result<TypedBuf<Raw, Unverified>, MintError>;
+    type SealFn =
+        fn(&BufferSeal, TypedBuf<Raw, Unverified>, &[u8], &RecordFacts, &RecordCheck<'_>) -> Sealed;
+    type WrittenFn = fn(&mut TypedBuf<Raw, Unverified>, &BufferSeal, u64) -> Result<(), MintError>;
 
     /// CT-TR-56 (INV-TR-45, 0.14; SEAM-01 CT-WS-66): the signature pin. Each sealed entry point is coerced to a fn
     /// pointer that takes `&BufferSeal` (first, or right after the receiver), so dropping the seal parameter (mutant
     /// M-seal-param-dropped) fails to compile here, not silently in review.
     #[test]
     fn ct_tr_56_every_sealed_entry_point_takes_a_buffer_seal() {
-        let _mint: fn(
-            &BufferSeal,
-            &mut Slot,
-            u32,
-            u64,
-            OwnerScope,
-            u64,
-        ) -> Result<TypedBuf<Raw, Unverified>, MintError> = mint::<Raw>;
-        let _seal: fn(
-            &BufferSeal,
-            TypedBuf<Raw, Unverified>,
-            &[u8],
-            &RecordFacts,
-            &RecordCheck<'_>,
-        ) -> Sealed = seal_record;
-        let _written: fn(
-            &mut TypedBuf<Raw, Unverified>,
-            &BufferSeal,
-            u64,
-        ) -> Result<(), MintError> = TypedBuf::<Raw, Unverified>::set_written;
+        let _mint: MintFn = mint::<Raw>;
+        let _seal: SealFn = seal_record;
+        let _written: WrittenFn = TypedBuf::<Raw, Unverified>::set_written;
     }
 
     fn scope(ns: u8, owner_gen: u64) -> OwnerScope {
