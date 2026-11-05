@@ -543,12 +543,21 @@ fn run_unit_cmd(cmd: &[String], unit: &str, limit: Duration, watch: &mut dyn FnM
     }
 }
 
-/// The marker's directory, created if absent, with its parent synced so a new directory survives a crash (#703
-/// re-review INFO; `write_atomic` syncs the directory itself after the rename).
+/// The marker's directory, created if absent, with the parent of every directory it created synced so the new path
+/// survives a crash (#703 re-review INFO, round-5 gates; `write_atomic` syncs the directory itself after the rename).
 fn state_dir(env: &Env) -> std::io::Result<()> {
-    if !env.thermal_state.is_dir() {
-        std::fs::create_dir_all(&env.thermal_state)?;
-        if let Some(p) = env.thermal_state.parent() {
+    if env.thermal_state.is_dir() {
+        return Ok(());
+    }
+    // The directories this call creates, deepest first: every ancestor that does not exist yet.
+    let created: Vec<&std::path::Path> = env
+        .thermal_state
+        .ancestors()
+        .take_while(|a| !a.as_os_str().is_empty() && !a.exists())
+        .collect();
+    std::fs::create_dir_all(&env.thermal_state)?;
+    for d in created {
+        if let Some(p) = d.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::File::open(p)?.sync_all()?;
         }
     }
@@ -1526,6 +1535,9 @@ fn run_with(
     // #703 SEC LOW-2: the watch goes on through the SIGTERM grace. A trip there, or a watched sensor going stale,
     // escalates to SIGKILL at once; a trip ends the run `thermal-abort` with its marker, whatever ended the loop.
     let mut grace_trip: Option<ThermalTrip> = None;
+    // A watched sensor stale in the grace escalates to SIGKILL and, like one stale during the unit stops, turns a
+    // `Completed` end into `source-stale` (#703 round-5 gates: one staleness rule for every post-loop phase).
+    let mut post_stale = false;
     result.survivors = stop_group_watched(&mut child, pgid, grace, &mut || {
         let Some(plan) = thermal_plan.as_ref() else {
             return false;
@@ -1539,7 +1551,9 @@ fn run_with(
             grace_trip = Some(trip);
             return true;
         }
-        good_at.values().any(|g| guard::stale(*g, tnow))
+        let stale = good_at.values().any(|g| guard::stale(*g, tnow));
+        post_stale |= stale;
+        stale
     });
     // A trip in the loop or the grace: the end and its marker now, before the IP readings and the unit stops.
     if thermal_stop.is_none()
@@ -1574,7 +1588,6 @@ fn run_with(
     // are still judged while the units stop: a trip there ends the run `thermal-abort` with its marker, written once; a
     // watched sensor going stale there (round-4 gates, SEC MED-1) turns an end that could count into `source-stale`.
     let mut late_trip: Option<ThermalTrip> = None;
-    let mut late_stale = false;
     {
         let mut judge = || {
             if tripped || late_trip.is_some() {
@@ -1589,7 +1602,7 @@ fn run_with(
                 .unwrap_or_default();
             let tnow = now();
             late_trip = guard::thermal_trip(plan, &rd, tnow);
-            late_stale |= good_at.values().any(|g| guard::stale(*g, tnow));
+            post_stale |= good_at.values().any(|g| guard::stale(*g, tnow));
         };
         for u in &def.stop_units {
             let ok = run_unit_cmd(&env.systemctl_stop, u, POST_UNIT_STOP, &mut judge);
@@ -1598,7 +1611,9 @@ fn run_with(
             result.units_stopped.insert(u.clone(), ok);
         }
     }
-    if late_trip.is_none() && late_stale && !matches!(end, EndReason::Aborted { .. }) {
+    // Only an end that could count is turned: an abort, a pull-back or a lost heartbeat never counts already and
+    // keeps its own cause (#703 round-5 gates).
+    if late_trip.is_none() && post_stale && matches!(end, EndReason::Completed { .. }) {
         end = EndReason::Aborted {
             trigger: "source-stale".into(),
             source: "temperatures".into(),
@@ -4134,6 +4149,8 @@ mod tests {
             Some("stopped"),
             "{r:?}"
         );
+        // Stale is no trip: no re-entry hold is written for it (round-5 gates).
+        assert!(!marker(&fx).exists(), "{r:?}");
 
         let fx = Fx::new("d40-stop-cool", 70_000);
         let mut env = fx.env();
@@ -4150,6 +4167,72 @@ mod tests {
             r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
             Some("stopped"),
             "{r:?}"
+        );
+        assert!(!marker(&fx).exists());
+    }
+
+    /// #703 round-5 gates (check-gaps): the post-loop staleness rule turns only a `Completed` end. A run cut at its
+    /// maximum duration (never counted: the runner's guard probe makes it NO DATA) whose stop unit freezes the reader
+    /// for 4 s keeps `MaxDuration`, its own cause, and writes no marker.
+    #[test]
+    fn ct_dep_86_a_stale_sensor_after_an_end_that_never_counts_keeps_its_cause() {
+        let fx = Fx::new("d40-stop-stale-max", 70_000);
+        let mut env = fx.env();
+        let d0 = fx.dir.display();
+        env.systemctl_stop = fx.script(
+            "sysstop-fifo",
+            &format!("rm -f '{d0}/{ASIC0}'; mkfifo '{d0}/{ASIC0}'; sleep 4"),
+        );
+        let mut d = fx.def(&["sleep", "30"], 2);
+        d.stop_units = vec!["nv-stx-fx.service".into()];
+        let r = run_bounded(d, env, Duration::from_secs(40));
+        release_fifo(&fx);
+        assert_eq!(r.end, EndReason::MaxDuration {}, "PRESERVE: {r:?}");
+        assert_eq!(
+            r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
+            Some("stopped"),
+            "{r:?}"
+        );
+        assert!(!marker(&fx).exists(), "{r:?}");
+    }
+
+    /// #703 round-5 gates: one staleness rule for every post-loop phase. DENY: the workload's leader exits 0 at once
+    /// and leaves a TERM-ignoring child that swaps the ASIC input for a FIFO (the reader blocks); the sensor goes stale
+    /// inside the 6 s SIGTERM grace, which escalates to SIGKILL, and the `Completed` end becomes `source-stale` (no
+    /// stop units, so only the grace can see it), with no re-entry hold. PRESERVE: the same child exiting by itself
+    /// after 2 s with the sensor fresh leaves `Completed`.
+    #[test]
+    fn ct_dep_86_a_stale_sensor_during_the_grace_never_counts() {
+        let fx = Fx::new("d40-grace-stale", 70_000);
+        let d0 = fx.dir.display();
+        let w = fx.script(
+            "grace-fifo",
+            &format!(
+                "( trap '' TERM; sleep 0.3; rm -f '{d0}/{ASIC0}'; mkfifo '{d0}/{ASIC0}'; exec sleep 30 ) & exit 0"
+            ),
+        );
+        let wr: Vec<&str> = w.iter().map(String::as_str).collect();
+        let mut d = fx.def(&wr, 20);
+        d.grace_s = 6;
+        let r = run_bounded(d, fx.env(), Duration::from_secs(40));
+        release_fifo(&fx);
+        assert_eq!(r.end, stale_temperatures(), "DENY: {r:?}");
+        assert!(
+            r.duration_s < 10.0,
+            "SIGKILL before the grace ran out: {r:?}"
+        );
+        assert!(!marker(&fx).exists(), "{r:?}");
+
+        let fx = Fx::new("d40-grace-cool", 70_000);
+        let w = fx.script("grace-cool", "( trap '' TERM; exec sleep 2 ) & exit 0");
+        let wr: Vec<&str> = w.iter().map(String::as_str).collect();
+        let mut d = fx.def(&wr, 20);
+        d.grace_s = 6;
+        let r = run_bounded(d, fx.env(), Duration::from_secs(40));
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
         );
         assert!(!marker(&fx).exists());
     }
