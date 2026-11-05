@@ -783,6 +783,9 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
     - Issuer markers need no body rule:
       - `ids::mint` accepts only the package's own marker, written literally;
       - a `type` named after the own marker, or with a pasted name, is refused ("Names that shadow").
+      - Stated limit (0.73; nv-stx5's note on #644): a `use` or `type` keyword that a macro supplies (`$kw` with
+        `k!(use)` or `k!(type)`) is not read by the issuer-marker rename check, so such a rename of a marker is not
+        reported. It buys no draw, because `ids::mint` still accepts only the package's own marker written literally.
   - **Call spellings and names (plan §8.2; /check-your-plan HIGH-1, MED-1 and LOW-3 and /check-security MED-1 on
     543cdfe1).**
     - The constructor patterns read a turbofish on the type (`Ty::<>::ctor`), and a qualified path with parentheses or a
@@ -903,10 +906,11 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
     - **An own name in a macro invocation's arguments** (`k!(P, LbAdapterFixture::for_test(x))` with the body `$p ::
       $($r)*`). The owner-receiver rule never sees the prefix there. The separate macro-argument rule refuses a sealed
       name passed to a non-std macro (/check-your-work advisory on 9bce625a).
-    - **Test regions found by attribute position.** The scans' test regions come from `cfg_test_spans`, which accepts
-      `#[cfg(test)]` in any position. So a `#[cfg(test)]` on a struct field, an enum variant or a match arm makes the
-      next `{` read as test code, and a product function that opens there escapes every name rule. This is older than
-      0.62 (/check-security MED-1 on 9bce625a) and is fixed in a separate PR (SEAM-01 0.73).
+    - **Test regions found by attribute position: fixed in 0.73, apart from its stated limits.** Before 0.73,
+      `cfg_test_spans` accepted `#[cfg(test)]` in any position, so one on a struct field, an enum variant or a match
+      arm made the next `{` read as test code (/check-security MED-1 on 9bce625a). Since 0.73 it counts only on an
+      item. A `fn`-pointer tuple field, a raw-identifier field, variant or arm named with an item keyword, and a const
+      generic parameter still read as items ("Stated limits of 0.73" in the `[mint.dev-only]` row above; OD-WS-24).
     - **N3 and N5**, above.
 
     **The guarantee is the `test-doubles` feature seal:** `[mint.dev-only]` dev-dependency edges, with `xtask dist`
