@@ -901,8 +901,8 @@ fn audit_persisted_bound_both_halves() {
         }),
     };
     assert_eq!(MAX_AUDIT_REF, 128);
-    // PRESERVE: the largest SEAM-18 §3.5 form (117 B), one over the old 64-byte bound, and exactly the bound
-    for len in [117, MAX_SMALL_REF + 1, MAX_AUDIT_REF] {
+    // PRESERVE: the largest SEAM-18 §3.5 form (99 B), one over the old 64-byte bound, and exactly the bound
+    for len in [99, MAX_SMALL_REF + 1, MAX_AUDIT_REF] {
         assert!(
             validate_completed(&done(vec![0xA5; len]), TargetKind::Put, &COMMIT).is_ok(),
             "{len}"

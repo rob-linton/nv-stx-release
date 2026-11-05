@@ -470,25 +470,28 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
 }
 
 /// CT-TEL-60 `AuditRef` PRESERVE (0.15): every reference golden decodes to the reference's fields and re-encodes
-/// byte for byte; the 128-byte one, padded with an undefined field, is accepted and never re-encodes to its bytes.
+/// byte for byte (Q3: only canonical bytes decode, so no golden can be lossy), one golden per stream kind.
 #[test]
 fn ct_tel_60_audit_ref_goldens_decode_and_reencode() {
     let mut n = 0;
+    let mut kinds = std::collections::BTreeSet::new();
     for (name, c) in ref_vectors().iter().filter(|(_, c)| !is_refusal(c)) {
         let r = decode_audit_ref(&c.bytes)
             .unwrap_or_else(|e| panic!("{name}: refused: {}", e.reason()));
         assert_eq!(Flat::audit_ref(&r), c.expect[1..], "{name}: decoded fields");
+        assert_eq!(c.expect[0], "reencode=identical", "{name}");
         let again = encode_audit_ref(&r);
-        match c.expect[0].as_str() {
-            "reencode=identical" => assert_eq!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}"),
-            "reencode=lossy" => {
-                assert_ne!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}")
-            }
-            other => panic!("{name}: {other}"),
-        }
+        assert_eq!(again.as_deref(), Ok(c.bytes.as_slice()), "{name}");
+        kinds.insert(r.stream.as_ref().map(|s| s.stream_kind));
         n += 1;
     }
-    assert!(n >= 7, "{n} AuditRef goldens");
+    assert!(n >= 8, "{n} AuditRef goldens");
+    // T1, T2, S1, J1, K1, V1 and C1 (proto codes 1-7), each with its own partition and position (§3.5)
+    assert_eq!(
+        kinds,
+        (1..=7).map(Some).collect(),
+        "stream kinds of the goldens"
+    );
 }
 
 /// CT-TEL-60 `AuditRef` DENY (0.15): every reference refusal is refused with the reference's reason, and its paired
@@ -512,22 +515,30 @@ fn ct_tel_60_audit_ref_refusals_refused_with_paired_golden() {
         );
         n += 1;
     }
-    assert!(n >= 25, "{n} AuditRef refusals");
+    assert!(n >= 48, "{n} AuditRef refusals");
 }
 
 /// The bound both ways, from the contract's numbers (SEAM-18 §3.5; SEAM-08 §3.28 `AuditEvidence.persisted`): the
-/// reference's largest real form is 117 bytes, a 128-byte reference is a golden, a 129-byte one is `RefTooLarge`.
+/// reference's largest real form is 99 bytes and fits; 128 bytes padded with an unknown field are within the bound but
+/// not canonical (`Malformed`, Q3); 129 bytes are `RefTooLarge`, refused before parsing.
 #[test]
 fn ct_tel_60_audit_ref_vectors_hold_the_bound() {
     let v = ref_vectors();
-    assert_eq!(v["ref-spool-largest"].bytes.len(), 117);
-    assert!(
-        v.values()
-            .any(|c| !is_refusal(c) && c.bytes.len() == 128 && decode_audit_ref(&c.bytes).is_ok())
+    assert_eq!(v["ref-spool-largest"].bytes.len(), 99);
+    assert!(decode_audit_ref(&v["ref-spool-largest"].bytes).is_ok());
+    let at = &v["refuse-ref-at-bound-unknown-field"];
+    assert_eq!(at.bytes.len(), 128);
+    assert_eq!(at.expect[0], "reject=Malformed");
+    assert_eq!(
+        decode_audit_ref(&at.bytes).map_err(|e| e.reason()),
+        Err("Malformed".to_owned())
     );
-    assert!(
-        v.values()
-            .any(|c| c.bytes.len() == 129 && c.expect[0] == "reject=RefTooLarge")
+    let over = &v["refuse-ref-129-bytes"];
+    assert_eq!(over.bytes.len(), 129);
+    assert_eq!(over.expect[0], "reject=RefTooLarge");
+    assert_eq!(
+        decode_audit_ref(&over.bytes).map_err(|e| e.reason()),
+        Err("RefTooLarge".to_owned())
     );
 }
 

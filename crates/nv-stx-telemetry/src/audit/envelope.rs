@@ -776,8 +776,9 @@ pub fn encode_audit_ref(r: &proto::AuditRef) -> Result<Vec<u8>, AuditCodecError>
 /// Decodes and checks an `AuditRef` (§3.5, 0.15).
 ///
 /// # Errors
-/// `RefTooLarge`; `Malformed` for bytes that are not this message, a repeated field or a second position; then the
-/// first value outside the contract.
+/// `RefTooLarge`; `Malformed` for bytes that are not this message, a repeated field, a second position, or bytes that
+/// are not the canonical encoding of what they decode to (an unknown field, a default written out, fields out of
+/// order); then the first value outside the contract.
 pub fn decode_audit_ref(bytes: &[u8]) -> Result<proto::AuditRef, AuditCodecError> {
     if bytes.len() > MAX_AUDIT_REF_BYTES {
         return Err(AuditCodecError::RefTooLarge { len: bytes.len() });
@@ -800,6 +801,10 @@ pub fn decode_audit_ref(bytes: &[u8]) -> Result<proto::AuditRef, AuditCodecError
         }
     }
     let r = proto::AuditRef::decode(bytes).map_err(|_| AuditCodecError::Malformed)?;
+    // the bytes are canonical: SEAM-05 and SEAM-08 store and compare them, so one reference has one encoding
+    if r.encode_to_vec() != bytes {
+        return Err(AuditCodecError::Malformed);
+    }
     validate_ref(&r)?;
     Ok(r)
 }
@@ -818,9 +823,43 @@ fn validate_ref(r: &proto::AuditRef) -> Result<(), AuditCodecError> {
         ),
         "stream.stream_kind",
     )?;
-    ensure(stream.partition.len() <= 16, "stream.partition")?;
+    let kind =
+        proto::StreamKind::try_from(stream.stream_kind).map_err(|_| AuditCodecError::Malformed)?;
+    // each stream kind fixes its partition (§3.5 `AuditRef`): T1 and T2 a 2-byte big-endian u16, the others none
+    let partitioned = matches!(kind, proto::StreamKind::T1 | proto::StreamKind::T2);
+    ensure(
+        stream.partition.len() == if partitioned { 2 } else { 0 },
+        "stream.partition",
+    )?;
     ensure(id16(&r.event_id), "event_id")?;
+    position_ok(r.position.as_ref())?;
+    // and its position: T1 outbox, T2 head, S1 spool, J1 journal, K1/V1/C1 external with the matching store
+    let store = |s: proto::ExternalStore| matches!(r.position.as_ref(), Some(Position::External(e)) if e.store == s as i32);
+    let matched = match kind {
+        proto::StreamKind::T1 => matches!(r.position, Some(Position::Outbox(_))),
+        proto::StreamKind::T2 => matches!(r.position, Some(Position::Head(_))),
+        proto::StreamKind::S1 => matches!(r.position, Some(Position::Spool(_))),
+        proto::StreamKind::J1 => matches!(r.position, Some(Position::Journal(_))),
+        proto::StreamKind::K1 => store(proto::ExternalStore::Kms),
+        proto::StreamKind::V1 => store(proto::ExternalStore::Verifier),
+        proto::StreamKind::C1 => store(proto::ExternalStore::Console),
+        proto::StreamKind::Unspecified => false,
+    };
+    ensure(matched, "position")?;
+    // a T1 partition is the outbox partition, written twice: the two copies agree
     match r.position.as_ref() {
+        Some(Position::Outbox(o)) => ensure(
+            stream.partition == u16::try_from(o.partition).unwrap_or(0).to_be_bytes(),
+            "stream.partition",
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// The member rules of the one `AuditRef` position.
+fn position_ok(p: Option<&proto::audit_ref::Position>) -> Result<(), AuditCodecError> {
+    use proto::audit_ref::Position;
+    match p {
         Some(Position::Outbox(o)) => ensure(o.partition <= 0xFFFF, "position.partition"),
         Some(Position::Head(h)) => ensure(h.seq >= 1, "position.seq"),
         Some(Position::Spool(s)) => ensure(
@@ -857,6 +896,17 @@ fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         node_scope(ev.stream.as_ref().and_then(|s| s.scope.as_ref())),
         "stream.scope",
     )?;
+    // the node spool S1, sequenced per (node, boot), with no partition: a 16-byte value could carry a namespace
+    ensure(
+        ev.stream
+            .as_ref()
+            .is_some_and(|s| s.stream_kind == proto::StreamKind::S1 as i32),
+        "stream.stream_kind",
+    )?;
+    ensure(
+        ev.stream.as_ref().is_some_and(|s| s.partition.is_empty()),
+        "stream.partition",
+    )?;
     let target = ev.target.as_ref();
     ensure(
         node_scope(target.and_then(|t| t.scope.as_ref())),
@@ -892,9 +942,16 @@ fn kind_rules(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         Some(Details::RpcRequestRejected(r)) => r,
         _ => return Err(AuditCodecError::Missing("details")),
     };
+    // the record's RequestId is the first one it counts (a summary record's too, §3.7 "Rejection folding")
+    ensure(ev.request_id == rejected.first_request_id, "request_id")?;
     let forged = rejected.reason == proto::RpcRejectReason::ForgedPeer as i32;
     let actor_ok = match ev.actor.as_ref().and_then(|a| a.actor.as_ref()) {
-        Some(ActorForm::System(_)) => !forged && rejected.peer_verified,
+        // the peer's role as HELLO admission verified it: nvrpc/1 has the roles Lb and Storage only
+        Some(ActorForm::System(s)) => {
+            !forged
+                && rejected.peer_verified
+                && matches!(s.service.as_str(), "nv-stx-lb" | "nv-stx-storage")
+        }
         Some(ActorForm::LocalPeer(_)) => forged && !rejected.peer_verified,
         _ => false,
     };
@@ -1294,7 +1351,7 @@ mod tests {
         assert!(seen > 20, "walked only {seen} levels");
     }
 
-    /// The largest `AuditRef` form of §3.5 (0.15): a namespace stream with a 16-byte partition and a spool position.
+    /// The largest `AuditRef` form of §3.5 (0.15): a namespace S1 stream (which has no partition) and a spool position.
     fn largest_ref() -> proto::AuditRef {
         proto::AuditRef {
             stream: Some(proto::AuditStreamRef {
@@ -1305,7 +1362,7 @@ mod tests {
                     namespace_id: vec![0x6e; 16],
                 }),
                 stream_kind: proto::StreamKind::S1 as i32,
-                partition: vec![0xFF; 16],
+                partition: vec![],
             }),
             event_id: vec![0xA0; 16],
             position: Some(proto::audit_ref::Position::Spool(proto::SpoolPosition {
@@ -1317,7 +1374,8 @@ mod tests {
     }
 
     /// The `AuditRef` bound (SEAM-18 0.15 §3.5): the largest real form fits the 128-byte bound and round-trips; a
-    /// reference one byte over the bound is refused before it is parsed (SEAM-08 0.13 `AuditEvidence.persisted`).
+    /// reference one byte over the bound is refused before it is parsed (SEAM-08 0.13 `AuditEvidence.persisted`), and
+    /// one padded to exactly the bound with an unknown field is not canonical, so it is `Malformed`.
     #[test]
     fn audit_ref_bound_both_halves() {
         // the contract's number, written out (SEAM-18 §3.5; SEAM-08 §3.28), never read from the constant under test
@@ -1326,9 +1384,9 @@ mod tests {
         let r = largest_ref();
         let bytes = encode_audit_ref(&r).unwrap();
         assert!(bytes.len() <= BOUND, "{}", bytes.len());
-        // hand-counted (SEAM-18 §3.5): stream 2 + (2 + 38 scope + 2 kind + 18 partition) = 62, event_id 18,
+        // hand-counted (SEAM-18 §3.5): stream 2 + (2 + 38 scope + 2 kind, no partition) = 44, event_id 18,
         // spool 2 + (18 node + 6 boot u32::MAX + 11 seq u64::MAX) = 37
-        assert_eq!(bytes.len(), 117, "the largest form is 117 bytes");
+        assert_eq!(bytes.len(), 99, "the largest form is 99 bytes");
         assert_eq!(decode_audit_ref(&bytes).unwrap(), r);
         let mut over = bytes.clone();
         over.resize(BOUND + 1, 0);
@@ -1337,11 +1395,151 @@ mod tests {
             Err("RefTooLarge".to_owned())
         );
         let mut at = bytes;
-        // pad with an undefined length-delimited field (99) up to exactly the bound: accepted
+        // pad with an undefined length-delimited field (99) up to exactly the bound: within it, but not canonical
         let pad = BOUND - at.len() - 3;
         at.extend_from_slice(&[0x9A, 0x06, u8::try_from(pad).unwrap()]);
         at.resize(BOUND, 0x41);
-        assert!(decode_audit_ref(&at).is_ok());
+        assert_eq!(at.len(), BOUND);
+        assert_eq!(
+            decode_audit_ref(&at).map_err(|e| e.reason()),
+            Err("Malformed".to_owned())
+        );
+    }
+
+    /// Q3 (SEAM-18 0.15 §3.5): only canonical bytes decode. DENY: an unknown field, a default written out, fields out
+    /// of number order; PRESERVE: the same reference in its canonical encoding.
+    #[test]
+    fn audit_ref_canonical_both_halves() {
+        let canonical = encode_audit_ref(&largest_ref()).unwrap();
+        assert!(decode_audit_ref(&canonical).is_ok());
+        let malformed = |b: &[u8]| decode_audit_ref(b).map_err(|e| e.reason());
+        let mut unknown = canonical.clone();
+        unknown.extend_from_slice(&[0x40, 0x01]); // field 8, varint 1
+        assert_eq!(malformed(&unknown), Err("Malformed".into()));
+        // an external position with index 0 written out (`index` is implicit-presence)
+        let ext = proto::AuditRef {
+            stream: Some(proto::AuditStreamRef {
+                scope: Some(TelemetryScope {
+                    kind: proto::ScopeKind::System as i32,
+                    ..TelemetryScope::default()
+                }),
+                stream_kind: proto::StreamKind::K1 as i32,
+                partition: vec![],
+            }),
+            event_id: vec![0xA6; 16],
+            position: Some(proto::audit_ref::Position::External(
+                proto::ExternalPosition { store: 1, index: 0 },
+            )),
+        };
+        let ext_bytes = encode_audit_ref(&ext).unwrap();
+        assert!(decode_audit_ref(&ext_bytes).is_ok());
+        let mut explicit = ext_bytes.clone();
+        // the last field is `external {store: 1}` (3a 02 08 01): make it `external {store: 1, index: 0}`
+        let n = explicit.len();
+        explicit.truncate(n - 4);
+        explicit.extend_from_slice(&[0x3A, 0x04, 0x08, 0x01, 0x10, 0x00]);
+        assert_eq!(malformed(&explicit), Err("Malformed".into()));
+        // event_id (18 bytes after the stream field) moved before the stream
+        let st = 2 + usize::from(canonical[1]);
+        let mut swapped = canonical[st..st + 18].to_vec();
+        swapped.extend_from_slice(&canonical[..st]);
+        swapped.extend_from_slice(&canonical[st + 18..]);
+        assert_eq!(swapped.len(), canonical.len());
+        assert_eq!(malformed(&swapped), Err("Malformed".into()));
+    }
+
+    /// MED-2 (SEAM-18 0.15 §3.5): each stream kind fixes its partition and its position. PRESERVE: one valid reference
+    /// per kind; DENY: each with the partition or the position of another kind.
+    #[test]
+    fn audit_ref_kind_fixes_partition_and_position() {
+        use proto::StreamKind as K;
+        use proto::audit_ref::Position as P;
+        let node = vec![0x6e; 16];
+        let ext = |store: proto::ExternalStore| {
+            P::External(proto::ExternalPosition {
+                store: store as i32,
+                index: 3,
+            })
+        };
+        let cases: [(K, Vec<u8>, P); 7] = [
+            (
+                K::T1,
+                vec![0x00, 0x07],
+                P::Outbox(proto::OutboxPosition {
+                    partition: 7,
+                    commit_order: 1,
+                }),
+            ),
+            (
+                K::T2,
+                vec![0x00, 0x03],
+                P::Head(proto::HeadPosition { seq: 1 }),
+            ),
+            (
+                K::S1,
+                vec![],
+                P::Spool(proto::SpoolPosition {
+                    node_id: node.clone(),
+                    boot: 1,
+                    seq: 1,
+                }),
+            ),
+            (
+                K::J1,
+                vec![],
+                P::Journal(proto::JournalPosition {
+                    node_id: node.clone(),
+                    seq: 1,
+                }),
+            ),
+            (K::K1, vec![], ext(proto::ExternalStore::Kms)),
+            (K::V1, vec![], ext(proto::ExternalStore::Verifier)),
+            (K::C1, vec![], ext(proto::ExternalStore::Console)),
+        ];
+        let make = |k: K, partition: Vec<u8>, p: P| proto::AuditRef {
+            stream: Some(proto::AuditStreamRef {
+                scope: Some(TelemetryScope {
+                    kind: proto::ScopeKind::Node as i32,
+                    node_id: node.clone(),
+                    ..TelemetryScope::default()
+                }),
+                stream_kind: k as i32,
+                partition,
+            }),
+            event_id: vec![0xA0; 16],
+            position: Some(p),
+        };
+        let reason = |r: &proto::AuditRef| encode_audit_ref(r).map_err(|e| e.reason());
+        for (i, (k, part, pos)) in cases.iter().enumerate() {
+            let ok = make(*k, part.clone(), pos.clone());
+            assert!(reason(&ok).is_ok(), "{k:?}: {:?}", reason(&ok));
+            let bytes = encode_audit_ref(&ok).unwrap();
+            assert_eq!(decode_audit_ref(&bytes).unwrap(), ok, "{k:?}");
+            // another kind's position (the next one round the table) is refused
+            let (_, _, other) = &cases[(i + 1) % cases.len()];
+            assert_eq!(
+                reason(&make(*k, part.clone(), other.clone())),
+                Err("Invalid(position)".into()),
+                "{k:?} with {other:?}"
+            );
+            // a partition of the wrong shape: T1/T2 need two bytes, the others none
+            let wrong = if part.is_empty() {
+                vec![0x00, 0x07]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                reason(&make(*k, wrong, pos.clone())),
+                Err("Invalid(stream.partition)".into()),
+                "{k:?}"
+            );
+        }
+        // a T1 partition that is not the outbox partition
+        let (k, _, pos) = &cases[0];
+        assert_eq!(
+            reason(&make(*k, vec![0x00, 0x08], pos.clone())),
+            Err("Invalid(stream.partition)".into())
+        );
     }
 
     /// The `AuditRef` refusals (SEAM-18 0.15 §3.5): each one paired with the valid reference it differs from.
@@ -1397,12 +1595,8 @@ mod tests {
             decode_audit_ref(&two).map_err(|e| e.reason()),
             Err("Malformed".into())
         );
-        // a smaller reference, so the repeated field stays inside the size bound and the walk is what refuses it
-        let mut small = ok;
-        if let Some(s) = small.stream.as_mut() {
-            s.partition.clear();
-        }
-        let mut repeated = encode_audit_ref(&small).unwrap();
+        // the repeated field stays inside the size bound (99 + 18), so the walk is what refuses it
+        let mut repeated = encode_audit_ref(&ok).unwrap();
         assert!(decode_audit_ref(&repeated).is_ok());
         repeated.push(0x12);
         repeated.push(16);
