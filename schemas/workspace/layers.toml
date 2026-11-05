@@ -204,6 +204,9 @@ bins     = ["nv-stx-agent", "nv-stx-helper", "nv-stxctl"]
 # The forbidden-edge table of SEAM-01 §3.3 in machine form. `to` entries are package names (first-party or
 # third-party); a trailing `*` matches a prefix. `transitive = true` checks the first-party normal-dependency closure
 # and the direct third-party dependencies of every crate in it (cargo-deny `wrappers` cover the full third-party graph).
+# `resolved = true` (with `transitive = true`) judges the row on the graph `xtask dist` builds instead: each `from`
+# package resolved per `dist::build_matrix` build with dist's `cargo tree` arguments (SEAM-01 §3.6, 0.21), where an
+# optional edge counts only when enabled and `to` matches every crate of the graph; dist's graph gate applies it too.
 [[forbidden]]
 rule = "INV-WS-08"
 from = ["nv-stx-kernel", "nv-stx-kernel-buffers"]   # 0.69: the broker crate is bound by every kernel rule
@@ -221,7 +224,17 @@ to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-s
 transitive = true
 
 [[forbidden]]
-rule = "INV-WS-61"         # 0.48 (nv-stx ruling, 3 November 2026): the NVJ1 codec and the updater step journal stay in
+rule = "INV-WS-09"         # SCC T6b (XO ruling Q4, 6 November 2026): the core-only artifacts (nv-stx-agent and
+                           # nv-stx-helper, both bins of the agent package, and nv-stxctl) never reach nv-stx-transport;
+                           # the SCC socket is nv-stx-net's. Resolved on the built graph: the manifest closure reaches
+                           # it through the kernel's optional `buffers` feature, which no core-only build enables
+from = ["nv-stx-agent", "nv-stxctl"]
+to = ["nv-stx-transport"]
+transitive = true
+resolved = true
+
+[[forbidden]]
+rule = "INV-WS-61"        # 0.48 (nv-stx ruling, 3 November 2026): the NVJ1 codec and the updater step journal stay in
                            # the two artifacts that write NVJ1 files, nv-stx-agent and nv-stx-helper ([artifacts]). A
                            # provider is not an [artifacts] row, so the allowlists alone do not hold it; `@L5` names
                            # every provider, the CP ones and nv-stx-authn-reference and nv-stx-fabric-transport alike

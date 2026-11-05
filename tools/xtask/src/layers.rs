@@ -21,6 +21,12 @@ pub struct Forbidden {
     /// Check the first-party closure (and the direct third-party deps of every crate in it).
     #[serde(default)]
     pub transitive: bool,
+    /// Judge the row on the graph `xtask dist` builds for each `from` package (every `dist::build_matrix` build,
+    /// resolved by `cargo tree` with dist's arguments), never on the manifest closure: an optional edge counts only
+    /// when the build's features enable it, and `to` matches every crate of that graph (SEAM-01 §3.6, 0.21). Needs
+    /// `transitive = true`; every `from` package needs a build dist accepts (fail closed).
+    #[serde(default)]
+    pub resolved: bool,
     /// Packages exempt from this rule.
     #[serde(default)]
     pub except: Vec<String>,
@@ -1487,7 +1493,9 @@ pub fn check_allowlist_cycles(layers: &Layers) -> Findings {
 
 fn check_forbidden(ws: &Workspace, layers: &Layers) -> Findings {
     let mut f = Findings::default();
-    for rule in &layers.forbidden {
+    // a `resolved` row is judged on the built graphs only ([`check_forbidden_resolved`]): its manifest closure reaches
+    // optional edges no build enables (the kernel's `buffers` → nv-stx-kernel-buffers → nv-stx-transport)
+    for rule in layers.forbidden.iter().filter(|r| !r.resolved) {
         let froms: BTreeSet<String> = rule.from.iter().flat_map(|s| layers.members(s)).collect();
         for from in froms.iter().filter(|x| !rule.except.contains(x)) {
             let Some(p) = ws.pkgs.get(from) else { continue };
@@ -1517,6 +1525,154 @@ fn check_forbidden(ws: &Workspace, layers: &Layers) -> Findings {
         }
     }
     f
+}
+
+/// The `[[forbidden]]` rows with `resolved = true`, judged on the graphs `xtask dist` builds. Each `from` package
+/// (after `except`) is resolved once per build in `dist::build_matrix` (the resolver `check-unsafe` uses, SEAM-01 0.21)
+/// and every resolved row is applied to that graph by [`audit_forbidden_built`]. Fail closed: a resolved row without
+/// `transitive`, a `from` package missing from the workspace or with no build dist accepts, a resolution error and a
+/// graph that lacks the package itself are findings, never a pass.
+pub fn check_forbidden_resolved(
+    ws: &Workspace,
+    layers: &Layers,
+    resolve: &mut crate::unsafe_check::Resolver<'_>,
+) -> Findings {
+    let mut f = Findings::default();
+    let mut pkgs = BTreeSet::new();
+    for rule in layers.forbidden.iter().filter(|r| r.resolved) {
+        if !rule.transitive {
+            f.err(format!(
+                "{}: a resolved [[forbidden]] row is judged on the whole built graph; set transitive = true",
+                rule.rule
+            ));
+        }
+        for from in rule.from.iter().flat_map(|s| layers.members(s)) {
+            if !rule.except.contains(&from) {
+                pkgs.insert(from);
+            }
+        }
+    }
+    for pkg in &pkgs {
+        let Some(p) = ws.pkgs.get(pkg) else {
+            f.err(format!(
+                "INV-WS-09: resolved [[forbidden]] row names {pkg}, which is not a workspace package"
+            ));
+            continue;
+        };
+        let matrix = crate::dist::build_matrix(p);
+        if matrix.is_empty() {
+            f.err(format!(
+                "INV-WS-09: {pkg} has no build dist accepts, so its resolved [[forbidden]] rows cannot be checked"
+            ));
+        }
+        for b in &matrix {
+            let build = format!(
+                "{} {} {}",
+                b.class,
+                b.target,
+                b.deployment_profile.as_deref().unwrap_or("default")
+            );
+            match resolve(pkg, b) {
+                Err(e) => f.err(format!(
+                    "INV-WS-09: could not resolve {pkg} ({build}) for its resolved [[forbidden]] rows: {e:#}"
+                )),
+                Ok(nodes) if !nodes.iter().any(|n| n.name == *pkg) => f.err(format!(
+                    "INV-WS-09: the resolved graph of {pkg} ({build}) lacks the package itself"
+                )),
+                Ok(nodes) => {
+                    audit_forbidden_built(pkg, &nodes, ws, layers, &format!(" ({build})"), &mut f)
+                }
+            }
+        }
+    }
+    f
+}
+
+/// Applies every `resolved = true` `[[forbidden]]` row whose `from` names `pkg` to `nodes`, a graph of `pkg` as `xtask
+/// dist` builds it: a crate of that graph matching `to` is refused, with the first-party path that links it. dist's
+/// graph gate calls this on the graph it builds, and [`check_forbidden_resolved`] on every build of the matrix. `ctx`
+/// names the build (empty for dist's own graph).
+pub fn audit_forbidden_built(
+    pkg: &str,
+    nodes: &[nv_stx_build::graph::Node],
+    ws: &Workspace,
+    layers: &Layers,
+    ctx: &str,
+    f: &mut Findings,
+) {
+    for rule in layers.forbidden.iter().filter(|r| r.resolved) {
+        let applies = rule
+            .from
+            .iter()
+            .flat_map(|s| layers.members(s))
+            .any(|x| x == pkg)
+            && !rule.except.iter().any(|x| x == pkg);
+        if !applies {
+            continue;
+        }
+        for n in nodes {
+            // SEAM-01 INV-WS-09: the core-only artifacts (nv-stx-agent and nv-stx-helper, the two bins of the agent
+            // package, and nv-stxctl) are judged on the graph they are built with, so a resolved row such as "never
+            // nv-stx-transport" (XO ruling Q4, 6 November 2026) holds for every build dist accepts
+            if n.name != pkg && rule.to.iter().any(|t| glob_match(t, &n.name)) {
+                let path = built_path(ws, nodes, pkg, &n.name).map_or_else(
+                    || {
+                        "no path through enabled first-party edges; the resolved graph holds it"
+                            .to_owned()
+                    },
+                    |p| p.join(" -> "),
+                );
+                f.err(format!(
+                    "{}: {pkg} must never reach {} on the graph it is built with{ctx}: {path}",
+                    rule.rule, n.name
+                ));
+            }
+        }
+    }
+}
+
+/// A shortest dependency path `from` → `to` inside a resolved graph, over the manifest edges of its first-party
+/// crates: a normal edge whose target is in the graph and, when optional, that one of the source's resolved features
+/// enables (`dep:x`, the implicit feature `x`, or `x/f`). `None` when no such path exists.
+fn built_path(
+    ws: &Workspace,
+    nodes: &[nv_stx_build::graph::Node],
+    from: &str,
+    to: &str,
+) -> Option<Vec<String>> {
+    let in_graph: BTreeMap<&str, &nv_stx_build::graph::Node> =
+        nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+    let mut prev: BTreeMap<String, String> = BTreeMap::new();
+    let mut queue = std::collections::VecDeque::from([from.to_owned()]);
+    let mut seen = BTreeSet::from([from.to_owned()]);
+    while let Some(cur) = queue.pop_front() {
+        if cur == to {
+            let mut path = vec![cur];
+            while let Some(p) = prev.get(path.last()?) {
+                path.push(p.clone());
+            }
+            path.reverse();
+            return Some(path);
+        }
+        let (Some(p), Some(node)) = (ws.pkgs.get(&cur), in_graph.get(cur.as_str())) else {
+            continue;
+        };
+        for d in p.deps.iter().filter(|d| d.kind == DepKind::Normal) {
+            let enabled = !d.optional
+                || node.features.iter().any(|feat| {
+                    feature_closure(p, feat).iter().any(|e| {
+                        *e == d.name
+                            || e.strip_prefix("dep:") == Some(d.name.as_str())
+                            || e.split_once('/').is_some_and(|(x, _)| x == d.name)
+                    })
+                });
+            if enabled && in_graph.contains_key(d.name.as_str()) && seen.insert(d.name.clone()) {
+                prev.insert(d.name.clone(), cur.clone());
+                queue.push_back(d.name.clone());
+            }
+        }
+    }
+    None
 }
 
 fn feature_edges(p: &Pkg) -> Vec<(String, String)> {
@@ -6311,7 +6467,14 @@ pub fn run(root: &Path) -> Result<bool> {
     if layers.layers.is_empty() {
         bail!("layers.toml has no [layers]");
     }
-    Ok(check(&ws, &layers).report("check-layers"))
+    let mut f = check(&ws, &layers);
+    // SEAM-01 INV-WS-09: the resolved [[forbidden]] rows, on every graph dist builds (one cargo tree per build)
+    f.extend(check_forbidden_resolved(
+        &ws,
+        &layers,
+        &mut crate::unsafe_check::cargo_tree_resolver(root),
+    ));
+    Ok(f.report("check-layers"))
 }
 
 #[cfg(test)]
@@ -13340,5 +13503,255 @@ mod tests {
                 assert_eq!(f, Vec::<String>::new());
             }
         }
+    }
+
+    fn graph_node(name: &str, feats: &[&str]) -> nv_stx_build::graph::Node {
+        nv_stx_build::graph::Node {
+            name: name.into(),
+            version: "0.1.0".into(),
+            features: feats.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn real_ws() -> Workspace {
+        Workspace::load(&crate::root()).expect("workspace loads (harness)")
+    }
+
+    const TRANSPORT_ROW: &str =
+        "INV-WS-09: nv-stx-agent must never reach nv-stx-transport on the graph it is built with (";
+
+    /// CT-WS-07 (SCC T6b, XO ruling Q4 of 6 November 2026; SEAM-01 INV-WS-09) on synthetic resolved graphs over the
+    /// real workspace metadata: the core-only artifacts (the agent package, whose bins are nv-stx-agent and
+    /// nv-stx-helper, and nv-stxctl) never reach nv-stx-transport. Why the row is `resolved`: the manifest closure
+    /// reaches transport through the kernel's optional `buffers`, so the static evaluator must not judge it. DENY:
+    /// a runtime → transport edge, and an agent build whose kernel resolves `buffers`, are refused with the path.
+    /// PRESERVE: a graph without transport passes on every build of both packages, and nv-stx-storage keeps its
+    /// transport edge. Fail closed: a resolution error, an empty graph and a non-transitive resolved row are findings.
+    #[test]
+    fn ct_ws_07_core_only_never_reaches_transport_on_the_built_graph() {
+        let w = real_ws();
+        let l = layers();
+        let row = l
+            .forbidden
+            .iter()
+            .find(|r| r.resolved && r.to == ["nv-stx-transport"])
+            .expect("the resolved transport row in layers.toml");
+        assert_eq!(row.rule, "INV-WS-09");
+        assert!(row.transitive && row.except.is_empty());
+        for p in ["nv-stx-agent", "nv-stxctl"] {
+            assert!(row.from.iter().any(|x| x == p), "{:?}", row.from);
+        }
+        // why: the manifest closure would be a false positive, and the static evaluator leaves the row alone
+        assert!(w.fp_closure("nv-stx-agent").contains("nv-stx-transport"));
+        assert!(
+            !check_forbidden(&w, &l).has("never depend on nv-stx-transport"),
+            "{:?}",
+            check_forbidden(&w, &l)
+        );
+
+        // DENY 1: nv-stx-runtime, which the agent links, gains a normal edge to nv-stx-transport
+        let mut mutant = w.clone();
+        mutant
+            .pkgs
+            .get_mut("nv-stx-runtime")
+            .expect("nv-stx-runtime")
+            .deps
+            .push(crate::workspace::Dep {
+                name: "nv-stx-transport".into(),
+                kind: DepKind::Normal,
+                optional: false,
+                features: vec![],
+                first_party: true,
+                vendored: false,
+            });
+        let mut via_runtime = |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<_>> {
+            Ok(if pkg == "nv-stx-agent" {
+                vec![
+                    graph_node(pkg, &[]),
+                    graph_node("nv-stx-runtime", &[]),
+                    graph_node("nv-stx-kernel", &["default"]),
+                    graph_node("nv-stx-transport", &[]),
+                ]
+            } else {
+                vec![graph_node(pkg, &[]), graph_node("nv-stx-mgmt-api", &[])]
+            })
+        };
+        let f = check_forbidden_resolved(&mutant, &l, &mut via_runtime);
+        assert!(f.has(TRANSPORT_ROW), "{f:?}");
+        assert!(
+            f.has("nv-stx-agent -> nv-stx-runtime -> nv-stx-transport"),
+            "{f:?}"
+        );
+        assert!(!f.has("nv-stxctl must never"), "{f:?}");
+
+        // DENY 2: the agent enables nv-stx-kernel/buffers. The built graph is refused through the optional edge the
+        // feature enables, and the manifest half ([kernel-features], check_feature_grants) refuses it independently
+        let mut buffers = |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<_>> {
+            Ok(vec![
+                graph_node(pkg, &[]),
+                graph_node("nv-stx-kernel", &["buffers", "default"]),
+                graph_node("nv-stx-kernel-buffers", &[]),
+                graph_node("nv-stx-transport", &[]),
+            ])
+        };
+        let f = check_forbidden_resolved(&w, &l, &mut buffers);
+        assert!(
+            f.has("nv-stx-agent -> nv-stx-kernel -> nv-stx-kernel-buffers -> nv-stx-transport"),
+            "{f:?}"
+        );
+        assert!(
+            f.has("nv-stxctl must never reach nv-stx-transport"),
+            "{f:?}"
+        );
+        let mut enables = w.clone();
+        enables
+            .pkgs
+            .get_mut("nv-stx-agent")
+            .expect("nv-stx-agent")
+            .deps
+            .iter_mut()
+            .find(|d| d.name == "nv-stx-kernel" && d.kind == DepKind::Normal)
+            .expect("the agent's kernel edge")
+            .features
+            .push("buffers".into());
+        assert!(
+            check_feature_grants(&enables, &l)
+                .has("INV-WS-09: nv-stx-agent enables kernel feature buffers"),
+            "{:?}",
+            check_feature_grants(&enables, &l)
+        );
+        // an optional edge the resolved features do not enable is never a path; the crate is still refused
+        let mut stray = |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<_>> {
+            Ok(vec![
+                graph_node(pkg, &[]),
+                graph_node("nv-stx-kernel", &["default"]),
+                graph_node("nv-stx-kernel-buffers", &[]),
+                graph_node("nv-stx-transport", &[]),
+            ])
+        };
+        let f = check_forbidden_resolved(&w, &l, &mut stray);
+        assert!(
+            f.has("nv-stx-transport on the graph it is built with")
+                && f.has("no path through enabled first-party edges"),
+            "{f:?}"
+        );
+        assert!(!f.has("nv-stx-kernel -> nv-stx-kernel-buffers"), "{f:?}");
+        // dist's graph gate applies the same rows to the graph it builds
+        let g = [
+            graph_node("nv-stx-agent", &[]),
+            graph_node("nv-stx-transport", &[]),
+        ];
+        let mut f = Findings::default();
+        audit_forbidden_built("nv-stx-agent", &g, &w, &l, "", &mut f);
+        assert!(
+            f.has("INV-WS-09: nv-stx-agent must never reach nv-stx-transport on the graph it is built with: "),
+            "{f:?}"
+        );
+
+        // PRESERVE: no transport, every build of both packages resolved (non-vacuous)
+        let mut calls = Vec::new();
+        let mut clean = |pkg: &str, b: &crate::dist::DistBuild| -> Result<Vec<_>> {
+            calls.push((pkg.to_owned(), b.target.clone()));
+            Ok(vec![
+                graph_node(pkg, &[]),
+                graph_node("nv-stx-kernel", &["default"]),
+            ])
+        };
+        let f = check_forbidden_resolved(&w, &l, &mut clean);
+        assert!(f.ok(), "{f:?}");
+        for p in ["nv-stx-agent", "nv-stxctl"] {
+            for t in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+                assert!(
+                    calls.contains(&(p.to_owned(), t.to_owned())),
+                    "{p} {t} not resolved: {calls:?}"
+                );
+            }
+        }
+        // PRESERVE: nv-stx-storage links transport, in its manifest and in its built graph
+        let storage = w.pkgs.get("nv-stx-storage").expect("nv-stx-storage");
+        assert!(
+            storage
+                .fp_normal_deps()
+                .any(|d| d.name == "nv-stx-transport")
+        );
+        assert!(l.edge_allowed(storage, "nv-stx-transport").is_ok());
+        assert!(
+            !check_forbidden(&w, &l).has("nv-stx-storage must never depend on nv-stx-transport")
+        );
+        let g = [
+            graph_node("nv-stx-storage", &[]),
+            graph_node("nv-stx-transport", &[]),
+        ];
+        let mut f = Findings::default();
+        audit_forbidden_built("nv-stx-storage", &g, &w, &l, "", &mut f);
+        assert!(f.ok(), "{f:?}");
+
+        // fail closed
+        let mut failing =
+            |_: &str, _: &crate::dist::DistBuild| -> Result<Vec<nv_stx_build::graph::Node>> {
+                bail!("cargo tree failed")
+            };
+        let f = check_forbidden_resolved(&w, &l, &mut failing);
+        assert!(f.has("INV-WS-09: could not resolve nv-stx-agent"), "{f:?}");
+        let mut empty = |_: &str,
+                         _: &crate::dist::DistBuild|
+         -> Result<Vec<nv_stx_build::graph::Node>> { Ok(vec![]) };
+        let f = check_forbidden_resolved(&w, &l, &mut empty);
+        assert!(f.has("the resolved graph of nv-stx-agent"), "{f:?}");
+        assert!(f.has("lacks the package itself"), "{f:?}");
+        let mut flat = l.clone();
+        flat.forbidden.push(Forbidden {
+            rule: "INV-WS-09".into(),
+            from: vec!["nv-stx-agent".into()],
+            to: vec!["nv-stx-transport".into()],
+            transitive: false,
+            resolved: true,
+            except: vec![],
+        });
+        let mut clean_again = |pkg: &str, _: &crate::dist::DistBuild| -> Result<Vec<_>> {
+            Ok(vec![graph_node(pkg, &[])])
+        };
+        let f = check_forbidden_resolved(&w, &flat, &mut clean_again);
+        assert!(f.has("set transitive = true"), "{f:?}");
+    }
+
+    /// CT-WS-07 (SCC T6b) through the real resolver, the `cargo tree` that `check-layers` and `check-unsafe` run with
+    /// dist's arguments. PRESERVE: today's core-only graphs never reach nv-stx-transport on any build dist accepts, and
+    /// each agent graph holds the crates the SCC path uses (non-vacuous); nv-stx-storage's built graph holds
+    /// nv-stx-transport and passes. A `cargo tree` failure here is a harness refusal (NO DATA), not a result.
+    #[test]
+    fn ct_ws_07_core_only_transport_row_on_the_real_resolved_graph() {
+        let w = real_ws();
+        let l = layers();
+        let root = crate::root();
+        let mut resolve = crate::unsafe_check::cargo_tree_resolver(&root);
+        let mut seen = Vec::new();
+        let mut recording = |pkg: &str, b: &crate::dist::DistBuild| -> Result<Vec<_>> {
+            let g = resolve(pkg, b)?;
+            if pkg == "nv-stx-agent" {
+                for c in ["nv-stx-kernel", "nv-stx-runtime", "nv-stx-net"] {
+                    assert!(
+                        g.iter().any(|n| n.name == c),
+                        "harness: {pkg} {b:?} lacks {c}"
+                    );
+                }
+            }
+            seen.push(pkg.to_owned());
+            Ok(g)
+        };
+        let f = check_forbidden_resolved(&w, &l, &mut recording);
+        assert!(f.ok(), "{f:?}");
+        assert!(seen.iter().any(|p| p == "nv-stx-agent") && seen.iter().any(|p| p == "nv-stxctl"));
+
+        let storage = w.pkgs.get("nv-stx-storage").expect("nv-stx-storage");
+        let b = crate::dist::build_matrix(storage)
+            .into_iter()
+            .next()
+            .expect("harness: storage has a dist build");
+        let g = resolve(&storage.name, &b).expect("cargo tree runs (harness)");
+        assert!(g.iter().any(|n| n.name == "nv-stx-transport"), "{g:?}");
+        let mut f = Findings::default();
+        audit_forbidden_built("nv-stx-storage", &g, &w, &l, "", &mut f);
+        assert!(f.ok(), "{f:?}");
     }
 }

@@ -778,6 +778,16 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
                 &self.layers,
                 &mut audit,
             );
+            // SEAM-01 INV-WS-09: and the layers.toml rows judged on the built graph (nv-stx-transport stays out of
+            // the core-only artifacts), on the graph this build links
+            crate::layers::audit_forbidden_built(
+                &o.package,
+                nodes,
+                &self.ws,
+                &self.layers,
+                "",
+                &mut audit,
+            );
             // SEAM-01 INV-WS-59: no test-tier crate (the AWS SDK of the DEV-0 S3 test driver) and no feature only it
             // enables is in an artifact's graph; an example is test tooling and may hold them (INV-WS-50)
             for e in nv_stx_build::graph::test_tier_findings(nodes) {
