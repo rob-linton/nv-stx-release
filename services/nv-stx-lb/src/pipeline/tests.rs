@@ -647,6 +647,12 @@ fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
     assert_eq!(a.code, auz::AUZ_DENIED);
     assert_eq!(a.stage, Stage::Authz);
     assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    // the refresh rereads ReadPolicyState only, never LookupCredential (SEAM-14 owner, §11 addendum 2; mutant MF15)
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        1,
+        "DENY: one credential lookup"
+    );
     let other = signed_at("GET", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
     let (denied, _) = one("p-gku-eval", world(), other);
     assert_eq!(denied.code, auz::AUZ_DENIED, "the evaluator's deny");
@@ -661,6 +667,11 @@ fn ct_s3_50_guard_key_unknown_is_retried_exactly_once() {
     let (a, d) = one("p-gku1", once, get_own());
     assert_authorized(&a, "once, then OK");
     assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "exactly two reads");
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        1,
+        "PRESERVE: one credential lookup"
+    );
 }
 
 /// Fix round 3 (SEAM-14 owner review MED-1): only `AUZ_SERVICE_NOT_ASSIGNED` and `MD_GUARD_KEY_UNKNOWN` are retried.
@@ -709,7 +720,7 @@ fn ct_s3_50_dependency_unavailable_is_never_retried() {
 ///   owner gets there (the evaluator was reached and allowed: only an allow reaches `Stage::Authorized`). In #701 that
 ///   is the authorized 503 `DEP_NOT_READY`; the "real bytes" half comes with P5-3d-3b's data path. The unrestricted
 ///   owner (`None`) is served on `own2`.
-/// - An absent bucket is still answered as absent before the check (SEAM-07 INV-S3-03): the restricted key's 404 is
+/// - An absent bucket is still answered as absent before the check (SEAM-07 INV-S3-14): the restricted key's 404 is
 ///   the unrestricted owner's.
 ///
 /// ListBuckets and CreateBucket (no answered bucket) cannot reach this check at the pipeline: #701's op gate answers
@@ -778,6 +789,95 @@ fn ct_s3_50_the_credential_restriction_narrows_the_owner() {
     assert_eq!(masked(&a[8]), masked(&a[9]));
     // PRESERVE: None is unrestricted
     assert_authorized(&a[10], "the unrestricted owner on own2");
+}
+
+/// Fix round 3b, G4 (CYW adv 2): the restriction rides the refetch branch. The owner's key is rotated: its first lookup
+/// answers the old secret with restriction R1, the second (the refetch after the signature mismatch) the new secret with
+/// R2. The request is signed with the new secret, so only the refetched grant verifies, and binding check 6 must run
+/// under R2, the verified grant's.
+/// - DENY: R1 = (`own`, `s3:GetObject`) would allow GET /own/k; R2 = (`own2`, `s3:GetObject`) refuses it: 403
+///   `AUZ_DENIED`.
+/// - PRESERVE: R1 = (`own2`, ...) would refuse; R2 = (`own`, ...) allows: authorized.
+///
+/// Mutant MF16 (`verified(ev, first)` in the mismatch branch) turns both red.
+#[test]
+fn ct_s3_50_the_refetched_grants_restriction_decides() {
+    const NEW: &str = "bed-owner-secret-key-0002";
+    let r = |bucket: &[u8]| {
+        (
+            OWNER_KEY.to_owned(),
+            vec![double::bucket_id(&A, bucket)],
+            vec!["s3:GetObject".to_owned()],
+        )
+    };
+    let rotated = |r1, r2| {
+        let mut d = world();
+        d.restrictions.push(r1);
+        d.later_restrictions.push(r2);
+        d.later
+            .lock()
+            .unwrap()
+            .push((OWNER_KEY.into(), Ok(NEW.into())));
+        d
+    };
+    let get_new = || signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, NEW, 0);
+    let (a, d) = one("p-rot-deny", rotated(r(b"own"), r(b"own2")), get_new());
+    assert!(!authorized(&a), "DENY: decided under R2, not R1");
+    assert_refused(&a, 403, "AccessDenied", "R2 excludes the bucket R1 allowed");
+    assert_eq!(a.code, auz::AUZ_DENIED);
+    assert_eq!(a.stage, Stage::Authz);
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        2,
+        "the first fetch and the refetch"
+    );
+    let (a, d) = one("p-rot-allow", rotated(r(b"own2"), r(b"own")), get_new());
+    assert_authorized(&a, "R2 allows what R1 excluded");
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        2,
+        "the first fetch and the refetch"
+    );
+}
+
+/// Fix round 3b, G2 (the SEAM-14 owner's ruling (a)): a credential answer naming another namespace than the endpoint's
+/// is the peer breaking the `LookupCredential` contract (SEAM-03 INV-MD-34), never a fact about the key, and never
+/// SEAM-14 binding check 2 (CP-021's, after the signature). DENY: the double answers the owner's key of A with namespace
+/// B: 503 `AUZ_DEPENDENCY_UNAVAILABLE` at authentication, never authorized, one lookup and no refetch, rendered byte for
+/// byte as another unusable answer (a 31-byte key, outside its SEAM-03 shape) but for the request id. PRESERVE on the
+/// same fixture: the same-namespace answer is authorized. (On this front the META client's SEAM-03 decode refuses the
+/// answer first; the grant cache's own check, `admit`, is the unit test
+/// `a_foreign_namespace_answer_is_a_peer_failure_and_never_cached`.)
+#[test]
+fn ct_s3_50_a_foreign_namespace_answer_is_an_unusable_answer() {
+    let mut foreign = world();
+    foreign.answer_namespace = Some(B);
+    let (a, d) = one("p-ans-foreign", foreign, get_own());
+    assert!(!authorized(&a), "DENY: never authorized");
+    assert_refused(
+        &a,
+        503,
+        "ServiceUnavailable",
+        "an answer naming namespace B",
+    );
+    assert_eq!(a.code, auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(a.stage, Stage::Authn);
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        1,
+        "one lookup, no refetch"
+    );
+    let mut short = world();
+    short.short_key = true;
+    let (s, _) = one("p-ans-short", short, get_own());
+    assert_eq!(s.code, auz::AUZ_DEPENDENCY_UNAVAILABLE, "the reference");
+    assert_eq!(
+        masked(&a),
+        masked(&s),
+        "rendered as another unusable answer"
+    );
+    let (ok, _) = one("p-ans-own", world(), get_own());
+    assert_authorized(&ok, "the same-namespace answer");
 }
 
 // Binding check 6 (SEAM-14 §3.8) as a pure function, `authz::within_restriction(r, touches)` (fix round 3, the owner

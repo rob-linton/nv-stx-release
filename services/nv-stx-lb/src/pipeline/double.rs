@@ -78,6 +78,14 @@ pub(crate) struct Double {
     /// The credential restrictions its grants carry: (access key, bucket IDs, action texts); a key not listed is
     /// unrestricted (`None`).
     pub(crate) restrictions: Vec<(String, Vec<[u8; 16]>, Vec<String>)>,
+    /// The restrictions its grants carry after a `later` secret was answered (a rotation): (access key, bucket IDs,
+    /// action texts); a key not listed keeps its entry of `restrictions`.
+    pub(crate) later_restrictions: Vec<(String, Vec<[u8; 16]>, Vec<String>)>,
+    /// A broken peer: every credential answer names this namespace instead of the key's own (the lookup is still
+    /// keyed by the envelope's namespace).
+    pub(crate) answer_namespace: Option<[u8; 16]>,
+    /// A broken peer: every credential answer carries a 31-byte `k_signing` (outside its SEAM-03 shape).
+    pub(crate) short_key: bool,
     /// What it saw: (method, namespace) per request.
     pub(crate) seen: Mutex<Vec<(u32, Vec<u8>)>>,
 }
@@ -198,6 +206,9 @@ impl Double {
             policy_codes: Vec::new(),
             later: Mutex::new(Vec::new()),
             restrictions: Vec::new(),
+            later_restrictions: Vec::new(),
+            answer_namespace: None,
+            short_key: false,
             seen: Mutex::new(Vec::new()),
         }
     }
@@ -249,6 +260,7 @@ impl Double {
             return failed(nv_stx_errors::auz::AUZ_CREDENTIAL_UNKNOWN);
         };
         let mut secret = c.secret.clone();
+        let mut rotated = false;
         {
             let mut later = self.later.lock().unwrap();
             let seen_before = self
@@ -262,7 +274,10 @@ impl Double {
                 && let Some(i) = later.iter().position(|(a, _)| *a == akid)
             {
                 match later.remove(i).1 {
-                    Ok(s) => secret = s,
+                    Ok(s) => {
+                        secret = s;
+                        rotated = true;
+                    }
                     Err(code) => return failed(code),
                 }
             }
@@ -273,6 +288,13 @@ impl Double {
             CredState::Active => {}
         }
         let date = std::str::from_utf8(&req.date).expect("date");
+        let later_restriction = rotated
+            .then(|| {
+                self.later_restrictions
+                    .iter()
+                    .find(|(k, _, _)| *k == c.akid)
+            })
+            .flatten();
         let a = CredentialAnswer {
             k_signing: SigningKey::new(k_signing(&secret, date, &req.region)),
             credential: CredentialRef {
@@ -280,9 +302,11 @@ impl Double {
                 generation: CredentialGeneration::new(1).expect("generation"),
             },
             principal: PrincipalId::from_bytes(c.principal).expect("principal"),
-            namespace_id: NamespaceId::from_bytes(c.namespace).expect("namespace"),
-            restriction: self.restrictions.iter().find(|(k, _, _)| *k == c.akid).map(
-                |(_, buckets, actions)| {
+            namespace_id: NamespaceId::from_bytes(self.answer_namespace.unwrap_or(c.namespace))
+                .expect("namespace"),
+            restriction: later_restriction
+                .or_else(|| self.restrictions.iter().find(|(k, _, _)| *k == c.akid))
+                .map(|(_, buckets, actions)| {
                     (
                         buckets
                             .iter()
@@ -290,14 +314,19 @@ impl Double {
                             .collect(),
                         actions.clone(),
                     )
-                },
-            ),
+                }),
             not_after_ms: NOT_AFTER_MS,
         };
         let bytes = wire::encode_credential_answer(&a).expect("harness: a credential answer");
-        ok(proto::response_envelope::Body::CredentialAnswer(
-            bytes.to_vec(),
-        ))
+        let bytes = if self.short_key {
+            // the answer re-encoded through SEAM-03's prost mirror with one byte of the key cut off
+            let mut m = wire::pb::CredentialAnswer::decode(bytes.as_slice()).expect("harness");
+            m.k_signing.truncate(31);
+            m.encode_to_vec()
+        } else {
+            bytes.to_vec()
+        };
+        ok(proto::response_envelope::Body::CredentialAnswer(bytes))
     }
 
     fn policy(&self, namespace: &[u8], body: &[u8], index: usize) -> Vec<u8> {

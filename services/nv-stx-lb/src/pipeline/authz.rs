@@ -102,7 +102,16 @@ pub(crate) async fn read_policy_state(
 fn client_code(last: ErrorCode) -> ErrorCode {
     // SEAM-03 OD-MD-23: the §6 MD_GUARD_KEY_UNKNOWN row: not client-facing; the lb's own SEAM-14 decision denies
     if last == md::MD_GUARD_KEY_UNKNOWN {
-        auz::AUZ_DENIED
+        let answered = auz::AUZ_DENIED;
+        // SEAM-20 INV-ERR-37: the mapped code is logged with err.code and err.kind (SEAM-18 §3.4 field names) and the
+        // client-facing code; no bucket, key or access key ID
+        tracing::warn!(
+            err.code = last.name(),
+            err.kind = nv_stx_errors::registry::lookup(last).map(|r| r.kind().public_code()),
+            answered = answered.name(),
+            "ReadPolicyState answered MD_GUARD_KEY_UNKNOWN after its one refresh; denied as the lb's own decision"
+        );
+        answered
     } else {
         last
     }

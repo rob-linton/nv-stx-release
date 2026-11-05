@@ -29,8 +29,12 @@
 //! - **Lock scope.** The cache and flight locks are held only to read or update, never across the C2 lookup, so one
 //!   slow lookup delays no other key. Two concurrent misses for one key on the signing path may both look up; both
 //!   grants are valid.
-//! - **Namespace.** The answer's namespace must equal the endpoint's (INV-S3-03, `AUZ_NAMESPACE_MISMATCH`). The third
-//!   part of INV-S3-03, the serving member's namespace assignment, is the lb pipeline's (WP-D0-16 P5-3).
+//! - **Answer integrity (namespace).** The lookup runs under the endpoint's namespace, so an answer naming another
+//!   namespace is the peer breaking the `LookupCredential` contract (SEAM-03 INV-MD-34), not a fact about the key: it
+//!   is refused before anything is taken from it or cached, logged once at error level with the two namespace IDs only,
+//!   and answered `AUZ_DEPENDENCY_UNAVAILABLE`, as any other unusable answer (fix round 3b, the SEAM-14 owner's ruling
+//!   (a)). SEAM-14 binding check 2 stays CP-021's, after the signature. The third part of INV-S3-03, the serving
+//!   member's namespace assignment, is the lb pipeline's (WP-D0-16 P5-3).
 //! - **Expiry (P5-3d-2).** `not_after_ms` is wall-clock time. The asynchronous front takes the request's
 //!   `QualifiedNow` and never serves a cached grant at or past it (`grant_for`; SEAM-14 §3.8, INV-AUZ-41): the grant is
 //!   evicted and looked up afresh. The synchronous path has only the monotonic clock; the lb pipeline never answers
@@ -378,6 +382,19 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             .unwrap_or_default()
     }
 
+    /// Whether the cache holds an entry for (endpoint, access key, date, region), fresh or not (tests only).
+    #[cfg(test)]
+    pub(crate) fn holds(
+        &self,
+        endpoint: &EndpointBindingRef,
+        akid: &AccessKeyId,
+        date: SigV4Date,
+        region: &SigningRegion,
+    ) -> bool {
+        let key = key_of(endpoint, akid, date, region);
+        self.with_cache(|c| c.entries.contains_key(&key))
+    }
+
     fn cached(&self, key: &Key, now_ns: u64) -> Option<SigningKeyGrant> {
         let mut c = match self.cache.lock() {
             Ok(c) => c,
@@ -490,9 +507,19 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         answer
             .check_shape()
             .map_err(|_| fail(auz::AUZ_DEPENDENCY_UNAVAILABLE))?;
-        // SEAM-07 INV-S3-03: the credential's namespace must be the endpoint's
+        // SEAM-03 INV-MD-34: answer integrity, checked before anything is taken from the answer or cached. The lookup
+        // ran under the endpoint's namespace, so an answer naming another one is the peer breaking the LookupCredential
+        // contract and says nothing about the key: it is never cached or used, and the request fails closed with
+        // CP-019's failure (AUZ_DEPENDENCY_UNAVAILABLE), as any other unusable answer. This is not SEAM-14 binding
+        // check 2, which CP-021 still runs after the signature (fix round 3b, the SEAM-14 owner's ruling on G2 (a)).
         if answer.namespace_id != endpoint.scope.namespace {
-            return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
+            // SEAM-18 INV-TEL-07: the two namespace IDs only; never the access key ID or any key material
+            tracing::error!(
+                endpoint_namespace = %endpoint.scope.namespace,
+                answer_namespace = %answer.namespace_id,
+                "peer contract violation: a LookupCredential answer names another namespace than the endpoint's"
+            );
+            return Err(fail(auz::AUZ_DEPENDENCY_UNAVAILABLE));
         }
         let restriction = match &answer.restriction {
             None => None,
@@ -888,23 +915,95 @@ mod tests {
         );
     }
 
-    /// DENY: an answer for another namespace is refused and not cached (INV-S3-03).
+    const NS3: Reply = Reply::Ok {
+        ns: 3,
+        restricted: false,
+        oversize: false,
+    };
+
+    fn holds<L: CredentialLookup, C: MonotonicClock>(
+        p: &LbSigningKeyProvider<L, C>,
+        ep: &EndpointBindingRef,
+        akid: &str,
+    ) -> bool {
+        p.holds(
+            ep,
+            &AccessKeyId::new(akid.as_bytes()).unwrap(),
+            SigV4Date::new(*b"20261103").unwrap(),
+            &SigningRegion::new(b"us-east-1").unwrap(),
+        )
+    }
+
+    /// Fix round 3b, G2 (the SEAM-14 owner's ruling (a)): answer integrity (SEAM-03 INV-MD-34), not binding check 2.
+    /// DENY: the C2 answer for endpoint 2's lookup names namespace 3: refused `AUZ_DEPENDENCY_UNAVAILABLE` (CP-019's
+    /// failure, the code of any other unusable answer, the shape reject's here), before any cache insert: the cache holds
+    /// no entry for the key, nothing is served from it, and the next request looks up again. PRESERVE on the same
+    /// fixture: the same-namespace answer for endpoint 2 is granted and cached; the endpoint of namespace 3 gets its
+    /// grant. Mutant MF14 (the check removed) turns the DENY red.
     #[test]
-    fn a_namespace_mismatch_is_refused_and_not_cached() {
+    fn a_foreign_namespace_answer_is_a_peer_failure_and_never_cached() {
         let clock = Clock::default();
-        let d = Double::new(Reply::Ok {
-            ns: 3,
-            restricted: false,
-            oversize: false,
-        });
+        let d = Double::new(NS3);
         let p = LbSigningKeyProvider::new(&d, &clock);
-        assert_eq!(
-            code(ask(&p, &endpoint(2), "NXAKID")),
-            auz::AUZ_NAMESPACE_MISMATCH
+        let foreign = code(ask(&p, &endpoint(2), "NXAKID"));
+        assert_eq!(foreign, auz::AUZ_DEPENDENCY_UNAVAILABLE);
+        assert!(
+            !holds(&p, &endpoint(2), "NXAKID"),
+            "nothing of the foreign answer is cached"
         );
         assert_eq!(p.counters().0, 0);
-        // paired positive: the endpoint of the answer's namespace gets its grant
+        assert_eq!(
+            code(ask(&p, &endpoint(2), "NXAKID")),
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        );
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            2,
+            "never served, looked up again"
+        );
+        // the same code as another unusable answer (an answer outside its shape)
+        let shape = Double::new(Reply::Ok {
+            ns: 2,
+            restricted: true,
+            oversize: true,
+        });
+        let ps = LbSigningKeyProvider::new(&shape, &clock);
+        assert_eq!(code(ask(&ps, &endpoint(2), "NXAKID")), foreign);
+        // PRESERVE: the endpoint of the answer's namespace gets its grant
         assert!(ask(&p, &endpoint(3), "NXAKID").is_ok());
+        // PRESERVE: the same-namespace answer for endpoint 2 is granted and cached
+        d.set(OK2);
+        let g = ask(&p, &endpoint(2), "NXAKID").expect("PRESERVE: same namespace");
+        assert_eq!(g.namespace_id, tid::<_>(2));
+        assert!(holds(&p, &endpoint(2), "NXAKID"));
+    }
+
+    /// G2 on the refetch path. DENY: a refetch after a signature mismatch that answers another namespace is refused
+    /// `AUZ_DEPENDENCY_UNAVAILABLE` and never replaces the cached grant (the cache still serves namespace 2's grant,
+    /// with no further read). PRESERVE: a same-namespace refetch is granted.
+    #[test]
+    fn a_foreign_namespace_refetch_never_replaces_the_cached_grant() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        assert!(ask(&p, &endpoint(2), "NXAKID").is_ok());
+        d.set(NS3);
+        assert_eq!(
+            code(refetch(&p, &endpoint(2), "NXAKID", BUDGET)),
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        );
+        let calls = d.calls.load(Ordering::SeqCst);
+        let g = ask(&p, &endpoint(2), "NXAKID").expect("the earlier grant is still cached");
+        assert_eq!(g.namespace_id, tid::<_>(2));
+        assert_eq!(
+            d.calls.load(Ordering::SeqCst),
+            calls,
+            "served from the cache"
+        );
+        // PRESERVE: after the 1 s reuse window, a same-namespace refetch is granted
+        clock.advance(REFETCH_REUSE_NS + 1);
+        d.set(OK2);
+        assert!(refetch(&p, &endpoint(2), "NXAKID", BUDGET).is_ok());
     }
 
     /// DENY: an answer outside its shape (65 buckets) fails closed, as CP-019's failure `AUZ_DEPENDENCY_UNAVAILABLE`
