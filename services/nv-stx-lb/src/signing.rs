@@ -31,8 +31,11 @@
 //!   grants are valid.
 //! - **Namespace.** The answer's namespace must equal the endpoint's (INV-S3-03, `AUZ_NAMESPACE_MISMATCH`). The third
 //!   part of INV-S3-03, the serving member's namespace assignment, is the lb pipeline's (WP-D0-16 P5-3).
-//! - **Not here.** `not_after_ms` is wall-clock time; this adapter has only the monotonic clock, so CP-021 checks the
-//!   request time against it under SEAM-06 `TrustedTime`.
+//! - **Expiry (P5-3d-2).** `not_after_ms` is wall-clock time. The asynchronous front takes the request's
+//!   `QualifiedNow` and never serves a cached grant at or past it (`grant_for`; SEAM-14 §3.8, INV-AUZ-41): the grant is
+//!   evicted and looked up afresh. The synchronous path has only the monotonic clock; the lb pipeline never answers
+//!   CP-021 from it (it hands `verify` the grant `grant_for` returned), and CP-021 checks the request time against
+//!   `not_after_ms` under SEAM-06 `TrustedTime` in any case.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -40,14 +43,14 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{ErrorCode, NvStxError, auz};
-use nv_stx_locks::time::MonotonicClock;
+use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
 use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential};
 use nv_stx_s3::sigv4::{
     AccessKeyId, CredentialRestrictionView, EndpointBindingRef, SigV4Date, SigningKeyError,
     SigningKeyGrant, SigningKeyProvider, SigningRegion,
 };
-use nv_stx_types::CredentialRef;
 use nv_stx_types::id::{NamespaceId, PrincipalId};
+use nv_stx_types::{CredentialRef, NamespaceScope};
 use zeroize::Zeroizing;
 
 /// SEAM-14 :683: signing-key grant cache entries per lb member.
@@ -80,14 +83,15 @@ impl<T: CredentialLookup + ?Sized> CredentialLookup for &T {
 /// synchronous [`SigningKeyProvider::signing_key`] then answers from the cache (the lb fetches the grant before
 /// `verify`, plan C2).
 pub(crate) trait CredentialFetch {
-    /// As [`CredentialLookup::lookup`], awaited; `namespace` is the endpoint's, the one the answer must carry.
+    /// As [`CredentialLookup::lookup`], awaited; `endpoint` is the endpoint's tenant and namespace: the call binds both,
+    /// and the answer must carry that namespace.
     ///
     /// # Errors
     /// The error the C2 answer carried, unchanged, or the lb's own code for a call that got no answer.
     fn fetch(
         &self,
         req: &LookupCredential,
-        namespace: &NamespaceId,
+        endpoint: &NamespaceScope,
     ) -> impl Future<Output = Result<CredentialAnswer, NvStxError>> + Send;
 }
 
@@ -360,6 +364,13 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
     }
 
     /// (entries, hits, misses, evictions), for the lb's telemetry (no labels; SEAM-18 rows are P5-3's).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "read by the lb's metrics with the SEAM-18 rows (P5-3d); unit-tested here"
+        )
+    )]
     pub(crate) fn counters(&self) -> (usize, u64, u64, u64) {
         self.cache
             .lock()
@@ -424,6 +435,11 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
     ///
     /// # Errors
     /// As [`SigningKeyProvider::signing_key`]: the C2 answer's error unchanged, or the shape and namespace refusals.
+    ///
+    /// (P5-3d-2, #673 review nv-stx7 LOW-2; SEAM-14 §3.8 "No recency oracle during a ring outage") `now` is the
+    /// request's qualified time: a cached grant whose `not_after_ms` is at or before `now.upper()` is never served. It
+    /// is evicted and looked up afresh, so in a ring outage a probe on a cached expired key gets the same 503 as an
+    /// uncached key, never the 403 the cached grant would have earned.
     pub(crate) async fn grant_for<F: CredentialFetch>(
         &self,
         f: &F,
@@ -431,16 +447,19 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         akid: &AccessKeyId,
         date: SigV4Date,
         region: &SigningRegion,
+        now: &QualifiedNow,
     ) -> Result<SigningKeyGrant, SigningKeyError> {
         let key = key_of(endpoint, akid, date, region);
         // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, as on the synchronous path
         let asked_at_ns = self.clock.boottime_ns();
         if let Some(grant) = self.cached(&key, asked_at_ns) {
-            return Ok(grant);
+            // SEAM-14 INV-AUZ-41: an expired grant is never answered from the cache (measured on the protective side)
+            if !expired(&grant, now) {
+                return Ok(grant);
+            }
+            self.with_cache(|c| c.evict(&key));
         }
-        let answer = f
-            .fetch(&request_of(endpoint, &key), &endpoint.scope.namespace)
-            .await;
+        let answer = f.fetch(&request_of(endpoint, &key), &endpoint.scope).await;
         self.admit(endpoint, &key, asked_at_ns, answer)
             .map(|entry| entry.grant())
             .map_err(SigningKeyError)
@@ -512,6 +531,13 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
     /// # Errors
     /// The refetch's own error (`AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED`, an availability code, the shape and
     /// namespace refusals), or `AUZ_DEPENDENCY_UNAVAILABLE` as above.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the synchronous front; the S3 front end refetches through `refetch_with` (P5-3d-2)"
+        )
+    )]
     pub(crate) fn refetch_after_mismatch(
         &self,
         endpoint: &EndpointBindingRef,
@@ -601,14 +627,18 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         let mut guard = self.guard(key.clone());
         // no lock is held across the C2 read
         let asked_at_ns = self.clock.boottime_ns();
-        let answer = f
-            .fetch(&request_of(endpoint, &key), &endpoint.scope.namespace)
-            .await;
+        let answer = f.fetch(&request_of(endpoint, &key), &endpoint.scope).await;
         let result = self.admit(endpoint, &key, asked_at_ns, answer);
         self.finish_flight(key, &result);
         guard.key = None;
         result.map(|entry| entry.grant()).map_err(SigningKeyError)
     }
+}
+
+/// Whether `grant` is past its `not_after_ms` at `now`, on the protective side (`QualifiedNow.upper`), as CP-021's
+/// `verify` measures it (SEAM-14 INV-AUZ-29).
+fn expired(grant: &SigningKeyGrant, now: &QualifiedNow) -> bool {
+    u64::try_from(now.upper().as_millis()).map_or(true, |upper| grant.not_after_ms <= upper)
 }
 
 /// The C2 request for one grant-cache key (SEAM-03 §3.16: all five fields, always present).
@@ -1303,7 +1333,7 @@ mod tests {
         async fn fetch(
             &self,
             req: &LookupCredential,
-            _namespace: &NamespaceId,
+            _endpoint: &NamespaceScope,
         ) -> Result<CredentialAnswer, NvStxError> {
             self.started.notify_one();
             if let Some(g) = &self.gate {
@@ -1330,6 +1360,60 @@ mod tests {
             budget,
         )
         .await
+    }
+
+    /// A qualified instant whose protective side (`upper`) is `upper_ms`.
+    #[cfg(feature = "bed-file-identity")]
+    fn upper_at(upper_ms: i64) -> QualifiedNow {
+        use nv_stx_locks::time::{TimeEvidenceId, UnixMillis};
+        QualifiedNow::new(
+            UnixMillis::from_millis(upper_ms - 1_000),
+            UnixMillis::from_millis(upper_ms),
+            nv_stx_types::generation::TimePolicyGeneration::new(1).unwrap(),
+            TimeEvidenceId::new(1).unwrap(),
+            nv_stx_types::id::NodeId::from_bytes([0x5A; 16]).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// CT-S3-50 (P5-3d-2; #673 review nv-stx7 LOW-2; SEAM-14 §3.8 "No recency oracle during a ring outage",
+    /// INV-AUZ-41), both halves on one cached grant (`not_after_ms` 1,900,000,000,000), with C2 down after the first
+    /// read. PRESERVE: one millisecond before `not_after_ms` the cached grant is served, with no second read. DENY: at
+    /// `not_after_ms` it is never served: it is looked up afresh, and the outage's 503 is the answer, as for an uncached
+    /// key.
+    #[cfg(feature = "bed-file-identity")]
+    #[test]
+    fn ct_s3_50_a_cached_grant_past_not_after_is_never_served() {
+        let clock = Clock::default();
+        let d = Double::new(OK2);
+        let f = AsyncDouble::new(&d, false);
+        let p = LbSigningKeyProvider::new(&d, &clock);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ask_at = |upper_ms: i64| {
+            rt.block_on(p.grant_for(
+                &f,
+                &endpoint(2),
+                &AccessKeyId::new(b"NXAKID").unwrap(),
+                SigV4Date::new(*b"20261103").unwrap(),
+                &SigningRegion::new(b"us-east-1").unwrap(),
+                &upper_at(upper_ms),
+            ))
+        };
+        let first = ask_at(1_899_999_000_000).expect("the first read fills the cache");
+        assert_eq!(first.not_after_ms, 1_900_000_000_000);
+        *d.reply.lock().unwrap() = Reply::Down;
+        // PRESERVE: before not_after_ms, the cached grant (no second read)
+        assert!(ask_at(1_899_999_999_999).is_ok());
+        assert_eq!(d.calls.load(Ordering::SeqCst), 1, "served from the cache");
+        // DENY: at not_after_ms, never the cached grant: a fresh read, and its outage
+        assert_eq!(
+            code(ask_at(1_900_000_000_000)),
+            auz::AUZ_DEPENDENCY_UNAVAILABLE
+        );
+        assert_eq!(d.calls.load(Ordering::SeqCst), 2, "looked up afresh");
     }
 
     /// The longest an async test may run before it is a failure: 10× `BUDGET`, and twice the longest wait a mutant
