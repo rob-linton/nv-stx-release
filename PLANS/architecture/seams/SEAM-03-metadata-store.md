@@ -2422,6 +2422,9 @@ these limits:
     - SEAM-14 §3.15 step 6's guard digest waits for the decision's carried `PolicyGuardSet`, which SEAM-08's
       `Dispatch` field and SEAM-14 0.26 bring. Storage will re-read the set's keys in the snapshot it admits from.
     - The writer fence waits for §3.7a's `WriterLock`.
+    - The SEAM-05 W1 point read of a PUT's generation (ObjectVersion at `(bucket, key, generation)`, storage's
+      `version_at` since D9-3a) waits for the bed's PUT path, so every PUT is refused as authority unavailable.
+  - **Real-TiKV evidence:** scenario S13 in `tikv-pd-fit`.
 - **Server prerequisites.** The server's own prerequisites are recorded with the server slice, not settled here:
   - kind-8 token sealing (SEAM-02 §3.14);
   - ring keys (SEAM-13 §3.19);
