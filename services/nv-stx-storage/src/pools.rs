@@ -166,8 +166,14 @@ pub(crate) fn mount_text(m: &Path) -> String {
     format!("{m:?}")
 }
 
-/// The row a configured mount opens with, or why it opens with none (§7 M4, fail closed).
-fn row_for<'a>(mount: &Path, rows: &'a [ConfiguredRow]) -> Result<&'a ConfiguredRow, &'static str> {
+/// The row a configured mount opens with, or why it opens with none (§7 M4, fail closed). `own_node` is storage's
+/// verified node (its admission decision): a row naming another node is refused, so the row's `node` is checked
+/// against a source independent of the operator-written `POOL.desc` (plan §10 MED-3).
+fn row_for<'a>(
+    mount: &Path,
+    rows: &'a [ConfiguredRow],
+    own_node: [u8; 16],
+) -> Result<&'a ConfiguredRow, &'static str> {
     let mut it = rows.iter().filter(|r| r.mount == mount);
     let row = match (it.next(), it.next()) {
         (None, _) => return Err("no-registration-row"),
@@ -176,6 +182,9 @@ fn row_for<'a>(mount: &Path, rows: &'a [ConfiguredRow]) -> Result<&'a Configured
     };
     if rows.iter().filter(|r| r.pool_id == row.pool_id).count() > 1 {
         return Err("duplicate-pool");
+    }
+    if row.node_id != own_node {
+        return Err("foreign-node");
     }
     Ok(row)
 }
@@ -236,6 +245,7 @@ struct Inputs<L, D> {
     discover: D,
     mounts: Vec<PathBuf>,
     rows: Vec<ConfiguredRow>,
+    own_node: [u8; 16],
     log: Mutex<RefusalLog>,
 }
 
@@ -285,7 +295,7 @@ async fn pass<L: PoolLifecycle, D: Discover>(inp: &Inputs<L, D>) -> Pass<L::Pool
     };
     let mut opened = Vec::with_capacity(inp.mounts.len());
     for mount in &inp.mounts {
-        let row = match row_for(mount, &inp.rows) {
+        let row = match row_for(mount, &inp.rows, inp.own_node) {
             Ok(r) => r,
             Err(kind) => {
                 inp.refused(mount, kind, None);
@@ -346,6 +356,7 @@ impl<L: PoolLifecycle, D: Discover> Opener<L, D> {
         discover: D,
         mounts: Vec<PathBuf>,
         rows: Vec<ConfiguredRow>,
+        own_node: [u8; 16],
         read: Handle,
     ) -> Self {
         let mut o = Self {
@@ -354,6 +365,7 @@ impl<L: PoolLifecycle, D: Discover> Opener<L, D> {
                 discover,
                 mounts,
                 rows,
+                own_node,
                 log: Mutex::new(RefusalLog::default()),
             }),
             read,
@@ -563,6 +575,7 @@ pub(crate) fn bed_opening(
             HostDiscovery { cluster },
             mounts.to_vec(),
             rows,
+            bed.own_node,
             read.clone(),
         ),
         host: GetHost::new(bed.meta.clone(), read),

@@ -243,12 +243,15 @@ fn record(mount: &str, attachment: Attachment) -> StorageDiscovery {
     }
 }
 
+/// The node the test storage was admitted as; every `row` names it.
+const OWN: [u8; 16] = [2; 16];
+
 fn row(mount: &str, pool: u8, declared: AttachmentClass) -> ConfiguredRow {
     ConfiguredRow {
         mount: PathBuf::from(mount),
         declared,
         cluster_id: [1; 16],
-        node_id: [2; 16],
+        node_id: OWN,
         pool_id: [pool; 16],
         fs_uuid: [pool.wrapping_add(100); 16],
     }
@@ -318,7 +321,7 @@ fn opening(
     let hosted = Arc::new(AtomicUsize::new(0));
     (
         Opening {
-            opener: Opener::start(lc, disc, mounts(ms), rows, Handle::current()),
+            opener: Opener::start(lc, disc, mounts(ms), rows, OWN, Handle::current()),
             host: TestHost(Arc::clone(&hosted)),
         },
         hosted,
@@ -462,12 +465,24 @@ async fn one_refused_pool_of_two_keeps_the_role_not_ready() {
     assert_eq!((calls.of(A), calls.of(B)), (1, 1));
 }
 
-/// §7 M4, each DENY with its PRESERVE: a mount with no row, a mount named by two rows, and two rows naming one pool ID
-/// each leave that pool not open with zero `open` calls for it, while a well-formed pool beside them is opened.
+/// §7 M4, each DENY with its PRESERVE: a mount with no row, a mount named by two rows, two rows naming one pool ID, and
+/// a row naming another node than storage's verified own (plan §10 MED-3) each leave that pool not open with zero
+/// `open` calls for it, while a well-formed pool of storage's own node beside them is opened.
 #[tokio::test(start_paused = true)]
 async fn the_m4_rows_never_open_and_the_rest_still_do() {
     for (case, rows, refused) in [
         ("no row", vec![row(A, 1, AttachmentClass::DpuPcie)], vec![B]),
+        (
+            "a row for another node",
+            vec![
+                row(A, 1, AttachmentClass::DpuPcie),
+                ConfiguredRow {
+                    node_id: [9; 16],
+                    ..row(B, 2, AttachmentClass::DpuPcie)
+                },
+            ],
+            vec![B],
+        ),
         (
             "two rows for one mount",
             vec![
@@ -543,6 +558,7 @@ async fn discovery_failed_keeps_the_role_not_ready_and_is_retried() {
         disc,
         mounts(&[A]),
         vec![row(A, 1, AttachmentClass::DpuPcie)],
+        OWN,
         Handle::current(),
     );
     let early = tokio::time::timeout(POOL_RETRY_INTERVAL / 2, opener.next_opened()).await;
@@ -629,7 +645,7 @@ fn get_opening(
         .map(|(m, i)| row(m, i, AttachmentClass::DpuPcie))
         .collect();
     Opening {
-        opener: Opener::start(lc, disc, mounts(ms), rows, Handle::current()),
+        opener: Opener::start(lc, disc, mounts(ms), rows, OWN, Handle::current()),
         host,
     }
 }

@@ -171,6 +171,8 @@ pub(crate) struct BedMeta {
     pub(crate) host: Arc<BedMetaHost>,
     pub(crate) meta: SharedAuthority,
     pub(crate) source: SharedBedSource,
+    /// Storage's own node from its verified admission decision: a pool row naming another node is never opened.
+    pub(crate) own_node: [u8; 16],
 }
 
 /// The host a bed build runs: one shared bed source in six ports, the shared real TiKV store, the bed host clock.
@@ -321,6 +323,7 @@ pub(crate) async fn build(
         host,
         meta,
         source: shared,
+        own_node: ident.node_id(),
     }))
 }
 
