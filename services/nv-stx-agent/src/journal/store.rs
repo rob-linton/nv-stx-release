@@ -2036,7 +2036,7 @@ impl Store {
     }
 }
 
-// SEAM-19 0.44 (t3c-2): CT-DEP-10 (compaction) and CT-DEP-86 (folding) store tests
+// The CT-DEP-10 (compaction) and CT-DEP-86 (folding) store tests of t3c-2 (SEAM-19 0.44)
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod compaction_tests;

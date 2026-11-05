@@ -22,7 +22,7 @@ use std::process::ExitCode;
 #[cfg_attr(not(test), allow(dead_code))]
 mod journal;
 
-// SEAM-19 0.44 (WP-D0-04 t3c-2), test-only: the frozen 0.43 NVJ1 codec, the old reader whose outcome on every
+// Test-only (WP-D0-04 t3c-2, SEAM-19 0.44): the frozen 0.43 NVJ1 codec, the old reader whose outcome on every
 // compaction crash state is checked (`journal::old_reader`; plan §8.12 condition 4, §8.17 N-3, §8.19.4). The four files
 // are byte-exact copies of `crates/nv-stx-journal/src/{frame,crc32c,header,recover}.rs` at 12bfd9671, pinned by their
 // git blob ids (`journal::old_reader`'s pin test); they name each other as `crate::frame` and `crate::crc32c`, so they
