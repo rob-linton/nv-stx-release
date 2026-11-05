@@ -4029,6 +4029,22 @@ fn dev_only_name_sites(
     let mut out = Vec::new();
     let b = code.as_bytes();
     let impl_kw = Regex::new(r"\bimpl\b").ok();
+    // SEAM-01 INV-WS-40: (0.62 §8.6, /check-security LOW-1 and LOW-3 on 13c29ed9) a segment before an own type is a
+    // module: never a type-like name, nor a name the file declares as a generic parameter (`P::Own`, `_P::Own`,
+    // `p::Own` with `#[allow(non_camel_case_types)]` reach an associated type); the parameter set is read
+    // over the whole file and over-approximates (a refusal, never a pass; an unreadable pattern refuses every segment)
+    let generic_params: Option<BTreeSet<&str>> =
+        Regex::new(&format!(r"[<,]\s*(?:const\s+)?({IDENT})\s*[:,>=]"))
+            .ok()
+            .map(|re| {
+                re.captures_iter(code)
+                    .filter_map(|c| c.get(1).map(|m| m.as_str()))
+                    .collect()
+            });
+    let module_seg = |seg: &str| {
+        !seg.starts_with(|c: char| c.is_ascii_uppercase())
+            && generic_params.as_ref().is_some_and(|g| !g.contains(seg))
+    };
     for ctor in names {
         // SEAM-01 INV-WS-40: (0.62, re-verify of 251c0683) an owner is exempt for its own types only: a site whose
         // receiver is one of them (`Own::ctor`, read as a whole identifier) or `Self` passes; any other receiver, a
@@ -4056,8 +4072,11 @@ fn dev_only_name_sites(
             .join("|");
         // (the re-verify of 13291be7: a flat header regex read `where fn() -> Own {` as the implementing type) an
         // `impl … for` is read by the bracket-aware [`impl_items`]: the last segment of its implementing type's path is
-        // an own type, the header unambiguous, not qualified, not pasted; an inherent `impl Own {` by a regex whose
-        // generics hold no `<`, `>` or brace
+        // an own type, every segment before it a module, the header unambiguous, not qualified, not pasted, and (§8.6,
+        // the re-verify's MED-1) the own type is the last word before the body, so `for Own<T>` (an alias may drop
+        // its argument) and a `where` clause are not read as own; an inherent `impl Own {` by a regex whose generics
+        // hold no `<`, `>` or brace, with no path, starting where an item can (§8.6, /check-your-work HIGH-1 and
+        // /check-security LOW-2 on 13c29ed9: `impl_m::Own {`, `-> impl Own {` are no impl of `Own`)
         let own_impls: Vec<(usize, usize)> = if owns {
             let own_ty = |s: &str| s != "Self" && own.contains(&s);
             let mut spans: Vec<(usize, usize)> = impl_items(code)
@@ -4065,17 +4084,26 @@ fn dev_only_name_sites(
                 .filter(|i| {
                     !i.pasted()
                         && i.other_types.is_empty()
-                        && i.for_type
-                            .as_ref()
-                            .and_then(|p| p.last())
-                            .is_some_and(|s| own_ty(s))
+                        && i.for_type.as_ref().is_some_and(|p| {
+                            p.split_last().is_some_and(|(last, before)| {
+                                own_ty(last) && before.iter().all(|s| module_seg(s))
+                            })
+                        })
+                        && ident_before(code, i.body.0).is_some_and(|(id, _)| own_ty(id))
                 })
                 .map(|i| i.body)
                 .collect();
             if let Ok(re) = Regex::new(&format!(
-                r"\bimpl\s*(?:<[^<>{{}};]*>)?\s*(?:(?:::\s*)?(?:{IDENT})\s*::\s*)*(?:{own_names})\s*\{{"
+                r"\bimpl\b\s*(?:<[^<>{{}};]*>)?\s*(?:{own_names})\s*\{{"
             )) {
-                spans.extend(re.find_iter(code).map(|m| brace_span(b, m.end() - 1)));
+                spans.extend(
+                    re.find_iter(code)
+                        .filter(|m| {
+                            let p = skip_ws_back(b, m.start());
+                            p == 0 || matches!(b[p - 1], b'{' | b'}' | b';' | b']')
+                        })
+                        .map(|m| brace_span(b, m.end() - 1)),
+                );
             }
             spans
         } else {
@@ -4101,11 +4129,8 @@ fn dev_only_name_sites(
                     match ident_before(code, e - 2) {
                         // (/check-your-work on 13291be7) a segment before the own type is a module, never `Self`
                         // or a type-like name: `Self::LbAdapterFixture::for_test` and `T::LbAdapterFixture::for_test`
-                        // reach an associated type
-                        Some((seg, s2))
-                            if (s2 == 0 || b[s2 - 1].is_ascii())
-                                && !seg.starts_with(|c: char| c.is_ascii_uppercase()) =>
-                        {
+                        // reach an associated type (§8.6: nor a generic parameter, `module_seg`)
+                        Some((seg, s2)) if (s2 == 0 || b[s2 - 1].is_ascii()) && module_seg(seg) => {
                             s = s2
                         }
                         Some(_) => return false,
@@ -9099,6 +9124,26 @@ mod tests {
             "fn f<T: Pick>(p: P) { let _ = T::LbAdapterFixture::for_test(p); }\n",
             // /check-security LOW-A on 13291be7: the associated type fixed by the bound
             "pub fn f<P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = P::LbAdapterFixture::for_test(p); }\n",
+            // 0.62 §8.6, /check-your-work HIGH-1 on 13c29ed9: no inherent `impl Own {` is read inside a word
+            // (`impl_m::Own {`, `implOwn {`): a where bound, a struct literal and an `if` condition
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> where u8: impl_m::LbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> where u8: implLbAdapterFixture { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> W { impl_m::LbAdapterFixture { x: Self::for_test(p) } } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { if p == impl_m::LbAdapterFixture { return Self::for_test(p); } g() } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { let q = 0; implLbAdapterFixture { x: Self::for_test(p) }; g() } }\n",
+            // §8.6, the re-verify's MED-1 (mutant M-IW): a generic alias named like the own type drops its argument
+            "pub mod m { pub type LbAdapterFixture<T> = T; }\nimpl Mk for m::LbAdapterFixture<nv_stx_metadata::MetadataScope> { fn mk(p: u8) -> Self { Self::for_test(p) } }\n",
+            // §8.6, /check-security LOW-1 and LOW-3 on 13c29ed9: a `_`-led or lowercase type parameter before the own
+            // name, and `Self` in an impl for a type parameter's associated type
+            "pub fn f<_P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(p: u8) { let _ = _P::LbAdapterFixture::for_test(p); }\n",
+            "#[allow(non_camel_case_types)]\npub fn f<p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>>(x: u8) { let _ = p::LbAdapterFixture::for_test(x); }\n",
+            "impl<P: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<P> for P::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
+            "#[allow(non_camel_case_types)]\nimpl<p: Pick<LbAdapterFixture = nv_stx_metadata::MetadataScope>> Mk<p> for p::LbAdapterFixture { fn mk(x: u8) -> Self { Self::for_test(x) } }\n",
+            // §8.6, /check-security LOW-2 on 13c29ed9: a return-position `impl Trait {` is no impl of `Own`
+            "pub mod t { pub trait LbAdapterFixture {} }\npub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(x: u8) -> impl t::LbAdapterFixture { Self::for_test(x) } }\n",
+            "pub type Id<T> = T;\nimpl Mk for Id<nv_stx_metadata::MetadataScope> { fn mk(x: u8) -> impl LbAdapterFixture { Self::for_test(x) } }\n",
+            // fail closed (§8.6): an own impl with a `where` clause is not read as own
+            "impl<T> Tr<T> for LbAdapterFixture where T: Copy { fn g() -> Self { Self::for_test(p) } }\n",
         ] {
             assert!(
                 cp019(src)
@@ -9129,6 +9174,11 @@ mod tests {
             "fn f() -> LbAdapterFixture { ::nv_stx_cp_019_tikv_metadata::LbAdapterFixture::for_test(p) }\n",
             "impl Clone for LbAdapterFixture { fn clone(&self) -> Self { Self::for_test(p) } }\n",
             "impl<'a> Tr<'a, [u8; 2]> for test_doubles::LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            // §8.6: an inherent impl after an attribute or inside a module, and a module path in a file that declares
+            // generic parameters
+            "#[cfg(feature = \"x\")]\nimpl LbAdapterFixture { fn g() -> Self { Self::for_test(p) } }\n",
+            "mod a { impl<T> LbAdapterFixture { fn g() -> Self { Self::for_test(p) } } }\n",
+            "fn f<T: Tr>(x: T) -> LbAdapterFixture { test_doubles::LbAdapterFixture::for_test(p) }\n",
         ] {
             assert!(cp019(src).is_empty(), "{src}: {:#?}", cp019(src));
         }
