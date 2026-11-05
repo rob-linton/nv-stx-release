@@ -1082,6 +1082,10 @@ sealed under a `key_id` the held ring lacks. Two causes produce it:
   step 7 while it answers an unknown key 403. Step 3a does not see this, because a ring is held. The residual is
   bounded to keys created during a delivery-skew window. §13 asks SEAM-13 for a "deliver before seal" rule: a new
   member is used to seal only after every `storage/q/cp-019` recipient has installed its generation.
+- **A corrupt `key_id` in one record.** A record whose stored `key_id` is damaged or tampered to a value the held ring
+  lacks also answers 503 at step 7. This is a fault confined to one record, but step 7 cannot tell it from the skew
+  above, because both name a member the ring lacks. It is part of the same named residual. Once both SEAM-13 rules
+  hold, a `key_id` the held ring lacks can only be this case, and step 7 can then answer it as an integrity fault.
 
 Only with both SEAM-13 rules is a step-7 failure after a held ring always an integrity fault and never an outage. 0.28
 does not claim the skew half closed. Scope matters too: today one cluster ring seals every record
