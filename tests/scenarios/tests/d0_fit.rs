@@ -1090,10 +1090,13 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
         line["host"]["cpus"]["cpu3"] =
             json!({"cur_khz": 1_000_000, "max_khz": 3_000_000, "busy": 90 * t, "idle": 10 * t});
     }
-    nodata(&s, "a CPU online mid-run, busy below its maximum");
+    // check-your-work A-2 (round 3): labelled throttled, not merely NoData for another reason
+    let doc = nodata(&s, "a CPU online mid-run, busy below its maximum");
+    assert_eq!(doc["throttled"], true);
     let mut s = samples();
     s[9]["host"]["cooling"]["cooling_device1"] = json!({"cur": 2, "max": 3});
-    nodata(&s, "a cooling device whose max_state grew, active");
+    let doc = nodata(&s, "a cooling device whose max_state grew, active");
+    assert_eq!(doc["throttled"], true);
     // check-your-work A1: an interval too short to measure (here 1 busy jiffy since the start record) gives no busy
     // fraction, so the idle cpu1 below its maximum is no signal; PRESERVE below
     let mut s = samples();
@@ -1106,6 +1109,60 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
         "a sub-tick interval: {}",
         doc["conditions"]["throttle"]
     );
+    // check-your-work HIGH-1 / check-security MED-1 (round 3): short intervals are added up, never dropped. Every
+    // record re-stamped at 5 jiffies per interval (a 0.05 s --interval-s), cpu0 busy at 2/3 of its maximum: throttled
+    let mut s = samples();
+    for (k, line) in s.iter_mut().enumerate() {
+        let k = k as u64;
+        line["host"]["cpus"]["cpu0"] =
+            json!({"cur_khz": 2_000_000, "max_khz": 3_000_000, "busy": 4 * k, "idle": k});
+        line["host"]["cpus"]["cpu1"] =
+            json!({"cur_khz": 3_000_000, "max_khz": 3_000_000, "busy": k, "idle": 4 * k});
+    }
+    let doc = nodata(&s, "5-jiffy intervals, busy below its maximum");
+    assert_eq!(doc["throttled"], true);
+    // ... and a start source never judged over 10 jiffies (its counters never move) was never measured: stale
+    let mut s = samples();
+    for line in &mut s {
+        line["host"]["cpus"]["cpu0"]["busy"] = json!(80);
+        line["host"]["cpus"]["cpu0"]["idle"] = json!(20);
+    }
+    let doc = nodata(&s, "a start source never judged");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
+    // check-security LOW-1 / check-your-work A-1 (round 3): with no source at the start, a later signal still
+    // throttles the run (the search runs before the no-source `unavailable`)
+    let no_source = || {
+        let mut s = samples();
+        for line in &mut s {
+            line["host"]["cpus"] = json!({});
+            line["host"]["cooling"] = json!({"cooling_device1": {"cur": 1, "max": 0}});
+            line["host"]["throttle_counts"] = json!({});
+        }
+        s
+    };
+    let mut s = no_source();
+    s[9]["host"]["cooling"]["cooling_device1"] = json!({"cur": 2, "max": 3});
+    let doc = nodata(&s, "no source at the start, a cooling device active later");
+    assert_eq!(doc["throttled"], true);
+    let mut s = no_source();
+    for line in &mut s[5..] {
+        let t = line["t"].as_f64().unwrap() as u64;
+        line["host"]["cpus"]["cpu3"] =
+            json!({"cur_khz": 1_000_000, "max_khz": 3_000_000, "busy": 90 * t, "idle": 10 * t});
+    }
+    let doc = nodata(
+        &s,
+        "no source at the start, a CPU busy below its maximum later",
+    );
+    assert_eq!(doc["throttled"], true);
+    // check-security probe L (round 3): a throttle source unreadable in a later record (a CPU online mid-run whose
+    // /proc/stat line does not parse) could throttle unseen: stale, never met
+    let mut s = samples();
+    s[9]["host"]["cpus"]["cpu3"] =
+        json!({"cur_khz": 1_000_000, "max_khz": 3_000_000, "busy": null, "idle": null});
+    s[9]["host"]["unavailable"] = json!({"cpus.cpu3.busy": "unparsable"});
+    let doc = nodata(&s, "a source unreadable mid-run");
+    assert_eq!(doc["conditions"]["throttle"]["reason"], "source-stale");
     // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
     // cur_state is 0: met
     let (_, doc, _) = score(&run, &samples());
@@ -1197,6 +1254,8 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     std::fs::create_dir_all(&cpufreq).unwrap();
     std::fs::write(cpufreq.join("scaling_cur_freq"), "3000000\n").unwrap();
     std::fs::write(cpufreq.join("scaling_max_freq"), "3000000\n").unwrap();
+    // check-your-work A-3 (round 3): an `online` that reads 1 is online, as cpu1..N have on a real host
+    std::fs::write(sys.join("devices/system/cpu/cpu0/online"), "1\n").unwrap();
     // cpu1 is offline (its `online` reads 0; /proc/stat does not list it): no source, never "unreadable"
     let off = sys.join("devices/system/cpu/cpu1");
     std::fs::create_dir_all(off.join("cpufreq")).unwrap();
@@ -1273,6 +1332,14 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     let mut child = fit_cmd(&all, &[("FIT_TEST", "1")]).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     std::fs::write(d.join("phase"), "big-put\n").unwrap();
+    // the stub /proc/stat advances by 120 jiffies (40 busy), so cpu0 gets a judged interval: a start cpufreq source
+    // never judged is NoData (check-security MED-1, #672 round 3). Renamed into place, so no sample reads half a file.
+    std::fs::write(
+        d.join("stat.new"),
+        "cpu  30 0 30 160 0 0 0 0 0 0\ncpu0 30 0 30 160 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+    std::fs::rename(d.join("stat.new"), d.join("stat")).unwrap();
     std::thread::sleep(Duration::from_millis(1200));
     std::fs::write(d.join("stop"), "").unwrap();
     let t0 = Instant::now();
