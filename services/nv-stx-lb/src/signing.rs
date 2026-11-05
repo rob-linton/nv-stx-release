@@ -39,7 +39,9 @@
 //!   a 503. Both paths reach it here: the grant cache's own check (`path` "cache") and the live META client, whose
 //!   SEAM-03 decoder refuses the answer first ([`FetchError::ForeignNamespace`], `path` "meta"). Each occurrence is
 //!   counted, and the error-level "peer contract violation" alarm is rate-limited to one line per (endpoint namespace,
-//!   path) per [`PEER_ALARM_WINDOW_NS`] ([`PeerAlarm`]). SEAM-14 binding check 2 stays CP-021's, after the signature.
+//!   path) per [`PEER_ALARM_WINDOW_NS`] ([`PeerAlarm`]); each line carries `suppressed`, the occurrences of that key
+//!   suppressed since its last line (SEAM-18 §3.4; fix round 3f). SEAM-14 binding check 2 stays CP-021's, after the
+//!   signature.
 //!   The third part of INV-S3-03, the serving member's namespace assignment, is the lb pipeline's (WP-D0-16 P5-3).
 //! - **Expiry (P5-3d-2).** `not_after_ms` is wall-clock time. The asynchronous front takes the request's
 //!   `QualifiedNow` and never serves a cached grant at or past it (`grant_for`; SEAM-14 §3.8, INV-AUZ-41): the grant is
@@ -50,7 +52,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{ErrorCode, NvStxError, auz};
@@ -73,10 +75,12 @@ pub(crate) const REFETCH_REUSE_NS: u64 = 1_000_000_000;
 /// Bound on the refetch flight table: in-flight and recently completed refetches (one per grant-cache key).
 pub(crate) const MAX_FLIGHTS: usize = MAX_ENTRIES;
 /// (Fix round 3e) The foreign-namespace alarm logs at most one line per (endpoint namespace, path) per 60 s on the
-/// provider's boottime clock; every occurrence is still counted ([`PeerAlarm`]).
+/// provider's boottime clock; every occurrence is still counted, and the next line of a key carries the number
+/// suppressed since its last one (fix round 3f; [`PeerAlarm`]).
 pub(crate) const PEER_ALARM_WINDOW_NS: u64 = 60_000_000_000;
 /// Bound on the alarm's (endpoint namespace, path) map: when it is full, a new key first drops the keys whose window has
-/// passed, then evicts the key logged longest ago (whose next event then logs).
+/// passed, then evicts the key logged longest ago. A dropped or evicted key's next event logs, with `suppressed` 0: its
+/// earlier suppressed count stays only in the per-path counter.
 pub(crate) const PEER_ALARM_MAX_KEYS: usize = 1_024;
 /// The alarm's `path` field for the grant cache's own check ([`LbSigningKeyProvider`]'s `admit`).
 pub(crate) const PATH_CACHE: &str = "cache";
@@ -106,11 +110,16 @@ impl AlarmPath {
 ///
 /// [`PeerAlarm::should_log`] counts every occurrence on its path, then answers whether this one is logged: the first
 /// event of a (namespace, path) key logs, a repeat within [`PEER_ALARM_WINDOW_NS`] of the last logged one is
-/// suppressed, and the first after the window logs again. It decides only whether a line is written, never the request's
-/// answer (SEAM-18 INV-TEL-36). The map is bounded by [`PEER_ALARM_MAX_KEYS`]. No metric is exported: the counts are the
-/// lb's own, until SEAM-18 registers the kind and its rows.
+/// suppressed and counted against the key, and the first after the window logs again, carrying that count as its
+/// `suppressed` field (SEAM-18 §3.4: WARN and above are rate-limited with an explicit `suppressed` count; fix round 3f).
+/// It decides only whether a line is written, never the request's answer (SEAM-18 INV-TEL-36). The map is bounded by
+/// [`PEER_ALARM_MAX_KEYS`]; a key dropped from it loses its suppressed count, which the per-path counter still holds, as
+/// it holds a count no later event of the key reports (nothing is flushed on stop). The limiter never waits: it takes its
+/// map without blocking, and on contention the line is logged unremembered (fix round 3f, F8). No metric is exported:
+/// the counts are the lb's own, until SEAM-18 registers the kind and its rows.
 pub(crate) struct PeerAlarm {
-    last_logged: Mutex<HashMap<(NamespaceId, AlarmPath), u64>>,
+    /// Per (endpoint namespace, path): the boottime of the key's last logged line, and the occurrences suppressed since.
+    last_logged: Mutex<HashMap<(NamespaceId, AlarmPath), (u64, u64)>>,
     cache_occurrences: AtomicU64,
     meta_occurrences: AtomicU64,
 }
@@ -132,35 +141,53 @@ impl PeerAlarm {
         }
     }
 
-    /// Counts one occurrence on `path` for the endpoint namespace `ns` at `clock`'s now; `true` when it is to be logged.
+    /// Counts one occurrence on `path` for the endpoint namespace `ns` at `clock`'s now. `Some(n)` when it is to be
+    /// logged, n being the key's occurrences suppressed since its last logged line (0 on the key's first line, and on its
+    /// first line after it left the map); `None` when it is suppressed, the key's count then incremented (saturating).
+    /// It never waits for its map: while another caller holds it, the answer is `Some(0)`, a line logged unremembered.
     pub(crate) fn should_log<C: MonotonicClock>(
         &self,
         clock: &C,
         ns: NamespaceId,
         path: AlarmPath,
-    ) -> bool {
+    ) -> Option<u64> {
         // every occurrence is counted, the suppressed ones too: classified by cause, the count only observes
         self.counter(path).fetch_add(1, Ordering::Relaxed);
         let now = clock.boottime_ns();
-        // the answer comes first: a short in-memory critical section (one map lookup, at most one bounded sweep) with no
-        // I/O under it; the caller logs, if at all, after the lock is released
-        let mut last = self.last_logged.lock().unwrap_or_else(|p| p.into_inner());
+        // the answer comes first and the limiter never waits (the answer-first rule of SEAM-14 0.28; fix round 3f, F8): a
+        // short in-memory critical section (one map lookup, at most one bounded sweep) with no I/O under it, entered only
+        // when the map is free. On contention the line is logged unremembered: this occurrence is already counted above,
+        // the key's entry is not touched, and its suppressed count is reported on its next due line. A poisoned map is
+        // still recovered. The caller logs, if at all, after the lock is released.
+        let mut last = match self.last_logged.try_lock() {
+            Ok(last) => last,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return Some(0),
+        };
         let key = (ns, path);
-        if let Some(at) = last.get(&key) {
+        if let Some((at, suppressed)) = last.get_mut(&key) {
             if now.saturating_sub(*at) < PEER_ALARM_WINDOW_NS {
-                return false;
+                *suppressed = suppressed.saturating_add(1);
+                return None;
             }
-        } else if last.len() >= PEER_ALARM_MAX_KEYS {
-            last.retain(|_, at| now.saturating_sub(*at) < PEER_ALARM_WINDOW_NS);
+            // a resident key whose window has passed reports what it suppressed, and starts a new window and count
+            let n = *suppressed;
+            *at = now;
+            *suppressed = 0;
+            return Some(n);
+        }
+        if last.len() >= PEER_ALARM_MAX_KEYS {
+            // a dropped or evicted key's count leaves with it; the per-path counter above still holds every occurrence
+            last.retain(|_, (at, _)| now.saturating_sub(*at) < PEER_ALARM_WINDOW_NS);
             if last.len() >= PEER_ALARM_MAX_KEYS {
-                let oldest = last.iter().min_by_key(|(_, at)| **at).map(|(k, _)| *k);
+                let oldest = last.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k);
                 if let Some(oldest) = oldest {
                     last.remove(&oldest);
                 }
             }
         }
-        last.insert(key, now);
-        true
+        last.insert(key, (now, 0));
+        Some(0)
     }
 
     /// Every occurrence counted on `path`, logged or suppressed (tests only).
@@ -648,16 +675,17 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             }
             Err(FetchError::ForeignNamespace { rule }) => {
                 // SEAM-03 INV-MD-34: the live META path; SEAM-03's decoder refused an answer naming another namespace
-                if self
-                    .alarm
-                    .should_log(&self.clock, endpoint_namespace, AlarmPath::Meta)
+                if let Some(suppressed) =
+                    self.alarm
+                        .should_log(&self.clock, endpoint_namespace, AlarmPath::Meta)
                 {
-                    // SEAM-18 INV-TEL-07: the path, the endpoint's namespace ID and the decoder's rule only; never the
-                    // access key ID or any key material
+                    // SEAM-18 INV-TEL-07: the path, the endpoint's namespace ID, the decoder's rule and the suppressed
+                    // count only; never the access key ID or any key material
                     tracing::error!(
                         path = AlarmPath::Meta.label(),
                         endpoint_namespace = %endpoint_namespace,
                         rule,
+                        suppressed,
                         "peer contract violation: a LookupCredential answer names another namespace than the endpoint's; answered as an unknown key"
                     );
                 }
@@ -677,16 +705,17 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         // binding check 2, which CP-021 still runs after the signature (fix round 3e, the SEAM-14 owner's revised ruling
         // on G2).
         if answer.namespace_id != endpoint_namespace {
-            if self
-                .alarm
-                .should_log(&self.clock, endpoint_namespace, AlarmPath::Cache)
+            if let Some(suppressed) =
+                self.alarm
+                    .should_log(&self.clock, endpoint_namespace, AlarmPath::Cache)
             {
-                // SEAM-18 INV-TEL-07: the path and the two namespace IDs only; never the access key ID or any key
-                // material
+                // SEAM-18 INV-TEL-07: the path, the two namespace IDs and the suppressed count only; never the access
+                // key ID or any key material
                 tracing::error!(
                     path = AlarmPath::Cache.label(),
                     endpoint_namespace = %endpoint_namespace,
                     answer_namespace = %answer.namespace_id,
+                    suppressed,
                     "peer contract violation: a LookupCredential answer names another namespace than the endpoint's; answered as an unknown key"
                 );
             }
@@ -1237,34 +1266,34 @@ mod tests {
     /// layer, so the answer is asserted, never the log output). The first event of a (namespace, path) key logs; a repeat
     /// within the window is suppressed, up to its last nanosecond; the first event at the window's end logs again, and
     /// the window restarts there. Every event is counted, the suppressed ones too. Mutants MF18a (never suppress) and
-    /// MF18b (always suppress) turn it red.
+    /// MF18b (always suppress) turn it red. (Fix round 3f: `Some` is "logs", `None` is "suppressed".)
     #[test]
     fn the_peer_alarm_logs_the_first_suppresses_repeats_and_logs_after_the_window() {
         let clock = Clock::default();
         let a = PeerAlarm::new();
         let ns = nsid(1);
         assert!(
-            a.should_log(&&clock, ns, AlarmPath::Cache),
+            a.should_log(&&clock, ns, AlarmPath::Cache).is_some(),
             "the first event logs"
         );
         clock.advance(1);
         assert!(
-            !a.should_log(&&clock, ns, AlarmPath::Cache),
+            a.should_log(&&clock, ns, AlarmPath::Cache).is_none(),
             "a repeat is suppressed"
         );
         clock.advance(PEER_ALARM_WINDOW_NS - 2);
         assert!(
-            !a.should_log(&&clock, ns, AlarmPath::Cache),
+            a.should_log(&&clock, ns, AlarmPath::Cache).is_none(),
             "suppressed to the window's last nanosecond"
         );
         clock.advance(1);
         assert!(
-            a.should_log(&&clock, ns, AlarmPath::Cache),
+            a.should_log(&&clock, ns, AlarmPath::Cache).is_some(),
             "after the window it logs again"
         );
         clock.advance(1);
         assert!(
-            !a.should_log(&&clock, ns, AlarmPath::Cache),
+            a.should_log(&&clock, ns, AlarmPath::Cache).is_none(),
             "the window restarts at the line logged"
         );
         assert_eq!(
@@ -1282,18 +1311,18 @@ mod tests {
         let clock = Clock::default();
         let a = PeerAlarm::new();
         let (n1, n2) = (nsid(1), nsid(2));
-        assert!(a.should_log(&&clock, n1, AlarmPath::Cache));
+        assert!(a.should_log(&&clock, n1, AlarmPath::Cache).is_some());
         assert!(
-            a.should_log(&&clock, n1, AlarmPath::Meta),
+            a.should_log(&&clock, n1, AlarmPath::Meta).is_some(),
             "the META path of the same namespace has its own window"
         );
         assert!(
-            a.should_log(&&clock, n2, AlarmPath::Cache),
+            a.should_log(&&clock, n2, AlarmPath::Cache).is_some(),
             "another namespace has its own window"
         );
-        assert!(!a.should_log(&&clock, n1, AlarmPath::Cache));
-        assert!(!a.should_log(&&clock, n1, AlarmPath::Meta));
-        assert!(!a.should_log(&&clock, n2, AlarmPath::Cache));
+        assert!(a.should_log(&&clock, n1, AlarmPath::Cache).is_none());
+        assert!(a.should_log(&&clock, n1, AlarmPath::Meta).is_none());
+        assert!(a.should_log(&&clock, n2, AlarmPath::Cache).is_none());
         assert_eq!(a.occurrences(AlarmPath::Cache), 4);
         assert_eq!(a.occurrences(AlarmPath::Meta), 2);
         assert_eq!(AlarmPath::Cache.label(), "cache");
@@ -1302,40 +1331,173 @@ mod tests {
 
     /// The map is bounded: at most [`PEER_ALARM_MAX_KEYS`] keys; a new key when it is full evicts the key logged longest
     /// ago (whose next event then logs again), while a recent key stays suppressed. A key whose window has passed is
-    /// dropped before anything live is evicted.
+    /// dropped before anything live is evicted. (Fix round 3f, the suppressed counts.) The evicted key and the dropped
+    /// key each had one suppressed repeat, and each next line reports 0: the count left the map with the key. A
+    /// resident key whose window has passed reports its 1. The per-path counter still counts every occurrence.
     #[test]
     fn the_peer_alarm_map_is_bounded_and_evicts_the_oldest() {
         let clock = Clock::default();
         let a = PeerAlarm::new();
         let max = u32::try_from(PEER_ALARM_MAX_KEYS).unwrap();
         for i in 0..max {
-            assert!(a.should_log(&&clock, nsid(i), AlarmPath::Cache));
+            assert_eq!(a.should_log(&&clock, nsid(i), AlarmPath::Cache), Some(0));
+            if i == 0 {
+                // the clock unchanged, so nsid(0) stays the key logged longest ago
+                assert_eq!(
+                    a.should_log(&&clock, nsid(0), AlarmPath::Cache),
+                    None,
+                    "the oldest key suppresses one repeat before the map fills"
+                );
+            }
             clock.advance(1);
         }
         assert_eq!(a.tracked(), PEER_ALARM_MAX_KEYS);
-        assert!(
+        assert_eq!(
             a.should_log(&&clock, nsid(max), AlarmPath::Cache),
+            Some(0),
             "a new key logs"
         );
         assert_eq!(a.tracked(), PEER_ALARM_MAX_KEYS, "bounded");
-        assert!(
+        assert_eq!(
             a.should_log(&&clock, nsid(0), AlarmPath::Cache),
-            "the oldest key was evicted, so it logs again"
+            Some(0),
+            "the oldest key was evicted, so it logs again, its suppressed repeat gone with it"
         );
         assert_eq!(a.tracked(), PEER_ALARM_MAX_KEYS, "still bounded");
-        assert!(
-            !a.should_log(&&clock, nsid(max - 1), AlarmPath::Cache),
+        assert_eq!(
+            a.should_log(&&clock, nsid(max - 1), AlarmPath::Cache),
+            None,
             "a recent key is still suppressed"
         );
-        // past every window: a new key drops the expired keys instead of evicting a live one
+        assert_eq!(
+            a.should_log(&&clock, nsid(max), AlarmPath::Cache),
+            None,
+            "the new key suppresses one repeat"
+        );
+        // past every window
         clock.advance(PEER_ALARM_WINDOW_NS);
-        assert!(a.should_log(&&clock, nsid(max + 1), AlarmPath::Cache));
-        assert_eq!(a.tracked(), 1, "the expired keys were dropped");
+        assert_eq!(
+            a.should_log(&&clock, nsid(max - 1), AlarmPath::Cache),
+            Some(1),
+            "a resident key whose window has passed reports its suppressed repeat"
+        );
+        assert_eq!(
+            a.tracked(),
+            PEER_ALARM_MAX_KEYS,
+            "a resident key sweeps nothing"
+        );
+        // a new key drops the expired keys instead of evicting a live one
+        assert_eq!(
+            a.should_log(&&clock, nsid(max + 1), AlarmPath::Cache),
+            Some(0)
+        );
+        assert_eq!(
+            a.tracked(),
+            2,
+            "the expired keys were dropped: only the key just logged and the new key remain"
+        );
+        assert_eq!(
+            a.should_log(&&clock, nsid(max), AlarmPath::Cache),
+            Some(0),
+            "a dropped key's next line starts at 0, its suppressed repeat gone with it"
+        );
         assert_eq!(
             a.occurrences(AlarmPath::Cache),
-            u64::from(max) + 4,
-            "every event counted"
+            u64::from(max) + 8,
+            "every event counted, the suppressed repeats of the evicted and the dropped key too"
         );
+    }
+
+    /// Fix round 3f (SEAM-18 §3.4: WARN and above are rate-limited with an explicit `suppressed` count). A logged line
+    /// carries the occurrences of its key suppressed since the key's last line: the first line 0, the line after two
+    /// suppressed repeats 2, and the line after a window with no repeat 0 again. A suppressed event returns `None`.
+    /// Mutants MF19 (the count is never accumulated) and MF19b (it is not reset when a line is due) turn it red.
+    #[test]
+    fn the_peer_alarm_reports_the_suppressed_count_on_the_next_line() {
+        let clock = Clock::default();
+        let a = PeerAlarm::new();
+        let ns = nsid(1);
+        assert_eq!(
+            a.should_log(&&clock, ns, AlarmPath::Meta),
+            Some(0),
+            "the first line reports 0"
+        );
+        clock.advance(1);
+        assert_eq!(a.should_log(&&clock, ns, AlarmPath::Meta), None);
+        clock.advance(1);
+        assert_eq!(a.should_log(&&clock, ns, AlarmPath::Meta), None);
+        clock.advance(PEER_ALARM_WINDOW_NS);
+        assert_eq!(
+            a.should_log(&&clock, ns, AlarmPath::Meta),
+            Some(2),
+            "the next line after the window reports the two suppressed repeats"
+        );
+        clock.advance(PEER_ALARM_WINDOW_NS);
+        assert_eq!(
+            a.should_log(&&clock, ns, AlarmPath::Meta),
+            Some(0),
+            "a fresh window with no repeat reports 0: the count was reset by the last line"
+        );
+        clock.advance(1);
+        assert_eq!(a.should_log(&&clock, ns, AlarmPath::Meta), None);
+        clock.advance(PEER_ALARM_WINDOW_NS);
+        assert_eq!(a.should_log(&&clock, ns, AlarmPath::Meta), Some(1));
+        assert_eq!(
+            a.occurrences(AlarmPath::Meta),
+            7,
+            "the per-path counter counts every occurrence"
+        );
+        assert_eq!(a.occurrences(AlarmPath::Cache), 0);
+    }
+
+    /// Fix round 3f, F8 (the SEAM-14 owner's MED-1: the limiter never waits). DENY of waiting: while the test holds the
+    /// alarm's map, a call from another thread answers at once with `Some(0)`, a line logged unremembered; the per-path
+    /// counter counted it and the key's entry is untouched. The call runs on a spawned thread behind a bounded
+    /// `recv_timeout`, so a limiter that blocks fails the test instead of hanging it. PRESERVE: once the map is free,
+    /// suppression resumes for the key logged before (`None`), and its next line after the window reports 1, the one
+    /// suppressed repeat (the contended line, already logged, is not in it). Mutant MF20 (`lock()` put back) turns it red.
+    #[test]
+    fn the_peer_alarm_never_waits_for_its_map() {
+        let clock = Arc::new(Clock::default());
+        let a = Arc::new(PeerAlarm::new());
+        let ns = nsid(1);
+        assert_eq!(a.should_log(&&*clock, ns, AlarmPath::Cache), Some(0));
+        let held = a.last_logged.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (a2, c2) = (Arc::clone(&a), Arc::clone(&clock));
+        std::thread::spawn(move || {
+            let _ = tx.send(a2.should_log(&&*c2, ns, AlarmPath::Cache));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(
+            got,
+            Ok(Some(0)),
+            "DENY of waiting: with the map held, the call answers at once, a line logged unremembered"
+        );
+        assert_eq!(
+            a.occurrences(AlarmPath::Cache),
+            2,
+            "the contended occurrence is counted"
+        );
+        assert_eq!(
+            held.get(&(ns, AlarmPath::Cache)),
+            Some(&(0, 0)),
+            "the key's entry is untouched"
+        );
+        drop(held);
+        clock.advance(1);
+        assert_eq!(
+            a.should_log(&&*clock, ns, AlarmPath::Cache),
+            None,
+            "PRESERVE: with the map free, suppression resumes"
+        );
+        clock.advance(PEER_ALARM_WINDOW_NS);
+        assert_eq!(
+            a.should_log(&&*clock, ns, AlarmPath::Cache),
+            Some(1),
+            "the next line reports the one suppressed repeat"
+        );
+        assert_eq!(a.occurrences(AlarmPath::Cache), 4);
     }
 
     /// DENY: an answer outside its shape (65 buckets) fails closed, as CP-019's failure `AUZ_DEPENDENCY_UNAVAILABLE`

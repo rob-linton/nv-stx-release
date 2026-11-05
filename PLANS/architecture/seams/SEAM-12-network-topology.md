@@ -853,7 +853,7 @@ no same-layer edge to `nv-stx-net` (SEAM-01 §3.3). It is not SEAM-02's `Endpoin
 `(EndpointId, EndpointGeneration)` pair carried in `RequestContext.endpoint`; a resolved alias supplies that pair as
 `(endpoint_id, generation)`.
 
-**Bed interim (0.8, WP-D0-16 P5-3d-2; SEAM-03 OD-MD-29)** [PROPOSED]. Until the endpoint subscription and
+**Bed interim (0.10, WP-D0-16 P5-3d-2; SEAM-03 OD-MD-29)** [PROPOSED]. Until the endpoint subscription and
 `project()` exist, nv-stx-lb's endpoint view on the bed comes from the `identity.files.endpoints` fixture
 (`nv-stx.lb-endpoints.v1`, `services/nv-stx-lb/src/pipeline/endpoint.rs`).
 - **Where it loads:** only in a `bed-file-identity` build, and the load is refused unless the admission-signers trust

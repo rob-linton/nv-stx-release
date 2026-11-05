@@ -1268,3 +1268,130 @@ fn a_foreign_namespace_meta_answer_answers_as_an_unknown_key() {
         auz::AUZ_CREDENTIAL_UNKNOWN
     );
 }
+
+/// Fix round 3f, F9 (nv-stx's LOW-1 at ef3ea68a): restores the pin round 3e lost, that only the namespace refusal is
+/// classified as foreign. Over a real session, through `MetaCredentialFetch` and the provider's `grant_for`, one fixture
+/// (one access key of namespace `NS`, its endpoint, one provider), storage played by the front end's double.
+/// DENY: the double answers the endpoint's OWN namespace with a 31-byte `k_signing` (`short_key`, outside its SEAM-03
+/// shape); SEAM-03's decoder refuses it on a rule other than the namespace one, and the request is answered 503
+/// `AUZ_DEPENDENCY_UNAVAILABLE`, never `AUZ_CREDENTIAL_UNKNOWN`; the alarm counters stay at 0 on both paths, and nothing
+/// is cached. PRESERVE on the same fixture: the next answer names another namespace, and it still gets the unknown key's
+/// answer and is counted on the META path; the answer after that is healthy and granted. Mutant MF21 (every decode
+/// refusal classified as foreign) turns the DENY red.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn a_malformed_own_namespace_meta_answer_stays_a_503_with_no_alarm() {
+    use crate::pipeline::double::{Cred, CredState, Double};
+    use crate::session::tests::acceptor::MetaSeen;
+    use crate::signing::AlarmPath;
+    struct Clock;
+    impl MonotonicClock for Clock {
+        fn boottime_ns(&self) -> u64 {
+            1
+        }
+    }
+    struct NoLookup;
+    impl CredentialLookup for NoLookup {
+        fn lookup(&self, _: &LookupCredential) -> Result<CredentialAnswer, NvStxError> {
+            Err(NvStxError::builder(auz::AUZ_DEPENDENCY_UNAVAILABLE).build())
+        }
+    }
+    let g = golden_lookup();
+    let akid_text = String::from_utf8(g.access_key_id.clone()).expect("ascii akid");
+    let mut other = NS;
+    other[0] ^= 0x01;
+    let double = |short_key: bool, answer_namespace: Option<[u8; 16]>| {
+        let mut d = Double::new(
+            vec![Cred {
+                akid: akid_text.clone(),
+                secret: "f9-secret".into(),
+                principal: [0x66; 16],
+                namespace: NS,
+                state: CredState::Active,
+            }],
+            Vec::new(),
+        );
+        d.short_key = short_key;
+        d.answer_namespace = answer_namespace;
+        d
+    };
+    // request 0: a short key in the endpoint's own namespace; 1: another namespace; 2: healthy
+    let peers = Arc::new([
+        double(true, None),
+        double(false, Some(other)),
+        double(false, None),
+    ]);
+    let own_ep = EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: g.endpoint,
+            generation: EndpointGeneration::new(g.endpoint_generation.get()).expect("gen"),
+        },
+        scope: ep(),
+    };
+    let akid = AccessKeyId::new(&g.access_key_id).expect("akid");
+    let date = SigV4Date::new(g.date).expect("date");
+    let region = SigningRegion::new(g.region.as_bytes()).expect("region");
+    let provider = Arc::new(LbSigningKeyProvider::new(NoLookup, Clock));
+    let p2 = Arc::clone(&provider);
+    let (got, _, r) = with_meta(
+        "m-ans-short",
+        |s| {
+            let mut sc = Script::meta(s, Vec::new());
+            sc.responder = Some(Arc::new(move |seen: &MetaSeen, n: usize| {
+                peers[n.min(2)].respond(seen.method, &seen.namespace, &seen.body)
+            }));
+            sc
+        },
+        async move |m| {
+            let ask = async |last: u8| {
+                let h = header(NS, last);
+                let f = MetaCredentialFetch {
+                    client: &m,
+                    header: &h,
+                };
+                p2.grant_for(&f, &own_ep, &akid, date, &region, &qnow())
+                    .await
+            };
+            let short = ask(1).await.err().map(|e| e.0.to_status());
+            let after_short = (
+                p2.alarm_occurrences(AlarmPath::Meta),
+                p2.alarm_occurrences(AlarmPath::Cache),
+                p2.counters().0,
+            );
+            let foreign = ask(2).await.err().map(|e| e.0.to_status());
+            let healthy = ask(3).await.is_ok();
+            (short, after_short, foreign, healthy)
+        },
+    );
+    let (short, after_short, foreign, healthy) = got;
+    let short = short.expect("DENY: refused");
+    assert_eq!(
+        ErrorCode::from_wire(short.code),
+        Some(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        "DENY: a malformed answer in the endpoint's own namespace is 503 AUZ_DEPENDENCY_UNAVAILABLE"
+    );
+    assert_ne!(
+        ErrorCode::from_wire(short.code),
+        Some(auz::AUZ_CREDENTIAL_UNKNOWN),
+        "DENY: never the unknown key's answer"
+    );
+    assert_eq!(
+        after_short,
+        (0, 0, 0),
+        "DENY: no alarm on either path, and nothing cached"
+    );
+    let foreign = foreign.expect("PRESERVE: the foreign answer is refused");
+    assert_eq!(
+        ErrorCode::from_wire(foreign.code),
+        Some(auz::AUZ_CREDENTIAL_UNKNOWN),
+        "PRESERVE: a foreign answer still answers as an unknown key"
+    );
+    assert_eq!(
+        provider.alarm_occurrences(AlarmPath::Meta),
+        1,
+        "PRESERVE: counted on the META path"
+    );
+    assert_eq!(provider.alarm_occurrences(AlarmPath::Cache), 0);
+    assert!(healthy, "PRESERVE: a healthy answer is granted");
+    assert_eq!(r.meta.len(), 3, "one C2 read per request");
+}
