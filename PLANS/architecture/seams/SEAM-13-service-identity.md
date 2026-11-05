@@ -509,7 +509,7 @@ The request of §13 item 5 is answered.
    | Development entry and production re-entry (SEAM-19 §3.21): Production or ProductionIneligible → EnteringDevelopment, EnteringDevelopment → Development (`development_epoch` + 1), an aborted entry EnteringDevelopment → Production, and ProductionIneligible → Production | `0x8013` keys 5, 6 | `Ordinary`: refusing one leaves the node in its more restrictive state |
    | Development exit (SEAM-19 §3.21): Development → Disabling (`development_epoch` + 1) and Disabling → ProductionIneligible | `0x8013` keys 5, 6 | `Recovery` |
    | A consumed enrollment claim (SEAM-23) | `0x8020` | `Ordinary` |
-   | (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) A console-binding reservation: a create's pending `0x8021` carrying the generation the card reserved, with the `ConsoleBinding` clamps it carries (§3.16 "The `ConsoleBinding` subject", rules 1 and 3). A pending record moving to `removed` or `expired` keeps its generation and is no floor change | `0x8021`, and the record OD-CON-29 names for the clamps | `Ordinary`: refusing it leaves the card as it was, and no create is sent |
+   | (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) A console-binding reservation: a create's pending `0x8021` carrying the generation the card reserved, with the `ConsoleBinding` clamps it carries (§3.16 "The `ConsoleBinding` subject", rules 1 and 3). A pending record moving to `removed` (cancelled, denied or expired, SEAM-23 0.5 §3.5.2) keeps its generation and is no floor change | `0x8021`, and the record OD-CON-29 names for the clamps | `Ordinary`: refusing it leaves the card as it was, and no create is sent |
    | A console binding activated, renewed or transferred in; re-authorized (Revoked → Active, SEAM-23 §3.6.3); a transfer started (Active → Transferring, SEAM-23 §3.7.1: its batch also journals the `transfer` claim, and refusing it leaves the current binding as it was, revoking nothing); or a transfer aborted or expired (Transferring → Active); or (0.31) a transfer completed (the old binding Transferring → Revoked in the §3.7.1 batch that activates the new binding: the transfer-completion operation) | `0x8021` | `Ordinary` |
    | A console unbind (local unregister: Active → Removed, Revoked → Removed or (0.31) Transferring → Removed, SEAM-23 §3.5.2, §3.7.3; the floors are kept) or a binding-credential revocation (Active → Revoked or (0.31) Transferring → Revoked: a credential revoked locally by the node administrator's revoke route, or by the console through the card's handler `con.binding.console_revoked`, SEAM-23 §3.6.2; the diagram's "card-side revoke" is that handler). (0.31) The two Transferring exits cancel the pending transfer in the same batch; they are [PROPOSED] in SEAM-23 0.5 (§3.5.2 "Leaving `Transferring`", lane nv-stx3), which lands after this version | `0x8021`, and for the two Transferring exits the `transfer` claim's `0x8023` moving to cancelled, which SEAM-23 0.5 classifies as Recovery-class as that record's owning seam | `Recovery` |
 
@@ -2031,7 +2031,8 @@ holds (`FloorStore::load`; floors are kept across unregister).
        `request_id` and a resume after a restart. Once the reservation is journalled the floor is g, so a re-read
        would propose g + 1.
    - **At `binding_floor` = `u64::MAX`** the card makes no reservation and sends no create, before any journal write.
-     The local route's answer is SEAM-23's and SEAM-17's under OD-CON-29.
+     The local route's answer is SEAM-23's and SEAM-17's under OD-CON-29 (agreed with nv-stx3: SEAM-02's
+     `DM_GENERATION_OVERFLOW`).
    - **After a restart**, while the in-memory revoked set is missing (before the first verified snapshot, §3.3 item
      8), the card makes no reservation: the create is refused with `ID_REVOCATION_FEED_STALE`. The exception is a card
      with no feed at all (rule 2's fourth state). The reason is rule 3: clamps that were not yet durable are lost on
@@ -2046,7 +2047,8 @@ holds (`FloorStore::load`; floors are kept across unregister).
      reservation g2 would sit below g2, and a revocation of g2 would cover it.
    - **Crash window.** The reservation is durable before the create is sent, so no console holds a g that the card's
      floor does not count. After a crash the card either resumes the same request with the stored g or ends it
-     (SEAM-23 0.5 §3.5.2: the pending record is set to `removed` and g is kept). Its next create proposes g + 1. The
+     (the pending record is set to `removed`, SEAM-23 0.5 §3.5.2, and under this rule keeps g; a 0.5 pending record
+     carries no `binding_generation`, so the key that holds g is OD-CON-29's). Its next create proposes g + 1. The
      console-side supersede of an unredeemed reservation for the same node and `MK` is OD-CON-29's (SEAM-23); these
      rules do not depend on it.
 2. **A covered binding is not re-authorized.** A re-authorization (SEAM-23 0.5 §3.6.3: the same console, the same
@@ -2071,7 +2073,8 @@ holds (`FloorStore::load`; floors are kept across unregister).
    stays re-authorizable, as SEAM-23 0.5's §3.4.3 table and §3.5.2 diagram (both pointing to §3.6.3) say.
 3. **A `ConsoleBinding` entry's bound is clamped once.** When the card first applies an entry (in memory, on receipt,
    §3.3 item 8), it fixes the bound it enforces at min(`below_binding_generation`, floor + 1), using the floor at that
-   apply.
+   apply. The floor is read through the journal's single writer, after any reservation already being written commits,
+   so a clamp never misses a reservation in flight.
    - A legitimate entry names a generation reserved on this card, which is at most the floor, so the clamp leaves it
      unchanged. A hostile or erroneous higher bound covers no generation the card has not yet reserved.
    - **When the clamp becomes durable.** The clamped value is fixed at first apply and is durable no later than the
@@ -2082,20 +2085,34 @@ holds (`FloorStore::load`; floors are kept across unregister).
 
      Only a reservation raises the floor, so the floor cannot move between the apply and the durable write. The
      clamps never go in the feed advance's batch, which can take the `Teardown` branch (§3.3 item 8).
-   - **Never re-clamped.** A re-delivered or snapshot copy of an entry whose `id` has a stored clamp uses the stored
-     value; it is never re-clamped at a later floor.
-     - For `ConsoleBinding`, the stricter-of-two merge (§3.3 item 8) compares clamped values, and merging never
-       raises a stored clamp.
-     - The durable feed state keeps the entry as signed. Enforcement and rule 2 read min(entry bound, stored clamp),
-       both after a committed advance and after a restart.
-   - **Where it is recorded.** The record that holds the clamp is OD-CON-29's to name (§13 item 5). SEAM-13 states the
-     rule, not the encoding.
+   - **What is stored.** For each entry, keyed by (`id`, `subject`) as the revoked set is (§3.3 item 8), the card
+     stores two values: the bound as signed at the apply that set the clamp, and the clamp.
+   - **Never re-clamped.** A re-delivered or snapshot copy whose signed bound is at or below the stored signed bound
+     uses the stored clamp, at whatever floor it arrives. So a restart that re-delivers an entry does not re-clamp it
+     at the higher floor.
+   - **A raised bound is a new apply.** A copy under the same (`id`, `subject`) with a strictly higher signed bound
+     (the feed revoking a newer generation under an existing entry) is applied like a first apply:
+     - the clamp becomes max(stored clamp, min(new bound, floor + 1)) at that apply's floor;
+     - it is stored with the new signed bound;
+     - it becomes durable the same way.
+
+     Ignoring the raise would leave a feed-revoked binding re-authorizable, which fails open. A hostile raise covers
+     only generations at or below the current floor, which is no more than a hostile new `id` can do (the first
+     residual below).
+   - **Never lowered.** A stored clamp never decreases, and the stricter-of-two merge (§3.3 item 8) is one of these
+     applies. A snapshot that omits an entry leaves its stored clamp in place, which fails closed.
+   - **What enforcement reads.** The durable feed state keeps the entry as signed. Enforcement and rule 2 read
+     min(entry bound, stored clamp), both after a committed advance and after a restart.
+   - **Where it is recorded.** OD-CON-29's choice, agreed with nv-stx3, is that each reservation's pending `0x8021`
+     carries the cumulative map from (`id`, `subject`) to (signed bound, clamp). SEAM-23 names the encoding and the
+     map's cap, with a refusal when the map would overflow it. SEAM-13 states the rule, not the encoding.
 
 What the three rules give:
 - no two consoles hold one generation for this card;
 - a binding the card accepts under rule 1 is above every binding it holds or held;
 - a binding that a held `ConsoleBinding` entry covers is not re-authorized at redeem;
-- an entry covers no binding the card reserves after the entry's first apply.
+- an entry covers no binding the card reserves after the entry's latest apply (its first apply, or a raise of its
+  signed bound).
 
 What they do not give:
 - That an entry never covers a generation that is pending or active when the entry is first applied. Such an entry,
@@ -2105,13 +2122,17 @@ What they do not give:
 - That verifier consumers see the clamp. The verifier mirror keeps the entry as signed, so they can deny a binding the
   card accepts under a hostile bound. This fails closed (availability only).
 - A bounded journal. The card keeps one `0x8021` per create until a SEAM-19 version folds expired reservations into
-  the maximum.
+  the maximum. The stored clamps also grow, by one per `ConsoleBinding` entry this node has applied, up to SEAM-23's
+  cap.
+- That the card refuses to activate a reservation a later raised clamp covers. Rule 1 checks only the exact
+  generation at redeem. Such a binding is still refused re-authorization, and verifier consumers deny it, so this
+  fails closed.
 - That a covered binding gets no new credential at all. Channel renewal (`con.credential.renew`, SEAM-23 0.5 §3.6.1)
   and continuity rotation (`con.key.rotate`, §3.6.4) issue a new credential under the same `binding_generation`
   without a redeem, and neither reads the feed today.
 
-Two OD-CON-29 points stay with its co-decider (§13 item 5): where the clamp is recorded, and whether the card's
-renewal and rotation paths read the feed. The tests are OD-CON-29's (CT-CON-56, in SEAM-23, lane nv-stx3). SEAM-13
+One OD-CON-29 point stays with its co-decider (§13 item 5): whether the card's renewal and rotation paths read the
+feed. The tests are OD-CON-29's (CT-CON-56, in SEAM-23, lane nv-stx3). SEAM-13
 adds no CT and no error code.
 
 Consumer rules [PROPOSED]:
@@ -3331,17 +3352,23 @@ A change to this seam updates, in the same change set:
      - The A1 half (XO ruling: 0.32 absorbs it) is decided as §3.16's rules 1 and 3 and the reservation-counting
        floor: the card reserves floor + 1; the console accepts exactly that; a `ConsoleBinding` bound is clamped
        once and the clamp persisted.
-     - Two points stay open with nv-stx3 under OD-CON-29: the record that holds the clamp (a key on SEAM-23's card
-       binding state, or a SEAM-19 record type); and whether the card's channel renewal (`con.credential.renew`) and
-       continuity rotation (`con.key.rotate`) read the feed for a covered binding.
+     - Agreed with nv-stx3 under OD-CON-29, for SEAM-23 to write:
+       - each reservation's pending `0x8021` carries the cumulative clamp map, (`id`, `subject`) → (signed bound,
+         clamp), with a cap and a refusal on overflow;
+       - the create route at `binding_floor` = `u64::MAX` answers SEAM-02's `DM_GENERATION_OVERFLOW`;
+       - a `transfer` reserves like a pairing: the new binding's pending `0x8021` carries floor + 1.
+     - One point stays open with nv-stx3 under OD-CON-29: whether the card's channel renewal (`con.credential.renew`)
+       and continuity rotation (`con.key.rotate`) read the feed for a covered binding.
      - Asked of nv-stx3 for CT-CON-56 and OD-CON-29's text:
        - DENY a redeem of a pending record superseded by a later reservation;
        - DENY a create after a restart before the first verified snapshot, and PRESERVE it on a card with no feed;
        - PRESERVE a create retry carrying the stored generation;
        - PRESERVE a re-authorization at its own generation with no reservation;
        - the reservation stays in the pending batch journalled before the create (SEAM-23 0.5 §3.4.1);
-       - the local route's answer at `binding_floor` = `u64::MAX`;
-       - the reservation's form for a `transfer` (SEAM-23 0.5 §3.7.1, §3.7.2).
+       - DENY a re-authorization after a restart whose snapshot re-delivers an entry at a higher floor: the stored
+         clamp holds, and a binding reserved after the first apply stays uncovered;
+       - DENY a re-authorization at a generation that a raised bound under an existing (`id`, `subject`) now covers;
+       - the 0.5 §3.5.2 diagram's "(no floor set)" label, superseded like §3.5.1's sentence.
    - (0.32, to nv-stx as SEAM-19 owner) `0x8021` is Keep in SEAM-19 0.44. Expired and removed console-binding
      reservations count in the console-binding floor (§3.16), so a later version may fold them only into the
      maximum `binding_generation`, never dropping it. Until then, the growth of one record per create is a stated
@@ -3541,7 +3568,7 @@ A change to this seam updates, in the same change set:
 | Plaintext recipients approved by the confidential layer | NVI §5 L160 |
 | (0.25) Hardware evidence adapters separate per platform, implemented by providers; the core keeps a vendor-neutral format table | CONF §7 L316; operator directive of 3 November 2026 (SEAM-16 §3.19.6, INV-EXT-82) |
 | (0.30) An explicit reserve-full behaviour: audited mutations rejected, administrator recovery access preserved; identity-floor advances that withdraw access commit at both audit floors, recorded by this seam as SEAM-18 §3.9 requires (§3.3 item 8, INV-ID-60) | MVP §16 L1195; SEAM-18 §3.9; nv-stx's ruling on #680, 5 November 2026 (issuecomment-6647849278, ruling 2) |
-| (0.32) The card reserves every new console binding's generation (floor + 1, the floor counting reservations), a feed-covered binding is not re-authorized, and a `ConsoleBinding` bound is clamped once to floor + 1, so no two consoles hold one generation for a card and the `ConsoleBinding` feed subject needs no `console_id` (OD-CON-29's A1 half, absorbed by the XO's ruling), with two OD-CON-29 points still open (§13 item 5); a no-op revoke or unregister is not Recovery-class; the unix binder is an INV-ID-58 site (§3.3, §3.3 item 8, §3.5 item 1, §3.6, §3.16, §6.1, CT-ID-68, CT-ID-71) | MVP §15 L1023 (the credential bound to the card key, console and request); MVP §3 L278 (known revocation stops new grants); MVP §16 L1195 (reserve-full rejects audited mutations); SEAM-23 OD-CON-29 (co-decided with nv-stx3, 5 November 2026); the XO's 0.32 scope and stack rulings, 5 November 2026 |
+| (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) The card reserves every new console binding's generation (floor + 1, the floor counting reservations), a feed-covered binding is not re-authorized, and a `ConsoleBinding` bound is clamped once to floor + 1, so no two consoles hold one generation for a card and the `ConsoleBinding` feed subject needs no `console_id` (OD-CON-29's A1 half, absorbed by the XO's ruling), with one OD-CON-29 point still open (§13 item 5); a no-op revoke or unregister is not Recovery-class; the unix binder is an INV-ID-58 site (§3.3, §3.3 item 8, §3.5 item 1, §3.6, §3.16, §6.1, CT-ID-68, CT-ID-71) | MVP §15 L1023 (the credential bound to the card key, console and request); MVP §3 L278 (known revocation stops new grants); MVP §16 L1195 (reserve-full rejects audited mutations); SEAM-23 OD-CON-29 (co-decided with nv-stx3, 5 November 2026); the XO's 0.32 scope and stack rulings, 5 November 2026 |
 
 ## Changelog
 
