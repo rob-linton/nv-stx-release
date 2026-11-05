@@ -3631,7 +3631,7 @@ mod tests {
             .thermal
             .and_then(|t| t.max_sweep_s)
             .expect("the longest sweep");
-        assert!(s >= 0.3 && s < 2.0, "{s}");
+        assert!((0.3..2.0).contains(&s), "{s}");
     }
 
     /// #703 SEC LOW-2: the watch goes on through the SIGTERM grace: a TERM-ignoring workload at its maximum duration
