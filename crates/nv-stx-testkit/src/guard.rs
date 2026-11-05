@@ -1276,6 +1276,11 @@ pub struct GuardResult {
     /// headroom, and the terminating reading. Left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thermal: Option<ThermalRecord>,
+    /// The longest completed capture per kind (`devlink`, `units`), in seconds, run off the control loop (SEAM-19
+    /// INV-DEP-68, #703 re-review): each is stamped at the start of its read and goes stale after 2 s, so a capture over
+    /// about 1 s fails closed. Left out when no capture completed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub capture_max_s: BTreeMap<String, f64>,
 }
 
 // The IP accounting parser lives in `nv-stx-config` (WP-D0-04 task 9, T1), shared with the agent's footprint report.

@@ -357,6 +357,68 @@ struct ThermalReader {
     max_sweep_us: Arc<AtomicU64>,
 }
 
+/// SEAM-19 INV-DEP-68 (#703 re-review, nv-stx MED): one capture (`devlink`, or `systemctl show` of the platform units)
+/// run off the control loop, so a slow or hung capture can never delay the thermal check. One thread per kind (a slow
+/// `show` must not age `devlink`). Each cycle starts 1 s after the last one started (at once when a capture took
+/// longer), stamps the capture with the start of its read and publishes it only when it succeeded. The loop sets the
+/// source's freshness to that stamp, so a capture outstanding, never returning or completing late ages its source
+/// until `source-stale` (2 s): with one cycle a second, a capture over about 1 s fails closed. Never joined.
+struct CaptureReader {
+    latest: Arc<Mutex<Option<(String, f64)>>>,
+    stop: Arc<AtomicBool>,
+    max_us: Arc<AtomicU64>,
+}
+
+impl CaptureReader {
+    fn spawn(cmd: Vec<String>, extra: Vec<String>, t0: Instant) -> CaptureReader {
+        let latest = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let max_us = Arc::new(AtomicU64::new(0));
+        let (l, s, m) = (latest.clone(), stop.clone(), max_us.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                let began = Instant::now();
+                let at = t0.elapsed().as_secs_f64();
+                let out = capture(&cmd, &extra);
+                let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if let Some(o) = out {
+                    m.fetch_max(took, Ordering::SeqCst);
+                    if let Ok(mut g) = l.lock() {
+                        *g = Some((o, at));
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(1).saturating_sub(began.elapsed()));
+            }
+        });
+        CaptureReader {
+            latest,
+            stop,
+            max_us,
+        }
+    }
+
+    /// The last successful capture and the start of its read (`t0` seconds), if newer than `seen`.
+    fn newer(&self, seen: f64) -> Option<(String, f64)> {
+        self.latest
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(_, at)| *at > seen)
+    }
+
+    /// The longest successful capture so far, in seconds.
+    fn max_s(&self) -> Option<f64> {
+        let us = self.max_us.load(Ordering::SeqCst);
+        (us > 0).then(|| us as f64 / 1e6)
+    }
+}
+
+impl Drop for CaptureReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
 impl ThermalReader {
     /// `first_delay` holds the first sweep back (zero on the card; a test uses it to make the first tick come before
     /// the first sweep, #703 check-gaps 42).
@@ -420,9 +482,36 @@ fn refresh(
     readings.into_iter().map(|(rdg, _)| rdg).collect()
 }
 
+/// The run's thermal statistics (hottest reading, smallest headroom) and the sample's thermal fields, from one pass's
+/// readings (per tick, and once more on a trip).
+fn thermal_stats(
+    plan: &[ThermalSensorPlan],
+    rd: &[guard::ThermalReading],
+    rec: Option<&mut ThermalRecord>,
+    s: &mut Sample,
+) {
+    let (hot, head) = guard::thermal_headroom(plan, rd);
+    if let Some(rec) = rec {
+        if let Some((k, v)) = &hot
+            && rec.max_mc.is_none_or(|m| *v > m)
+        {
+            rec.max_mc = Some(*v);
+            rec.hottest = Some(k.clone());
+        }
+        if let Some(h) = head {
+            rec.min_headroom_mc = Some(rec.min_headroom_mc.map_or(h, |m| m.min(h)));
+        }
+    }
+    s.thermal_max_mc = hot.as_ref().map(|h| h.1);
+    s.thermal_hottest = hot.map(|h| h.0);
+    s.thermal_headroom_mc = head;
+}
+
 /// Runs `cmd unit` with a bound (#703 SEC MED-1: the dead man's stop units must not hang it in turn): `stopped`,
 /// `failed:<status>`, `timeout` (the command killed) or `not-run`.
-fn run_unit_cmd(cmd: &[String], unit: &str, limit: Duration) -> String {
+/// `watch` runs at every poll (the post-loop phase keeps judging the temperatures while a unit stops). A `timeout` kills
+/// only the stop command (`sudo`), so it means "not confirmed stopped".
+fn run_unit_cmd(cmd: &[String], unit: &str, limit: Duration, watch: &mut dyn FnMut()) -> String {
     let Some((p, a)) = cmd.split_first() else {
         return "not-run".to_owned();
     };
@@ -441,7 +530,10 @@ fn run_unit_cmd(cmd: &[String], unit: &str, limit: Duration) -> String {
         match c.try_wait() {
             Ok(Some(s)) if s.success() => return "stopped".to_owned(),
             Ok(Some(s)) => return format!("failed:{s}"),
-            Ok(None) if t.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) if t.elapsed() < limit => {
+                watch();
+                std::thread::sleep(Duration::from_millis(50));
+            }
             _ => {
                 let _ = c.kill();
                 let _ = c.wait();
@@ -451,10 +543,22 @@ fn run_unit_cmd(cmd: &[String], unit: &str, limit: Duration) -> String {
     }
 }
 
+/// The marker's directory, created if absent, with its parent synced so a new directory survives a crash (#703
+/// re-review INFO; `write_atomic` syncs the directory itself after the rename).
+fn state_dir(env: &Env) -> std::io::Result<()> {
+    if !env.thermal_state.is_dir() {
+        std::fs::create_dir_all(&env.thermal_state)?;
+        if let Some(p) = env.thermal_state.parent() {
+            std::fs::File::open(p)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 /// The re-entry hold after a `guard-stalled` end (#703 CYW A2): the temperatures went unjudged for up to
 /// GUARD_STALL_MS with a live workload, so the next run waits for `thermal-clear` as after a trip.
 fn mark_stalled(env: &Env, run_id: &str, t_s: f64) -> std::io::Result<()> {
-    std::fs::create_dir_all(&env.thermal_state)?;
+    state_dir(env)?;
     let body =
         serde_json::json!({ "run_id": run_id, "stalled": GUARD_STALLED, "t_s": t_s }).to_string();
     write_atomic(&env.thermal_state, THERMAL_MARKER, &body)
@@ -469,6 +573,9 @@ const GUARD_STALL_MS: u64 = 5_000;
 const GUARD_STALLED: &str = "guard-stalled";
 /// The dead man's bound on each stop unit's `systemctl stop`.
 const DEAD_MAN_UNIT_STOP: Duration = Duration::from_secs(10);
+/// The post-loop bound on each stop unit's `systemctl stop` (#703 re-review LOW), under the runner's
+/// `RUNNER_STOP_UNIT_S` (30 s) per unit.
+const POST_UNIT_STOP: Duration = Duration::from_secs(25);
 
 /// Production delivery of a dead man's result: the result line on stdout, then exit, since the control loop is wedged
 /// and will never print it. A test build keeps the process (the wedged loop then returns the same end).
@@ -516,7 +623,7 @@ fn thermal_state_writable(env: &Env) -> Result<(), String> {
 
 /// Writes the D40 re-entry marker; a fresh run refuses to start until `thermal-clear` removes it.
 fn mark_thermal_abort(env: &Env, run_id: &str, trip: &ThermalTrip) -> std::io::Result<()> {
-    std::fs::create_dir_all(&env.thermal_state)?;
+    state_dir(env)?;
     let body = serde_json::json!({ "run_id": run_id, "trip": trip }).to_string();
     write_atomic(&env.thermal_state, THERMAL_MARKER, &body)
 }
@@ -614,6 +721,7 @@ fn run_with(
         last_samples: Vec::new(),
         ip_accounting: BTreeMap::new(),
         thermal: None,
+        capture_max_s: BTreeMap::new(),
     };
     let finish = |mut r: GuardResult, end: EndReason, d: f64| {
         // SEAM-19 INV-DEP-67: a run that ends before the workload ran still answers for every listed unit, with a
@@ -946,6 +1054,16 @@ fn run_with(
     let mut dev_watch = Watch { last_ok: now() };
     let mut unit_watch = Watch { last_ok: now() };
     let mut pres_watch = Watch { last_ok: now() };
+    // #703 re-review (nv-stx MED): the captures run off the loop, one thread per kind, only when a baseline exists.
+    let dev_reader = fw0
+        .as_ref()
+        .map(|_| CaptureReader::spawn(env.devlink.clone(), Vec::new(), t0));
+    let unit_reader = units0
+        .as_ref()
+        .map(|_| CaptureReader::spawn(env.systemctl_show.clone(), def.platform_units.clone(), t0));
+    let (mut dev_seen, mut unit_seen) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut last_fw = Default::default();
+    let mut last_units = Default::default();
     // A D40 end: the workload's group is killed at once (no SIGTERM grace) and the re-entry marker is written.
     let mut thermal_stop: Option<ThermalTrip> = None;
     let mut smart_now = smart0;
@@ -963,6 +1081,11 @@ fn run_with(
     {
         let (pass_ms, claimed, on_stall) = (pass_ms.clone(), claimed.clone(), on_stall.clone());
         let (done, sweep_us) = (dead_man_done.clone(), reader.max_sweep_us.clone());
+        let capture_us: Vec<(&'static str, Arc<AtomicU64>)> =
+            [("devlink", &dev_reader), ("units", &unit_reader)]
+                .into_iter()
+                .filter_map(|(k, cr)| cr.as_ref().map(|c| (k, c.max_us.clone())))
+                .collect();
         let mut skel = result.clone();
         skel.ip_accounting = not_run_ip(def);
         let out_dir = out_dir.clone();
@@ -1005,7 +1128,7 @@ fn run_with(
                 // #703 SEC MED-1: the units this run created (load outside the workload's group) are stopped too,
                 // each within a bound so a hung stop never keeps the result back.
                 for u in &units {
-                    let s = run_unit_cmd(&env2.systemctl_stop, u, DEAD_MAN_UNIT_STOP);
+                    let s = run_unit_cmd(&env2.systemctl_stop, u, DEAD_MAN_UNIT_STOP, &mut || {});
                     skel.units_stopped.insert(u.clone(), s);
                 }
                 let us = sweep_us.load(Ordering::SeqCst);
@@ -1013,6 +1136,12 @@ fn run_with(
                     && us > 0
                 {
                     rec.max_sweep_s = Some(us as f64 / 1e6);
+                }
+                for (k, m) in &capture_us {
+                    let us = m.load(Ordering::SeqCst);
+                    if us > 0 {
+                        skel.capture_max_s.insert((*k).into(), us as f64 / 1e6);
+                    }
                 }
                 if let Ok(body) = serde_json::to_string_pretty(&skel) {
                     let _ = write_atomic(&out_dir, "result.json", &body);
@@ -1170,46 +1299,29 @@ fn run_with(
                 exit_code: st.code(),
             };
         }
-        if t < next_tick {
-            continue;
-        }
-        next_tick = t + 1.0;
-        // One sample per second.
+        // SEAM-19 INV-DEP-68: D40, every watched sensor, every pass (about 100 ms, the event wait above), in every
+        // on_throttle mode (#703 re-review, nv-stx MED: no capture runs on the loop, so nothing but the per-tick sysfs
+        // reads lies between two checks; a hung one is the dead man's). A watched sensor unread for more than 2 s aborts.
+        // A trip's `t_s` is `tnow`, seconds since card-guard started (`t0`, the stale clock's base); a sample's `t_s` is
+        // `t`, seconds since the workload started (`w0`). #703 review HIGH: the readings come from the reader thread's
+        // last sweep. Each watched sensor's freshness is the start of the read that last gave it a value (`good_at`), so
+        // a read still outstanding, or one that completed late, ages its sensor until it is stale.
         let tnow = now();
         let snap = reader.latest();
-        let mut s = Sample {
-            t_s: t,
-            temps_mc: snap.as_ref().map(|x| x.temps.clone()).unwrap_or_default(),
-            nvme: smart_now,
-            ..Default::default()
-        };
-        // SEAM-19 INV-DEP-68: D40, every watched sensor, every tick (1 s, within the 2 s cadence), in every on_throttle
-        // mode. It is the first of the per-tick sysfs checks (device, data disk, pressure, cooling come after it); the
-        // event checks above (kernel log, smart-log, heartbeat, max duration, workload exit) run before it in each pass.
-        // A watched sensor unread for more than 2 s aborts. A trip's `t_s` is `tnow`, seconds since card-guard started
-        // (`t0`, the stale clock's base); a sample's `t_s` is `t`, seconds since the workload started (`w0`).
-        // #703 review HIGH: the readings come from the reader thread's last sweep. Each watched sensor's freshness is
-        // the start of the read that last gave it a value (`good_at`), so a read still outstanding, or one that
-        // completed late, ages its sensor until it is stale.
-        if let (Some(plan), Some(rec)) = (thermal_plan.as_ref(), result.thermal.as_mut()) {
-            let rd: Vec<guard::ThermalReading> = snap
-                .map(|x| refresh(&mut good_at, x.readings))
-                .unwrap_or_default();
-            let (hot, head) = guard::thermal_headroom(plan, &rd);
-            if let Some((k, v)) = &hot
-                && rec.max_mc.is_none_or(|m| *v > m)
-            {
-                rec.max_mc = Some(*v);
-                rec.hottest = Some(k.clone());
-            }
-            if let Some(h) = head {
-                rec.min_headroom_mc = Some(rec.min_headroom_mc.map_or(h, |m| m.min(h)));
-            }
-            s.thermal_max_mc = hot.as_ref().map(|h| h.1);
-            s.thermal_hottest = hot.map(|h| h.0);
-            s.thermal_headroom_mc = head;
+        let temps_mc = snap.as_ref().map(|x| x.temps.clone()).unwrap_or_default();
+        let rd: Vec<guard::ThermalReading> = snap
+            .map(|x| refresh(&mut good_at, x.readings))
+            .unwrap_or_default();
+        if let Some(plan) = thermal_plan.as_ref() {
             if let Some(trip) = guard::thermal_trip(plan, &rd, tnow) {
                 thermal_stop = Some(trip);
+                let mut s = Sample {
+                    t_s: t,
+                    temps_mc,
+                    nvme: smart_now,
+                    ..Default::default()
+                };
+                thermal_stats(plan, &rd, result.thermal.as_mut(), &mut s);
                 if let Some(f) = samples.as_mut()
                     && let Ok(line) = serde_json::to_string(&s)
                 {
@@ -1227,6 +1339,20 @@ fn run_with(
                     source: "temperatures".into(),
                 };
             }
+        }
+        if t < next_tick {
+            continue;
+        }
+        next_tick = t + 1.0;
+        // One sample per second.
+        let mut s = Sample {
+            t_s: t,
+            temps_mc,
+            nvme: smart_now,
+            ..Default::default()
+        };
+        if let Some(plan) = thermal_plan.as_ref() {
+            thermal_stats(plan, &rd, result.thermal.as_mut(), &mut s);
         }
         // On a host `nvme0_present` records the guard device (the sample field predates the host profile).
         s.nvme0_present = guard_device_ok(def, r);
@@ -1282,35 +1408,44 @@ fn run_with(
         {
             break 'run e;
         }
-        if let Some(fw) = fw0.as_ref()
-            && let Some(now_fw) = capture(&env.devlink, &[]).and_then(|j| sys::devlink_fw_fatal(&j))
+        // #703 re-review: the last published capture, its freshness the start of its read (never the moment the loop
+        // sees it), so a slow capture ages its source to `source-stale` below.
+        if let (Some(fw), Some(cr)) = (fw0.as_ref(), dev_reader.as_ref())
+            && let Some((j, at)) = cr.newer(dev_seen)
         {
-            dev_watch.last_ok = tnow;
-            if now_fw.iter().any(|(k, v)| fw.get(k).is_some_and(|b| v > b)) {
-                break 'run EndReason::Aborted {
-                    trigger: "mlx5-fw-fatal-error".into(),
-                    source: "devlink".into(),
-                };
+            dev_seen = at;
+            if let Some(now_fw) = sys::devlink_fw_fatal(&j) {
+                dev_watch.last_ok = dev_watch.last_ok.max(at);
+                if now_fw.iter().any(|(k, v)| fw.get(k).is_some_and(|b| v > b)) {
+                    break 'run EndReason::Aborted {
+                        trigger: "mlx5-fw-fatal-error".into(),
+                        source: "devlink".into(),
+                    };
+                }
+                last_fw = now_fw;
             }
-            s.mlx5_fw_fatal = now_fw;
         }
-        if let Some(u0) = units0.as_ref()
-            && let Some(u) = capture(&env.systemctl_show, &def.platform_units)
-                .and_then(|o| sys::unit_states(&o, &def.platform_units))
+        s.mlx5_fw_fatal = last_fw.clone();
+        if let (Some(u0), Some(cr)) = (units0.as_ref(), unit_reader.as_ref())
+            && let Some((o, at)) = cr.newer(unit_seen)
         {
-            unit_watch.last_ok = tnow;
-            if let Some(k) = u
-                .iter()
-                .find(|(k, v)| u0.get(*k) != Some(*v))
-                .map(|(k, _)| k.clone())
-            {
-                break 'run EndReason::Aborted {
-                    trigger: format!("platform-unit-restarted:{k}"),
-                    source: "units".into(),
-                };
+            unit_seen = at;
+            if let Some(u) = sys::unit_states(&o, &def.platform_units) {
+                unit_watch.last_ok = unit_watch.last_ok.max(at);
+                if let Some(k) = u
+                    .iter()
+                    .find(|(k, v)| u0.get(*k) != Some(*v))
+                    .map(|(k, _)| k.clone())
+                {
+                    break 'run EndReason::Aborted {
+                        trigger: format!("platform-unit-restarted:{k}"),
+                        source: "units".into(),
+                    };
+                }
+                last_units = u;
             }
-            s.units = u;
         }
+        s.units = last_units.clone();
         // M0 F09 (e): a source readable at start and unsampled for more than 2 s aborts the run.
         for (name, w, req) in [
             ("nvme-smart-log", &smart_watch, smart_required),
@@ -1336,6 +1471,14 @@ fn run_with(
         }
     };
     let duration = w0.elapsed().as_secs_f64();
+    // The captures are the loop's: none runs during the grace or the unit stops. Each kind's longest is recorded.
+    for (k, cr) in [("devlink", &dev_reader), ("units", &unit_reader)] {
+        if let Some(s) = cr.as_ref().and_then(CaptureReader::max_s) {
+            result.capture_max_s.insert(k.into(), s);
+        }
+    }
+    drop(dev_reader);
+    drop(unit_reader);
     // The loop ended: disarm the dead man by claiming the report. If it already claimed it, a pass outran
     // GUARD_STALL_MS and the dead man killed the group and reported `guard-stalled`; that is this run's end.
     if claimed
@@ -1398,10 +1541,7 @@ fn run_with(
         }
         good_at.values().any(|g| guard::stale(*g, tnow))
     });
-    if let (Some(rec), Some(s)) = (result.thermal.as_mut(), reader.max_sweep_s()) {
-        rec.max_sweep_s = Some(s);
-    }
-    drop(reader);
+    // A trip in the loop or the grace: the end and its marker now, before the IP readings and the unit stops.
     if thermal_stop.is_none()
         && let Some(trip) = grace_trip
     {
@@ -1411,6 +1551,7 @@ fn run_with(
             source: "temperatures".into(),
         };
     }
+    let tripped = thermal_stop.is_some();
     if let (Some(trip), Some(rec)) = (thermal_stop, result.thermal.as_mut()) {
         let marked = mark_thermal_abort(env, &def.run_id, &trip);
         rec.trip = Some(trip);
@@ -1429,28 +1570,42 @@ fn run_with(
         .zip(ip_start.into_iter().zip(ip_end))
         .map(|(u, (s, e))| (u, guard::ip_window(s, e)))
         .collect();
+    // #703 re-review LOW: each stop is bounded (POST_UNIT_STOP, under the runner's 30 s per unit), and the temperatures
+    // are still judged while the units stop: a trip there ends the run `thermal-abort` with its marker, written once.
+    let mut late_trip: Option<ThermalTrip> = None;
     for u in &def.stop_units {
-        let ok = env
-            .systemctl_stop
-            .split_first()
-            .and_then(|(p, a)| {
-                Command::new(p)
-                    .args(a)
-                    .arg(u)
-                    .stdin(Stdio::null())
-                    .status()
-                    .ok()
-            })
-            .map(|s| {
-                if s.success() {
-                    "stopped".to_owned()
-                } else {
-                    format!("failed:{s}")
-                }
-            })
-            .unwrap_or_else(|| "not-run".to_owned());
+        let ok = run_unit_cmd(&env.systemctl_stop, u, POST_UNIT_STOP, &mut || {
+            if tripped || late_trip.is_some() {
+                return;
+            }
+            let Some(plan) = thermal_plan.as_ref() else {
+                return;
+            };
+            let rd = reader
+                .latest()
+                .map(|x| refresh(&mut good_at, x.readings))
+                .unwrap_or_default();
+            late_trip = guard::thermal_trip(plan, &rd, now());
+        });
         result.units_stopped.insert(u.clone(), ok);
     }
+    if let (Some(trip), Some(rec)) = (late_trip, result.thermal.as_mut()) {
+        end = EndReason::Aborted {
+            trigger: THERMAL_ABORT.into(),
+            source: "temperatures".into(),
+        };
+        let marked = mark_thermal_abort(env, &def.run_id, &trip);
+        rec.trip = Some(trip);
+        if marked.is_err() {
+            result
+                .sources
+                .insert("thermal-state".into(), "unwritable".into());
+        }
+    }
+    if let (Some(rec), Some(s)) = (result.thermal.as_mut(), reader.max_sweep_s()) {
+        rec.max_sweep_s = Some(s);
+    }
+    drop(reader);
     // Stop the samplers: the kernel-log reader is ours to kill; the privileged loop must end by itself.
     stop.store(true, Ordering::SeqCst);
     end_kernel_log(&mut klog);
@@ -3503,8 +3658,29 @@ mod tests {
         assert!(fx.dir.join("ran").exists());
     }
 
-    /// #703 review HIGH (H2): a control-loop pass that never ends (here a `devlink` capture that hangs from its third
-    /// call on) ends the run `guard-stalled` within the stall limit: the dead man kills the workload's group, writes
+    /// The fixture's memory PSI file (read by `sys::pressure` in every tick).
+    const PSI: &str = "proc/pressure/memory";
+
+    /// Lets a tick blocked opening the PSI FIFO go, with a valid PSI document (a harness tidy-up and the comes-back
+    /// release; never part of a verdict).
+    fn release_psi(fx: &Fx) {
+        let _ = Command::new("timeout")
+            .args([
+                "3",
+                "sh",
+                "-c",
+                &format!(
+                    "printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=1\\nfull avg10=0.00 avg60=0.00 \
+                     avg300=0.00 total=1\\n' > '{}/{PSI}'",
+                    fx.dir.display()
+                ),
+            ])
+            .status();
+    }
+
+    /// #703 review HIGH (H2): a control-loop pass that never ends (here the memory PSI read, replaced 0.5 s into the
+    /// workload by a FIFO with no writer: an in-loop sysfs read; the captures run off the loop since the re-review)
+    /// ends the run `guard-stalled` within the stall limit: the dead man kills the workload's group, writes
     /// `result.json` and reports the end, while the loop is still wedged. A card definition without the classes D40
     /// must watch never starts (M1).
     #[test]
@@ -3512,17 +3688,12 @@ mod tests {
         let fx = Fx::new("d40-stall", 70_000);
         let mut env = fx.env();
         let d0 = fx.dir.display();
-        env.devlink = fx.script(
-            "devlink-hang",
-            &format!(
-                "n=$(cat '{d0}/dl-n' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{d0}/dl-n'\n\
-                 if [ $n -ge 3 ]; then exec sleep 12; fi\n\
-                 echo '{{\"health\":{{\"pci/0000:03:00.0\":[{{\"reporter\":\"fw_fatal\",\"error\":0}}]}}}}'"
-            ),
-        );
         let w = fx.script(
             "w-pid",
-            &format!("echo $$ > '{d0}/wpid'; trap '' TERM; sleep 30; sleep 30"),
+            &format!(
+                "echo $$ > '{d0}/wpid'; trap '' TERM; sleep 0.5; rm -f '{d0}/{PSI}'; mkfifo '{d0}/{PSI}'; \
+                 sleep 30; sleep 30"
+            ),
         );
         env.systemctl_stop = fx.script(
             "sysstop-mark",
@@ -3548,7 +3719,8 @@ mod tests {
             .expect("the dead man reports while the loop is wedged");
         assert_eq!(who, "dead-man");
         assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
-        // The hang starts at the third capture (about 1 s in): the dead man fires 5 s later, so 7.5 s pins the limit.
+        // The hang starts at the first tick after the swap (about 1.1 s in): the dead man fires 5 s later, so 7.5 s
+        // pins the limit.
         assert!(r.duration_s < 7.5, "{r:?}");
         // #703 SEC MED-1: the run's units are stopped; CYW A2: the next run waits for `thermal-clear`.
         assert_eq!(
@@ -3587,8 +3759,9 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(fx.dir.join("out/result.json")).unwrap())
                 .unwrap();
         assert_eq!(written.end, r.end, "result.json carries the dead man's end");
-        // The loop unwedges when the hung capture ends, and must then report the same end, not overwrite it.
-        std::thread::sleep(Duration::from_secs(8));
+        // The loop unwedges when the PSI read returns, and must then report the same end, not overwrite it.
+        release_psi(&fx);
+        std::thread::sleep(Duration::from_secs(3));
         let written: GuardResult =
             serde_json::from_str(&fs::read_to_string(fx.dir.join("out/result.json")).unwrap())
                 .unwrap();
@@ -3614,23 +3787,39 @@ mod tests {
         );
     }
 
-    /// #703 gates round 2 (CYW HIGH-1, SEC MED-1): a wedged pass that comes back (a `devlink` capture of 7 s from
-    /// about 1 s in; the dead man fires at about 6 s) while it is still stopping a slow unit (4 s) must not end the run before the dead man has written the
-    /// re-entry hold, stopped the unit and reported: in production returning from `run_with` ends the process.
+    /// #703 gates round 2 (CYW HIGH-1, SEC MED-1): a wedged pass that comes back (the PSI read blocked on a FIFO from
+    /// about 1.1 s in and released by the test at 8 s; the dead man fires at about 6 s) while the dead man is still
+    /// stopping a slow unit (4 s) must not end the run before the dead man has written the re-entry hold, stopped the
+    /// unit and reported: in production returning from `run_with` ends the process.
     #[test]
     fn ct_dep_86_a_stall_that_comes_back_keeps_the_dead_mans_work() {
         let fx = Fx::new("d40-stall-back", 70_000);
         let mut env = fx.env();
         let d0 = fx.dir.display();
-        env.devlink = fx.script(
-            "devlink-slow-once",
+        let w = fx.script(
+            "w-sleep",
             &format!(
-                "n=$(cat '{d0}/dl-n' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{d0}/dl-n'\n\
-                 if [ $n -eq 3 ]; then sleep 7; fi\n\
-                 echo '{{\"health\":{{\"pci/0000:03:00.0\":[{{\"reporter\":\"fw_fatal\",\"error\":0}}]}}}}'"
+                "trap '' TERM; sleep 0.5; rm -f '{d0}/{PSI}'; mkfifo '{d0}/{PSI}'; touch '{d0}/swapped'; sleep 30; \
+                 sleep 30"
             ),
         );
-        let w = fx.script("w-sleep", "trap '' TERM; sleep 30; sleep 30");
+        // The writer comes from outside the workload's group (the dead man kills the group).
+        let psi = fx.dir.join(PSI);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(8));
+            let _ = Command::new("timeout")
+                .args([
+                    "3",
+                    "sh",
+                    "-c",
+                    &format!(
+                        "printf 'some avg10=0.00 avg60=0.00 avg300=0.00 total=1\\nfull avg10=0.00 avg60=0.00 \
+                         avg300=0.00 total=1\\n' > '{}'",
+                        psi.display()
+                    ),
+                ])
+                .status();
+        });
         env.systemctl_stop = fx.script(
             "sysstop-slow",
             &format!("sleep 4; echo \"$1\" >> '{d0}/units-stopped'"),
@@ -3691,11 +3880,158 @@ mod tests {
                 "{r:?}"
             );
         }
-        assert!(
-            fs::read_to_string(fx.dir.join("dl-n"))
-                .is_ok_and(|n| n.trim().parse::<u32>().is_ok_and(|n| n >= 3)),
-            "the slow capture ran"
+        assert!(fx.dir.join("swapped").exists(), "the PSI read was swapped");
+    }
+
+    /// A capture double that answers `body` and, from its second call on (the first is the baseline before the loop),
+    /// takes `secs` first.
+    fn slow_from_second(fx: &Fx, name: &str, secs: &str, body: &str) -> Vec<String> {
+        let d0 = fx.dir.display();
+        fx.script(
+            name,
+            &format!(
+                "n=$(cat '{d0}/{name}-n' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{d0}/{name}-n'\n\
+                 if [ $n -ge 2 ]; then sleep {secs}; fi\n{body}"
+            ),
+        )
+    }
+
+    const DEVLINK_OK: &str =
+        r#"echo '{"health":{"pci/0000:03:00.0":[{"reporter":"fw_fatal","error":0}]}}'"#;
+
+    /// #703 re-review (nv-stx MED, red first): a `devlink` capture of 1.8 s (nv-stx measured 4.5 s holding the kill
+    /// back 4.1 s) never delays the thermal kill: the ASIC written to its cut 0.5 s in is killed within 1 s on the
+    /// workload's own clock (the last `alive` stamp after `heated_at`), and the end is `thermal-abort` with its trip.
+    #[test]
+    fn ct_dep_86_a_slow_capture_never_delays_the_thermal_kill() {
+        let fx = Fx::new("d40-slow-cap-trip", 70_000);
+        let mut env = fx.env();
+        env.devlink = slow_from_second(&fx, "devlink-slow", "1.8", DEVLINK_OK);
+        let d0 = fx.dir.display();
+        let w = fx.script(
+            "w-heat-alive",
+            &format!(
+                "trap '' TERM; sleep 0.5; printf '89000\\n' > '{d0}/{ASIC0}'; date +%s.%N > '{d0}/heated_at'; \
+                 while :; do date +%s.%N >> '{d0}/alive'; sleep 0.05; done"
+            ),
         );
+        let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 20);
+        let r = run_bounded(d, env, Duration::from_secs(30));
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: THERMAL_ABORT.into(),
+                source: "temperatures".into()
+            },
+            "DENY: {r:?}"
+        );
+        assert!(
+            r.thermal.as_ref().and_then(|t| t.trip.as_ref()).is_some(),
+            "{r:?}"
+        );
+        let f = |p: &str| -> f64 {
+            fs::read_to_string(fx.dir.join(p))
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let late = f("alive") - f("heated_at");
+        assert!(
+            late < 1.0,
+            "killed {late:.2} s after the cut (workload clock): {r:?}"
+        );
+        assert!(r.duration_s < 2.0, "{r:?}");
+        assert!(r.survivors.is_empty(), "{r:?}");
+    }
+
+    /// #703 re-review (plan check C'-HIGH-1): a capture is stamped at the start of its read and stale after 2 s, one
+    /// cycle a second, so its budget is about 1 s. DENY: a 1.5 s `devlink` ends `source-stale` on `devlink`, and a
+    /// 1.5 s `systemctl show` on `units` (one thread per kind: the slow one never ages the other); PRESERVE: 0.5 s
+    /// captures complete, and the longest capture is recorded.
+    #[test]
+    fn ct_dep_86_a_capture_over_its_budget_is_stale() {
+        let stale = |source: &str| EndReason::Aborted {
+            trigger: "source-stale".into(),
+            source: source.into(),
+        };
+        let fx = Fx::new("d40-cap-dev", 70_000);
+        let mut env = fx.env();
+        env.devlink = slow_from_second(&fx, "devlink-1500", "1.5", DEVLINK_OK);
+        let r = run_bounded(fx.def(&["sleep", "10"], 20), env, Duration::from_secs(30));
+        assert_eq!(r.end, stale("devlink"), "DENY: {r:?}");
+        assert!(r.duration_s < 4.5, "{r:?}");
+
+        let fx = Fx::new("d40-cap-units", 70_000);
+        let mut env = fx.env();
+        env.systemctl_show = slow_from_second(
+            &fx,
+            "sysshow-1500",
+            "1.5",
+            "echo NRestarts=0; echo ActiveEnterTimestamp=t0",
+        );
+        let r = run_bounded(fx.def(&["sleep", "10"], 20), env, Duration::from_secs(30));
+        assert_eq!(r.end, stale("units"), "DENY: {r:?}");
+        assert!(r.duration_s < 4.5, "{r:?}");
+
+        let fx = Fx::new("d40-cap-ok", 70_000);
+        let mut env = fx.env();
+        env.devlink = slow_from_second(&fx, "devlink-500", "0.5", DEVLINK_OK);
+        env.systemctl_show = slow_from_second(
+            &fx,
+            "sysshow-500",
+            "0.5",
+            "echo NRestarts=0; echo ActiveEnterTimestamp=t0",
+        );
+        let r = run_bounded(fx.def(&["sleep", "4"], 20), env, Duration::from_secs(30));
+        assert_eq!(
+            r.end,
+            EndReason::Completed { exit_code: Some(0) },
+            "PRESERVE: {r:?}"
+        );
+        let dev = r.capture_max_s.get("devlink").copied().unwrap_or_default();
+        assert!((0.4..1.5).contains(&dev), "{r:?}");
+        assert!(r.capture_max_s.contains_key("units"), "{r:?}");
+    }
+
+    /// #703 re-review LOW: after a normal end each stop unit is bounded (POST_UNIT_STOP, 25 s; `timeout` means "not
+    /// confirmed stopped") and the temperatures are still judged while it stops: a unit whose stop heats the ASIC to
+    /// its cut and then hangs ends the run `thermal-abort` with its trip and marker, `units_stopped` `timeout`.
+    #[test]
+    fn ct_dep_86_a_unit_stop_is_bounded_and_still_watched() {
+        let fx = Fx::new("d40-unit-stop", 70_000);
+        let mut env = fx.env();
+        let d0 = fx.dir.display();
+        env.systemctl_stop = fx.script(
+            "sysstop-hot-hang",
+            &format!("printf '89000\\n' > '{d0}/{ASIC0}'; exec sleep 40"),
+        );
+        let mut d = fx.def(&["true"], 20);
+        d.stop_units = vec!["nv-stx-fx.service".into()];
+        let t = Instant::now();
+        let r = run_bounded(d, env, Duration::from_secs(45));
+        assert!(t.elapsed() < Duration::from_secs(35), "{:?}", t.elapsed());
+        assert_eq!(
+            r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
+            Some("timeout"),
+            "{r:?}"
+        );
+        assert_eq!(
+            r.end,
+            EndReason::Aborted {
+                trigger: THERMAL_ABORT.into(),
+                source: "temperatures".into()
+            },
+            "DENY: {r:?}"
+        );
+        assert!(
+            r.thermal.as_ref().and_then(|t| t.trip.as_ref()).is_some(),
+            "{r:?}"
+        );
+        assert!(marker(&fx).exists(), "the re-entry hold");
     }
 
     /// PRESERVE (#703 plan check HIGH-1): the first smart-log document arriving 2.5 s after start (inside the 3 s
