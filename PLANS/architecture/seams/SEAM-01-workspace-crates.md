@@ -858,8 +858,33 @@ into every crate of a kernel graph and a macro defined anywhere can be invoked f
       Each needs a trait or crate-root function named like the constructor that reaches a sealed type. None exists,
       and writing one is an edit in the sealed type's owner crate, the same precondition as N3. The feature seal
       keeps it out of every artifact.
-    - Proc macros other than paste, such as an attribute macro that rewrites a function body, are outside any text
-      scan. The feature seal covers them.
+    - A function-like proc macro that re-parses its input is outside any text scan. It can join a `:` written in a
+      macro body to a `:` the invocation supplies, giving `::`. An attribute macro cannot do this, because rustc
+      parses the item before the attribute sees it. The feature seal covers this case.
+  - **The limit, stated (XO ruling, 5 November 2026; the two-strike rule on #644).** The owner-receiver rule is a text
+    scan, and a text scan cannot see a path that macro expansion builds. Five gate rounds each found a new way to make
+    text look like the owner's receiver:
+    - `Self` and generic parameters (plan §8.3-§8.7);
+    - repetitions and metavariables (§8.9);
+    - a function-like proc macro that joins a written `:` to a supplied one. `futures::join!(async { $s
+      $c:LbAdapterFixture::for_test(4) })`, invoked as `k4!(P :=)`, compiles as `P::LbAdapterFixture::for_test`, and
+      the scan accepts it (plan check MED-1 on 9bce625a).
+
+    Further gaps the scan does not close:
+    - **An own name in a macro invocation's arguments** (`k!(P, LbAdapterFixture::for_test(x))` with the body `$p ::
+      $($r)*`). The owner-receiver rule never sees the prefix there. The separate macro-argument rule refuses a sealed
+      name passed to a non-std macro (/check-your-work advisory on 9bce625a).
+    - **Test regions found by attribute position.** The scans' test regions come from `cfg_test_spans`, which accepts
+      `#[cfg(test)]` in any position. So a `#[cfg(test)]` on a struct field, an enum variant or a match arm makes the
+      next `{` read as test code, and a product function that opens there escapes every name rule. This is older than
+      0.62 (/check-security MED-1 on 9bce625a) and is fixed in a separate PR.
+    - **N3 and N5**, above.
+
+    **The guarantee is the `test-doubles` feature seal:** `[mint.dev-only]` dev-dependency edges, with `xtask dist`
+    refusing the feature in every artifact (INV-WS-15). The owners' dependency sets also matter: no owner crate
+    depends on a re-parsing proc macro today. `check-layers`' name and receiver rules are defence in depth. A
+    compiler-enforced boundary for owner test constructors in product code is being researched (XO, after #644).
+    Until it lands, no further token rule is added to this scan.
     - Older than 0.62: a `#[path]` spelled with `./` (`#[path = "./x.rs"]`) beside a `#[cfg(test)]` `#[path]` to the
       same file makes the scans read that file as test-only, because include paths are compared unnormalised
       (/check-security LOW-B on 13291be7). It is recorded for a follow-up, and the feature seal keeps it out of
