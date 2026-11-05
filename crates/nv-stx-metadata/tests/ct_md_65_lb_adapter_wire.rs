@@ -24,8 +24,9 @@ use nv_stx_metadata::lb_adapter::wire::{
 };
 use nv_stx_metadata::lb_adapter::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, LookupCredential, NamespaceAuthorityView, PageSummary, PolicyStateAnswer,
-    ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey, UserMetadataEntry,
+    LbVerifiedContext, LookupCredential, MembershipFact, NamespaceAuthorityView, PageSummary,
+    PolicyStateAnswer, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey,
+    UserMetadataEntry,
 };
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
@@ -37,6 +38,7 @@ use nv_stx_types::id::{
     InternalGenerationId, NamespaceId, NamespaceProfileId, PackageId, PrincipalId, ReleaseId,
     SecurityDomainId, TenantId,
 };
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::version::VersionToken;
@@ -125,6 +127,8 @@ fn lookup_credential() -> LookupCredential {
     }
 }
 
+/// The golden answers: restricted is a local user of tenant 0x11, Active; unrestricted is a service account with the
+/// system home, Inactive (0.32), so the goldens hold both membership values.
 fn credential_answer(restricted: bool) -> CredentialAnswer {
     let mut k = [0u8; 32];
     for (i, b) in k.iter_mut().enumerate() {
@@ -137,6 +141,21 @@ fn credential_answer(restricted: bool) -> CredentialAnswer {
         namespace_id: ns(),
         restriction: restricted.then(|| (vec![bucket()], vec!["s3:GetObject".to_string()])),
         not_after_ms: 1_800_000_000_000,
+        principal_kind: if restricted {
+            PrincipalKind::LocalUser
+        } else {
+            PrincipalKind::ServiceAccount
+        },
+        principal_home: if restricted {
+            PrincipalHome::Tenant(TenantId::from_bytes(b16(0x11)).unwrap())
+        } else {
+            PrincipalHome::System
+        },
+        membership: if restricted {
+            MembershipFact::Active
+        } else {
+            MembershipFact::Inactive
+        },
     }
 }
 
@@ -396,6 +415,9 @@ fn same_answer(a: &CredentialAnswer, b: &CredentialAnswer) -> bool {
         && a.namespace_id == b.namespace_id
         && a.restriction == b.restriction
         && a.not_after_ms == b.not_after_ms
+        && a.principal_kind == b.principal_kind
+        && a.principal_home == b.principal_home
+        && a.membership == b.membership
 }
 
 /// Decodes one case with its decoder; for an `ok` case, also checks the value and the byte-for-byte re-encode.
@@ -520,8 +542,8 @@ fn ct_md_65_lb_adapter_wire_golden() {
     let (ok, bad): (Vec<_>, Vec<_>) = all.iter().partition(|c| c.ok);
     // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy); 0.25 adds seven ok cases (three requests,
     // four answers) and 25 view rejects (pa-view-*); 0.22 adds nine LbReadPlan rejects (the delete-marker field set,
-    // fields 12-15)
-    assert_eq!((ok.len(), bad.len()), (21, 93), "case set changed");
+    // fields 12-15); 0.32 adds nine CredentialAnswer rejects (ca-kind-*, ca-home-*, ca-membership-*)
+    assert_eq!((ok.len(), bad.len()), (21, 102), "case set changed");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
     let view_rejects = bad
         .iter()
@@ -534,6 +556,50 @@ fn ct_md_65_lb_adapter_wire_golden() {
     for c in &bad {
         assert!(run(c).is_err(), "{}: accepted", c.name);
     }
+    // 0.32: every principal-fact reject is present by name, and each is refused for its own field's reason (so a
+    // decoder that reads a missing fact as a default cannot pass on another rule)
+    for (name, why) in [
+        ("ca-kind-absent", "principal_kind is not one PrincipalKind"),
+        ("ca-kind-0", "principal_kind is not one PrincipalKind"),
+        ("ca-kind-6", "principal_kind is not one PrincipalKind"),
+        ("ca-home-absent", "principal_home is not one PrincipalHome"),
+        (
+            "ca-home-bad-variant",
+            "principal_home is not one PrincipalHome",
+        ),
+        (
+            "ca-home-tenant-zero",
+            "principal_home is not one PrincipalHome",
+        ),
+        (
+            "ca-home-trailing",
+            "principal_home is not one PrincipalHome",
+        ),
+        ("ca-membership-absent", "membership absent or unknown"),
+        ("ca-membership-3", "membership absent or unknown"),
+    ] {
+        let c = bad
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name}: the 0.32 reject case is missing"));
+        let e = run(c).unwrap_err();
+        assert!(e.contains(why), "{name}: refused for another reason: {e}");
+    }
+    // 0.32 PRESERVE: the goldens hold both membership values, and both decode
+    let membership = |name: &str| {
+        let c = ok.iter().find(|c| c.name == name).unwrap();
+        decode_credential_answer(&c.bytes, &endpoint_ns(&c.ctx))
+            .unwrap()
+            .membership
+    };
+    assert_eq!(
+        membership("credential-answer-restricted"),
+        MembershipFact::Active
+    );
+    assert_eq!(
+        membership("credential-answer-unrestricted"),
+        MembershipFact::Inactive
+    );
     // 0.25: the view rejects that one rule alone decides are refused for that rule's reason, not another
     for (name, why) in [
         ("pa-view-absent", "namespace_authority absent"),
@@ -717,6 +783,32 @@ fn the_content_type_and_user_metadata_are_never_rendered() {
         );
         // and the bytes as numbers are not ("blue" is 98, 108, 117, 101)
         assert!(!shown.contains("98, 108, 117, 101"), "{shown}");
+    }
+}
+
+/// (0.32) The encoder always writes the three facts, read from the raw bytes rather than through the decoder: field 7
+/// (`0x3a`, 2 bytes), field 8 (`0x42`) and field 9 (`0x48`) with the membership code, for both membership values.
+#[test]
+fn ct_md_65_the_encoder_writes_every_principal_fact() {
+    for (restricted, tail) in [
+        // LocalUser, Tenant(0x11 × 16), Active
+        (
+            true,
+            [
+                &[0x3a, 0x02, 0x00, 0x01, 0x42, 0x12, 0x00, 0x02][..],
+                &[0x11; 16][..],
+                &[0x48, 0x01][..],
+            ]
+            .concat(),
+        ),
+        // ServiceAccount, System, Inactive
+        (
+            false,
+            vec![0x3a, 0x02, 0x00, 0x02, 0x42, 0x02, 0x00, 0x01, 0x48, 0x02],
+        ),
+    ] {
+        let bytes = encode_credential_answer(&credential_answer(restricted)).unwrap();
+        assert!(bytes.ends_with(&tail), "{restricted}: {:02x?}", &*bytes);
     }
 }
 

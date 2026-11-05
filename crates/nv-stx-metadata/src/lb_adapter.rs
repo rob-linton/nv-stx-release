@@ -18,6 +18,7 @@ use nv_stx_types::id::{
     BucketId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId, PrincipalId,
     ProducerId,
 };
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{
@@ -264,8 +265,49 @@ impl core::fmt::Debug for SigningKey {
     }
 }
 
-/// The answer to `LookupCredential` (§3.16): exactly the SEAM-07 §3.6.4 `SigningKeyGrant` fields as nv-stx-types and
-/// plain values. Never the client secret. Not `Clone`, because the key has one owner.
+/// The principal's membership state in the endpoint's namespace (SEAM-03 0.32 §3.16, `CredentialAnswer` wire field 9):
+/// the input of SEAM-14 §3.8 check 4. There is deliberately no `Default` and no "unspecified" variant: wire 0 (an
+/// absent field) is refused, never read as `Active`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum MembershipFact {
+    /// Wire 1: the principal is `Active` **and** its membership in the endpoint's namespace is `Active`, as the
+    /// namespace mirror holds them at the answer's read.
+    Active,
+    /// Wire 2: either is not `Active`. nv-stx-lb refuses it at check 4, after the signature; finer states stay in
+    /// SEAM-14's records.
+    Inactive,
+}
+
+impl MembershipFact {
+    /// The wire code (`md-lb-adapter.v1.proto` `CredentialAnswer.membership`).
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Active => 1,
+            Self::Inactive => 2,
+        }
+    }
+
+    /// The value of a wire code.
+    ///
+    /// # Errors
+    /// A `ShapeReject` for 0 (absent) and every unlisted code.
+    pub fn from_code(c: u32) -> Result<Self, ShapeReject> {
+        // SEAM-03 INV-MD-38: 0 is an absent field and fails closed, never "Active"; unlisted codes are refused
+        match c {
+            1 => Ok(Self::Active),
+            2 => Ok(Self::Inactive),
+            _ => Err(ShapeReject::shape(
+                "LookupCredential",
+                "membership absent or unknown",
+            )),
+        }
+    }
+}
+
+/// The answer to `LookupCredential` (§3.16): the SEAM-07 §3.6.4 `SigningKeyGrant` fields as nv-stx-types and plain
+/// values, plus (0.32) the principal's kind, home and membership state, which nv-stx-lb keeps beside the grant. Never
+/// the client secret. Not `Clone`, because the key has one owner. Every field is required by type: a constructed
+/// answer always carries all three facts.
 #[derive(Debug)]
 pub struct CredentialAnswer {
     pub k_signing: SigningKey,
@@ -277,6 +319,12 @@ pub struct CredentialAnswer {
     pub restriction: Option<(Vec<BucketId>, Vec<String>)>,
     /// Calendar validity bound of the SigV4 scope date and the credential's expiry; not a deadline or TTL.
     pub not_after_ms: u64,
+    /// (0.32) SEAM-02 §3.6 `PrincipalKind`, from the endpoint namespace's principal mirror.
+    pub principal_kind: PrincipalKind,
+    /// (0.32) SEAM-02 §3.6 `PrincipalHome`: the system or one tenant, never a namespace (INV-DM-30).
+    pub principal_home: PrincipalHome,
+    /// (0.32) SEAM-14 §3.8 check 4's input.
+    pub membership: MembershipFact,
 }
 
 impl CredentialAnswer {

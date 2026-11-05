@@ -154,13 +154,37 @@ def lookup_credential(endpoint=ENDPOINT, gen=7, akid=b"NXAAAAAAAAAAAAAAAAAA", da
     return (f_bytes(1, endpoint) + f_varint(2, gen) + f_bytes(3, akid) + f_bytes(4, date) + f_bytes(5, region))
 
 
-def credential_answer(k=bytes(range(32)), cred=None, principal=PRINCIPAL, ns=NS, restriction=None, not_after=1_800_000_000_000):
+# SEAM-03 0.32: the principal's facts. SEAM-02 §3.16 DM-CBE: PrincipalKind is a u16 (0x0001 LocalUser .. 0x0005
+# NodeMaintenance); PrincipalHome is u16 0x0001 (System) or u16 0x0002 followed by the 16-byte TenantId.
+KIND_LOCAL_USER, KIND_SERVICE_ACCOUNT = 0x0001, 0x0002
+MEMBERSHIP_ACTIVE, MEMBERSHIP_INACTIVE = 1, 2
+
+
+def kind(code):
+    return u16(code)
+
+
+def home_system():
+    return u16(0x0001)
+
+
+def home_tenant(t=TENANT):
+    return u16(0x0002) + t
+
+
+def credential_answer(k=bytes(range(32)), cred=None, principal=PRINCIPAL, ns=NS, restriction=None, not_after=1_800_000_000_000,
+                      pkind=None, home=None, membership=MEMBERSHIP_ACTIVE):
+    """CredentialAnswer; fields 7-9 (0.32) default to LocalUser, a tenant home and Active. `pkind`/`home` take the
+    exact field bytes (b"" omits the field, as proto3 does for empty bytes); `membership` 0 omits field 9."""
     cred = cred_ref() if cred is None else cred
+    pkind = kind(KIND_LOCAL_USER) if pkind is None else pkind
+    home = home_tenant() if home is None else home
     r = b""
     if restriction is not None:
         buckets, actions = restriction
         r = f_present(5, f_repeated(1, buckets) + f_repeated(2, actions))
-    return (f_bytes(1, k) + f_bytes(2, cred) + f_bytes(3, principal) + f_bytes(4, ns) + r + f_varint(6, not_after))
+    return (f_bytes(1, k) + f_bytes(2, cred) + f_bytes(3, principal) + f_bytes(4, ns) + r + f_varint(6, not_after)
+            + f_bytes(7, pkind) + f_bytes(8, home) + f_varint(9, membership))
 
 
 POLICY_KEYS = [gk_ns(3), gk_bucket(), gk_cred(), gk_tenant_mirror()]
@@ -319,7 +343,7 @@ def cases():
     ok = [
         ("lookup-credential", LC, "-", "all five fields", lookup_credential()),
         ("credential-answer-restricted", CA, "22", "one bucket, one action", credential_answer(restriction=([BUCKET], [b"s3:GetObject"]))),
-        ("credential-answer-unrestricted", CA, "22", "no restriction", credential_answer()),
+        ("credential-answer-unrestricted", CA, "22", "no restriction; a service account, the system home, membership inactive (0.32)", credential_answer(pkind=kind(KIND_SERVICE_ACCOUNT), home=home_system(), membership=MEMBERSHIP_INACTIVE)),
         ("read-policy-state", RP, "-", "four keys and a bucket name", read_policy_state()),
         ("read-policy-state-no-bucket", RP, "-", "no bucket named", read_policy_state(bucket=None)),
         ("policy-state-answer", PA, "read-policy-state", "every key present, plain bucket", policy_state_answer(bucket_ctx=bucket_context())),
@@ -436,6 +460,16 @@ def cases():
         ("pl-content-type-1025", PL, "4", "content type above 1,024 bytes (R3)", lb_read_plan(ctype=b"t" * 1025)),
         ("pl-public-version-explicit-null", PL, "4", "public_version an explicit DM-CBE Null (0.22: absent is the one spelling)", lb_read_plan(pubver=public_version_null())),
         ("pl-last-modified-zero", PL, "4", "last_modified_ms 0 (omitted)", lb_read_plan(lastmod=0)),
+        # SEAM-03 0.32: CredentialAnswer fields 7-9, the principal's facts, one broken rule each
+        ("ca-kind-absent", CA, "22", "principal_kind absent (0.32)", credential_answer(pkind=b"")),
+        ("ca-kind-0", CA, "22", "principal_kind code 0x0000 (0.32)", credential_answer(pkind=kind(0))),
+        ("ca-kind-6", CA, "22", "principal_kind code 0x0006, unknown (0.32)", credential_answer(pkind=kind(6))),
+        ("ca-home-absent", CA, "22", "principal_home absent (0.32)", credential_answer(home=b"")),
+        ("ca-home-bad-variant", CA, "22", "principal_home variant 0x0003, unknown (0.32)", credential_answer(home=u16(3))),
+        ("ca-home-tenant-zero", CA, "22", "principal_home a tenant with an all-zero TenantId (0.32)", credential_answer(home=home_tenant(bytes(16)))),
+        ("ca-home-trailing", CA, "22", "principal_home System with a trailing byte (0.32)", credential_answer(home=home_system() + b"\x00")),
+        ("ca-membership-absent", CA, "22", "membership absent (0): never read as Active (0.32)", credential_answer(membership=0)),
+        ("ca-membership-3", CA, "22", "membership 3, unknown (0.32)", credential_answer(membership=3)),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

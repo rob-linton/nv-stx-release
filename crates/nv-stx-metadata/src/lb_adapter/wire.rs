@@ -24,6 +24,7 @@ use nv_stx_types::id::{
     BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, NamespaceProfileId,
     PrincipalId,
 };
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{
     BucketContext, ByteRange, Cbe, CredentialRef, DomainError, InstanceRef, NamespaceScope,
@@ -37,9 +38,9 @@ use core::num::{NonZeroU16, NonZeroU64};
 
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, LookupCredential, NamespaceAuthorityView, PageSummary, PolicyStateAnswer,
-    ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey,
-    USER_METADATA_MAX, UserMetadataEntry, release_state_code, release_state_from_code,
+    LbVerifiedContext, LookupCredential, MembershipFact, NamespaceAuthorityView, PageSummary,
+    PolicyStateAnswer, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject,
+    SigningKey, USER_METADATA_MAX, UserMetadataEntry, release_state_code, release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -91,6 +92,15 @@ pub mod pb {
         pub restriction: Option<CredentialRestriction>,
         #[prost(uint64, tag = "6")]
         pub not_after_ms: u64,
+        /// (0.32) SEAM-02 `PrincipalKind`, DM-CBE.
+        #[prost(bytes = "vec", tag = "7")]
+        pub principal_kind: Vec<u8>,
+        /// (0.32) SEAM-02 `PrincipalHome`, DM-CBE.
+        #[prost(bytes = "vec", tag = "8")]
+        pub principal_home: Vec<u8>,
+        /// (0.32) 1 Active, 2 Inactive.
+        #[prost(uint32, tag = "9")]
+        pub membership: u32,
     }
 
     impl core::fmt::Debug for CredentialAnswer {
@@ -455,6 +465,10 @@ pub fn encode_credential_answer(a: &CredentialAnswer) -> Result<Zeroizing<Vec<u8
         namespace_id: a.namespace_id.as_bytes().to_vec(),
         restriction: restriction_to_pb(&a.restriction),
         not_after_ms: a.not_after_ms,
+        // SEAM-03 INV-MD-34: (0.32) the three facts are always written; a reader refuses an answer without them
+        principal_kind: a.principal_kind.to_cbe_vec(),
+        principal_home: a.principal_home.to_cbe_vec(),
+        membership: a.membership.code(),
     };
     let out = Zeroizing::new(m.encode_to_vec());
     m.k_signing.zeroize();
@@ -516,6 +530,19 @@ pub fn decode_credential_answer(
         } else {
             w.not_after_ms
         },
+        // SEAM-03 INV-MD-34: (0.32) required DM-CBE facts, consumed whole; an absent (empty) field, an unknown code, a
+        // trailing byte or a zero TenantId is refused, never defaulted
+        principal_kind: cbe::<PrincipalKind>(
+            &w.principal_kind,
+            OP_CRED,
+            "principal_kind is not one PrincipalKind",
+        )?,
+        principal_home: cbe::<PrincipalHome>(
+            &w.principal_home,
+            OP_CRED,
+            "principal_home is not one PrincipalHome",
+        )?,
+        membership: MembershipFact::from_code(w.membership)?,
     };
     a.check_shape()?;
     a.check_namespace(endpoint_namespace)?;
