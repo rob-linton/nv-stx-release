@@ -273,7 +273,9 @@ impl CredentialWriter for TikvWriter {
                 )
                 .await
                 .map_err(|_| "the metadata store cannot be reached".to_string())?;
-                seed_credential(&client, rec).await.map_err(|e| {
+                // the namespace's stripes are written (a new namespace) or kept (an existing one) in the same
+                // transaction; either way the credential is stored
+                seed_credential(&client, rec).await.map(|_| ()).map_err(|e| {
                     format!(
                         "the metadata store refused the record: {}",
                         e.code().name().unwrap_or("an unregistered code")

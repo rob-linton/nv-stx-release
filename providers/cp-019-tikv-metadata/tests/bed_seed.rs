@@ -24,6 +24,13 @@ mod pki;
 #[allow(dead_code)]
 #[path = "../examples/bed-seed-credential/seed.rs"]
 mod seed;
+mod support;
+
+use nv_stx_cp_019_tikv_metadata::bed_source;
+use nv_stx_metadata::authority::{NamespaceKey, PolicyStripeKey, StripeScope};
+use nv_stx_metadata::records::publication::PolicyStripe;
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
 
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -499,9 +506,13 @@ fn preserve_a_dev_leaf_with_good_files_passes_every_gate_and_only_then_connects(
     assert!(!err.contains(SECRET_TEXT), "{err}");
 }
 
-/// Records what the tool would write to TiKV (the real write is scenario S10's), so the success path runs end to end.
+/// Records what the tool would write to TiKV (the real write is scenario S10's), so the success path runs end to end:
+/// the library's own transaction (`seed_credential_in`) runs over an in-memory store, committed on success.
 #[derive(Default)]
-struct Recording(std::sync::Mutex<Vec<nv_stx_auth::s3cred::S3CredentialRecord>>);
+struct Recording(
+    std::sync::Mutex<Vec<nv_stx_auth::s3cred::S3CredentialRecord>>,
+    std::sync::Mutex<support::Stored>,
+);
 
 impl seed::CredentialWriter for Recording {
     fn write(
@@ -512,9 +523,249 @@ impl seed::CredentialWriter for Recording {
         // the rows the real write would insert must encode (codecs and the R18 pair) before anything is reported
         nv_stx_cp_019_tikv_metadata::record_value::credential_rows(rec)
             .map_err(|e| format!("rows: {:?}", e.code()))?;
+        let mut store = self.1.lock().unwrap();
+        let mut t = support::MemTxn::new(&mut store);
+        support::block_on(bed_source::seed_credential_in(
+            &mut t,
+            rec,
+            bed_source::PolicyStripes::BED_DEFAULT,
+        ))
+        .map_err(|e| format!("the store refused: {:?}", e.code()))?;
+        t.commit();
         self.0.lock().unwrap().push(rec.clone());
         Ok(())
     }
+}
+
+/// The 16 NsPolicy stripe keys of `scope` (the bed's `S`, SEAM-03 §3.6's default, spelled here as the literal), from
+/// nv-stx-metadata's typed builder.
+fn ns_stripe_keys(scope: &NamespaceScope) -> Vec<Vec<u8>> {
+    ns_stripe_keys_n(scope, 16)
+}
+
+/// Stripe keys `0..n` of `scope`'s NsPolicy.
+fn ns_stripe_keys_n(scope: &NamespaceScope, n: u16) -> Vec<Vec<u8>> {
+    (0..n)
+        .map(|stripe| {
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe,
+            }
+            .encode_in(scope)
+            .unwrap()
+        })
+        .collect()
+}
+
+fn test_scope(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x61; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([n; 16]).unwrap(),
+    }
+}
+
+/// `S`, through the bed source's bound.
+fn s(n: u16) -> bed_source::PolicyStripes {
+    bed_source::PolicyStripes::new(n).unwrap()
+}
+
+/// The credential seed's transaction over `store` with `S` = `n`; committed only on success. Returns the outcome (or
+/// the refusal's code) and the keys an insert was attempted on.
+fn seed_in(
+    store: &mut support::Stored,
+    rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+    n: u16,
+) -> (
+    Result<bed_source::NamespaceStripes, nv_stx_errors::ErrorCode>,
+    Vec<Vec<u8>>,
+) {
+    let mut t = support::MemTxn::new(store);
+    let got = support::block_on(bed_source::seed_credential_in(&mut t, rec, s(n)));
+    let inserts = t.inserts.clone();
+    if got.is_ok() {
+        t.commit();
+    }
+    (got.map_err(|e| e.code()), inserts)
+}
+
+/// Stores `keys` as NsPolicy stripes of `scope` at `generation`, through the store's own encoder.
+fn plant(store: &mut support::Stored, scope: &NamespaceScope, keys: &[Vec<u8>], generation: u64) {
+    for k in keys {
+        let v = nv_stx_cp_019_tikv_metadata::record_value::encode_owned(
+            scope,
+            k,
+            &PolicyStripe {
+                policy_generation: generation,
+            },
+        )
+        .unwrap();
+        store.insert(k.clone(), v);
+    }
+}
+
+#[test]
+fn the_bed_default_s_is_16_and_s_0_and_s_17_are_refused_at_load() {
+    // the seam's default (SEAM-03 §3.6 NamespaceDescriptor `policy_stripes`: "default 16"), spelled as the literal
+    assert_eq!(bed_source::PolicyStripes::BED_DEFAULT.get(), 16);
+    // the adapter refuses a stripe index at or above 16 (OD-MD-07), so a larger S could never be read
+    assert!(bed_source::PolicyStripes::new(0).is_none());
+    assert!(bed_source::PolicyStripes::new(17).is_none());
+}
+
+#[test]
+fn deny_s_8_and_s_32_are_refused_at_load() {
+    // the product's stripe selection (nv-stx-metadata `stripe_from_digest`) is `mod 16`, so until it takes S a
+    // namespace of any other S would guard publications on stripes it does not have (nv-stx's Q9 ruling R-3)
+    for n in [8u16, 32, 1, 4, 15] {
+        assert!(bed_source::PolicyStripes::new(n).is_none(), "S = {n}");
+    }
+}
+
+#[test]
+fn preserve_s_16_loads_and_is_the_product_stripe_count() {
+    let sixteen = bed_source::PolicyStripes::new(16).expect("S = 16 loads");
+    assert_eq!(sixteen, bed_source::PolicyStripes::BED_DEFAULT);
+    assert_eq!(sixteen.get(), 16);
+    // the product's modulus, observed through its own function: the largest digest prefix lands on stripe 15
+    let top = nv_stx_metadata::authority::stripe_from_digest(&[0xFF; 32]);
+    assert_eq!(top, 0xFFFF % 16);
+    assert_eq!(top + 1, sixteen.get());
+}
+
+#[test]
+fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_credential() {
+    // Rule (SEAM-03 §3.8 (b1)): the S NsPolicy stripes are written with the namespace, at generation 1, never 0
+    // (INV-DM-22 of SEAM-02)
+    let scope = test_scope(0x62);
+    let p = PrincipalId::from_bytes([0x63; 16]).unwrap();
+    let rec = support::credential(scope, p, [0x64; 16], 'C');
+    let mut store = support::Stored::new();
+    let mut t = support::MemTxn::new(&mut store);
+    let got = support::block_on(bed_source::seed_credential_in(
+        &mut t,
+        &rec,
+        bed_source::PolicyStripes::BED_DEFAULT,
+    ))
+    .unwrap();
+    assert_eq!(got, bed_source::NamespaceStripes::Written);
+    t.commit();
+    let [(k08, _), (k45, _)] =
+        nv_stx_cp_019_tikv_metadata::record_value::credential_rows(&rec).unwrap();
+    let stripes = ns_stripe_keys(&scope);
+    let mut want: Vec<&Vec<u8>> = stripes.iter().chain([&k08, &k45]).collect();
+    want.sort();
+    let got: Vec<&Vec<u8>> = store.keys().collect();
+    assert_eq!(got, want, "exactly the credential pair and the 16 stripes");
+    for k in &stripes {
+        let s: PolicyStripe = support::decode(k, &store[k]);
+        assert_eq!(
+            s.policy_generation, 1,
+            "an empty namespace policy at generation 1"
+        );
+    }
+    // no namespace policy document: an empty, no-statement namespace policy is the stripe alone
+    assert!(
+        store.keys().all(|k| support::key_header(k).family != 0x06),
+        "a policy document was written"
+    );
+}
+
+#[test]
+fn preserve_a_rerun_in_a_seeded_namespace_leaves_every_stripe_unchanged() {
+    let scope = test_scope(0x65);
+    let p = PrincipalId::from_bytes([0x66; 16]).unwrap();
+    // the namespace already holds its stripes at generation 5 (a later policy change), written by the store's encoder
+    let mut store = support::Stored::new();
+    plant(&mut store, &scope, &ns_stripe_keys(&scope), 5);
+    let before = store.clone();
+    let rec = support::credential(scope, p, [0x67; 16], 'D');
+    let (got, inserts) = seed_in(&mut store, &rec, 16);
+    assert_eq!(got, Ok(bed_source::NamespaceStripes::Kept));
+    // no stripe insert was even attempted
+    assert!(
+        inserts.iter().all(|k| !before.contains_key(k)),
+        "an insert over an existing stripe was attempted"
+    );
+    for (k, v) in &before {
+        assert_eq!(store.get(k), Some(v), "a stripe's bytes changed");
+    }
+    assert_eq!(
+        store.len(),
+        before.len() + 2,
+        "only the credential pair is new"
+    );
+}
+
+/// A mix of present and absent stripes is malformed state: the seed refuses it before any insert, so its transaction
+/// writes nothing (the SEAM-03 owner's symmetric rule, nv-stx's Q9 correction 2).
+fn assert_mix_refused(scope: NamespaceScope, present: &[Vec<u8>], tag: char, cred: u8) {
+    let mut store = support::Stored::new();
+    plant(&mut store, &scope, present, 1);
+    let before = store.clone();
+    let rec = support::credential(
+        scope,
+        PrincipalId::from_bytes([0x6A; 16]).unwrap(),
+        [cred; 16],
+        tag,
+    );
+    let (got, inserts) = seed_in(&mut store, &rec, 16);
+    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
+    assert!(inserts.is_empty(), "an insert was attempted: {inserts:?}");
+    assert_eq!(store, before, "the refused seed wrote");
+}
+
+#[test]
+fn deny_a_namespace_with_stripe_0_absent_but_another_stripe_present_writes_nothing() {
+    let scope = test_scope(0x69);
+    assert_mix_refused(scope, &[ns_stripe_keys(&scope).swap_remove(3)], 'F', 0x6B);
+}
+
+#[test]
+fn deny_a_namespace_with_stripe_0_present_but_another_stripe_absent_writes_nothing() {
+    // stripe 0 alone, and every stripe but one: neither is a namespace the seed may keep or fill in
+    let scope = test_scope(0x6C);
+    assert_mix_refused(scope, &[ns_stripe_keys(&scope).swap_remove(0)], 'G', 0x6D);
+    let mut fifteen = ns_stripe_keys(&scope);
+    fifteen.remove(9);
+    assert_mix_refused(scope, &fifteen, 'H', 0x6E);
+}
+
+#[test]
+fn deny_a_namespace_whose_stripes_carry_two_generations_writes_nothing() {
+    // Rule (SEAM-03 §3.16 0.25): every NsPolicy stripe equals the namespace's one policy_generation, never "newer
+    // wins"; all S present but stripe 7 at 2 and the rest at 1 is malformed state, refused before any insert. The
+    // PRESERVE twin (all S at one generation is Kept) is the rerun test above.
+    let scope = test_scope(0x76);
+    let mut store = support::Stored::new();
+    let keys = ns_stripe_keys(&scope);
+    plant(&mut store, &scope, &keys, 1);
+    plant(&mut store, &scope, &keys[7..8], 2);
+    let before = store.clone();
+    let rec = support::credential(
+        scope,
+        PrincipalId::from_bytes([0x77; 16]).unwrap(),
+        [0x78; 16],
+        'M',
+    );
+    let (got, inserts) = seed_in(&mut store, &rec, 16);
+    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
+    assert!(inserts.is_empty(), "an insert was attempted: {inserts:?}");
+    assert_eq!(store, before, "the refused seed wrote");
+}
+
+#[test]
+fn deny_a_namespace_holding_only_stripes_0_to_4_is_refused_at_s_16() {
+    // S cannot be anything but 16 at load (R-3), so a namespace stored with 4 stripes is malformed state for the seed
+    let scope = test_scope(0x6F);
+    let p = PrincipalId::from_bytes([0x70; 16]).unwrap();
+    let mut store = support::Stored::new();
+    plant(&mut store, &scope, &ns_stripe_keys_n(&scope, 4), 1);
+    let before = store.clone();
+    let rec = support::credential(scope, p, [0x73; 16], 'K');
+    let (got, inserts) = seed_in(&mut store, &rec, 16);
+    assert_eq!(got, Err(nv_stx_errors::md::MD_VALUE_MALFORMED));
+    assert!(inserts.is_empty());
+    assert_eq!(store, before);
 }
 
 #[test]
@@ -599,7 +850,17 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     ] {
         assert!(!out.contains(leak), "stdout leaks key material");
     }
+    // (Q9 PR-1, SEAM-03 §3.8 (b1)) the same transaction created the reported namespace's 16 NsPolicy stripes at 1
+    let ns_scope = r.scope;
     drop(written);
+    assert_eq!(ns_scope.namespace.to_text(), report["namespace"]);
+    let stored = rec.1.lock().unwrap();
+    for k in ns_stripe_keys(&ns_scope) {
+        let s: PolicyStripe =
+            support::decode(&k, stored.get(&k).expect("a namespace stripe is missing"));
+        assert_eq!(s.policy_generation, 1);
+    }
+    drop(stored);
     // the fragment: a new 0600 file naming the record's scope, the owner, explicit none, the lb node and key paths only
     let md = std::fs::metadata(&i.emit).unwrap();
     assert_eq!(md.permissions().mode() & 0o777, 0o600);
