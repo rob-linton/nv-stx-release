@@ -203,7 +203,8 @@ pub struct PutKey {
 ///
 /// **Unreconciled; the caller reconciles by CommitId (D9-3).** SEAM-05 §6 defines `IO_COMMIT_AMBIGUOUS` as the outcome
 /// still unknown *after* the reconcile deadline. This answer comes before any reconcile, so it must never reach a
-/// response directly. That holds only while `admit` refuses every PUT (X7), until D9-3's reconcile is wired in.
+/// response directly. That holds only while no PUT reaches the write path from the exec server (D9-3a's `admit`
+/// admits a PUT, but nothing drives an admitted one to `publish`), until D9-3b's reconcile is wired in.
 ///
 /// It never panics (it runs in a ticket's `Drop`, possibly while a worker unwinds).
 pub fn put_lost(at: LostAt, key: &PutKey) -> NvStxError {

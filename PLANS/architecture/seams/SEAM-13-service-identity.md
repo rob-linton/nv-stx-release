@@ -301,7 +301,10 @@ as SEAM-19 host-journal record `0x8013 IdentityFloors` (critical; framing, batch
 epoch field is monotonic; a decrease on load is `ID_FLOOR_ROLLBACK` and the node stays management-only until
 independent recovery (§3.22). Floors for console binding, credential generation and consumed claims are read from
 SEAM-19 records 0x8021 and 0x8020 (CON payloads) and checked with the same no-decrease rule; this record does not
-duplicate them. The development-mode state machine and `DevelopmentEpoch` persistence are SEAM-19's (record
+duplicate them. (0.32) Once SEAM-23 OD-CON-29 closes on the binding-floor form, the console-binding floor counts every
+`0x8021`, pending and expired reservations included. A new binding's generation is reserved by the card at floor + 1
+and checked at redeem as an exact match against the card's latest reservation (§3.16 "The `ConsoleBinding`
+subject"). The development-mode state machine and `DevelopmentEpoch` persistence are SEAM-19's (record
 0x8050, SEAM-19 §3.21); `mode` and `development_epoch` here are the values at the last floor advance, and a load
 whose `development_epoch` exceeds record 0x8050's, or whose `mode` disagrees with it, is `ID_FLOOR_ROLLBACK`.
 
@@ -441,6 +444,306 @@ The request of §13 item 5 is answered.
    - The `id.*` audit record and log line at a latch, and the wiring into the service, are WP-D0-05 S4c.
    - CT-ID-70 is the unit and golden half of CT-ID-15. Its real-card half (core upgrade, package removal, development
      toggling on fsp01) stays open.
+8. **The audit-reserve exemption for identity-floor advances (J1) (0.30).** [PROPOSED] SEAM-18 §3.9 lets a service
+   exempt an action from the audit-reserve tiers only where the owning seam records the exemption. This item is that
+   record for the agent's host journal, as SEAM-22 records K1's (nv-stx's ruling on #680, 5 November 2026; INV-ID-60).
+   - **A Recovery batch commits at both floors.** An identity-floor advance whose every change is a `Recovery` row
+     below is written as a Recovery-class batch (the agent's `BatchClass::Recovery`, markers `Teardown` and
+     `RecoveryAction`, in its host-journal store; SEAM-19 §3.20 names the classes in text later, §13 item 5). It is
+     admitted when the host-journal audit share is at `mutation-floor` or `recovery-floor`. Refusing it would leave the
+     access it withdraws in force.
+   - **Anything else fails closed.** Every other advance is an ordinary mutation. At either floor it is refused with
+     `TEL_AUDIT_RESERVE_FULL` before any side effect (SEAM-18 §3.7 "Tier first"), and the floors stay as they were.
+     Refusing it leaves the node as it was.
+   - **Never unaudited.** A Recovery-class batch carries its own `0x0100` and at least one state record (nv-stx's
+     ruling 4(b) on #680, confirmed 5 November 2026), so the exemption is from the tiers, never from audit (SEAM-18
+     INV-TEL-02). The store checks it: since WP-D0-04 t3b (#685, merged as fb47516f, SEAM-19 0.41) the agent's
+     host-journal store refuses a `BatchClass::Recovery` batch that lacks an `0x0100` record or a record other than
+     `0x0100` (the batch's own `0x0040` and `0x0042` count as the latter) as invalid, before the tier gate and before
+     any write (`Store::append` and `Store::append_batch`, through `append_class`; test `ct_dep_85_recovery_batches_carry_audit`). So every writer of a `Recovery`
+     row puts the `0x0100` in its batch. Every batch this item covers holds its own floor record
+     (`0x8013`, or `0x8021` for the binding rows: the binding and claim floors live in `0x8021`/`0x8020`, never
+     duplicated in `0x8013`, §3.3 "Identity floors"; (0.31) the two Transferring exits also carry the `transfer`
+     claim's `0x8023` cancellation). The store's own `tel.audit.reserve_tier_changed` event is not
+     Recovery-class: its class is `TierChange` (nv-stx's ruling, 5 November 2026), owed in SEAM-19 0.42 (WP-D0-04
+     t3c-0, lane nv-stx3; XO ruling X3; §13 item 5), and it carries no floor change. Under nv-stx's ruling Q-C4 (a),
+     which t3c-0 implements, the store refuses a tier-changed `0x0100` in any batch but its own tier-change batch, so
+     no batch here carries one.
+   - **Never past the budget.** The exemption lifts the tiers, never the budget. A Recovery batch may use the one
+     shared 1 MiB reserve, and never more than the store's three shares together, 11 MiB in total (journal 4 MiB,
+     audit 6 MiB, that reserve; three of the 16 MiB state budget's shares, SEAM-19 §3.20 budgets row). A batch the
+     reserve cannot hold is refused before its first write: with `TEL_AUDIT_RESERVE_FULL` if it has an audit part and
+     the audit share's use after it would exceed 6 MiB, and otherwise with `MGT_LOCAL_PERSIST_FAILED` (SEAM-19
+     §3.20). The floors stay at their last durable value, the operation reports the failure, and only reserve relief
+     (export, retention-approved compaction) remains. For a revocation-feed advance, that failure delays only
+     durability: the entries are already enforced in memory ("Enforcement never waits for the floors", below). Feed
+     deltas that carry entries, and strict-superset snapshots, share that reserve with operator teardown. They are
+     bounded by the verifier's signed issuance (§3.16: the feed is a COSE_Sign1 by a `feed_signers` key of the
+     installed bundle, and each entry revokes a subject), never by the card's own traffic. Rule 1's monotonic
+     generation, together with the new-entry requirement, gives at most one Recovery batch per signed message.
+     (0.30 r10) A cap on the feed's part of that reserve is owed (§13 item 5, the fourth request): by default at most
+     256 KiB of the 1 MiB, with a feed batch over it refused while its entries stay enforced in memory.
+   - **The batch rule.** A batch is Recovery-class only if every record in it is one of these: a `Recovery` row of the
+     table, a record its owning seam classifies as Recovery-class, the batch's own `0x0100`, or the batch's own
+     `0x0040` `OperationRecord` and `0x0042` `IdempotencyRecord` (every management mutation's batch holds them,
+     SEAM-19 §3.20, SEAM-17 §3.13.1). Any other record makes
+     the whole batch ordinary: an `Ordinary` row, a change the table does not list, or another seam's record (an
+     account, session or other `0x80xx` record) that its seam does not classify. The development-exit batches carry a
+     `0x8050` record, which is Recovery-class only once SEAM-19 §3.21 says so; until then those batches are ordinary.
+     (0.32) [PROPOSED] A batch this item covers is Recovery-class only if it also holds at least one floor record of a
+     `Recovery` row, or a record its owning seam classifies as Recovery-class. Its `0x0040`, `0x0042` and `0x0100`
+     alone never make one. The store's check ("Never unaudited") counts the batch's own `0x0040` as its state
+     record, so without this rule an audit-only batch would pass the tiers for free. SEAM-19 has accepted a store
+     check for the whole Recovery class that closes this gap (§13 item 5).
+
+   | Change | Record | Class |
+   |---|---|---|
+   | Activation: the first floors record (`create_initial`, §3.5 step 3), or `cluster_id` set at join | `0x8013` | `Ordinary`: refusing it leaves the card unactivated or unjoined |
+   | A role's `AdmissionGeneration` advanced by a new decision. An admission is withdrawn only as a revocation-feed entry (§3.16; the `prod`-decision revocation of §3.21), never by a key-9 advance. A new decision may narrow a scope (a higher `scope_generation`, §3.12), but peers re-check scope per stream from desired state (SEAM-08 §3.8 check 1), so refusing the advance keeps no access the narrowing withdraws | `0x8013` key 9 | `Ordinary` |
+   | `revocation_feed_generation` advanced by applied deltas that carry at least one entry (§3.16 rule 1; each entry revokes its `subject`). A message with no entries (a heartbeat, §3.16 key 9) is no `Recovery` row: if it advances key 8 at all it is ordinary, so automated feed traffic never draws on the shared reserve. One key-8 advance that applies several messages is this row only if every message it applies carries at least one entry; the applier writes the messages that carry entries in a batch of their own | `0x8013` key 8 | `Recovery` |
+   | `revocation_feed_generation` advanced by a snapshot whose revoked set is a strict superset of the installed one (the in-memory set, "Enforcement never waits for the floors" below): every installed entry is present unchanged (the same `id`, `subject` with its `below_*` bound, `reason`, `effective_generation`, `effective_from_ms` and `issued_by`) and at least one entry is new (an `id` the installed set lacks, or (0.31) a further `subject` under an installed `id`: the set is keyed on (`id`, `subject`)); the comparison reads only the revoked set, and `generation` is the advance itself. A snapshot with an equal set revokes nothing new and is ordinary, so a heartbeat refused at the floors cannot return through the snapshot fallback as a `Recovery` batch | `0x8013` key 8 | `Recovery` |
+   | `revocation_feed_generation` advanced by any other snapshot (one with an equal revoked set, or one that drops or changes an installed entry, for example a lower `below_*` bound or a later `effective_from_ms`) | `0x8013` key 8 | `Ordinary` |
+   | `trust_bundle_generation` advanced by a removal-only bundle. Against the installed bundle, every §3.4 field is compared: `version`, `trust_domain`, `cluster_id` and `extensions` are equal; `generation` is greater (the advance itself); `issued_at_ms` is not compared; `min_peer_bundle` is not lower; the `planes`, `verifier_members`, `feed_signers` and `nvidia_roots` entries are each a subset (a kept verifier member keeps its `id`, `node` and `cert` unchanged, and its `capabilities` are a subset); `retired` is a superset; and at least one of these narrows: an entry or a capability removed, an entry newly retired, or a higher `min_peer_bundle`. A bundle equal to the installed one in every compared field withdraws nothing and is ordinary | `0x8013` key 7 | `Recovery` |
+   | `trust_bundle_generation` advanced by any other bundle: one equal in every compared field, anything added, replaced or un-retired, a capability added, a lower `min_peer_bundle`, or a `version` or `extensions` change | `0x8013` key 7 | `Ordinary` |
+   | `key_epoch` and `mk_fingerprint` advanced by a recovery rotation (§3.5 "MK rotation": development exit, suspected compromise, corrupt key store) | `0x8013` keys 3, 4, with the `0x8010` `NodeIdentityRef` update (key generation, public key reference) in the same batch (SEAM-17 §3.13.1) | `Recovery` |
+   | `key_epoch` and `mk_fingerprint` advanced by a continuity rotation (§3.5 "MK rotation": scheduled; the old `MK` signs it) | `0x8013` keys 3, 4, with the `0x8010` update in the same batch | `Ordinary`: refusing it leaves the old `MK` in force, the node as it was |
+   | Development entry and production re-entry (SEAM-19 §3.21): Production or ProductionIneligible → EnteringDevelopment, EnteringDevelopment → Development (`development_epoch` + 1), an aborted entry EnteringDevelopment → Production, and ProductionIneligible → Production | `0x8013` keys 5, 6 | `Ordinary`: refusing one leaves the node in its more restrictive state |
+   | Development exit (SEAM-19 §3.21): Development → Disabling (`development_epoch` + 1) and Disabling → ProductionIneligible | `0x8013` keys 5, 6 | `Recovery` |
+   | A consumed enrollment claim (SEAM-23) | `0x8020` | `Ordinary` |
+   | (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) A console-binding reservation: a create's pending `0x8021` carrying the generation the card reserved, with the `ConsoleBinding` clamps it carries (§3.16 "The `ConsoleBinding` subject", rules 1 and 3). A pending record moving to `removed` (cancelled, denied or expired, SEAM-23 0.5 §3.5.2) keeps its generation and is no floor change. The clamps ride on the reservation's pending `0x8021` (OD-CON-29, agreed with nv-stx3; §3.16 rule 3, §13 item 5). A separate record for them would first need a new SEAM-19 §3.20 registry type: critical, a security record that compaction never drops, with its own class row here | `0x8021` | `Ordinary`: refusing it leaves the card as it was, and no create is sent |
+   | A console binding activated, renewed or transferred in; re-authorized (Revoked → Active, SEAM-23 §3.6.3); a transfer started (Active → Transferring, SEAM-23 §3.7.1: its batch also journals the `transfer` claim, and refusing it leaves the current binding as it was, revoking nothing); or a transfer aborted or expired (Transferring → Active); or (0.31) a transfer completed (the old binding Transferring → Revoked in the §3.7.1 batch that activates the new binding: the transfer-completion operation) | `0x8021` | `Ordinary` |
+   | A console unbind (local unregister: Active → Removed, Revoked → Removed or (0.31) Transferring → Removed, SEAM-23 §3.5.2, §3.7.3; the floors are kept) or a binding-credential revocation (Active → Revoked or (0.31) Transferring → Revoked: a credential revoked locally by the node administrator's revoke route, or by the console through the card's handler `con.binding.console_revoked`, SEAM-23 §3.6.2; the diagram's "card-side revoke" is that handler). (0.32) [PROPOSED] Also a revoke of a Revoked binding whose `0x8021` would raise `revoked_credential_floor` (Revoked → Revoked, a further credential revoked): by the record predicate below it is not a no-op, and like any revocation it only tightens, so the local revoke route can still map to `Teardown` (only it can write this edge: SEAM-23 0.5 §3.6.2 lets `con.binding.console_revoked` journal `→ Revoked` only from Active or Transferring). SEAM-23 0.5 §3.5.2 makes such a revoke change nothing, so this row is the defence for a held record whose floor is behind. (0.31) The two Transferring exits cancel the pending transfer in the same batch; they are [PROPOSED] in SEAM-23 0.5 (§3.5.2 "Leaving `Transferring`", lane nv-stx3), which lands after this version | `0x8021`, and for the two Transferring exits the `transfer` claim's `0x8023` moving to cancelled, which SEAM-23 0.5 classifies as Recovery-class as that record's owning seam | `Recovery` |
+
+   - **Where the class comes from.** The writer takes the class from the operation, never from a request field,
+     header or flag.
+     - **Routes.** The writer derives the class from the compiled route registry row (SEAM-17), and a test checks
+       the mapping (nv-stx's ruling 4(a) on #680).
+     - **Writers that are not routes** (the revocation-feed applier, the trust-bundle installer, admission renewal,
+       the recovery `MK` rotation, the continuity `MK` rotation, the agent's handler for a console-initiated
+       credential revocation, `con.binding.console_revoked` (SEAM-23 §3.6.2; named in SEAM-23 0.5, the card's only
+       non-route writer of `→ Revoked` besides the transfer completion), and (0.31) the transfer-completion operation
+       of SEAM-23 §3.7.1): each is a named operation type, listed in the
+       same mapping test. The two rotations are separate operation types: the §3.5 trigger in the agent's code (the
+       development-exit flow, the compromise or key-store recovery command, the schedule) picks one, never a reason
+       a caller supplies.
+     - **The mapping rule.** An operation maps to `Teardown` or `RecoveryAction` only if every floor change it can
+       write is a `Recovery` row (CT-ID-71). The local-unregister route (SEAM-23 §3.7.3) maps to `Teardown`: every
+       source state it can leave (Active, Revoked and (0.31) Transferring) is a `Recovery` row, so Revoked → Removed
+       stays `Recovery`. The revocation route and `con.binding.console_revoked` map to `Teardown` for the same reason
+       (Active → Revoked and (0.31) Transferring → Revoked; (0.32) and, for the local revoke route only, Revoked →
+       Revoked when its `0x8021` raises `revoked_credential_floor`). (0.32) Each of these three maps to `Teardown` only on
+       one of those state-changing edges. With no `0x8021` change it writes no state batch (the no-op rule below).
+       (0.31) The transfer-completion operation never maps to `Teardown`: its batch also activates the new binding and
+       consumes the claim (`Ordinary` rows).
+     - **(0.32) [PROPOSED] A no-op revoke or unregister writes no state batch.** Sometimes the binding is already in the
+       target state: a revoke of a Revoked binding (the old binding after its transfer completion won included), or an
+       unregister of a Removed one. SEAM-23 0.5 §3.5.2 says such a request "changes nothing and returns the binding's
+       current view". The local-unregister route, the revocation route and `con.binding.console_revoked` read the
+       binding's `0x8021` under the journal's single writer at commit, the same read as SEAM-23 0.5 §3.5.2's
+       precondition. They never decide at request admission.
+       - **The predicate is the record.** A route is a no-op only when the `0x8021` it would write equals the held
+         record: the state, the generations and `revoked_credential_floor` are all unchanged. A route whose `0x8021`
+         would differ in any field is not a no-op, and it follows the class table. The state field alone never
+         decides: SEAM-23 §3.7.1's completion batch does not say that it sets `revoked_credential_floor`, so "already
+         Revoked" alone could skip a floor change.
+       - **No state batch, the current view.** A no-op writes no `0x0040`/`0x0042` batch and no `0x8021`, so no state
+         batch meets the audit tiers. Its one audit event (below) is the store's `AuditOnly` one-frame batch, a lone
+         `0x0100` with no state record (SEAM-19 §3.20 `0x0100` row, 0.41 interim). It answers with the binding's current view at every tier. The response is SEAM-17's
+         (nv-stx's #695 Q2 (i) ruling, owed in SEAM-17) and agrees with SEAM-23 0.5 §3.5.2.
+         `con.binding.console_revoked` has no HTTP response and acts only on its session's current credential
+         generation (SEAM-23 §3.6.2): it writes no state record, and the binding stays Revoked.
+       - **The attempt is audited** (nv-stx3's ruling as SEAM-18 owner, 5 November 2026; SEAM-18 §3.9 as written, with
+         no SEAM-18 text change):
+         - At `normal`, `warn` and `mutation-floor` the route writes exactly one J1 `AuditOnly` event
+           (`Store::append_audit_event`, scope this node), then answers its current view. The event's kind is the
+           route's existing `con.binding.*` kind, recording that nothing changed. 0.32 adds no kind; SEAM-23 0.6 names
+           the detail. `mutation-floor` admits the event because a no-op changes no state, and SEAM-18 §3.9 lets
+           permitted reads continue there.
+         - At `recovery-floor` the route writes no event. It still answers its current view, as a read that needs no
+           audit record (SEAM-18 §3.9, `recovery-floor` row). It is not refused, and nothing is fabricated or queued.
+         - It never writes a `0x0040`/`0x0042` batch or a `0x8021`.
+       - **A failed audit write** (agreed with nv-stx3 as SEAM-18 owner, 5 November 2026):
+         - (a) Three failures are covered: a refusal before the first `write()` (`MGT_LOCAL_PERSIST_FAILED`), the
+           store refusing the event itself (`AuditReserveFull`, `Store::append_audit_event`), and a failed `write()`
+           or `fdatasync` (outcome unknown). In each, the route still answers its current view, and the answer and
+           its code do not change.
+         - (b) The store's own consequences stand. A failed `write()` or `fdatasync` turns the journal
+           `ReadOnly(AfterIoError)` (SEAM-19 §3.20), with whatever readiness follows. The route never retries the
+           event: after an unknown outcome it may already be durable, and a retry would duplicate the audit record.
+         - (c) The route logs one `tracing::warn!` with `err.code` and the route name only (SEAM-18 §3.4 fields). It
+           logs no binding generation from the console and no credential material.
+       - **The defence stays.** By the batch rule above, an audit-only batch is never Recovery-class. No writer offers
+         `0x0040`, `0x0042` and `0x0100` alone as `Teardown`.
+     - **Sources that can write either class** (a trust bundle, a feed snapshot): the writer compares the decoded new
+       value with the installed one in its own code. It takes the `Teardown` branch only when the comparison yields
+       the `Recovery` row. A decode failure, a missing installed value or an unlisted difference takes the ordinary
+       branch.
+     - **Enforcement never waits for the floors (r9).** The tier gate governs only the durable key-8 write, never
+       enforcement. "Known revocation stops new grants immediately" [ARCH] (MVP §3 L278). So the feed applier applies
+       every entry of a verified feed message (delta or snapshot, §3.16 signature and order checks passed) in memory
+       on receipt, whatever the class of its durable write and whether that write commits:
+       - it calls `PeerVerifier::on_revocation` for the entries (rule 2);
+       - it merges them into the in-memory revoked set that every new grant, lease and admission decision reads. An
+         entry whose (`id`, `subject`) is already in the set keeps the stricter of the two (the higher `below_*`
+         bound, the earlier `effective_from_ms`) until a committed advance. (0.31) The set is keyed on (`id`, `subject`): an
+         incoming entry with an installed `id` but another `subject` is a further entry and is enforced too, never a
+         replacement. For the same (`id`, `subject`) the installed `reason` and `issued_by` are kept beside the
+         stricter bounds. A message whose `generation` equals the in-memory generation is merged in memory only (add,
+         never drop) and is never written durably;
+       - while a durable advance is refused, it never removes an installed entry from that set. An entry leaves the
+         set only with a committed advance whose snapshot drops it.
+
+       Two generations are kept apart. Rule 1's `current` is the in-memory generation: that of the last message
+       applied in memory, never below the durable floor (key 8). A refused durable write leaves the durable floor
+       where it was (`load` returns the old floors) but moves the in-memory generation, so the next in-order delta
+       (`base_generation` equal to the in-memory generation) is applied in memory on receipt and only the durable
+       floor lags. The applier closes that durable gap with a snapshot (§3.16 rule 1), fetched from the verifier under
+       rule 4's backoff. The snapshot's durable write commits at the floors only if it is a strict superset of the
+       in-memory set as it stood before the snapshot; its entries are applied in memory either way. After an agent
+       restart, key 8 holds the durable generation but no revoked set, so the applier starts with no in-memory set and
+       no in-memory generation (missing, not empty). It applies no delta until it has applied a verified snapshot whose
+       `generation` is not below the durable floor and (0.30 r10) that is fresh: its `issued_at_ms` is no more than
+       `identity.feed.max_staleness_s` before trusted time (SEAM-06). A verified snapshot that is not fresh is refused
+       (not applied, not written) and the applier fetches again; without trusted time it applies none. Until then it
+       has applied no feed: rule 3 refuses new grants that require current revocation knowledge, and any other check
+       that reads the revoked set while it is missing refuses with `ID_REVOCATION_FEED_STALE` rather than reading it
+       as empty. That first snapshot's entries are enforced on receipt, even though, with no installed set to compare
+       against, its durable write is ordinary and refused at the floors. A refusal at the floors therefore delays only
+       durability, never enforcement.
+
+       (0.30 r10) **After a restart, freshness is the bound.** At the floors the durable floor can lag the lost
+       in-memory generation, so a verified snapshot between them (durable `g`, an entry `E` applied in memory at
+       `g + 2`, a snapshot at `g + 1` without `E`) is not below the durable floor. Only freshness refuses it: it is
+       accepted only if issued within `identity.feed.max_staleness_s` of trusted time, so a captured or long-delayed
+       snapshot is refused, and rule 3's age is measured from `issued_at_ms`, never from arrival, so a replayed
+       message refreshes nothing. A verifier member signs each snapshot when it serves it (`issued_at_ms` is the
+       signing time, so a reachable member can always give a fresh one), and only from the committed head of the
+       verifier's replicated journal (OD-ID-03 (a)). Freshness alone does not close the gap: a member whose head stays
+       at `g + 1`, or a compromised member that `E` itself revokes, can go on serving fresh snapshots at `g + 1`, and
+       the card would stay "fresh" without `E` until it applied a message at or past `E`'s generation. So (0.30 r10)
+       **the first snapshot after a restart is a majority read.** (r11) The voters are every `verifier_members` entry
+       (counted by `id`) of the newest root-signed bundle the installer has obtained, installed or not: a bundle
+       refused durably at the floors still sets the count, though the members it adds cannot answer until it commits.
+       The read needs answers from a quorum of ⌊n/2⌋ + 1 of those n voters (one member in development; with two
+       voters the quorum is both, so one unreachable member stalls the restart read, which costs availability only).
+       An answer is a fresh verified snapshot, and it counts for voter M only if it arrived over a `verifier.api`
+       session to M's own endpoint whose server leaf (`svc` role `verifier`, §3.12) names M's `node`, and it verifies
+       under M's feed-signing key with that key usable in memory (§3.4: the key of M's `cert`, M holding `feed-sign`,
+       its digest in `feed_signers`; a key that a refused bundle adds is not usable). Each voter counts once and each
+       key counts once, so a member's second key, or one member's key over another member's session, adds no answer.
+       A voter that cannot answer that way never counts, so a bundle with fewer than a quorum of usable feed-signing
+       voters never completes the read and the feed stays stale (fail closed). Counting over all voters, not only
+       the feed signers, keeps every quorum of answers intersecting every journal commit majority, whatever the
+       signer subset. Two voters on one card count separately, as they do in the journal; a card holding a quorum of
+       voters is the majority-compromised residual below. Each member is read at its own endpoint (the source of its
+       address is qualify in M0); one shared address in front of several members (a VIP) can never complete the
+       read. n is fixed by the bundle: a `VerifierMember { id }` entry that an answer carries makes that member's
+       answers count for nothing from then on, but never lowers n or the quorum. The applier applies the quorum's
+       union: every entry any answer carries (a same-(`id`, `subject`) entry keeps the stricter bound, as in the merge
+       above (0.31)) at
+       the highest `generation` among them, dated by the oldest of their `issued_at_ms`. (r11) Each answer's entries
+       are enforced on receipt (`on_revocation` fires) before the quorum completes, but nothing else moves before it:
+       not the in-memory generation `current`, not the set's presence (a check that reads the set still refuses with
+       `ID_REVOCATION_FEED_STALE`), and not rule 3's age. So one answer at an arbitrarily high generation cannot make
+       the honest answers "below `current`" and jam the read. Because the durable bundle can be stale (a member
+       replaced while the card was at the floors, its removal held only in memory and lost at the restart), the read
+       is repeated whenever it obtains a newer bundle: when an answer announces a higher `trust_bundle_generation`,
+       the installer obtains that bundle by the rule below (it is root-signed, so no member can forge it), enforces
+       its narrowings, and the applier repeats the read over the new bundle's voters. An earlier answer still counts in
+       the repeated read if it came from a voter of the new bundle with the same `node`, under a key still usable,
+       and is still fresh;
+       every earlier answer's entries stay enforced either way. The feed counts as current only
+       after a quorum read over the voters of the newest bundle obtained. Under OD-ID-03 (a) a revocation is
+       committed by a majority of the journal's members; while the journal's commit configuration is the
+       `verifier_members` of the newest published bundle, a quorum read includes a voter whose committed head is at
+       or past it, so a single lagging or compromised member can add entries (fail closed) but cannot drop one that
+       an up-to-date member holds. Until that read has completed, the feed is stale (rule 3). Three residuals remain
+       and are stated under OD-ID-03 until it specifies the journal's commit and read rule: a majority of the voters
+       lagging or compromised at once (including a follower that has not yet learned the latest commit index); the
+       card's voter set differing from the journal's commit configuration (a journal that grows or shrinks before
+       the card has obtained the bundle listing its members), which the argument needs OD-ID-03 to rule out by
+       making the commit configuration the `verifier_members` of a published root-signed bundle, changed by joint
+       consensus and published before the new configuration commits anything; and a compromised feed signer that
+       signs a message at an arbitrarily high `generation`, which jams the feed in a running agent (every honest
+       delta then has a gap and every honest snapshot is below `current`, so later revocations stop arriving until a
+       bundle rotation removes that signer; the same signer's answer can also carry `VerifierMember` entries that
+       silence honest voters, which stalls the restart read until that rotation: fail closed, availability only).
+       The third already exists in a running agent, because rule 1 does not
+       tie `generation` to `base_generation`; the restart read does not add it. Freshness is read on SEAM-06
+       `QualifiedNow`, the agent's trusted time as for §3.12's `mgmt` issuance: a snapshot counts as fresh only if
+       `issued_at_ms` ≥ `QualifiedNow.upper` − `identity.feed.max_staleness_s`, and any feed message whose
+       `issued_at_ms` is later than `QualifiedNow.upper` + `identity.max_clock_skew_s` is refused (§3.16 rule 3).
+       So a message stays fresh for at most `identity.feed.max_staleness_s` + `identity.max_clock_skew_s` after
+       receipt (420 s at the defaults). Without qualified time no snapshot is applied after a restart, and in a
+       running agent rule 3 counts the feed as stale. The trust bundle has the same gap, because its narrowings
+       live in memory while its durable write is refused. Its own `issued_at_ms` cannot bound that gap: the cluster
+       identity root signs bundles offline and rarely (§3.4, OD-ID-01), so the field stays informational. After a
+       restart the installer loads the durable bundle (key 7) and keeps using it, with the pinned root, to verify the
+       `verifier.api` session, feed signatures and any newer bundle. It counts as current for rule 3's grants only once
+       the quorum read above, repeated over the voters of each newly obtained bundle, has completed and the installed
+       bundle meets the highest `trust_bundle_generation` (§3.16 key 8) that a counted answer announces, unless that
+       announcement has been discarded. (r11) An announced higher generation makes the installer ask every voter for
+       that bundle (`GetTrustBundle { min_generation }`, each over its own session) and take it from any voter that
+       serves it; its narrowings are enforced on receipt. The announcement is discarded only when a quorum of the
+       voters has answered, each over its own session, that it holds no bundle of that generation, and the discard is
+       logged with `tracing::warn!`; one failed fetch never discards it. A "none" counts only from a voter whose
+       answer could count (its own session, its key usable, not revoked), and a "none" for `min_generation` X
+       answers every announcement at or above X in that read. Each voter's announcements count once per read, at
+       the highest generation it has announced, so re-announcing ever higher generations gains it nothing. Until the bundle is obtained or the
+       announcement discarded, rule 3's grants refuse as stale, which costs availability only. A quorum answering
+       "none" intersects any journal majority that published the bundle. So a single lagging or compromised member, a
+       replaced one included, can neither bring back an anchor, signer or member that the lost narrowing removed nor
+       hold restarts stale by announcing a bundle that does not exist; a quorum of the voters doing either is the
+       first OD-ID-03 residual above.
+
+       **No rollback between the two generations.** A verified feed message whose `generation` is below the in-memory
+       generation is refused like one below the durable floor: it is not applied and not written. The durable class
+       of a snapshot is decided against the in-memory set, never the durable floor alone. So, in a running agent, a
+       signed but older snapshot (from a lagging verifier member, say) that lies between the durable floor and the
+       in-memory generation can never commit, at the floors or after relief, and cannot drop an entry the card has
+       already applied; after a restart, the freshness bound above applies. The same holds for trust bundles, with
+       the in-memory (narrowed) bundle as the reference. Then:
+       - A snapshot with the installed set (the fallback after a refused heartbeat) is refused durably and revokes
+         nothing new, so heartbeat traffic never reaches the reserve through the fallback.
+       - An issuer snapshot that drops one entry and adds another is refused durably: the added entry is enforced at
+         once, and the dropped one stays enforced until a committed advance.
+       - Rule 3 still refuses new grants once the last message applied in memory is older than
+         `identity.feed.max_staleness_s`, measured from its `issued_at_ms` against trusted time (0.30 r10); a message
+         held unapplied (a delta past a gap) does not refresh it.
+
+       A refused automated advance (the feed applier, the trust-bundle installer) is logged with `tracing::warn!`.
+       (0.30 r10) Its durable write is retried on a change, never on a timer: when the store leaves the floors (a tier
+       change), or when a newly verified message carries an entry or a new generation (a heartbeat at the applied
+       generation is no change), and at most once per 30 s (SEAM-20 §3.10's `after_change` poll bound; (r11) a
+       change within 30 s of the last retry schedules one retry at that bound if none is scheduled, so it is never
+       dropped, and that retry writes the state as it then stands). The refusal
+       codes are `after_change` (`TEL_AUDIT_RESERVE_FULL`, SEAM-20 §3.10), so no timed loop retries them. Rule 4's
+       timed backoff (1 s doubling to 60 s, full jitter) applies only to fetches from the verifier; a local refusal of
+       an admission renewal's key-9 write is such a refusal, retried on a change, not a "failed renewal" under rule 4. A refused advance writes no J1 audit-only event per refusal, so automated
+       refusals never push the audit share from `mutation-floor` to `recovery-floor`.
+
+       The trust-bundle installer follows the same rule. A verified bundle's narrowings are enforced in memory on
+       receipt, whatever the class of its durable write and whether that write commits: an entry or a capability
+       removed, an entry newly retired, a higher `min_peer_bundle`. Its additions (an entry or capability added,
+       replaced or un-retired, a lower `min_peer_bundle`) take effect only with a committed advance. So a bundle that
+       retires a compromised anchor and also adds one is refused durably at the floors, yet the retirement holds at
+       once. A bundle refused at the floors that rotates `feed_signers` (the old signer removed, a new one added)
+       leaves no usable feed signer in memory. No feed message verifies until a committed advance, and the feed ages
+       into rule 3's staleness: this fails closed and costs availability only. A refused rotation of verifier members
+       does the same to admission.
+     - `0x8020` and `0x8021` are SEAM-23's payloads; this table classifies only the changes it lists for them. A
+       transfer completes in one batch that activates the new binding and revokes the old one (SEAM-23 §3.7.1), so by
+       the batch rule that batch is ordinary, and it fails closed at the floors. (0.31) The class of a binding
+       transition follows its operation, never its edge alone. Transferring → Revoked by the transfer-completion
+       operation is `Ordinary`. The same edge written by the revocation route or `con.binding.console_revoked`
+       (SEAM-23 0.5) is `Recovery`, and so is Transferring → Removed by the local-unregister route. Both exits carry
+       the `transfer` claim's `0x8023` cancellation in their batch, and that record is Recovery-class because SEAM-23,
+       its owning seam for the `transfer` kind, says so. Any other `0x8023` in such a batch (a new claim, or a
+       cancellation of another claim) is unlisted, so the batch is ordinary. SEAM-23 0.5 refuses the completion once
+       either exit has committed, and once the completion has committed it writes neither Transferring exit (a later
+       revoke of the old binding changes nothing, so (0.32) it writes no state batch and answers its current view, by the
+       no-op rule above; a later unregister
+       is Revoked → Removed, already `Recovery`).
 
 ### 3.4 Trust anchors and the trust bundle
 
@@ -476,10 +779,10 @@ COSE_Sign1 signed by the cluster identity root) [PROPOSED]:
 | `trust_domain` | 2 | tstr | `prod` or `dev-<id>` |
 | `cluster_id` | 3 | bstr .size 16 | `ClusterId` |
 | `generation` | 4 | uint | `TrustBundleGeneration`, strictly increasing |
-| `issued_at_ms` | 5 | uint | issuer clock, informational |
+| `issued_at_ms` | 5 | uint | issuer clock, informational. (0.30 r10) It never decides freshness, because the cluster identity root signs bundles offline (OD-ID-01): after an agent restart a bundle's currency comes from the highest `trust_bundle_generation` (§3.16 key 8) that a counted answer of the restart quorum read announces, unless a quorum of the voters answers that no such bundle exists (§3.3 item 8) |
 | `planes` | 6 | map plane → [* bstr] | DER issuing-CA certificates per plane; `frontend` holds only operator CAs for customer-managed HAProxy readiness certificates (§3.1) |
 | `verifier_members` | 7 | [* member] | `{ id: VerifierMemberId, node: NodeId, cert: DER, capabilities: [admission-sign, feed-sign, issue-svc, issue-meta, issue-kms] }` |
-| `feed_signers` | 8 | [* bstr] | SPKI digests allowed to sign the revocation feed |
+| `feed_signers` | 8 | [* bstr] | SPKI digests allowed to sign the revocation feed. (0.30 r11) Each entry is the SHA-256 of the DER SubjectPublicKeyInfo of a `verifier_members` entry's `cert` (as `leaf_spki_sha256`) whose member holds `feed-sign`: a member's feed-signing key is its `cert` key. An entry that matches no such member verifies nothing. A feed message names no key: the consumer tries each usable feed-signing member key of its bundle (≤ 16) and exactly one must verify, as for decisions (§3.10, OD-ID-30 (a)); that member is the signer. One member key therefore signs decisions (`admission-sign`) and the feed (`feed-sign`), and the COSE content type keeps them apart: the feed's is `application/nvstx-revocation-feed+cbor;v=1` (§3.16), and a consumer refuses a feed message with any other content type |
 | `retired` | 9 | [* bstr] | SPKI digests that must no longer be accepted |
 | `min_peer_bundle` | 10 | uint | peers presenting an older bundle generation in HELLO are asked to refresh before new streams |
 | `nvidia_roots` | 11 | [* bstr] | NVIDIA attestation root certificates (present only in the verifier's copy) |
@@ -537,7 +840,14 @@ replaces it.
      bed file identity (`tls::bed_file`, SEAM-12 0.6);
      nv-stx-storage's bed key files and its acceptor's `SO_PEERCRED` peer check (`admit_peer`); and CP-019's bed
      source key files (`bed_source::check_owner`, through an optional `nv-stx-net` edge that only its
-     `bed-config-source` feature enables). SEAM-01 CT-WS-64
+     `bed-config-source` feature enables); and (0.32) nv-stx-net's unix `Binder` (`bind::unix::bind_unix`, SEAM-12
+     0.8 §3.4, #670 in flight, lane nv-stx3), in three places. Its directory check covers each directory from
+     `runtime_dir` down to the socket's own. A directory passes if it is this process's under `owner_rule`, or, for
+     an ancestor above the socket's own directory, if it is root's. The unmapped view is refused first, whatever the
+     owner: an unmapped effective uid can prove no ownership, and a user namespace that maps root but not the process
+     reads root as 0. Its second check is the inode already at the path, and its third the new socket after `chmod`.
+     The binder's root allowance is its own, for trusted ancestors, never a change to `owner_rule` (CT-ID-68 place
+     (6)). SEAM-01 CT-WS-64
      (`cargo xtask check-layers`) refuses any other raw reader in product code. The keystore keeps the SEAM-13 names:
      `keystore::check_owned_by_process` (a file's metadata) and `keystore::check_uid_is_process` (a peer uid) delegate
      to it.
@@ -642,8 +952,9 @@ Identity fields of the enrollment request [PROPOSED; carried by CON messages]:
 |---|---|---|
 | `node_id` | `NodeId` | must equal floors |
 | `key_epoch` | u64 | current |
-| `csr` | PKCS#10 DER, ≤ 4 KiB | subject empty; SAN URI `nvstx://mgmt/node/<node_id>`; signed by `MK` (proof of possession); extension request carries `request_nonce` digest |
+| `csr` | PKCS#10 DER, ≤ 4 KiB | subject empty; SAN URI `nvstx://mgmt/node/<node_id>`; signed by `MK` (proof of possession); extension request carries `request_nonce` digest. (0.32) Once SEAM-23 OD-CON-29 (in flight) closes on the binding-floor form, the extension carries one digest that binds `request_nonce` and `binding_floor` together under this one `MK` proof; its byte encoding is SEAM-23's under OD-CON-29. The console recomputes it from the request body and refuses a mismatch with `ID_KEY_POSSESSION_FAILED`. Until then the extension carries the `request_nonce` digest alone (SEAM-23 0.5 §3.4.2) |
 | `request_nonce` | 32 random bytes | fresh per request; binds approval to this request |
+| `binding_floor` | u64 | (0.32; carried once SEAM-23 OD-CON-29 closes on the binding-floor form) the card's console-binding floor of §3.3, read through `FloorStore::load` from every `0x8021` record, pending and expired reservations included (§3.16 "The `ConsoleBinding` subject"; this replaces SEAM-23 0.5 §3.5.1's "a pending record sets no SEAM-13 floor" once OD-CON-29 closes); 0 if the card never held a binding. It is read before this request's own reservation and stored with it, and every send of the request carries the stored value. A new binding's generation is this value + 1, reserved by the card (rule 1), and the console accepts exactly that or refuses. Floors are kept across unregister, so a card registering with another console still starts above them. Covered by the `MK` proof through the `csr` extension's digest; the card checks the delivered generation against its own stored reservation at redeem (rule 1), never against this field. A re-authorization carries the field but reserves nothing |
 | `console_pin` | `{ tls_trust: CaFile or Provisioned, expected_console_identity: tstr, expected_spki_sha256: Option<[u8;32]> }` | console certificate must chain to `tls_trust`, carry `expected_console_identity` as DNS or URI SAN, and match the SPKI pin when given |
 | `fingerprint_display` | `nvfp1:` string | shown to the approving administrator |
 | `device_hint` | `{ psid, model, serial? }` | runtime observation only; never an admission claim |
@@ -1700,7 +2011,7 @@ hardware poll (MVP §3 L278; CONF §5.7 L275). Refresh is staggered and authenti
 locally; no Internet request or hardware attestation per S3 operation (MVP §3 L278). Refresh intervals, maximum
 evidence/collateral age and lease/failure deadlines are defined during M0 qualification (MVP §3 L278).
 
-`RevocationFeed` (COSE_Sign1 by a `feed_signers` key; `schemas/records/id/revocation-feed.v1.cddl`) [PROPOSED]:
+`RevocationFeed` (COSE_Sign1 by a `feed_signers` key; (0.30 r11) content type `application/nvstx-revocation-feed+cbor;v=1`, distinct from the decision content type because one member key signs both, §3.4 key 8; `schemas/records/id/revocation-feed.v1.cddl`) [PROPOSED]:
 
 | Key | Field | Type | Notes |
 |---|---|---|---|
@@ -1718,13 +2029,171 @@ evidence/collateral age and lease/failure deadlines are defined during M0 qualif
 below_generation }`, `Release { digest }`, `VerifierMember { id }`, `ConsoleBinding { node_id,
 below_binding_generation }` (mirrored from CON for verifier consumers).
 
+(0.32) [PROPOSED] **The `ConsoleBinding` subject** (SEAM-13's half of SEAM-23 OD-CON-29, co-decided with
+nv-stx3, 5 November 2026; it answers the question the OD-CON-29 row leaves to this seam). The subject carries no
+`console_id`. An entry's `below_binding_generation` covers every binding of `node_id` below it, whichever console
+issued it. That is correct only as far as no two consoles hold one generation for one card and the generations the
+card holds strictly increase. Three card-side rules make that so once SEAM-23 OD-CON-29 (in flight, lane nv-stx3)
+closes on the binding-floor form.
+- In that form the card reserves every new binding's generation itself: its `MK`-signed create request carries its
+  console-binding floor (`binding_floor`, §3.6), the generation is that floor + 1, and the console accepts exactly
+  that generation or refuses.
+- That extends OD-CON-29's recorded default (a), under which the card checks only that a transfer increases the
+  generation, to `console_pairing`, the case the OD-CON-29 row leaves to SEAM-13.
+
+Until then the subject's cross-console coverage is OD-CON-29's open question, not a property in force.
+
+The console-binding floor these rules read is the highest `binding_generation` over every `0x8021` record the card
+holds (`FloorStore::load`; floors are kept across unregister).
+- Pending reservations count, and so do expired, removed and abandoned ones. Once OD-CON-29 closes, this replaces
+  SEAM-23 0.5 §3.5.1's "a pending record sets no SEAM-13 floor".
+- Only a reservation (rule 1) raises the floor. Activation, renewal and re-authorization keep the generation.
+- The card keeps a pending record that expired or was removed, with its generation, and never deletes it.
+- SEAM-19 keeps every `0x8021` today. Under §3.20 a binding is a security record that compaction never drops, and no
+  compaction runs before t3c-2. The t3c-2 plan for SEAM-19 0.44 keeps `0x8021` outside its fold list (§8.10.2 step
+  (1); E2 never-drop).
+- (0.32) [PROPOSED] A later SEAM-19 version may fold such records only as an owner rule of SEAM-23, with SEAM-13's
+  consent, and never to absence (§13 item 5). SEAM-13 consents only to a fold that meets both of these conditions:
+  - its check proves, on the full journal and on the folded one, equal values of: the maximum `binding_generation`;
+    each (`id`, `subject`)'s signed bound and clamp (rule 3); and each binding's latest state and
+    `revoked_credential_floor`;
+  - it never drops the frame that carries the clamp map. Rule 3's "never lowered" and "what enforcement reads"
+    depend on that frame.
+
+1. **The card reserves a new binding's generation.** Rule 1 applies to a create whose claim makes a new binding
+   (`console_pairing` or `transfer`: a `0x8021` that will go pending → active). A re-authorization makes no
+   reservation; it falls under rule 2.
+   - **The reservation.** At create, the card fixes g = `binding_floor` + 1, where `binding_floor` is the floor read
+     before this request's own reservation, and stores both values with the pending record.
+     - The reservation is in the pending `0x8021` batch that SEAM-23 0.5 §3.4.1 journals before the create request
+       leaves the card. It is therefore durable before any console sees g.
+     - Every send of that request carries the stored values, never a re-read floor. That covers a retry with the same
+       `request_id` and a resume after a restart. Once the reservation is journalled the floor is g, so a re-read
+       would propose g + 1.
+   - **At `binding_floor` = `u64::MAX`** the card makes no reservation and sends no create, before any journal write.
+     The local route's answer is SEAM-23's and SEAM-17's under OD-CON-29 (agreed with nv-stx3: SEAM-02's
+     `DM_GENERATION_OVERFLOW`).
+   - **After a restart**, while the in-memory revoked set is missing (before the first verified snapshot, §3.3 item
+     8), the card makes no reservation: the create is refused with `ID_REVOCATION_FEED_STALE`. The exception is a card
+     with no feed at all (rule 2's fourth state). The reason is rule 3: clamps that were not yet durable are lost on
+     a restart, and a reservation made before the snapshot re-applies them would raise the floor under them.
+   - **At redeem** the card accepts only exactly g, and only while g is still its floor (no later reservation
+     exists). These are refused alone, with SEAM-23's `CON_OWNER_CONFLICT` (the code is OD-CON-29's):
+     - a create response or redeem that carries another generation;
+     - a redeem of a pending record that a later create superseded (a second registration while one is pending).
+
+     Refused alone means nothing is journalled, the received credential is dropped, and a superseded record keeps
+     counting in the floor. Without the superseded-record check, an older pending g1 activated after a newer
+     reservation g2 would sit below g2, and a revocation of g2 would cover it.
+   - **Crash window.** The reservation is durable before the create is sent, so no console holds a g that the card's
+     floor does not count. After a crash the card either resumes the same request with the stored g or ends it
+     (the pending record is set to `removed`, SEAM-23 0.5 §3.5.2, and under this rule keeps g; a 0.5 pending record
+     carries no `binding_generation`, so the key that holds g is OD-CON-29's). Its next create proposes g + 1. The
+     console-side supersede of an unredeemed reservation for the same node and `MK` is OD-CON-29's (SEAM-23); these
+     rules do not depend on it.
+2. **A covered binding is not re-authorized.** A re-authorization (SEAM-23 0.5 §3.6.3: the same console, the same
+   `binding_generation`, `credential_generation` + 1; also the recovery `MK` rotation's path, §3.6.4) keeps its
+   `binding_generation`, so rule 1 does not apply to it. Instead, the card refuses it at redeem with
+   `ID_FLOOR_ROLLBACK`, refused alone, when a `ConsoleBinding` entry for this node whose bound, as clamped by rule 3,
+   is above that generation is in the in-memory revoked set (§3.3 item 8), an entry refused durably at the floors
+   included. Only this rule and rule 3 read the entry's bound on the card (verifier consumers read it too, unclamped);
+   it is never part of the console-binding floor. The check runs in nv-stx-agent, the process whose feed applier
+   holds the set, on the redeem's success body before the journal batch. The feed's state at that read:
+   - the set is present: it is checked;
+   - the set is missing (after a restart, before the first verified snapshot, §3.3 item 8): refused with
+     `ID_REVOCATION_FEED_STALE`, never read as empty;
+   - the set is present but older than `identity.feed.max_staleness_s`: refused with `ID_REVOCATION_FEED_STALE`
+     (rule 3: a re-authorization is a grant that needs current revocation knowledge);
+   - the card has no feed at all (no installed trust bundle and no `revocation_feed_generation` floor: a card never
+     admitted, as on DEV-0 where console enrollment precedes admission): no entry can have reached it, so there is
+     nothing to cover and the re-authorization proceeds.
+
+   Only a new binding, reserved by the card under rule 1, restores management of a covered node (rule 3 keeps the
+   entry from covering it). A revocation outside the feed (the local revoke route, or `con.binding.console_revoked`)
+   stays re-authorizable, as SEAM-23 0.5's §3.4.3 table and §3.5.2 diagram (both pointing to §3.6.3) say.
+3. **A `ConsoleBinding` entry's bound is clamped at each apply that sets it.** When the card first applies an entry (in memory, on receipt,
+   §3.3 item 8), it fixes the bound it enforces at min(`below_binding_generation`, floor + 1), using the floor at that
+   apply. The floor is read through the journal's single writer, after any reservation already being written commits,
+   so a clamp never misses a reservation in flight.
+   - A legitimate entry names a generation reserved on this card, which is at most the floor, so the clamp leaves it
+     unchanged. A hostile or erroneous higher bound covers no generation the card has not yet reserved.
+   - **When the clamp becomes durable.** The clamped value is fixed at first apply and is durable no later than the
+     next reservation's batch:
+     - no reservation commits while an applied entry's clamp is not durable;
+     - the pending clamps go in the reservation's own batch;
+     - a reservation refused at the floors leaves the floor unmoved.
+
+     Only a reservation raises the floor, so the floor cannot move between the apply and the durable write. The
+     clamps never go in the feed advance's batch, which can take the `Teardown` branch (§3.3 item 8).
+   - **What is stored.** For each entry, keyed by (`id`, `subject`) as the revoked set is (§3.3 item 8), the card
+     stores two values: the bound as signed at the apply that set the clamp, and the clamp.
+   - **Never re-clamped.** A re-delivered or snapshot copy whose signed bound is at or below the stored signed bound
+     uses the stored clamp, at whatever floor it arrives. So a restart that re-delivers an entry does not re-clamp it
+     at the higher floor.
+   - **A raised bound is a new apply.** A copy under the same (`id`, `subject`) with a strictly higher signed bound
+     (the feed revoking a newer generation under an existing entry) is applied like a first apply:
+     - the clamp becomes max(stored clamp, min(new bound, floor + 1)) at that apply's floor;
+     - it is stored with the new signed bound;
+     - it becomes durable the same way.
+
+     Ignoring the raise would leave a feed-revoked binding re-authorizable, which fails open. A hostile raise covers
+     only generations at or below the current floor, which is no more than a hostile new `id` can do (the first
+     residual below). This depends on the feed: a later console revocation must reach the card as a new `id` or as a
+     strictly higher signed bound. If it were folded into an existing `id` whose signed bound is already higher, the
+     signed state would not change and the card would keep the old clamp. §13 item 5 asks OD-CON-29's mirror for that
+     rule.
+   - **Never lowered.** A stored clamp never decreases, and the stricter-of-two merge (§3.3 item 8) is one of these
+     applies. A snapshot that omits an entry leaves its stored clamp in place, which fails closed.
+   - **What enforcement reads.** The durable feed state keeps the entry as signed. Enforcement and rule 2 read
+     min(entry bound, stored clamp), both after a committed advance and after a restart. For a stored clamp whose
+     entry the current set no longer holds, they read the stored clamp alone.
+   - **Where it is recorded.** OD-CON-29's choice, agreed with nv-stx3, is that each reservation's pending `0x8021`
+     carries the cumulative map from (`id`, `subject`) to (signed bound, clamp). SEAM-23 names the encoding and the
+     map's cap, with a refusal when the map would overflow it. SEAM-13 states the rule, not the encoding.
+
+What the three rules give:
+- no two consoles hold one generation for this card;
+- a binding the card accepts under rule 1 is above every binding it holds or held;
+- a binding that a held `ConsoleBinding` entry covers is not re-authorized at redeem;
+- an entry covers no binding the card reserves after the entry's latest apply (its first apply, or a raise of its
+  signed bound).
+
+What they do not give:
+- That an entry never covers a generation that is pending or active when the entry is first applied. Such an entry,
+  with a bound above that generation, still covers it, even when a console other than its own issued the entry. This
+  fails closed: the generation is not re-authorized and verifier consumers deny it. A new reservation, which the
+  entry's clamp leaves uncovered, recovers the card.
+- That verifier consumers see the clamp. The verifier mirror keeps the entry as signed, so they can deny a binding the
+  card accepts under a hostile bound. This fails closed (availability only).
+- A bounded journal. The card keeps one `0x8021` per create until a SEAM-19 version folds expired reservations into
+  the maximum. The stored clamps also grow, by one per `ConsoleBinding` entry this node has applied, up to SEAM-23's
+  cap. At the cap, reservations are refused, so enough mirrored entries for one node block it from re-pairing until
+  SEAM-23's relief. This fails closed (availability only).
+- That the card refuses to activate a reservation a later raised clamp covers. Rule 1 checks only the exact
+  generation at redeem. Such a binding is still refused re-authorization, and verifier consumers deny it, so this
+  fails closed.
+- That a covered binding gets no new credential at all. Channel renewal (`con.credential.renew`, SEAM-23 0.5 §3.6.1)
+  and continuity rotation (`con.key.rotate`, §3.6.4) issue a new credential under the same `binding_generation`
+  without a redeem, and neither reads the feed today.
+
+One OD-CON-29 point stays with its co-decider (§13 item 5): whether the card's renewal and rotation paths read the
+feed. The tests are OD-CON-29's (CT-CON-56, in SEAM-23, lane nv-stx3). SEAM-13
+adds no CT and no error code.
+
 Consumer rules [PROPOSED]:
 
 1. Apply deltas only in order (`base_generation == current`); a gap triggers a snapshot fetch. Never accept a
-   generation lower than the stored floor.
+   generation lower than the stored floor. (0.30) `current` is the generation the consumer last applied in memory;
+   the agent's durable key-8 floor may lag it, and after a restart the agent has none until its first snapshot, a
+   quorum read over the voters of the newest bundle obtained (§3.3 item 8); an answer before the quorum sets no
+   `current`.
+   A snapshot below `current` is refused like one below the stored floor.
 2. On applying an entry, call `PeerVerifier::on_revocation`; live sessions with that subject receive `GOAWAY`
    (SEAM-08) and are closed after the drain budget; RDMA leases follow SEAM-09 drain/fence.
-3. A consumer whose feed is older than `identity.feed.max_staleness_s` (default 120 s) refuses **new** grants that require
+3. A consumer whose feed is older than `identity.feed.max_staleness_s` (default 120 s; (0.30 r10) the age is trusted time
+   minus the `issued_at_ms` of the last message applied, never the time it arrived, read on SEAM-06 `QualifiedNow.upper`;
+   a message whose `issued_at_ms` is later than `QualifiedNow.upper` + `identity.max_clock_skew_s` is refused and not
+   applied, so a future-dated message cannot keep the feed fresh) refuses **new** grants that require
    current revocation knowledge (new KMS leases, new service admissions, new peer sessions to roles marked
    `fresh_revocation_required`); existing sessions and leases continue only to their own expiry, never extended
    [ARCH] (MVP §3 L278).
@@ -1767,7 +2236,7 @@ Verifier bootstrap/HA and offline collateral limits are to be pinned (MVP §23 L
 | Component | Process / uid | Holds | Does |
 |---|---|---|---|
 | `verifier-worker` | separate process, unprivileged uid, seccomp/no network except to signer and collateral mirror | collateral cache, reference sets (read-only) | parse untrusted evidence and CSRs; run `AttestationProvider` and `AdmissionPolicy`; produce `Verdict` |
-| `admission-signer` | separate process, signer uid; keys in its `ServiceKeyStore` | decision-signing key, `svc`/`meta`/`kms` issuing CA keys, feed-signing key | re-check verdict against journal (revocation, floors, self-approval), sign decisions, issue certificates, append feed |
+| `admission-signer` | separate process, signer uid; keys in its `ServiceKeyStore` | decision-signing key, `svc`/`meta`/`kms` issuing CA keys, feed-signing key ((0.30 r11) the decision-signing and feed-signing key are one key, the member's `cert` key in the trust bundle, with capabilities `admission-sign` and `feed-sign`; the content types keep the objects apart, §3.4 key 8) | re-check verdict against journal (revocation, floors, self-approval), sign decisions, issue certificates, append feed |
 | `journal` | inside signer | replicated verifier state | policies, reference sets, decisions issued, revocations, floors, member set |
 | `api` | inside signer, `svc-mtls-v1` listener (NET) | none | verifier RPC for agents and consumers |
 
@@ -1835,7 +2304,7 @@ sequenceDiagram
   participant BMC as V1 BMC
   SA->>SA: create cluster identity root (P-384) and ClusterId, write bootstrap policy and reference set
   SA->>V1: stage signed nv-stx-verifier package through the maintenance session (ADMIN §1.1 L46)
-  V1->>V1: generate member keys (decision, feed, svc/meta/kms issuing) and CSRs
+  V1->>V1: generate member keys (the member key that signs decisions and the feed, svc/meta/kms issuing) and CSRs
   SA->>V1: bootstrap challenge (32-byte nonce)
   V1->>BMC: collect SPDM evidence for the nonce
   V1-->>SA: evidence bundle + member CSRs (over the authenticated maintenance channel)
@@ -2544,8 +3013,9 @@ Every TPM and NitroTPM fact below is **qualify in M0**: nothing is admitted unti
 | INV-ID-55 | (0.22) A channel-binding proof verifies only as the proof of the side that made it. Each verifier rebuilds `transcript_v1` itself with the signer's side and trust-bundle generation in this session, never a side or transcript taken from the message, so the acceptor's HELLO_ACK proof is never accepted as the initiator's HELLO_FINISH proof, nor the reverse; and the acceptor accepts no capability or REQUEST before the initiator's proof verifies (§3.14 "Proof order and domain separation") | [ARCH] proof of possession (MVP §3 L268) + [PROPOSED] order and separation (0.22) |
 | INV-ID-56 | (0.22) The unsigned admission-signers file is a development trust root only: it is decoded only in a build with feature `bed-files` (enabled by nv-stx-lb's or nv-stx-storage's `bed-file-identity`, 0.23), and a file whose `trust_domain` is not `dev-<id>` is refused. It never carries or stands in for a `prod` root, and the decision it verifies is never `production` (§3.15a) | [ARCH] dev isolated from prod (MVP §20 L1536) + [PROPOSED] the file and its rules (0.22) |
 | INV-ID-57 | (0.23) In a bed nvrpc/1 session each side admits its peer only after the five symmetric checks of §3.15a, first failure wins: the peer's `service_cert_chain` verifies to the side's own `trust_bundle` with the peer's usage (acceptor serverAuth, initiator clientAuth); its decision verifies bound to that leaf's key; the decision's role equals the HELLO role and one the side accepts; the HELLO `admission_ref` names that decision; and the peer's proof verifies with the peer's side over a transcript whose peer endpoint comes from the verified decision and whose transport binding comes from `SO_PEERCRED`. A refusal sends `SESSION_ERROR` and closes with no `Ready` and no capability key; the system clock is used only in a `bed-file-identity` build | [ARCH] wrong chains, roles and audiences rejected (MVP §18 L1323), proof of possession (MVP §3 L268) + [PROPOSED] the bed form (0.23) |
-| INV-ID-58 | (0.24) An "owned by this process" check fails closed, through one reader. Every first-party check (the key store's directory and key files, other private-key files, `SO_PEERCRED` peers) takes the effective uid from `nv_stx_net::proc_ids` (the second `Uid:` field of `/proc/self/status`) and never reads its own. It refuses when that uid equals `/proc/sys/kernel/overflowuid`, whatever the owner, or when either file cannot be read or parsed, so a process in an unmapped user namespace never accepts a file or peer it cannot prove is its own (§3.5 item 1). SEAM-01 CT-WS-64 refuses another raw reader in product code; that check is a heuristic on literals, names and field writes (with the files product code pulls in through `include!` or `#[path]`), not a security boundary, and its named evasions are listed in SEAM-01 §3.21 | [ARCH] private keys never leave the role's store (INV-ID-14) + [PROPOSED] the reader and the fail-closed rule (0.24) |
+| INV-ID-58 | (0.24) An "owned by this process" check fails closed, through one reader. Every first-party check (the key store's directory and key files, other private-key files, `SO_PEERCRED` peers, (0.32) the unix binder's directories and socket inodes) takes the effective uid from `nv_stx_net::proc_ids` (the second `Uid:` field of `/proc/self/status`) and never reads its own. It refuses when that uid equals `/proc/sys/kernel/overflowuid`, whatever the owner, or when either file cannot be read or parsed, so a process in an unmapped user namespace never accepts a file or peer it cannot prove is its own (§3.5 item 1). SEAM-01 CT-WS-64 refuses another raw reader in product code; that check is a heuristic on literals, names and field writes (with the files product code pulls in through `include!` or `#[path]`), not a security boundary, and its named evasions are listed in SEAM-01 §3.21 | [ARCH] private keys never leave the role's store (INV-ID-14) + [PROPOSED] the reader and the fail-closed rule (0.24) |
 | INV-ID-59 | (0.25) Which deployment profile admits an evidence format, whether its challenge carries a selector, whether its signed bytes must name their signer and whether its chain must name a trust root are read only from this seam's static format table (§3.8 "Evidence formats"), never from a provider. A provider's registration that disagrees with the table's owner or profile is refused (the fail-closed rule itself is SEAM-16 INV-EXT-83, not restated here). A challenge request names its own format as provider, carries a 1-256-byte selector exactly when the row says so, and is built through the checked constructor; a v1 challenge is refused. Row 6 and the INV-ID-53 checks stay in the core pipeline | [ARCH] hardware evidence adapters stay separate per platform (CONF §7 L316); required provider failure makes operations unavailable (MVP §20 L1448) + [PROPOSED] the table, its columns and challenge v2 (0.25; operator directive of 3 November 2026 "Make sure any TPM integration is via a plugin", XO rulings of 3-4 November 2026) |
+| INV-ID-60 | (0.30) An identity-floor advance in a batch whose every record is Recovery-class (§3.3 item 8) is admitted at the host-journal audit share's `mutation-floor` and `recovery-floor`, with its own audit record in the batch (the batch's own `0x0040` and `0x0042` records do not change its class). (0.32) A revoke or unregister that changes nothing writes no state batch (its attempt's one J1 `AuditOnly` event, §3.3 item 8, carries no state record), and no writer offers `0x0040`, `0x0042` and `0x0100` alone as `Teardown`; a batch that carries no floor change of a `Recovery` row is never Recovery-class, whatever operation writes it. Every other advance is refused there with `TEL_AUDIT_RESERVE_FULL` before any side effect, and the floors are unchanged. No request field selects the class, and the exemption never lifts the store's budget. The tiers govern only the durable write: every entry of a verified revocation-feed message is enforced in memory on receipt, and while a durable advance is refused no installed entry leaves the in-memory set; a verified trust bundle's narrowings are likewise enforced on receipt, and its additions only with a committed advance. Feed order (§3.16 rule 1) is checked against the in-memory generation, never the lagging durable floor, and no message or bundle below the in-memory generation is accepted; after a restart no delta is applied before a verified snapshot, and until then rule 3 treats the feed as stale and no check reads the missing set as empty. (r10, r11) That first snapshot is a fresh quorum read: the union, at their highest generation, of fresh snapshots from ⌊n/2⌋ + 1 of the n `verifier_members` of the newest root-signed bundle obtained, each answer counted once per member and only over that member's own session under its own usable feed-signing key, repeated over the voters of each newer bundle announced (an announcement is discarded only when a quorum answers that no such bundle exists); each answer's entries are enforced on receipt, and nothing else moves before the quorum. So one lagging or compromised member, a replaced one included, cannot drop an applied revocation across a restart; a majority of the voters doing so, a voter set that differs from the journal's commit configuration, and a compromised signer jamming the generation are OD-ID-03's residuals | [ARCH] explicit reserve-full behaviour, "rejecting audited mutations while preserving permitted reads and administrator recovery access" (MVP §16 L1195); "Known revocation stops new grants immediately" (MVP §3 L278) + [PROPOSED] the owning seam recording each exemption (SEAM-18 §3.9, OD-TEL-03) and the classification table (nv-stx's ruling on #680, 5 November 2026) |
 
 ## 5 Versioning and compatibility
 
@@ -2591,7 +3061,7 @@ endpoint misdirection and SNI selection use SEAM-12's codes (§3.18 rule 4).
 | `ID_ADMISSION_MISSING` | no current decision presented | `permission_denied` | `after_change` (after admission) | session closed; role not ready | [PROPOSED] |
 | `ID_ADMISSION_EXPIRED` / `ID_ADMISSION_REVOKED` | decision past `not_after`, or revoked | `fenced` | `no` (an expired role renews through §3.16, not by retrying the request) | session closed; role not ready | [PROPOSED] (SEAM-20 §3.6 seed) |
 | `ID_DEVELOPMENT_MODE_FORBIDDEN` | development identity or mode where production is required | `permission_denied` | `no` | deny | [PROPOSED] |
-| `ID_KEY_POSSESSION_FAILED` | CSR, forwarder or channel-binding proof, or `authz-assertion` signature (§3.19.1), invalid; a CSR ring-recipient attribute that is not a valid uncompressed P-256 point or equals the CSR key (§3.12); a secret-ring envelope whose signer signature fails or that the recipient key cannot open (§3.19) | `unauthenticated` | `no` | deny | [PROPOSED] |
+| `ID_KEY_POSSESSION_FAILED` | CSR, forwarder or channel-binding proof, or `authz-assertion` signature (§3.19.1), invalid; (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) a CSR whose extension digest differs from the one the console recomputes from the request (§3.6); a CSR ring-recipient attribute that is not a valid uncompressed P-256 point or equals the CSR key (§3.12); a secret-ring envelope whose signer signature fails or that the recipient key cannot open (§3.19) | `unauthenticated` | `no` | deny | [PROPOSED] |
 | `ID_PROFILE_DOWNGRADE` | negotiated security weaker than profile | `unsupported_feature` | `no` | session closed | [PROPOSED] |
 | `ID_EVIDENCE_STALE` | challenge expired | `freshness_unavailable` | `backoff` (new challenge) | deny | [PROPOSED] (SEAM-20 §3.6 seed) |
 | `ID_EVIDENCE_REPLAY` | challenge already used | `payload_invalid` | `refresh` (new challenge, once) | deny + audit | [PROPOSED] |
@@ -2603,7 +3073,7 @@ endpoint misdirection and SNI selection use SEAM-12's codes (§3.18 rule 4).
 | `ID_COLLATERAL_STALE` | NVIDIA chain status or reference manifest older than allowed | `freshness_unavailable` | `backoff` (after collateral refresh) | deny new decisions | [PROPOSED] |
 | `ID_REVOCATION_FEED_STALE` | consumer feed older than `identity.feed.max_staleness_s` | `freshness_unavailable` | `backoff` (after feed catch-up) | deny new grants | [PROPOSED] |
 | `ID_SELF_APPROVAL_FORBIDDEN` | subject is the signer's own node or requester | `permission_denied` | `no` | deny + audit | [PROPOSED] (SEAM-20 §3.6 seed) |
-| `ID_FLOOR_ROLLBACK` | a stored or presented generation is below the floor | `fenced` | `no` | management-only; recovery. Exception: a §3.19 secret-ring envelope below the installed ring generation is refused alone (audited) and the role keeps its installed generation and readiness | [PROPOSED] |
+| `ID_FLOOR_ROLLBACK` | a stored or presented generation is below the floor; (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) for a re-authorization, a binding that a held `ConsoleBinding` revocation entry covers, at its clamped bound (§3.16 "The `ConsoleBinding` subject", rules 2 and 3); a new binding's generation that is not the card's reservation is SEAM-23's `CON_OWNER_CONFLICT` (rule 1), not this code | `fenced` | `no` | management-only; recovery. Exception: a §3.19 secret-ring envelope below the installed ring generation is refused alone (audited) and the role keeps its installed generation and readiness. (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) Exception: a redeem whose re-authorized binding a `ConsoleBinding` entry covers is refused alone: the claim fails, no state record is journalled (the refusal is an audit-only event), the received credential is dropped, and the node keeps its state and readiness (the generation comes from the console, outside the card's trust boundary). (0.32) [PROPOSED] This check (§3.16 rule 2), and rule 1's `CON_OWNER_CONFLICT` refusals, run before the batch and refuse at every tier, effect `none`. The audit event follows `AuditOnly` admission, so `recovery-floor` refuses it. A refused or failed audit write changes neither the refusal nor its code | [PROPOSED] |
 | `ID_POLICY_UNAUTHORIZED` | policy/reference/bundle change without security-admin approval | `permission_denied` | `no` | 403 problem document | [PROPOSED] |
 | `ID_ENDPOINT_AUTHORITY_MISMATCH` | **Retired** before first use: authority/SNI mismatch is SEAM-12 `NET_MISDIRECTED` (S3 `421`) | - | - | - | Retired |
 | `ID_ENDPOINT_UNKNOWN` | **Retired** before first use: unknown or missing SNI is SEAM-12 `NET_TLS_SNI_UNKNOWN` | - | - | - | Retired |
@@ -2802,9 +3272,10 @@ actions.
 | CT-ID-65 | (0.22) The HELLO channel-binding transcript and proofs (§3.14 "Proof order and domain separation"; INV-ID-55; SEAM-08 0.9 rule 15). Oracle: `tests/vectors/peer-binding-v1.txt`, written by the independent `tools/fixture-ref/id_peer_binding_ref.py` from the §3.14 text (`--check` reproduces it). `tests/ct_id_65_peer_binding.rs`. **PRESERVE:** `transcript_v1` equals the reference bytes for the initiator and the acceptor on mTLS and Unix-domain sessions, and `cap_key_shares_digest` and `unix_transport_binding` equal its digests; each side's proof verifies for that side on both transports; `leaf_spki` / `leaf_spki_sha256` equal the certificate key's SPKI and its SHA-256. **DENY:** the acceptor's proof verified as the initiator's and the reverse (same key and fields), each of the eleven fields changed by one bit, the signer's bundle generation changed, another key, a 0- and a 73-byte proof, a truncated, a P-384 and an empty SPKI, all `ID_KEY_POSSESSION_FAILED`; a non-certificate has no SPKI. **Falsification:** building the transcript with a fixed side accepts the reflected proof; writing a role little-endian breaks the reference bytes | unit / golden-vector |
 | CT-ID-66 | (0.22) The bed admission-signers file (§3.15a; INV-ID-56). Oracle: `tests/vectors/admission-signers-v1.txt`, written by the independent `tools/fixture-ref/id_admission_signers_ref.py` (its own deterministic-CBOR encoder, P-256 points computed in pure Python; `--check` reproduces it). `tests/ct_id_66_admission_signers.rs` (feature `bed-files`). **PRESERVE:** the two- and one-signer files decode and re-encode byte for byte; sixteen signers fit under the cap; a decision signed by a listed member verifies through `verify_decision` with the file's `member_keys()`, trust domain and cluster; the one-key `Pkcs8KeyStore` signs a proof that verifies. **DENY:** a `prod` trust domain (`ProductionTrustDomain`), `dev`, `dev-`, an upper-case, spaced, hyphenated or 17-character `<id>` (PRESERVE: 1- and 16-character ids), version 2, an extra key, no signers and seventeen, a duplicate member and a duplicate key, an all-zero cluster, an invalid and a 64-byte key, a trailing byte, unsorted keys, a duplicate map key, a non-canonical head, an over-cap input; the same decision against a file without its member; `Pkcs8KeyStore` for another key name, `generate`, and a non-key document. **Falsification:** dropping the `dev-` check accepts the `prod` case; dropping the duplicate check accepts both duplicate cases | unit / golden-vector |
 | CT-ID-67 | (0.23) The bed chain check (§3.15a "Symmetric bed checks" item 1; INV-ID-57). `tests/ct_id_67_chain_to_bundle.rs`: certificates issued by rcgen directly in the test (not the crate's `bed_pki` tooling) and PEM written by the test's own base64. **PRESERVE:** a clientAuth leaf and a serverAuth leaf under the bundle CA verify with their usage and the leaf is returned; `[leaf, intermediate]` reaches the root; a two-certificate bundle gives two anchors and a chain PEM keeps its order. **DENY:** each leaf under the other usage, a leaf alone without its intermediate, a leaf from another CA, `now` after `notAfter` and before `notBefore`, one flipped signature bit, a non-certificate leaf, an empty chain, no anchors, an empty bundle, a bundle with only a key section, a broken base64 body and a non-certificate body: all `ID_CERT_CHAIN_INVALID`. The binary-level half (storage refuses an lb chain from another CA; an lb that skips the check is caught) is nv-stx-storage's `tests/storage_acceptor.rs` | unit; binary (bed) |
-| CT-ID-68 | (0.24) Ownership fails closed through one reader (§3.5 item 1; INV-ID-58). Five places. **(1) The reader**, `#[cfg(test)] mod ct_id_68` in nv-stx-net `src/proc_ids.rs`: **PRESERVE:** `parse` reads the second (effective) `Uid:` field (real ≠ effective); `owner_rule` accepts the effective uid in a mapped view; `current()` agrees with the `/proc/self/uid_map` oracle, and where a map exists accepts the owner the kernel reports for a file the test created. **DENY:** a missing, short, non-numeric (the effective uid or another field, such as field 3 beside its numeric PRESERVE twin), signed or repeated `Uid:` line (`StatusMalformed`) and an empty, negative or non-numeric overflow file (`OverflowMalformed`); `owner_rule` is `Unmapped` for owners 65534, 0 and 1000 under euid = overflow = 65534, and `NotOwner` for owners 0 and 65534 under euid 1000; where `uid_map` is empty, `current()` reads euid = overflow and every owner is `Unmapped`. **(2) The key store**, `#[cfg(test)] mod ct_id_68` in `src/keystore.rs`, through the crate-private `open_with_ids`/`create_with_ids` seam (no public bypass): **PRESERVE:** a directory and key file owned by the effective uid open, load and sign; the real constructor succeeds wherever `uid_map` is non-empty; `check_owned_by_process` accepts a file the process created there, and `check_uid_is_process` the process's own uid. **DENY:** with euid equal to the overflow uid, `open` and `create` refuse the directory (a refused create leaves no directory) and `load` refuses each key file; each reader refusal maps onto "cannot establish file ownership"; the real constructor refuses wherever `uid_map` is empty, and agrees with `owner_rule(own, current())`; `check_owned_by_process` refuses root's `/` for a non-root process, `check_uid_is_process` another uid, and both refuse everything where `uid_map` is empty. **(3) nv-stx-lb's bed key files**, `src/config/tests.rs` under `bed-file-identity` (`key_file_rules_hold_in_every_environment`, `the_process_view_of_ownership_is_fail_closed`): the same rule through `owner_rule`, with lb's own texts; and lb's storage session `SO_PEERCRED` check (#584), `src/session/tests.rs` under `bed-file-identity`: **PRESERVE:** `preserve_a_conformant_storage_gives_a_ready_session_that_answers_ping` (the mapped view, the same peer) and the peer at the mapped uid in `the_peer_uid_rule_fails_closed_on_an_unmapped_own_uid`; **DENY:** `deny_a_storage_peer_running_as_another_uid` (`NotOwner` is `PeerUid`, no byte sent before the check) and, in the same pure test, another uid (`PeerUid`), an unmapped own uid (euid = overflow, the peer at that uid: `PeerCred`) and an unreadable view (`PeerCred`). **(4) nv-stx-net's bed file identity**, `src/tls/bed_file.rs` under `bed-file-identity` (SEAM-12 CT-NET-46: `ct_net_46_owner_check_uses_the_effective_uid`, `ct_net_46_key_meta_decisions_both_halves`): `NotOwner` is `KeyOwner`, and an unmapped view or a reader refusal is `KeyOwnerUnknown`. **(5) nv-stx-storage's bed key files and `SO_PEERCRED`**, under `bed-file-identity`: `src/config/tests.rs` (`the_owner_rule_fails_closed_when_ownership_cannot_be_established`, `the_bed_build_takes_paths_and_checks_the_key_files`: `NotOwner` is "must be owned by storage's uid", `Unmapped` is "cannot establish file ownership (this process's uid is unmapped)", and the real view's euid equals rustix's `geteuid`) and `src/acceptor.rs` (`the_peer_must_run_as_storages_own_uid`, `an_unmapped_storage_admits_no_peer`: `admit_peer` maps `NotOwner` onto `OtherUid` and `Unmapped` onto `Unmapped`, so an unmapped storage admits no peer even when the peer's uid equals its own); nv-stx-lb's bed admission files (`src/admission/tests.rs`, `the_private_file_rule_holds_on_the_opened_file`) use the lb's rule of (3); CP-019's bed source key files (`src/bed_source_tests.rs` under `bed-config-source`: `b1_the_owner_rule_holds_in_every_environment`, `b1_a_root_owned_private_file_is_refused_by_owner`, `b1_the_process_view_of_ownership_is_fail_closed`, `b1_the_product_view_refuses_in_an_unmapped_namespace`) use the same rule through `bed_source::check_owner`, `NotOwner` being "must be owned by this process's uid". **Falsification:** `parse` reading the first `Uid:` field; `owner_rule` without the overflow comparison; the keystore bypassing `owner_rule` (an owner == euid check only); lb's `check_peer` restored to a private copy with no unmapped check (`cred.uid != euid` only); and, before the move (0.24 drafts), the old `/proc/self` owner at both sites or at the key-file site only, and `check_owned_by_process` trusting the file's own owner. Each fails a test | unit |
+| CT-ID-68 | (0.24) Ownership fails closed through one reader (§3.5 item 1; INV-ID-58). Five places, and (0.32) a sixth. **(1) The reader**, `#[cfg(test)] mod ct_id_68` in nv-stx-net `src/proc_ids.rs`: **PRESERVE:** `parse` reads the second (effective) `Uid:` field (real ≠ effective); `owner_rule` accepts the effective uid in a mapped view; `current()` agrees with the `/proc/self/uid_map` oracle, and where a map exists accepts the owner the kernel reports for a file the test created. **DENY:** a missing, short, non-numeric (the effective uid or another field, such as field 3 beside its numeric PRESERVE twin), signed or repeated `Uid:` line (`StatusMalformed`) and an empty, negative or non-numeric overflow file (`OverflowMalformed`); `owner_rule` is `Unmapped` for owners 65534, 0 and 1000 under euid = overflow = 65534, and `NotOwner` for owners 0 and 65534 under euid 1000; where `uid_map` is empty, `current()` reads euid = overflow and every owner is `Unmapped`. **(2) The key store**, `#[cfg(test)] mod ct_id_68` in `src/keystore.rs`, through the crate-private `open_with_ids`/`create_with_ids` seam (no public bypass): **PRESERVE:** a directory and key file owned by the effective uid open, load and sign; the real constructor succeeds wherever `uid_map` is non-empty; `check_owned_by_process` accepts a file the process created there, and `check_uid_is_process` the process's own uid. **DENY:** with euid equal to the overflow uid, `open` and `create` refuse the directory (a refused create leaves no directory) and `load` refuses each key file; each reader refusal maps onto "cannot establish file ownership"; the real constructor refuses wherever `uid_map` is empty, and agrees with `owner_rule(own, current())`; `check_owned_by_process` refuses root's `/` for a non-root process, `check_uid_is_process` another uid, and both refuse everything where `uid_map` is empty. **(3) nv-stx-lb's bed key files**, `src/config/tests.rs` under `bed-file-identity` (`key_file_rules_hold_in_every_environment`, `the_process_view_of_ownership_is_fail_closed`): the same rule through `owner_rule`, with lb's own texts; and lb's storage session `SO_PEERCRED` check (#584), `src/session/tests.rs` under `bed-file-identity`: **PRESERVE:** `preserve_a_conformant_storage_gives_a_ready_session_that_answers_ping` (the mapped view, the same peer) and the peer at the mapped uid in `the_peer_uid_rule_fails_closed_on_an_unmapped_own_uid`; **DENY:** `deny_a_storage_peer_running_as_another_uid` (`NotOwner` is `PeerUid`, no byte sent before the check) and, in the same pure test, another uid (`PeerUid`), an unmapped own uid (euid = overflow, the peer at that uid: `PeerCred`) and an unreadable view (`PeerCred`). **(4) nv-stx-net's bed file identity**, `src/tls/bed_file.rs` under `bed-file-identity` (SEAM-12 CT-NET-46: `ct_net_46_owner_check_uses_the_effective_uid`, `ct_net_46_key_meta_decisions_both_halves`): `NotOwner` is `KeyOwner`, and an unmapped view or a reader refusal is `KeyOwnerUnknown`. **(5) nv-stx-storage's bed key files and `SO_PEERCRED`**, under `bed-file-identity`: `src/config/tests.rs` (`the_owner_rule_fails_closed_when_ownership_cannot_be_established`, `the_bed_build_takes_paths_and_checks_the_key_files`: `NotOwner` is "must be owned by storage's uid", `Unmapped` is "cannot establish file ownership (this process's uid is unmapped)", and the real view's euid equals rustix's `geteuid`) and `src/acceptor.rs` (`the_peer_must_run_as_storages_own_uid`, `an_unmapped_storage_admits_no_peer`: `admit_peer` maps `NotOwner` onto `OtherUid` and `Unmapped` onto `Unmapped`, so an unmapped storage admits no peer even when the peer's uid equals its own); nv-stx-lb's bed admission files (`src/admission/tests.rs`, `the_private_file_rule_holds_on_the_opened_file`) use the lb's rule of (3); CP-019's bed source key files (`src/bed_source_tests.rs` under `bed-config-source`: `b1_the_owner_rule_holds_in_every_environment`, `b1_a_root_owned_private_file_is_refused_by_owner`, `b1_the_process_view_of_ownership_is_fail_closed`, `b1_the_product_view_refuses_in_an_unmapped_namespace`) use the same rule through `bed_source::check_owner`, `NotOwner` being "must be owned by this process's uid". **Falsification:** `parse` reading the first `Uid:` field; `owner_rule` without the overflow comparison; the keystore bypassing `owner_rule` (an owner == euid check only); lb's `check_peer` restored to a private copy with no unmapped check (`cred.uid != euid` only); and, before the move (0.24 drafts), the old `/proc/self` owner at both sites or at the key-file site only, and `check_owned_by_process` trusting the file's own owner. Each fails a test. **(0.32) (6) nv-stx-net's unix `Binder`**, with #670 (lane nv-stx3, in flight; at its pushed head 387543c9): SEAM-12 CT-NET-48's three verdict tables in `crates/nv-stx-net/src/bind/unix_tests.rs`, `ct_net_48_directory_verdicts`, `ct_net_48_existing_inode_verdicts` and `ct_net_48_verify_verdicts`, each with the simulated unmapped view `UNMAPPED` (euid = overflow = 65534) beside the process's mapped one. **DENY:** an unmapped view in each table: an owner equal to the overflow uid in the directory, existing-inode and verify tables, and, in the directory table, a root-owned ancestor under an unmapped view. **PRESERVE:** a directory and a socket owned by the effective uid, and a root-owned `0o755` ancestor in a mapped view. **Falsification:** replacing `owner_rule` in the directory check with a bare `owner == euid \|\| owner == 0` turns the unmapped DENY rows red; the shape `ours \|\| (!socket_dir && owner == 0)` with no unmapped-first check, which admits a root-owned ancestor under an unmapped view, turns only the unmapped root-ancestor DENY red, so that row is the one that separates the two | unit |
 | CT-ID-69 | (0.25) The static format table and the provider boundary (§3.8 "Evidence formats", "Attestation providers in the verifier"; INV-ID-59, INV-ID-52, INV-ID-53; with SEAM-16 CT-EXT-90, verifier half; tests tagged with both IDs). Core (`crates/nv-stx-identity`, unit): **table** `ct_id_69_format_table_columns`: the four rows' owner, profile and three columns, codes 0 and 5 absent, code 3 never a `FormatCode`, each profile admits its own rows only. **Registration** `ct_id_69_registration_follows_the_table`, `ct_id_69_linked_providers_dispatch_by_code`: DENY an unknown code, code 4 under `bluefield`, code 1 under `generic-host`, codes 2 and 3, a duplicate (refusals register nothing); PRESERVE 4 under `generic-host` and 1 under `bluefield`, the request built through the provider. **Request** `ct_id_69_request_bounds_and_provider`: DENY a selector of 0 and 257 bytes, a selector where the row takes none and none where it takes one, a provider other than the format; PRESERVE 1 and 256 bytes. **Zero providers** `ct_ext_90_zero_providers_refuse_every_hardware_format`: no challenge for codes 1 and 4 (`NoProvider`), their evidence refused at row 1 (`ID_UNSUPPORTED_EVIDENCE_FORMAT`) without consuming a challenge; PRESERVE `DevelopmentNone` in the development domain. **INV-ID-53 in core** `ct_id_69_inv_id_53_checks_read_the_table`, on a synthetic test-only row that sets every column: DENY a chain naming no root (row 4) and evidence with neither signer name nor public area (row 5); PRESERVE the honest synthetic flow and code 1 without them. **Row 6 in core** `ct_id_69_row_6_compares_the_decoded_selector_in_core`: DENY a selector decoding to another target and a caller value beside the selector. Provider (`providers/attest-tpm`, feature `verify`): PRESERVE the CT-ID-58 quote verifies end to end through core `verify_evidence` with the provider linked and the challenge carried as wire v2. Verifier (`services/nv-stx-verifier`): start registers exactly the selected providers; `--no-default-features` serves only `DevelopmentNone`. **Falsification:** `fits` ignoring the table, registration accepting a profile mismatch, row 6 skipping `selector_task`, v1 accepted, and the two columns ignored each turn a named DENY red | unit |
 | CT-ID-70 | (0.26) `IdentityFloors` payload v1 and the no-decrease rules (§3.3 "`IdentityFloors` in code"; INV-ID-12, INV-ID-13): `crates/nv-stx-identity/tests/ct_id_70_identity_floors.rs` on `tests/vectors/identity-floors-v1.txt`, written by the independent reference `tools/fixture-ref/identity_floors_ref.py` (`--print` / `--check`). **PRESERVE:** six valid records decode to their listed fields and re-encode byte for byte, MAC included. **DENY:** 39 invalid ones (roles out of order among them) are each refused in their class: version, CBOR, key, field or MAC. **Rules, both halves:** each decrease (key epoch, development epoch, both generations, a role) and each removal or immutable change is refused, paired with the legitimate increase or first set; a mode or epoch disagreement with the mode record is refused. The agent's journal-backed store is tested in `identity_floors` (unit): a replayed older record is a rollback; an edited middle record, a swapped `MK`, `MK` without floors, floors without `MK`, a `0x8050` frame and a damaged journal latch damaged; a decrease writes nothing; a failed write is outcome-unknown, and a failed first write latches; floors that appear after open are never written twice (`Immutable`); (0.29, §3.3 item 5 "Several handles") a handle refolds, under the journal lock, when another handle's floors land: they are served if they pass the open-time checks, and otherwise (another `MK`, a wrong MAC, a replayed older record, a `0x8050` frame) the handle latches; an advance never writes from a stale view (two handles, with and without a load between); an unrelated record in the step-3 window does not refold; a latched handle stays latched after another handle's write; a moved read-only journal answers `Unavailable` and keeps the state; an `MK` swapped under an open handle latches `advance` damaged. It is the unit half of CT-ID-15 | unit + golden |
+| CT-ID-71 | (0.30) The J1 audit-reserve exemption for identity-floor advances (§3.3 item 8; INV-ID-60). Unit, in `services/nv-stx-agent`, owed with WP-D0-05 S4c-2 (lane nv-stx3), on one store fixture filled to each floor. **At `mutation-floor` and again at `recovery-floor`:** **DENY:** an admission-generation advance is refused with `TEL_AUDIT_RESERVE_FULL`, nothing is written and `load` returns the old floors; **PRESERVE:** a revocation-feed-generation advance (applied deltas) commits with its `0x0100` and `load` returns it. **Mixed batch:** a feed advance together with an admission advance, or together with an unrelated state record, is refused; the feed advance alone commits. **Route batch (PRESERVE, at `mutation-floor` and again at `recovery-floor`):** a route-driven Recovery batch, a console unbind (local unregister, Active → Removed) with its `0x0040`, `0x0042` and `0x0100`, commits and `load` shows the binding Removed with the floors kept, and so does Revoked → Removed; a binding-credential revocation (Active → Revoked), local and through the named console-revocation handler, commits at both floors and `load` shows the binding Revoked. **Transfer start:** Active → Transferring, with its `transfer` claim, is refused at the floor and the binding stays Active. **(0.31) Leaving Transferring (PRESERVE at `mutation-floor` and again at `recovery-floor`):** from a Transferring binding with a pending `transfer` claim, a local unregister (its `0x8021` → Removed, the claim's `0x8023` → cancelled, `0x0040`, `0x0042`, `0x0100`) commits, and `load` shows the binding Removed, the floors kept and the claim cancelled. A revocation through the local revoke route, and one through `con.binding.console_revoked`, each commits, and `load` shows the binding Revoked, the `revoked_credential_floor` set and the claim cancelled. **(0.31) DENY at `mutation-floor`:** Transferring → Revoked by the transfer-completion operation (the new binding activated in the same batch) is refused, and the binding stays Transferring with the claim pending. A transfer aborted (Transferring → Active) is refused. A Transferring → Removed batch, and a Transferring → Revoked batch from the revoke route and from `con.binding.console_revoked`, whose `0x8023` is not the `transfer` claim's cancellation (a new claim, or another claim's cancellation) is refused. Each DENY is paired with the matching PRESERVE above, on the same fixture. **Heartbeat:** a feed message with no entries that advances key 8 is refused at the floor. **Enforcement before durability (r9; PRESERVE at `mutation-floor` and again at `recovery-floor`, then again after a reopen of the store at the floor):** a verified snapshot that drops one installed entry and adds one new entry is refused durably (`TEL_AUDIT_RESERVE_FULL`, `load` returns the old floors), while `on_revocation` fires for the added subject, a new grant to the added subject is refused, and a new grant to the dropped subject is still refused. After the reopen (no installed set in memory), the first verified snapshot's entries are enforced on receipt in the same way while its durable write is refused. **In-memory order:** at the floor, after a refused heartbeat, the next in-order delta carrying one entry is enforced on receipt (`on_revocation` fires, a new grant to its subject is refused) with no snapshot fetch, while `load` still returns the old floors. **After the reopen (DENY then PRESERVE):** a delta whose `base_generation` equals the durable floor is not applied before a snapshot, and a new grant that requires current revocation knowledge is refused as stale (`ID_REVOCATION_FEED_STALE`, rule 3) until the first verified snapshot is applied, after which the same grant to an unrevoked subject is allowed. Paired control: the same snapshot at `normal` commits durably, after which a new grant to the dropped subject is allowed, so the test proves the dropped entry stayed enforced only because the advance was refused. **No rollback (DENY, at the floor and again at `normal` after relief):** with the durable floor at g and the in-memory generation at g + 2 (a refused delta), a verified snapshot at g + 1 that drops an entry applied at g + 2 is refused, applied to nothing and written nowhere, and that entry stays enforced. The same holds for a bundle between the durable and in-memory bundle generations that would bring back an anchor the newer refused bundle removed. **Stricter entry kept (PRESERVE at the floor):** a refused snapshot that carries an installed `id` with a lower `below_*` bound leaves the stricter bound enforced. (0.31) An entry with an installed `id` but another `subject` is enforced as well, and the installed one stays; the restart quorum read's union keeps both the same way. A message at the in-memory generation adds its new entries in memory, drops none, and writes nothing durably (`load` unchanged). **Missing set (DENY after a reopen):** a peer-session check that reads the revoked set before the first snapshot is refused with `ID_REVOCATION_FEED_STALE`. **(0.30 r10) Restart freshness (DENY then PRESERVE, after a reopen at the floors):** with the durable floor at g and an entry E applied in memory at g + 2 before the restart, a verified snapshot at g + 1 without E whose `issued_at_ms` is more than `identity.feed.max_staleness_s` before trusted time is refused, applied to nothing and written nowhere, and the feed stays stale (a new grant is refused with `ID_REVOCATION_FEED_STALE`); a snapshot offered while trusted time is unavailable is refused the same way; a replayed old message does not reset rule 3's age, which is read from `issued_at_ms`. PRESERVE: a fresh verified snapshot that carries E is applied, a grant to E's subject is refused with `ID_ADMISSION_REVOKED`, a grant to an unrevoked subject is allowed, and its durable write is still refused at the floors. The restart cases above use a one-member fixture, where a majority is that member. The majority read (three members): DENY a first snapshot from one member alone (the feed stays stale until a second answers); DENY the stale member set: the durable bundle lists {A, B, C}, a bundle replacing C with D was refused durably at the floors before the restart, E is committed by {B, D} with A lagging; after the reopen {A, C} answer without E and announce the newer bundle, the installer fetches it, the read is repeated over {A, B, D}, E is applied and its subject refused, and C's signatures are no longer accepted; DENY dropping E when one member (lagging, or the member E revokes) serves a fresh snapshot at g + 1 without E and another serves g + 2 with E: the union carries E at g + 2 and E's subject is refused; PRESERVE two up-to-date members that agree, applied at their generation; a snapshot whose `issued_at_ms` is later than `QualifiedNow.upper` + `identity.max_clock_skew_s` is refused. (0.30 r11) **Voters (DENY each, then PRESERVE):** five voters of which three are feed signers: two lagging signers answering without E do not complete the read and the feed stays stale, and the third signer's answer carrying E completes it with E applied; a rotation refused at the floors (durable {A..E}, the newest obtained bundle {A, B, C', D', E'} refused durably): A and B alone never complete the read (a quorum is 3 of 5, and C', D' and E' cannot answer) and the feed stays stale, then at `normal` the bundle commits and A, B and C' complete it; keys: a message signed by a key whose digest is in `feed_signers` but is no member's `cert` does not verify and is not applied, and A's key over B's session verifies and its entries are enforced but it counts for no member, so with A's own answer it does not complete a read over {A, B, C}, while A's key over A's own session does count (PRESERVE); a feed message under a member key with the decision content type is refused; a `VerifierMember` entry revoking two of five voters leaves n = 5, so the three others are all needed (DENY three answers that include a revoked member's); a repeated read over a newer bundle reuses B's earlier fresh answer when B is kept with the same `node` and `cert` (PRESERVE), and does not reuse C's when the newer bundle drops C or replaces its `cert` (DENY); before the quorum, the first answer's entry fires `on_revocation` and its subject is refused at once while the feed stays stale, and a check that reads the revoked set then still refuses with `ID_REVOCATION_FEED_STALE`; an answer at a very high generation followed by honest answers below it still completes the read at the quorum's union. **Announcements:** the announcer unreachable at the fetch while another voter serves the bundle: it is fetched from that voter and the read repeats over its voters (DENY the read completing over the older bundle); no voter reachable: the feed stays stale; fewer than a quorum answering "none", or a "none" from a voter whose answer cannot count: the feed stays stale; one member re-announcing ever higher generations after a "none": still discarded at the quorum; one member announcing a generation that no voter holds: discarded after a quorum answers that it holds none, logged with `tracing::warn!`, and the feed becomes current over the installed bundle (PRESERVE). The bundle case: after the reopen, the durable bundle still verifies the `verifier.api` session and the feed signature (PRESERVE: the first fresh snapshot verifies and is applied); a new peer session to a `fresh_revocation_required` role is refused as stale until the quorum read has completed and the installed bundle meets the highest `trust_bundle_generation` announced, then allowed (DENY: one member announcing an older generation than another does not make the installed older bundle current); when it announces a higher generation (a narrowing bundle refused durably before the restart), the installer fetches that bundle and its removal is enforced on receipt; and a bundle whose own `issued_at_ms` is days old is still accepted (the field is informational). Retry (DENY): a refused durable write is not retried by a timer; with no change, no further write is attempted; a heartbeat at the applied generation triggers none; the store leaving the floors, or a verified message carrying an entry or a new generation, triggers exactly one retry, and two such changes within 30 s trigger one, at the 30 s bound, which writes the state after both ((r11) neither is dropped: a change 10 s after a retry schedules the next at the bound). **Content-dependent sources, both halves at `mutation-floor`:** a removal-only trust bundle commits; a bundle equal to the installed one but for `generation` and `issued_at_ms`, a bundle that removes one anchor and adds a `feed_signers` entry, one that drops a `retired` entry, and one that removes an anchor and lowers `min_peer_bundle` are each refused durably. For the first of these, at the floor, the removed anchor no longer verifies a peer and the added `feed_signers` entry verifies no feed message; for the third, the removal holds and the lower `min_peer_bundle` does not apply. The paired control is the same bundle at `normal`, which commits, after which the added signer verifies; a strict-superset feed snapshot (one new entry, every installed entry unchanged) commits, and one with an equal revoked set (the fallback after a refused heartbeat), one that drops an installed entry, and one that keeps every entry but lowers one entry's `below_*` bound, are each refused; a recovery `MK` rotation (its `0x8013` and `0x8010` in one batch) commits and a continuity rotation is refused. **Mapping:** every route and every named non-route writer mapped to `Teardown` or `RecoveryAction` writes only `Recovery` rows (nv-stx's ruling 4(a) on #680). Independent oracle: the test reads the §3.3 item 8 class table from this document (`include_str!`, as CT-ID-02 reads §3.6), never a copy in the code, and checks each mapped operation's floor changes against its rows. (0.31) The oracle keys each binding row on (operation, edge), never on the edge alone: Transferring → Revoked appears in the `Ordinary` row (the transfer-completion operation) and in the `Recovery` row (the revocation route, `con.binding.console_revoked`). The local-unregister route, the revocation route and `con.binding.console_revoked` map to `Teardown` (0.32) only on a state-changing edge of the `Recovery` row; with no `0x8021` change they write no state batch, and since a no-op has no edge it has no `Recovery` row, so "writes only `Recovery` rows" never passes vacuously for a batch that writes none. The transfer-completion operation does not map to `Teardown`. **(0.32) No-op (PRESERVE at `normal`, at `warn`, at `mutation-floor` and again at `recovery-floor`):** a revoke of an already Revoked binding, through the local revoke route and through `con.binding.console_revoked`, an unregister of a Removed binding, and a revoke of the old binding after its transfer completion committed: no `0x0040`/`0x0042` batch and no `0x8021` is written, and `load` is unchanged. At `normal`, `warn` and `mutation-floor` the store holds exactly one new `AuditOnly` frame (no state record, no `0x0040`/`0x0042`, no `0x8021`); at `recovery-floor` nothing is written (the store's sequence is unchanged). The local routes answer the binding's current view at every tier; `con.binding.console_revoked`, which has no HTTP response, writes no state record and the binding stays Revoked. A failed audit write (refused before `write()`, or a failed `write()` or `fdatasync`) leaves the answer and its code unchanged, and the event is not retried. Each is paired with the route-batch PRESERVE above on the same fixture (the same routes on an Active binding write their `0x8021` change and commit at both floors; and a revoke of a Revoked binding whose `0x8021` would raise `revoked_credential_floor` is no no-op: it writes that `0x8021` as a `Recovery` row (Revoked → Revoked, §3.3 item 8), committed at `normal`, `mutation-floor` and `recovery-floor`): a real revoke is never answered as a no-op. **No-op DENY (store shape, cross-reference):** a writer that offers `[0x0040, 0x0042, 0x0100]` as `Teardown` is `Invalid` at every tier once SEAM-19 lands its §13 item 5 answer 1; that is SEAM-19's `ct_dep_85_*` test, which CT-ID-71 cites and does not own. Until it lands, CT-ID-71 asserts that no such batch reaches the store. Falsification: a mutant writer that writes a state batch for a no-op (ordinary, which the floors refuse, or `Teardown`, which today's store admits) turns the No-op PRESERVE red (refused, or more than the one `AuditOnly` frame written); a mutant that decides the no-op from the state field alone turns the pair red: on a Revoked held record whose `revoked_credential_floor` the route would raise, it writes no `0x8021`, and `load` lacks the raised floor. Falsification: mapping one widening writer (the continuity `MK` rotation, the admission-generation writer, or (0.31) the transfer-completion operation) to `Teardown` turns the test red, recorded in the S4c-2 manifest. **Never unaudited (DENY, cross-reference):** a Recovery-class batch with no `0x0100`, or with no state record, is refused; that is the store test `ct_dep_85_recovery_batches_carry_audit` (WP-D0-04 t3b, #685, merged as fb47516f) under nv-stx's ruling 4(b), and CT-ID-71 cites it rather than repeating it | unit |
 
 ## 11 Related seams
 
@@ -2897,6 +3368,84 @@ A change to this seam updates, in the same change set:
    in §3.24; SEAM-14 registers `mgmt:system.admission.evidence.read`; SEAM-16 carries `admission_result` in the
    remote `nvwk/1` HELLO when remote workers are specified (M2+); SEAM-22 and SEAM-23 cite the renamed §3.25 keys
    (`identity.feed.max_staleness_s`, `identity.enrollment.request_ttl_s`, `identity.credential.mgmt_ttl_s`).
+   (0.30) For §3.3 item 8, four open requests in nv-stx's contract PR that follows this one, and one of lane
+   nv-stx3's WP-D0-04 t3c-0:
+   - SEAM-18 §3.9 names "SEAM-13 for J1 identity-floor advances" beside "SEAM-13 for V1".
+   - SEAM-19 §3.21 classifies the `0x8050` records of the development-exit batches (Development → Disabling,
+     Disabling → ProductionIneligible) as Recovery-class, and never the aborted entry.
+   - SEAM-19 §3.20 names the batch classes `Ordinary`, `LocalOnly`, `Recovery` and `AuditOnly` and states nv-stx's
+     ruling 4(b) on #680: a Recovery-class batch carries at least one `0x0100` and at least one state record.
+     WP-D0-04 t3b (#685, merged as fb47516f, SEAM-19 0.41) wrote that shape into §3.20's budgets row and added the
+     store check; the class names follow in nv-stx's contract PR.
+   - (0.30 r10) An OD-DEP row in SEAM-19 §3.20 for a feed sub-quota of the shared 1 MiB reserve (this PR's
+     security gate, LOW-2). nv-stx's default: feed batches use at most 256 KiB of it, and a feed batch over that is
+     refused while its entries stay enforced in memory. Decide by: before S4c-2's host audit writer merges. Until
+     then the bound is the verifier's signed issuance alone ("Never past the budget").
+   - (t3c-0, SEAM-19 0.42, lane nv-stx3) SEAM-19 §3.20 names `TierChange`, the class of the store's own
+     `tel.audit.reserve_tier_changed` batch, with nv-stx's ruling Q-C4 (a).
+   - (0.32, to nv-stx as SEAM-19 owner) The store's Recovery-batch check (§3.3 item 8 "Never unaudited") counts any
+     record other than `0x0100` as the state record, the batch's own `0x0040` and `0x0042` included, so it admits an
+     audit-only `Teardown` batch at the floors. **SEAM-19's answer (nv-stx, review of #707): accepted, for the whole
+     Recovery class.** SEAM-13 writes no SEAM-19 text; this records the answer.
+     - It covers every Recovery batch, not only `Teardown`: the store cannot tell them apart (both are
+       `BatchClass::Recovery`).
+     - SEAM-19's budgets row takes the text nv-stx proposed: a recovery-class batch carries at least one `0x0100` and
+       at least one state record, which is neither `0x0100` nor the batch's own `0x0040` or `0x0042`. A batch lacking
+       either is refused before its first `write()` with `MGT_LOCAL_PERSIST_FAILED`, at every tier.
+     - Reserve relief is not a recovery batch. Compaction has no batch class, and the tier-change door is
+       `TierChange`.
+     - It is owed before the first route writer of `0x0040`/`0x0042` (S4c-2c). Its tests are SEAM-19's `ct_dep_85_*`.
+     - Until it lands, the no-op rule (§3.3 item 8: a no-op writes no state batch) and the batch rule keep an audit-only
+       batch from reaching the store as `Teardown`.
+   - (0.32) The no-op revoke or unregister (§3.3 item 8). **SEAM-18's answer (nv-stx3, ruling of 5 November 2026):**
+     the attempt is audited as one J1 `AuditOnly` event at `normal`, `warn` and `mutation-floor`, and not at all at
+     `recovery-floor`, where the route still answers its current view; a failed audit write changes neither the
+     answer nor its code, is never retried, and logs one `tracing::warn!`. SEAM-18 §3.9 stands as written. The
+     no-op's response is SEAM-17's (nv-stx's #695 Q2 (i) ruling, owed in nv-stx's next SEAM-17 PR), and SEAM-23 0.6
+     names the event's detail (nv-stx3).
+   - (0.32) SEAM-13 co-decides SEAM-23 OD-CON-29 (no SEAM-13 OD row); SEAM-13's half is §3.16 "The `ConsoleBinding`
+     subject", §3.6's `csr` and `binding_floor` rows, and the §6.1 `ID_FLOOR_ROLLBACK` and `ID_KEY_POSSESSION_FAILED`
+     rows (meaning and the refused-alone exception; `schemas/errors/id.v1.toml` is unchanged: same codes, kinds and
+     retry classes, and its messages still hold).
+     - The A1 half (XO ruling: 0.32 absorbs it) is decided as §3.16's rules 1 and 3 and the reservation-counting
+       floor: the card reserves floor + 1; the console accepts exactly that; a `ConsoleBinding` bound is clamped
+       once and the clamp persisted.
+     - Agreed with nv-stx3 under OD-CON-29, for SEAM-23 to write:
+       - each reservation's pending `0x8021` carries the cumulative clamp map, (`id`, `subject`) → (signed bound,
+         clamp), with a cap and a refusal on overflow;
+       - the create route at `binding_floor` = `u64::MAX` answers SEAM-02's `DM_GENERATION_OVERFLOW`;
+       - a `transfer` reserves like a pairing: the new binding's pending `0x8021` carries floor + 1.
+     - One point stays open with nv-stx3 under OD-CON-29: whether the card's channel renewal (`con.credential.renew`)
+       and continuity rotation (`con.key.rotate`) read the feed for a covered binding.
+     - Asked of nv-stx3 for CT-CON-56 and OD-CON-29's text:
+       - DENY a redeem of a pending record superseded by a later reservation;
+       - DENY a create after a restart before the first verified snapshot, and PRESERVE it on a card with no feed;
+       - PRESERVE a create retry carrying the stored generation;
+       - PRESERVE a re-authorization at its own generation with no reservation;
+       - the reservation stays in the pending batch journalled before the create (SEAM-23 0.5 §3.4.1);
+       - DENY a re-authorization after a restart whose snapshot re-delivers an entry at a higher floor: the stored
+         clamp holds, and a binding reserved after the first apply stays uncovered;
+       - DENY a re-authorization at a generation that a raised bound under an existing (`id`, `subject`) now covers;
+       - the 0.5 §3.5.2 diagram's "(no floor set)" label, superseded like §3.5.1's sentence;
+       - the mirror's rule (§3.16 rule 3): each console revocation reaches the card under a new `id` or a strictly
+         higher signed bound, never folded into an existing `id` whose signed bound is already higher;
+       - the relief when the clamp map reaches its cap.
+   - (0.32, to nv-stx as SEAM-19 owner) Expired and removed console-binding reservations count in the console-binding
+     floor (§3.16). SEAM-19 keeps every `0x8021` today: under §3.20 a binding is a security record that compaction
+     never drops, and no compaction runs before t3c-2. The t3c-2 plan for 0.44 keeps it outside its fold list
+     (§8.10.2 step (1); E2 never-drop). Until a fold exists, the growth of one record per create is a stated
+     residual. **SEAM-19's answer (nv-stx, review of #707): a later fold is accepted, with four conditions:**
+     - (a) it is an owner rule of SEAM-23, with SEAM-13's consent, and never folds to absence;
+     - (b) its check proves, on the full journal and on the folded one, equal values of: the maximum
+       `binding_generation` over every `0x8021` (removed and expired reservations included); each (`id`,
+       `subject`)'s signed bound and clamp; and each binding's latest state and `revoked_credential_floor`;
+     - (c) the fold key never drops the frame that carries the clamp map: either OD-CON-29's encoding carries the
+       map forward on every later `0x8021`, or the fold keeps the newest frame that carries the map verbatim;
+     - (d) SEAM-23 states the map's cap as a number, and the largest `0x8021` frame fits both `MAX_PAYLOAD`
+       (65,536 B) and SEAM-23's ≤ 8 KiB binding update.
+
+     (c) and (d) go to nv-stx3 for SEAM-23 0.6. SEAM-13 is the consenting party under (a), and it consents only to a
+     fold that meets (b) in full and (c) (§3.16 "The `ConsoleBinding` subject").
 6. When a change touches a Section 4 contract (`AttestationProvider`, `AdmissionPolicy`, `EndpointIdentity`), the
    architecture plan and affected companion contracts change in the same change set [ARCH] (MVP §4 L349).
 7. `.claude/skills/nv-stx-seam-service-identity/SKILL.md` if rules or file lists change; the router skill
@@ -3091,6 +3640,8 @@ A change to this seam updates, in the same change set:
 | Maintenance delegated; post-update admission states; task-ID tracking | NVI §2 L85; §4 L146 |
 | Plaintext recipients approved by the confidential layer | NVI §5 L160 |
 | (0.25) Hardware evidence adapters separate per platform, implemented by providers; the core keeps a vendor-neutral format table | CONF §7 L316; operator directive of 3 November 2026 (SEAM-16 §3.19.6, INV-EXT-82) |
+| (0.30) An explicit reserve-full behaviour: audited mutations rejected, administrator recovery access preserved; identity-floor advances that withdraw access commit at both audit floors, recorded by this seam as SEAM-18 §3.9 requires (§3.3 item 8, INV-ID-60) | MVP §16 L1195; SEAM-18 §3.9; nv-stx's ruling on #680, 5 November 2026 (issuecomment-6647849278, ruling 2) |
+| (0.32, once SEAM-23 OD-CON-29 closes on the binding-floor form) The card reserves every new console binding's generation (floor + 1, the floor counting reservations), a feed-covered binding is not re-authorized, and a `ConsoleBinding` bound is clamped to floor + 1 at each apply that sets it, so no two consoles hold one generation for a card and the `ConsoleBinding` feed subject needs no `console_id` (OD-CON-29's A1 half, absorbed by the XO's ruling), with one OD-CON-29 point still open (§13 item 5); a no-op revoke or unregister writes no state batch and answers its current view; the unix binder is an INV-ID-58 site (§3.3, §3.3 item 8, §3.5 item 1, §3.6, §3.16, §6.1, CT-ID-68, CT-ID-71) | MVP §15 L1023 (the credential bound to the card key, console and request); MVP §3 L278 (known revocation stops new grants); MVP §16 L1195 (reserve-full rejects audited mutations); SEAM-23 OD-CON-29 (co-decided with nv-stx3, 5 November 2026); the XO's 0.32 scope and stack rulings, 5 November 2026; nv-stx's #707 review and nv-stx3's SEAM-18 ruling on the no-op audit, 5 November 2026 |
 
 ## Changelog
 

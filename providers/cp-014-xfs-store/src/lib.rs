@@ -14,6 +14,8 @@
 pub mod discovery;
 // D36 WP-D0-15 S4a: one write lane and verified range reads (SEAM-04 §3.15, §3.17).
 pub mod lane;
+// D9 E2b: the SEAM-04 0.13 §3.21a `PoolLifecycle::open` subset (`XfsLifecycle`) and the §8a attachment check.
+pub mod lifecycle;
 pub mod pool_identity;
 pub mod probe;
 // D36 WP-D0-15 S4b-1: the SEAM-04 0.10 §3.21a `EncodedStore` over the lanes (`XfsStore`).

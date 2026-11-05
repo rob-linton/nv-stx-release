@@ -523,18 +523,19 @@ fn duplicate<T: PartialEq>(items: &[T]) -> bool {
         .any(|(i, a)| items[..i].contains(a))
 }
 
-// SEAM-03 INV-MD-61 OD-MD-29: (11) the bed pool registration; leaves with the Pool 0x08 / Node 0x07 records
+// SEAM-03 OD-MD-29: (11) the bed pool registration; leaves with the InfraCatalog Pool 0x08 / Node 0x07 records
 
 /// The longest `pools[].mount` accepted, in bytes (`PATH_MAX` less its NUL).
 const MAX_MOUNT_LEN: usize = 4095;
 
-/// A mount path in its one normalized spelling: absolute, not `/`, no NUL, at most [`MAX_MOUNT_LEN`] bytes, and no
-/// empty, `.` or `..` segment (so no `//` and no trailing `/`). Checked on the raw `/`-split text, because
-/// `Path::components` silently drops an interior `.` and repeated or trailing separators. Stricter than storage's
-/// `pools` rule, which normalizes: two spellings of one mount can never pass the duplicate and nesting checks.
+/// A mount path in its one normalized spelling: absolute, not `/`, no control character (NUL, newline, tab, ...), at
+/// most [`MAX_MOUNT_LEN`] bytes, and no empty, `.` or `..` segment (so no `//` and no trailing `/`). Checked on the
+/// raw `/`-split text, because `Path::components` silently drops an interior `.` and repeated or trailing separators.
+/// Stricter than storage's `pools` rule, which normalizes: two spellings of one mount can never pass the duplicate
+/// and nesting checks. A space or a backslash stays legal (both are path bytes); log lines render the mount escaped.
 fn bed_mount(s: &str) -> Option<PathBuf> {
     let rest = s.strip_prefix('/')?;
-    if rest.is_empty() || s.len() > MAX_MOUNT_LEN || s.contains('\0') {
+    if rest.is_empty() || s.len() > MAX_MOUNT_LEN || s.chars().any(char::is_control) {
         return None;
     }
     if rest

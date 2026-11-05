@@ -419,11 +419,11 @@ impl ReprRegistry for RawCodes {
 struct Seq(AtomicU64);
 
 impl SegmentIdSource for Seq {
-    fn segment_id(&self) -> [u8; 16] {
+    fn segment_id(&self) -> Result<[u8; 16], nv_stx_errors::NvStxError> {
         let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
         let mut b = [0x5E; 16];
         b[8..].copy_from_slice(&n.to_le_bytes());
-        b
+        Ok(b)
     }
 }
 

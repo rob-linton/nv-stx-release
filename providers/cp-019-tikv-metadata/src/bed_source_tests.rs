@@ -1155,6 +1155,13 @@ fn deny_pools_mount_not_normalized() {
         "/",
         "",
         "/mnt/a\0b",
+        // E2b (#679 review LOW 3): control characters, which a log line would otherwise carry raw
+        "/mnt/a\nb",
+        "/mnt/a\tb",
+        "/mnt/a\rb",
+        "/mnt/a\u{1b}[2Jb",
+        "/mnt/a\u{7f}b",
+        "/mnt/a\u{85}b",
         too_long.as_str(),
     ] {
         assert_pools_field(
@@ -1168,6 +1175,10 @@ fn deny_pools_mount_not_normalized() {
     // PRESERVE: the bed's data mount, and a mount of exactly 4,095 bytes
     let src = with_mount("/mnt/kingston1tb").unwrap();
     assert_eq!(src.pools()[0].mount, PathBuf::from("/mnt/kingston1tb"));
+    // PRESERVE: a space and a backslash are path bytes, kept verbatim
+    for ok in ["/mnt/king ston", "/mnt/a\\b"] {
+        assert_eq!(with_mount(ok).unwrap().pools()[0].mount, PathBuf::from(ok));
+    }
     let longest = format!("/{}", "a".repeat(4094));
     assert_eq!(
         with_mount(&longest).unwrap().pools()[0]
@@ -1260,6 +1271,31 @@ fn deny_pools_row_with_an_unknown_or_missing_key() {
         r.as_object_mut().unwrap().remove(missing);
         assert_pools_shape(load(&on_bed(&base, vec![r])), missing);
     }
+    // DENY (E2b, #679 review LOW 1): a non-string mount, and a key given twice inside one row (raw text, because a
+    // JSON value cannot hold a duplicate); the second spelling never silently wins
+    for not_text in [
+        serde_json::json!(5),
+        serde_json::json!(["/mnt/a"]),
+        serde_json::Value::Null,
+    ] {
+        let mut r = row.clone();
+        r["mount"] = not_text.clone();
+        assert_pools_shape(load(&on_bed(&base, vec![r])), &format!("mount {not_text}"));
+    }
+    let text = serde_json::to_string(&on_bed(&base, vec![row.clone()])).unwrap();
+    assert_eq!(
+        text.matches(r#""mount":"/mnt/a""#).count(),
+        1,
+        "harness: one mount key"
+    );
+    let twice = text.replace(
+        r#""mount":"/mnt/a""#,
+        r#""mount":"/mnt/a","mount":"/mnt/b""#,
+    );
+    assert_pools_shape(
+        BedConfigSource::from_json_with(twice.as_bytes(), &dev_t1(), mapped_uids),
+        "a duplicate mount key",
+    );
     // PRESERVE: the same row, complete
     assert_eq!(load(&on_bed(&base, vec![row])).unwrap().pools().len(), 1);
 }
