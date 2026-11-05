@@ -21,8 +21,9 @@ mod meta_host;
 // source), unit-tested in every build that links CP-014
 #[cfg(all(feature = "provider-cp-014", any(test, feature = "bed-config-source")))]
 mod pools;
-// D36 D9-1 (plan §4): not wired, because every build has no live authority source until X8, the production session
-// peer arrives with D9-4, and an admitted Dispatch has no engine yet; unit-tested here
+// D36 D9-1 (plan §4): not wired. Since D9 E3 the bed build has a live authority source (`exec::bed_authority`), but the
+// session passes it from E4, the production session peer arrives with D9-4, and an admitted Dispatch has no engine
+// yet; unit-tested here
 #[allow(dead_code, reason = "wired by D9-4")]
 mod exec;
 mod serve;

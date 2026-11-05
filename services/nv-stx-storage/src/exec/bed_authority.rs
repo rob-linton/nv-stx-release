@@ -1,0 +1,205 @@
+//! D9 E3: the bed's CP-019-backed exec authority (X8; plan `plan-d9-e3.md` §2 task 3). [`ExecReads::view`] reads one
+//! CP-019 snapshot per `Dispatch` (SEAM-03 §3.16 skeleton item (g), `exec_reads::read_exec_facts`) into an immutable
+//! [`ExecView`], which `admit` takes per call as its [`AuthoritySource`](super::AuthoritySource).
+//!
+//! - The acceptance rule runs first: for a namespace the session peer is not authorized for, nothing is read and the
+//!   view answers nothing, so `admit`'s row 1 refuses it concealed exactly as it refuses any foreign scope (SEAM-08
+//!   §3.8 row 1). CP-019's exec read takes a plain scope and relies on this order (SEAM-03 OD-MD-30's note).
+//! - A failed read is `Err`: the caller passes `None`, and `admit` refuses at row 0 (authority unavailable), never as
+//!   "not yours".
+//! - The view answers only for its own scope and bucket and the peer's own admission; anything else is `None`.
+//! - The SEAM-14 §3.15 step 6 reads fail closed. The guard digest needs the decision's carried guard set, which no
+//!   token carries yet; the writer fence needs SEAM-03 §3.7a's `WriterLock`. So step 6 refuses every token here.
+//! - The SEAM-05 W1 point read (`version_at`, D9-3a's row w) fails closed too, so every PUT is refused as authority
+//!   unavailable until the bed's PUT path brings that read.
+//!
+//! The stand-ins (namespace values, endpoint rows) come only from the sealed `GuardStandIns` (SEAM-03 OD-MD-29), in a
+//! `bed-config-source` build only.
+
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{ExecFacts, read_exec_facts};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
+use nv_stx_errors::md;
+use nv_stx_kernel::authority::{AuthenticatedPeer, LiveAuthority, LiveNamespace};
+use nv_stx_types::context::{AdmissionRef, BucketContext, StorageFormatVersion};
+use nv_stx_types::generation::{EndpointGeneration, FencingCounter};
+use nv_stx_types::id::{BucketId, CommitId, EndpointId, InternalGenerationId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::profile::NamespaceProfileRef;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceInstanceRef;
+
+use super::{ExecAuthority, ReadFailed};
+
+/// The exec reads over one CP-019 store and the sealed stand-ins.
+pub(crate) struct ExecReads<S, G> {
+    store: S,
+    stand_ins: G,
+}
+
+impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
+    pub(crate) fn new(store: S, stand_ins: G) -> Self {
+        Self { store, stand_ins }
+    }
+
+    /// The store, for a test's snapshot count.
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// One `Dispatch`'s view of `scope` and `bucket`, for `peer`, whose admission the session verified at HELLO.
+    ///
+    /// # Errors
+    /// `ReadFailed` when the snapshot or a record read fails (the caller refuses at row 0).
+    pub(crate) async fn view(
+        &self,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: Option<BucketId>,
+    ) -> Result<ExecView, ReadFailed> {
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
+        if !peer.authorizes(&scope.namespace) {
+            return Ok(ExecView::empty(scope, peer, peer_admission));
+        }
+        let facts = read_exec_facts(&self.store, &self.stand_ins, &scope, bucket)
+            .await
+            .map_err(|e| {
+                // SEAM-18 INV-TEL-10: the code and the scope IDs only, never a bucket name, key or record byte; stored
+                // state failing its integrity check is an error, as on the LB adapter's path
+                let code = e.code();
+                if code == md::MD_OWNERSHIP_MISMATCH || code == md::MD_VALUE_MALFORMED {
+                    tracing::error!(code = ?code, tenant = ?scope.tenant, namespace = ?scope.namespace, "exec authority: a stored record failed its integrity check; the Dispatch is refused");
+                } else {
+                    tracing::warn!(code = ?code, tenant = ?scope.tenant, namespace = ?scope.namespace, "exec authority read failed; the Dispatch is refused");
+                }
+                ReadFailed
+            })?;
+        Ok(ExecView::from_facts(
+            scope,
+            bucket,
+            peer,
+            peer_admission,
+            facts,
+        ))
+    }
+}
+
+/// One `Dispatch`'s current authority: immutable, for one scope and one bucket.
+#[derive(Clone, Debug)]
+pub(crate) struct ExecView {
+    scope: NamespaceScope,
+    peer: ServiceInstanceRef,
+    peer_admission: AdmissionRef,
+    namespace: Option<LiveNamespace>,
+    bucket: Option<(BucketId, BucketContext)>,
+    endpoints: Vec<(EndpointId, EndpointGeneration)>,
+}
+
+impl ExecView {
+    fn empty(
+        scope: NamespaceScope,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+    ) -> Self {
+        Self {
+            scope,
+            peer: peer.instance(),
+            peer_admission,
+            namespace: None,
+            bucket: None,
+            endpoints: Vec::new(),
+        }
+    }
+
+    fn from_facts(
+        scope: NamespaceScope,
+        bucket: Option<BucketId>,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        facts: ExecFacts,
+    ) -> Self {
+        let namespace = facts.namespace.map(|v| LiveNamespace {
+            profile: NamespaceProfileRef {
+                profile_id: v.profile_id,
+                profile_version: v.profile_version,
+                trust_class: v.trust_class,
+            },
+            policy_generation: v.policy_generation,
+            storage_format: StorageFormatVersion(v.storage_format_version.get()),
+            namespace_epoch: v.namespace_epoch,
+        });
+        Self {
+            scope,
+            peer: peer.instance(),
+            peer_admission,
+            namespace,
+            bucket: bucket.zip(facts.bucket),
+            endpoints: facts.endpoints,
+        }
+    }
+}
+
+impl LiveAuthority for ExecView {
+    fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        // only the session peer's own admission, verified at HELLO (plan M3: no shared map)
+        (*service == self.peer && self.peer_admission.service == self.peer)
+            .then_some(self.peer_admission)
+    }
+
+    fn namespace(&self, scope: &NamespaceScope) -> Option<LiveNamespace> {
+        if *scope != self.scope {
+            return None;
+        }
+        self.namespace
+    }
+
+    fn endpoint(&self, scope: &NamespaceScope, endpoint: EndpointId) -> Option<EndpointGeneration> {
+        if *scope != self.scope {
+            return None;
+        }
+        self.endpoints
+            .iter()
+            .find_map(|(e, g)| (*e == endpoint).then_some(*g))
+    }
+
+    fn bucket(&self, scope: &NamespaceScope, bucket: BucketId) -> Option<BucketContext> {
+        if *scope != self.scope {
+            return None;
+        }
+        self.bucket
+            .as_ref()
+            .and_then(|(id, ctx)| (*id == bucket).then(|| ctx.clone()))
+    }
+}
+
+impl ExecAuthority for ExecView {
+    fn guard_digest(&self, _: &NamespaceScope, _: BucketId) -> Result<[u8; 16], ReadFailed> {
+        // D9 E3 owes: step 6's re-read of the token's carried guard keys through the same PolicyStateStore path,
+        // digest-equal to token.guard_digest, once SEAM-14 0.26 and SEAM-08's carried-set field land. Until then
+        // there is nothing to digest, so step 6 refuses (fail closed, never a guess from (scope, bucket)).
+        Err(ReadFailed)
+    }
+
+    fn writer_fence(
+        &self,
+        _: &NamespaceScope,
+        _: BucketId,
+        _: &ObjectKey,
+    ) -> Result<Option<FencingCounter>, ReadFailed> {
+        // D9 E3 owes: the WriterLock read, once SEAM-03 §3.7a has it; "no fence held" is never assumed
+        Err(ReadFailed)
+    }
+
+    fn version_at(
+        &self,
+        _: &NamespaceScope,
+        _: BucketId,
+        _: &ObjectKey,
+        _: InternalGenerationId,
+    ) -> Result<Option<CommitId>, ReadFailed> {
+        // D9 E3 owes: the SEAM-05 W1 point read of a PUT's generation through CP-019 (D9-3 plan §6), with the bed's
+        // PUT path; "no version yet" is never assumed, so row w refuses every PUT as authority unavailable
+        Err(ReadFailed)
+    }
+}
