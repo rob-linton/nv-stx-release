@@ -273,7 +273,9 @@ pub(crate) fn preflight(a: &ServeArgs) -> Result<(), StartupError> {
         preset::resolve(&share, &loaded.config.resources.preset).map_err(StartupError::Preset)?;
     #[cfg(feature = "bed-probe-root")]
     let prober = match &a.probe_root {
-        Some(root) => probe::PlatformProber::bed_probe_root(root),
+        // SEAM-01 INV-WS-40: (0.62 §8.8) the sealed constructor is named by a root-anchored path, which never resolves
+        // through a generic parameter or `Self`
+        Some(root) => super::probe::PlatformProber::bed_probe_root(root),
         None => probe::PlatformProber::production(),
     };
     #[cfg(not(feature = "bed-probe-root"))]
