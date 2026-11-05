@@ -487,7 +487,10 @@ fn ct_tel_60_refusals_refused_with_paired_golden() {
         "refuse-rejected-local-peer-verified",
         "refuse-rejected-anonymous-actor",
     ] {
-        assert!(v.get(name).is_some_and(is_refusal), "{name}: missing from the vectors");
+        assert!(
+            v.get(name).is_some_and(is_refusal),
+            "{name}: missing from the vectors"
+        );
     }
 }
 
