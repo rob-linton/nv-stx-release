@@ -877,6 +877,11 @@ fn no_write_path_reaches_an_opened_pool() {
                 concat!("#[pa", "th"),
                 concat!("pa", "th = \""),
                 concat!("pa", "th=\""),
+                // the raw-string forms (`r"..."`, `r#"..."#`), never a bare `r`, which an ordinary `let path = root` has
+                concat!("pa", "th = r\""),
+                concat!("pa", "th = r#"),
+                concat!("pa", "th=r\""),
+                concat!("pa", "th=r#"),
                 concat!("incl", "ude!("),
             ] {
                 assert!(
