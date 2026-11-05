@@ -709,9 +709,12 @@ SEAM-12 §6 and `net.v1.toml`):
 - **Fragment:** `schemas/errors/con.v1.toml`, domain `0x17`, header SEAM-23.
 - **What it registers:** SEAM-23 §6.1 gives a §3.3 kind and a `RetryClass` name for all 33 ordinals, and the fragment
   registers all **33**, in the owner's table order (32 at 0.17; (0.28) ordinal 33 below).
-- **Ordinal 33** [PROPOSED] (0.28): `CON_CLAMP_MAP_FULL` (SEAM-23 0.6 §6.1, OD-CON-29): the card's `ConsoleBinding`
-  clamp map is at its cap of 64 with no settled entry, so a new-binding reservation is refused alone before any
-  journal write and needs operator action (SEAM-23 §3.5.1). Kind `resource_exhausted` with its default retry
+- **Ordinal 33** [PROPOSED] (0.28): `CON_CLAMP_MAP_FULL` (SEAM-23 0.6 §6.1, OD-CON-29): the `ConsoleBinding` clamp
+  map a new-binding reservation must write would hold more than 64 entries after settled entries are pruned (a map of
+  exactly 64 that the reservation does not grow succeeds), so the reservation is refused alone at the card before
+  any journal write and needs operator action (SEAM-23 §3.5.1). Only the card raises it: a console that receives a
+  create it cannot honour, `binding_floor` = `u64::MAX` included, answers `CON_OWNER_CONFLICT` (SEAM-23 §3.4.2),
+  never an `internal`-kind code such as `DM_GENERATION_OVERFLOW`. Kind `resource_exhausted` with its default retry
   `after_change` (never retried automatically) and default effect `none`, so no override bullet is needed; no
   per-code `http`, so it renders the kind's 503.
 - **Per-code `http`:** ordinals 6, 7, 9 and 12 (`CON_AUTHORIZATION_PENDING`, `CON_AUTHORIZATION_SLOW_DOWN`,
