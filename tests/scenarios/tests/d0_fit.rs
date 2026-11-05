@@ -328,6 +328,10 @@ fn plan_resolves_the_profile_and_records_the_absent_elements() {
     // a phase needing a component that is neither runnable nor in the absent list is refused, never dropped
     let (rc, _, err) = plan_forked("requires = \"CP-007 gate\"", "requires = \"CP-099 gate\"");
     assert_eq!(rc, 2, "{err}");
+    assert!(
+        err.contains("neither in the stack's absent list nor runnable"),
+        "{err}"
+    );
     // a line rate whose 1 % pace rounds to 0 bit/s is refused, never a reader that never reads
     let mut a = plan_args(None);
     let n = a.len();
@@ -756,7 +760,7 @@ fn a_gap_a_heartbeat_or_a_baseline_restart_is_never_a_pass() {
     s[7]["t"] = json!(6.0);
     assert_eq!(score(&run, &s).0, 3);
     // check-security: samples taken under test-only overrides, or that do not say how they were taken, are never
-    // scored as a bed's measurement; PRESERVE (paired): the base fixture says neither and is met
+    // scored as a bed's measurement; PRESERVE (paired): the base fixture says `test_overrides: false` and is met
     let (_, doc, _) = score(&run, &samples());
     assert_eq!(status(&doc, "sample_origin"), "met");
     let mut s = samples();
@@ -1078,6 +1082,30 @@ fn a_thermal_or_frequency_throttle_excludes_the_run() {
         doc["conditions"]["throttle"]
     );
     assert_eq!(doc["verdict"], "Partial");
+    // check-security LOW-1: a CPU or cooling device that was no source at the start (offline then, or max_state 0)
+    // and signals later still throttles the run: every record is searched for a signal
+    let mut s = samples();
+    for line in &mut s[1..] {
+        let t = line["t"].as_f64().unwrap() as u64;
+        line["host"]["cpus"]["cpu3"] =
+            json!({"cur_khz": 1_000_000, "max_khz": 3_000_000, "busy": 90 * t, "idle": 10 * t});
+    }
+    nodata(&s, "a CPU online mid-run, busy below its maximum");
+    let mut s = samples();
+    s[9]["host"]["cooling"]["cooling_device1"] = json!({"cur": 2, "max": 3});
+    nodata(&s, "a cooling device whose max_state grew, active");
+    // check-your-work A1: an interval too short to measure (here 1 busy jiffy since the start record) gives no busy
+    // fraction, so the idle cpu1 below its maximum is no signal; PRESERVE below
+    let mut s = samples();
+    s[1]["host"]["cpus"]["cpu1"]["busy"] = json!(1);
+    s[1]["host"]["cpus"]["cpu1"]["idle"] = json!(0);
+    let (_, doc, _) = score(&run, &s);
+    assert_eq!(
+        status(&doc, "throttle"),
+        "met",
+        "a sub-tick interval: {}",
+        doc["conditions"]["throttle"]
+    );
     // PRESERVE (paired): the base fixture's idle cpu1 sits below its maximum, cpu0 is busy at its maximum and every
     // cur_state is 0: met
     let (_, doc, _) = score(&run, &samples());
@@ -1169,6 +1197,10 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     std::fs::create_dir_all(&cpufreq).unwrap();
     std::fs::write(cpufreq.join("scaling_cur_freq"), "3000000\n").unwrap();
     std::fs::write(cpufreq.join("scaling_max_freq"), "3000000\n").unwrap();
+    // cpu1 is offline (its `online` reads 0; /proc/stat does not list it): no source, never "unreadable"
+    let off = sys.join("devices/system/cpu/cpu1");
+    std::fs::create_dir_all(off.join("cpufreq")).unwrap();
+    std::fs::write(off.join("online"), "0\n").unwrap();
     let cool = sys.join("class/thermal/cooling_device0");
     std::fs::create_dir_all(&cool).unwrap();
     std::fs::write(cool.join("cur_state"), "0\n").unwrap();
@@ -1297,6 +1329,11 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     assert_eq!(ss[0]["host"]["cpus"]["cpu0"]["busy"], 20);
     assert_eq!(ss[0]["host"]["cpus"]["cpu0"]["idle"], 80);
     assert_eq!(ss[0]["host"]["cooling"]["cooling_device0"]["max"], 3);
+    assert!(
+        ss[0]["host"]["cpus"].get("cpu1").is_none(),
+        "an offline CPU is no source: {}",
+        ss[0]["host"]
+    );
     // an absent cgroup is null with the reason, never 0
     let st = &ss[0]["units"]["storage"];
     assert!(st["memory_current"].is_null(), "{st}");
@@ -1337,6 +1374,23 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     assert_eq!(status(&doc, "sampling"), "NoData");
     assert_eq!(status(&doc, "phase_coverage"), "NoData");
     std::fs::remove_file(d.join("stop")).unwrap();
+    // check-security LOW-2: an online CPU (no `online` file reading 0) with cpufreq that /proc/stat does not list is
+    // unreadable at the start, never taken for offline: throttle NoData; the offline cpu1 above is the PRESERVE
+    let on = sys.join("devices/system/cpu/cpu2/cpufreq");
+    std::fs::create_dir_all(&on).unwrap();
+    std::fs::write(on.join("scaling_cur_freq"), "3000000\n").unwrap();
+    std::fs::write(on.join("scaling_max_freq"), "3000000\n").unwrap();
+    let mut short: Vec<&str> = all.clone();
+    short.extend(["--duration-s", "0.6"]);
+    let (rc, _, err) = fit(&short, &[("FIT_TEST", "1")]);
+    assert_eq!(rc, 0, "{err}");
+    let (_, doc, _) = fit(&["score", &p("run.json"), &out], &[]);
+    assert_eq!(
+        doc["conditions"]["throttle"]["reason"], "source-unreadable-at-start",
+        "{}",
+        doc["conditions"]["throttle"]
+    );
+    std::fs::remove_dir_all(sys.join("devices/system/cpu/cpu2")).unwrap();
     // DENY: a heartbeat last touched in 2001 ends the run at once as NO DATA
     let hb = std::fs::File::create(d.join("hb")).unwrap();
     hb.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
