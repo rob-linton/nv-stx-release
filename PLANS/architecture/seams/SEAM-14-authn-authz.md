@@ -1015,8 +1015,8 @@ answers 503 at the site turns the DENY red. Sites 1 and 2 are tested here (CT-AU
 - **Target, owed by SEAM-18.** The SEAM-18 kind `auz.credential.seal_integrity_failed` is accepted by nv-stx3 as
   SEAM-18 owner: code `0x00010003`, stream `infrastructure`, requirement A1, with one counter labelled by `reason`.
   Site 3, the lb's peer-answer fault, gets the kind `auz.peer.namespace_mismatch` (`0x00010004`) and its own counter.
-  §13 names both counters as owed. Audit records fold repeats per record and reason over a
-  window, so the audit reserve cannot be flooded. They carry the credential ID and generation when the record decoded
+  §13 names both counters as owed. Kind 1's records are deduplicated per record for the process lifetime (the
+  interim rate rule below), and kind 2's are bounded per window by SEAM-18, so the audit reserve cannot be flooded. They carry the credential ID and generation when the record decoded
   (both absent when it did not), the tenant and namespace IDs and the reason. They never carry the access key ID, the
   secret or the sealed bytes, as the interim below does not. The exact details are SEAM-18's to fix in its row, which
   lands in a later SEAM-18 version (§13).
