@@ -228,6 +228,9 @@ pub struct PutSession<'s, St: EncodedStore> {
     profile_context: Tlv,
     security_domain: SecurityDomainId,
     staging_lease: StagingLeaseId,
+    /// (SEAM-04 0.14 stream lanes) `Some(staging_lease)` for a PUT of more records than one page holds: its records go
+    /// to segments of their own, which storage reclaims whole if the PUT is abandoned before publication.
+    stream: Option<StagingLeaseId>,
     failed: bool,
 }
 
@@ -292,9 +295,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
+        // a chunked PUT (more records than one inline page) writes on its own stream (SEAM-04 0.14 §3.7)
+        let stream = (plan.count > limits.max_inline_records).then_some(staging_lease);
         Ok(Self {
             store,
             scope,
+            stream,
             cutter: RecordCutter::new(plan),
             sha: Context::new(&SHA256),
             receipts: Vec::new(),
@@ -303,6 +309,16 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             staging_lease,
             failed: false,
         })
+    }
+
+    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page.
+    pub fn stream(&self) -> Option<StagingLeaseId> {
+        self.stream
+    }
+
+    /// The receipts of the records written so far, in object order.
+    pub fn receipts(&self) -> &[DurabilityReceipt] {
+        &self.receipts
     }
 
     /// Feeds one window; each completed record is written durably before this returns.
@@ -362,6 +378,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     lane: LaneClass::LargeSequential,
                     media: MediaClass::Nvme,
                     records: &records,
+                    stream: self.stream,
                 },
             )
             .await?;

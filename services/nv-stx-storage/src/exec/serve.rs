@@ -495,6 +495,9 @@ impl SessionExec {
             tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on the open pool");
             return code(RpcStatus::Failed, err::ERR_NOT_AVAILABLE);
         };
+        // SEAM-04 INV-PF-21: the kernel's RECLAIM scope, same allocation and capability; release_stream names exact
+        // segment generations under it, and only for a PUT abandoned before its publication began
+        let reclaim = data.store_scope(&a.ctx, cap, StoreOps::RECLAIM);
         let publisher = MdPublisher(self.host.meta.authority());
         let args = PutArgs {
             session: &self.session,
@@ -504,6 +507,7 @@ impl SessionExec {
             reads: &self.host.reads,
             store: &*data.pool,
             scope: store_scope,
+            reclaim,
             publisher: &publisher,
             rt: &self.host.rt,
         };

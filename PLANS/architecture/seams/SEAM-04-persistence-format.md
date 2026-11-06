@@ -401,6 +401,15 @@ domain (OD-PF-04) and is written by exactly one write lane.
 `lane_class`: 1 small/active-ingest, 2 large-sequential, 3 manifest/descriptor records, 4 EC fragments (M2),
 5 compaction output. Idle lanes seal after 60 s (OD-PF-16) so fds and preallocation stay bounded.
 
+**Stream lanes** [PROPOSED] (0.14, PILOT; the XO's GO of 6 November 2026): a `WriteBatch` may name a `stream`, the
+writer's `StagingLeaseId`. Its records then go to a lane keyed by the tuple above plus that stream, so every segment
+the stream opens holds only that stream's records; a batch naming a stream must carry only records of that lease
+(otherwise `PF_OWNERSHIP_MISMATCH` before any I/O). SEAM-05 uses it for a PUT of more records than one manifest page,
+so that the PUT's segments can be reclaimed whole if it is abandoned before publication (§3.18 "Abandoned stream
+segments"). `EncodedStore::release_stream` ends the stream's lanes; a stream lane is never reused after it. A stream
+segment is an ordinary segment on disk: no byte, header field or code changes. Each one takes a segment generation,
+so a stream burns at least one generation (INV-PF-51).
+
 **File layout**
 
 ```text
@@ -1266,6 +1275,19 @@ sequenceDiagram
     S-->>K: ReclaimReceipt
 ```
 
+**Abandoned stream segments** [PROPOSED] (0.14, PILOT): the one RECLAIM path before CP-017. When a stream (§3.7
+"Stream lanes") is abandoned before its publication began, nothing in metadata references its records: no version,
+manifest, chunk staging or RecordDirectory row was written, the staging lease is the writer's own and dies with the
+stream, and no pin, read or backup can name an unpublished record (the §3.18 guards hold trivially). The storage
+kernel then issues a `StoreScope` with `RECLAIM` and calls `EncodedStore::release_stream(scope, stream, segments)`,
+naming the exact `(segment_id, segment_generation)` of every segment the stream's own receipts name. CP-014 refuses
+the whole call with `PF_OWNERSHIP_MISMATCH`, before any unlink, unless each named segment is one it opened for that
+stream in the scope's allocation; then, per segment, it re-checks the generation in the on-disk header, unlinks the
+file and `fsync`s its directory (INV-PF-21). A release with no segments needs only WRITE and keeps everything (a
+completed stream, or one whose publication began and so may be referenced). Not covered, left for CP-017: a crash
+between abandonment and the unlink, a segment opened with no receipt (its first append failed), every non-stream
+record, and segment generations, which are never returned.
+
 **Stale-byte rule** [PROPOSED]: CP-014 never exposes bytes it did not write in the current segment lifetime: new
 segment space comes from `fallocate` (unwritten extents read as zeros on XFS) or from spans CP-014 wrote whole,
 including zero padding; a locator into a reused region fails the header `record_id`/`segment_generation` checks. No
@@ -1454,7 +1476,12 @@ owner. Everything the subset leaves out is **deferred, never stood in for**.
 
 **In the subset:**
 - `StoreScope { capability, tenant, namespace, allocation, allocation_generation, ops, writer_epoch }`.
-- `StoreOps` with `WRITE` and `READ` only. Any other bit is refused (`PF_OWNERSHIP_MISMATCH`).
+- `StoreOps` with `WRITE` and `READ`, and since 0.14 `RECLAIM` (bit 4), for §3.18 "Abandoned stream segments" only.
+  Any other bit is refused (`PF_OWNERSHIP_MISMATCH`).
+- Since 0.14: `WriteBatch.stream: Option<StagingLeaseId>` (§3.7 "Stream lanes"), `SegmentRef { segment_id,
+  segment_generation }` (built from a receipt's locator), and `EncodedStore::release_stream(scope, stream, reclaim:
+  &[SegmentRef])` with the §3.18 rules. Its trait default, for a store without stream lanes, keeps everything and
+  refuses any reclaim.
 - `RecordWrite`, `WriteBatch`, `ReadRequest`, `EncodedRecord` and `DurabilityReceipt` (§3.16's fields, with the
   mapping above).
 - Since 0.12: `EncodedRecord.blocks`, `VerifiedBlocks`, and the constants `MAX_READ_WINDOW` and `MAX_VERIFIED_BLOCKS`
@@ -1492,7 +1519,7 @@ owner. Everything the subset leaves out is **deferred, never stood in for**.
 
 **Deferred** (named, so no caller expects them):
 - `descriptor`/`StoreDescriptor`, `verify`, `relocate`, `reclaim`, `seal_lanes`, `recover`, `inspect` and `capacity`.
-- `exact_generations` and the RELOCATE/RECLAIM/VERIFY/INSPECT/RECOVER ops.
+- `exact_generations` and the RELOCATE/VERIFY/INSPECT/RECOVER ops, and RECLAIM beyond a stream's own segments.
 - The rest of `PoolLifecycle` (`discover` as a trait method, `adopt`, `activate`, `set_state`, `create_allocation`),
   and `ProtectionProvider`.
 - The `DurabilityReceipt` wire and on-disk encoding (`schemas/records/pf-durability-receipt.v1.toml`).
@@ -1656,6 +1683,7 @@ The on-disk format is the same in both profiles (INV-PF-27).
 | INV-PF-48 | A failed pool returns to `active` only after full verification, a recovery scan and kernel reconciliation of its storage generations. | [ARCH] reconciliation before a returning node rejoins; [PROPOSED] per-pool application | MVP §17 L1208 |
 | INV-PF-49 | Data-integrity and throughput qualification of the persistence path is re-run whenever any matrix component (BlueField SKU, DOCA/BSP/firmware, kernel, device, CP-014 build) changes; BF3 development evidence never implies BF3 production storage support or BF4-equivalent throughput. | [ARCH] | MVP §19 L1408 |
 | INV-PF-50 | A range read returns exactly the covering block window of the requested range (`payload` and `verified` are that window) and, in `EncodedRecord.blocks`, exactly the CRCs of the window's blocks copied from the record's decoded, prefix-CRC-protected block table, never computed from the bytes read. A whole read returns no blocks. A covering window longer than `MAX_READ_WINDOW` or than the caller's buffer is refused before any payload byte is read (0.12). | [ARCH] checksummed reads, no whole-object read for a small range; [PROPOSED] the window contract | MVP §9 L605; §18 L1232 |
+| INV-PF-51 | A stream lane's segments hold only that stream's records, and `release_stream` unlinks only segments CP-014 opened for that stream in the scope's allocation, each named by its exact generation under a RECLAIM scope and re-checked on disk, all checked before the first unlink; a release with no segments unlinks nothing (0.14). | [ARCH] delete whole segments only, under the kernel's exact-generation scope; [PROPOSED] stream lanes | MVP §10 L746; §5 L373 |
 
 ## 5 Versioning and compatibility
 
@@ -1872,6 +1900,7 @@ Windows conformance, whose release gates are unchanged (MVP §21 L1566; PDE §7 
 | CT-PF-50 | Integration evidence for every real-card/multi-card CT above uses CP-014 on actual on-card XFS; no VM, mock store, in-memory `EncodedStore` or host metadata fallback counts as integration evidence [ARCH] (MVP §18 L1335; MKT intro L11; CPD intro L11) (`bluefield` profile; `generic-host`: §3.24) | real-card (policy check on evidence bundles) |
 | CT-PF-51 | Range-read contract (INV-PF-50, 0.12), CP-014 on the build host's filesystem. An unaligned range returns exactly its covering window, its `verified` and the window's CRCs. The oracle is the test's own source payload: `crc32c_table` (the byte-table reference, independent of the `crc-fast` product path) over each block of the bytes the test wrote, never bytes re-read and never the store's table. A flipped byte in a covering block is `PF_CHECKSUM_MISMATCH` with no bytes; a flipped byte outside the window still reads. A covering window longer than `MAX_READ_WINDOW` or than `buf` is `PF_LENGTH_OVERFLOW`, paired with the same record read as a range of at most 1 MiB and whole (`blocks: None`). `VerifiedBlocks::from_table` refuses more than `MAX_VERIFIED_BLOCKS` CRCs. Range reads stay allocation-free once warm | unit |
 | CT-PF-52 | `PoolLifecycle::open` subset (§3.21a, 0.13; INV-PF-10, INV-PF-36, INV-PF-42), CP-014 on the build host's filesystem, with the `statfs`/mount-ID facts injected through a test double, a fake mountinfo and a fake udev record. The tree is laid out as `examples/bed-pool-init` writes it. A verified pool opens, holds `LOCK` (0600, `O_CLOEXEC`), and a record written through it reads back byte for byte through a second open. Each §3.4 mismatch is `PF_POOL_UNAVAILABLE` with the pool tree byte-identical and no `LOCK`: a non-XFS type, no mountinfo entry for the fd's mount ID, an entry whose mount point is not `mount_ref`, a pool root on another mount, an absent, non-XFS or different udev UUID, a descriptor that is absent, invalid or names another cluster, node, pool or fs UUID, a zero registration node, host-exported production, and production with an observed `unknown` attachment (development-only with `unknown` opens). A missing `nv-stx` is never created. A symlinked `nv-stx`, `POOL.desc` or mount is refused, and so is a `LOCK` that is a directory, FIFO or symlink. A second `open` while the first pool lives is refused, and succeeds after the drop. The oracle for the real reader is the kernel's own answers taken another way: `fstatfs` equals `stat -f`, and the `statx` mount ID is an entry at the longest mountinfo prefix. A missing `stat` is NO DATA. The real-card halves stay CT-PF-09 and CT-PF-10 | unit |
+| CT-PF-53 | Stream lanes and `release_stream` (§3.7, §3.18 "Abandoned stream segments", 0.14; INV-PF-51, INV-PF-21), CP-014 on the build host's filesystem. A stream's records, written in separate calls, share one segment apart from another writer's shared-lane record. DENY, with nothing unlinked: a stream batch holding another lease's record; a reclaim under a WRITE-only scope, at another generation, of the shared segment, or for a lease never written as a stream; the same release twice. PRESERVE: the stream's RECLAIM release unlinks exactly its segment, the `.seg` count and bytes return to the baseline, and the other record still reads back; a keep release leaves the segment readable and the stream's next write opens a new one. The oracle is the filesystem (file count and sizes), never the store's report | unit |
 
 ## 11 Related seams
 

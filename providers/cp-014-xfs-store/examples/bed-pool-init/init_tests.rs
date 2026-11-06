@@ -501,6 +501,7 @@ fn store_round_trip(bed: &Bed, d: &PoolDescriptorV1, args: &Args, ids: &DrawnIds
             lane: LaneClass::LargeSequential,
             media: MediaClass::Nvme,
             records: &recs,
+            stream: None,
         };
         let sc = scope(a, *id, a.generation);
         let receipts = st.write_blocking(&sc, batch()).unwrap();

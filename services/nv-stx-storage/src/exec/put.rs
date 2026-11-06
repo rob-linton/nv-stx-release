@@ -36,7 +36,7 @@ use std::time::Instant;
 
 use nv_stx_auth::capability::{self, CapOps, Refusal, RequestFacts, StagePass};
 use nv_stx_auth::error::AuthError;
-use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
+use nv_stx_encoded_store::store::{EncodedStore, SegmentRef, StoreScope};
 use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz, dm, err, io, md};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutRequest};
@@ -58,7 +58,7 @@ use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     BucketId, CommitId, CommitKind, IdEntropy, InternalGenerationId, ManifestId, ManifestKind,
-    RecordId, RecordKind, StagingLeaseKind, UploadId,
+    RecordId, RecordKind, StagingLeaseId, StagingLeaseKind, UploadId,
 };
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::version::ObjectIdentity;
@@ -395,6 +395,12 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     ready: Option<PutReady>,
     entropy: E,
     outcome: Outcome,
+    /// (SEAM-04 0.14) The stream a chunked PUT writes on, and every segment its receipts name so far.
+    stream: Option<StagingLeaseId>,
+    written: Vec<SegmentRef>,
+    /// Set when publication is called and never cleared: after it, metadata may reference the records, so the stream's
+    /// segments are kept whatever the outcome.
+    publish_began: bool,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -524,6 +530,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             manifest_id,
             placement: admitted.placement,
             worker,
+            stream: ingest.stream(),
+            written: Vec::new(),
+            publish_began: false,
             ingest: Some(ingest),
             ready: None,
             entropy,
@@ -601,11 +610,36 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         };
-        if let Err(e) = ingest.write(bytes, &mut Minted(&mut self.entropy)).await {
+        let written = ingest.write(bytes, &mut Minted(&mut self.entropy)).await;
+        if self.stream.is_some() {
+            for r in ingest.receipts() {
+                let s = SegmentRef::of(r);
+                if !self.written.contains(&s) {
+                    self.written.push(s);
+                }
+            }
+        }
+        if let Err(e) = written {
             let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
             return Err(self.abandon(r));
         }
         Ok(())
+    }
+
+    /// (SEAM-04 0.14 §3.18 "Abandoned stream segments") What to release when the PUT ends: `None` for a PUT without a
+    /// stream; otherwise the stream and the segments to reclaim. A PUT that completed, or whose publication began
+    /// (its outcome may be committed or open), reclaims nothing: metadata may reference its records. Only a PUT
+    /// abandoned before publication names its segments.
+    pub(crate) fn stream_release(
+        &self,
+        completed: bool,
+    ) -> Option<(StagingLeaseId, &[SegmentRef])> {
+        let stream = self.stream?;
+        // SEAM-05 INV-IO-23: only unreferenced staging is reclaimed
+        if completed || self.publish_began {
+            return Some((stream, &[]));
+        }
+        Some((stream, &self.written))
     }
 
     /// The lb's `StreamEnd`: the body is complete and every record is durable.
@@ -969,6 +1003,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
+        // from here metadata may reference the records (chunk staging included): the stream's segments are kept
+        self.publish_began = true;
         let published = publisher.publish(&req).await;
         match published {
             Ok(o) if o.commit_id == self.commit_id && o.generation == self.req.generation => {

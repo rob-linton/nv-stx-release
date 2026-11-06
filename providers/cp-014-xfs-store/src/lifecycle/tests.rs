@@ -388,6 +388,7 @@ fn ct_pf_52_a_verified_pool_opens_locks_and_reads_back() {
             lane: LaneClass::LargeSequential,
             media: MediaClass::Nvme,
             records: &[rec],
+            stream: None,
         };
         block_on(pool.write_records(&scope(StoreOps::WRITE), w))
             .unwrap()
