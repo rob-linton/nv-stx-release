@@ -55,13 +55,14 @@ use zeroize::Zeroizing;
 
 use super::Pipeline;
 use super::authz::Decided;
-use super::exec::{DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW};
+use super::exec::{BODY_IDLE, DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW};
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 use crate::session::ExecPeer;
 
-/// SEAM-07 §3.3's body progress deadline: the longest a PUT body may go without a byte.
-pub(super) const BODY_PROGRESS: std::time::Duration = std::time::Duration::from_secs(60);
+/// SEAM-07 §3.3's body progress deadline: the longest a PUT body may go without a byte (the exec body phase's
+/// [`BODY_IDLE`], one value for both ends of the relay).
+pub(super) const BODY_PROGRESS: std::time::Duration = BODY_IDLE;
 /// The interim response to `Expect: 100-continue` (RFC 9110 §15.2.1), sent once storage has accepted the PUT.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -549,7 +550,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 return Ok(Relayed::Response(rendered));
             }
             let framed = super::render::frame(&rendered, true, r.close);
-            let mut out = GetOut::new(body, framed, r.header.deadline);
+            let mut out = GetOut::new(body, framed);
             return match exec
                 .get(&eh, parts, target, head, first, len, &mut out)
                 .await
@@ -621,14 +622,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut out = vec![0u8; INLINE_WINDOW];
         while left > 0 {
             // SEAM-07 INV-S3-07: a stalled body is bounded (review H1): each read waits at most the body progress
-            // deadline, and never past the request's own; the PUT's stream is then cancelled as it drops
-            let wait = r
-                .header
-                .deadline
-                .remaining(std::time::Instant::now())
-                .unwrap_or_default()
-                .min(BODY_PROGRESS);
-            let chunk = tokio::time::timeout(wait, body.fill_buf())
+            // deadline, and the PUT's stream is then cancelled as it drops. D9-4e: a body that keeps progressing has no
+            // total limit (SEAM-20 §3.13), so the request's head deadline no longer cuts it
+            let chunk = tokio::time::timeout(BODY_PROGRESS, body.fill_buf())
                 .await
                 .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
                 .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;

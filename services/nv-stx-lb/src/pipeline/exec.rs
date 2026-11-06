@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::map::rpc::{Call, decode_missing, decode_status};
-use nv_stx_errors::{Deadline, ErrorCode, HopReserve, err};
+use nv_stx_errors::{Deadline, ErrorCode, HopReserve, MAX_WIRE_BUDGET, err};
 use nv_stx_rpc::exec::client::{Operation, ResolvedHead, Step};
 use nv_stx_rpc::exec::{self, method, service};
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -55,6 +55,17 @@ const OP_CLASS_READ: u32 = 1;
 const OP_CLASS_WRITE: u32 = 2;
 /// How long a send waits before trying again when the stream has no event credit left.
 const CREDIT_RETRY: Duration = Duration::from_millis(2);
+/// The body phase's progress bound (D9-4e): once storage has accepted a PUT or a GET, each step (a storage frame, an
+/// event send, a client read or write) has this long, with no total limit on a stream that keeps progressing. SEAM-20
+/// §3.13 ("S3 body streams: idle 60 s, no total limit while progressing") and SEAM-08 §3.18 (exec stream idle 60 s;
+/// large-object streams have no total-duration limit, MVP §7 L504). The head phase (slot, reservation, Dispatch, up to
+/// `Accepted`) keeps the request's deadline.
+pub(crate) const BODY_IDLE: Duration = Duration::from_secs(60);
+
+/// The next body step's bound: [`BODY_IDLE`] from now.
+fn idle() -> tokio::time::Instant {
+    tokio::time::Instant::now() + BODY_IDLE
+}
 
 /// Why a relayed operation failed: the code the client's error renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,18 +95,30 @@ pub(crate) struct GetOut<'w, W> {
     head: Option<Vec<u8>>,
     /// The newest window, not yet written.
     held: Option<Vec<u8>>,
-    /// Each write ends by then (the request's deadline).
-    until: tokio::time::Instant,
+    /// Each write (the head and a window, or the flush) has this long: a client that stops reading is cut after it,
+    /// and frees its exec session (D9-4e, #794 review MED-1); one that keeps reading has no total limit.
+    idle: Duration,
 }
 
 impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
-    /// A GET body for `out`, behind the framed `head`; every write ends within `deadline` (the request's).
-    pub(crate) fn new(out: &'w mut W, head: Vec<u8>, deadline: Deadline) -> Self {
+    /// A GET body for `out`, behind the framed `head`; each write has [`BODY_IDLE`].
+    pub(crate) fn new(out: &'w mut W, head: Vec<u8>) -> Self {
         GetOut {
             out,
             head: Some(head),
             held: None,
-            until: until(deadline),
+            idle: BODY_IDLE,
+        }
+    }
+
+    /// A `GetOut` whose writes each have `idle` (tests; the product's is [`BODY_IDLE`]).
+    #[cfg(test)]
+    fn with_idle(out: &'w mut W, head: Vec<u8>, idle: Duration) -> Self {
+        GetOut {
+            out,
+            head: Some(head),
+            held: None,
+            idle,
         }
     }
 
@@ -115,10 +138,10 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
 
     /// The head, if not yet written, then `bytes`.
     async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        let until = self.until;
+        let idle = self.idle;
         let out = &mut *self.out;
         let head = self.head.take();
-        tokio::time::timeout_at(until, async move {
+        tokio::time::timeout(idle, async move {
             if let Some(h) = head {
                 out.write_all(&h).await?;
             }
@@ -132,18 +155,26 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     async fn finish(&mut self) -> std::io::Result<()> {
         let last = self.held.take().unwrap_or_default();
         self.write(&last).await?;
-        tokio::time::timeout_at(self.until, self.out.flush())
+        tokio::time::timeout(self.idle, self.out.flush())
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
     }
 }
 
-/// The client stopped taking the body: the connection is gone or stalled past the deadline.
-fn client_gone(_: std::io::Error) -> ExecFail {
-    fail(
-        err::ERR_TRANSPORT_LOST,
-        "the client stopped taking the GET's body",
-    )
+/// The client stopped taking the body: a stall past [`BODY_IDLE`] (#794 review LOW-1: logged as the deadline it is),
+/// or the connection gone.
+fn client_gone(e: std::io::Error) -> ExecFail {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        fail(
+            err::ERR_DEADLINE_EXCEEDED,
+            "the client took no GET body bytes within the idle bound",
+        )
+    } else {
+        fail(
+            err::ERR_TRANSPORT_LOST,
+            "the client's connection ended during the GET's body",
+        )
+    }
 }
 
 /// The parts of a `Dispatch` the pipeline builds (the kernel's context claim and capability among them).
@@ -310,18 +341,29 @@ impl ExecClient {
             })
     }
 
-    /// The EXEC envelope of `body`, checked by the receiver's own structural rules before anything is sent.
+    /// The EXEC envelope of `body`, checked by the receiver's own structural rules before anything is sent. `stream`:
+    /// the `Dispatch` of a body stream (a PUT or a GET), whose budget is the wire's largest instead of what is left of
+    /// the request's deadline.
     fn envelope(
         &self,
         h: &MetaHeader,
         m: u32,
         body: proto::envelope::Body,
+        stream: bool,
     ) -> Result<(Zeroizing<Vec<u8>>, Duration), ExecFail> {
         let negotiated = self.session.features();
-        // SEAM-20 INV-ERR-19: the forwarded budget is what is left of the request's deadline after this hop's reserve
-        let budget = h
-            .deadline
-            .forward(Instant::now(), &HopReserve::STANDARD)
+        let now = Instant::now();
+        // SEAM-20 INV-ERR-19: the forwarded budget is what is left of the request's deadline after this hop's reserve.
+        // A body stream has no total limit while it progresses (SEAM-20 §3.13, SEAM-08 §3.18): its Dispatch forwards the
+        // largest budget a wire carries, so storage's context (staging, publication) is not cut at the request's 30 s,
+        // and both ends bound each step by the idle limit instead (BODY_IDLE here)
+        let parent = if stream {
+            Deadline::after(now, MAX_WIRE_BUDGET)
+        } else {
+            h.deadline
+        };
+        let budget = parent
+            .forward(now, &HopReserve::STANDARD)
             .map_err(|_| fail(err::ERR_DEADLINE_EXCEEDED, "no budget left to forward"))?;
         let e = proto::Envelope {
             service: service::EXEC,
@@ -371,7 +413,7 @@ impl ExecClient {
             est_cpu_us: 0,
             namespace: h.scope.namespace.clone(),
         });
-        let (envelope, wait) = self.envelope(h, method::RESERVE_CREDITS, body)?;
+        let (envelope, wait) = self.envelope(h, method::RESERVE_CREDITS, body, false)?;
         let first = tokio::time::timeout(wait, async {
             let mut s = self.session.open_unary(envelope, wait).await.map_err(|_| {
                 fail(
@@ -442,6 +484,11 @@ impl ExecClient {
         let read = matches!(target, px::target_identity::Kind::Read(_));
         // only a PUT sends after its Dispatch (its body and permit); a GET's and a unary DELETE's half closes with it
         let close = !matches!(target, px::target_identity::Kind::Put(_));
+        // a PUT or a GET carries a body; a DELETE is unary
+        let stream = matches!(
+            target,
+            px::target_identity::Kind::Put(_) | px::target_identity::Kind::Read(_)
+        );
         let storage = self.peer.storage.instance;
         let d = px::Dispatch {
             op: parts.op,
@@ -480,8 +527,12 @@ impl ExecClient {
             }),
             policy_guards: parts.policy_guards,
         };
-        let (envelope, _) =
-            self.envelope(h, method::DISPATCH, proto::envelope::Body::Dispatch(d))?;
+        let (envelope, _) = self.envelope(
+            h,
+            method::DISPATCH,
+            proto::envelope::Body::Dispatch(d),
+            stream,
+        )?;
         self.session.open(envelope, close).await.map_err(|_| {
             fail(
                 err::ERR_TRANSPORT_LOST,
@@ -554,14 +605,16 @@ impl ExecClient {
             self.dispatch(h, parts, px::target_identity::Kind::Read(target), grant)
                 .await?,
         );
+        // the head phase ends at `Accepted`; from then each frame has BODY_IDLE, with no total limit
+        let mut body = false;
         loop {
-            let frame = recv_until(&mut stream, until).await?;
+            let frame = recv_until(&mut stream, if body { idle() } else { until }).await?;
             match frame {
                 Inbound::Event { body: b, .. } => {
                     let e = event_of(&b)?;
                     match e {
                         px::stream_event::Event::Accepted(a) => match op.on_accepted(&a) {
-                            Ok(Step::HeadersMayBeSent) => {}
+                            Ok(Step::HeadersMayBeSent) => body = true,
                             Ok(Step::Cancel(..)) => {
                                 return Err(internal(
                                     "storage confirmed another head than the one resolved",
@@ -717,6 +770,7 @@ pub(crate) struct PutStream {
     op: Operation,
     /// The window sequences the lb holds (granted, not yet posted).
     grants: VecDeque<u32>,
+    /// The head phase's end (the request's deadline), for `Accepted`; the body's steps have [`BODY_IDLE`] each.
     until: tokio::time::Instant,
     scope: proto::EnvelopeScope,
     exec: Option<px::ExecutionRef>,
@@ -799,7 +853,8 @@ impl PutStream {
             .filter(|l| *l > 0 && usize::try_from(*l).is_ok_and(|l| l <= INLINE_WINDOW))
             .ok_or_else(|| internal("a window of 0 or more than INLINE_WINDOW bytes"))?;
         while self.grants.is_empty() {
-            match recv_until(&mut self.stream, self.until).await? {
+            // body phase: each grant wait has BODY_IDLE (no total limit while storage keeps granting)
+            match recv_until(&mut self.stream, idle()).await? {
                 Inbound::Event { body, .. } => {
                     let e = event_of(&body)?;
                     self.on_event(&e)?;
@@ -837,7 +892,7 @@ impl PutStream {
             window: bytes.to_vec(),
             crc32c: Crc32c.crc32c(bytes),
         }));
-        send(&self.stream, ev, false, self.until).await
+        send(&self.stream, ev, false, idle()).await
     }
 
     /// Ends the body: `StreamEnd` and the signed permit over what was posted (`md5` and `sha256` of the decoded body,
@@ -887,11 +942,13 @@ impl PutStream {
         };
         self.ended = true;
         let last = events.len().saturating_sub(1);
+        // body phase to the end: the permit's sends and each frame up to `Completed` (storage's publication) have
+        // BODY_IDLE each
         for (i, e) in events.into_iter().enumerate() {
-            send(&self.stream, e, i == last, self.until).await?;
+            send(&self.stream, e, i == last, idle()).await?;
         }
         loop {
-            match recv_until(&mut self.stream, self.until).await? {
+            match recv_until(&mut self.stream, idle()).await? {
                 Inbound::Event { body, .. } => {
                     let e = event_of(&body)?;
                     self.on_event(&e)?;
@@ -1025,7 +1082,7 @@ async fn recv_until(stream: &mut Stream, until: tokio::time::Instant) -> Result<
         .map_err(|_| {
             fail(
                 err::ERR_DEADLINE_EXCEEDED,
-                "storage did not answer within the request's deadline",
+                "storage did not answer within the request's deadline or the body's idle bound",
             )
         })?
         .map_err(|_| {
@@ -1148,10 +1205,6 @@ mod get_out_tests {
         }
     }
 
-    fn deadline() -> Deadline {
-        Deadline::after(Instant::now(), Duration::from_secs(5))
-    }
-
     /// D9-4d: a streamed GET stays one window behind storage. Nothing (not even the head) reaches the client before the
     /// first window, each window is written only when the next arrives, and the last only at `finish` (storage's
     /// accepted `Completed`). A GET that fails before `finish` has therefore never handed the client its whole body.
@@ -1160,7 +1213,7 @@ mod get_out_tests {
         crate::session::tests::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
-            let mut out = GetOut::new(&mut conn, b"HEAD\r\n\r\n".to_vec(), deadline());
+            let mut out = GetOut::new(&mut conn, b"HEAD\r\n\r\n".to_vec());
             assert!(!out.started());
             out.window(b"w0".to_vec()).await.expect("window");
             assert!(
@@ -1185,7 +1238,7 @@ mod get_out_tests {
         crate::session::tests::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
-            let mut out = GetOut::new(&mut conn, b"H|".to_vec(), deadline());
+            let mut out = GetOut::new(&mut conn, b"H|".to_vec());
             for w in [&b"aa"[..], b"bb", b"cc"] {
                 out.window(w.to_vec()).await.expect("window");
             }
@@ -1197,11 +1250,71 @@ mod get_out_tests {
         crate::session::tests::rt().block_on(async {
             let tap = Tap::default();
             let mut conn = tap.clone();
-            let mut out = GetOut::new(&mut conn, b"H|".to_vec(), deadline());
+            let mut out = GetOut::new(&mut conn, b"H|".to_vec());
             out.window(b"only".to_vec()).await.expect("window");
             assert!(!out.started());
             drop(out);
             assert!(tap.seen().is_empty());
+        });
+    }
+
+    /// D9-4e, both halves of the body's idle bound on the client side (a 300 ms stand-in for `BODY_IDLE`):
+    /// - ALLOW: a client that keeps reading, slowly, takes a body whose total time is well past the bound: the bound is
+    ///   per write, with no total limit (SEAM-20 §3.13).
+    /// - DENY: a client that stops reading is cut one bound after its buffer fills: `TimedOut`, which `client_gone`
+    ///   renders as the deadline (the relay then aborts the connection and frees the exec session).
+    #[test]
+    fn a_slow_reader_is_never_cut_but_a_stalled_one_is_cut_at_the_idle_bound() {
+        use tokio::io::AsyncReadExt as _;
+        let idle = Duration::from_millis(300);
+        let window = vec![7u8; 32];
+        crate::session::tests::rt().block_on(async {
+            // a 64-byte pipe drained every 25 ms: each write waits at most one drain
+            let (mut conn, mut client) = tokio::io::duplex(64);
+            let reader = tokio::spawn(async move {
+                let mut got = 0usize;
+                let mut buf = [0u8; 64];
+                loop {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    match client.read(&mut buf).await {
+                        Ok(0) | Err(_) => return got,
+                        Ok(n) => got += n,
+                    }
+                }
+            });
+            let started = Instant::now();
+            let mut out = GetOut::with_idle(&mut conn, b"H|".to_vec(), idle);
+            for _ in 0..40 {
+                out.window(window.clone())
+                    .await
+                    .expect("a slow reader is not cut");
+            }
+            out.finish().await.expect("finish");
+            drop(out);
+            drop(conn);
+            let total = started.elapsed();
+            assert!(
+                total > idle,
+                "the body took {total:?}, past the per-write bound"
+            );
+            assert_eq!(reader.await.expect("reader"), 2 + 40 * 32);
+        });
+        crate::session::tests::rt().block_on(async {
+            // a client that never reads: the pipe holds two windows, the third write stalls
+            let (mut conn, _client) = tokio::io::duplex(64);
+            let mut out = GetOut::with_idle(&mut conn, b"H|".to_vec(), idle);
+            let started = Instant::now();
+            let mut res = Ok(());
+            for _ in 0..8 {
+                res = out.window(window.clone()).await;
+                if res.is_err() {
+                    break;
+                }
+            }
+            let e = res.expect_err("a stalled reader is cut");
+            assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+            assert!(started.elapsed() >= idle);
+            assert_eq!(client_gone(e).code, err::ERR_DEADLINE_EXCEEDED);
         });
     }
 }
