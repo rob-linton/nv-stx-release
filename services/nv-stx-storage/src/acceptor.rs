@@ -79,8 +79,11 @@ const BED_TRUST_BUNDLE_GENERATION: u64 = 1;
 const PEER_AUDIENCE: &str = "peers";
 /// How long a blocked wait sleeps before it re-checks the stop flag and the session timer.
 const POLL_SLICE_MS: i64 = 200;
-/// A send to a peer that does not read never blocks a session thread for longer than this.
+/// One blocking send slice (`SO_SNDTIMEO`): a send to a full socket wakes this often to check its idle bound.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+/// A send blocked on a full socket fails only after this long: SEAM-08 §3.18's 60 s exec idle, the same rule as the lb's
+/// send (lane nv-stx8), so a slow but live peer under load never loses its session to a 1 s stall.
+const SEND_IDLE: Duration = Duration::from_secs(60);
 /// SEAM-08 §3.25 `rpc.max_streams_per_session` default.
 const MAX_STREAMS: u32 = 1_024;
 /// Control-event credits granted per stream (no SEAM-08 tunable names it yet; no stream carries events before D9-1).
@@ -895,13 +898,57 @@ enum Recv {
     Closed,
 }
 
+/// Sends one packet: `try_send` first; on a full socket, blocking sends in `SO_SNDTIMEO` slices ([`SEND_TIMEOUT`]) until
+/// the packet goes or `idle` has passed since the socket was found full. Returns how long it waited, with the error.
+///
+/// The session runs on this one thread, so while a send blocks nothing is read: the last packet received from the peer
+/// is never later than the send's start, and the idle clock starts there (the lb's rule, "fail only after 60 s with no
+/// packet received", never fails sooner). A SEQPACKET send is all or nothing, so a timed-out or interrupted slice sent
+/// nothing and the same packet goes again.
+fn send_packet(
+    sock: &SeqpacketSocket,
+    packet: &[u8],
+    idle: Duration,
+) -> Result<Duration, (SeqpacketError, Duration)> {
+    let start = Instant::now();
+    loop {
+        match sock.try_send(packet) {
+            Ok(true) => return Ok(Duration::ZERO),
+            Ok(false) => break,
+            // a signal interrupted the call: nothing was sent
+            Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err((e, start.elapsed())),
+        }
+    }
+    let full = Instant::now();
+    loop {
+        match sock.send(packet) {
+            Ok(()) => return Ok(full.elapsed()),
+            // a signal (a profiler's ptrace stop) interrupted a send blocked on a full socket (nv-stx6's sampled bed:
+            // 148 GETs cut after their head)
+            Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // one slice passed with no room: the peer has not read yet
+            Err(SeqpacketError::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock && full.elapsed() < idle => {}
+            Err(e) => return Err((e, full.elapsed())),
+        }
+    }
+}
+
 /// One connection's session state.
 struct Conn {
     sock: SeqpacketSocket,
     session: Session,
     started: Instant,
     buf: Zeroizing<Vec<u8>>,
+    /// Since when `recv` has found a packet already waiting on every call (the timer deferred); `None` once it found
+    /// none, and after a send that blocked (its packets queued unread, so the window starts again).
+    reading_since: std::cell::Cell<Option<Instant>>,
 }
+
+/// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
+/// hold off the drain budget).
+const TIMER_DEFER: Duration = Duration::from_secs(1);
 
 impl Conn {
     fn now(&self) -> u64 {
@@ -924,26 +971,36 @@ impl Conn {
         let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
         packet.extend_from_slice(&header.encode());
         packet.extend_from_slice(body);
-        loop {
-            match self.sock.send(&packet) {
-                Ok(()) => return true,
-                // a signal (a profiler's ptrace stop) interrupted a send blocked on a full socket; a SEQPACKET send is
-                // all or nothing, so nothing was sent and the same packet goes again (nv-stx6's sampled bed: 148 GETs
-                // cut after their head)
-                Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
+        let sent = send_packet(&self.sock, &packet, SEND_IDLE);
+        if !sent.as_ref().is_ok_and(Duration::is_zero) {
+            // the send blocked: what the peer sent meanwhile is read before the timer runs (`recv`)
+            self.reading_since.set(None);
+        }
+        match sent {
+            Ok(waited) => {
+                if waited >= SEND_TIMEOUT {
                     tracing::warn!(
                         frame = ?header.frame_type(),
                         stream = header.stream_id(),
-                        errno = ?match &e {
-                            SeqpacketError::Io(io) => io.raw_os_error(),
-                            _ => None,
-                        },
-                        error = %e,
-                        "storage: a frame send failed"
+                        waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                        "storage: a frame send waited for the peer to read"
                     );
-                    return false;
                 }
+                true
+            }
+            Err((e, waited)) => {
+                tracing::warn!(
+                    frame = ?header.frame_type(),
+                    stream = header.stream_id(),
+                    errno = ?match &e {
+                        SeqpacketError::Io(io) => io.raw_os_error(),
+                        _ => None,
+                    },
+                    waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    error = %e,
+                    "storage: a frame send failed"
+                );
+                false
             }
         }
     }
@@ -1026,15 +1083,23 @@ impl Conn {
                     Recv::Closed
                 };
             }
-            let now = self.now();
-            let timer = self.session.poll(now);
-            if self.exec(timer) {
-                return Recv::Closed;
-            }
-            match poll_in(self.sock.as_fd(), POLL_SLICE_MS) {
-                Ok(false) => continue,
-                Ok(true) => {}
-                Err(_) => return Recv::Closed,
+            // packets that queued while this thread was blocked in a send (up to SEND_IDLE) are read before the timer
+            // judges the peer silent: a PONG among them answers the outstanding PING (SEAM-08 §3.6 rule 10)
+            let waiting = matches!(poll_in(self.sock.as_fd(), 0), Ok(true));
+            let since = self.reading_since.get().unwrap_or_else(Instant::now);
+            self.reading_since.set(Some(since));
+            if !waiting || since.elapsed() >= TIMER_DEFER {
+                self.reading_since.set(None);
+                let now = self.now();
+                let timer = self.session.poll(now);
+                if self.exec(timer) {
+                    return Recv::Closed;
+                }
+                match poll_in(self.sock.as_fd(), POLL_SLICE_MS) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(_) => return Recv::Closed,
+                }
             }
             let n = match self.sock.recv(&mut self.buf) {
                 Ok(n) => n,
@@ -1157,6 +1222,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
         started: Instant::now(),
         buf: Zeroizing::new(Vec::new()),
+        reading_since: std::cell::Cell::new(None),
     };
     conn.size_buffer();
     #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
@@ -2376,5 +2442,120 @@ mod tests {
         let got = read_public_bounded(&regular);
         let _ = std::fs::remove_file(&regular);
         assert_eq!(got, Some(Ok(b"a public identity file".to_vec())));
+    }
+
+    /// A connected pair: storage's end, then the peer's.
+    fn pair(tag: &str) -> (SeqpacketSocket, SeqpacketSocket) {
+        let path = scratch_path(tag);
+        let _ = std::fs::remove_file(&path);
+        let l = SeqpacketListener::bind(&path, 0o600).expect("bind");
+        let peer = nv_stx_transport::local_ipc::seqpacket::connect(&path).expect("connect");
+        let me = l.accept().expect("accept");
+        let _ = std::fs::remove_file(&path);
+        (me, peer)
+    }
+
+    /// A pre-HELLO connection whose hello deadline passed 1 s ago, so the next timer run closes it; the peer has one
+    /// HELLO-typed packet waiting.
+    fn overdue_conn(tag: &str) -> (Conn, SeqpacketSocket) {
+        let (me, peer) = pair(tag);
+        let mut conn = Conn {
+            sock: me,
+            session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
+            started: Instant::now()
+                .checked_sub(Duration::from_secs(6))
+                .expect("clock"),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+        };
+        conn.size_buffer();
+        let h = FrameHeader::new(FrameType::Hello, 0, 0, 8, DecodeLimits::PRE_HELLO).expect("hdr");
+        let mut pkt = h.encode().to_vec();
+        pkt.extend_from_slice(&[0u8; 8]);
+        peer.send(&pkt).expect("send");
+        (conn, peer)
+    }
+
+    #[test]
+    fn preserve_a_waiting_packet_is_read_before_the_timer_runs() {
+        let stop = AtomicBool::new(false);
+        let (mut conn, _peer) = overdue_conn("defer");
+        // PRESERVE: the timer is overdue, but the packet that queued (as during a blocked send) is read first
+        assert!(matches!(conn.recv(&stop), Recv::Frame(..)));
+        // DENY: nothing waiting: the timer runs, and the overdue session closes
+        assert!(matches!(conn.recv(&stop), Recv::Closed));
+    }
+
+    #[test]
+    fn deny_deferring_the_timer_past_one_second_of_reading() {
+        let stop = AtomicBool::new(false);
+        let (mut conn, _peer) = overdue_conn("defer-bound");
+        // the session has been reading waiting packets for 2 s: the timer runs although a packet waits
+        conn.reading_since
+            .set(Instant::now().checked_sub(Duration::from_secs(2)));
+        assert!(matches!(conn.recv(&stop), Recv::Closed));
+    }
+
+    /// A connected pair whose sending end (`.0`) has a 200 ms send slice and a receive queue the test has filled, so
+    /// its next send blocks until `.1` reads.
+    fn full_pair(tag: &str) -> (SeqpacketSocket, SeqpacketSocket) {
+        let (me, peer) = pair(tag);
+        rustix::net::sockopt::set_socket_timeout(
+            &me,
+            rustix::net::sockopt::Timeout::Send,
+            Some(Duration::from_millis(200)),
+        )
+        .expect("SO_SNDTIMEO");
+        let mut sent = 0usize;
+        while me.try_send(&[0x5A; 4096]).expect("fill") {
+            sent += 1;
+            assert!(sent < 1_000_000, "the socket never filled");
+        }
+        (me, peer)
+    }
+
+    #[test]
+    fn preserve_a_send_that_waits_past_one_slice_for_a_slow_reader() {
+        let (me, peer) = full_pair("slow");
+        // the peer reads only after 1.2 s, six send slices later
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1_200));
+            let mut buf = [0u8; 8192];
+            let mut got = 0usize;
+            while let Ok(n) = peer.recv(&mut buf) {
+                if n == 7 {
+                    return got;
+                }
+                got += 1;
+            }
+            usize::MAX
+        });
+        let start = Instant::now();
+        let waited = send_packet(&me, b"the end", Duration::from_secs(10)).expect("sent");
+        // PRESERVE: the packet went once the peer read, after more than one slice (the old rule failed at the first)
+        assert!(waited >= Duration::from_millis(1_000), "waited {waited:?}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        drop(me);
+        assert_ne!(
+            reader.join().expect("reader"),
+            usize::MAX,
+            "the packet arrived"
+        );
+    }
+
+    #[test]
+    fn deny_a_send_whose_peer_never_reads_past_the_idle_bound() {
+        let (me, _peer) = full_pair("stalled");
+        let start = Instant::now();
+        let got = send_packet(&me, b"the end", Duration::from_millis(700));
+        let took = start.elapsed();
+        // DENY: no room for the whole idle bound: the send fails as the slice's timeout, not sooner, and not much later
+        let (e, waited) = got.expect_err("a peer that never reads");
+        assert!(
+            matches!(&e, SeqpacketError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "{e:?}"
+        );
+        assert!(waited >= Duration::from_millis(700), "waited {waited:?}");
+        assert!(took < Duration::from_secs(3), "took {took:?}");
     }
 }
