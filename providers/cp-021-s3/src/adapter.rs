@@ -24,7 +24,7 @@ use nv_stx_s3::sigv4::{
     AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyGrant, SigningKeyProvider, SigningRegion,
 };
 use nv_stx_types::context::EndpointBinding;
-use nv_stx_types::id::RequestId;
+use nv_stx_types::id::{RequestId, UploadId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::{ArtifactDigest, DomainError, NamespaceScope, PublicVersionSelector};
 
@@ -1112,6 +1112,83 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: Vec::new(),
                 }
             }
+            SuccessOutcome::CreateMultipartUpload {
+                bucket,
+                key,
+                upload_id,
+            } => {
+                let mut body = String::from(XML_DECL);
+                body.push_str("<InitiateMultipartUploadResult xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><Bucket>");
+                xml_text(bucket, &mut body);
+                body.push_str("</Bucket><Key>");
+                xml_text(key.as_str(), &mut body);
+                body.push_str("</Key><UploadId>");
+                // the canonical SEAM-02 text: `up_` and 26 Crockford digits, nothing to escape
+                body.push_str(&upload_id.to_text());
+                body.push_str("</UploadId></InitiateMultipartUploadResult>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
+            SuccessOutcome::UploadPart { etag } => {
+                push("ETag", etag);
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: Vec::new(),
+                }
+            }
+            SuccessOutcome::CompleteMultipartUpload {
+                bucket,
+                key,
+                etag,
+                version_id,
+            } => {
+                // the completion's own result: an ETag that is not a safe value is a storage fault, rendered 500
+                // before any byte, never an empty or altered ETag
+                let Some(etag) = header_value(etag) else {
+                    let target = ErrorTarget {
+                        head_only: false,
+                        op: Some(S3OperationId::CompleteMultipartUpload),
+                        version_selected: false,
+                    };
+                    return self.render_error(
+                        &S3Error::code(err::ERR_INTERNAL),
+                        target,
+                        request_id,
+                    );
+                };
+                if let Some(v) = version_id.filter(|v| !v.is_empty()) {
+                    push("x-amz-version-id", v);
+                }
+                let mut body = String::from(XML_DECL);
+                body.push_str("<CompleteMultipartUploadResult xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><Bucket>");
+                xml_text(bucket, &mut body);
+                body.push_str("</Bucket><Key>");
+                xml_text(key.as_str(), &mut body);
+                body.push_str("</Key><ETag>");
+                xml_text(&etag, &mut body);
+                body.push_str("</ETag></CompleteMultipartUploadResult>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
+            // §3.15: an abort answers 204 with only the request id
+            SuccessOutcome::AbortMultipartUpload => S3Response {
+                status: 204,
+                headers,
+                body: Vec::new(),
+            },
             SuccessOutcome::ListObjectsV2 { document } => {
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
@@ -1139,6 +1216,52 @@ impl S3ProtocolAdapter for Cp021Adapter {
         }
     }
 }
+
+/// The `uploadId` of an UploadPart, CompleteMultipartUpload or AbortMultipartUpload request: the query value, decoded
+/// once, in its canonical SEAM-02 text (kind 0x0005, `up_` + 26 digits; §3.15 "format owned by SEAM-02").
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` for a value that is absent, repeated or not a canonical upload ID: rendered `404
+/// NoSuchUpload` by resource (§3.22), byte for byte as an upload that does not exist in this bucket, so a malformed ID
+/// says nothing an unknown one would not.
+pub fn upload_id(req: &ParsedRequest<'_>) -> Result<UploadId, S3Error> {
+    upload_id_in_query(req.raw_query())
+}
+
+/// [`upload_id`] over the raw query.
+///
+/// # Errors
+/// As [`upload_id`].
+pub fn upload_id_in_query(raw_query: &[u8]) -> Result<UploadId, S3Error> {
+    let unknown = || S3Error::code(err::ERR_CONCEALED_NOT_FOUND);
+    let mut found: Option<Vec<u8>> = None;
+    for p in raw_query.split(|b| *b == b'&') {
+        let (name, value) = match p.iter().position(|b| *b == b'=') {
+            Some(eq) => (
+                p.get(..eq).unwrap_or_default(),
+                p.get(eq.saturating_add(1)..).unwrap_or_default(),
+            ),
+            None => (p, &b""[..]),
+        };
+        if name != b"uploadId" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(unknown());
+        }
+        found = Some(decode_once(value).map_err(|_| unknown())?);
+    }
+    let text = found.ok_or_else(unknown)?;
+    core::str::from_utf8(&text)
+        .ok()
+        .and_then(|t| t.parse::<UploadId>().ok())
+        .ok_or_else(unknown)
+}
+
+/// The XML declaration every result document starts with (as the error document, §3.22).
+const XML_DECL: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+/// The S3 document namespace.
+const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
 /// A version's headers, shared by GET (200 and 206) and HEAD: ETag, Content-Type when stored, the version ID when the
 /// bucket is versioned, Last-Modified and `Accept-Ranges: bytes`. A stored value that is not a safe header value is not

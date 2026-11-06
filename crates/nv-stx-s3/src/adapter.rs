@@ -18,7 +18,8 @@ use nv_stx_errors::map::s3::S3Resource;
 use nv_stx_errors::{ErrorCode, NvStxError};
 use nv_stx_locks::time::QualifiedNow;
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::RequestId;
+use nv_stx_types::id::{RequestId, UploadId};
+use nv_stx_types::name::ObjectKey;
 
 use crate::op::{
     Addressing, NormalizedOperation, S3OperationId, SourceAddr, TransportFacts,
@@ -145,6 +146,20 @@ impl ContentRange {
     }
 }
 
+/// A completed multipart object's ETag, quoted as S3 renders it: the lower-case hex of the MD5 over the parts' binary
+/// MD5s in part order, a `-`, and the part count (`"<32 hex>-<N>"`). The digest is computed by whoever holds the
+/// part MD5s (the storage completion); this only spells it.
+pub fn multipart_etag(md5_of_part_md5s: [u8; 16], parts: u16) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::with_capacity(42);
+    s.push('"');
+    for b in md5_of_part_md5s {
+        let _ = write!(s, "{b:02x}");
+    }
+    let _ = write!(s, "-{parts}\"");
+    s
+}
+
 /// What a served operation answers on the wire (§3.9 `OperationOutcome`, the parts a client sees), one arm per
 /// operation. Exhaustive on purpose: an added arm must be rendered by every adapter in the same change, never by a
 /// fallback.
@@ -200,6 +215,34 @@ pub enum SuccessOutcome<'a> {
         /// The object's logical length in bytes.
         content_length: u64,
     },
+    /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
+    CreateMultipartUpload {
+        /// The bucket name as the request named it.
+        bucket: &'a str,
+        /// The key, byte-exact.
+        key: &'a ObjectKey,
+        /// The upload's ID; on the wire its canonical SEAM-02 text (`up_` + 26 digits).
+        upload_id: &'a UploadId,
+    },
+    /// `UploadPart`: `200` with the part's ETag as storage stored it (already quoted).
+    UploadPart {
+        /// The stored part ETag bytes, rendered verbatim.
+        etag: &'a [u8],
+    },
+    /// `CompleteMultipartUpload`: `200` with the `CompleteMultipartUploadResult` document, sent only once the
+    /// completion's outcome is known (OD-S3-11 default: no `200` followed by an error body).
+    CompleteMultipartUpload {
+        /// The bucket name as the request named it.
+        bucket: &'a str,
+        /// The key, byte-exact.
+        key: &'a ObjectKey,
+        /// The object's ETag, already quoted: [`multipart_etag`]'s `"<md5 of the part MD5s>-<N>"`.
+        etag: &'a [u8],
+        /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
+    /// `AbortMultipartUpload`: `204` with no body.
+    AbortMultipartUpload,
     /// `ListObjectsV2`: `200` with the page's `ListBucketResult` document (§3.13). The adapter built and checked it
     /// before this call (CP-021's `list::list_document`, the step that can refuse a page), so this arm only frames it.
     ListObjectsV2 {
