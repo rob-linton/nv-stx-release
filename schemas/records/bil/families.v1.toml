@@ -1,0 +1,29 @@
+# x-nv-stx-seam: SEAM-25
+# x-nv-stx-seam-version: 1.0
+#
+# SEAM-25 §3.24 administrative-domain record families v1: the content of SEAM-03's reserved administrative range
+# 0x10-0x1F (schemas/records/md/key-layout.v1.toml `reserved`, owner SEAM-25). Key prefix `01 20 scope [tenant_id]
+# family` and component encodings are SEAM-03 §3.4's; `tuple` is the key after the family byte, in the same
+# `name:type` form as key-layout.v1.toml. Value bodies: schemas/records/bil/*.proto, schema_id 0x1900-0x19FF
+# (OD-BIL-12). Append-only. Mirrored by nv_stx_billing::family::FAMILIES_V1.
+
+ledger_interval_ms = 3600000   # LEDGER_INTERVAL_MS (§3.28): 1 h, UTC aligned, fixed per release
+
+families = [
+  { tag = 0x10, name = "MeterDefinition", scope = "system", tuple = ["meter_id:esc", "version:u32"] },
+  { tag = 0x11, name = "PricingCatalog", scope = "system", tuple = ["kind:u8", "id:id128", "version:u32"] },
+  { tag = 0x12, name = "BillingAccount", scope = "tenant", tuple = [] },
+  { tag = 0x13, name = "AccountSubRecord", scope = "tenant", tuple = ["kind:u8", "effective_from_ms:u64", "id:id128"] },
+  { tag = 0x14, name = "IntakeCursor", scope = "tenant", tuple = ["namespace_id:id128", "cursor_kind:u8", "cursor_key:esc"] },
+  { tag = 0x15, name = "UsageBatch", scope = "tenant", tuple = ["namespace_id:id128", "cursor_kind:u8", "cursor_key:esc", "to_position:u64"] },
+  { tag = 0x16, name = "IntervalUsage", scope = "tenant", tuple = ["interval_start_ms:u64", "meter_ordinal:u16", "namespace_id:id128", "bucket_id:id128", "principal_kind:u8", "principal_id:id128"] },
+  { tag = 0x17, name = "IntervalStatus", scope = "tenant", tuple = ["namespace_id:id128", "interval_start_ms:u64"] },
+  { tag = 0x18, name = "LevelCarry", scope = "tenant", tuple = ["namespace_id:id128", "bucket_id:id128", "principal_id:id128", "meter_ordinal:u16"] },
+  { tag = 0x19, name = "AttributionBoundary", scope = "tenant", tuple = ["namespace_id:id128", "bucket_id:id128", "effective_ms:u64"] },
+  { tag = 0x1A, name = "GapRecord", scope = "tenant", tuple = ["namespace_id:id128", "gap_id:id128"] },
+  { tag = 0x1B, name = "UsageCorrection", scope = "tenant", tuple = ["interval_start_ms:u64", "correction_id:id128"] },
+  { tag = 0x1C, name = "Invoice", scope = "tenant", tuple = ["invoice_id:id128"] },
+  { tag = 0x1D, name = "InvoiceInputPage", scope = "tenant", tuple = ["invoice_id:id128", "page:u32"] },
+  { tag = 0x1E, name = "BillingDocument", scope = "tenant", tuple = ["doc_kind:u8", "doc_id:id128"] },
+  { tag = 0x1F, name = "BillingSystem", scope = "system", tuple = ["kind:u8", "key:esc"] },
+]
