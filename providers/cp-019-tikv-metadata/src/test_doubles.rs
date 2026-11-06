@@ -323,6 +323,7 @@ pub struct MemPolicyStore {
     map: BTreeMap<Vec<u8>, Vec<u8>>,
     snapshots: AtomicUsize,
     down: bool,
+    trips: std::sync::Arc<AtomicUsize>,
 }
 
 impl MemPolicyStore {
@@ -342,14 +343,30 @@ impl MemPolicyStore {
     pub fn snapshots(&self) -> usize {
         self.snapshots.load(Ordering::SeqCst)
     }
+    /// Store round trips so far, as TiKV would make them: one per `get`, one per `get_many` batch (sized by
+    /// `authority::batch_lens`, as `TikvPolicySnapshot` sizes them), one per `scan`.
+    pub fn trips(&self) -> usize {
+        self.trips.load(Ordering::SeqCst)
+    }
 }
 
 /// One [`MemPolicyStore`] snapshot.
-pub struct MemSnapshot(BTreeMap<Vec<u8>, Vec<u8>>);
+pub struct MemSnapshot(BTreeMap<Vec<u8>, Vec<u8>>, std::sync::Arc<AtomicUsize>);
 
 impl PolicySnapshot for MemSnapshot {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.get(&key).cloned())
+    }
+
+    async fn get_many(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        max_value_len: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+        let batches = crate::authority::batch_lens(&keys, max_value_len).len();
+        self.1.fetch_add(batches, Ordering::SeqCst);
+        Ok(keys.iter().map(|k| self.0.get(k).cloned()).collect())
     }
 
     async fn scan(
@@ -358,6 +375,7 @@ impl PolicySnapshot for MemSnapshot {
         end: Vec<u8>,
         limit: u32,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(mem_scan(&self.0, start, end, limit))
     }
 }
@@ -388,7 +406,10 @@ impl PolicyStateStore for MemPolicyStore {
             )
             .build());
         }
-        Ok(MemSnapshot(self.map.clone()))
+        Ok(MemSnapshot(
+            self.map.clone(),
+            std::sync::Arc::clone(&self.trips),
+        ))
     }
 }
 

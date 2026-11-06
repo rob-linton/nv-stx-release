@@ -22,7 +22,7 @@
 
 use core::future::Future;
 use core::num::{NonZeroU16, NonZeroU64};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -1179,8 +1179,27 @@ where
             );
             return Err(malformed());
         };
-        let mut snap = store.snapshot().await?;
+        let mut raw = store.snapshot().await?;
+        // D37: this request's read-through cache over its one snapshot (two batch rounds instead of ~16 serial reads)
+        let mut snap = Prefetch::new(&mut raw);
         let read = async {
+            // round 1, every key known before a read: stripe 0, each guard's first record, the bucket's catalog entry
+            let mut first = vec![
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                }
+                .encode_in(&scope)?,
+            ];
+            first.extend(guard_first_keys(&scope, keys.iter().copied()));
+            first.extend(name_key.clone());
+            snap.prime(first, MIXED_VALUE_MAX).await?;
+            // round 2, the records round 1 names: credential bodies, the bucket's record, stripe and document
+            let mut second = guard_second_keys(&mut snap, &scope, keys.iter().copied()).await;
+            if let Some(k) = &name_key {
+                second.extend(bucket_second_keys(&mut snap, &scope, k.clone()).await);
+            }
+            snap.prime(second, MIXED_VALUE_MAX).await?;
             // SEAM-03 INV-MD-16 OD-MD-36: (0.25) NsPolicy stripe 0 on every call, in this snapshot and read once; it
             // fills the view's policy_generation and answers a requested NsPolicy{0}. A structural key: absent is
             // malformed state
@@ -1286,6 +1305,192 @@ async fn read_records<R: Record, P: PolicySnapshot>(
                 .transpose()
         })
         .collect()
+}
+
+/// D37: one request's read-through cache over its one snapshot, so the reads an answer will make are fetched in a few
+/// batch round trips (`prime`) instead of one serial read each. It borrows the snapshot, so it lives for that one
+/// request and never outlives the snapshot; nothing is shared across requests, so a policy or credential change is
+/// never served stale. A primed key with no record is that snapshot's absence (exactly what `get` would answer at the
+/// same timestamp); a key never primed is read from the snapshot, never taken as absent. Every record still passes
+/// `read_record`'s §3.5 checks when the answer reads it, so prefetching changes which round trip carries a value,
+/// never what is checked or answered.
+pub(crate) struct Prefetch<'s, P> {
+    snap: &'s mut P,
+    cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+impl<'s, P: PolicySnapshot> Prefetch<'s, P> {
+    pub(crate) fn new(snap: &'s mut P) -> Self {
+        Self {
+            snap,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Fetches the not yet cached `keys` (each at most once) in batch reads sized by `max_value_len`.
+    ///
+    /// # Errors
+    /// The store's failure class; a short answer is `ERR_INTERNAL` (INV-MD-19).
+    pub(crate) async fn prime(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        max_value_len: usize,
+    ) -> Result<(), MdError> {
+        // linear, never a quadratic scan: a hashed set of the keys already taken (#979 review M1)
+        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(keys.len());
+        let want: Vec<Vec<u8>> = keys
+            .into_iter()
+            .filter(|k| !self.cache.contains_key(k) && seen.insert(k.clone()))
+            .collect();
+        if want.is_empty() {
+            return Ok(());
+        }
+        let values = self.snap.get_many(want.clone(), max_value_len).await?;
+        // SEAM-03 INV-MD-19: one answer per key, never a short list read as absences
+        if values.len() != want.len() {
+            return Err(error(err::ERR_INTERNAL));
+        }
+        self.cache.extend(want.into_iter().zip(values));
+        Ok(())
+    }
+}
+
+impl<P: PolicySnapshot> PolicySnapshot for Prefetch<'_, P> {
+    async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        if let Some(v) = self.cache.get(&key) {
+            return Ok(v.clone());
+        }
+        self.snap.get(key).await
+    }
+
+    async fn get_many(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        max_value_len: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+        // a primed key answers from the cache; the rest (a manifest's part pages and directory rows, never primed) go
+        // to the snapshot in one get_many and are NOT cached: one copy of each value, linear work (#979 review M1)
+        let mut out: Vec<Option<Option<Vec<u8>>>> =
+            keys.iter().map(|k| self.cache.get(k).cloned()).collect();
+        let missing: Vec<Vec<u8>> = keys
+            .iter()
+            .zip(&out)
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !missing.is_empty() {
+            let got = self.snap.get_many(missing, max_value_len).await?;
+            let mut got = got.into_iter();
+            for slot in out.iter_mut().filter(|v| v.is_none()) {
+                // SEAM-03 INV-MD-19: one answer per key, never a short list read as absences
+                *slot = Some(got.next().ok_or_else(|| error(err::ERR_INTERNAL))?);
+            }
+            if got.next().is_some() {
+                return Err(error(err::ERR_INTERNAL));
+            }
+        }
+        Ok(out.into_iter().map(Option::flatten).collect())
+    }
+
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        self.snap.scan(start, end, limit).await
+    }
+}
+
+/// The largest stored value a prefetch of mixed records may draw: the store's own bound (the batches stay small).
+pub(crate) const MIXED_VALUE_MAX: usize = nv_stx_metadata::value::MAX_VALUE_LEN;
+
+/// D37: the keys `read_guard` reads first for each of `keys` (its NsPolicy and bucket stripes, a credential's
+/// `0x45` index), known before any read. NsPolicy stripe 0 is answered from the stripe the caller read.
+pub(crate) fn guard_first_keys<'k>(
+    scope: &NamespaceScope,
+    keys: impl IntoIterator<Item = &'k PolicyGuardKey>,
+) -> Vec<Vec<u8>> {
+    let stripe = |scope_kind, stripe| PolicyStripeKey {
+        scope: scope_kind,
+        stripe,
+    };
+    keys.into_iter()
+        .filter_map(|k| match k {
+            PolicyGuardKey::NsPolicy { stripe: s } if *s != 0 => {
+                stripe(StripeScope::Namespace, *s).encode_in(scope).ok()
+            }
+            PolicyGuardKey::BucketPolicy { bucket } => stripe(StripeScope::Bucket(*bucket), 0)
+                .encode_in(scope)
+                .ok(),
+            PolicyGuardKey::Credential { credential } => S3CredentialByIdKey {
+                credential: *credential,
+            }
+            .encode_in(scope)
+            .ok(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// D37: the keys `read_guard` reads second (a credential's `0x08` body, named by its primed `0x45` index), from the
+/// cache. A key that cannot be derived is left out: the guard read then reads and refuses exactly as it would.
+pub(crate) async fn guard_second_keys<'k, P: PolicySnapshot>(
+    snap: &mut Prefetch<'_, P>,
+    scope: &NamespaceScope,
+    keys: impl IntoIterator<Item = &'k PolicyGuardKey>,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for k in keys {
+        if let PolicyGuardKey::Credential { credential } = k {
+            let Ok(index) = (S3CredentialByIdKey {
+                credential: *credential,
+            })
+            .encode_in(scope) else {
+                continue;
+            };
+            if let Ok(Some(i)) = read_record::<S3CredentialById, _>(snap, index).await
+                && let Ok(key) = (S3CredentialKey {
+                    access_key_id: i.access_key_id,
+                })
+                .encode_in(scope)
+            {
+                out.push(key);
+            }
+        }
+    }
+    out
+}
+
+/// D37: the keys `read_bucket` reads after the catalog entry at `name_key` (the bucket's record, policy stripe 0 and
+/// policy document), from the cache. Nothing when the entry is absent or does not name a bucket: `read_bucket` then
+/// answers or refuses exactly as it would.
+async fn bucket_second_keys<P: PolicySnapshot>(
+    snap: &mut Prefetch<'_, P>,
+    scope: &NamespaceScope,
+    name_key: Vec<u8>,
+) -> Vec<Vec<u8>> {
+    let Ok(Some(catalog)) = read_record::<BucketNameEntry, _>(snap, name_key).await else {
+        return Vec::new();
+    };
+    let Some(bucket) = <[u8; 16]>::try_from(catalog.bucket_id.as_slice())
+        .ok()
+        .and_then(|id| BucketId::from_bytes(id).ok())
+    else {
+        return Vec::new();
+    };
+    [
+        BucketRecordKey { bucket }.encode_in(scope),
+        PolicyStripeKey {
+            scope: StripeScope::Bucket(bucket),
+            stripe: 0,
+        }
+        .encode_in(scope),
+        BucketPolicyDocumentKey { bucket }.encode_in(scope),
+    ]
+    .into_iter()
+    .filter_map(Result::ok)
+    .collect()
 }
 
 fn present(found: Option<NonZeroU64>) -> GuardRead {
