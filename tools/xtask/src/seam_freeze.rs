@@ -200,17 +200,53 @@ pub fn split_header(text: &str, exists: &dyn Fn(&str) -> bool) -> Option<(String
     ))
 }
 
-/// One seam document frozen: the §12 prefixes and the header split. Returns the new text and the batch IDs.
+/// The header Version row's text after its number (seam-derived.toml derives only the number, which seam-stamp
+/// then moves to 1.0).
+pub const VERSION_NOTE: &str = "(frozen at M0, 6 November 2026, D20 batch)";
+/// The header Status row of a frozen seam (XO, 6 November 2026: neither row may say draft or "needs M0 review").
+pub const STATUS_ROW: &str = "| Status | Frozen at 1.0 (M0, 6 November 2026, D20 batch): [ARCH] items are architecture \
+decisions; [PROPOSED] items are the frozen contract; a decision not yet taken carries its Interim default (§12) |";
+
+/// The header Version row with [`VERSION_NOTE`] after its number, or `None` for any other line (the Changelog's
+/// `| Version | Date | Change |` header included).
+fn frozen_version_row(body: &str) -> Option<String> {
+    let rest = body.strip_prefix("| Version | ")?;
+    let num = rest.split_whitespace().next()?;
+    let ok = num.split_once('.').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+    });
+    ok.then(|| format!("| Version | {num} {VERSION_NOTE} |"))
+}
+
+/// One seam document frozen: the header Version and Status rows, the §12 prefixes and the header split. Returns the
+/// new text and the batch IDs.
 pub fn freeze_doc(text: &str, exists: &dyn Fn(&str) -> bool) -> (String, BTreeSet<String>) {
     let ids = batch_ids(&SeamDoc::parse(text));
     let od = Regex::new(r"^\| (OD-[A-Z0-9]+-\d{2,}) \|").ok();
     let header = split_header(text, exists);
     let (mut out, mut in12) = (String::with_capacity(text.len() + 4096), false);
+    // the header table is everything before the first `## ` section
+    let mut in_header = true;
     for line in text.split_inclusive('\n') {
         let body = line.trim_end_matches('\n');
         let nl = &line[body.len()..];
         if body.starts_with("## ") {
             in12 = body.starts_with("## 12 ");
+            in_header = false;
+        }
+        if in_header {
+            let row = frozen_version_row(body).or_else(|| {
+                body.starts_with("| Status |")
+                    .then(|| STATUS_ROW.to_owned())
+            });
+            if let Some(row) = row {
+                out.push_str(&row);
+                out.push_str(nl);
+                continue;
+            }
         }
         if let (Some((first, second)), true) = (&header, body.starts_with(SCHEMAS_ROW)) {
             out.push_str(first);
@@ -289,7 +325,8 @@ pub fn fragment(n: usize) -> String {
          `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The {n} \
          open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form \
          \"Interim (M0 freeze, 6 November 2026): …\"; the default text is unchanged). Header: schema paths not yet \
-         created move to the \"Planned schemas\" row. No section, ID, code or default changed |\n"
+         created move to the \"Planned schemas\" row; the Version and Status rows say frozen, no longer draft. No \
+         section, ID, code or default changed |\n"
     )
 }
 
@@ -419,6 +456,33 @@ both with `owner_seam = X` |\n";
         assert_eq!(freeze_doc(&out, &exists).0, out);
     }
 
+    /// The header says frozen, never draft (XO, 6 November 2026); the Changelog's own `| Version |` header and a
+    /// `| Status |` row after the header are left alone (seam-derived.toml derives only the number).
+    #[test]
+    fn the_version_and_status_rows_say_frozen() {
+        let doc = DOC.replace(
+            "| Version | 0.3 (draft for the M0 freeze) |\n",
+            "| Version | 0.3 (draft for the M0 freeze) |\n\
+| Status | Draft: [ARCH] items are architecture decisions; [PROPOSED] items need M0 review |\n",
+        ) + "\n## Changelog\n\n| Version | Date | Change |\n|---|---|---|\n| Status | kept |\n";
+        let (out, _) = freeze_doc(&doc, &exists);
+        assert!(
+            out.contains("| Version | 0.3 (frozen at M0, 6 November 2026, D20 batch) |\n"),
+            "{out}"
+        );
+        assert!(out.contains(&format!("{STATUS_ROW}\n")), "{out}");
+        assert!(
+            out.contains("| Version | Date | Change |\n") && out.contains("| Status | kept |\n")
+        );
+        let header = out.split("\n## ").next().unwrap_or_default();
+        assert!(
+            !header.contains("draft")
+                && !header.contains("Draft")
+                && !header.contains("need M0 review")
+        );
+        assert_eq!(freeze_doc(&out, &exists).0, out);
+    }
+
     #[test]
     fn splits_the_header_into_existing_and_planned_with_the_renames() {
         let (out, _) = freeze_doc(DOC, &exists);
@@ -442,9 +506,10 @@ both with `owner_seam = X` |\n";
         let broken = out
             .replace("`schemas/a.v1.toml` (here)", "`schemas/zz.v1.toml` (here)")
             .replace(
-                "| Version | 0.3 (draft for the M0 freeze) |",
+                "| Version | 0.3 (frozen at M0, 6 November 2026, D20 batch) |",
                 "| Version | 1.0 |",
             );
+        assert!(broken.contains("| Version | 1.0 |"));
         let tmp = std::env::temp_dir().join(format!("seam-freeze-{}", std::process::id()));
         std::fs::create_dir_all(tmp.join("schemas/telemetry")).unwrap();
         std::fs::write(tmp.join("schemas/telemetry/audit-kinds.v1.toml"), "").unwrap();
