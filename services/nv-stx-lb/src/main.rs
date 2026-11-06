@@ -65,6 +65,35 @@ const SESSION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// restarts it and READY is earned again, never READY and failing indefinitely. Every attempt is cut at this deadline.
 #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
 const SESSION_REESTABLISH_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// The storage sessions that carry META only, beside an exec pool of more than one session. Storage answers META on a
+/// session's own thread, so on a session shared with exec work a lookup waited behind that work (b1, c32 1 MiB PUT:
+/// `ReadPolicyState` 26 ms p50 / 109 ms p90 at the lb against a 5.7 ms serve, authorization 92 / 180 ms; with these,
+/// 6.3 / 8.6 ms and 13 / 16 ms). Four keep the 32-session pool and these under storage's 40 sessions, with room left
+/// for a re-established one.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const META_SESSIONS: u32 = 4;
+// SEAM-08 INV-RPC-16: storage holds at most 40 sessions (nv-stx-storage `acceptor::MAX_SESSIONS`); the full pool and
+// these leave one free for a re-established session whose lost one has not yet released its slot
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const _: () = assert!(config::MAX_EXEC_SESSIONS + META_SESSIONS < 40);
+
+/// How many META-only sessions the lb holds beside `exec` exec sessions: none beside a single session, which then
+/// carries META too.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+fn meta_sessions(exec: u32) -> u32 {
+    if exec > 1 { META_SESSIONS } else { 0 }
+}
+
+/// Where re-established session `i` goes: its place in the exec pool (the first `n_exec` sessions), and its place in
+/// the META client (the sessions after them when `meta_only`, else the same place as in the pool).
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<usize>) {
+    if meta_only {
+        ((i < n_exec).then_some(i), i.checked_sub(n_exec))
+    } else {
+        (Some(i), Some(i))
+    }
+}
 
 // The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
 // services exit through nv-stx-runtime, which has no exit API yet).
@@ -223,6 +252,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         // D9-4c PILOT: the exec path's further sessions, each its own HELLO and keys, all before READY
         #[cfg(feature = "provider-cp-021")]
         let mut more = Vec::new();
+        // the META-only sessions (`META_SESSIONS`), also before READY
+        #[cfg(feature = "provider-cp-021")]
+        let mut meta_only = Vec::new();
         let ready = loop {
             let established = tokio::select! {
                 r = session::establish(&id, &inputs, &start.session) => r,
@@ -259,6 +291,16 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     }
                 }
             }
+            #[cfg(feature = "provider-cp-021")]
+            for _ in 0..meta_sessions(cfg.exec_sessions) {
+                match session::establish(&id, &inputs, &start.session).await {
+                    Ok(r) => meta_only.push(r),
+                    Err(e) => {
+                        e.log("start (META sessions)");
+                        return e.exit_code();
+                    }
+                }
+            }
             if serve::address_present(listener.addr).is_ok() {
                 break ready;
             }
@@ -268,6 +310,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             drop(ready);
             #[cfg(feature = "provider-cp-021")]
             more.clear();
+            #[cfg(feature = "provider-cp-021")]
+            meta_only.clear();
             match serve::bind_when_present(
                 listener.addr,
                 serve::address_present,
@@ -348,7 +392,20 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 return EXIT_SOFTWARE;
             };
             tracing::info!(sessions = pool.len(), "exec pool serving");
-            // META calls are spread over every session in turn: storage answers them one at a time per session
+            // META calls are spread over the META-only sessions in turn (over every session when there are none):
+            // storage answers them one at a time per session
+            let n_exec = pool.len();
+            let shared = meta_only.is_empty();
+            if !shared {
+                metas = Vec::with_capacity(meta_only.len());
+                for r in meta_only {
+                    // a META-only session's exec keys are never used
+                    let (c, _exec, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                    metas.push(c);
+                    tasks.push(tokio::spawn(t));
+                }
+            }
+            tracing::info!(sessions = metas.len(), shared, "META sessions serving");
             let Some(meta_client) = meta::MetaClient::over(metas) else {
                 return EXIT_SOFTWARE;
             };
@@ -391,9 +448,14 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     };
                     lost.log("ready");
                     // #830 review MED-2: the lost place is passed over until it is replaced, so the gap's requests go
-                    // to the live sessions
-                    pool_places.mark_lost(i);
-                    meta_places.mark_lost(i);
+                    // to the live sessions (a META-only session has a META place only, an exec one an exec place only)
+                    let (exec_at, meta_at) = places(i, n_exec, !shared);
+                    if let Some(x) = exec_at {
+                        pool_places.mark_lost(x);
+                    }
+                    if let Some(m) = meta_at {
+                        meta_places.mark_lost(m);
+                    }
                     tracing::warn!(
                         session = i,
                         "storage session lost after READY: lb.s3 keeps serving and the session is re-established"
@@ -430,8 +492,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         }
                     };
                     let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
-                    pool_places.replace(i, pipeline::exec::ExecClient::new(c.clone(), e));
-                    meta_places.replace(i, c);
+                    if let Some(x) = exec_at {
+                        pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
+                    }
+                    if let Some(m) = meta_at {
+                        meta_places.replace(m, c);
+                    }
                     if let Some(slot) = tasks.get_mut(i) {
                         *slot = tokio::spawn(t);
                     }
@@ -616,6 +682,38 @@ fn front_end_inputs(
         config_generation,
         cluster,
     })
+}
+
+/// The META-only sessions: how many beside a pool, and where a re-established session goes.
+#[cfg(all(test, feature = "bed-file-identity", feature = "provider-cp-021"))]
+mod meta_sessions {
+    use super::{META_SESSIONS, config::MAX_EXEC_SESSIONS, meta_sessions, places};
+
+    #[test]
+    fn a_pool_gets_meta_only_sessions_and_a_lone_session_shares() {
+        assert_eq!(meta_sessions(1), 0, "a single session carries META too");
+        assert_eq!(meta_sessions(2), META_SESSIONS);
+        assert_eq!(meta_sessions(MAX_EXEC_SESSIONS), META_SESSIONS);
+    }
+
+    #[test]
+    fn a_re_established_session_goes_back_to_its_own_place() {
+        // 32 exec sessions, then 4 META-only ones
+        assert_eq!(
+            places(0, 32, true),
+            (Some(0), None),
+            "an exec session is never a META one"
+        );
+        assert_eq!(places(31, 32, true), (Some(31), None));
+        assert_eq!(
+            places(32, 32, true),
+            (None, Some(0)),
+            "a META-only session is never an exec one"
+        );
+        assert_eq!(places(35, 32, true), (None, Some(3)));
+        // shared: a single session is both
+        assert_eq!(places(0, 1, false), (Some(0), Some(0)));
+    }
 }
 
 /// CT-FFI-11 (SEAM-10 §10, unit half, generic host): with or without CP-015 built in, this process maps no shim or
