@@ -151,6 +151,8 @@ def build(d, opts):
     write(os.path.join(cr, "proc", "cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 nr_cpus=8 quiet\n")
     write(os.path.join(cr, "etc", "default", "grub"), 'GRUB_CMDLINE_LINUX="nr_cpus=8"\n')
     write(os.path.join(cr, "boot", "grub", "grub.cfg"), "linux /vmlinuz nr_cpus=8\n")
+    # root 0600 on the card: a plain read is refused, only the stub sudo below reads it
+    os.chmod(os.path.join(cr, "boot", "grub", "grub.cfg"), 0)
     for k in ("possible", "present", "online"):
         write(os.path.join(cr, "sys", "devices", "system", "cpu", k), "0-7\n")
     write(os.path.join(cr, "etc", "default", "bf3-cpu-limit"), "BF3_ONLINE_CPUS=8\n")
@@ -354,6 +356,14 @@ def tool(host, name, argv):
             return 0
         if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
             return tool(host, a[0], a[1:])
+        if a[:1] == ["grep"] and a[-1].endswith("/boot/grub/grub.cfg"):
+            # the root-only file is readable to sudo alone: open it for this one read, then close it again
+            os.chmod(a[-1], 0o600)
+            try:
+                bump("sudo-grubcfg")
+                return subprocess.call(["grep", *a[1:]])
+            finally:
+                os.chmod(a[-1], 0)
         return 1
     elif name == "nvme":
         print(json.dumps({"critical_warning": int(m.get("critical_warning", 0))}))

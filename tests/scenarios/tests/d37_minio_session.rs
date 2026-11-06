@@ -293,6 +293,13 @@ fn preserve_a_full_session_counts_and_tears_down() {
         assert_eq!(steps(&l, id).len(), 1, "step {id}: {l}");
     }
     assert_eq!(steps(&l, "reentry")[0]["decision"], "none-pending");
+    // grub.cfg is root-only in the stub as on the card (0600 root): the 8-core check read it through sudo
+    let grubcfg_reads =
+        std::fs::read_to_string(b.p("stub/shared/sudo-grubcfg")).unwrap_or_default();
+    assert!(
+        grubcfg_reads.trim().parse::<u32>().unwrap_or(0) >= 1,
+        "grub.cfg was never read through sudo"
+    );
     // the boot log's benign XFS mount lines and an nvme0 (boot SSD) line are not pool events
     assert_eq!(steps(&l, "pre.pool")[0]["decision"], "clean", "{l}");
     assert_eq!(steps(&l, "pre.kingston")[0]["decision"], "watched");
