@@ -346,9 +346,12 @@ fn a_missing_pool_root_is_not_created_at_start() {
         status.ends_with("data=not_ready (pools_not_open)"),
         "{status}"
     );
-    // pilot shortcut 7b.3 (1): the node mode is the never-entered constant, reported with no supervisor channel
+    // pilot shortcut 7b.3 (1): the node mode is the never-entered constant, reported with no supervisor channel; the
+    // time evaluator (WP-D0-13 5/5a, reporting mode) admits no source on it, so it reports Unqualified
     assert!(
-        status.contains("; mode=production epoch=1; data="),
+        status.contains(
+            "; mode=production epoch=1; time=unqualified test_clock=false time_policy=none; data="
+        ),
         "{status}"
     );
     assert!(
