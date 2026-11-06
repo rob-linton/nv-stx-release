@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use nv_stx_cp_021_s3::adapter::Cp021Adapter;
-use nv_stx_errors::{NvStxError, err, s3 as s3_codes};
+use nv_stx_errors::{NvStxError, auz, err, s3 as s3_codes};
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential};
+use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential, MembershipFact};
 use nv_stx_s3::adapter::{ConnectionContext, ParsedRequest, S3Error, S3ProtocolAdapter as _};
 use nv_stx_s3::op::VerifiedRequestEvidence;
 use nv_stx_s3::sigv4::{
@@ -16,7 +16,9 @@ use nv_stx_s3::sigv4::{
     SigningKeyGrant, SigningKeyProvider, SigningRegion,
 };
 
-use crate::signing::{CredentialFetch, CredentialLookup, LbSigningKeyProvider};
+use crate::signing::{
+    CredentialFetch, CredentialLookup, FactGrant, LbSigningKeyProvider, PrincipalFacts,
+};
 
 /// An authenticated request: CP-021's evidence and the restriction of the very grant `verify` accepted (the first
 /// fetch, or the refetch after a mismatch). The restriction is carried from the verified grant to the decision and is
@@ -41,6 +43,8 @@ pub(crate) struct GrantFacts {
     pub(crate) principal: nv_stx_types::id::PrincipalId,
     /// `CredentialAnswer.namespace_id`.
     pub(crate) namespace_id: nv_stx_types::id::NamespaceId,
+    /// (SEAM-03 0.32) `CredentialAnswer`'s principal kind, home, membership and mirror generation (fields 7-10).
+    pub(crate) facts: PrincipalFacts,
 }
 
 /// The grant cache's synchronous lookup in the pipeline: never used. The pipeline fetches through the asynchronous
@@ -64,6 +68,8 @@ pub(crate) struct PinnedGrant<'a> {
     date: SigV4Date,
     region: &'a SigningRegion,
     grant: SigningKeyGrant,
+    /// The principal's facts from the same answer as `grant` (SEAM-03 0.32).
+    facts: PrincipalFacts,
 }
 
 impl core::fmt::Debug for PinnedGrant<'_> {
@@ -129,12 +135,13 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
         .grant_for(fetch, endpoint, akid, date, region, now)
         .await
         .map_err(|e| S3Error::new(e.0))?;
-    let pinned = |grant| PinnedGrant {
+    let pinned = |g: FactGrant| PinnedGrant {
         endpoint,
         akid,
         date,
         region,
-        grant,
+        grant: g.grant,
+        facts: g.facts,
     };
     // binding check 6 (SEAM-14 §3.8) reads the restriction of the grant that verified the signature, never another lookup
     let verified = |evidence, p: PinnedGrant<'_>| Verified {
@@ -143,12 +150,13 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
             credential: p.grant.credential,
             principal: p.grant.principal,
             namespace_id: p.grant.namespace_id,
+            facts: p.facts,
         },
         restriction: p.grant.restriction,
     };
     let first = pinned(grant);
-    match adapter.verify(req, ctx, &first, now) {
-        Ok(ev) => Ok(verified(ev, first)),
+    let v = match adapter.verify(req, ctx, &first, now) {
+        Ok(ev) => verified(ev, first),
         Err(e) if e.error().code() == s3_codes::S3_SIGNATURE_MISMATCH => {
             // SEAM-14 INV-AUZ-41: a mismatch is answered from one refetch, never from the cache, and never retried twice
             let fresh = pinned(
@@ -158,8 +166,30 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
             );
             adapter
                 .verify(req, ctx, &fresh, now)
-                .map(|ev| verified(ev, fresh))
+                .map(|ev| verified(ev, fresh))?
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    check_membership(v)
+}
+
+/// SEAM-14 §3.8 binding check 4's membership half (0.29; SEAM-03 0.32 field 9), run only after `verify` accepted the
+/// signature, so only a holder of the secret learns of the state: an `Inactive` membership is `AUZ_PRINCIPAL_INACTIVE`
+/// (`AccessDenied`). The facts are the verified grant's own (the first fetch, or the refetch after a mismatch).
+///
+/// # Errors
+/// `AUZ_PRINCIPAL_INACTIVE` for an `Inactive` membership.
+pub(crate) fn check_membership(v: Verified) -> Result<Verified, S3Error> {
+    match v.grant.facts.membership {
+        MembershipFact::Active => Ok(v),
+        MembershipFact::Inactive => {
+            // SEAM-14 INV-AUZ-41: one denial, no detail; the debug line names no key or access key ID
+            tracing::debug!(
+                "credential binding check 4: the principal's membership is not active; denied"
+            );
+            Err(S3Error::new(
+                NvStxError::builder(auz::AUZ_PRINCIPAL_INACTIVE).build(),
+            ))
+        }
     }
 }

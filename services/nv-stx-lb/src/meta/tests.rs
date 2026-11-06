@@ -271,7 +271,7 @@ fn the_async_front_fills_the_cache_and_the_sync_provider_answers_from_it() {
                 .await;
             let sync_answer = p2.signing_key(&endpoint, &akid, date, &region);
             (
-                front.map(|g| *g.k_signing),
+                front.map(|g| *g.grant.k_signing),
                 sync_answer.map(|g| *g.k_signing),
             )
         },

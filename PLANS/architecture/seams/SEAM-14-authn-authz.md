@@ -1183,8 +1183,12 @@ from the lb's own reading of the principal, and never as a default.
   at decode, never read as `Active` (the shape nv-stx gives 0.32). A principal for whom the namespace mirror holds no
   facts (no kind, home or membership state) gets the unknown key's answer, byte for byte, as the record faults do:
   SEAM-03 0.32 answers it as an unknown key, and it is never an `AUZ_PRINCIPAL_INACTIVE` that would tell a known
-  key apart. The DENY (an `Inactive` membership refused after the signature) and the PRESERVE (an `Active` one
-  accepted) are owed with 0.32.
+  key apart. The DENY (an `Inactive` membership refused after the signature, and a bad signature on an `Inactive`
+  member answered `SignatureDoesNotMatch`, never the inactive answer) and the PRESERVE (an `Active` one accepted)
+  are nv-stx-lb's `seam14_check4_an_inactive_member_is_403_after_the_signature_and_an_active_one_is_authorized`
+  (`services/nv-stx-lb/src/pipeline/tests.rs`). The lb binds the `PrincipalMirror(p)` pair at exactly field 10's
+  generation, so facts read as `Active` are never bound after the mirror moved (`AUZ_POLICY_CHANGED`; DENY and
+  PRESERVE in `seam03_032_a_moved_principal_mirror_is_policy_changed_and_the_read_generation_is_authorized`).
 
 (0.26) [PROPOSED] **K-AUTH: the kernel's S3 input** (WP-D0-16 P5-3d-3a, lane nv-stx8; the SEAM-14 owner nv-stx7's
 rulings of 5 November 2026).
@@ -1222,13 +1226,14 @@ rulings of 5 November 2026).
   faked by an lb-side fill.
 - **Check 6 is the lb's**, as "Check 6, the restriction" (0.27, above) states; the `nv_stx_auth::decision` module doc
   says so.
-- **Check 4 (membership) is owed** (the SEAM-14 owner's ruling). The lb's inputs cannot express an inactive membership
-  today. The inactive-membership DENY and its active-only PRESERVE are owed with nv-stx's SEAM-03 0.32, which carries
-  the membership's active state in the `PrincipalMirror` facts. A generation bump at G2 cannot stand in: it catches
-  only a change between the decision and G2, and cannot refuse a membership already inactive at decision time. Until
-  then the interim fails closed for every key: no `RequestContext` exists while `CredentialAnswer` lacks kind and home,
-  and `from_s3` answers `DEP_NOT_READY`. The kernel PRESERVE `preserve_a_system_home_binds_on_any_tenants_endpoint`
-  and the foreign-home DENY stay as they are.
+- **Check 4 (membership) is the lb's, from SEAM-03 0.32** (the SEAM-14 owner's ruling). `CredentialAnswer` carries the
+  principal's kind, home, membership and mirror generation (fields 7-10). nv-stx-lb keeps them beside the grant,
+  refuses an `Inactive` membership in authentication after the signature verifies (`AUZ_PRINCIPAL_INACTIVE`), feeds
+  the kind and home to the kernel's `CredentialFacts`, and binds the `PrincipalMirror(p)` pair at field 10's
+  generation; the DENY and PRESERVE are the "Membership state" tests above. A generation bump at G2 cannot stand in:
+  it catches only a change between the decision and G2, and cannot refuse a membership already inactive at decision
+  time. The kernel PRESERVE `preserve_a_system_home_binds_on_any_tenants_endpoint` and the foreign-home DENY stay as
+  they are.
 - **K1 residual (stated).** The kernel takes the evidence facts as plain values, so that they are `verify`'s output
   rests on nv-stx-lb's code. Mutant M10a (a principal that is not the evidence's) is killed. M10b (the evidence built
   from the verified grant and endpoint instead of `verify`'s output) survives as an equivalent mutant, because after a
@@ -1273,7 +1278,7 @@ sequenceDiagram
     L->>M: C2 ReadPolicyState #2: exactly the five guard keys (credential, principal mirror, tenant mirror, policy stripe, bucket policy)
     L->>L: (0.26) bucket ID or authority view changed: one retry of both reads, then AUZ_POLICY_CHANGED
     L->>L: check 3's generation half: Credential(c) generation equals the evidence's, else AUZ_POLICY_CHANGED
-    L->>L: credential binding check 6 (restriction), then kernel S3AuthorityInput::bind (§3.8 K-AUTH; check 4's DENY is owed with SEAM-03 0.32) (0.27 placement rule: checks 1 and 5 and check 3's state and expiry were answered before the signature; 0.28: check 2 is applied to the LookupCredential answer and renders as the unknown key)
+    L->>L: credential binding check 6 (restriction), then kernel S3AuthorityInput::bind (§3.8 K-AUTH; check 4's membership half was answered in authentication, after the signature, SEAM-03 0.32) (0.27 placement rule: checks 1 and 5 and check 3's state and expiry were answered before the signature; 0.28: check 2 is applied to the LookupCredential answer and renders as the unknown key)
     L->>L: evaluate -> AuthzDecision with DecisionBinding.guards
     L->>L: kernel accept_decision -> AcceptedDecision (§3.11)
     L->>L: kernel from_s3 -> AuthenticatedNamespaceAuthority, then kernel mints RequestContext
@@ -3474,7 +3479,8 @@ router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md
      reads per data request" is not met (2 reads on the happy path, up to 4).
    - nv-stx and nv-stx5 (SEAM-03, CP-019): the membership's active state in the `PrincipalMirror` facts (SEAM-03 0.32),
      which owes credential binding check 4's DENY and PRESERVE (§3.8 K-AUTH); `CredentialAnswer` `principal_kind` and
-     `principal_home` from the namespace mirror are the (0.27) request below.
+     `principal_home` from the namespace mirror are the (0.27) request below. Delivered: SEAM-03 0.32 (#719) and
+     nv-stx-lb's consumer side (§3.8 "Membership state").
    - SEAM-03 and CP-023: the `BucketPolicy` bump on a bucket owner change (§3.12).
    - nv-stx (SEAM-01, optional): a sealed evidence-to-facts constructor with a call-site rule, closing the K1 residual
      (§3.8 K-AUTH).

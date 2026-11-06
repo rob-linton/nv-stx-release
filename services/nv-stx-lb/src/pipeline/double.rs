@@ -27,7 +27,9 @@ use nv_stx_types::profile::Selection;
 use nv_stx_types::{CredentialRef, PolicyGuardKey};
 use prost::Message as _;
 
-/// The META methods (SEAM-08 §3.28).
+/// The META methods (SEAM-08 §3.28). `ResolveRead`: the relay's first call for an authorized GET (#735).
+pub(crate) const RESOLVE_READ: u32 = 1;
+/// `LookupCredential`.
 pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 /// `ReadPolicyState`.
 pub(crate) const READ_POLICY_STATE: u32 = 8;
@@ -100,6 +102,11 @@ pub(crate) struct Double {
     pub(crate) credential_generation: u64,
     /// (P5-3d-3a) The generation `LookupCredential` answers (the grant's, so the evidence's).
     pub(crate) answer_generation: u64,
+    /// (SEAM-03 0.32) The membership every credential answer carries (field 9).
+    pub(crate) membership: MembershipFact,
+    /// (SEAM-03 0.32) The generation the `PrincipalMirror(p)` guard is answered at; every credential answer's field 10
+    /// is 1, so anything else is a mirror that moved since the facts were read.
+    pub(crate) mirror_generation: u64,
     /// (P5-3d-3a) The guard keys of every `ReadPolicyState`, in order.
     pub(crate) policy_keys: Mutex<Vec<Vec<PolicyGuardKey>>>,
     /// (P5-3d-3a) Every envelope's (`ids.request_id`, `trace`), as the acceptor decoded them.
@@ -247,6 +254,8 @@ impl Double {
             tweaks: Vec::new(),
             credential_generation: 1,
             answer_generation: 1,
+            membership: MembershipFact::Active,
+            mirror_generation: 1,
             policy_keys: Mutex::new(Vec::new()),
             envelopes: Mutex::new(Vec::new()),
         }
@@ -298,6 +307,9 @@ impl Double {
         match method {
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
+            // the double holds no objects and serves no read plan: its ResolveRead answers the availability failure the
+            // relay passes through (`MetaError::policy_code`), so an authorized GET that reaches the relay is a 503
+            RESOLVE_READ => failed(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE),
             m => panic!("harness: META method {m}"),
         }
     }
@@ -382,11 +394,11 @@ impl Double {
                     )
                 }),
             not_after_ms: NOT_AFTER_MS,
-            // the principal's facts (#719): an active member, and the PrincipalMirror generation this double answers
-            // for every non-NsPolicy guard in ReadPolicyState below
+            // the principal's facts (#719): the double's membership (Active unless a test says otherwise), read at
+            // PrincipalMirror generation 1, which ReadPolicyState below answers unless `mirror_generation` moved it
             principal_kind: PrincipalKind::LocalUser,
             principal_home: PrincipalHome::System,
-            membership: MembershipFact::Active,
+            membership: self.membership,
             principal_mirror_generation: core::num::NonZeroU64::MIN,
         };
         let bytes = wire::encode_credential_answer(&a).expect("harness: a credential answer");
@@ -473,6 +485,7 @@ impl Double {
                     PolicyGuardKey::NsPolicy { .. } => generation.get(),
                     PolicyGuardKey::BucketPolicy { .. } => bucket_policy.unwrap_or(1),
                     PolicyGuardKey::Credential { .. } => self.credential_generation,
+                    PolicyGuardKey::PrincipalMirror { .. } => self.mirror_generation,
                     _ => 1,
                 };
                 (

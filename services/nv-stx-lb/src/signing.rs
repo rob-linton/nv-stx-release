@@ -58,12 +58,13 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::{ErrorCode, NvStxError, auz};
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential};
+use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential, MembershipFact};
 use nv_stx_s3::sigv4::{
     AccessKeyId, CredentialRestrictionView, EndpointBindingRef, SigV4Date, SigningKeyError,
     SigningKeyGrant, SigningKeyProvider, SigningRegion,
 };
 use nv_stx_types::id::{NamespaceId, PrincipalId};
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::{CredentialRef, NamespaceScope};
 use zeroize::Zeroizing;
 
@@ -272,6 +273,28 @@ struct Key {
     region: Box<str>,
 }
 
+/// (SEAM-03 0.32 §3.16; SEAM-14 §3.8, 0.29) The principal's facts the `CredentialAnswer` carried, from the endpoint's
+/// namespace mirror at that answer's read: kept beside the grant, which itself is unchanged (SEAM-07 §3.6.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrincipalFacts {
+    /// SEAM-02 §3.6 `PrincipalKind` (wire field 7).
+    pub(crate) kind: PrincipalKind,
+    /// SEAM-02 §3.6 `PrincipalHome` (wire field 8).
+    pub(crate) home: PrincipalHome,
+    /// SEAM-14 §3.8 check 4's input (wire field 9).
+    pub(crate) membership: MembershipFact,
+    /// The `PrincipalMirror(p)` generation the facts were read at (wire field 10), the generation the decision binds.
+    pub(crate) mirror_generation: core::num::NonZeroU64,
+}
+
+/// One grant and the facts of the same answer, as the S3 front end's fetches return them.
+pub(crate) struct FactGrant {
+    /// The SEAM-07 grant CP-021's `verify` takes.
+    pub(crate) grant: SigningKeyGrant,
+    /// The principal's facts from the same `CredentialAnswer`.
+    pub(crate) facts: PrincipalFacts,
+}
+
 struct Entry {
     k_signing: Zeroizing<[u8; 32]>,
     credential: CredentialRef,
@@ -279,11 +302,20 @@ struct Entry {
     namespace_id: NamespaceId,
     restriction: Option<CredentialRestrictionView>,
     not_after_ms: u64,
+    // (SEAM-03 0.32) The facts travel with the cached grant, so a cache hit and a shared refetch keep them
+    facts: PrincipalFacts,
     fetched_at_ns: u64,
     tick: u64,
 }
 
 impl Entry {
+    fn fact_grant(&self) -> FactGrant {
+        FactGrant {
+            grant: self.grant(),
+            facts: self.facts,
+        }
+    }
+
     fn grant(&self) -> SigningKeyGrant {
         SigningKeyGrant {
             k_signing: Zeroizing::new(*self.k_signing),
@@ -304,6 +336,7 @@ impl Entry {
             namespace_id: self.namespace_id,
             restriction: self.restriction.clone(),
             not_after_ms: self.not_after_ms,
+            facts: self.facts,
             fetched_at_ns: self.fetched_at_ns,
             tick: 0,
         }
@@ -427,7 +460,7 @@ impl Drop for FlightGuard<'_> {
 /// What one look at the flight table decided (both refetch fronts).
 enum Step {
     /// A refetch of this key finished within [`REFETCH_REUSE_NS`]: its outcome.
-    Reuse(Result<SigningKeyGrant, SigningKeyError>),
+    Reuse(Result<FactGrant, SigningKeyError>),
     /// A refetch of this key is running: wait for it.
     Wait,
     /// This caller runs the refetch (the key is now `Running`).
@@ -448,7 +481,7 @@ fn flight_step(
             if now_ns.saturating_sub(*at_ns) <= REFETCH_REUSE_NS =>
         {
             Ok(Step::Reuse(match outcome {
-                Ok(entry) => Ok(entry.grant()),
+                Ok(entry) => Ok(entry.fact_grant()),
                 Err(code) => Err(refuse(*code)),
             }))
         }
@@ -569,7 +602,7 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         self.with_cache(|c| c.entries.contains_key(&key))
     }
 
-    fn cached(&self, key: &Key, now_ns: u64) -> Option<SigningKeyGrant> {
+    fn cached(&self, key: &Key, now_ns: u64) -> Option<FactGrant> {
         let mut c = match self.cache.lock() {
             Ok(c) => c,
             Err(poisoned) => {
@@ -585,7 +618,7 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             .get(key)
             // SEAM-14 INV-AUZ-30: a revocation reaches new requests within 5 s; a stale entry is never served
             .filter(|e| now_ns.saturating_sub(e.fetched_at_ns) <= MAX_STALENESS_NS)
-            .map(Entry::grant);
+            .map(Entry::fact_grant);
         if fresh.is_some() {
             c.hits = c.hits.saturating_add(1);
             c.touch(key);
@@ -643,20 +676,20 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         date: SigV4Date,
         region: &SigningRegion,
         now: &QualifiedNow,
-    ) -> Result<SigningKeyGrant, SigningKeyError> {
+    ) -> Result<FactGrant, SigningKeyError> {
         let key = key_of(endpoint, akid, date, region);
         // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, as on the synchronous path
         let asked_at_ns = self.clock.boottime_ns();
-        if let Some(grant) = self.cached(&key, asked_at_ns) {
+        if let Some(cached) = self.cached(&key, asked_at_ns) {
             // SEAM-14 INV-AUZ-41: an expired grant is never answered from the cache (measured on the protective side)
-            if !expired(&grant, now) {
-                return Ok(grant);
+            if !expired(&cached.grant, now) {
+                return Ok(cached);
             }
             self.with_cache(|c| c.evict(&key));
         }
         let answer = f.fetch(&request_of(endpoint, &key), &endpoint.scope).await;
         self.admit(endpoint, &key, asked_at_ns, answer)
-            .map(|entry| entry.grant())
+            .map(|entry| entry.fact_grant())
             .map_err(SigningKeyError)
     }
 
@@ -744,6 +777,13 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             namespace_id: answer.namespace_id,
             restriction,
             not_after_ms: answer.not_after_ms,
+            // (SEAM-03 0.32) All four from the same answer, never defaulted (the decoder refused a missing one)
+            facts: PrincipalFacts {
+                kind: answer.principal_kind,
+                home: answer.principal_home,
+                membership: answer.membership,
+                mirror_generation: answer.principal_mirror_generation,
+            },
             fetched_at_ns: asked_at_ns,
             tick: 0,
         };
@@ -796,7 +836,7 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             match flight_step(&mut flights, &key, self.clock.boottime_ns())? {
-                Step::Reuse(outcome) => return outcome,
+                Step::Reuse(outcome) => return outcome.map(|g| g.grant),
                 Step::Lead => break,
                 Step::Wait => {
                     let left = deadline
@@ -843,7 +883,7 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         date: SigV4Date,
         region: &SigningRegion,
         budget: Duration,
-    ) -> Result<SigningKeyGrant, SigningKeyError> {
+    ) -> Result<FactGrant, SigningKeyError> {
         let key = key_of(endpoint, akid, date, region);
         let deadline = tokio::time::Instant::now().checked_add(budget);
         loop {
@@ -876,7 +916,9 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
         let result = self.admit(endpoint, &key, asked_at_ns, answer);
         self.finish_flight(key, &result);
         guard.key = None;
-        result.map(|entry| entry.grant()).map_err(SigningKeyError)
+        result
+            .map(|entry| entry.fact_grant())
+            .map_err(SigningKeyError)
     }
 }
 
@@ -922,8 +964,8 @@ impl<L: CredentialLookup, C: MonotonicClock> SigningKeyProvider for LbSigningKey
         let key = key_of(endpoint, akid, date, region);
         // SEAM-14 INV-AUZ-30: the age runs from before the C2 read, so a slow lookup cannot stretch the 5 s window
         let asked_at_ns = self.clock.boottime_ns();
-        if let Some(grant) = self.cached(&key, asked_at_ns) {
-            return Ok(grant);
+        if let Some(cached) = self.cached(&key, asked_at_ns) {
+            return Ok(cached.grant);
         }
         // the lock is released here: the C2 lookup never runs under it
         self.fetch(endpoint, &key, asked_at_ns)
@@ -1988,6 +2030,7 @@ mod tests {
             budget,
         )
         .await
+        .map(|g| g.grant)
     }
 
     /// A qualified instant whose protective side (`upper`) is `upper_ms`.
@@ -2030,6 +2073,7 @@ mod tests {
                 &SigningRegion::new(b"us-east-1").unwrap(),
                 &upper_at(upper_ms),
             ))
+            .map(|g| g.grant)
         };
         let first = ask_at(1_899_999_000_000).expect("the first read fills the cache");
         assert_eq!(first.not_after_ms, 1_900_000_000_000);
