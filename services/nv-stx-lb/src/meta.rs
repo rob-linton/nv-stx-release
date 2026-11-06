@@ -127,8 +127,8 @@ impl MetaError {
 
     /// (P5-3d-2, plan D7.6) The SEAM-20 code of a `ReadPolicyState` that failed this way. A peer's code passes through
     /// only if it is one SEAM-03 §3.16 lets `ReadPolicyState` answer with ([`POLICY_PEER_CODES`]); any other code is an
-    /// answer outside the contract: `ERR_INTERNAL`, logged. Storage's overload refusal ([`OVERLOAD_PEER_CODES`]) also
-    /// passes, on every C2 call: it is load, a retryable 503, never a 500. The rest as [`MetaError::credential_code`].
+    /// answer outside the contract: `ERR_INTERNAL`, logged. A load or availability refusal ([`OVERLOAD_PEER_CODES`])
+    /// also passes, on every C2 call: a retryable 503, never a 500. The rest as [`MetaError::credential_code`].
     pub(crate) fn policy_code(&self) -> ErrorCode {
         match self {
             MetaError::Peer { error, .. } => {
@@ -182,12 +182,19 @@ pub(crate) const POLICY_PEER_CODES: [ErrorCode; 7] = [
     err::ERR_DEADLINE_EXCEEDED,
 ];
 
-/// The code storage refuses a C2 call with when it sheds load (its session admission is full): SEAM-20's
-/// `ERR_RESERVE_EXHAUSTED`, kind `resource_exhausted`, which CP-021 renders 503 `ServiceUnavailable`
-/// (`schemas/errors/s3-mapping.v1.toml`), retryable. It is
-/// not a SEAM-03 answer about the request, so it passes on every C2 call ([`MetaError::policy_code`] and the codes that
-/// delegate to it), never as the 500 an answer outside the contract gets.
-pub(crate) const OVERLOAD_PEER_CODES: [ErrorCode; 1] = [err::ERR_RESERVE_EXHAUSTED];
+/// The load and availability codes any C2 call may be refused with, which pass on every C2 call
+/// ([`MetaError::policy_code`] and the codes that delegate to it) as a retryable 503 `ServiceUnavailable`
+/// (`schemas/errors/s3-mapping.v1.toml`), never as the 500 an answer outside the contract gets:
+/// - storage shedding load (its session admission is full): SEAM-20's `ERR_RESERVE_EXHAUSTED`, kind
+///   `resource_exhausted`;
+/// - CP-019 mapping a TiKV failure (SEAM-03 §3.16 (d), §3.7a; a `ServerIsBusy` past the client's backoff included):
+///   `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`) and `MD_AUTHORITY_UNAVAILABLE` (kind `authority_unavailable`),
+///   both `backoff` (SEAM-03 §6).
+pub(crate) const OVERLOAD_PEER_CODES: [ErrorCode; 3] = [
+    err::ERR_RESERVE_EXHAUSTED,
+    md::MD_QUORUM_UNAVAILABLE,
+    md::MD_AUTHORITY_UNAVAILABLE,
+];
 
 /// (P5-3d-2, #652 review LOW-2) A refusal of the lb's own is mapped by its cause, never to one retryable 503: a full
 /// stream table or a draining session is load (`AUZ_DEPENDENCY_UNAVAILABLE`, 503); a budget too short to forward is

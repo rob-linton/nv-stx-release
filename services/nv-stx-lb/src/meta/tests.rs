@@ -1259,8 +1259,9 @@ fn policy_code_passes_only_the_closed_set() {
 }
 
 /// b1 warp at concurrency 2 (lane nv-stx5): storage shed a `ReadPolicyState` with `ERR_RESERVE_EXHAUSTED` and the client
-/// got 500. The overload refusal passes through `policy_code` and the list path that delegates to it, so it renders a
-/// retryable 503; an answer outside the contract is still `ERR_INTERNAL`.
+/// got 500. The overload refusal, and CP-019's TiKV-unavailable codes (pilot review HIGH-1), pass through `policy_code`
+/// and the list path that delegates to it, so they render a retryable 503; an answer outside the contract is still
+/// `ERR_INTERNAL`.
 #[test]
 fn an_overload_refusal_passes_as_itself_not_internal() {
     let rps = wire::decode_read_policy_state(&md_golden("read-policy-state")).expect("golden rps");
@@ -1271,6 +1272,8 @@ fn an_overload_refusal_passes_as_itself_not_internal() {
                 s,
                 vec![
                     Answer::Code(err::ERR_RESERVE_EXHAUSTED),
+                    Answer::Code(md::MD_QUORUM_UNAVAILABLE),
+                    Answer::Code(md::MD_AUTHORITY_UNAVAILABLE),
                     Answer::Code(auz::AUZ_CREDENTIAL_UNKNOWN),
                 ],
             );
@@ -1278,18 +1281,22 @@ fn an_overload_refusal_passes_as_itself_not_internal() {
             sc
         },
         async move |m| {
-            let a = m.read_policy_state(&header(NS, 1), &rps).await.err();
-            let b = m.read_policy_state(&header(NS, 2), &rps).await.err();
-            (
-                a.as_ref().map(|e| (e.policy_code(), e.list_code())),
-                b.map(|e| e.policy_code()),
-            )
+            let mut passed = Vec::new();
+            for n in 1..=3 {
+                let e = m.read_policy_state(&header(NS, n), &rps).await.err();
+                passed.push(e.map(|e| (e.policy_code(), e.list_code())));
+            }
+            let outside = m.read_policy_state(&header(NS, 4), &rps).await.err();
+            (passed, outside.map(|e| e.policy_code()))
         },
     );
-    assert_eq!(
-        got.0,
-        Some((err::ERR_RESERVE_EXHAUSTED, err::ERR_RESERVE_EXHAUSTED))
-    );
+    for (got, want) in got.0.into_iter().zip([
+        err::ERR_RESERVE_EXHAUSTED,
+        md::MD_QUORUM_UNAVAILABLE,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    ]) {
+        assert_eq!(got, Some((want, want)), "{:?}", want.name());
+    }
     assert_eq!(got.1, Some(err::ERR_INTERNAL));
 }
 
