@@ -353,6 +353,41 @@ fn get_happy_path_and_byte_rules() {
 }
 
 #[test]
+fn a_get_completed_needs_its_audit_evidence() {
+    // §3.28 / exec.proto: `Completed.audit` is required on every Completed, a GET's ReadDone included. The b1 shape of 6
+    // November 2026: one 4096-byte window, StreamEnd(4096), then Completed(ReadDone{4096}).
+    let one_window = || {
+        let mut op = Operation::read(scope(), head(), 4096);
+        op.reserve().expect("reserve");
+        op.credit_granted(&grant()).expect("grant");
+        assert_eq!(
+            op.on_accepted(&accepted_read(&head())),
+            Ok(Step::HeadersMayBeSent)
+        );
+        op.on_window_posted(&posted(0, 4096)).expect("the window");
+        op.on_stream_end(&StreamEnd { total_len: 4096 })
+            .expect("end");
+        op
+    };
+    let read_done = outcome::Kind::ReadDone(ReadDone {
+        bytes_sent: 4096,
+        checksum_verified: false,
+    });
+    // ALLOW: with audit evidence (required: false, nothing persisted) the read is done
+    assert!(matches!(
+        one_window().on_completed(&completed(read_done.clone())),
+        Ok(Step::Done(outcome::Kind::ReadDone(_)))
+    ));
+    // DENY: the same Completed with no audit is refused, and the refusal names the field
+    let mut bare = completed(read_done);
+    bare.audit = None;
+    assert_eq!(
+        one_window().on_completed(&bare),
+        Err(OrderError::Invalid(ExecError::Missing { field: "audit" }))
+    );
+}
+
+#[test]
 fn put_order_rules() {
     // Completed before PermitSent is refused (§3.14: "PermitSent → Completed").
     let mut op = streaming_put();
