@@ -459,8 +459,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
             let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
             let total = plan.logical_length;
-            // SEAM-07 §3.11: one range resolves against the pinned version's length; unsatisfiable is 416 before any
-            // transfer
+            // Per SEAM-07 §3.11, one range resolves against the pinned version's length; unsatisfiable is 416 before
+            // any transfer
             let (first, last) = match requested {
                 None => (0, total.saturating_sub(1)),
                 Some(spec) => spec

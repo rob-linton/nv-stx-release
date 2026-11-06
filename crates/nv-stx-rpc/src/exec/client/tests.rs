@@ -350,7 +350,7 @@ fn get_happy_path_and_byte_rules() {
     op.on_window_posted(&posted(0, 3)).expect("range");
     op.on_stream_end(&StreamEnd { total_len: 3 })
         .expect("range end");
-    // SEAM-09 §3.9: a ranged GET's windows carry the object offset, from the range's first byte
+    // Per SEAM-09 §3.9, a ranged GET's windows carry the object offset, from the range's first byte
     let ranged = || {
         let mut op = Operation::read_range(scope(), head(), 4, 5);
         op.reserve().expect("reserve");
