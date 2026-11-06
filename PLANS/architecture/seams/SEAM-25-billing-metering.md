@@ -472,7 +472,7 @@ operation without a class fails CT-BIL-05) [PROPOSED]. The v1 mapping covers all
 | `requests.write` | PutObject (20), CopyObject (25), PutObjectTagging (27), DeleteObjectTagging (28), CreateMultipartUpload (30), UploadPart (31), UploadPartCopy (32), CompleteMultipartUpload (33), PutObjectRetention (42), PutObjectLegalHold (44) |
 | `requests.list` | ListBuckets (1), ListObjectsV2 (10), ListObjects (11), ListObjectVersions (12), ListParts (35), ListMultipartUploads (36) |
 | `requests.delete` | DeleteObject (23), DeleteObjects (24; one request per call, not per key), AbortMultipartUpload (34) |
-| `requests.other` | CreateBucket (2), DeleteBucket (3), HeadBucket (4), GetBucketLocation (5), GetBucketVersioning (6), PutBucketVersioning (7), PutObjectLockConfiguration (40), GetObjectLockConfiguration (41), PutBucketLifecycleConfiguration (50), GetBucketLifecycleConfiguration (51), DeleteBucketLifecycle (52), PutBucketNotificationConfiguration (53), GetBucketNotificationConfiguration (54) |
+| `requests.other` | CreateBucket (2), DeleteBucket (3), HeadBucket (4), GetBucketLocation (5), GetBucketVersioning (6), PutBucketVersioning (7), PutBucketPolicy (8), GetBucketPolicy (9), DeleteBucketPolicy (13), PutObjectLockConfiguration (40), GetObjectLockConfiguration (41), PutBucketLifecycleConfiguration (50), GetBucketLifecycleConfiguration (51), DeleteBucketLifecycle (52), PutBucketNotificationConfiguration (53), GetBucketNotificationConfiguration (54) |
 
 Success and retry rules [PROPOSED unless marked]:
 
@@ -1038,10 +1038,14 @@ pub fn canonical_result(r: &RatingResult) -> Vec<u8>;
 2. For each meter with a price component, walk segments in time order and intervals in time order inside a
    segment; sum the quantity `q_i` (usage plus corrections for that interval) across attribution keys.
 3. Included quantities: the period allowance `A` (sum of applicable `IncludedQuantity` entitlements, in base
-   units) is consumed in interval order; only the remainder is priced.
+   units) is consumed in interval order; only the remainder is priced. Only intervals whose segment's version
+   prices the meter consume the allowance; usage under a version without a price component for the meter
+   consumes neither the allowance nor tier position.
 4. Tiers: tier position is the cumulative priced quantity of the period, carried across segments; each interval
-   quantity is priced at the tier price of the version in force for that interval. `Volume` pricing uses the
-   tier of the period total under the last segment's version.
+   quantity is priced at the tier price of the version in force for that interval. `Volume` pricing takes the
+   tier index k of the period total under the last segment's version; each segment's quantity is then priced at
+   its own version's tier-k price, one line per (meter, segment, tier), and a version with fewer than k tiers
+   prices at its highest tier.
 5. For each `(meter, segment, tier)` the engine forms the exact amount
    `Σ q × price.value / (base_units_per_pricing_unit × 10^price.scale)` as an `Exact` rational and applies the
    meter's `QuantityRounding` once to the summed quantity before pricing.
@@ -2001,4 +2005,6 @@ When this seam changes, the following change together in one commit or pull requ
 | 0.1 | 1 November 2026 | D25-D29 sweep (lane nv-stx, doc owner): the §9 DEV-3 interval-override note follows D25 (`card-guard` heartbeat, throttle-signal pull-back, no run cap); the off-card glibc 2.35 build target is unchanged; version unchanged (editorial, no contract change) |
 | 0.2 | 1 November 2026 | Dependent change for SEAM-18 0.2 (OD-TEL-11, lane nv-stx3): the §3.9 `ProducerEpoch` sketch comment now calls `boot_seq` a per-producer-process counter persisted on the node (SEAM-18 §3.18), not a per-node counter. `boot_epoch` packing, gap rules and wire fields are unchanged. No ID, OD, code or crate edge changed. |
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 18 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
+| 1.0 | 7 November 2026 | Owner ruling (nv-stx3, 7 November 2026, XO-confirmed, #969): §3.16.2 steps 3 and 4 state how the allowance and Volume tiers behave across a plan-version boundary; no ID, code or wire change |
+| 1.0 | 7 November 2026 | §3.7 classifies the SEAM-07 bucket-policy operations PutBucketPolicy (8), GetBucketPolicy (9) and DeleteBucketPolicy (13) as `requests.other`, as `request-classes.v1.toml` and `nv-stx-billing::request_class` do since #963 (lane nv-stx; XO order of 7 November 2026); clarified in place at 1.0. No meter, ID or wire change |
 <!-- nv-stx:seam-changelog end -->
