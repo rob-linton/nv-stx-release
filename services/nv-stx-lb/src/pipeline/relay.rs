@@ -74,6 +74,47 @@ const VALIDATED_STREAM_SIGNATURE: u32 = 0b0100;
 /// its checksum equal to the decoded bytes' (SEAM-07 §3.11; validated, not stored: SEAM-03 OD-MD-33 (a)).
 const VALIDATED_TRAILER_CHECKSUMS: u32 = 0b1_1000;
 
+/// The posted windows an [`Md5Lane`] may hold before the relay waits for it: about 1 MiB per PUT.
+const MD5_LANE_DEPTH: usize = 16;
+
+/// A PUT body's MD5 (the ETag's input), hashed on a blocking thread of its own from the windows the relay has posted,
+/// in posting order. The relay validates and posts the next window meanwhile; MD5 is serial and was most of the
+/// relay's per-window cost (about 100 of 135 µs per 60 KiB window). Every decoded byte is in exactly one posted window,
+/// so the digest is the one a single hasher over the decoded bytes gives.
+struct Md5Lane {
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    done: tokio::task::JoinHandle<[u8; 16]>,
+}
+
+impl Md5Lane {
+    fn spawn() -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MD5_LANE_DEPTH);
+        let done = tokio::task::spawn_blocking(move || {
+            let mut md5 = Md5::new();
+            while let Some(w) = rx.blocking_recv() {
+                md5.update(&w);
+            }
+            md5.finalize().into()
+        });
+        Self { tx, done }
+    }
+
+    /// Hands over one posted window. `Err` only when the lane's thread is gone.
+    async fn push(&self, window: Vec<u8>) -> Result<(), S3Error> {
+        self.tx
+            .send(window)
+            .await
+            .map_err(|_| code(err::ERR_INTERNAL))
+    }
+
+    /// The digest of every window pushed. A relay that stops early just drops the lane: the thread ends with the
+    /// channel.
+    async fn finish(self) -> Result<[u8; 16], S3Error> {
+        drop(self.tx);
+        self.done.await.map_err(|_| code(err::ERR_INTERNAL))
+    }
+}
+
 /// One authorized request, as the relay needs it.
 pub(crate) struct Relay<'r, 'p> {
     /// The parsed request.
@@ -651,7 +692,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
             .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
         }
-        let mut md5 = Md5::new();
+        let md5 = Md5Lane::spawn();
         let mut window = Vec::with_capacity(INLINE_WINDOW);
         let mut out = vec![0u8; INLINE_WINDOW];
         while left.map_or(!validator.is_done(), |l| l > 0) {
@@ -676,12 +717,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 let slots = out.get_mut(..room).unwrap_or_default();
                 let fed = validator.feed(wire.get(used..).unwrap_or_default(), slots)?;
                 let produced = slots.get(..fed.produced).unwrap_or_default();
-                md5.update(produced);
                 window.extend_from_slice(produced);
                 used = used.saturating_add(fed.consumed);
                 if window.len() >= INLINE_WINDOW {
                     put.post(&window).await.map_err(exec_err)?;
-                    window.clear();
+                    md5.push(core::mem::replace(
+                        &mut window,
+                        Vec::with_capacity(INLINE_WINDOW),
+                    ))
+                    .await?;
                 }
                 if fed.consumed == 0 && fed.produced == 0 {
                     break;
@@ -699,6 +743,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         if !window.is_empty() {
             put.post(&window).await.map_err(exec_err)?;
+            md5.push(window).await?;
         }
         // SEAM-07 INV-S3-20: the permit states only what the validator checked
         let validated = match r.ev.payload {
@@ -717,8 +762,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             _ => VALIDATED_FRAMING_LENGTH,
         };
-        let md5: [u8; 16] =
-            <[u8; 16]>::try_from(md5.finalize().as_slice()).map_err(|_| code(err::ERR_INTERNAL))?;
+        let md5 = md5.finish().await?;
         let committed = put
             .finish(peer, md5, fin.received_digest, validated)
             .await
@@ -757,5 +801,44 @@ fn declared_len(p: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<u
             .ok_or_else(|| code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
         (_, Framing::Length(n)) => Ok(n),
         _ => Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
+    }
+}
+
+#[cfg(test)]
+mod md5_lane_tests {
+    use super::*;
+
+    /// One hasher over `bytes`, the relay's digest before the lane.
+    fn one_shot(bytes: &[u8]) -> [u8; 16] {
+        let mut h = Md5::new();
+        h.update(bytes);
+        h.finalize().into()
+    }
+
+    #[test]
+    fn the_lane_digests_the_posted_windows_as_one_hasher_over_the_body() {
+        // full windows, a short last window, more windows than the lane holds, and no window at all
+        let body: Vec<u8> = (0..(INLINE_WINDOW * (MD5_LANE_DEPTH + 3) + 4321))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        for len in [0, 1, INLINE_WINDOW, body.len()] {
+            let part = body.get(..len).unwrap_or_default();
+            let got = crate::session::tests::rt().block_on(async {
+                let lane = Md5Lane::spawn();
+                for w in part.chunks(INLINE_WINDOW) {
+                    lane.push(w.to_vec()).await.expect("push");
+                }
+                lane.finish().await.expect("finish")
+            });
+            assert_eq!(got, one_shot(part), "body of {len} bytes");
+        }
+        // RFC 1321 A.5: MD5("") (the empty body's ETag input)
+        assert_eq!(
+            one_shot(b"")
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "d41d8cd98f00b204e9800998ecf8427e"
+        );
     }
 }
