@@ -244,22 +244,33 @@ impl XfsStore {
     /// Removes `lane` from `key`'s place if it is still there (a failed sync's writers each call this; the first
     /// removes it, and a lane another writer opened since is kept).
     fn drop_lane(&self, key: &LaneKey, lane: &Arc<Mutex<Lane>>) -> Result<(), PfError> {
-        let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
-        if map.get(key).is_some_and(|l| Arc::ptr_eq(l, lane)) {
-            map.remove(key);
-        }
-        Ok(())
+        self.replace_lane(key, lane, || Ok(None))
     }
 
-    fn replace_lane(&self, key: &LaneKey, lane: Option<Lane>) -> Result<(), PfError> {
+    /// Replaces `refused` at `key` with `lane()` (or removes it for `None`) if it is still there.
+    fn replace_lane(
+        &self,
+        key: &LaneKey,
+        refused: &Arc<Mutex<Lane>>,
+        lane: impl FnOnce() -> Result<Option<Lane>, PfError>,
+    ) -> Result<(), PfError> {
         let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
-        match lane {
-            Some(l) => {
-                map.insert(key.clone(), Arc::new(Mutex::new(l)));
-            }
-            None => {
-                map.remove(key);
-            }
+        // only the lane that refused is replaced: another writer that already replaced it leaves the new lane in place
+        // (this writer retries on it), so concurrent writers on a full segment open one successor, never a chain
+        if !map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, refused)) {
+            return Ok(());
+        }
+        let evicted = match lane()? {
+            Some(l) => map.insert(key.clone(), Arc::new(Mutex::new(l))),
+            None => map.remove(key),
+        };
+        // WP-D0-13 task 6 (SEAM-04 INV-PF-14): a lane leaving the map is closed under it (map -> lane, the order
+        // `reclaim_dead_blocking` takes; the caller has dropped its lane lock), so a writer still holding its Arc cannot
+        // append to a segment the reclaim no longer sees as current and may unlink; it rolls to the map's lane instead
+        if let Some(old) = evicted
+            && let Ok(mut old) = old.lock()
+        {
+            old.close();
         }
         Ok(())
     }
@@ -358,14 +369,14 @@ impl XfsStore {
                     Err(e) if e.code() == pf::PF_NO_CAPACITY && attempt == 0 => {
                         attempt = 1;
                         drop(l);
-                        self.replace_lane(key, Some(make()?))?;
+                        self.replace_lane(key, &lane, || make().map(Some))?;
                     }
                     Err(e) => {
                         // SEAM-04 INV-PF-12: a lane that failed I/O is poisoned; drop it so the next call opens a
                         // fresh segment and never appends after the failure
                         if e.code() == pf::PF_IO || e.code() == pf::PF_FLUSH_FAILED {
                             drop(l);
-                            self.replace_lane(key, None)?;
+                            self.replace_lane(key, &lane, || Ok(None))?;
                         }
                         return Err(e);
                     }
