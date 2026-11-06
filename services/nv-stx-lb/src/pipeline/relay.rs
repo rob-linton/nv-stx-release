@@ -76,42 +76,63 @@ const VALIDATED_TRAILER_CHECKSUMS: u32 = 0b1_1000;
 
 /// The posted windows an [`Md5Lane`] may hold before the relay waits for it: about 1 MiB per PUT.
 const MD5_LANE_DEPTH: usize = 16;
+/// At most this many PUTs hash on a lane at once: a quarter of the lb runtime's blocking pool (nv-stx-runtime's
+/// default 64), so lanes never take the threads a session's socket send needs (`session::Sock::send` runs there when
+/// the socket is full). A PUT that finds none free hashes inline, as before the lane.
+const MD5_LANES: usize = 16;
+static MD5_LANE_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MD5_LANES);
 
-/// A PUT body's MD5 (the ETag's input), hashed on a blocking thread of its own from the windows the relay has posted,
-/// in posting order. The relay validates and posts the next window meanwhile; MD5 is serial and was most of the
-/// relay's per-window cost (about 100 of 135 µs per 60 KiB window). Every decoded byte is in exactly one posted window,
-/// so the digest is the one a single hasher over the decoded bytes gives.
-struct Md5Lane {
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-    done: tokio::task::JoinHandle<[u8; 16]>,
+/// A PUT body's MD5 (the ETag's input) over the windows the relay has posted, in posting order. On a lane, a blocking
+/// thread of its own hashes them while the relay validates and posts the next window; MD5 is serial and was most of
+/// the relay's per-window cost (about 100 of 135 µs per 60 KiB window). Every decoded byte is in exactly one posted
+/// window, so the digest is the one a single hasher over the decoded bytes gives.
+enum Md5Lane {
+    Lane {
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        done: tokio::task::JoinHandle<[u8; 16]>,
+    },
+    Inline(Md5),
 }
 
 impl Md5Lane {
     fn spawn() -> Self {
+        let Ok(permit) = MD5_LANE_PERMITS.try_acquire() else {
+            return Self::Inline(Md5::new());
+        };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MD5_LANE_DEPTH);
         let done = tokio::task::spawn_blocking(move || {
+            // the lane's slot is free again only when its thread is
+            let _permit = permit;
             let mut md5 = Md5::new();
             while let Some(w) = rx.blocking_recv() {
                 md5.update(&w);
             }
             md5.finalize().into()
         });
-        Self { tx, done }
+        Self::Lane { tx, done }
     }
 
     /// Hands over one posted window. `Err` only when the lane's thread is gone.
-    async fn push(&self, window: Vec<u8>) -> Result<(), S3Error> {
-        self.tx
-            .send(window)
-            .await
-            .map_err(|_| code(err::ERR_INTERNAL))
+    async fn push(&mut self, window: Vec<u8>) -> Result<(), S3Error> {
+        match self {
+            Self::Lane { tx, .. } => tx.send(window).await.map_err(|_| code(err::ERR_INTERNAL)),
+            Self::Inline(md5) => {
+                md5.update(&window);
+                Ok(())
+            }
+        }
     }
 
-    /// The digest of every window pushed. A relay that stops early just drops the lane: the thread ends with the
-    /// channel.
+    /// The digest of every window pushed. A relay that stops early drops the lane: its thread hashes what was
+    /// already queued (at most [`MD5_LANE_DEPTH`] windows), then ends with the channel.
     async fn finish(self) -> Result<[u8; 16], S3Error> {
-        drop(self.tx);
-        self.done.await.map_err(|_| code(err::ERR_INTERNAL))
+        match self {
+            Self::Lane { tx, done } => {
+                drop(tx);
+                done.await.map_err(|_| code(err::ERR_INTERNAL))
+            }
+            Self::Inline(md5) => Ok(md5.finalize().into()),
+        }
     }
 }
 
@@ -692,7 +713,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
             .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
         }
-        let md5 = Md5Lane::spawn();
+        let mut md5 = Md5Lane::spawn();
         let mut window = Vec::with_capacity(INLINE_WINDOW);
         let mut out = vec![0u8; INLINE_WINDOW];
         while left.map_or(!validator.is_done(), |l| l > 0) {
@@ -824,7 +845,7 @@ mod md5_lane_tests {
         for len in [0, 1, INLINE_WINDOW, body.len()] {
             let part = body.get(..len).unwrap_or_default();
             let got = crate::session::tests::rt().block_on(async {
-                let lane = Md5Lane::spawn();
+                let mut lane = Md5Lane::spawn();
                 for w in part.chunks(INLINE_WINDOW) {
                     lane.push(w.to_vec()).await.expect("push");
                 }
@@ -832,6 +853,29 @@ mod md5_lane_tests {
             });
             assert_eq!(got, one_shot(part), "body of {len} bytes");
         }
+        // every lane taken (the blocking pool's share is used up): the PUT hashes inline, with the same digest
+        crate::session::tests::rt().block_on(async {
+            let all = MD5_LANE_PERMITS
+                .acquire_many(u32::try_from(MD5_LANES).expect("lanes"))
+                .await
+                .expect("permits");
+            let mut lane = Md5Lane::spawn();
+            assert!(matches!(lane, Md5Lane::Inline(_)), "no lane past the cap");
+            for w in body.chunks(INLINE_WINDOW) {
+                lane.push(w.to_vec()).await.expect("push");
+            }
+            assert_eq!(lane.finish().await.expect("finish"), one_shot(&body));
+            drop(all);
+            // a lane's slot comes back once its thread has ended
+            let lane = Md5Lane::spawn();
+            assert!(matches!(lane, Md5Lane::Lane { .. }), "a lane again");
+            lane.finish().await.expect("finish");
+            let back = MD5_LANE_PERMITS
+                .acquire_many(u32::try_from(MD5_LANES).expect("lanes"))
+                .await
+                .expect("every slot back");
+            drop(back);
+        });
         // RFC 1321 A.5: MD5("") (the empty body's ETag input)
         assert_eq!(
             one_shot(b"")
