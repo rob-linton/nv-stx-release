@@ -3351,12 +3351,15 @@ warm = report('wm', PATH, disk(1000 << 20), body('200.00'))
 late = report('late', PATH, 'warp_glue: cold evict=after-prepare period_s=1 dir=x', disk(1000 << 20), body('200.00'))
 nodisk = report('nodisk', PATH, RULE, body('200.00'))
 lost = report('lost', PATH, RULE, 'warp_glue: server exe=s sha256=00 server lost', body('200.00'))
+# warp prints a run of a minute or more in Go's duration text (the bed's GET runs 120 s)
+long = report('long', PATH, RULE, disk(5000 << 20), 'Report: GET. Concurrency: 32. Ran: 1m40s',
+              ' * Average: 100.00 MiB/s, 1.56 obj/s')
 def pr(x, y):
     p = subprocess.run([sys.executable, '-I', pair, x, y], capture_output=True, text=True)
     return {{'rc': p.returncode, 'out': p.stdout.strip()}}
 c1 = os.path.join(D, 'cold', 'w.stdout'); w1 = os.path.join(D, 'warm', 'w.stdout')
 res['pair'] = {{'like': pr(a, b), 'cold_warm': pr(a, warm), 'two_rules': pr(a, late), 'nodisk': pr(a, nodisk),
-               'lost': pr(lost, b), 'glue': pr(c1, c1), 'glue_cold_warm': pr(c1, w1)}}
+               'lost': pr(lost, b), 'glue': pr(c1, c1), 'glue_cold_warm': pr(c1, w1), 'long': pr(long, long)}}
 print(json.dumps(res))
 "##
     ));
@@ -3416,6 +3419,12 @@ print(json.dumps(res))
         "{r}"
     );
     assert_eq!(p["glue"]["rc"], 0, "the glue's own cold report pairs: {r}");
+    assert_eq!(
+        p["long"]["out"],
+        "nv-stx vs MinIO (path=direct): 100.00 vs 100.00 MiB/s, ratio 1.000; cold evict=run-start period_s=1; \
+         disk read nv-stx 5000 MiB (0.50 of served), MinIO 5000 MiB (0.50 of served)",
+        "a 1m40s run is read as 100 s: {r}"
+    );
     for (k, why) in [
         ("cold_warm", "evictor start differs"),
         ("two_rules", "evictor start differs"),
