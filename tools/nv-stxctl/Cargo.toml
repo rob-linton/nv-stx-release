@@ -23,6 +23,9 @@ nv-stx-errors = { workspace = true, features = ["serde"] }
 # through nv-stx-identity and nv-stx-mgmt-api; no tokio, no openssl
 rustls = { workspace = true }
 serde_json = { workspace = true }
+# S1.7 PR-3, `plugins upload`: SHA-256 of the manifest entry (the artifact digest) and of each chunk. [library], the
+# only crypto API (SEAM-01 §3.14) and already in the graph through rustls and nv-stx-identity; no reachable pub helper
+aws-lc-rs = { workspace = true }
 
 [lints]
 workspace = true
