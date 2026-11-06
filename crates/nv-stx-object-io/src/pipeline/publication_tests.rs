@@ -86,6 +86,10 @@ pub(crate) struct Store {
     /// `Guard::NamespaceEpoch` evaluated on its own, outside `get_fenced`: a fence read of its own round trip in
     /// CP-019, which the publication paths fold into their bucket read (the D36 fold), so it stays 0 there.
     pub(crate) separate_fence_reads: usize,
+    /// Per-key reads (`get`, `get_for_update`): one store round trip each in CP-019.
+    pub(crate) single_reads: usize,
+    /// `get_many` calls: CP-019 answers each in a few TiKV batches (`batch_lens`), not one round trip per key.
+    pub(crate) batch_reads: usize,
 }
 
 /// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
@@ -227,6 +231,14 @@ impl MemTxn {
         }
     }
 
+    /// A locking read: `MD_CONFLICT` on a key another transaction holds, as CP-019 maps a pessimistic-lock conflict.
+    fn locked_read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
+        let kb = k.encode(&self.scope)?;
+        if self.store.lock().unwrap().held.contains(&kb) {
+            return Err(nv_stx_metadata::authority::conflict());
+        }
+        self.read(k)
+    }
     fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
         let kb = k.encode(&self.scope)?;
         let s = self.store.lock().unwrap();
@@ -273,17 +285,32 @@ impl GuardedTxn for MemTxn {
         1
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
+        self.store.lock().unwrap().single_reads += 1;
         self.read(k)
     }
     async fn get_for_update<R: Record>(
         &mut self,
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, NvStxError> {
-        let kb = k.encode(&self.scope)?;
-        if self.store.lock().unwrap().held.contains(&kb) {
-            return Err(nv_stx_metadata::authority::conflict());
-        }
-        self.read(k)
+        self.store.lock().unwrap().single_reads += 1;
+        self.locked_read(k)
+    }
+    async fn get_many<R: Record>(
+        &mut self,
+        ks: &[R::Key],
+        lock: bool,
+    ) -> Result<Vec<Option<Versioned<R>>>, NvStxError> {
+        // as CP-019: one call, and a held key among the locked ones conflicts the read as the per-key lock would
+        self.store.lock().unwrap().batch_reads += 1;
+        ks.iter()
+            .map(|k| {
+                if lock {
+                    self.locked_read(k)
+                } else {
+                    self.read(k)
+                }
+            })
+            .collect()
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), NvStxError> {
         self.queue(k, v, Expect::Any)

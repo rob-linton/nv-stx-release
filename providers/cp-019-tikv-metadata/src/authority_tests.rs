@@ -980,3 +980,39 @@ fn directory_value_max_holds_a_maximal_entry() {
         stored.len()
     );
 }
+
+/// A transaction's batched read (CompleteMultipartUpload's C3 part locks): the batches cover every distinct key once,
+/// in ascending byte order, each sized by `batch_lens` at the store-wide value bound, whatever the caller's order.
+/// Ascending part numbers are ascending keys, so the request order is the part order the per-key path took. (Two
+/// Completes, or a Complete and an Abort, already serialise on the upload record, which each locks before its parts.)
+#[test]
+fn get_many_batches_lock_distinct_keys_in_ascending_order() {
+    let s = scope(1, 2);
+    let upload = nv_stx_types::id::UploadId::from_bytes([7; 16]).unwrap();
+    let key = |part: u16| {
+        nv_stx_metadata::authority::MultipartPartKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            upload,
+            part,
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    let ascending: Vec<Vec<u8>> = (1..=1000).map(key).collect();
+    assert!(ascending.windows(2).all(|w| w[0] < w[1]));
+    // the caller's order reversed, with a repeat: the batches are still the ascending distinct keys
+    let mut asked: Vec<Vec<u8>> = ascending.iter().rev().cloned().collect();
+    asked.push(key(500));
+    let batches = read_batches(&asked);
+    let lens: Vec<usize> = batches.iter().map(Vec::len).collect();
+    assert_eq!(
+        lens,
+        batch_lens(&ascending, nv_stx_metadata::value::MAX_VALUE_LEN)
+    );
+    assert!(
+        lens.len() > 1,
+        "1,000 keys at the store-wide bound take several batches"
+    );
+    assert_eq!(batches.concat(), ascending);
+    assert!(read_batches(&[]).is_empty());
+}
