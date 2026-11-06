@@ -19,7 +19,7 @@ use nv_stx_types::context::{OperationCode, RequestContext};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
-    OutboxEventId, RecordId, ReservationId, TenantId, UploadId,
+    OutboxEventId, PrincipalId, RecordId, ReservationId, TenantId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -65,6 +65,8 @@ pub const FAMILY_PROCESSING_STATE: u8 = 0x81;
 /// PolicyStripe `scope_kind` values (§3.4.4 `0x05`): `0x01` namespace (`scope_id` zero), `0x02` bucket.
 pub const STRIPE_SCOPE_NAMESPACE: u8 = 0x01;
 pub const STRIPE_SCOPE_BUCKET: u8 = 0x02;
+/// `0x03`: the namespace's principal mirror (OD-MD-24 (a)), `scope_id` = the principal, stripe 0 only.
+pub const STRIPE_SCOPE_PRINCIPAL: u8 = 0x03;
 
 /// §3.7 `TxnMode`: which TiKV transaction model a builder uses.
 // SEAM-05 OD-IO-05: publication uses pessimistic locks on the head and policy-generation keys
@@ -250,7 +252,14 @@ pub enum ScopePurpose {
     GcPlanning = 8,
     MeteringReconcile = 9,
     BucketAdmin = 10,
+    /// (S1.14 task 3) CP-019's principal-and-credential create ([`MetadataScope::for_principal_admin`]).
+    PrincipalAdmin = 11,
 }
+
+/// (S1.14 task 3, pilot allocation) The nv-stx administrative operation CreatePrincipal: a principal of the context's
+/// tenant, its mirror in the context's namespace and its first S3 credential. Outside SEAM-07 §3.9's S3 ordinals
+/// (1..=54), so no S3 operation can ever carry it; the seam text is owed with the daily docs PR.
+pub const OP_CREATE_PRINCIPAL: OperationCode = OperationCode(0x0100);
 
 /// SEAM-07 §3.9 `CreateBucket`, the operation a `BucketAdmin` scope may carry for a create.
 pub const OP_CREATE_BUCKET: OperationCode = OperationCode(2);
@@ -370,6 +379,25 @@ impl MetadataScope {
         ))
     }
 
+    /// (S1.14 task 3) The `PrincipalAdmin` scope of a CreatePrincipal: every field from the kernel-minted `ctx`, as
+    /// [`MetadataScope::for_bucket_admin`] takes them. The kernel mints such a context only after the namespace
+    /// decision allowed the caller to administer the namespace (lb, owner-only).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is [`OP_CREATE_PRINCIPAL`].
+    pub fn for_principal_admin(ctx: &RequestContext) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: a PrincipalAdmin scope exists only for the CreatePrincipal operation of a kernel-minted
+        // context; any other operation's context never opens one
+        if ctx.operation() != OP_CREATE_PRINCIPAL {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::build(
+            Self::parts_of(ctx),
+            ScopePurpose::PrincipalAdmin,
+            Some(OP_CREATE_PRINCIPAL),
+        ))
+    }
+
     /// (WP-D0-13 task 6, basic CP-017) The `GcPlanning` scope of the reclamation that follows a committed overwrite or
     /// DELETE: every field from that request's kernel-minted `ctx`, exactly as [`MetadataScope::from_verified`] takes
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
@@ -405,6 +433,7 @@ impl MetadataScope {
     pub fn for_test(p: TestScopeParts) -> Self {
         let purpose = match p.bucket_admin {
             None => ScopePurpose::ObjectIo,
+            Some(OP_CREATE_PRINCIPAL) => ScopePurpose::PrincipalAdmin,
             Some(_) => ScopePurpose::BucketAdmin,
         };
         Self::build(
@@ -1584,7 +1613,60 @@ impl ReadSetKey for WriterLockKey {
     }
 }
 
-read_set_key!(NamespaceFenceKey, WriterLockKey);
+read_set_key!(NamespaceFenceKey, WriterLockKey, PrincipalMirrorKey);
+
+/// The namespace's principal mirror row (SEAM-03 OD-MD-24 (a)): PolicyStripe `0x05` with `scope_kind` `0x03`,
+/// `scope_id` = the principal, stripe 0. One row per (namespace, principal); its body is
+/// [`crate::records::principal_mirror::PrincipalMirror`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrincipalMirrorKey {
+    pub principal: PrincipalId,
+}
+
+impl ReadSetKey for PrincipalMirrorKey {
+    const FAMILY: u8 = FAMILY_POLICY_STRIPE;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 OD-MD-24: the mirror kind on the default (a); one row, at stripe 0
+        k.u8(STRIPE_SCOPE_PRINCIPAL)
+            .id(self.principal.as_bytes())?
+            .u16(0);
+        Ok(())
+    }
+}
+
+impl Record for crate::records::principal_mirror::PrincipalMirror {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_POLICY_STRIPE;
+    const SCHEMA_ID: u16 = crate::records::principal_mirror::PRINCIPAL_MIRROR_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::principal_mirror::PRINCIPAL_MIRROR_SCHEMA_VERSION;
+    type Key = PrincipalMirrorKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::principal_mirror::PRINCIPAL_MIRROR_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<PrincipalMirrorKey>, MdError> {
+        // SEAM-03 INV-MD-38: the row names the principal it is stored under (R9's rule)
+        Ok(Some(PrincipalMirrorKey {
+            principal: self.principal()?,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(
+            PrincipalMirrorKey {
+                principal: self.principal()?,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
 
 impl Record for namespace_fence::NamespaceFence {
     const DOMAIN: DomainClass = DomainClass::Namespace;

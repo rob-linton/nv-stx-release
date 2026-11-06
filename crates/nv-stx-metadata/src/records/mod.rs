@@ -18,3 +18,5 @@ pub mod namespace_fence;
 pub mod outbox;
 // The AuditBatch 0x90 body, SEAM-18's batch stored verbatim (WP-D0-11 (e) slice 2c).
 pub mod audit_batch;
+// The principal mirror, PolicyStripe 0x05 scope_kind 0x03 (OD-MD-24 (a); S1.14 task 3).
+pub mod principal_mirror;

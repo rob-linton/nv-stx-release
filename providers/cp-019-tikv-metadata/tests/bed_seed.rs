@@ -665,12 +665,26 @@ fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_
     let fence = nv_stx_metadata::authority::NamespaceFenceKey
         .encode_in(&scope)
         .unwrap();
-    let mut want: Vec<&Vec<u8>> = stripes.iter().chain([&k08, &k45, &fence]).collect();
+    // S1.14 task 3: the principal's OD-MD-24 (a) mirror row, a local user of the tenant, active, generation 1
+    let mirror = nv_stx_metadata::authority::PrincipalMirrorKey { principal: p }
+        .encode_in(&scope)
+        .unwrap();
+    let mut want: Vec<&Vec<u8>> = stripes
+        .iter()
+        .chain([&k08, &k45, &fence, &mirror])
+        .collect();
     want.sort();
     let got: Vec<&Vec<u8>> = store.keys().collect();
     assert_eq!(
         got, want,
-        "exactly the credential pair, the 16 stripes and the fence"
+        "exactly the credential pair, the 16 stripes, the fence and the mirror row"
+    );
+    let m: nv_stx_metadata::records::principal_mirror::PrincipalMirror =
+        support::decode(&mirror, &store[&mirror]);
+    assert_eq!((m.generation, m.membership_active().unwrap()), (1, true));
+    assert_eq!(
+        m.principal_home().unwrap(),
+        nv_stx_types::principal::PrincipalHome::Tenant(scope.tenant)
     );
     let f: nv_stx_metadata::records::namespace_fence::NamespaceFence =
         support::decode(&fence, &store[&fence]);
@@ -714,22 +728,32 @@ fn preserve_a_rerun_in_a_seeded_namespace_leaves_every_stripe_unchanged() {
         assert_eq!(store.get(k), Some(v), "a stripe's bytes changed");
     }
     // WP-D0-13 task 5: a namespace seeded before the fence existed also gets its missing fence
+    // (S1.14 task 3) and its principal's mirror row
     assert_eq!(
         store.len(),
-        before.len() + 3,
-        "only the credential pair and the missing fence are new"
+        before.len() + 4,
+        "only the credential pair, the missing fence and the principal's mirror row are new"
     );
     let fence = nv_stx_metadata::authority::NamespaceFenceKey
         .encode_in(&scope)
         .unwrap();
     assert!(inserts.contains(&fence));
-    // a further seed in the same namespace keeps the fence as stored: no second insert of it
+    let mirror = nv_stx_metadata::authority::PrincipalMirrorKey { principal: p }
+        .encode_in(&scope)
+        .unwrap();
+    assert!(inserts.contains(&mirror));
+    // a further seed in the same namespace keeps the fence and the principal's mirror row as stored: no second
+    // insert of either
     let rec2 = support::credential(scope, p, [0x68; 16], 'E');
     let (got, inserts) = seed_in(&mut store, &rec2, 16);
     assert_eq!(got, Ok(bed_source::NamespaceStripes::Kept));
     assert!(
         !inserts.contains(&fence),
         "the stored fence was re-inserted"
+    );
+    assert!(
+        !inserts.contains(&mirror),
+        "the stored mirror row was re-inserted"
     );
 }
 
@@ -987,12 +1011,33 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
     let mut inactive = f.clone();
     inactive["namespaces"][0]["principal_mirrors"][0]["membership"] = "inactive".into();
     inactive["namespaces"][0]["principal_mirrors"][0]["generation"] = 77.into();
+    // (S1.14 task 3) the seed also stored the principal's OD-MD-24 (a) mirror row, which the adapter reads before the
+    // fragment's stand-in: with it stored, its facts (Active, generation 1) answer, whatever the fragment says
     let ans = bed_lookup(
         &i,
         &serde_json::to_vec(&inactive).unwrap(),
         rec.1.lock().unwrap().clone(),
         &akid,
     );
+    assert_eq!(
+        (ans.membership, ans.principal_mirror_generation.get()),
+        (MembershipFact::Active, 1)
+    );
+    // and with no stored row (a principal seeded before the row existed), the fragment's stand-in answers
+    let mirror = nv_stx_metadata::authority::PrincipalMirrorKey {
+        principal: report["principal"].as_str().unwrap().parse().unwrap(),
+    }
+    .encode_in(&NamespaceScope {
+        tenant: want_tenant,
+        namespace: report["namespace"].as_str().unwrap().parse().unwrap(),
+    })
+    .unwrap();
+    let mut without = rec.1.lock().unwrap().clone();
+    assert!(
+        without.remove(&mirror).is_some(),
+        "the seed stored no mirror row"
+    );
+    let ans = bed_lookup(&i, &serde_json::to_vec(&inactive).unwrap(), without, &akid);
     assert_eq!(ans.membership, MembershipFact::Inactive);
     assert_eq!(ans.principal_mirror_generation.get(), 77);
     // a second run onto the same fragment path is refused before anything is written (the file is never replaced)

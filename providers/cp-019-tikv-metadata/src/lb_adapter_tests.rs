@@ -569,6 +569,63 @@ fn deny_the_product_path_holds_no_facts_so_every_key_is_unknown() {
     assert_eq!(format!("{absent:?}"), format!("{unknown:?}"));
 }
 
+/// (S1.14 task 3) A store holding principal `0x50`'s OD-MD-24 (a) mirror row in namespace A at `generation`.
+fn store_with_mirror(generation: u64, active: bool) -> MemPolicyStore {
+    use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
+    let mut m = store();
+    let k = PrincipalMirrorKey { principal: p50() }
+        .encode_in(&scope(0x11, 0x22))
+        .unwrap();
+    let row = PrincipalMirror::new(
+        &p50(),
+        generation,
+        PrincipalKind::LocalUser,
+        PrincipalHome::Tenant(scope(0x11, 0x22).tenant),
+        active,
+    );
+    let v = crate::record_value::encode_owned(&scope(0x11, 0x22), &k, &row).unwrap();
+    m.insert(k, v);
+    m
+}
+
+#[test]
+fn preserve_a_stored_mirror_row_is_read_before_the_stand_in() {
+    // the stand-in says active at ROW_GEN; the stored row says inactive at 5, and wins, in the credential's snapshot
+    let a = adapter_with(store_with_mirror(5, false), facts_a());
+    let ans = answer_a(&lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap());
+    assert_eq!(
+        (ans.membership, ans.principal_mirror_generation.get()),
+        (MembershipFact::Inactive, 5)
+    );
+    assert_eq!(
+        reads(&a),
+        1,
+        "one snapshot for the credential and its mirror row"
+    );
+    // PRESERVE pair: with no stored row the stand-in still answers
+    let b = adapter_with(store(), facts_a());
+    let ans = answer_a(&lookup(&b, &lb(), &request(0x45, 7, AKID)).unwrap());
+    assert_eq!(
+        (ans.membership, ans.principal_mirror_generation.get()),
+        (MembershipFact::Active, ROW_GEN)
+    );
+}
+
+#[test]
+fn deny_a_malformed_stored_mirror_row_is_an_unknown_key_never_the_stand_in() {
+    let mut m = store();
+    let k = PrincipalMirrorKey { principal: p50() }
+        .encode_in(&scope(0x11, 0x22))
+        .unwrap();
+    m.insert(k, vec![0x4D, 0x44, 0x00]);
+    let a = adapter_with(m, facts_a());
+    let refused = run(a.lookup_credential(&lb(), &request(0x45, 7, AKID))).expect_err("refused");
+    let unknown = run(a.lookup_credential(&lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")))
+        .expect_err("unknown");
+    assert_eq!(refused.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(format!("{refused:?}"), format!("{unknown:?}"));
+}
+
 #[test]
 fn the_fixture_refuses_facts_listed_twice_unfenced_or_homed_in_another_tenant() {
     use crate::test_doubles::{FixtureParts, LbAdapterFixture};

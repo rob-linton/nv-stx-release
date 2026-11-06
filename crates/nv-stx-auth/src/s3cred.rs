@@ -218,6 +218,22 @@ pub trait SecretOpener: Send + Sync {
     ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError>;
 }
 
+/// Seals a new record's secret with the `s3-credential-seal` ring's `Active` member (the counterpart of
+/// [`SecretOpener`]). The implementation picks the member itself, so a caller never holds or chooses a raw ring key.
+pub trait SecretSealer: Send + Sync {
+    /// The secret sealed for the record `(scope, credential_id)` under the ring's `Active` member, with a fresh nonce.
+    ///
+    /// # Errors
+    /// [`AuthError::DependencyUnavailable`]: no `Active` member is held (never a fallback to a `VerifyOnly` one), or the
+    /// key or the random source fails.
+    fn seal_active(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        secret: &[u8; SECRET_LEN],
+    ) -> Result<SealedSecret, AuthError>;
+}
+
 /// Trusted time for expiry checks (SEAM-06 `TrustedClock` in production; never the local wall clock), Unix
 /// milliseconds.
 pub trait Clock: Send + Sync {
