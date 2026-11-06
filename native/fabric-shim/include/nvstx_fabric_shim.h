@@ -29,7 +29,7 @@ extern "C" {
 /* SEAM-10 §3.24: ABI version and the seam document version (diagnostic only, as §3.2 step 4). */
 #define NVSTX_FABRIC_ABI_MAJOR 0u
 #define NVSTX_FABRIC_ABI_MINOR 1u
-#define NVSTX_FABRIC_SEAM_VERSION "0.7"
+#define NVSTX_FABRIC_SEAM_VERSION "1.0"
 
 /* Statuses: 0 is the only success; any other value, including one this header does not list, is an error. */
 typedef uint32_t nvstx_fabric_status_t;
