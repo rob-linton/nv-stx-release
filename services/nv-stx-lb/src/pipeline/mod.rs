@@ -599,11 +599,6 @@ impl<C: MonotonicClock> Pipeline<C> {
                         op: Some(p.op()),
                     };
                 }
-                // 8. The relay (pilot goal 1)
-                let Some(pool) = self.exec.as_ref() else {
-                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
-                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
-                };
                 // SEAM-07 INV-S3-02: (§3.9 "Body") a PUT's grant is fetched again after the decision for the body
                 // validator, on the asynchronous front and pinned, never through the grant cache's synchronous path (a
                 // 500 once the entry has aged past 5 s since verify)
@@ -615,8 +610,6 @@ impl<C: MonotonicClock> Pipeline<C> {
                 } else {
                     None
                 };
-                // D9-4c: one session for the whole relay; its capability is minted under that session's key
-                let exec = pool.pick();
                 let r = relay::Relay {
                     p: &p,
                     ev,
@@ -627,7 +620,20 @@ impl<C: MonotonicClock> Pipeline<C> {
                         .as_ref()
                         .map(|k| k as &dyn nv_stx_s3::sigv4::SigningKeyProvider),
                 };
-                match self.relay(&exec, r, body).await {
+                // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
+                let answered = if p.op() == S3OperationId::HeadObject {
+                    self.head(r).await
+                } else {
+                    // 8. The relay (pilot goal 1)
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    // D9-4c: one session for the whole relay; its capability is minted under that session's key
+                    let exec = pool.pick();
+                    self.relay(&exec, r, body).await
+                };
+                match answered {
                     Ok(response) => Answer {
                         response,
                         head_only: target.head_only,

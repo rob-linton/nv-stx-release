@@ -35,7 +35,9 @@ use nv_stx_s3::adapter::{
     ContentRange, Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response,
     SuccessOutcome,
 };
-use nv_stx_s3::op::{OperationArgs, PayloadMode, S3OperationId, VerifiedRequestEvidence};
+use nv_stx_s3::op::{
+    Conditions, OperationArgs, PayloadMode, S3OperationId, VerifiedRequestEvidence,
+};
 use nv_stx_s3::sigv4::SigningKeyProvider;
 use nv_stx_types::context::{AccessClass, ObjectTarget};
 use nv_stx_types::handle::ByteRange;
@@ -270,9 +272,40 @@ impl<C: MonotonicClock> Pipeline<C> {
         Ok(plan)
     }
 
-    /// Relays one authorized GET, PUT or key DELETE, or answers a HEAD; `body` is the connection, positioned after the
-    /// request head. A PUT that sent `Expect: 100-continue` gets `100 Continue` on it once storage has accepted the PUT,
-    /// before any body byte is read.
+    /// Answers one authorized HEAD from the resolved version's plan (length, ETag, type, time, version): no capability,
+    /// no EXEC and no bytes, so it needs no storage execution session.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn head(&self, r: Relay<'_, '_>) -> Result<S3Response, S3Error> {
+        let normalized = self.adapter.normalize(r.p, r.ev)?;
+        let scope = *r.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &r.decided.view),
+            ..r.header.clone()
+        };
+        let Some(key_bytes) = r.p.key() else {
+            return Err(code(err::ERR_INTERNAL));
+        };
+        // SEAM-05 INV-IO-29: a HEAD discloses only what the resolved, released version's plan holds
+        let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        precondition(&normalized.conditions, &plan)?;
+        let version = plan.public_version.map(|v| v.to_string());
+        Ok(self.adapter.render_success(
+            SuccessOutcome::HeadObject {
+                etag: &plan.etag,
+                content_type: &plan.content_type,
+                last_modified_ms: plan.last_modified_ms.get(),
+                version_id: version.as_deref().map(str::as_bytes),
+                content_length: plan.logical_length,
+            },
+            &r.header.request_id,
+        ))
+    }
+
+    /// Relays one authorized GET, PUT or key DELETE; `body` is the connection, positioned after the request head. A PUT
+    /// that sent `Expect: 100-continue` gets `100 Continue` on it once storage has accepted the PUT, before any body byte
+    /// is read.
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
@@ -282,11 +315,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         r: Relay<'_, '_>,
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
-        // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed, and a HEAD answered from
-        // its plan below. Every other operation is refused here, by name, never taken for another (a LIST would reach
-        // the PUT path)
+        // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed; a HEAD is `head`'s.
+        // Every other operation is refused here, by name, never taken for another (a LIST would reach the PUT path)
         let (get, delete) = match r.p.op() {
-            S3OperationId::GetObject | S3OperationId::HeadObject => (true, false),
+            S3OperationId::GetObject => (true, false),
             S3OperationId::PutObject => (false, false),
             S3OperationId::DeleteObject => (false, true),
             other => {
@@ -295,7 +327,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
         };
         let peer = exec.peer();
-        let normalized = self.adapter.normalize(r.p, r.ev)?;
+        let mut normalized = self.adapter.normalize(r.p, r.ev)?;
+        // checked below against the version this GET pins, then never sent (the v1 wire has no conditions)
+        let conditions = core::mem::take(&mut normalized.conditions);
         let scope = *r.authority.scope();
         let eh = MetaHeader {
             scope: envelope_scope(&scope, &r.decided.view),
@@ -310,22 +344,6 @@ impl<C: MonotonicClock> Pipeline<C> {
             OperationArgs::GetObject(g) => g.range,
             _ => None,
         };
-        if let OperationArgs::HeadObject(_) = normalized.args {
-            // SEAM-05 INV-IO-29: a HEAD discloses only what the resolved, released version's plan holds: no EXEC, no
-            // capability, no bytes
-            let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
-            let version = plan.public_version.map(|v| v.to_string());
-            return Ok(self.adapter.render_success(
-                SuccessOutcome::HeadObject {
-                    etag: &plan.etag,
-                    content_type: &plan.content_type,
-                    last_modified_ms: plan.last_modified_ms.get(),
-                    version_id: version.as_deref().map(str::as_bytes),
-                    content_length: plan.logical_length,
-                },
-                &r.header.request_id,
-            ));
-        }
         let op =
             nv_stx_s3::wire::encode_operation(&normalized).map_err(|_| code(err::ERR_INTERNAL))?;
         // SEAM-02 INV-DM-09: the context comes from the authority alone; the request only narrows it
@@ -458,6 +476,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         if get {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
             let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             // Per SEAM-07 §3.11, one range resolves against the pinned version's length; unsatisfiable is 416 before
             // any transfer
@@ -622,6 +641,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             &r.header.request_id,
         ))
+    }
+}
+
+/// SEAM-07 §3.11: a GET's or HEAD's `If-Match` against the version it resolved. The read that follows is pinned to
+/// that version's generation, so the answer is about the bytes served; a mismatch is `412 PreconditionFailed` before
+/// any capability or transfer.
+fn precondition(c: &Conditions, plan: &LbReadPlan) -> Result<(), S3Error> {
+    match &c.if_match {
+        Some(m) if !m.matches(&plan.etag) => Err(code(io::IO_PRECONDITION_FAILED)),
+        _ => Ok(()),
     }
 }
 

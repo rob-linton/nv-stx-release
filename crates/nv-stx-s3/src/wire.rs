@@ -19,8 +19,9 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::{ArtifactDigest, PublicVersionId, PublicVersionSelector};
 
 use crate::op::{
-    Addressing, AuthForm, BodyPlan, GetArgs, NormalizedOperation, OperationArgs, PayloadMode,
-    PutArgs, RangeSpec, S3OperationId, SourceAddr, TransportFacts, VerifiedRequestEvidence,
+    Addressing, AuthForm, BodyPlan, Conditions, GetArgs, NormalizedOperation, OperationArgs,
+    PayloadMode, PutArgs, RangeSpec, S3OperationId, SourceAddr, TransportFacts,
+    VerifiedRequestEvidence,
 };
 
 /// Largest encoded operation (the SEAM-08 §3.28 `Dispatch.op` bound).
@@ -155,6 +156,11 @@ fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
     match o.op {
         S3OperationId::PutObject | S3OperationId::GetObject | S3OperationId::DeleteObject => {}
         _ => return Err(S3WireError::UnsupportedOperation),
+    }
+    // the conditions key (9) is reserved in v1: an operation that still carries a precondition is never sent, since a
+    // receiver that dropped it would run the request unconditionally
+    if o.conditions != Conditions::default() {
+        return Err(S3WireError::UnsupportedField);
     }
     // SEAM-07 INV-S3-22: the arguments and the body belong to the operation; nothing is reinterpreted
     if o.args.op() != o.op {
@@ -749,6 +755,8 @@ pub fn decode_operation(bytes: &[u8]) -> Result<NormalizedOperation, S3WireError
         args: decode_args(f.req(T_ARGS, "args")?, op)?,
         body,
         required_capabilities,
+        // key 9 is refused as UnsupportedField before this point
+        conditions: Conditions::default(),
     };
     check(&o)?;
     Ok(o)

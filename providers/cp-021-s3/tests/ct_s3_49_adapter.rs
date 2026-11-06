@@ -1111,6 +1111,65 @@ fn ct_s3_49_head_object_normalizes_and_a_ranged_head_is_501() {
     assert_eq!((m.code, m.http), ("InvalidRange", 416));
 }
 
+/// SEAM-07 §3.11 `If-Match` on GET and HEAD (RFC 9110 §13.1.1 grammar, plus bare tags leniently): carried in
+/// `conditions` for the lb to check. DENY: a value that cannot be read, a repeated header, the other three
+/// preconditions and any precondition on a PUT stay 501, so a precondition is never dropped.
+#[test]
+fn ct_s3_49_if_match_is_carried_on_get_and_head_and_never_dropped() {
+    use nv_stx_s3::op::IfMatch;
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let norm = |method: &str, extra: &[(&str, &str)]| {
+        let head = wire(&unverified(method, "ep", "/bk1/k", "", extra));
+        let p = a.parse_head(&conn.ctx(), &head).unwrap();
+        a.normalize(&p, &evidence(PayloadMode::Unsigned))
+    };
+    let tags = |t: &[&str]| {
+        Some(IfMatch::Tags(
+            t.iter().map(|t| t.as_bytes().to_vec()).collect(),
+        ))
+    };
+    for (v, want) in [
+        ("\"abc\"", tags(&["abc"])),
+        ("*", Some(IfMatch::Any)),
+        ("\"a\", W/\"b\" ,c", tags(&["a", "W/\"b\"", "c"])),
+        (
+            "0123456789abcdef0123456789abcdef",
+            tags(&["0123456789abcdef0123456789abcdef"]),
+        ),
+    ] {
+        for m in ["GET", "HEAD"] {
+            let op = norm(m, &[("If-Match", v)]).unwrap();
+            assert_eq!(op.conditions.if_match, want, "{m} If-Match: {v}");
+        }
+    }
+    assert_eq!(norm("GET", &[]).unwrap().conditions.if_match, None);
+    for v in [
+        "",
+        "\"abc",
+        "\"\"",
+        "W/abc",
+        "\"a\"b\"",
+        "a b",
+        "\"a\",,\"b\"",
+    ] {
+        let e = norm("GET", &[("If-Match", v)]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "If-Match: {v:?}");
+    }
+    let e = norm("GET", &[("If-Match", "\"a\""), ("If-Match", "\"b\"")]).unwrap_err();
+    assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "a repeated If-Match");
+    for (n, v) in [
+        ("If-None-Match", "\"a\""),
+        ("If-Modified-Since", "Thu, 01 Dec 1994 16:00:00 GMT"),
+        ("If-Unmodified-Since", "Thu, 01 Dec 1994 16:00:00 GMT"),
+    ] {
+        let e = norm("GET", &[(n, v)]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{n}");
+    }
+    let e = norm("PUT", &[("Content-Length", "0"), ("If-Match", "\"a\"")]).unwrap_err();
+    assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "a PUT's If-Match");
+}
+
 /// The OD-MD-33 interim (D7). DENY: each header alone, `Content-Encoding: gzip`, and `aws-chunked,gzip` are
 /// `501 NotImplemented` (`S3_HEADER_UNSUPPORTED`). PRESERVE: the same PUT without them normalizes, and `aws-chunked`
 /// alone with the STREAMING payload normalizes to its decoded length.

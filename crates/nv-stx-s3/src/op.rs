@@ -378,6 +378,47 @@ pub struct NormalizedOperation {
     pub body: BodyPlan,
     /// SEAM-02 capability compact codes the receiver must support (tag 13).
     pub required_capabilities: Vec<u16>,
+    /// The request's preconditions (tag 9, §3.11). Not on the v1 wire (`UnsupportedField`): whoever relays the
+    /// operation evaluates them against the version it pinned and clears them first.
+    pub conditions: Conditions,
+}
+
+/// The preconditions of a request (§3.9 `Conditions`, pilot subset: `If-Match` on GET and HEAD).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Conditions {
+    /// `If-Match`; `None`: no precondition.
+    pub if_match: Option<IfMatch>,
+}
+
+/// An `If-Match` value (RFC 9110 §13.1.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IfMatch {
+    /// `*`: any current version.
+    Any,
+    /// The entity tags listed, each without its quotes; a weak tag (`W/"…"`) is kept with its `W/` prefix and never
+    /// matches (strong comparison).
+    Tags(Vec<Vec<u8>>),
+}
+
+impl IfMatch {
+    /// Whether the current version, whose stored ETag is `etag` (quoted or not), satisfies this precondition. The
+    /// comparison is strong and byte-exact (RFC 9110 §8.8.3.2).
+    pub fn matches(&self, etag: &[u8]) -> bool {
+        let stored = unquote(etag);
+        match self {
+            IfMatch::Any => true,
+            IfMatch::Tags(tags) => {
+                !stored.starts_with(b"W/") && tags.iter().any(|t| t.as_slice() == stored)
+            }
+        }
+    }
+}
+
+/// An entity tag without its surrounding quotes, if it has both.
+fn unquote(t: &[u8]) -> &[u8] {
+    t.strip_prefix(b"\"")
+        .and_then(|t| t.strip_suffix(b"\""))
+        .unwrap_or(t)
 }
 
 impl core::fmt::Debug for NormalizedOperation {
@@ -401,6 +442,7 @@ impl core::fmt::Debug for NormalizedOperation {
             .field("args", &self.args)
             .field("body", &self.body)
             .field("required_capabilities", &self.required_capabilities)
+            .field("if_match", &self.conditions.if_match.is_some())
             .finish()
     }
 }

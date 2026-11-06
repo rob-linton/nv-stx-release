@@ -295,6 +295,31 @@ fn ct_s3_48_a_range_resolves_against_the_length_or_is_unsatisfiable() {
     }
 }
 
+/// SEAM-07 §3.11 `If-Match`: strong, byte-exact comparison against the stored ETag, quoted or not (oracle RFC 9110
+/// §8.8.3.2 and §13.1.1: `*` matches any current version, a weak tag never matches). The precondition never travels
+/// on the v1 wire (key 9 reserved): an operation still carrying one is refused, never sent unconditional.
+#[test]
+fn ct_s3_48_if_match_compares_strongly_and_never_crosses_the_wire() {
+    use nv_stx_s3::op::{Conditions, IfMatch};
+    let stored = b"\"0123456789abcdef0123456789abcdef\"";
+    let tags = |t: &[&[u8]]| IfMatch::Tags(t.iter().map(|t| t.to_vec()).collect());
+    assert!(IfMatch::Any.matches(stored));
+    assert!(tags(&[b"0123456789abcdef0123456789abcdef"]).matches(stored));
+    assert!(tags(&[b"x", b"0123456789abcdef0123456789abcdef"]).matches(stored));
+    assert!(tags(&[b"abc"]).matches(b"abc"), "an unquoted stored tag");
+    // DENY: another tag, a prefix, a weak tag, a case change
+    assert!(!tags(&[b"0123456789abcdef0123456789abcdee"]).matches(stored));
+    assert!(!tags(&[b"0123456789abcdef"]).matches(stored));
+    assert!(!tags(&[b"W/\"0123456789abcdef0123456789abcdef\""]).matches(stored));
+    assert!(!tags(&[b"0123456789ABCDEF0123456789ABCDEF"]).matches(stored));
+    let mut get = decode_operation(&case("ok-get-whole")).unwrap();
+    assert_eq!(get.conditions, Conditions::default(), "decoded with none");
+    get.conditions.if_match = Some(IfMatch::Any);
+    assert_eq!(encode_operation(&get), Err(S3WireError::UnsupportedField));
+    get.conditions = Conditions::default();
+    assert!(encode_operation(&get).is_ok());
+}
+
 /// SEAM-07 INV-S3-39: `Debug` shows no bucket name, key, host or metadata value.
 #[test]
 fn ct_s3_48_debug_redacts_customer_data() {
