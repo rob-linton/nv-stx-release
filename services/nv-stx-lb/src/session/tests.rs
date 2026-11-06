@@ -875,6 +875,32 @@ pub(crate) fn with_streams<T>(
     (out, held, h.join().expect("harness: the acceptor thread"))
 }
 
+/// [`with_streams`] through [`serve_exec`] instead of [`serve`]: `body` also gets the session's [`ExecPeer`] (its
+/// capability key and storage's verified facts), so it can build an `ExecClient` on the same session, as `main` does.
+#[cfg(feature = "provider-cp-021")]
+pub(crate) fn with_exec_streams<T>(
+    c: &Case,
+    storage: StorageId,
+    script: Script,
+    body: impl AsyncFnOnce(streams::Client, ExecPeer) -> T,
+) -> (T, Held, Report) {
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let (out, held) = rt().block_on(async {
+        let ready = establish(&c.me, &c.inputs, &params(10_000))
+            .await
+            .expect("harness: a Ready session");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (client, exec, task) = serve_exec(ready, async move {
+            let _ = stop_rx.await;
+        });
+        let task = tokio::spawn(task);
+        let out = body(client, exec).await;
+        let _ = stop_tx.send(());
+        (out, task.await.expect("harness: the session task"))
+    });
+    (out, held, h.join().expect("harness: the acceptor thread"))
+}
+
 /// A structurally valid META `LookupCredential` envelope (SEAM-08 §3.28) around the SEAM-03 golden request body, built
 /// here with nv-stx-rpc's prost mirror (not the lb's META client), for the stream-level tests.
 fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {

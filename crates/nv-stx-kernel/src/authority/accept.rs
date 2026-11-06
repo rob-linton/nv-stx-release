@@ -113,6 +113,7 @@ pub struct AcceptedDecision {
     principal: PrincipalId,
     scope: NamespaceScope,
     target_digest: [u8; 32],
+    action: ActionId,
 }
 
 impl AcceptedDecision {
@@ -148,6 +149,13 @@ impl AcceptedDecision {
         self.target_digest
     }
 
+    /// The action the decision was accepted for (the binding's, equal to the caller's at acceptance). An issuer whose
+    /// operations share one target compares it with the context's operation (S1.14 task 3: CreateBucket and
+    /// CreateTenantPrincipal both act on the namespace).
+    pub fn action(&self) -> &ActionId {
+        &self.action
+    }
+
     /// An accepted decision over `guards` that no evaluator made, for tests only: this crate's own and, through the
     /// sealed `test-doubles` feature, those SEAM-01 `layers.toml` `[mint.dev-only]` grants. The bytes and the digest are
     /// computed here exactly as [`accept_decision`] computes them.
@@ -158,6 +166,7 @@ impl AcceptedDecision {
         principal: PrincipalId,
         scope: NamespaceScope,
         target_digest: [u8; 32],
+        action: ActionId,
     ) -> Self {
         let (guard_bytes, guard_digest) = encoded(&guards);
         Self {
@@ -167,6 +176,7 @@ impl AcceptedDecision {
             principal,
             scope,
             target_digest,
+            action,
         }
     }
 }
@@ -256,6 +266,9 @@ pub fn accept_decision(
         principal: binding.principal,
         scope: input.scope,
         target_digest,
+        // SEAM-14 INV-AUZ-21: the action checked equal to the binding's above, kept so an issuer can match it with
+        // the context's operation
+        action: action.clone(),
     })
 }
 
