@@ -251,3 +251,41 @@ fn a_full_page_without_an_audit_event_is_read_past_and_the_range_still_starts_af
     let v = verify(&[b], &source(&all));
     assert_eq!(v.events, 1);
 }
+
+/// WP-D0-13 task 6 PR-2 (the #1026 review MED): a long run of pages without an audit event is read past at most
+/// MAX_SKIP_PAGES pages per seal transaction, then the seal pauses where it got to; the next pass reads on from that
+/// hint, but only while the cursor has not moved (once a batch moved it, it reads from the cursor again).
+#[test]
+fn a_long_run_without_audit_events_pauses_at_the_skip_cap_and_reads_on_from_its_hint() {
+    let n = u64::from(MAX_OUTBOX_READ);
+    let page = |from: u64| -> Vec<_> {
+        (from..from + n)
+            .map(|o| ev(o, false, data(o % 200)))
+            .collect()
+    };
+    // a pass over 40 full pages of handoffs: reads past 15, pauses at the 16th
+    let mut after = scan_from(0, None);
+    let mut skipped = 0;
+    let paused = loop {
+        match scan_step(skipped, &page(after + 1)) {
+            Scan::Next(o) => {
+                after = o;
+                skipped += 1;
+            }
+            Scan::Pause(o) => break o,
+            Scan::Plan => panic!("no audit event was read"),
+        }
+    };
+    assert_eq!(skipped, MAX_SKIP_PAGES - 1);
+    assert_eq!(paused, n * MAX_SKIP_PAGES as u64);
+    // the next pass reads on from the hint, while the cursor is still 0
+    assert_eq!(scan_from(0, Some((0, paused))), paused);
+    // a batch moved the cursor: the hint no longer holds
+    assert_eq!(scan_from(7, Some((0, paused))), 7);
+    assert_eq!(scan_from(7, Some((7, 7))), 7);
+    // a page with an audit event, or a short page, is planned at once
+    let mut with_audit = page(1);
+    with_audit[3] = ev(4, true, data(4));
+    assert_eq!(scan_step(MAX_SKIP_PAGES, &with_audit), Scan::Plan);
+    assert_eq!(scan_step(0, &page(1)[..9]), Scan::Plan);
+}

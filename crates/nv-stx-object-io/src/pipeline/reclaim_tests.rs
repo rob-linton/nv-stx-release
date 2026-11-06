@@ -1257,3 +1257,88 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
     put(&md2, &ctx, 0x52);
     assert!(handoffs(&md2, &ctx).is_empty());
 }
+
+/// WP-D0-13 task 6 PR-2: CP-017's outbox consumer acts on the durable handoffs alone (no in-memory queue): the
+/// overwrite's `Superseded` and the DELETE's `Deleted` retire their versions' records, the audit events between are
+/// skipped, and the persisted cursor makes the next pass a no-op, as after a restart. A handoff whose version is
+/// reachable again retires nothing (the recheck), and the cursor still moves past it.
+#[test]
+fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_handoffs() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x61);
+    put(&md, &ctx, 0x62);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(0x62),
+            commit_id: CommitId::from_bytes([0xD2; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            now_ns: 1_762_000_000_000_000_000,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        state(&md, &ctx, record_of(0x61)),
+        ProtectionState::Protected
+    );
+    assert_eq!(
+        state(&md, &ctx, record_of(0x62)),
+        ProtectionState::Protected
+    );
+    let scope = maintenance(&ctx);
+    let live = LiveLeases::default();
+    let p = partition(bucket_ctx().bucket, &key);
+    let c = block_on(consume_handoffs(
+        &md,
+        &scope,
+        p,
+        bucket_ctx().bucket,
+        &live,
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    // two audit events, the Superseded handoff and the Deleted handoff
+    assert_eq!((c.events, c.retired_rows, c.stopped), (4, 2, false));
+    assert_eq!(state(&md, &ctx, record_of(0x61)), ProtectionState::Retiring);
+    assert_eq!(state(&md, &ctx, record_of(0x62)), ProtectionState::Retiring);
+    let again = block_on(consume_handoffs(
+        &md,
+        &scope,
+        p,
+        bucket_ctx().bucket,
+        &live,
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(again, Default::default(), "the cursor persisted");
+    // a versioned bucket's overwrite writes no handoff: nothing retires, the audit events are passed
+    let md2 = Mem::default();
+    seed_bucket(&md2, &ctx, Versioning::Enabled);
+    put(&md2, &ctx, 0x61);
+    put(&md2, &ctx, 0x62);
+    let c = block_on(consume_handoffs(
+        &md2,
+        &scope,
+        p,
+        bucket_ctx().bucket,
+        &live,
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!((c.events, c.retired_rows), (2, 0));
+    assert_eq!(
+        state(&md2, &ctx, record_of(0x61)),
+        ProtectionState::Protected
+    );
+}
