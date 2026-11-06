@@ -49,10 +49,10 @@ fn main() -> ExitCode {
             }
         };
     }
-    // WP-D0-05 S1.5 PR-2: `node claim` is the agent.mgmt.local path
+    // WP-D0-05 S1.5 PR-2: `node claim` and `node claim-info` are the agent.mgmt.local path
     if let Some(argv) = argv.as_deref().filter(|a| local::is_local(a)) {
-        return match local::parse_argv(argv) {
-            Ok(c) => ExitCode::from(local::run(&c, &mut stdout, &mut stderr)),
+        return match local::parse_local(argv) {
+            Ok(c) => ExitCode::from(local::run_local(&c, &mut stdout, &mut stderr)),
             Err(e) => {
                 let _ = writeln!(stderr, "nv-stxctl: {e}\n{}", local::USAGE);
                 ExitCode::from(remote::EXIT_USAGE)

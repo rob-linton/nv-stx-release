@@ -12,6 +12,8 @@ use crate::meta::Rfc3339Millis;
 
 /// The local claim route on `agent.mgmt.local` (SEAM-17 §3.10.5).
 pub const LOCAL_CLAIM_PATH: &str = "/local/v1/node/claim";
+/// The claim secret's renewal on `agent.mgmt.local` (SEAM-17 §3.10.5): no body, `200` [`ClaimInfoResponse`].
+pub const LOCAL_CLAIM_INFO_PATH: &str = "/local/v1/node/claim-info";
 
 /// Local-account login (SEAM-17 §3.10.1).
 pub const SESSIONS_PATH: &str = "/v1/auth/sessions";
@@ -163,10 +165,41 @@ pub struct ClaimResponse {
     pub warnings: Vec<WarningView>,
 }
 
+/// `200` body of `POST /local/v1/node/claim-info` (SEAM-17 §3.10.5): the renewed claim secret, shown once; every
+/// earlier secret stops verifying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimInfoResponse {
+    /// SEAM-02 `EnrollmentClaimId` text form.
+    pub claim_id: String,
+    /// The new claim secret (never printed by `Debug`).
+    pub secret: Secret,
+    /// The new secret's generation, as a decimal string.
+    pub secret_generation: String,
+    /// Lowercase hex SHA-256 of the node's `MK` certificate's SubjectPublicKeyInfo: the pin a remote consume names.
+    pub spki_sha256: String,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn the_claim_info_response_never_prints_its_secret() {
+        let r = ClaimInfoResponse {
+            claim_id: "c".into(),
+            secret: Secret::new("nvx1c_SECRET"),
+            secret_generation: "2".into(),
+            spki_sha256: "00".into(),
+        };
+        assert!(!format!("{r:?}").contains("nvx1c_SECRET"));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains(r#""secret":"nvx1c_SECRET""#), "{json}");
+        assert!(
+            serde_json::from_str::<ClaimInfoResponse>(&json.replace('}', r#","x":1}"#)).is_err()
+        );
+    }
 
     #[test]
     fn the_claim_request_takes_exactly_admin_and_password() {

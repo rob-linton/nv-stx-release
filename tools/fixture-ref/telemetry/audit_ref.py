@@ -707,6 +707,13 @@ def goldens():
               details={"mgt_local_only_refused": {"common": common("local.node.claim"), "route": "/local/v1/node/claim",
                                                   "transport": 1, "suppressed": 3}})
     g["local-only-refused-claim-route"] = ev
+    # ... and the claim secret's renewal by node-root (POST /local/v1/node/claim-info, action 3 = local.node.claim_info),
+    # in the renewal's batch, with MgtClaimRenewed and never the secret
+    ev = base(39, K_RENEW)
+    ev.update(source=agent, actor={"node_root": {}}, action=3, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_claim", "resource_id": CLAIM})
+    ev["details"]["mgt_claim_renewed"]["common"] = common("local.node.claim_info")
+    g["claim-renewed-local"] = ev
     # WP-D0-11 residual (1): an upload session's terminal state, by the agent in the batch of its 0x0031 record; the
     # session's owner as a local principal, the session as the target, RuntimeObserved, no details member
     for n, kind, name, outcome in ((25, K_PKG_VERIFIED, "kind-ext-package-verified", {"succeeded": {}}),

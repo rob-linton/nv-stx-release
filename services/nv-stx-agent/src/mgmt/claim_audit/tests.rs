@@ -69,12 +69,23 @@ fn claim_events_match_the_reference_goldens() {
         ClaimEvent::Refused {
             uid: 1000,
             suppressed: 3,
+            route: LocalRoute::Claim,
         },
     );
     assert_eq!(
         encode(&refused).unwrap(),
         vector("local-only-refused-claim-route")
     );
+    let renewed = event(
+        eid(39),
+        node,
+        T0 + 39,
+        ClaimEvent::Renewed {
+            claim_id: id(*b"cl", 4),
+            secret_generation: 2,
+        },
+    );
+    assert_eq!(encode(&renewed).unwrap(), vector("claim-renewed-local"));
 }
 
 /// One record per uid per window: the first refusal opens it (0 folded), the rest fold, and the next window's first

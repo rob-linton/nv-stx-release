@@ -619,3 +619,229 @@ fn the_enable_route_does_not_exist_on_the_local_socket() {
         nv_stx_config::devmode::NodeMode::Production
     );
 }
+
+/// The `MK` SPKI SHA-256 a test host pins.
+const PIN: [u8; 32] = [0x5A; 32];
+
+/// A claim host over `d` with the `MK` pin attached (or none).
+fn host_pinned(d: &std::path::Path, pin: Option<[u8; 32]>) -> Arc<ClaimHost> {
+    let j: Arc<Mutex<dyn Journal>> =
+        Arc::new(Mutex::new(Store::open_settled(d, NODE_BYTES).unwrap()));
+    let (h, _) = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap();
+    Arc::new(h.with_mgmt_spki_sha256(pin))
+}
+
+/// A `claim-info` request with `body` and `extra` header lines.
+fn claim_info_request(body: &str, extra: &str) -> Vec<u8> {
+    format!(
+        "POST /local/v1/node/claim-info HTTP/1.1\r\nhost: localhost\r\n{extra}content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn claim_info() -> Vec<u8> {
+    claim_info_request("", &format!("idempotency-key: {KEY}\r\n"))
+}
+
+/// The whole answer text (head and body) to one request from `uid`.
+fn ask_raw(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> String {
+    rt().block_on(async {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let h2 = Arc::clone(h);
+        let server = tokio::spawn(async move { respond(&mut server, uid, &h2).await });
+        client.write_all(request).await.unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8(out).unwrap()
+    })
+}
+
+fn secret_generation(h: &ClaimHost) -> u64 {
+    h.store.claim().unwrap().unwrap().secret_generation
+}
+
+/// The `mgt.claim.renewed` events in the journal under `d`, with their batch's record types.
+fn renewals(d: &std::path::Path) -> Vec<(Vec<u16>, nv_stx_telemetry::audit::proto::AuditEvent)> {
+    audits(d)
+        .into_iter()
+        .filter(|(_, ev)| ev.kind_code == nv_stx_telemetry::audit::kinds::MGT_CLAIM_RENEWED)
+        .collect()
+}
+
+/// Every journal file's raw bytes under `d`, concatenated.
+fn journal_bytes(d: &std::path::Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            } else {
+                out.extend(std::fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// DENY (SEAM-17 §3.10.5 `claim-info`, OD-MGT-13): a non-root peer, a body, a missing `Idempotency-Key` and a host
+/// without its `MK` pin are refused with no secret, the claim's secret generation unchanged and no
+/// `mgt.claim.renewed` record; the non-root refusal is recorded as `mgt.local_only.refused` on the claim-info route.
+#[test]
+fn claim_info_is_refused_without_a_secret_or_a_renewal_record() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("claim-info-deny");
+    let h = host_pinned(&d.0, Some(PIN));
+    let before = secret_generation(&h);
+    let (status, body) = ask(&h, 1000, &claim_info());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "MGT_LOCAL_ONLY_OPERATION".to_owned())
+    );
+    assert!(!body.contains("secret"), "{body}");
+    let (status, body) = ask(
+        &h,
+        0,
+        &claim_info_request("{}", &format!("idempotency-key: {KEY}\r\n")),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (400, "ERR_MALFORMED_MESSAGE".to_owned())
+    );
+    let (status, body) = ask(&h, 0, &claim_info_request("", ""));
+    assert_eq!(
+        (status, detail(&body)),
+        (400, "ERR_IDEMPOTENCY_KEY_REQUIRED".to_owned())
+    );
+    assert_eq!(secret_generation(&h), before, "nothing renewed");
+    drop(h);
+    // a host without its MK pin answers before renewing anything
+    let h = host_pinned(&d.0, None);
+    let (_, body) = ask(&h, 0, &claim_info());
+    assert_eq!(detail(&body), "AUZ_DEPENDENCY_UNAVAILABLE");
+    assert!(!body.contains("secret"), "{body}");
+    assert_eq!(secret_generation(&h), before);
+    drop(h);
+    assert!(renewals(&d.0).is_empty());
+    let refused: Vec<_> = audits(&d.0)
+        .into_iter()
+        .filter_map(|(_, ev)| match ev.details.and_then(|x| x.details) {
+            Some(Details::MgtLocalOnlyRefused(r)) => Some((ev.action, r.route)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [(3, "/local/v1/node/claim-info".to_owned())],
+        "the refusal names the claim-info route and its action"
+    );
+}
+
+/// ALLOW then DENY (SEAM-17 §3.10.5): uid 0 gets 200 with `cache-control: no-store`, the claim ID, a fresh secret at
+/// the next generation and the MK pin; the renewed claim and its `mgt.claim.renewed` record are one batch, and no
+/// journal byte holds the secret. A second renewal replaces it. Once the claim is consumed, `claim-info` is
+/// `AUZ_BOOTSTRAP_CLOSED` and writes nothing.
+#[test]
+fn claim_info_renews_the_secret_once_for_uid_0_and_never_after_the_consume() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("claim-info-allow");
+    let h = host_pinned(&d.0, Some(PIN));
+    let claim_id = h.store.claim().unwrap().unwrap().claim_id;
+    let before = secret_generation(&h);
+    let text = ask_raw(&h, 0, &claim_info());
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    let r: ClaimInfoResponse = serde_json::from_str(body).unwrap();
+    assert_eq!(r.claim_id, claim_id.to_text());
+    assert_eq!(r.secret_generation, (before + 1).to_string());
+    assert_eq!(r.spki_sha256, "5a".repeat(32));
+    let secret = r.secret.expose().to_owned();
+    assert!(secret.len() >= 32, "a real secret");
+    assert_eq!(secret_generation(&h), before + 1);
+    // a second renewal replaces it
+    let (status, body) = ask(&h, 0, &claim_info());
+    assert_eq!(status, 200, "{body}");
+    let r2: ClaimInfoResponse = serde_json::from_str(&body).unwrap();
+    assert_ne!(r2.secret.expose(), secret);
+    assert_eq!(r2.secret_generation, (before + 2).to_string());
+    // DENY: after the consume, never renewed or reopened
+    let (status, _) = ask(&h, 0, &good("admin"));
+    assert_eq!(status, 201);
+    let (status, body) = ask(&h, 0, &claim_info());
+    assert_eq!(
+        (status, detail(&body)),
+        (404, "AUZ_BOOTSTRAP_CLOSED".to_owned())
+    );
+    assert!(!body.contains("secret"), "{body}");
+    drop(h);
+    let got = renewals(&d.0);
+    assert_eq!(
+        got.len(),
+        2,
+        "one record per renewal, none after the consume"
+    );
+    for (i, (types, ev)) in got.iter().enumerate() {
+        assert_eq!(
+            types,
+            &vec![
+                nv_stx_auth::node::journal::CLAIM_RECORD_TYPE,
+                crate::journal::store::AUDIT_RECORD
+            ],
+            "the renewed claim and its record are one batch"
+        );
+        assert_eq!(ev.action, 3);
+        assert_eq!(
+            ev.target.as_ref().unwrap().resource_id,
+            claim_id.as_bytes().to_vec()
+        );
+        let Some(Details::MgtClaimRenewed(m)) = ev.details.clone().and_then(|x| x.details) else {
+            panic!("details {:?}", ev.details);
+        };
+        assert_eq!(m.secret_generation, before + 1 + u64::try_from(i).unwrap());
+    }
+    // the secrets are in the answers only, never in the journal
+    let raw = journal_bytes(&d.0);
+    for s in [secret.as_bytes(), r2.secret.expose().as_bytes()] {
+        assert!(
+            !raw.windows(s.len()).any(|w| w == s),
+            "a secret reached the journal"
+        );
+    }
+    // the scan's positive control: the claim ID's bytes are found
+    assert!(raw.windows(16).any(|w| w == claim_id.as_bytes()));
+}
+
+/// DENY (SEAM-17 §3.10.4: local-only): `claim-info` over the TLS listener is refused, with no secret, and renews
+/// nothing.
+#[test]
+fn claim_info_over_tls_is_no_route() {
+    let d = tmp("claim-info-tls");
+    let h = host_pinned(&d.0, Some(PIN));
+    let before = secret_generation(&h);
+    let h2 = Arc::clone(&h);
+    let text = rt().block_on(async move {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let server = tokio::spawn(async move {
+            super::super::session::respond(
+                &mut server,
+                vec![4, 192, 0, 2, 7],
+                &h2,
+                super::super::session::Authority::Node,
+            )
+            .await;
+        });
+        client.write_all(&claim_info()).await.unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8(out).unwrap()
+    });
+    // refused before any route (401 without a session; no session ever reaches a /local/ route there)
+    assert!(text.starts_with("HTTP/1.1 4"), "{text}");
+    assert!(!text.contains("secret_generation"), "{text}");
+    assert_eq!(secret_generation(&h), before);
+}

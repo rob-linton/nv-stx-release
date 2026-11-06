@@ -454,7 +454,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             devmode.clone(),
         ))
         .with_footprint(footprint)
-        .with_devmode(devmode.clone());
+        .with_devmode(devmode.clone())
+        .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),
