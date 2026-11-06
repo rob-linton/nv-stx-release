@@ -2973,7 +2973,7 @@ def world(left, populate_min=5.0, get_min=2.0):
     s = S(left)
     R = m.Run.__new__(m.Run)
     R.s, R.p, R.ram, R.arms, R.rem, R.bin = s, {'tier4_set': None, 'warmup_s': 30, 'window_s': 60}, 1 << 30, ['minio'], '/r', '/b'
-    R.cl, R.st_addr, R.port, R.s3_name = 'cl', '10.0.0.1', 9000, 't1-s3.nvstx.internal'
+    R.cl, R.st_addr, R.port, R.s3_name = 'cl', '127.0.0.1', 9000, 't1-s3.nvstx.internal'
     R.calls, R.stopped = [], []
     for name in ('pool_usage', 'arm_empty'):
         setattr(R, name, lambda *a: None)
@@ -3047,8 +3047,5 @@ print(json.dumps(out))
     assert_eq!(o["cut"], json!(["tier 4 minio populate"]));
     assert_eq!(r["late"], 0, "{r}");
     // the body returns (None) to closing with every arm stopped
-    assert_eq!(
-        r["body"],
-        json!([null, ["minio", "nvstx"], true])
-    );
+    assert_eq!(r["body"], json!([null, ["minio", "nvstx"], true]));
 }
