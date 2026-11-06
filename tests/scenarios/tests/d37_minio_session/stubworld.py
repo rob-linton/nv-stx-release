@@ -1,0 +1,889 @@
+#!/usr/bin/env python3
+"""The stub world of `tests/scenarios/tests/d37_minio_session.rs` (lane nv-stx2, 5 November 2026). Stdlib only.
+
+    stubworld.py build DIR OPTIONS_JSON   writes a bed: config, register, pins, the stub hosts `card` and `fsp01`
+    stubworld.py tool HOST NAME ARGS...   one stub tool (the hosts' bin/ entries exec this)
+    stubworld.py guard run|thermal-clear --def FILE   the stub card-guard (staged on the card by the driver)
+    stubworld.py wrapper ARGS...          the stub minio-guarded.sh (staged in its place)
+    stubworld.py glue ARGS...             the stub warp_glue.py (staged in its place on fsp01)
+    stubworld.py ssm push|list|delete ... the stub SsmSecrets tool
+
+The driver (`tests/benchmarks/d36-raw-s3/t1/card/minio_session.py`) runs under its local runner: every host is
+`bash -s` here with PATH=<stub>/<host>/bin first, HOME=<stub>/<host>/home and $R=<stub>/<host>/root. Every stub tool
+appends its host, name and argv to <stub>/shared/argv.jsonl (never its stdin or environment), so a test can assert
+that nothing ran, and that no secret reached an argv. Injections are keys of <stub>/shared/modes.json, read on each
+call, and build options. This file is test tooling: it never touches a real card, host, SSM parameter or network.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.abspath(__file__)
+MIB = 1 << 20
+CARD_SF, HOST_SF, PORT, IFACE = "10.99.98.2", "10.99.98.1", 9000, "enp3s0f0s0"
+MGMT = ["10.99.100.2", "10.99.1.2"]
+FPR = "SHA256:" + "A" * 43
+OVERHEAD = 1.05
+SOURCES = ["kernel-log", "nvme-smart-log", "pressure", "devlink", "units", "temperatures"]
+# the card's own listeners before the session (sshd on the wildcard, the resolver on loopback): the driver's `ss`
+# baseline, never judged; pid 1 exists on every host, so the stub `ss` keeps printing them
+BASELINE = ["LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))",
+            "LISTEN 0 4096 [::]:22 [::]:* users:((\"sshd\",pid=1,fd=4))",
+            "LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:((\"systemd-resolve\",pid=1,fd=14))"]
+LIMITS = ("Limit                     Soft Limit           Hard Limit           Units\n"
+          "Max processes             127535               127535               processes\n"
+          "Max open files            {soft}                 {hard}              files\n")
+
+
+def shared():
+    return os.path.join(os.path.dirname(os.environ["MINIO_G1_STUB"]), "shared")
+
+
+def modes():
+    try:
+        with open(os.path.join(shared(), "modes.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def log(host, name, argv):
+    with open(os.path.join(shared(), "argv.jsonl"), "a") as f:
+        f.write(json.dumps({"host": host, "tool": name, "argv": argv, "t": time.time()}) + "\n")
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def exe(path, body):
+    write(path, body, 0o755)
+
+
+def sha256(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def netdev_add(rx=0, tx=0):
+    """The card's /proc/net/dev SF line: the stub clients add what they moved (the driver's oracle reads it)."""
+    p = os.path.join(shared(), "..", "card", "root", "proc", "net", "dev")
+    with open(p) as f:
+        lines = f.read().splitlines()
+    out = []
+    for ln in lines:
+        if ln.strip().startswith(IFACE + ":"):
+            cols = ln.split(":", 1)[1].split()
+            cols[0] = str(int(cols[0]) + int(rx))
+            cols[8] = str(int(cols[8]) + int(tx))
+            ln = f"  {IFACE}: " + " ".join(cols)
+        out.append(ln)
+    with open(p, "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def disk_add(read_b=0, write_b=0):
+    """The card data device's sysfs `stat` head (fields 3 and 7, sectors): the stub clients add what the disk moved."""
+    p = os.path.join(shared(), "..", "card", "root", "sys", "block", "nvme1n1", "stat")
+    with open(p) as f:
+        cols = f.read().split()
+    cols[2] = str(int(cols[2]) + int(read_b) // 512)
+    cols[6] = str(int(cols[6]) + int(write_b) // 512)
+    with open(p, "w") as f:
+        f.write("  " + " ".join(cols) + "\n")
+
+
+def bump(name):
+    """A shared counter (how many times the stub glue ran): returns the new value."""
+    p = os.path.join(shared(), name)
+    try:
+        with open(p) as f:
+            n = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        n = 0
+    write(p, f"{n + 1}\n")
+    return n + 1
+
+
+def count(name):
+    try:
+        with open(os.path.join(shared(), name)) as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- build
+def build(d, opts):
+    o = json.loads(opts)
+    stub = os.path.join(d, "stub")
+    sh = os.path.join(stub, "shared")
+    os.makedirs(sh, exist_ok=True)
+    write(os.path.join(sh, "modes.json"), json.dumps(o.get("modes", {})))
+    write(os.path.join(sh, "argv.jsonl"), "")
+    write(os.path.join(sh, "card-listen.txt"), "".join(r + "\n" for r in BASELINE))
+    if o.get("kingston_watcher"):
+        # `exit` or `held` from the start: every Kingston loop on fsp01 dies at its first sleep (one reading)
+        write(os.path.join(sh, "kingston-watcher"), o["kingston_watcher"])
+    if o.get("snapshot_dirty_end"):
+        write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
+    for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
+                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip"]),
+                        ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep"])):
+        for t in tools:
+            exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
+        os.makedirs(os.path.join(stub, host, "home"), exist_ok=True)
+    mnt = os.path.join(d, "mnt")
+    os.makedirs(mnt, exist_ok=True)
+    if o.get("known_file", True):
+        write(os.path.join(mnt, ".nvmeof-write-test"), "known\n")
+    cr = os.path.join(stub, "card", "root")
+    write(os.path.join(cr, "proc", "cmdline"), "BOOT_IMAGE=/vmlinuz root=/dev/nvme0n1p2 nr_cpus=8 quiet\n")
+    write(os.path.join(cr, "etc", "default", "grub"), 'GRUB_CMDLINE_LINUX="nr_cpus=8"\n')
+    write(os.path.join(cr, "boot", "grub", "grub.cfg"), "linux /vmlinuz nr_cpus=8\n")
+    for k in ("possible", "present", "online"):
+        write(os.path.join(cr, "sys", "devices", "system", "cpu", k), "0-7\n")
+    write(os.path.join(cr, "etc", "default", "bf3-cpu-limit"), "BF3_ONLINE_CPUS=8\n")
+    write(os.path.join(cr, "proc", "sys", "kernel", "random", "boot_id"), "3f1e0c56-0000-4000-8000-000000000001\n")
+    write(os.path.join(cr, "proc", "net", "dev"), "Inter-|   Receive |  Transmit\n face |bytes packets\n"
+          f"  {IFACE}: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n")
+    write(os.path.join(cr, "proc", "self", "limits"), LIMITS.format(soft=1024, hard=o.get("card_nofile_hard",
+                                                                                           1048576)))
+    write(os.path.join(cr, "etc", "ssh", "ssh_host_ed25519_key.pub"), f"256 {FPR} root@card (ED25519)\n")
+    # Addendum D: the iperf3 launcher's exec target (D4, X5), and the data device as a native-multipath head with
+    # one path device (D1, H22: what stage A records from sysfs)
+    write(os.path.join(cr, "usr", "bin", "iperf3"), "stub iperf3 exec target\n")
+    write(os.path.join(cr, "sys", "block", "nvme1n1", "queue", "iostats"), "1\n")
+    write(os.path.join(cr, "sys", "block", "nvme1n1", "stat"), "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
+    write(os.path.join(cr, "sys", "class", "nvme", "nvme1", "nvme1c1n1", "stat"),
+          "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
+    if o.get("marker_pending"):
+        write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-card-guard", "thermal-abort.json"), "{}")
+    # the boot log: benign XFS and NVMe lines of a normal boot (mount, queues; an nvme0 line the data-device rule
+    # must not read as the pool), plus a pool event before the session (`klog_boot`: "xfs" or "reset")
+    boot = ("1730790000.000000 card kernel: nvme nvme0: 8/0/0 default/read/poll queues\n"
+            "1730790001.000000 card kernel: nvme nvme1: creating 8 I/O queues.\n"
+            "1730790002.000000 card kernel: XFS (nvme1n1): Mounting V5 Filesystem\n"
+            "1730790003.000000 card kernel: XFS (nvme1n1): Ending clean mount\n"
+            "1730790004.000000 card kernel: nvme nvme0: I/O 3 QID 1 timeout, reset controller\n")
+    events = {"xfs": "card kernel: XFS (nvme1n1): metadata I/O error in \"xfs_buf_ioend\" at daddr 0x10\n",
+              "reset": "card kernel: nvme nvme1: I/O 7 QID 2 timeout, reset controller\n"}
+    if o.get("klog_boot"):
+        boot += "1730790005.000000 " + events[o["klog_boot"]]
+    write(os.path.join(sh, "klog.txt"), boot)
+    # a pool event during the session (`klog_xfs`: an XFS error; `klog_reset`: an NVMe-oF reset), visible to the
+    # journal once the first guarded run has a result
+    late = "".join("1730800000.000000 " + events[k] for k, opt in (("xfs", "klog_xfs"), ("reset", "klog_reset"))
+                   if o.get(opt))
+    write(os.path.join(sh, "klog-late.txt"), late)
+    if o.get("card_hold"):
+        write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-d37", "pool-hold.json"),
+              '{"session_id": "earlier"}\n')
+    tools = os.path.join(stub, "card", "tools")
+    # snapshot.sh as the real one decides: dirty while a `~/nv-stx-run-*` scratch dir exists (`scratch:1`, with the
+    # session's `<mount>/minio`), clean otherwise; `snapshot_dirty_end` keeps it dirty after the first guarded run
+    exe(os.path.join(tools, "snapshot.sh"),
+        "#!/bin/sh\nS=$MINIO_G1_STUB/../shared\n"
+        "if ls -d \"$HOME\"/nv-stx-run-* > /dev/null 2>&1 || { [ -e \"$S/snapshot-dirty-end\" ] && "
+        "[ -n \"$(ls \"$S/results\" 2> /dev/null)\" ]; }; then\n"
+        "  echo '{\"verdict\": \"dirty\", \"reasons\": [\"scratch:1\", \"mount-root-extra:minio\"]}'; exit 4\nfi\n"
+        "echo '{\"verdict\": \"clean\", \"reasons\": []}'\n")
+    # t2-precheck.sh: the real output's shape (two smart-log reads, `idle_rate`); T1 time grows by `t1_growth` s
+    # (default 1, the M4 boundary, so every full session is its PRESERVE)
+    g = o.get("t1_growth", 1)
+    t2 = {"schema": "nv-stx.m0.card-window.t2-precheck.v1", "elapsed_s": 60.0, "t2_time": [100, 100],
+          "idle_rate": 0.0, "first": {"epoch_s": 1.0, "smart": {"thm_temp1_total_time": 500,
+                                                               "thm_temp2_total_time": 100, "warning_temp_time": 7}},
+          "second": {"epoch_s": 61.0, "smart": {"thm_temp1_total_time": 500 + g, "thm_temp2_total_time": 100,
+                                                "warning_temp_time": 7}}}
+    if o.get("t2_broken"):
+        t2 = {"error": "smart-log read 1 failed"}
+    exe(os.path.join(tools, "t2-precheck.sh"), f"#!/bin/sh\necho '{json.dumps(t2)}'\n")
+    stage = os.path.join(stub, "card", "stage")
+    exe(os.path.join(stage, "minio-guarded.sh"), f"#!/bin/sh\nexec python3 -I '{HERE}' wrapper \"$@\"\n")
+    exe(os.path.join(stage, "objcheck.py"), "import json, sys\nprint(json.dumps({'ok': True, 'op': sys.argv[1]}))\n")
+    # the iperf3 launcher: writes its PID (the stub server's, after exec) to $1, as the driver's does for /usr/bin
+    exe(os.path.join(stage, "iperf3-pid"),
+        f"#!/bin/sh\necho $$ > \"$1\" || exit 3\nshift\nexec python3 -I '{HERE}' tool card iperf3 \"$@\"\n")
+    parity = o.get("config", {}).get("parity", 2)
+    exe(os.path.join(stage, "minio-baseline.sh"), f"#!/bin/sh\necho '{{\"standardSCParity\":{parity}}}'\n")
+    fr = os.path.join(stub, "fsp01", "root")
+    write(os.path.join(fr, "proc", "sys", "net", "ipv4", "ip_forward"), "0\n")
+    write(os.path.join(fr, "proc", "self", "limits"), LIMITS.format(soft=1024, hard=o.get("host_nofile_hard",
+                                                                                           1048576)))
+    kh = os.path.join(fr, "sys", "class", "nvme", "nvme0")
+    write(os.path.join(kh, "model"), o.get("kingston_model", "KINGSTON SNV3S1000G") + "                     \n")
+    hot = 78_000 if o.get("kingston_start_hot") else 40_000
+    for f, v in (("temp1_input", hot), ("temp1_crit", o.get("kingston_crit", 79_850)), ("temp1_max", 74_850),
+                 ("temp1_alarm", 0)):
+        write(os.path.join(kh, "hwmon0", f), f"{v}\n")
+    write(os.path.join(fr, "sys", "class", "nvme", "nvme1", "model"), "CT2000E100SSD8\n")
+    pyexec = "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-I', '{}', '{}', *sys.argv[1:]]))\n"
+    exe(os.path.join(stub, "fsp01", "stage", "warp_glue.py"), pyexec.format(HERE, "glue"))
+    # Addendum D: the staged warp answers `put|get --help` (D2, X12); stage A's fio on the card (D1, X11)
+    exe(os.path.join(stub, "fsp01", "stage", "warp"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool fsp01 warp \"$@\"\n")
+    exe(os.path.join(stage, "fio"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool card fio \"$@\"\n")
+    # the local side: pinned dummies, the stub card-guard and its build record, the stub SSM tool
+    b = os.path.join(d, "bin")
+    for n in ("minio-arm64", "mc-arm64", "warp-amd64"):
+        exe(os.path.join(b, n), f"#!/bin/sh\necho {n}\n")
+    exe(os.path.join(b, "mc-amd64"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool fsp01 mc \"$@\"\n")
+    exe(os.path.join(b, "card-guard"), f"#!/bin/sh\nexec python3 -I '{HERE}' guard \"$@\"\n")
+    exe(os.path.join(b, "ssm-secrets.py"), pyexec.format(HERE, "ssm"))
+    # the parameter store holds another session's parameter under the same prefix (the teardown must leave it), and
+    # with `ssm_same_exists` one with this session's own name (the driver must refuse to touch it)
+    pstore = os.path.join(sh, "ssm", "nottracked", "nv-stx")
+    for n, opt in (("minio-bf3-session-earlier.txt", True), ("minio-bf3-session-g1-test.txt",
+                                                            o.get("ssm_same_exists", False))):
+        if opt:
+            write(os.path.join(pstore, n), "MINIO_ROOT_USER=earlier\nMINIO_ROOT_PASSWORD=EarlierNotOurs000\n", 0o600)
+    pins = {"minio arm64": sha256(os.path.join(b, "minio-arm64")), "mc arm64": sha256(os.path.join(b, "mc-arm64")),
+            "mc amd64": sha256(os.path.join(b, "mc-amd64")), "warp amd64": sha256(os.path.join(b, "warp-amd64"))}
+    if o.get("pins_bad"):
+        pins["warp amd64"] = "0" * 64
+    write(os.path.join(d, "pins.json"), json.dumps(pins))
+    rec = {"profile": "release", "artifact_kind": "example", "package": "nv-stx-testkit",
+           "target": "aarch64-unknown-linux-gnu",
+           "binary": {"sha256": "0" * 64 if o.get("record_bad") else sha256(os.path.join(b, "card-guard"))}}
+    write(os.path.join(d, "card-guard.record.json"), json.dumps(rec))
+    q4 = "Operator answers, terminal /blockers, 2026-11-05 18:33"
+    reg = {"with-row": f"| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; {q4} | teardown | - |\n",
+           "no-row": "| 2026-11-05 | nv-stx2 | R07-S2 (R07, q1) | another session | teardown | - |\n",
+           "no-q4": "| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; no ruling | teardown | - |\n"}
+    write(os.path.join(d, "register.md"), "# register\n\n" + reg[o.get("register", "with-row")])
+    c = {"schema": "nv-stx.d37.minio-g1-session.v1", "session_id": "g1-test", "register_row": "R07-S1",
+         "register": os.path.join(d, "register.md"), "operator_ruling_ref": q4, "outbox": os.path.join(d, "outbox"),
+         "ssh_config": os.path.join(d, "ssh_config"), "card_host_keys": [FPR], "sf_card_ip": CARD_SF,
+         "sf_host_ip": HOST_SF, "sf_iface": IFACE, "mgmt_card_ips": MGMT, "port": PORT, "mount": mnt,
+         "data_device": "nvme1n1", "card_user": "ubuntu", "card_group": "ubuntu",
+         "minio_arm64": os.path.join(b, "minio-arm64"), "mc_arm64": os.path.join(b, "mc-arm64"),
+         "mc_amd64": os.path.join(b, "mc-amd64"), "warp_amd64": os.path.join(b, "warp-amd64"),
+         "card_guard": os.path.join(b, "card-guard"), "card_guard_record": os.path.join(d, "card-guard.record.json"),
+         "ssm_prefix": "/nottracked/nv-stx", "thermal_margin_c": 2, "host_watch_model": "KINGSTON SNV3S1000G",
+         "profile": "rehearsal", "parity": parity, "card_sudo": "all",
+         "tiers": [{"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+                    "warmup_s": 0}],
+         "iperf_streams": 4, "iperf_seconds": 1, "grace_s": 6, "wrapper_grace_s": 2, "clear_wait_s": 0,
+         "heartbeat_every_s": 0.5, "heartbeat_timeout_s": 2, "live_every_s": 1,
+         "local_tmp": os.path.join(d, "tmp"), "pool_hold": os.path.join(d, "pool-hold.json"),
+         "ssm_tool": os.path.join(b, "ssm-secrets.py"), "pins_file": os.path.join(d, "pins.json")}
+    if o.get("fio"):
+        # stage A on (D1): a pinned dummy fio on the workstation; the card runs the stub `fio` staged in its place
+        exe(os.path.join(b, "fio"), "#!/bin/sh\necho fio-dummy\n")
+        c.update({"fio": os.path.join(b, "fio"), "fio_sha256": sha256(os.path.join(b, "fio"))})
+    os.makedirs(c["local_tmp"], exist_ok=True)
+    if o.get("local_tmp_exists"):
+        # a directory of the same name that this session did not create: refused, and never removed
+        write(os.path.join(c["local_tmp"], "nv-stx-minio-g1-g1-test", "sentinel"), "not this session's\n")
+    for k, v in o.get("config", {}).items():
+        if v is None:
+            c.pop(k, None)
+        else:
+            c[k] = v
+    if o.get("pool_hold"):
+        write(c["pool_hold"], json.dumps({"why": "an earlier session"}))
+    write(os.path.join(d, "config.json"), json.dumps(c, indent=1))
+
+
+# ---------------------------------------------------------------------------------------------------------- tools
+def tool(host, name, argv):
+    log(host, name, argv)
+    m = modes()
+    if name == "nproc":
+        print(m.get("nproc", 8))
+    elif name == "systemctl":
+        if m.get("limit_missing") and "bf3-cpu-limit" in argv:
+            print("disabled" if argv[0] == "is-enabled" else "inactive")
+            return 1
+        print("enabled" if argv[0] == "is-enabled" else "active")
+    elif name == "findmnt":
+        print("/dev/nvme1n1 xfs" if "SOURCE,FSTYPE" in argv else "/dev/nvme1n1")
+    elif name == "ntpq":
+        print("leap=00, stratum=3, peer=4242, refid=x" if "rv" in argv else f"*{HOST_SF} .GPS. 1 u 1 64 377 0.1")
+    elif name == "pgrep":
+        pass
+    elif name == "ss":
+        if "state" in argv and "established" in argv:
+            return 0
+        port = next((a.split(":")[-1] for a in argv if a.startswith("sport")), None)
+        rows = []
+        # `-u` (UDP) reads the card's UDP sockets, empty unless a stub MinIO opened one (mode udp_row); TCP otherwise
+        udp = any(a.startswith("-") and "u" in a for a in argv)
+        path = os.path.join(shared(), "card-udp.txt" if udp else "card-listen.txt")
+        if host == "card" and os.path.exists(path):
+            with open(path) as f:
+                rows = [ln for ln in f.read().splitlines() if ln.strip()]
+        for ln in rows:
+            pid = ln.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in ln else ""
+            if pid and not os.path.exists(f"/proc/{pid}"):
+                continue  # a killed listener's socket is gone, as on the card
+            if port is None or f":{port} " in ln:
+                print(ln)
+    elif name == "ip":
+        return ip(host, argv, m)
+    elif name == "sleep":
+        return stub_sleep(argv)
+    elif name == "sudo":
+        a = argv[1:] if argv[:1] == ["-n"] else argv
+        if a[:1] == ["install"]:
+            keep, i = [], 1
+            while i < len(a):
+                if a[i] in ("-o", "-g"):
+                    i += 2
+                    continue
+                keep.append(a[i])
+                i += 1
+            return subprocess.call(["/usr/bin/install", *keep])
+        if a[:1] == ["rmdir"]:
+            return subprocess.call(["rmdir", *a[1:]])
+        if a[:1] == ["tee"] and len(a) == 2 and a[1].endswith("/proc/sys/vm/drop_caches"):
+            os.makedirs(os.path.dirname(a[1]), exist_ok=True)
+            with open(a[1], "a") as f:
+                f.write(sys.stdin.read())
+            bump("drop-caches")
+            return 0
+        if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
+            return tool(host, a[0], a[1:])
+        return 1
+    elif name == "nvme":
+        print(json.dumps({"critical_warning": int(m.get("critical_warning", 0))}))
+    elif name == "rdma":
+        print("0: mlx5_0: pd 4 cq 8 qp 2 cm_id 0 mr 0 ctx 0 srq 2")
+    elif name == "ovs-vsctl":
+        print("Bridge ovsbr1\n    Port p0")
+    elif name == "journalctl":
+        with open(os.path.join(shared(), "klog.txt")) as f:
+            sys.stdout.write(f.read())
+        res = os.path.join(shared(), "results")
+        if os.path.isdir(res) and os.listdir(res):
+            with open(os.path.join(shared(), "klog-late.txt")) as f:
+                sys.stdout.write(f.read())
+    elif name == "ssh-keygen":
+        with open(argv[-1]) as f:
+            sys.stdout.write(f.read())
+    elif name == "curl":
+        return curl(host, argv, m)
+    elif name == "iperf3":
+        return iperf3(host, argv)
+    elif name == "mc":
+        return 0
+    elif name == "warp":
+        return warp_help(argv)
+    elif name == "fio":
+        return fio(argv, m)
+    return 0
+
+
+def warp_help(argv):
+    """The staged warp on fsp01: `put|get --help` prints a help text in warp 1.3.1's shape (the flags the driver's
+    windows use); anything else is not a call the stub world expects."""
+    if len(argv) == 2 and argv[0] in ("put", "get") and argv[1] == "--help":
+        print(f"NAME:\n  warp {argv[0]} - benchmark {argv[0]} objects\n\nUSAGE:\n  warp {argv[0]} [FLAGS]\n\nFLAGS:\n"
+              "  --obj.size value     Size of each generated object. (default: \"10MiB\")\n"
+              "  --concurrent value   Run this many concurrent operations per warp client (default: 20)\n"
+              "  --duration value     Duration to run the benchmark. (default: 5m0s)\n")
+        return 0
+    print(f"stub warp: unexpected {argv}", file=sys.stderr)
+    return 2
+
+
+def fio(argv, m):
+    """Stage A's fio on the card (D1). `--rw=write` lays down the file (a few bytes, never 8 GiB); `--rw=read` needs it.
+    JSON as fio prints it: `jobs[0].<rw>.bw_bytes` (write 1.8e9, read 2.4e9 B/s) and `disk_util` for the device under
+    the file. Each pass's entry has both counters above zero (XFS metadata writes during a read), so judging a pass on
+    the other pass's counter is visible. Modes, each naming the pass it hits (`write`|`read`) unless boolean:
+    `fio_disk` (another device name), `fio_zero_ios` (that pass's own counter 0), `fio_no_disk_util`, `fio_rc` (exit 1 with the
+    JSON still printed, as fio on an I/O error), `fio_bad_json` (an error line, no JSON), `fio_zero_bw` (`bw_bytes` 0), `fio_keep_file` (the read pass leaves a
+    non-empty directory where the file was, so the driver's removal fails)."""
+    opt = dict(a[2:].split("=", 1) for a in argv if a.startswith("--") and "=" in a)
+    rw, path = opt.get("rw"), opt.get("filename", "")
+    if rw == "write":
+        write(path, "g1a\n")
+    elif rw == "read":
+        if not os.path.isfile(path):
+            print(f"fio: {path}: no such file for a read pass", file=sys.stderr)
+            return 1
+        if m.get("fio_keep_file"):
+            os.remove(path)
+            write(os.path.join(path, "held"), "x\n")
+    else:
+        return 1
+    failed = m.get("fio_rc") == rw
+    if failed:
+        # as fio on an I/O error: the error on stderr, the job's JSON still printed (with its error), exit 1
+        print("fio: io_u error on file: Input/output error", file=sys.stderr)
+    if m.get("fio_bad_json") == rw:
+        print("fio: error: no JSON for this pass")
+        return 0
+    bw = 0 if m.get("fio_zero_bw") == rw else (1.8e9 if rw == "write" else 2.4e9)
+    own, other = (8192, 2) if rw == "write" else (8192, 3)
+    if m.get("fio_zero_ios") == rw:
+        own = 0
+    ios = {"write_ios": own, "read_ios": other} if rw == "write" else {"read_ios": own, "write_ios": other}
+    job = {"jobname": "g1a", "error": 5 if failed else 0, "read": {"bw_bytes": 0, "io_bytes": 0},
+           "write": {"bw_bytes": 0, "io_bytes": 0}}
+    job[rw] = {"bw_bytes": int(bw), "io_bytes": 8 << 30}
+    out = {"fio version": "fio-3.36", "jobs": [job]}
+    if not m.get("fio_no_disk_util"):
+        out["disk_util"] = [{"name": m.get("fio_disk", "nvme1n1"), **ios, "util": 99.1}]
+    print(json.dumps(out, indent=1))
+    return 1 if failed else 0
+
+
+def ip(host, argv, m):
+    """`ip route get X` routes through a management device unless `route_fail` names X; `ip route` is a table."""
+    if argv[:2] == ["route", "get"]:
+        dst = argv[2]
+        if dst in m.get("route_fail", []):
+            print("RTNETLINK answers: Network is unreachable", file=sys.stderr)
+            return 2
+        dev = "tmfifo_net0" if dst.startswith("10.99.100.") else "eno1"
+        print(f"{dst} dev {dev} src 10.99.0.1 uid 1000 \n    cache ")
+        return 0
+    if argv[:1] == ["route"]:
+        print(f"10.99.98.0/24 dev {IFACE if host == 'card' else 'enp1s0f0np0'} proto kernel scope link\n"
+              "10.99.100.0/30 dev tmfifo_net0 proto kernel scope link")
+        return 0
+    return 1
+
+
+def stub_sleep(argv):
+    """fsp01's `sleep`. When `shared/kingston-watcher` says `exit` or `held` and the caller is the driver's Kingston
+    loop (its cmdline reads temp1_input), the loop's bash is SIGKILLed: `exit` then returns, so the loop's stdout
+    closes (EOF); `held` keeps that stdout open for 12 s (a dead watcher whose pipe does not close)."""
+    try:
+        with open(os.path.join(shared(), "kingston-watcher")) as f:
+            how = f.read().strip()
+    except OSError:
+        how = ""
+    if how in ("exit", "held"):
+        try:
+            with open(f"/proc/{os.getppid()}/cmdline", "rb") as f:
+                parent = f.read()
+        except OSError:
+            parent = b""
+        if b"temp1_input" in parent:
+            log("fsp01", "kingston-watcher-killed", [how, str(os.getppid())])
+            os.kill(os.getppid(), signal.SIGKILL)
+            if how == "held":
+                time.sleep(12)
+            return 0
+    try:
+        time.sleep(float(argv[0]) if argv else 0)
+    except ValueError:
+        pass
+    return 0
+
+
+def curl(host, argv, m):
+    url = next(a for a in argv if a.startswith("https://"))
+    # host:port with the port after the last colon, so a bracketed IPv6 host (`[::1]`) stays whole
+    ip_, _, port = url.split("//", 1)[1].split("/", 1)[0].rpartition(":")
+    if "/minio/health/" in url:
+        first = os.path.join(shared(), "health-first")
+        if not os.path.exists(first):
+            write(first, str(time.time()))
+        with open(first) as f:
+            t0 = float(f.read())
+        if time.time() - t0 < float(m.get("health_delay_s", 0)):
+            print("000", end="")
+            return 7
+        down = m.get("health_down_after_glue")
+        if down is not None and count("glue-count") >= int(down):
+            log(host, "health-down", [url])
+            print("000", end="")
+            return 7
+        # as a real MinIO: no answer before the server listens (the stub wrapper writes minio.pid, then its row), so
+        # a health 200 always follows the new pid file, as on the card
+        with open(os.path.join(shared(), "card-listen.txt")) as f:
+            live = [ln for ln in f.read().splitlines() if f":{port} " in ln and '"minio"' in ln
+                    and os.path.exists("/proc/" + ln.split("pid=", 1)[1].split(",", 1)[0])]
+        if not live:
+            print("000", end="")
+            return 7
+        print("200", end="")
+        return 0
+    if "-k" in argv:  # the driver's TCP probe: refused unless the injection opens this address, or (on the card) a
+        # live listening row's local column is exactly this address and port, as a real connect would find it
+        live_row = False
+        if host == "card" and not m.get("loopback_refuse"):
+            with open(os.path.join(shared(), "card-listen.txt")) as f:
+                for ln in f.read().splitlines():
+                    cols = ln.split()
+                    pid = ln.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in ln else ""
+                    if len(cols) >= 4 and cols[3] == f"{ip_}:{port}" and pid and os.path.exists(f"/proc/{pid}"):
+                        live_row = True
+        if ip_ in m.get("open", []) or live_row:
+            if "-v" in argv:  # curl -v's connect line names the address without its brackets
+                print(f"* Connected to {ip_.strip('[]')} ({ip_.strip('[]')}) port {port}", file=sys.stderr)
+            return 0
+        if "-v" in argv:  # as measured on curl 8.18: only the verbose connect line names ECONNREFUSED
+            print(f"* connect to {ip_} port {port} from 10.99.98.1 port 51000 failed: Connection refused",
+                  file=sys.stderr)
+        print(f"curl: (7) Failed to connect to {ip_} port {port} after 0 ms: Could not connect to server",
+              file=sys.stderr)
+        return 7
+    print(m.get("anon_code", "403"), end="")
+    return 0
+
+
+def iperf3(host, argv):
+    done = os.path.join(shared(), "iperf-client-done")
+    if host == "card":  # the one-shot server: ends after one client
+        write(os.path.join(shared(), "iperf-server-pids", str(os.getpid())), " ".join(argv))
+        t0 = time.time()
+        while not os.path.exists(done) and time.time() - t0 < 60:
+            time.sleep(0.1)
+        if os.path.exists(done):
+            os.remove(done)
+        print(json.dumps({"end": {"sum_received": {"bytes": 1}}}))
+        return 0
+    secs = int(argv[argv.index("-t") + 1])
+    rev = "-R" in argv
+    gbps = 2.0 if not rev else 2.2
+    payload = int(gbps * 1e9 * secs)
+    time.sleep(min(secs, 30))
+    netdev_add(tx=payload * OVERHEAD) if rev else netdev_add(rx=payload * OVERHEAD)
+    write(done, "1")
+    print(json.dumps({"end": {"sum_received": {"bytes": payload, "bits_per_second": gbps * 8e9}}}))
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- glue
+def glue(argv):
+    log("fsp01", "warp_glue", argv)
+    m = modes()
+    rest = argv[argv.index("--") + 1:]
+    op = rest[0]
+    size = int(rest[rest.index("--obj.size") + 1])
+    conc = int(rest[rest.index("--concurrent") + 1])
+    secs = float(rest[rest.index("--duration") + 1].rstrip("s"))
+    killed = os.path.join(shared(), "client-killed")
+
+    def on_term(signum, frame):
+        write(killed, f"{signum}\n")
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    time.sleep(secs)
+    rate = 0.5e9  # bytes/s
+    moved = rate * secs * (float(m.get("oracle_scale", 1.0)))
+    netdev_add(rx=moved * OVERHEAD) if op == "put" else netdev_add(tx=moved * OVERHEAD)
+    # the disk: a PUT writes what it moved; a GET window reads it from the drive unless the stub serves it from the
+    # page cache (mode cached_get), as a population that fits in RAM would without the drop
+    if op == "put":
+        disk_add(write_b=moved)
+    elif "--list-existing" in rest and not m.get("cached_get"):
+        disk_add(read_b=moved)
+    log("fsp01", "warp_flags", [op] + [x for x in rest if x in ("--list-existing", "--noclear", "--objects")])
+    bump("glue-count")
+    print(f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
+          f"{rate / size:.2f} obj/s\nThroughput, split into 1 x 1s:\n")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- wrapper
+def wrapper(argv):
+    log("card", "minio-guarded", argv)
+    a = {}
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--wipe":
+            i += 1
+            continue
+        a[argv[i]] = argv[i + 1] if i + 1 < len(argv) else ""
+        i += 2
+    rid, run, listen = a["--run-id"], a["--run-dir"], a["--listen"]
+    # what the data directory holds when this MinIO run starts (stage A's file must be gone before the listener)
+    dd = os.path.join(a.get("--drive", ""), "minio")
+    log("card", "drive-entries", [rid] + (sorted(os.listdir(dd)) if os.path.isdir(dd) else ["<no data dir>"]))
+    m = modes()
+    child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3600)", "server", run])
+    write(os.path.join(run, "minio.pid"), f"{child.pid}\n")
+    bind = f"0.0.0.0:{listen.rsplit(':', 1)[1]}" if m.get("wildcard") else listen
+    port = listen.rsplit(":", 1)[1]
+    rows = [f"LISTEN 0 4096 {bind} 0.0.0.0:* users:((\"minio\",pid={m.get('card_pid', child.pid)},fd=7))"]
+    # as the pinned MinIO does on the card (capture (b), evidence/runs/d37-minio-listener-card-20261105/; its
+    # getServerListenAddrs adds every loopback address): its own 127.0.0.1 and [::1] rows on the same port
+    if not m.get("no_loopback"):
+        lpid = m.get("loopback_pid", child.pid)
+        shared_by = ',("x",pid=1,fd=3)' if m.get("loopback_shared") else ""
+        rows.append(f"LISTEN 0 4096 127.0.0.1:{port} 0.0.0.0:* users:((\"minio\",pid={lpid},fd=9){shared_by})")
+        rows.append(f"LISTEN 0 4096 [::1]:{port} [::]:* users:((\"minio\",pid={lpid},fd=10))")
+    if m.get("extra_listener"):  # a second MinIO listener (a console, or a wildcard on another port)
+        rows.append(f"LISTEN 0 4096 {m['extra_listener']} 0.0.0.0:* users:((\"minio\",pid={child.pid},fd=8))")
+    lp = os.path.join(shared(), "card-listen.txt")
+    with open(lp, "a") as f:
+        f.write("".join(r + "\n" for r in rows))
+    up = os.path.join(shared(), "card-udp.txt")
+    udp_rows = ([f"UNCONN 0 0 10.99.98.2:9001 0.0.0.0:* users:((\"minio\",pid={child.pid},fd=12))"]
+                if m.get("udp_row") else [])
+    with open(up, "a") as f:
+        f.write("".join(r + "\n" for r in udp_rows))
+    rec = os.path.join(run, f"wrapper-{rid}.json")
+
+    def record(end, code):
+        # the real wrapper's record (minio-guarded.sh `record`), the fields the driver reads
+        write(rec, json.dumps({"schema": "nv-stx.d37.minio-guarded.v1", "run_id": rid, "end": end, "exit": code,
+                               "listen": listen, "pid": child.pid, "test_mode": bool(m.get("wrapper_test_mode"))}))
+
+    def clean():
+        child.terminate()
+        child.wait()
+        for path, mine in ((lp, rows), (up, udp_rows)):
+            with open(path) as f:
+                keep = [ln for ln in f.read().splitlines() if ln.strip() and ln not in mine]
+            with open(path, "w") as f:
+                f.write("".join(r + "\n" for r in keep))
+
+    def on_term(signum, frame):
+        clean()
+        record("guard-signal", 143)
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    marker = os.path.join(run, f"stop-{rid}")
+    while not os.path.exists(marker):
+        time.sleep(0.2)
+    clean()
+    record("marker", 0)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- guard
+def guard(argv):
+    log("card", "card-guard", argv)
+    cmd = argv[0]
+    with open(argv[argv.index("--def") + 1]) as f:
+        d = json.load(f)
+    rid = d["run_id"]
+    sh = shared()
+    os.makedirs(os.path.join(sh, "defs"), exist_ok=True)
+    write(os.path.join(sh, "defs", f"{rid}.json"), json.dumps(d))
+    marker = os.path.join(os.environ["HOME"], ".local", "state", "nv-stx-card-guard", "thermal-abort.json")
+    m = modes()
+    if cmd == "thermal-clear":
+        ok = m.get("clear", "ok") == "ok"
+        time.sleep(0.2)
+        if ok and os.path.exists(marker):
+            os.remove(marker)
+        print(json.dumps({"cleared": ok, "waited_s": 0.2, "reason": None if ok else "thermal-reentry-timeout"}))
+        return 0
+    mode = str(m.get("guard", {}).get(rid, ""))
+    t0 = time.time()
+    last_hb = [t0]
+    eof = [False]
+
+    def hb():
+        for _ in sys.stdin:
+            last_hb[0] = time.time()
+        eof[0] = True
+    if not mode.startswith("stdin-closed"):  # that mode closes fd 0 below; a blocked reader would keep the pipe open
+        threading.Thread(target=hb, daemon=True).start()
+    out = d["out_dir"]
+    os.makedirs(out, exist_ok=True)
+    trip = None
+    if mode == "start-refused":
+        end = {"kind": "StartFailed", "reason": "thermal-reentry-pending"}
+        return result(d, end, t0, None, [])
+    w = list(d["workload"])
+    stub_bin = os.path.join(os.environ["MINIO_G1_STUB"], "bin", os.path.basename(w[0]))
+    if w[0].startswith("/usr/bin/") and os.path.exists(stub_bin):
+        w[0] = stub_bin
+    with open(os.path.join(out, "workload.stdout"), "w") as so, open(os.path.join(out, "workload.stderr"), "w") as se:
+        p = subprocess.Popen(w, stdout=so, stderr=se, stdin=subprocess.DEVNULL, start_new_session=True)
+    parts = mode.split(":") if mode else [""]
+    kind = parts[0]
+    delay = float(parts[1]) if len(parts) > 1 else 0.0
+    value = parts[2] if len(parts) > 2 else None
+    end = None
+    samples = open(os.path.join(out, "samples.jsonl"), "w")
+    survivors = []
+    fired = False
+    # `kingston-hot-pulled-back`: the card pulls back once the driver's host stop has touched the run's stop marker
+    # (checked before the workload's own exit, which that marker also causes)
+    pull_back_on = None
+    while end is None:
+        time.sleep(0.2)
+        now = time.time()
+        samples.write(json.dumps({"t_s": round(now - t0, 2), "thermal_max_mc": 70000,
+                                  "thermal_hottest": "mlx5:0000:03:00.0:asic", "thermal_headroom_mc": 19000}) + "\n")
+        samples.flush()
+        if pull_back_on is not None and os.path.exists(pull_back_on):
+            group(p, signal.SIGTERM, 2)
+            end = {"kind": "PulledBack", "trigger": "nvme-t2-time", "source": "nvme-smart-log"}
+            log("card", "pulled-back-after-host-stop", [rid])
+            break
+        rc = p.poll()
+        if rc is not None:
+            end = {"kind": "Completed", "exit_code": rc}
+            if kind == "survivors":
+                survivors = [4242]
+            break
+        # `deaf`: this stub ignores its heartbeat (a real guard never does), so a workload outlives a dead driver
+        if kind not in ("stdin-closed", "deaf") and (eof[0] or now - last_hb[0] > d["heartbeat_timeout_s"]):
+            group(p, signal.SIGTERM, 2)
+            end = {"kind": "HeartbeatLost"}
+            break
+        if kind == "stdin-closed" and not fired and now - t0 >= delay:
+            # the guard's stdin breaks while the guard runs on: the driver's next heartbeat write fails, and that
+            # must count as a lost heartbeat even though this guard ends Completed
+            fired = True
+            os.close(0)
+            continue
+        if kind and not fired and now - t0 >= delay:
+            fired = True
+            kh = os.path.join(sh, "..", "fsp01", "root", "sys", "class", "nvme", "nvme0", "hwmon0", "temp1_input")
+            if kind == "thermal-abort":
+                group(p, signal.SIGKILL, 0)
+                trip = {"trigger": "thermal-critical-margin", "sensor": "mlx5:0000:03:00.0:asic", "reading_mc": 89000,
+                        "crit_mc": 91000, "cut_mc": 89000, "t_s": round(now - t0, 2)}
+                write(marker, json.dumps({"run_id": rid, "trip": trip}))
+                end = {"kind": "Aborted", "trigger": "thermal-abort", "source": "temperatures"}
+            elif kind == "pool":
+                group(p, signal.SIGTERM, 2)
+                end = {"kind": "Aborted", "trigger": "nvme-reset-or-timeout", "source": "kernel-log"}
+            elif kind == "pulled-back":
+                group(p, signal.SIGTERM, 2)
+                end = {"kind": "PulledBack", "trigger": "nvme-t2-time", "source": "nvme-smart-log"}
+            elif kind == "kingston-hot":
+                write(kh, f"{value or 78000}\n")
+                log("card", "kingston-hot", [str(value or 78000)])
+            elif kind == "kingston-hot-pulled-back":
+                # heat on both sides of one run: the host watch stops it first, then the card pulls back
+                write(kh, f"{value or 78000}\n")
+                log("card", "kingston-hot", [str(value or 78000)])
+                pull_back_on = os.path.join(os.path.dirname(os.path.dirname(out)), f"stop-{rid}")
+            elif kind == "kingston-stale":
+                os.chmod(kh, 0)
+            elif kind in ("kingston-watcher-exit", "kingston-watcher-held"):
+                write(os.path.join(sh, "kingston-watcher"), kind.rsplit("-", 1)[1])
+            elif kind == "lock-scratch":
+                # an entry in the card scratch that `rm -rf` cannot remove (a file in a 0555 directory): the
+                # teardown's removal fails, as it would on a card where something else holds the tree
+                lk = os.path.join(os.path.dirname(os.path.dirname(out)), "locked")
+                write(os.path.join(lk, "pinned"), "x\n")
+                os.chmod(lk, 0o555)
+                log("card", "lock-scratch", [lk])
+            elif kind == "rm-s3obj":
+                # the staged s3obj.py disappears after the stage check (out_dir is <scratch>/out/<run>)
+                s3 = os.path.join(os.path.dirname(os.path.dirname(out)), "s3obj.py")
+                if os.path.exists(s3):
+                    os.remove(s3)
+                    log("card", "rm-s3obj", [s3])
+        if now - t0 > d["max_duration_s"]:
+            group(p, signal.SIGTERM, 2)
+            end = {"kind": "MaxDuration"}
+    samples.close()
+    return result(d, end, t0, trip, survivors, bad_source=kind == "sources-bad")
+
+
+def group(p, sig, grace):
+    try:
+        os.killpg(p.pid, sig)
+    except ProcessLookupError:
+        return
+    try:
+        p.wait(timeout=grace or 2)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+
+
+def result(d, end, t0, trip, survivors, bad_source=False):
+    src = {s: "ok" for s in SOURCES}
+    src.update({"cooling": "cannot-signal", "cpufreq": "not-exposed"})
+    if bad_source:
+        src["temperatures"] = "unreadable"
+    plan = {"key": "mlx5:0000:03:00.0:asic", "action": "watch", "crit_mc": 91000, "cut_mc": 89000,
+            "warn_mc": 89000, "warn_source": "cut", "covered_by": None, "reason": "the card's ASIC"}
+    r = {"schema": "nv-stx.m0.card-guard.result.v1", "run_id": d["run_id"], "end": end, "labels": [],
+         "duration_s": round(time.time() - t0, 2), "sources": src, "survivors": survivors, "units_stopped": {},
+         "memory_locked": True, "privileged_sampler_exited": True, "throttle_signals": [], "fixture_root": None,
+         "last_samples": [], "thermal": {"margin_c": d.get("thermal_margin_c"), "sensors": [plan], "max_mc": 70000,
+                                         "hottest": plan["key"], "min_headroom_mc": 19000, "trip": trip}}
+    text = json.dumps(r)
+    write(os.path.join(d["out_dir"], "result.json"), text)
+    write(os.path.join(shared(), "results", f"{d['run_id']}.json"), text)
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:  # the driver is gone (a SIGKILLed driver): the result file above still exists
+        pass
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- ssm
+def ssm(argv):
+    """The stub SsmSecrets tool, on the driver's `local` host. Its parameter store is <stub>/shared/ssm/<full name>
+    (0600 files): `push` creates or updates and says which (as the real tool's "create"/"update" line), `list --mine
+    --json` prints the names under the prefix (never values), `delete NAME... --yes` removes exactly the named ones.
+    Every value pushed is also kept in <stub>/shared/ssm-pushed/ so a test can scan for it after the delete."""
+    cmd = argv[0]
+    log("local", "ssm", argv)
+    prefix = argv[argv.index("--prefix") + 1] if "--prefix" in argv else "/nottracked/default"
+    store = os.path.join(shared(), "ssm", prefix.strip("/"))
+    if cmd == "push":
+        name, dirp = argv[1], argv[argv.index("--dir") + 1]
+        if sorted(os.listdir(dirp)) != [name]:
+            print("stub ssm: the push directory holds more than the named file", file=sys.stderr)
+            return 1
+        existed = os.path.exists(os.path.join(store, name))
+        os.makedirs(store, mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(shared(), "ssm-pushed"), mode=0o700, exist_ok=True)
+        for dst in (os.path.join(store, name), os.path.join(shared(), "ssm-pushed", name)):
+            shutil.copyfile(os.path.join(dirp, name), dst)
+            os.chmod(dst, 0o600)
+        print(f"  {'update' if existed else 'create':<12} {name} -> v1 (read back, byte-identical)")
+        return 0
+    if cmd == "list":
+        names = sorted(os.listdir(store)) if os.path.isdir(store) else []
+        print(json.dumps([{"name": f"{prefix}/{n}", "description": "stub", "version": 1} for n in names]))
+        return 0
+    if cmd == "delete":
+        if "--yes" not in argv:
+            return 3
+        bad = 0
+        skip = {argv.index("--prefix") + 1} if "--prefix" in argv else set()
+        for i, n in enumerate(argv[1:], 1):
+            if n.startswith("--") or i in skip:
+                continue
+            p = os.path.join(store, n)
+            if os.path.exists(p):
+                os.remove(p)
+                print(f"  deleted    {prefix}/{n}")
+            else:
+                print(f"  not found  {prefix}/{n}", file=sys.stderr)
+                bad = 1
+        return bad
+    return 0
+
+
+def main():
+    cmd, rest = sys.argv[1], sys.argv[2:]
+    if cmd == "build":
+        build(rest[0], rest[1])
+        return 0
+    if cmd == "tool":
+        return tool(rest[0], rest[1], rest[2:])
+    if cmd == "guard":
+        return guard(rest)
+    if cmd == "wrapper":
+        return wrapper(rest)
+    if cmd == "glue":
+        return glue(rest)
+    if cmd == "ssm":
+        return ssm(rest)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

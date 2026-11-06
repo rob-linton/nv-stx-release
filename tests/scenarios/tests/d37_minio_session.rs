@@ -1,0 +1,2150 @@
+//! D37 MinIO G1 session driver (`tests/benchmarks/d36-raw-s3/t1/card/minio_session.py`; lane nv-stx2, 5 November
+//! 2026) against the stub world `tests/d37_minio_session/stubworld.py`: the card and fsp01 are stub hosts (`bash -s`
+//! with stub tools first on PATH), card-guard, the MinIO wrapper, warp and the SsmSecrets tool are stubs, and every
+//! stub records its argv. Nothing here reaches a card, a host, SSM or a network.
+//! - **PRESERVE:** a full session gates, stages, runs every guarded run (listener, objcheck, iperf3 L and -R, the
+//!   MinIO tier, the post-tier iperf3), keeps both windows on the netdev oracle, writes the summary with the EX-D0-16
+//!   label, and tears down completely (scratch, data directory, and under q8 the session's own SSM parameter deleted,
+//!   another session's parameter under the same prefix kept; on every stop path too). The credential
+//!   reaches no argv, transcript, ledger, raw file or summary. A pending thermal marker is cleared by
+//!   `thermal-clear` and the session runs; a pull-back is retried once and counts. `plan`, `rows` and `defs` run
+//!   nothing.
+//! - **DENY:** each gate stops before any host command (pool hold, register row, q4 ruling, pins, card-guard
+//!   record, a public SF address, iperf3's port, a missing margin or one below q5's 2 °C, a capped warp flag, `lo`,
+//!   an SSM prefix outside /nottracked/nv-stx, test-only keys without `MINIO_G1_TEST=1`; an SSM parameter that
+//!   already has the session's name: never created over, never deleted); a pool hold on the card stops the session
+//!   at its first card step.
+//!   Each injection stops the session at its named check and the teardown still completes: card thermal abort (the
+//!   fsp01 client is killed, the marker stays), an NVMe-oF reset (card-guard's abort, or a data-device reset line
+//!   between runs) and an XFS error, during the session or earlier in the card boot (pool hold written here and on
+//!   the card), a lost heartbeat, the Kingston at its cut, stale or hot at the start, a wildcard bind, an
+//!   open management address, a missing guard source, survivors, a start refusal, a card that does not cool,
+//!   `critical_warning`. An oracle mismatch keeps the windows out of the statistics. A teardown that cannot finish
+//!   blocks the next `run` until `teardown` completes.
+//! - **Oracles from the product types:** every definition the driver wrote deserialises into
+//!   `nv_stx_testkit::guard::RunDefinition` and passes `validate_definition` with the operator's margin 2 and the
+//!   D40 rules; every stub guard result deserialises into `GuardResult`, so the driver judges the real result shape;
+//!   the driver's `REQUIRED_SOURCES` is `runner::REQUIRED_GUARD_SOURCES`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use nv_stx_testkit::guard::{
+    GuardResult, RunDefinition, default_thermal_rules, validate_definition,
+};
+use nv_stx_testkit::runner::REQUIRED_GUARD_SOURCES;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const SESSION: &str = "g1-test";
+/// q8: the session's own SSM parameter, under /nottracked/nv-stx (the stub store keeps it at `STORE/<name>`).
+const OWN_PARAM: &str = "minio-bf3-session-g1-test.txt";
+const STORE: &str = "stub/shared/ssm/nottracked/nv-stx";
+const LABEL: &str = "MinIO arm only; 8 cores; EX-D0-16 NOT met by this record";
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn driver() -> PathBuf {
+    manifest().join("../../tests/benchmarks/d36-raw-s3/t1/card/minio_session.py")
+}
+
+fn stubworld() -> PathBuf {
+    manifest().join("tests/d37_minio_session/stubworld.py")
+}
+
+struct Bed {
+    dir: PathBuf,
+}
+
+impl Bed {
+    fn new(name: &str, opts: Value) -> Bed {
+        let dir = std::env::temp_dir().join(format!("d37s-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Command::new("python3")
+            .arg("-I")
+            .arg(stubworld())
+            .arg("build")
+            .arg(&dir)
+            .arg(opts.to_string())
+            .status()
+            .expect("HARNESS: python3 runs the stub world");
+        assert!(st.success(), "HARNESS: the stub world builds");
+        Bed { dir }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.dir.join(rel)
+    }
+
+    fn driver(&self, args: &[&str], test_env: bool) -> Output {
+        let mut c = Command::new("timeout");
+        c.arg("300")
+            .arg("python3")
+            .arg("-I")
+            .arg(driver())
+            .args(args)
+            .current_dir(&self.dir)
+            .env_remove("MINIO_G1_TEST");
+        if test_env {
+            c.env("MINIO_G1_TEST", "1");
+        }
+        let out = c.output().expect("HARNESS: the driver runs");
+        assert_ne!(
+            out.status.code(),
+            Some(124),
+            "HARNESS: the driver timed out"
+        );
+        out
+    }
+
+    fn run(&self) -> Output {
+        let cfg = self.p("config.json");
+        let stub = self.p("stub");
+        self.driver(
+            &[
+                "run",
+                "--config",
+                cfg.to_str().unwrap(),
+                "--runner",
+                "local",
+                "--stub",
+                stub.to_str().unwrap(),
+            ],
+            true,
+        )
+    }
+
+    fn ledger(&self) -> Value {
+        read_json(&self.p(&format!("outbox/{SESSION}/ledger.json")))
+    }
+
+    fn stop(&self) -> Option<String> {
+        self.ledger()["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "stop")
+            .map(|s| s["decision"].as_str().unwrap().to_owned())
+    }
+
+    fn stop_detail(&self) -> String {
+        self.ledger()["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "stop")
+            .map(|s| s["detail"].as_str().unwrap_or_default().to_owned())
+            .unwrap_or_default()
+    }
+
+    fn calls(&self) -> Vec<Value> {
+        let t = std::fs::read_to_string(self.p("stub/shared/argv.jsonl")).unwrap();
+        t.lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn host_calls(&self) -> usize {
+        self.calls().iter().filter(|c| c["host"] != "local").count()
+    }
+
+    fn teardown(&self) -> Output {
+        let cfg = self.p("config.json");
+        let stub = self.p("stub");
+        let ob = self.p(&format!("outbox/{SESSION}"));
+        self.driver(
+            &[
+                "teardown",
+                "--config",
+                cfg.to_str().unwrap(),
+                "--outbox",
+                ob.to_str().unwrap(),
+                "--runner",
+                "local",
+                "--stub",
+                stub.to_str().unwrap(),
+            ],
+            true,
+        )
+    }
+
+    /// The Kingston watch's `lost` steps as (run id, mechanism).
+    fn kingston_lost(&self) -> Vec<(String, String)> {
+        steps(&self.ledger(), "kingston")
+            .iter()
+            .map(|s| {
+                (
+                    s["run_id"].as_str().unwrap().to_owned(),
+                    s["mechanism"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Whether a stub tool logged a call whose name is `tool` (an injection's own log line).
+    fn logged(&self, tool: &str) -> bool {
+        self.calls().iter().any(|c| c["tool"] == tool)
+    }
+
+    fn resources(&self) -> Vec<String> {
+        self.ledger()["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .arg("-R")
+            .arg("u+rwX")
+            .arg(&self.dir)
+            .status();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn read_json(p: &Path) -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+    )
+    .unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "rc {:?}\nstdout {}\nstderr {}",
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+fn steps(l: &Value, id: &str) -> Vec<Value> {
+    l["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["id"] == id)
+        .cloned()
+        .collect()
+}
+
+fn files_under(d: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(d) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            files_under(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// The definitions the driver handed card-guard are the product's `RunDefinition`, valid, with the bed config's margin
+/// (2, q5's, unless the case sets a larger one) and the D40 rules; the stub results it judged are the product's
+/// `GuardResult`.
+fn product_shapes(b: &Bed, ran_a_guard: bool) {
+    let mut defs = Vec::new();
+    files_under(&b.p("stub/shared/defs"), &mut defs);
+    assert_eq!(
+        !defs.is_empty(),
+        ran_a_guard,
+        "HARNESS: the stub card-guard saw definitions exactly when a guarded step ran"
+    );
+    let margin = read_json(&b.p("config.json"))["thermal_margin_c"]
+        .as_f64()
+        .expect("HARNESS: the bed config has a margin");
+    let rules = serde_json::to_value(default_thermal_rules()).unwrap();
+    for p in &defs {
+        let d: RunDefinition = serde_json::from_str(&std::fs::read_to_string(p).unwrap())
+            .unwrap_or_else(|e| panic!("{}: not a RunDefinition: {e}", p.display()));
+        validate_definition(&d).unwrap_or_else(|e| panic!("{}: {e:?}", p.display()));
+        assert_eq!(d.thermal_margin_c, Some(margin), "{}", p.display());
+        assert_eq!(serde_json::to_value(&d.thermal_rules).unwrap(), rules);
+    }
+    let mut res = Vec::new();
+    files_under(&b.p("stub/shared/results"), &mut res);
+    for p in &res {
+        let _: GuardResult = serde_json::from_str(&std::fs::read_to_string(p).unwrap())
+            .unwrap_or_else(|e| panic!("{}: not a GuardResult: {e}", p.display()));
+    }
+}
+
+#[test]
+fn preserve_a_full_session_counts_and_tears_down() {
+    let b = Bed::new("full", json!({}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(l["label"], LABEL);
+    for id in [
+        "gate", "access", "pre", "stage", "listener", "objcheck", "check", "post",
+    ] {
+        assert_eq!(steps(&l, id).len(), 1, "step {id}: {l}");
+    }
+    assert_eq!(steps(&l, "reentry")[0]["decision"], "none-pending");
+    // the boot log's benign XFS mount lines and an nvme0 (boot SSD) line are not pool events
+    assert_eq!(steps(&l, "pre.pool")[0]["decision"], "clean", "{l}");
+    assert_eq!(steps(&l, "pre.kingston")[0]["decision"], "watched");
+    assert_eq!(
+        steps(&l, "pre.kingston")[0]["cut_mc"],
+        77_850,
+        "79.85 - 2 °C"
+    );
+    let tier: Vec<_> = steps(&l, "tier.t1");
+    assert_eq!(tier.last().unwrap()["decision"], "ok", "{l}");
+    let w = steps(&l, "window");
+    assert_eq!(w.len(), 2);
+    for x in &w {
+        assert_eq!(x["verdict"], "ok", "the netdev oracle agrees: {x}");
+        assert!((x["oracle_ratio"].as_f64().unwrap() - 1.0).abs() < 0.01);
+    }
+    assert!(steps(&l, "stop").is_empty(), "{l}");
+    // every guarded run counted or ended by itself as planned
+    for g in steps(&l, "guard") {
+        assert_eq!(
+            g["end"],
+            json!({"kind": "Completed", "exit_code": 0}),
+            "{g}"
+        );
+    }
+    // heartbeats flowed: the stub guard ends a run that hears none for 2 s, and the tier run lasted longer
+    let tr = read_json(&b.p("stub/shared/results/t1-minio-1.json"));
+    assert!(tr["duration_s"].as_f64().unwrap() > 2.0, "{tr}");
+    // every guarded run has its own run id, so the post-tier iperf3 never reuses (or overwrites) the pre-tier run's
+    // definition, out_dir or result (b05; checked on the outputs, whatever the host's `install` does with an existing
+    // file)
+    for rid in ["t1-iperf", "t1-iperf-r", "t1-iperf-post"] {
+        let r = read_json(&b.p(&format!("stub/shared/results/{rid}.json")));
+        assert_eq!(r["run_id"], rid, "{r}");
+    }
+    // Addendum C. The stage list holds s3obj.py beside objcheck.py and the iperf3 launcher, whose PID file is in the
+    // ledger before each iperf3 run (C4, C5)
+    let stage = &steps(&l, "stage")[0]["card"];
+    for f in ["objcheck.py", "s3obj.py", "bin/iperf3-pid"] {
+        assert!(
+            stage.as_array().unwrap().contains(&json!(f)),
+            "{f}: {stage}"
+        );
+    }
+    assert_eq!(
+        b.resources().iter().filter(|k| *k == "iperf-pid").count(),
+        3,
+        "{l}"
+    );
+    // the step-2 reads (C3): T1 growth at the 1 s boundary passes, both management routes resolve
+    let pre = &steps(&l, "pre")[0];
+    assert_eq!(pre["t1_growth_s"], 1.0, "{pre}");
+    assert_eq!(
+        pre["routes"],
+        json!({"10.99.100.2": "tmfifo_net0", "10.99.1.2": "eno1"})
+    );
+    assert!(
+        b.p(&format!("outbox/{SESSION}/raw/route-host.txt"))
+            .exists()
+    );
+    // the listener delta (C2, q12): the card's wildcard sshd rows are baseline; the three new rows are MinIO's SF bind
+    // and its own 127.0.0.1 and [::1] rows of the port, all by MinIO's pid
+    let ls = &steps(&l, "listener")[0];
+    assert!(
+        ls["baseline"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("0.0.0.0:22")),
+        "{ls}"
+    );
+    let delta: Vec<&str> = ls["delta"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(delta.len(), 3, "{ls}");
+    assert_eq!(
+        ls["loopback"],
+        json!(["127.0.0.1:9000", "[::1]:9000"]),
+        "{ls}"
+    );
+    // the raw read, against the pid the stub MinIO wrote: exactly the three approved rows, each by that pid alone, and
+    // no UDP socket of that pid
+    let raw =
+        std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/listener-ss.txt"))).unwrap();
+    let mut parts = raw.split("--\n");
+    let pid = parts.next().unwrap().trim().to_owned();
+    let tcp = parts.next().unwrap();
+    let udp = parts.next().unwrap_or_default();
+    for local in ["10.99.98.2:9000 ", "127.0.0.1:9000 ", "[::1]:9000 "] {
+        let hits: Vec<&str> = tcp.lines().filter(|ln| ln.contains(local)).collect();
+        assert_eq!(hits.len(), 1, "{local}: {raw}");
+        assert_eq!(hits[0].matches("pid=").count(), 1, "{local}: {raw}");
+        assert!(hits[0].contains(&format!("pid={pid},")), "{local}: {raw}");
+        assert!(delta.contains(&hits[0]), "{local}: {ls}");
+    }
+    assert!(!udp.contains(&format!("pid={pid},")), "{raw}");
+    // the two positive loopback probes ran on the card (from the stub's own call log, not the driver's), and the
+    // management probes from fsp01
+    let probes: Vec<(String, String)> = b
+        .calls()
+        .iter()
+        .filter(|c| c["tool"] == "curl" && c["argv"].as_array().unwrap().contains(&json!("-k")))
+        .map(|c| {
+            let url = c["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a.as_str().unwrap().starts_with("https://"))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned();
+            (c["host"].as_str().unwrap().to_owned(), url)
+        })
+        .collect();
+    for url in ["https://127.0.0.1:9000/", "https://[::1]:9000/"] {
+        assert!(
+            probes.contains(&("card".to_owned(), url.to_owned())),
+            "{url}: {probes:?}"
+        );
+    }
+    assert!(
+        probes.contains(&("fsp01".to_owned(), "https://10.99.1.2:9000/".to_owned())),
+        "{probes:?}"
+    );
+    // the Kingston watch never reported itself lost over seven watched runs that ended normally (C1)
+    assert!(b.kingston_lost().is_empty(), "{l}");
+    // health after the tier's last window (C7), the mid-session snapshot recorded with its expected reasons and
+    // deciding nothing (C4), every MinIO run's wrapper record read and not in test mode (C5)
+    assert_eq!(steps(&l, "tier.t1.health")[0]["decision"], "ok");
+    let ps = &steps(&l, "post.snapshot")[0];
+    assert_eq!(ps["decision"], "recorded");
+    assert_eq!(
+        ps["reasons"],
+        json!(["scratch:1", "mount-root-extra:minio"])
+    );
+    for rid in ["listener", "objcheck-1", "objcheck-2", "t1-minio-1"] {
+        let w = read_json(&b.p(&format!("outbox/{SESSION}/raw/wrapper-{rid}.json.raw")));
+        assert_eq!(w["test_mode"], false, "{rid}: {w}");
+    }
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert_eq!(s["label"], LABEL);
+    assert_eq!(s["qualifies"], json!(["EX-D0-16"]));
+    assert_eq!(
+        s["ruling"]["q4"],
+        "Operator answers, terminal /blockers, 2026-11-05 18:33"
+    );
+    assert_eq!(s["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(s["rows"][0]["n"], 2);
+    // teardown: scratch, data dir and local tmp gone; the mount's known file kept; SSM pushed, then deleted (q8)
+    assert!(!b.p("stub/card/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("stub/fsp01/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("mnt/minio").exists());
+    assert!(b.p("mnt/.nvmeof-write-test").exists());
+    assert!(!b.p("tmp/nv-stx-minio-g1-g1-test").exists());
+    // q8: list (the name is new), create, then at teardown delete exactly the session's own parameter and check it is
+    // gone; the other session's parameter under the same prefix is left alone
+    let ssm: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == "ssm")
+        .map(|c| c["argv"].clone())
+        .collect();
+    let verbs: Vec<_> = ssm.iter().map(|a| a[0].as_str().unwrap()).collect();
+    assert_eq!(verbs, ["list", "push", "delete", "list"], "{ssm:?}");
+    assert_eq!(ssm[1][1], OWN_PARAM);
+    assert_eq!(
+        ssm[2],
+        json!([
+            "delete",
+            OWN_PARAM,
+            "--prefix",
+            "/nottracked/nv-stx",
+            "--yes"
+        ]),
+        "exactly the session's own parameter"
+    );
+    assert!(!b.p(&format!("{STORE}/{OWN_PARAM}")).exists(), "deleted");
+    assert!(
+        b.p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
+            .exists(),
+        "another session's parameter is never deleted"
+    );
+    assert_eq!(
+        steps(&l, "teardown.ssm")[0]["name"],
+        format!("/nottracked/nv-stx/{OWN_PARAM}")
+    );
+    // the credential reached no argv, transcript, ledger, raw file or summary
+    let cred =
+        std::fs::read_to_string(b.p(&format!("stub/shared/ssm-pushed/{OWN_PARAM}"))).unwrap();
+    let pw = cred
+        .lines()
+        .find_map(|l| l.strip_prefix("MINIO_ROOT_PASSWORD="))
+        .unwrap();
+    assert_eq!(pw.len(), 40);
+    let mut all = Vec::new();
+    files_under(&b.p("outbox"), &mut all);
+    all.push(b.p("stub/shared/argv.jsonl"));
+    for p in &all {
+        let t = std::fs::read(p).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&t).contains(pw),
+            "the credential is in {}",
+            p.display()
+        );
+    }
+    assert!(!String::from_utf8_lossy(&o.stdout).contains(pw));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(pw));
+    // Addendum D. X11: with no fio configured, the summary says the media ceiling was not measured
+    assert_eq!(
+        s["media_ceiling"],
+        json!({"measured": false, "why": "no fio configured"}),
+        "{s}"
+    );
+    // X12: warp's put and get help, captured on fsp01 at stage.host into raw/, recorded and deciding nothing
+    for verb in ["put", "get"] {
+        let h = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/warp-{verb}-help.txt")))
+            .unwrap_or_else(|e| panic!("raw/warp-{verb}-help.txt: {e}"));
+        assert!(
+            h.contains(&format!("warp {verb} "))
+                && h.contains("--obj.size")
+                && h.contains("--concurrent"),
+            "{verb}: {h}"
+        );
+        assert!(h.trim_end().ends_with("rc=0"), "{verb}: {h}");
+    }
+    let wh = &steps(&l, "stage.warp-help")[0];
+    assert_eq!(wh["decision"], "recorded", "{wh}");
+    assert_eq!(wh["put"]["rc"], 0, "{wh}");
+    // X2: the floor and its formula, and both ends' readings (the judged /proc/self/limits value and the `ulimit -Hn`
+    // builtin, recorded) in raw/nofile.json
+    let nf = read_json(&b.p(&format!("outbox/{SESSION}/raw/nofile.json")));
+    assert_eq!(nf["floor"], 1088, "1024 + 16 x 4: {nf}");
+    assert_eq!(nf["max_concurrency"], 4, "{nf}");
+    assert_eq!(nf["formula"], "1024 + 16 x max concurrency", "{nf}");
+    for host in ["card", "fsp01"] {
+        assert_eq!(nf[host]["proc_limits_hard"], 1_048_576, "{host}: {nf}");
+        let u = nf[host]["ulimit_Hn"].as_str().unwrap_or_default();
+        assert!(
+            u == "unlimited" || (!u.is_empty() && u.bytes().all(|c| c.is_ascii_digit())),
+            "{host}: ulimit -Hn read {u:?}: {nf}"
+        );
+    }
+    // X5: the iperf3 launcher's sha256 (the staged bytes, hashed here by sha256sum: the stub's launcher) and its exec
+    // target, the target as found on the card, and the driver's own launcher text
+    let il = read_json(&b.p(&format!("outbox/{SESSION}/raw/iperf3-launcher.json")));
+    assert_eq!(il["staged_as"], "bin/iperf3-pid", "{il}");
+    assert_eq!(
+        il["sha256"],
+        sha256sum(&b.p("stub/card/stage/iperf3-pid")),
+        "{il}"
+    );
+    assert_eq!(
+        il["staged_is_driver_text"], false,
+        "the stub's launcher was staged: {il}"
+    );
+    assert_eq!(il["exec_target"], "/usr/bin/iperf3", "{il}");
+    let (text_sha, target, execs) = driver_launcher();
+    assert_eq!(il["driver_text_sha256"], text_sha, "{il}");
+    assert_eq!(target, "/usr/bin/iperf3");
+    assert!(execs, "the driver's launcher execs its recorded target");
+    assert_eq!(
+        il["target_on_card"]["sha256"],
+        sha256sum(&b.p("stub/card/root/usr/bin/iperf3")),
+        "{il}"
+    );
+    assert_eq!(il["target_on_card"]["realpath"], "/usr/bin/iperf3", "{il}");
+    product_shapes(&b, true);
+}
+
+/// The sha256 of a file by `sha256sum` (an oracle independent of the driver's hashing).
+fn sha256sum(p: &Path) -> String {
+    let o = Command::new("sha256sum")
+        .arg(p)
+        .output()
+        .expect("HARNESS: sha256sum runs");
+    assert!(o.status.success(), "HARNESS: sha256sum {}", p.display());
+    String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// The driver's own iperf3 launcher: (sha256 of its text, `IPERF3_TARGET`, whether the text execs that target).
+fn driver_launcher() -> (String, String, bool) {
+    let dir = driver().parent().unwrap().to_owned();
+    let code = format!(
+        "import hashlib, json, sys\nsys.path.insert(0, {dir:?})\nimport minio_session as m\n\
+         print(json.dumps([hashlib.sha256(m.IPERF3_LAUNCHER.encode()).hexdigest(), m.IPERF3_TARGET, \
+         ('exec ' + m.IPERF3_TARGET + ' ') in m.IPERF3_LAUNCHER]))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .output()
+        .expect("HARNESS: python3 runs");
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    (
+        v[0].as_str().unwrap().to_owned(),
+        v[1].as_str().unwrap().to_owned(),
+        v[2].as_bool().unwrap(),
+    )
+}
+
+#[test]
+fn the_required_sources_are_the_runners() {
+    let src = std::fs::read_to_string(driver()).unwrap();
+    let line = src
+        .lines()
+        .find(|l| l.starts_with("REQUIRED_SOURCES = "))
+        .expect("the driver names its required sources");
+    let list: Vec<String> =
+        serde_json::from_str(line.trim_start_matches("REQUIRED_SOURCES = ")).unwrap();
+    assert_eq!(list, REQUIRED_GUARD_SOURCES.to_vec());
+}
+
+#[test]
+fn plan_rows_and_defs_run_nothing() {
+    let b = Bed::new("plan", json!({}));
+    let cfg = b.p("config.json");
+    for cmd in ["plan", "rows", "defs"] {
+        let o = b.driver(&[cmd, "--config", cfg.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{cmd}: {}", text(&o));
+        if cmd == "defs" {
+            let defs: Vec<RunDefinition> = serde_json::from_slice(&o.stdout).unwrap();
+            assert_eq!(defs.len(), 2);
+            for d in &defs {
+                validate_definition(d).unwrap();
+                assert_eq!(d.thermal_margin_c, Some(2.0));
+            }
+        }
+        if cmd == "rows" {
+            let t = String::from_utf8_lossy(&o.stdout);
+            assert!(
+                t.contains("R07-S1")
+                    && t.contains("Operator answers, terminal /blockers, 2026-11-05 18:33")
+            );
+        }
+    }
+    assert!(b.calls().is_empty(), "nothing ran: {:?}", b.calls());
+    assert!(!b.p("outbox").exists());
+}
+
+/// q5's 2 °C is the floor, not a fixed value: 2 and a larger margin are accepted and carried into every definition.
+#[test]
+fn preserve_the_margin_floor_accepts_2_and_more() {
+    for m in [2.0, 5.0] {
+        let b = Bed::new(
+            &format!("margin-{m}"),
+            json!({"config": {"thermal_margin_c": m}}),
+        );
+        let cfg = b.p("config.json");
+        let o = b.driver(&["defs", "--config", cfg.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{m}: {}", text(&o));
+        let defs: Vec<RunDefinition> = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(defs.len(), 2);
+        for d in &defs {
+            validate_definition(d).unwrap();
+            assert_eq!(d.thermal_margin_c, Some(m));
+        }
+        assert!(b.calls().is_empty(), "defs ran nothing");
+    }
+}
+
+fn scored_windows(l: &Value) -> Vec<Value> {
+    steps(l, "window")
+        .into_iter()
+        .filter(|s| s["decision"] != "populate" && s["decision"] != "warmup")
+        .collect()
+}
+
+fn get_tier() -> serde_json::Value {
+    json!([{"name": "g1", "op": "get", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+            "warmup_s": 0, "warp_flags": ["--objects", "8"]}])
+}
+
+/// XO order (6 Nov 2026): a GET window reads the disk. The population is one `--noclear` upload, the page cache is
+/// dropped before every scored window, each window reads the population with `--list-existing`, and a window whose
+/// data device read its bytes counts, with its disk read recorded.
+#[test]
+fn preserve_a_get_window_that_reads_the_disk_counts() {
+    let b = Bed::new("get-disk", json!({"config": {"tiers": get_tier()}}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let scored: Vec<_> = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        assert!(s["decision"].as_str().unwrap().starts_with("ok"), "{s}");
+        assert_eq!(s["caches_dropped"], true, "{s}");
+        assert!(s["disk_read_B"].as_f64().unwrap() > 0.0, "{s}");
+    }
+    let flags: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == "warp_flags")
+        .collect();
+    assert!(
+        flags
+            .iter()
+            .any(|c| c["argv"] == json!(["get", "--objects", "--noclear"])),
+        "{flags:?}"
+    );
+    assert_eq!(
+        flags
+            .iter()
+            .filter(|c| c["argv"] == json!(["get", "--list-existing", "--noclear"]))
+            .count(),
+        2
+    );
+}
+
+/// The other half: a GET window served from the page cache (the data device read nothing) is NoData, never a result.
+#[test]
+fn deny_a_get_window_served_from_the_page_cache() {
+    let b = Bed::new(
+        "get-cached",
+        json!({"config": {"tiers": get_tier()}, "modes": {"cached_get": true}}),
+    );
+    let _ = b.run();
+    let l = b.ledger();
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        assert_eq!(s["decision"], "nodata-cached", "{s}");
+    }
+}
+
+/// card_sudo has no default: a config without it, or with a value outside all/reads/none, is refused before any host
+/// command, so no session uses card-side sudo unless its config says so (operator q17).
+#[test]
+fn deny_a_missing_or_unknown_card_sudo() {
+    for (tag, v) in [("absent", serde_json::Value::Null), ("bad", json!("yes"))] {
+        let b = Bed::new(&format!("sudo-{tag}"), json!({"config": {"card_sudo": v}}));
+        let cfg = b.p("config.json");
+        let o = b.driver(&["defs", "--config", cfg.to_str().unwrap()], true);
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert!(text(&o).contains("card_sudo"), "{tag}: {}", text(&o));
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
+
+#[test]
+fn preserve_a_pending_marker_is_cleared_then_the_session_runs() {
+    let b = Bed::new("mark", json!({"marker_pending": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(steps(&b.ledger(), "reentry")[0]["decision"], "cleared");
+    assert!(
+        b.calls()
+            .iter()
+            .any(|c| c["tool"] == "card-guard" && c["argv"][0] == "thermal-clear")
+    );
+}
+
+#[test]
+fn preserve_one_pull_back_is_retried_and_counts() {
+    let b = Bed::new(
+        "pulled",
+        json!({"modes": {"guard": {"t1-minio-1": "pulled-back:1"}}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let t: Vec<_> = steps(&l, "tier.t1")
+        .iter()
+        .map(|s| s["decision"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t, ["pulled-back", "ok"], "{l}");
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    let v: Vec<_> = s["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["verdict"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        v.contains(&"throttled".to_owned()) && v.iter().filter(|x| *x == "ok").count() == 2,
+        "{v:?}"
+    );
+}
+
+#[test]
+fn deny_the_gates_stop_before_any_host_command() {
+    let t = |flags: &[&str]| -> Value {
+        json!([{"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+                "warmup_s": 0, "warp_flags": flags}])
+    };
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("hold", json!({"pool_hold": true}), "gate.pool-hold"),
+        ("norow", json!({"register": "no-row"}), "gate.register"),
+        ("noq4", json!({"register": "no-q4"}), "gate.ruling"),
+        ("pins", json!({"pins_bad": true}), "gate.pin"),
+        ("rec", json!({"record_bad": true}), "gate.card-guard"),
+    ];
+    for (name, opts, want) in cases {
+        let b = Bed::new(&format!("gate-{name}"), opts);
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        assert_eq!(b.stop().as_deref(), Some(want), "{name}");
+        assert_eq!(b.host_calls(), 0, "{name}: {:?}", b.calls());
+        assert_eq!(b.ledger()["teardown"], "complete");
+    }
+    // the config refusals exit 3 before an outbox exists
+    let bad: Vec<(&str, Value, &str)> = vec![
+        (
+            "public",
+            json!({"sf_card_ip": "192.0.2.10"}),
+            "sf_card_ip must be a private",
+        ),
+        ("iperfport", json!({"port": 5201}), "not iperf3's 5201"),
+        (
+            "nomargin",
+            json!({"thermal_margin_c": null}),
+            "thermal_margin_c missing",
+        ),
+        (
+            "negmargin",
+            json!({"thermal_margin_c": -1}),
+            "thermal_margin_c must be a finite number",
+        ),
+        // q5: the operator's margin is 2 °C; less than that is refused
+        (
+            "margin0",
+            json!({"thermal_margin_c": 0}),
+            "thermal_margin_c must be a finite number >= 2.0",
+        ),
+        (
+            "margin1",
+            json!({"thermal_margin_c": 1}),
+            "thermal_margin_c must be a finite number >= 2.0",
+        ),
+        (
+            "margin19",
+            json!({"thermal_margin_c": 1.9}),
+            "thermal_margin_c must be a finite number >= 2.0",
+        ),
+        (
+            "lo",
+            json!({"sf_iface": "lo"}),
+            "sf_iface must be the SF netdev",
+        ),
+        (
+            "ssmprefix",
+            json!({"ssm_prefix": "/nottracked/claude-code-session-observer"}),
+            "ssm_prefix must be /nottracked/nv-stx",
+        ),
+        (
+            "capped",
+            json!({"tiers": t(&["--rps-limit", "10"])}),
+            "q4: no cap",
+        ),
+    ];
+    for (name, cfg, want) in bad {
+        let b = Bed::new(&format!("cfg-{name}"), json!({"config": cfg}));
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(want),
+            "{name}: {}",
+            text(&o)
+        );
+        assert!(b.calls().is_empty() && !b.p("outbox").exists(), "{name}");
+    }
+    // without MINIO_G1_TEST=1 the test-only keys and the local runner are refused
+    let b = Bed::new("notest", json!({}));
+    let cfg = b.p("config.json");
+    let stub = b.p("stub");
+    let o = b.driver(
+        &[
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--runner",
+            "local",
+            "--stub",
+            stub.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("is a test-only override"),
+        "{}",
+        text(&o)
+    );
+    assert!(b.calls().is_empty() && !b.p("outbox").exists());
+}
+
+/// Each injection stops the session at its named check, and the teardown still completes.
+fn stops_at(name: &str, opts: Value, want: &str) -> Bed {
+    let b = Bed::new(name, opts);
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+    assert_eq!(b.stop().as_deref(), Some(want), "{name}: {}", b.ledger());
+    assert_eq!(b.ledger()["teardown"], "complete", "{name}: {}", b.ledger());
+    assert!(
+        !b.p("mnt/minio").exists(),
+        "{name}: the data dir is removed"
+    );
+    assert!(
+        !b.p("stub/card/home/nv-stx-run-minio-g1-test").exists(),
+        "{name}"
+    );
+    // q8 on every exit path: the session's own parameter is gone, the other session's one is kept
+    assert!(!b.p(&format!("{STORE}/{OWN_PARAM}")).exists(), "{name}");
+    assert!(
+        b.p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
+            .exists(),
+        "{name}"
+    );
+    product_shapes(&b, !want.starts_with("pre."));
+    b
+}
+
+/// q8: a parameter that already has this session's name belongs to someone else. The driver refuses before creating
+/// anything, and the teardown deletes nothing.
+#[test]
+fn deny_an_existing_parameter_name_is_never_created_over_or_deleted() {
+    let b = Bed::new("ssmsame", json!({"ssm_same_exists": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("local.ssm-exists"), "{l}");
+    assert_eq!(l["teardown"], "complete", "{l}");
+    let verbs: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == "ssm")
+        .map(|c| c["argv"][0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(verbs, ["list"], "no push, no delete");
+    let kept = std::fs::read_to_string(b.p(&format!("{STORE}/{OWN_PARAM}"))).unwrap();
+    assert!(
+        kept.contains("MINIO_ROOT_USER=earlier"),
+        "untouched: {kept}"
+    );
+    for id in ["access", "pre", "stage"] {
+        assert!(
+            steps(&l, id).is_empty(),
+            "the session stopped before {id}: {l}"
+        );
+    }
+}
+
+/// One 10 s window, so an injection fired 1-2 s into the MinIO run (and the 4 s stale bound after it) lands inside it.
+fn long_window() -> Value {
+    json!([{"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 10, "windows": 1,
+            "warmup_s": 0}])
+}
+
+#[test]
+fn deny_a_card_thermal_abort_kills_the_client_and_keeps_the_marker() {
+    let b = stops_at(
+        "thermal",
+        json!({"modes": {"guard": {"t1-minio-1": "thermal-abort:2"}}, "config": {"tiers": long_window()}}),
+        "guard.thermal-abort",
+    );
+    assert!(
+        b.p("stub/shared/client-killed").exists(),
+        "the fsp01 warp client was killed"
+    );
+    assert!(
+        b.p("stub/card/home/.local/state/nv-stx-card-guard/thermal-abort.json")
+            .exists(),
+        "the driver never removes the re-entry marker"
+    );
+}
+
+/// q4: a pool event writes the hold here and on the card, and every later session waits for the operator. Events:
+/// card-guard's NVMe-oF reset abort; an XFS error or an NVMe-oF reset of the data device seen between guarded runs;
+/// either one earlier in this card boot (before the session started: the step-2 boot-wide scan, before staging).
+#[test]
+fn deny_pool_events_write_the_hold_and_the_next_session_waits() {
+    for (name, opts, guarded) in [
+        (
+            "pool",
+            json!({"modes": {"guard": {"listener": "pool:0"}}}),
+            true,
+        ),
+        ("xfs", json!({"klog_xfs": true}), true),
+        ("reset", json!({"klog_reset": true}), true),
+        ("bootxfs", json!({"klog_boot": "xfs"}), false),
+        ("bootreset", json!({"klog_boot": "reset"}), false),
+    ] {
+        let b = if guarded {
+            stops_at(name, opts, "pool.hold")
+        } else {
+            let b = Bed::new(name, opts);
+            let o = b.run();
+            assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+            let l = b.ledger();
+            assert_eq!(b.stop().as_deref(), Some("pool.hold"), "{name}: {l}");
+            assert!(steps(&l, "stage").is_empty(), "{name}: nothing staged: {l}");
+            assert_eq!(l["teardown"], "complete", "{name}: {l}");
+            product_shapes(&b, false);
+            b
+        };
+        let card = read_json(&b.p("stub/card/home/.local/state/nv-stx-d37/pool-hold.json"));
+        assert_eq!(card["session_id"], SESSION, "{name}: the card keeps a copy");
+        assert!(
+            b.stop_detail().contains("tell the XO and the operator"),
+            "{name}"
+        );
+        // the next session (its own id and register row) stops at the hold before any host command
+        let mut c = read_json(&b.p("config.json"));
+        c["session_id"] = json!("g1-next");
+        std::fs::write(b.p("config.json"), c.to_string()).unwrap();
+        let mut reg = std::fs::read_to_string(b.p("register.md")).unwrap();
+        reg.push_str(
+            "| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-next; Operator answers, terminal /blockers, \
+             2026-11-05 18:33 | teardown | - |\n",
+        );
+        std::fs::write(b.p("register.md"), reg).unwrap();
+        let n = b.host_calls();
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        let l = read_json(&b.p("outbox/g1-next/ledger.json"));
+        assert_eq!(
+            steps(&l, "stop")[0]["decision"],
+            "gate.pool-hold",
+            "{name}: {l}"
+        );
+        assert_eq!(b.host_calls(), n, "{name}: the held session ran nothing");
+        let h = read_json(&b.p("pool-hold.json"));
+        assert_eq!(h["session_id"], SESSION, "{name}");
+        assert!(
+            h["clear"]
+                .as_str()
+                .unwrap()
+                .contains("operator confirms the pool")
+        );
+    }
+}
+
+/// A hold on the card (left by a session from another checkout or account) stops this session at its first card step,
+/// with no local hold file: nothing is staged and no guarded run starts.
+#[test]
+fn deny_a_card_side_pool_hold_without_a_local_one() {
+    let b = Bed::new("cardhold", json!({"card_hold": true}));
+    assert!(!b.p("pool-hold.json").exists(), "HARNESS: no local hold");
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("gate.pool-hold"), "{l}");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+    assert!(
+        steps(&l, "pre.pool").is_empty(),
+        "the boot scan never ran: {l}"
+    );
+    assert_eq!(l["teardown"], "complete", "{l}");
+    product_shapes(&b, false);
+    // the driver never removes the card's hold
+    assert!(
+        b.p("stub/card/home/.local/state/nv-stx-d37/pool-hold.json")
+            .exists()
+    );
+}
+
+#[test]
+fn deny_guard_and_listener_injections_stop_at_their_check() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "hb",
+            json!({"modes": {"health_delay_s": 3}, "config": {"heartbeat_every_s": 3}}),
+            "guard.HeartbeatLost",
+        ),
+        // the guard's stdin breaks while it runs on (it ends Completed): a failed heartbeat write still stops. The
+        // MinIO tier run with one 10 s window, so heartbeats are written after the break on any machine
+        (
+            "hbwrite",
+            json!({"modes": {"guard": {"t1-minio-1": "stdin-closed:0"}}, "config": {"tiers": long_window()}}),
+            "guard.heartbeat",
+        ),
+        (
+            "wildcard",
+            json!({"modes": {"wildcard": true}}),
+            "listener.wildcard",
+        ),
+        (
+            "open",
+            json!({"modes": {"open": ["10.99.1.2"]}}),
+            "listener.open:10.99.1.2",
+        ),
+        (
+            "srcbad",
+            json!({"modes": {"guard": {"listener": "sources-bad"}}}),
+            "guard.sources",
+        ),
+        (
+            "surv",
+            json!({"modes": {"guard": {"objcheck-1": "survivors"}}}),
+            "guard.survivors",
+        ),
+        (
+            "startref",
+            json!({"modes": {"guard": {"listener": "start-refused"}}}),
+            "guard.thermal-abort",
+        ),
+        (
+            "marknot",
+            json!({"marker_pending": true, "modes": {"clear": "no"}}),
+            "reentry.not-cleared",
+        ),
+        (
+            "cw",
+            json!({"modes": {"critical_warning": 4}}),
+            "pre.critical-warning",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want) in cases {
+            s.spawn(move || {
+                stops_at(name, opts, want);
+            });
+        }
+    });
+}
+
+#[test]
+fn deny_the_host_kingston_watch() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "khot",
+            json!({"modes": {"guard": {"t1-minio-1": "kingston-hot:1"}}, "config": {"tiers": long_window()}}),
+            "guard.host-thermal-abort",
+        ),
+        (
+            "khotstart",
+            json!({"kingston_start_hot": true}),
+            "pre.kingston-at-start",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want) in cases {
+            s.spawn(move || {
+                stops_at(name, opts, want);
+            });
+        }
+        // Heat on both sides of one run (round-2 gates HIGH): the Kingston at its cut stops the host side, then the
+        // card pulls back. The host stop wins: the session ends `host-thermal-abort` and never retries the tier
+        // with the host watch already spent.
+        s.spawn(|| {
+            let b = stops_at(
+                "khotpb",
+                json!({"modes": {"guard": {"t1-minio-1": "kingston-hot-pulled-back:1"}},
+                       "config": {"tiers": long_window()}}),
+                "guard.host-thermal-abort",
+            );
+            // The injection fired: the run's guard really ended `PulledBack` (after the host stop's marker).
+            let l = b.ledger();
+            assert!(
+                steps(&l, "guard")
+                    .iter()
+                    .any(|g| g["run_id"] == "t1-minio-1" && g["decision"] == "PulledBack"),
+                "{l}"
+            );
+            assert!(
+                !b.p("stub/shared/defs/t1-minio-2.json").exists(),
+                "no retry after a host stop: {l}"
+            );
+        });
+        // A silent watcher is caught inside the window by the stale layer, not only by the end check after
+        // the run (mutant b55: the in-run stale check disabled still stops the session, at the end).
+        s.spawn(|| {
+            let b = stops_at(
+                "kstale",
+                json!({"modes": {"guard": {"t1-minio-1": "kingston-stale:1"}}, "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert_eq!(
+                b.kingston_lost(),
+                [("t1-minio-1".to_owned(), "stale".to_owned())],
+                "{}",
+                b.ledger()
+            );
+            assert!(
+                b.p("stub/shared/client-killed").exists(),
+                "the stale stop killed the fsp01 client inside the window"
+            );
+        });
+    });
+}
+
+#[test]
+fn deny_an_oracle_mismatch_keeps_the_windows_out_of_the_statistics() {
+    let b = Bed::new("oracle", json!({"modes": {"oracle_scale": 0.5}}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let w = steps(&b.ledger(), "window");
+    assert_eq!(w.len(), 2);
+    for x in &w {
+        assert_eq!(x["verdict"], "nodata-oracle", "{x}");
+    }
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert!(s["rows"].as_array().unwrap().is_empty(), "{s}");
+}
+
+#[test]
+fn deny_an_incomplete_teardown_blocks_the_next_run() {
+    let b = Bed::new("torn", json!({"known_file": false}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "incomplete");
+    assert_eq!(l["teardown_problems"], json!(["card-listeners-or-mount"]));
+    let n = b.calls().len();
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("has no complete teardown"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(b.calls().len(), n, "the refused run called nothing");
+    std::fs::write(b.p("mnt/.nvmeof-write-test"), "known\n").unwrap();
+    let cfg = b.p("config.json");
+    let stub = b.p("stub");
+    let ob = b.p(&format!("outbox/{SESSION}"));
+    let o = b.driver(
+        &[
+            "teardown",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--outbox",
+            ob.to_str().unwrap(),
+            "--runner",
+            "local",
+            "--stub",
+            stub.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(b.ledger()["teardown"], "complete");
+}
+
+// ------------------------------------------------------------------------------------------- Addendum C (5 Nov 2026)
+
+/// HIGH-1 (C1): the host Kingston watch never ends silently while a run is up. Each layer has its own case: the
+/// watcher exits after one reading (stdout EOF); it dies mid-window with its pipe held open (no EOF: only the stale
+/// bound, whether or not the process exists); it dies at once with the pipe held in a short run (the end check, or
+/// the stale bound if that run outlasts it). Each stops as `host-thermal-stale` and names its mechanism.
+#[test]
+fn deny_the_kingston_watcher_never_stops_silently() {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let b = stops_at(
+                "kwexit",
+                json!({"kingston_watcher": "exit", "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert!(b.logged("kingston-watcher-killed"), "the injection fired");
+            assert_eq!(
+                b.kingston_lost(),
+                [("listener".to_owned(), "eof".to_owned())],
+                "{}",
+                b.ledger()
+            );
+        });
+        s.spawn(|| {
+            let b = stops_at(
+                "kwheld",
+                json!({"modes": {"guard": {"t1-minio-1": "kingston-watcher-held:1"}},
+                       "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert!(b.logged("kingston-watcher-killed"), "the injection fired");
+            assert_eq!(
+                b.kingston_lost(),
+                [("t1-minio-1".to_owned(), "stale".to_owned())],
+                "{}",
+                b.ledger()
+            );
+            assert!(
+                b.p("stub/shared/client-killed").exists(),
+                "the stale stop killed the fsp01 client inside the window"
+            );
+        });
+        s.spawn(|| {
+            let b = stops_at(
+                "kwheldstart",
+                json!({"kingston_watcher": "held", "config": {"tiers": long_window()}}),
+                "guard.host-thermal-stale",
+            );
+            assert!(b.logged("kingston-watcher-killed"), "the injection fired");
+            let lost = b.kingston_lost();
+            assert_eq!(lost.len(), 1, "{lost:?}");
+            assert_eq!(
+                lost[0].0, "listener",
+                "the first run never counted: {lost:?}"
+            );
+            assert!(["end", "stale"].contains(&lost[0].1.as_str()), "{lost:?}");
+        });
+    });
+}
+
+/// HIGH-2 (C2), R07-S1 as widened by the operator (/blockers NOSTROMO-q12, 2026-11-06): against step 2's `ss -ltnpH`
+/// baseline, the listener step's delta must be exactly MinIO's SF bind plus its own `127.0.0.1` and `[::1]` rows of the
+/// same port, each once and each held by MinIO's pid alone. A second MinIO listener on the SF address (an extra
+/// console), a third loopback port, another loopback address, a second copy of an approved row (loopback or card)
+/// stops as `listener.extra`; one on a wildcard address, on any port, as `listener.wildcard`. The injected row is
+/// fd 8 (the approved rows are fd 7, 9 and 10), so the detail must name it and none of the approved rows. The full
+/// session is the PRESERVE (exactly the three rows; wildcard sshd rows in the baseline).
+#[test]
+fn deny_listener_delta_rows_outside_the_three() {
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("xconsole", "10.99.98.2:9001", "listener.extra"),
+        ("xwild4", "0.0.0.0:9001", "listener.wildcard"),
+        ("xwild6", "[::]:9001", "listener.wildcard"),
+        // q12's "another port": a third loopback port
+        ("xlo_port", "127.0.0.1:9001", "listener.extra"),
+        // another loopback address on the approved port
+        ("xlo_addr", "127.0.0.2:9000", "listener.extra"),
+        // a second copy of an approved loopback row, and of the card row
+        ("xlo_dup", "127.0.0.1:9000", "listener.extra"),
+        ("xcard2", "10.99.98.2:9000", "listener.extra"),
+    ];
+    std::thread::scope(|s| {
+        for (name, bind, want) in cases {
+            s.spawn(move || {
+                let b = stops_at(name, json!({"modes": {"extra_listener": bind}}), want);
+                let d = b.stop_detail();
+                assert!(
+                    d.contains(&format!("{bind} ")),
+                    "{name}: the injected row is the one named: {d}"
+                );
+                if want == "listener.extra" {
+                    assert!(d.contains("fd=8)"), "{name}: {d}");
+                    for fd in ["fd=7)", "fd=9)", "fd=10)"] {
+                        assert!(!d.contains(fd), "{name}: an approved row is not named: {d}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// q12 (operator, /blockers NOSTROMO-q12, 2026-11-06): the loopback forms must be MinIO's own, and must answer.
+/// - MinIO's loopback rows held by another pid ("another PID"), or a loopback socket shared with a second process,
+///   stop at `listener.extra`: such a row is not admitted, so no probe ever connects to it.
+/// - The card row held by another pid stops at `listener.extra` too, before any probe.
+/// - A missing loopback form stops at `listener.bind` (exactly three rows).
+/// - A UDP socket of MinIO's pid stops at `listener.udp`.
+/// - Loopback rows that do not answer a connect stop at the positive probe, `listener.loopback:127.0.0.1`, "refused".
+#[test]
+fn deny_listener_three_rows_and_the_positive_probe() {
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        (
+            "xlo_pid",
+            json!({"loopback_pid": 1}),
+            "listener.extra",
+            "pid=1,",
+        ),
+        (
+            "xlo_shared",
+            json!({"loopback_shared": true}),
+            "listener.extra",
+            "(\"x\",pid=1,fd=3)",
+        ),
+        (
+            "xcard_pid",
+            json!({"card_pid": 1}),
+            "listener.extra",
+            "10.99.98.2:9000 ",
+        ),
+        (
+            "xlo_missing",
+            json!({"no_loopback": true}),
+            "listener.bind",
+            "[::1]:9000",
+        ),
+        ("xudp", json!({"udp_row": true}), "listener.udp", "UNCONN"),
+        (
+            "xlo_refused",
+            json!({"loopback_refuse": true}),
+            "listener.loopback:127.0.0.1",
+            "refused",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, modes, want, named) in cases {
+            s.spawn(move || {
+                let b = stops_at(name, json!({ "modes": modes }), want);
+                let d = b.stop_detail();
+                assert!(d.contains(named), "{name}: {d}");
+                if want == "listener.loopback:127.0.0.1" {
+                    assert_eq!(d, "refused", "{name}");
+                }
+            });
+        }
+    });
+}
+
+/// P1 (C3): the step-2 checks stop the session before anything is staged, each at its own check, with the stub's
+/// injected reading named in the stop.
+#[test]
+fn deny_the_step_2_prechecks_stop_before_staging() {
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        // M4: T1 time grew 2 s between the two idle reads (1 s is the full session's PRESERVE)
+        ("t1grow", json!({"t1_growth": 2}), "pre.t1-time", "grew 2"),
+        // M4, fail closed: no T1 reading at all
+        (
+            "t1unread",
+            json!({"t2_broken": true}),
+            "pre.t1-time",
+            "no T1 time",
+        ),
+        // L6: fsp01 cannot route to a management address
+        (
+            "route",
+            json!({"modes": {"route_fail": ["10.99.1.2"]}}),
+            "pre.route:10.99.1.2",
+            "Network is unreachable",
+        ),
+        // the open-files floor, 1024 + 16 × 4 = 1088, on fsp01 and on the card
+        (
+            "hnofile",
+            json!({"host_nofile_hard": 1024}),
+            "pre.host-nofile",
+            "nofile_hard=1024",
+        ),
+        (
+            "cnofile",
+            json!({"card_nofile_hard": 1024}),
+            "pre.nofile",
+            "nofile_hard=1024",
+        ),
+        // the bf3-cpu-limit layer missing
+        (
+            "limit",
+            json!({"modes": {"limit_missing": true}}),
+            "pre.limit",
+            "limit_enabled=disabled",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want, fired) in cases {
+            s.spawn(move || {
+                let b = stops_at(name, opts, want);
+                assert!(
+                    b.stop_detail().contains(fired),
+                    "{name}: {}",
+                    b.stop_detail()
+                );
+                assert!(
+                    !b.resources().contains(&"card-scratch".to_owned()),
+                    "{name}: nothing staged"
+                );
+            });
+        }
+    });
+}
+
+/// P2: `nproc` 7 stops at `pre.nproc` before staging; the teardown's own 8-core check then reports the card as it is.
+#[test]
+fn deny_nproc_7_stops_before_staging() {
+    let b = Bed::new("nproc7", json!({"modes": {"nproc": 7}}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("pre.nproc"), "{l}");
+    assert!(b.stop_detail().contains("nproc=7"), "the injection fired");
+    assert!(steps(&l, "stage").is_empty(), "{l}");
+    assert!(!b.resources().contains(&"card-scratch".to_owned()), "{l}");
+    assert_eq!(l["teardown_problems"], json!(["nproc"]), "{l}");
+    product_shapes(&b, false);
+}
+
+/// P2: a second pull-back in one tier stops the tier (NO DATA) and the session, for the XO.
+#[test]
+fn deny_a_second_pull_back_stops_the_tier_and_the_session() {
+    let b = stops_at(
+        "pulled2",
+        json!({"modes": {"guard": {"t1-minio-1": "pulled-back:1", "t1-minio-2": "pulled-back:1"}}}),
+        "tier.pulled-back-twice",
+    );
+    let l = b.ledger();
+    let t: Vec<_> = steps(&l, "tier.t1")
+        .iter()
+        .map(|s| s["decision"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(t, ["pulled-back", "nodata"], "{l}");
+    assert!(b.stop_detail().contains("tell the XO"));
+    assert!(
+        !b.p("stub/shared/defs/t1-minio-3.json").exists(),
+        "no third try"
+    );
+}
+
+/// P2 (C4, C5): the driver SIGKILLed mid-tier (during the tier's first iperf3 run; the stub guard ignores its
+/// heartbeat, so the iperf3 server outlives the driver) leaves a ledger that `teardown` finishes: a new `run` before
+/// it is refused with no stub call; `teardown` kills the iperf3 server by its recorded PID and removes everything;
+/// a second `teardown` is an rc-0 no-op.
+#[test]
+fn deny_a_sigkilled_driver_is_torn_down_and_a_second_teardown_is_a_no_op() {
+    let b = Bed::new(
+        "sigkill",
+        json!({"modes": {"guard": {"t1-iperf": "deaf"}}, "config": {"iperf_seconds": 20}}),
+    );
+    let cfg = b.p("config.json");
+    let stub = b.p("stub");
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg(driver())
+        .args([
+            "run",
+            "--config",
+            cfg.to_str().unwrap(),
+            "--runner",
+            "local",
+            "--stub",
+            stub.to_str().unwrap(),
+        ])
+        .current_dir(&b.dir)
+        .env("MINIO_G1_TEST", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("HARNESS: the driver starts");
+    let t0 = std::time::Instant::now();
+    while !b.p("stub/shared/defs/t1-iperf.json").exists() {
+        assert!(
+            t0.elapsed().as_secs() < 120,
+            "HARNESS: the tier never started"
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "HARNESS: the driver ended before the tier"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    child.kill().unwrap(); // SIGKILL: no finally, no signal handler
+    child.wait().unwrap();
+    let pids: Vec<String> = std::fs::read_dir(b.p("stub/shared/iperf-server-pids"))
+        .expect("HARNESS: the iperf3 server started")
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 1, "HARNESS: one iperf3 server: {pids:?}");
+    let server = PathBuf::from(format!("/proc/{}", pids[0]));
+    assert!(server.exists(), "HARNESS: the server outlived the driver");
+    assert_eq!(b.ledger()["teardown"], "pending");
+    // a new run before the teardown is refused, and calls nothing
+    let n = b.calls().len();
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("has no complete teardown"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(b.calls().len(), n, "the refused run called nothing");
+    // the teardown from the ledger
+    let o = b.teardown();
+    assert_eq!(o.status.code(), Some(0), "{}\n{}", text(&o), b.ledger());
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    let gone = |p: &Path| {
+        // a killed server is gone once its parent (the stub guard, or init) reaps it
+        !p.exists()
+            || std::fs::read_to_string(p.join("status"))
+                .map(|s| {
+                    s.lines()
+                        .any(|x| x.starts_with("State:") && x.contains('Z'))
+                })
+                .unwrap_or(true)
+    };
+    let t0 = std::time::Instant::now();
+    while !gone(&server) && t0.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        gone(&server),
+        "the iperf3 server was killed by its recorded PID"
+    );
+    assert!(!b.p("stub/card/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("stub/fsp01/home/nv-stx-run-minio-g1-test").exists());
+    assert!(!b.p("mnt/minio").exists());
+    assert!(b.p("mnt/.nvmeof-write-test").exists());
+    assert!(!b.p("tmp/nv-stx-minio-g1-g1-test").exists());
+    assert!(!b.p(&format!("{STORE}/{OWN_PARAM}")).exists());
+    assert!(
+        b.p(&format!("{STORE}/minio-bf3-session-earlier.txt"))
+            .exists()
+    );
+    // a second teardown is a no-op: rc 0, nothing called
+    let n = b.calls().len();
+    let o = b.teardown();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("already complete"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(b.calls().len(), n, "the second teardown called nothing");
+}
+
+/// C9: a card scratch the teardown cannot remove is a teardown problem (`card-scratch`), never "deleted"; the
+/// ledger stays incomplete, so the next `run` is refused until a `teardown` finishes.
+#[test]
+fn deny_a_scratch_that_cannot_be_removed_leaves_the_teardown_incomplete() {
+    let uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .expect("HARNESS: id runs");
+    assert_ne!(
+        String::from_utf8_lossy(&uid.stdout).trim(),
+        "0",
+        "HARNESS: a 0555 directory stops rm -rf only for a non-root user"
+    );
+    let b = Bed::new(
+        "lockscratch",
+        json!({"modes": {"guard": {"listener": "lock-scratch:0"}}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert!(b.logged("lock-scratch"), "the injection fired");
+    let l = b.ledger();
+    assert!(steps(&l, "stop").is_empty(), "the session itself ran: {l}");
+    assert_eq!(l["teardown"], "incomplete", "{l}");
+    assert!(
+        l["teardown_problems"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("card-scratch")),
+        "{l}"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("teardown INCOMPLETE"),
+        "{}",
+        text(&o)
+    );
+}
+
+/// P2: an `s3obj.py` missing beside `objcheck.py` when the object check starts makes it NO DATA (`objcheck.s3obj`);
+/// the full session's stage list is the PRESERVE.
+#[test]
+fn deny_a_missing_s3obj_makes_objcheck_nodata() {
+    let b = stops_at(
+        "nos3obj",
+        json!({"modes": {"guard": {"listener": "rm-s3obj:0"}}}),
+        "objcheck.s3obj",
+    );
+    assert!(b.logged("rm-s3obj"), "the injection fired");
+    assert!(
+        !b.p("stub/shared/defs/objcheck-1.json").exists(),
+        "no objcheck run started"
+    );
+}
+
+/// P2 (C4): the Kingston cut is its own `temp1_crit` (79 850) minus the margin. Margin 2 (q5): 77 849 counts,
+/// 77 850 stops; margin 5 (§9.4's figures): 73 850 counts, 74 850 stops. Each reading is in the raw series.
+#[test]
+fn the_kingston_cut_boundary() {
+    let cases: Vec<(&str, f64, u32, bool)> = vec![
+        ("k77849", 2.0, 77_849, false),
+        ("k77850", 2.0, 77_850, true),
+        ("k73850", 5.0, 73_850, false),
+        ("k74850", 5.0, 74_850, true),
+    ];
+    std::thread::scope(|s| {
+        for (name, margin, v, stops) in cases {
+            s.spawn(move || {
+                let opts = json!({"modes": {"guard": {"t1-minio-1": format!("kingston-hot:1:{v}")}},
+                                  "config": {"thermal_margin_c": margin, "tiers": long_window()}});
+                let b = if stops {
+                    let b = stops_at(name, opts, "guard.host-thermal-abort");
+                    assert!(
+                        b.stop_detail().contains(&format!("Kingston {v} ")),
+                        "{name}: {}",
+                        b.stop_detail()
+                    );
+                    b
+                } else {
+                    let b = Bed::new(name, opts);
+                    let o = b.run();
+                    assert_eq!(o.status.code(), Some(0), "{name}: {}", text(&o));
+                    assert!(steps(&b.ledger(), "stop").is_empty(), "{name}");
+                    product_shapes(&b, true);
+                    b
+                };
+                let cut = 79_850 - (margin * 1000.0) as i64;
+                assert_eq!(steps(&b.ledger(), "pre.kingston")[0]["cut_mc"], cut);
+                let series =
+                    read_json(&b.p(&format!("outbox/{SESSION}/raw/kingston-t1-minio-1.json")));
+                assert!(
+                    series.as_array().unwrap().iter().any(|x| x[1] == json!(v)),
+                    "{name}: the injected reading was read: {series}"
+                );
+            });
+        }
+    });
+}
+
+/// P2: a Kingston that is not watchable (no NVMe with the configured model; no plausible `temp1_crit`) is recorded as
+/// not watched, no watcher is spawned, and the session runs.
+#[test]
+fn preserve_an_unwatched_kingston_is_recorded_and_the_session_runs() {
+    let cases: Vec<(&str, Value, &str)> = vec![
+        (
+            "kmodel",
+            json!({"kingston_model": "SAMSUNG OTHER"}),
+            "not watched: no NVMe with the configured model on fsp01",
+        ),
+        (
+            "kcrit",
+            json!({"kingston_crit": 65_261_850}),
+            "not watched: no readable plausible temp1_crit (refusal recorded)",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, opts, want) in cases {
+            s.spawn(move || {
+                let b = Bed::new(name, opts);
+                let o = b.run();
+                assert_eq!(o.status.code(), Some(0), "{name}: {}", text(&o));
+                let l = b.ledger();
+                assert_eq!(steps(&l, "pre.kingston")[0]["decision"], want, "{name}");
+                let tr =
+                    std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/transcript.jsonl")))
+                        .unwrap();
+                assert!(
+                    !tr.lines()
+                        .any(|x| x.contains("\"spawn\"") && x.contains("temp1_input")),
+                    "{name}: no Kingston loop"
+                );
+                assert!(
+                    tr.lines()
+                        .any(|x| x.contains("\"spawn\"") && x.contains("card-guard")),
+                    "HARNESS: {name}: the transcript records spawns"
+                );
+            });
+        }
+    });
+}
+
+/// P2: the end-of-teardown snapshot decides (DENY: still `dirty` ⇒ the teardown is incomplete), while the mid-session
+/// one at step 7 is recorded and never decides (the full session's PRESERVE).
+#[test]
+fn deny_an_end_snapshot_dirty_fails_the_teardown() {
+    let b = Bed::new("snapend", json!({"snapshot_dirty_end": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert!(steps(&l, "stop").is_empty(), "the session itself ran: {l}");
+    assert_eq!(l["teardown"], "incomplete");
+    assert_eq!(l["teardown_problems"], json!(["snapshot-dirty"]), "{l}");
+    let end = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/snapshot-end.json.raw")))
+        .unwrap();
+    assert!(end.contains("\"dirty\""), "the injection fired: {end}");
+}
+
+/// P2: `ci95` and `aa` (Addendum 1: five A/A pairs, t(4) = 2.776, ±2 %) on two hand-computed 10-window fixtures.
+/// Fixture A [1.002, 0.998, 1.000, 1.000, 1.001, 0.999, 0.999, 1.001, 1.000, 1.000]: mean 1.0; pair differences 0.004,
+/// 0, 0.002, -0.002, 0 (mean 0.0008, squared deviations 20.8e-6, variance 5.2e-6, sd 0.00228035), half-width
+/// 2.776 × 0.00228035 / √5 = 0.0028310; 0.0008 + 0.0028310 ≤ 0.02 ⇒ within. Its CI: squared deviations 12e-6 over 9,
+/// sd 0.00115470, t(9) = 2.262, half-width 0.00082597 ⇒ [0.99917403, 1.00082597]. Fixture B [1.01, 0.99, 1.00, 1.00,
+/// 1.02, 0.98, 0.99, 1.01, 1.00, 1.00]: differences 0.02, 0, 0.04, -0.02, 0 (mean 0.008, sd 0.0228035), half-width
+/// 0.028310; 0.036310 > 0.02 ⇒ not within. Nine windows are too few; one window has no CI.
+#[test]
+fn the_a_a_and_ci_on_a_hand_computed_fixture() {
+    let dir = driver().parent().unwrap().to_owned();
+    let code = format!(
+        "import json, sys\nsys.path.insert(0, {dir:?})\nimport minio_session as m\n\
+         a = [1.002, 0.998, 1.000, 1.000, 1.001, 0.999, 0.999, 1.001, 1.000, 1.000]\n\
+         b = [1.01, 0.99, 1.00, 1.00, 1.02, 0.98, 0.99, 1.01, 1.00, 1.00]\n\
+         print(json.dumps({{'ci': m.ci95(a), 'in': m.aa(a), 'out': m.aa(b), 'few': m.aa(a[:9]), \
+         'one': m.ci95([1.0])}}))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .output()
+        .expect("HARNESS: python3 runs");
+    assert!(o.status.success(), "{}", text(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let near = |x: &Value, want: f64| (x.as_f64().unwrap() - want).abs() < 1e-6;
+    assert!(near(&v["ci"][0], 0.999_174_03), "{v}");
+    assert!(near(&v["ci"][1], 1.000_825_97), "{v}");
+    assert_eq!(v["in"]["pairs"], 5);
+    assert!(near(&v["in"]["mean_rel_diff"], 0.0008), "{v}");
+    assert!(near(&v["in"]["ci_half"], 0.002_831_0), "{v}");
+    assert_eq!(v["in"]["verdict"], "within ±2 %");
+    assert!(near(&v["out"]["mean_rel_diff"], 0.008), "{v}");
+    assert!(near(&v["out"]["ci_half"], 0.028_310), "{v}");
+    assert_eq!(v["out"]["verdict"], "not within ±2 %");
+    assert_eq!(v["few"]["verdict"], "too few windows for A/A");
+    assert!(v["one"].is_null(), "{v}");
+}
+
+/// C5: a local tmpfs directory of the session's name that already exists is refused (`local.tmp-exists`) before the
+/// ledger names it, so the teardown never removes what the session did not create; nothing else runs.
+#[test]
+fn deny_an_existing_local_tmp_is_refused_and_never_removed() {
+    let b = Bed::new("tmpx", json!({"local_tmp_exists": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(b.stop().as_deref(), Some("local.tmp-exists"), "{l}");
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert!(b.resources().is_empty(), "{l}");
+    assert!(
+        b.p("tmp/nv-stx-minio-g1-g1-test/sentinel").exists(),
+        "the existing directory is kept"
+    );
+    assert!(b.calls().is_empty(), "nothing ran: {:?}", b.calls());
+}
+
+/// C5: a MinIO run whose wrapper record says `test_mode` (MINIO_G1_TEST=1 on the card) never counts.
+#[test]
+fn deny_a_wrapper_record_in_test_mode() {
+    let b = stops_at(
+        "wtest",
+        json!({"modes": {"wrapper_test_mode": true}}),
+        "guard.wrapper-test-mode",
+    );
+    let w = read_json(&b.p(&format!("outbox/{SESSION}/raw/wrapper-listener.json.raw")));
+    assert_eq!(w["test_mode"], true, "the injection fired: {w}");
+}
+
+fn tier4(df: Value) -> Value {
+    json!([{"name": "t1", "op": "get", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+            "warmup_s": 0},
+           {"name": "t4", "op": "get", "sizes": [1048576], "concurrency": [4], "duration_from": df, "windows": 1,
+            "warmup_s": 0}])
+}
+
+/// N1 (C6): Tier 4's window is the time to read `set_bytes` at Tier 1's counted GET mean, rounded up (rehearsal: 1 s
+/// steps): the stub's 0.5 GB/s and 1.6 GB give 3.2 s ⇒ 4 s; its summary row is labelled a random read with no CI.
+#[test]
+fn preserve_tier_4_takes_its_duration_from_the_tier_1_get_mean() {
+    let b = Bed::new(
+        "tier4",
+        json!({"config": {"tiers": tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}))}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let d = &steps(&l, "tier.t4.duration")[0];
+    assert_eq!(d["seconds"], 4, "{d}");
+    assert_eq!(d["n"], 2, "{d}");
+    assert!((d["mean_GBps"].as_f64().unwrap() - 0.5).abs() < 0.01, "{d}");
+    let (pop, t4): (Vec<_>, Vec<_>) = steps(&l, "window")
+        .into_iter()
+        .filter(|w| w["name"].as_str().unwrap().starts_with("t4-"))
+        .partition(|w| w["decision"] == "populate");
+    assert_eq!(
+        pop.len(),
+        1,
+        "a GET tier uploads its population once (plan §7.2)"
+    );
+    assert_eq!(t4.len(), 1);
+    assert_eq!(t4[0]["seconds"], 4, "{}", t4[0]);
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    let row = s["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["tier"] == "t4")
+        .unwrap()
+        .clone();
+    assert!(row["ci95"].is_null(), "{row}");
+    assert!(
+        row["label"]
+            .as_str()
+            .unwrap()
+            .contains("not a single pass; no CI"),
+        "{row}"
+    );
+}
+
+/// N1 (C6): a `duration_from` must name an earlier `get` tier with one size and one concurrency, instead of
+/// `window_s`; anything else is refused at config, before an outbox exists.
+#[test]
+fn deny_a_tier_4_reference_that_is_not_an_earlier_single_get_tier() {
+    let mut both = tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}));
+    both[1]["window_s"] = json!(1);
+    let mut put = tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}));
+    put[0]["op"] = json!("put");
+    let mut multi = tier4(json!({"tier": "t1", "set_bytes": 1_600_000_000_u64}));
+    multi[0]["concurrency"] = json!([4, 8]);
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("both", both, "exactly one of window_s and duration_from"),
+        (
+            "unknown",
+            tier4(json!({"tier": "t9", "set_bytes": 1_600_000_000_u64})),
+            "names no earlier tier",
+        ),
+        (
+            "put",
+            put,
+            "not a get tier with one size and one concurrency",
+        ),
+        (
+            "multi",
+            multi,
+            "not a get tier with one size and one concurrency",
+        ),
+        (
+            "zero",
+            tier4(json!({"tier": "t1", "set_bytes": 0})),
+            "duration_from is",
+        ),
+    ];
+    for (name, tiers, want) in cases {
+        let b = Bed::new(&format!("t4-{name}"), json!({"config": {"tiers": tiers}}));
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", text(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(want),
+            "{name}: {}",
+            text(&o)
+        );
+        assert!(b.calls().is_empty() && !b.p("outbox").exists(), "{name}");
+    }
+}
+
+/// N2 (C7): MinIO must still answer live and cluster after the tier's last window; it does not ⇒ `tier.t1.health`.
+#[test]
+fn deny_a_failed_health_after_the_last_window() {
+    let b = stops_at(
+        "hdown",
+        json!({"modes": {"health_down_after_glue": 2}}),
+        "tier.t1.health",
+    );
+    assert!(b.logged("health-down"), "the injection fired");
+    assert_eq!(
+        steps(&b.ledger(), "window").len(),
+        2,
+        "both windows ran first"
+    );
+}
+
+// ------------------------------------------------------------------------------- Addendum D (XO ruling, 6 Nov 2026)
+
+/// The stub fio's argv on the card, in call order.
+fn fio_calls(b: &Bed) -> Vec<Vec<String>> {
+    b.calls()
+        .into_iter()
+        .filter(|c| c["host"] == "card" && c["tool"] == "fio")
+        .map(|c| {
+            c["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+fn flag<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
+    argv.iter()
+        .find_map(|a| a.strip_prefix(&format!("--{name}=")))
+}
+
+fn media_ceiling(b: &Bed) -> Value {
+    read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")))["media_ceiling"].clone()
+}
+
+/// X11 (D1): stage A is a guarded write pass and then a guarded read pass on the same file, each judged on fio's own
+/// `disk_util` for the data device with I/O; the media ceilings (write and read) go to the ledger and the summary, the
+/// file is gone before the first MinIO run, and the sysfs reads of the data device are recorded (H22).
+#[test]
+fn preserve_stage_a_measures_write_and_read_on_the_data_device() {
+    let b = Bed::new("stagea", json!({"fio": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let calls = fio_calls(&b);
+    let rws: Vec<_> = calls.iter().map(|a| flag(a, "rw").unwrap_or("?")).collect();
+    assert_eq!(rws, ["write", "read"], "{calls:?}");
+    let file = flag(&calls[0], "filename").unwrap();
+    assert!(file.ends_with("/minio/.g1-stage-a"), "{file}");
+    for a in &calls {
+        assert_eq!(flag(a, "filename"), Some(file), "the same file: {a:?}");
+        for (k, v) in [
+            ("direct", "1"),
+            ("bs", "1M"),
+            ("size", "8G"),
+            ("output-format", "json"),
+        ] {
+            assert_eq!(flag(a, k), Some(v), "{k}: {a:?}");
+        }
+    }
+    for rid in ["stage-a-write", "stage-a-read"] {
+        let g: Vec<_> = steps(&l, "guard")
+            .into_iter()
+            .filter(|g| g["run_id"] == rid)
+            .collect();
+        assert_eq!(g.len(), 1, "{rid} is a guarded run: {l}");
+        assert!(
+            b.p(&format!("outbox/{SESSION}/raw/{rid}.json")).exists(),
+            "{rid}"
+        );
+    }
+    let a = &steps(&l, "stage-a")[0];
+    assert_eq!(a["decision"], "ok", "{a}");
+    let mc = media_ceiling(&b);
+    assert_eq!(mc["measured"], true, "{mc}");
+    assert!(
+        (mc["write_GBps"].as_f64().unwrap() - 1.8).abs() < 1e-9,
+        "{mc}"
+    );
+    assert!(
+        (mc["read_GBps"].as_f64().unwrap() - 2.4).abs() < 1e-9,
+        "{mc}"
+    );
+    assert_eq!(mc["device"], "nvme1n1", "{mc}");
+    assert_eq!(mc["write_ios"], 8192, "{mc}");
+    assert_eq!(mc["read_ios"], 8192, "{mc}");
+    assert_eq!(
+        a["write_GBps"], mc["write_GBps"],
+        "ledger and summary agree"
+    );
+    // the file was removed by stage A itself: the listener's MinIO (the stub wrapper's own view) found an empty
+    // data directory
+    let entries = b
+        .calls()
+        .into_iter()
+        .find(|c| c["tool"] == "drive-entries")
+        .expect("the listener's MinIO started");
+    assert_eq!(entries["argv"], json!(["listener"]), "{entries}");
+    // H22: the head's iostats, its stat and the path device's stat, before and after each pass
+    let sy =
+        std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/stage-a-sysfs.txt"))).unwrap();
+    for w in ["when=before", "when=after-write", "when=after-read"] {
+        assert!(sy.contains(w), "{w}: {sy}");
+    }
+    assert_eq!(sy.matches("iostats=1").count(), 3, "{sy}");
+    assert_eq!(sy.matches("path_nvme1c1n1_stat=").count(), 3, "{sy}");
+    product_shapes(&b, true);
+}
+
+/// X11 (D1): `disk_util` must name the data device with I/O for the pass (`write_ios` for the write pass, `read_ios`
+/// for the read pass); another device, a zero count, or no `disk_util` stops at `stage-a.disk-util`, naming what fio
+/// reported and the head's iostats. Nothing counts (`media_ceiling` not measured) and the listener never starts.
+#[test]
+fn deny_stage_a_without_io_on_the_data_device_stops() {
+    let cases: Vec<(&str, Value, Vec<&str>)> = vec![
+        (
+            "other",
+            json!({"fio_disk": "nvme0n1"}),
+            vec!["write pass", "nvme0n1"],
+        ),
+        (
+            "zw",
+            json!({"fio_zero_ios": "write"}),
+            vec!["write pass", "write_ios=0"],
+        ),
+        (
+            "zr",
+            json!({"fio_zero_ios": "read"}),
+            vec!["read pass", "read_ios=0", "write_ios=3"],
+        ),
+        (
+            "nodu",
+            json!({"fio_no_disk_util": true}),
+            vec!["write pass", "no disk_util"],
+        ),
+    ];
+    for (name, modes, want) in cases {
+        let b = stops_at(
+            &format!("sa-{name}"),
+            json!({"fio": true, "modes": modes}),
+            "stage-a.disk-util",
+        );
+        let d = b.stop_detail();
+        for w in want.iter().chain(["iostats=1"].iter()) {
+            assert!(d.contains(w), "{name}: {w}: {d}");
+        }
+        let mc = media_ceiling(&b);
+        assert_eq!(mc["measured"], false, "{name}: {mc}");
+        assert!(steps(&b.ledger(), "listener").is_empty(), "{name}");
+        assert!(
+            steps(&b.ledger(), "stage-a.file-left").is_empty(),
+            "{name}: the file was removed"
+        );
+    }
+}
+
+/// X11 (D1, H23): a pass whose fio fails, prints no JSON or reports no bandwidth stops at `stage-a.fio` (naming the
+/// pass); a file stage A cannot remove stops at `stage-a.file`. Nothing counts and the teardown completes.
+#[test]
+fn deny_stage_a_unreadable_fio_or_a_left_file_stops() {
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        // fio exits 1 with its JSON printed (an I/O error): the guard verdict decides, not the JSON
+        (
+            "rcw",
+            json!({"fio_rc": "write"}),
+            "stage-a.fio",
+            "write pass: the guarded fio run ended workload-failed",
+        ),
+        (
+            "rcr",
+            json!({"fio_rc": "read"}),
+            "stage-a.fio",
+            "read pass: the guarded fio run ended workload-failed",
+        ),
+        (
+            "jsw",
+            json!({"fio_bad_json": "write"}),
+            "stage-a.fio",
+            "write pass",
+        ),
+        (
+            "jsr",
+            json!({"fio_bad_json": "read"}),
+            "stage-a.fio",
+            "read pass",
+        ),
+        (
+            "bww",
+            json!({"fio_zero_bw": "write"}),
+            "stage-a.fio",
+            "write pass",
+        ),
+        (
+            "bwr",
+            json!({"fio_zero_bw": "read"}),
+            "stage-a.fio",
+            "read pass",
+        ),
+        (
+            "keep",
+            json!({"fio_keep_file": true}),
+            "stage-a.file",
+            ".g1-stage-a",
+        ),
+    ];
+    for (name, modes, check, want) in cases {
+        let b = stops_at(
+            &format!("sb-{name}"),
+            json!({"fio": true, "modes": modes}),
+            check,
+        );
+        let d = b.stop_detail();
+        assert!(d.contains(want), "{name}: {d}");
+        let mc = media_ceiling(&b);
+        assert_eq!(mc["measured"], false, "{name}: {mc}");
+        assert!(
+            mc["why"].as_str().unwrap_or_default().contains(check),
+            "{name}: {mc}"
+        );
+    }
+}
