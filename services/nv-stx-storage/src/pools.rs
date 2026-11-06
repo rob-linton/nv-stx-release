@@ -60,8 +60,14 @@ pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
 pub(crate) const GET_READAHEAD: usize = 4;
 
 /// The GET engine's read path.
+///
+/// `read_workers` is the process-wide count of store reads in flight: each read worker runs one synchronous
+/// `read_record` under `block_in_place`, which holds one of the read runtime's blocking threads (asserted below). 16
+/// lifts c32 cold towards MinIO: b1, 6 November 2026, 64 MiB GET at c32 cold, four interleaved rounds, 2 workers 358,
+/// 246, 544 and 511 MiB/s (mean 415), 8 workers mean 598, 16 workers 611, 616, 595 and 573 (mean 599), MinIO 759 and
+/// 735; c1 cold 301 and 302 at 16 against 277 and 267 at 2. Pool memory is unchanged.
 pub(crate) const GET_READ: ReadConfig = ReadConfig {
-    read_workers: 2,
+    read_workers: 16,
     verify_workers: 2,
     decode_workers: 1,
     depth: 4,
@@ -88,6 +94,13 @@ pub(crate) const GET_POOL_BYTES: u64 = GET_POOL.slots as u64 * GET_POOL.slot_byt
 const _: () = assert!(
     GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 2)
         && GET_POOL_BYTES == 768 << 20
+);
+
+// Every read worker can hold a blocking thread of the read runtime at once (`serve::run` builds it with the default
+// cap), with room left for the runtime's other blocking work.
+const _: () = assert!(
+    GET_READ.read_workers
+        < nv_stx_runtime::service::RuntimeSpec::DEFAULT_MAX_BLOCKING_THREADS.get()
 );
 
 /// The longest one open pass may take before it is aborted (and not retried in this process).

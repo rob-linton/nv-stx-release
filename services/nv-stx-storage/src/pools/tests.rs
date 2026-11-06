@@ -342,7 +342,8 @@ fn kernel_segment_ids_are_fresh_and_never_zero() {
 }
 
 /// The sizes (§2 task 8): the slot is the PUT path's record size, derived; 192 slots of it (D9-4c: 32 streams, each
-/// reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB; 4 read workers.
+/// reading 4 records ahead plus the one at its digest thread and the one its consumer holds), 768 MiB; 4 read runtime
+/// workers; 16 store reads in flight.
 #[test]
 fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_SLOT_BYTES, 4 << 20);
@@ -353,6 +354,7 @@ fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_POOL_BYTES, 768 << 20);
     assert_eq!(GET_READ.max_streams, 32);
     assert_eq!(READ_WORKERS.get(), 4);
+    assert_eq!(GET_READ.read_workers, 16);
 }
 
 // ---- logging --------------------------------------------------------------------------------------------------
