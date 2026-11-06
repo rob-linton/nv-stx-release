@@ -492,14 +492,42 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
             S3OperationId::DeleteObject,
             CapOps::DELETE,
         ),
+        (
+            CapKind::ObjectStage,
+            S3OperationId::UploadPart,
+            CapOps::STAGE.with(CapOps::PUBLISH),
+        ),
+        (
+            CapKind::ObjectStage,
+            S3OperationId::CreateMultipartUpload,
+            CapOps::STAGE.with(CapOps::PUBLISH),
+        ),
+        (
+            CapKind::ObjectStage,
+            S3OperationId::AbortMultipartUpload,
+            CapOps::STAGE.with(CapOps::PUBLISH),
+        ),
+        (
+            CapKind::ObjectPublish,
+            S3OperationId::CompleteMultipartUpload,
+            CapOps::PUBLISH,
+        ),
     ];
     assert_eq!(ISSUE_TABLE.len(), expected.len());
     for (kind, s3, ops) in expected {
-        let row = ISSUE_TABLE.iter().find(|r| r.kind == kind).unwrap();
-        assert_eq!(row.operation.0, s3.code(), "{kind:?}");
+        let row = ISSUE_TABLE
+            .iter()
+            .find(|r| r.kind == kind && r.operation.0 == s3.code())
+            .unwrap();
         assert_eq!(row.ops, ops, "{kind:?}");
     }
-    assert!(ISSUE_TABLE.iter().all(|r| r.kind != CapKind::ObjectPublish));
+    // ObjectPublish serves only CompleteMultipartUpload
+    assert!(
+        ISSUE_TABLE
+            .iter()
+            .filter(|r| r.kind == CapKind::ObjectPublish)
+            .all(|r| r.operation == op::COMPLETE_MULTIPART_UPLOAD)
+    );
     assert!(ISSUE_TABLE.iter().all(|r| !r.ops.contains(CapOps::LIST)));
     let list = [
         S3OperationId::ListObjectsV2.code(),
@@ -513,7 +541,13 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
             .filter(|r| r.target == TargetForm::Unresolved)
             .map(|r| r.kind)
             .collect::<Vec<_>>(),
-        vec![CapKind::ObjectStage]
+        vec![
+            CapKind::ObjectStage,
+            CapKind::ObjectStage,
+            CapKind::ObjectStage,
+            CapKind::ObjectStage,
+            CapKind::ObjectPublish
+        ]
     );
 }
 
@@ -1184,7 +1218,107 @@ fn ct_auz_68_list_is_refused_and_a_single_object_read_issues() {
     );
 }
 
-/// DENY (R9): `ObjectPublish` has no row in v1, from any context. PRESERVE: the single-shot PUT is `ObjectStage`.
+/// PILOT multipart: each step's token is found by kind and operation together. ALLOW: an UploadPart, Create or Abort
+/// context issues `ObjectStage`, a Complete context `ObjectPublish` (`PUBLISH` only), each bound to the caller's write
+/// generation and the context's operation. DENY: `ObjectStage` from a Complete context, `ObjectPublish` from an
+/// UploadPart context, `ObjectPublish` with `STAGE | PUBLISH`, and a multipart step with no write generation.
+#[test]
+fn ct_auz_68_multipart_tokens_are_found_by_kind_and_operation() {
+    let g = guards();
+    let stage = CapOps::STAGE.with(CapOps::PUBLISH);
+    for operation in [
+        op::UPLOAD_PART,
+        op::CREATE_MULTIPART_UPLOAD,
+        op::ABORT_MULTIPART_UPLOAD,
+    ] {
+        let ctx = Spec::new(operation, AccessClass::Write).unresolved();
+        let t = issued(&request(
+            &ctx,
+            &g,
+            CapKind::ObjectStage,
+            stage,
+            range(0, 1024),
+            Some(generation()),
+        ));
+        // the storage worker's own check of a staging step: ops STAGE, the context's operation
+        let v = at_holder(
+            t.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            range(0, 1024),
+            operation,
+            CapOps::STAGE,
+        )
+        .unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectStage);
+        assert_eq!(v.body().binding.operation, operation);
+        assert_eq!(v.body().binding.generation, generation());
+        refused(
+            &request(
+                &ctx,
+                &g,
+                CapKind::ObjectPublish,
+                CapOps::PUBLISH,
+                range(0, 0),
+                Some(generation()),
+            ),
+            "ObjectPublish for a staging step",
+        );
+        refused(
+            &request(&ctx, &g, CapKind::ObjectStage, stage, range(0, 0), None),
+            "no write generation",
+        );
+    }
+    let complete = Spec::new(op::COMPLETE_MULTIPART_UPLOAD, AccessClass::Write).unresolved();
+    let t = issued(&request(
+        &complete,
+        &g,
+        CapKind::ObjectPublish,
+        CapOps::PUBLISH,
+        range(0, 0),
+        Some(generation()),
+    ));
+    let v = at_holder(
+        t.token(),
+        &session_key(),
+        3,
+        &object(NS),
+        generation(),
+        range(0, 0),
+        op::COMPLETE_MULTIPART_UPLOAD,
+        CapOps::PUBLISH,
+    )
+    .unwrap();
+    assert_eq!(v.header().kind, CapKind::ObjectPublish);
+    assert_eq!(v.body().binding.operation, op::COMPLETE_MULTIPART_UPLOAD);
+    refused(
+        &request(
+            &complete,
+            &g,
+            CapKind::ObjectStage,
+            stage,
+            range(0, 0),
+            Some(generation()),
+        ),
+        "ObjectStage for a Complete",
+    );
+    refused(
+        &request(
+            &complete,
+            &g,
+            CapKind::ObjectPublish,
+            stage,
+            range(0, 0),
+            Some(generation()),
+        ),
+        "ObjectPublish with STAGE",
+    );
+}
+
+/// DENY (R9): `ObjectPublish` is refused from any context but a Complete. PRESERVE: the single-shot PUT is
+/// `ObjectStage`.
 #[test]
 fn ct_auz_68_object_publish_is_refused() {
     let g = guards();

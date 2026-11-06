@@ -64,6 +64,7 @@ pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
 mod list_buckets;
+mod multipart;
 mod relay;
 pub(crate) mod render;
 
@@ -89,7 +90,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// (mc and the SDKs call it before a listing) is answered like HeadBucket, with HeadBucket's checks as its oracle.
 /// DeleteObjects likewise (XO task, 6 November 2026): its oracle is CP-021's `delete_objects_args`, and each of its
 /// keys is relayed as the key DELETE CP-021's `delete::normalize_entry` makes of it.
-pub(crate) const SERVED: [S3OperationId; 11] = [
+/// The four pilot multipart steps are served too (row L): `normalize` answers them (a malformed `uploadId` is
+/// `NoSuchUpload`, never 501), and the relay hands them to `multipart`.
+pub(crate) const SERVED: [S3OperationId; 15] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -101,6 +104,10 @@ pub(crate) const SERVED: [S3OperationId; 11] = [
     S3OperationId::CreateBucket,
     S3OperationId::DeleteBucket,
     S3OperationId::DeleteObjects,
+    S3OperationId::CreateMultipartUpload,
+    S3OperationId::UploadPart,
+    S3OperationId::CompleteMultipartUpload,
+    S3OperationId::AbortMultipartUpload,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -707,10 +714,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                         streamed: None,
                     };
                 }
-                // SEAM-07 INV-S3-02: (§3.9 "Body") a PUT's grant is fetched again after the decision for the body
-                // validator, on the asynchronous front and pinned, never through the grant cache's synchronous path (a
-                // 500 once the entry has aged past 5 s since verify)
-                let body_key = if p.op() == S3OperationId::PutObject {
+                // SEAM-07 INV-S3-02: (§3.9 "Body") the grant of a request with a body (PUT, UploadPart, Complete) is
+                // fetched again after the decision for the body validator, on the asynchronous front and pinned, never
+                // through the grant cache's synchronous path (a 500 once the entry has aged past 5 s since verify)
+                let body_key = if relay::takes_body(p.op()) {
                     match authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await {
                         Ok(k) => Some(k),
                         Err(e) => return fail(e, Stage::Relay),

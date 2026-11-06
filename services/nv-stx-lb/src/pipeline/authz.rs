@@ -62,6 +62,11 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::CreateBucket => Some("s3:CreateBucket"),
         // SEAM-14 INV-AUZ-62: on the bucket target, allowed only for the bucket's owner (§3.11.1 closed list)
         S3OperationId::DeleteBucket => Some("s3:DeleteBucket"),
+        // pilot multipart (AWS): the upload, its parts and its completion are s3:PutObject; an abort its own action
+        S3OperationId::CreateMultipartUpload
+        | S3OperationId::UploadPart
+        | S3OperationId::CompleteMultipartUpload => Some("s3:PutObject"),
+        S3OperationId::AbortMultipartUpload => Some("s3:AbortMultipartUpload"),
         _ => None,
     }
 }

@@ -9,7 +9,8 @@ x-nv-stx-seam-version: 1.0
 ; Codec: crates/nv-stx-s3/src/wire.rs. Independent reference and vectors: tools/fixture-ref/s3_operation_ref.py,
 ; crates/nv-stx-s3/tests/vectors/normalized-operation-v1.txt (CT-S3-48).
 
-normalized-operation = put-object / get-object / delete-object
+normalized-operation = put-object / get-object / delete-object / create-multipart-upload / upload-part /
+                       complete-multipart-upload / abort-multipart-upload
 
 put-object = {
   common,
@@ -30,6 +31,42 @@ delete-object = {                ; XO ruling R2: a key DELETE of the current ver
   2 => 23,                       ; op DeleteObject
   8 => [23, {}],                 ; no arguments
   10 => 0,                       ; body: none
+}
+
+; Pilot multipart (row L): the upload ID, the part list and the lb-minted generation travel in the SEAM-08 target
+; (UploadTarget, PartTarget, CompleteTarget), so the arguments name only what the target does not
+create-multipart-upload = {
+  common,
+  2 => 30,                       ; op CreateMultipartUpload
+  8 => [30, {}],
+  10 => 0,                       ; body: none
+}
+
+upload-part = {
+  common,
+  2 => 31,                       ; op UploadPart
+  8 => [31, part-args],
+  10 => [1, uint],               ; body: relay, declared length == content_length
+}
+
+complete-multipart-upload = {
+  common,
+  2 => 33,                       ; op CompleteMultipartUpload
+  8 => [33, {}],
+  10 => 0,                       ; body: none relayed (the lb reads the part list)
+}
+
+abort-multipart-upload = {
+  common,
+  2 => 34,                       ; op AbortMultipartUpload
+  8 => [34, {}],
+  10 => 0,                       ; body: none
+}
+
+part-args = {
+  1 => 1..10000,                 ; part_number
+  2 => uint,                     ; content_length
+  ? 3 => bstr .size 16,          ; content_md5
 }
 
 common = (

@@ -80,6 +80,9 @@ pub enum Failure {
     Deadline,
     /// PUT: `Reconcile` fenced the commit; nothing was published.
     Fenced,
+    /// Pilot multipart: the session was lost after a unary Create, Abort or Complete was dispatched. It may have
+    /// committed, and re-sending it is not idempotent, so the outcome is unknown and it is never replayed.
+    OutcomeUnknown,
 }
 
 /// A refused input: wrong order, or a message that fails its check.
@@ -137,17 +140,28 @@ enum Kind {
         expected: u64,
         client_bytes_sent: bool,
     },
+    /// A single-shot PUT, or (pilot multipart, `part` set) an UploadPart, which streams exactly as a PUT does.
     Put {
         stream_end_sent: bool,
+        part: Option<PartOf>,
     },
     /// XO ruling R2: a unary key DELETE of the generation the lb resolved (`DeleteTarget.generation`): no `Accepted`,
     /// no stream event, then `Completed`.
-    Delete {
-        generation: Vec<u8>,
-    },
+    Delete { generation: Vec<u8> },
     /// Bucket ops: a unary CreateBucket or DeleteBucket (`TargetIdentity::Bucket`): no `Accepted`, no stream event,
     /// then `Completed` with `BucketDone`.
     Bucket,
+    /// Pilot multipart: a unary Create or Abort of `upload_id`; its `Completed` is `Meta` naming it.
+    Upload { upload_id: Vec<u8> },
+    /// Pilot multipart: a unary CompleteMultipartUpload publishing `generation`; its `Completed` is `Committed`.
+    Complete { generation: Vec<u8> },
+}
+
+/// The upload and part number an UploadPart is for.
+#[derive(Clone, Debug)]
+struct PartOf {
+    upload_id: Vec<u8>,
+    part_number: u32,
 }
 
 /// One relayed operation on the lb (§3.14).
@@ -192,8 +206,36 @@ impl Operation {
             scope,
             Kind::Put {
                 stream_end_sent: false,
+                part: None,
             },
         )
+    }
+
+    /// Pilot multipart: an UploadPart of part `part_number` of `upload_id`. It streams as a PUT does; its permit is a
+    /// `PermitPart` naming the same upload and part, and its `Completed` is `PartStaged` naming them.
+    pub fn part(scope: proto::EnvelopeScope, upload_id: Vec<u8>, part_number: u32) -> Self {
+        Self::new(
+            scope,
+            Kind::Put {
+                stream_end_sent: false,
+                part: Some(PartOf {
+                    upload_id,
+                    part_number,
+                }),
+            },
+        )
+    }
+
+    /// Pilot multipart: a unary CreateMultipartUpload or AbortMultipartUpload of `upload_id`. A lost session after
+    /// its `Dispatch` is [`Failure::OutcomeUnknown`], never a replay.
+    pub fn upload(scope: proto::EnvelopeScope, upload_id: Vec<u8>) -> Self {
+        Self::new(scope, Kind::Upload { upload_id })
+    }
+
+    /// Pilot multipart: a unary CompleteMultipartUpload publishing `generation` (`CompleteTarget.generation`). A lost
+    /// session after its `Dispatch` is [`Failure::OutcomeUnknown`], never a replay.
+    pub fn complete(scope: proto::EnvelopeScope, generation: Vec<u8>) -> Self {
+        Self::new(scope, Kind::Complete { generation })
     }
 
     /// A unary key DELETE of `generation`, the current version the lb resolved and the token binds (XO ruling R2). A
@@ -237,10 +279,21 @@ impl Operation {
     fn target(&self) -> TargetKind {
         match self.kind {
             Kind::Read { .. } => TargetKind::Read,
-            Kind::Put { .. } => TargetKind::Put,
+            Kind::Put { part: None, .. } => TargetKind::Put,
+            Kind::Put { part: Some(_), .. } => TargetKind::Part,
             Kind::Delete { .. } => TargetKind::Delete,
             Kind::Bucket => TargetKind::Bucket,
+            Kind::Upload { .. } => TargetKind::Upload,
+            Kind::Complete { .. } => TargetKind::Complete,
         }
+    }
+
+    /// A unary operation: no `Accepted`, no stream event, its only answer `Completed`.
+    fn unary(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Delete { .. } | Kind::Bucket | Kind::Upload { .. } | Kind::Complete { .. }
+        )
     }
 
     fn expect(&self, input: &'static str, ok: &[State]) -> Result<(), OrderError> {
@@ -345,8 +398,10 @@ impl Operation {
                 Ok(self.finish(State::Streaming, Step::HeadersMayBeSent))
             }
             Kind::Put { .. } => Ok(self.finish(State::Streaming, Step::Continue)),
-            // validate_accepted refuses every Accepted of a DELETE (unary); never reached
-            Kind::Delete { .. } | Kind::Bucket => Err(OrderError::Invalid(ExecError::BodyMismatch)),
+            // validate_accepted refuses every Accepted of a unary operation; never reached
+            Kind::Delete { .. } | Kind::Bucket | Kind::Upload { .. } | Kind::Complete { .. } => {
+                Err(OrderError::Invalid(ExecError::BodyMismatch))
+            }
         }
     }
 
@@ -360,7 +415,8 @@ impl Operation {
                 if matches!(
                     self.kind,
                     Kind::Put {
-                        stream_end_sent: true
+                        stream_end_sent: true,
+                        ..
                     }
                 ) {
                     return Err(OrderError::NotNow {
@@ -412,7 +468,8 @@ impl Operation {
         if !matches!(
             self.kind,
             Kind::Put {
-                stream_end_sent: false
+                stream_end_sent: false,
+                ..
             }
         ) {
             return Err(OrderError::NotNow {
@@ -437,11 +494,26 @@ impl Operation {
         key: &PermitKey,
     ) -> Result<Step, OrderError> {
         self.expect("finish_body", &[State::Streaming])?;
-        if !matches!(self.kind, Kind::Put { .. }) {
+        let Kind::Put { part, .. } = &self.kind else {
             return Err(OrderError::NotNow {
                 input: "finish_body (GET)",
                 state: self.state,
             });
+        };
+        // SEAM-08 INV-RPC-06: a PUT's permit is a PermitPut; a part's is a PermitPart naming its own upload and part
+        let part = part.clone();
+        let target = permit.target.as_ref().and_then(|t| t.kind.as_ref());
+        let fits = match (&part, target) {
+            (None, Some(px::permit_target::Kind::Put(_))) => true,
+            (Some(p), Some(px::permit_target::Kind::Part(t))) => {
+                t.upload_id == p.upload_id && t.part_number == p.part_number
+            }
+            _ => false,
+        };
+        if !fits {
+            return Err(OrderError::Invalid(ExecError::PermitBinding {
+                field: "target",
+            }));
         }
         let (exec_ref, commit_id) = self.accepted.clone().ok_or(OrderError::NotNow {
             input: "finish_body before Accepted",
@@ -462,6 +534,7 @@ impl Operation {
         exec::validate_permit_binding(&permit, &cx).map_err(OrderError::Invalid)?;
         self.kind = Kind::Put {
             stream_end_sent: true,
+            part,
         };
         let events = vec![
             event(px::stream_event::Event::StreamEnd(px::StreamEnd {
@@ -539,7 +612,9 @@ impl Operation {
             Kind::Read { .. } => State::StreamEnded,
             Kind::Put { .. } => State::PermitSent,
             // unary: the terminal answer to the Dispatch itself
-            Kind::Delete { .. } | Kind::Bucket => State::Dispatched,
+            Kind::Delete { .. } | Kind::Bucket | Kind::Upload { .. } | Kind::Complete { .. } => {
+                State::Dispatched
+            }
         };
         self.expect("on_completed", &[ready])?;
         let commit_id = self.commit_id().unwrap_or_default().to_vec();
@@ -576,6 +651,30 @@ impl Operation {
                 rule: "ReadDone.bytes_sent equals the bytes received",
             });
         }
+        // pilot multipart: each answer names exactly what was dispatched (validate_completed checked the shape and a
+        // part's commit)
+        let named = match (&self.kind, c.outcome.as_ref().and_then(|o| o.kind.as_ref())) {
+            (Kind::Put { part: Some(p), .. }, Some(px::outcome::Kind::PartStaged(s))) => {
+                (s.upload_id == p.upload_id && s.part_number == p.part_number)
+                    .then_some(())
+                    .ok_or("a PartStaged names the upload and part dispatched")
+            }
+            (Kind::Upload { upload_id }, Some(px::outcome::Kind::Meta(m))) => (m.upload_id
+                == *upload_id)
+                .then_some(())
+                .ok_or("a Meta names the upload dispatched"),
+            (Kind::Complete { generation }, Some(px::outcome::Kind::Committed(o))) => {
+                if o.internal_generation != *generation {
+                    Err("a Complete's Completed names the generation it was dispatched for")
+                } else if !o.public_version_id.is_empty() {
+                    Err("an unversioned Complete's Completed names no public version")
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
+        };
+        named.map_err(|rule| OrderError::Invalid(ExecError::Inconsistent { rule }))?;
         let kind = c
             .outcome
             .as_ref()
@@ -592,10 +691,7 @@ impl Operation {
 
     /// The upload body failed validation (§3.17 row 2): the worker abandons and never publishes.
     pub fn payload_invalid(&mut self) -> Result<Step, OrderError> {
-        if matches!(
-            self.kind,
-            Kind::Read { .. } | Kind::Delete { .. } | Kind::Bucket
-        ) {
+        if matches!(self.kind, Kind::Read { .. }) || self.unary() {
             return Err(OrderError::NotNow {
                 input: "payload_invalid (no upload body)",
                 state: self.state,
@@ -634,6 +730,11 @@ impl Operation {
             (Kind::Put { .. }, State::PermitSent | State::Uncertain) => Ok(self.uncertain()),
             // Nothing was sent yet: selection simply continues.
             (_, State::Selecting) => Ok(Step::Continue),
+            // Pilot multipart: a dispatched Create, Abort or Complete may have committed, and a second one is refused
+            // (an existing upload, or NoSuchUpload once the first committed), so it is never re-sent
+            (Kind::Upload { .. } | Kind::Complete { .. }, State::Dispatched) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
+            }
             // Before execution: reselect, using the alternate (rows 1, 4). A DELETE's Dispatch may have committed: the
             // alternate re-sends the same generation-bound target, which storage commits only while that generation is
             // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
@@ -646,6 +747,11 @@ impl Operation {
             // A bucket operation likewise; a re-sent CreateBucket that had committed answers MD_BUCKET_OWNED
             (Kind::Bucket, s) => Err(OrderError::NotNow {
                 input: "session_lost (bucket)",
+                state: s,
+            }),
+            // A multipart unary operation likewise
+            (Kind::Upload { .. } | Kind::Complete { .. }, s) => Err(OrderError::NotNow {
+                input: "session_lost (unary)",
                 state: s,
             }),
             // Row 6: payload windows sent and no permit: the lb never buffers the body to replay it.

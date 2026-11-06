@@ -603,24 +603,83 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 }
 
 #[test]
-fn ct_s3_50_an_unserved_delete_is_501_before_any_lookup() {
-    // AbortMultipartUpload (a DELETE with `uploadId`) is not DeleteObject and is not served
-    let abort = signed_query_at(
-        "DELETE",
+fn ct_s3_50_an_unserved_operation_is_501_before_any_lookup() {
+    // CopyObject (a PUT with `x-amz-copy-source`) is not PutObject and is not served
+    let copy = signed_at(
+        "PUT",
         NAME,
         "/own/k",
-        "uploadId=u1",
-        &[],
+        &[("content-length", "0"), ("x-amz-copy-source", "/own/src")],
         OWNER_KEY,
         SECRET,
         0,
     );
-    let (a, d) = one("p-del", world(), abort);
-    assert_refused(&a, 501, "NotImplemented", "AbortMultipartUpload");
+    let (a, d) = one("p-del", world(), copy);
+    assert_refused(&a, 501, "NotImplemented", "CopyObject");
     assert_eq!(a.stage, Stage::OpGate);
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
     let (a, _) = one("p-del-ok", world(), get_own());
     assert_authorized(&a, "GetObject");
+}
+
+/// Pilot multipart (row L): each step is authorized on the object, Create, UploadPart and Complete as `s3:PutObject`
+/// and Abort as `s3:AbortMultipartUpload`. DENY: a non-owner is refused 403 `AUZ_DENIED`. PRESERVE: the bucket owner is
+/// authorized.
+#[test]
+fn ct_s3_50_multipart_a_non_owner_is_denied_and_the_owner_is_authorized() {
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let cl: Headers<'_> = &[("content-length", "0")];
+    let steps: [(S3OperationId, &str, String, Headers<'_>); 4] = [
+        (
+            S3OperationId::CreateMultipartUpload,
+            "POST",
+            "uploads".to_owned(),
+            &[],
+        ),
+        (
+            S3OperationId::UploadPart,
+            "PUT",
+            format!("partNumber=1&{UP}"),
+            cl,
+        ),
+        (
+            S3OperationId::CompleteMultipartUpload,
+            "POST",
+            UP.to_owned(),
+            cl,
+        ),
+        (
+            S3OperationId::AbortMultipartUpload,
+            "DELETE",
+            UP.to_owned(),
+            &[],
+        ),
+    ];
+    for (op, method, query, extra) in steps {
+        let other = signed_query_at(
+            method,
+            NAME,
+            "/own/k",
+            &query,
+            extra,
+            OTHER_KEY,
+            OTHER_SECRET,
+            0,
+        );
+        let own = signed_query_at(method, NAME, "/own/k", &query, extra, OWNER_KEY, SECRET, 0);
+        let (a, _) = answers(
+            "p-mpu-owner",
+            world(),
+            directory(NAME),
+            true,
+            vec![(NAME, other), (NAME, own)],
+        );
+        assert_refused(&a[0], 403, "AccessDenied", &format!("a non-owner {op:?}"));
+        assert_eq!(a[0].code, auz::AUZ_DENIED);
+        assert_authorized(&a[1], &format!("the bucket owner's {op:?}"));
+        assert_eq!(a[1].op, Some(op));
+    }
 }
 
 /// XO ruling R2: a key DELETE is authorized as `s3:DeleteObject` on the object. DENY: a non-owner is refused 403
@@ -2401,21 +2460,21 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             O::UploadPart,
             "PUT",
             "/own/k",
-            "partNumber=1&uploadId=u1",
+            "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
             CL,
         ),
         (
             O::CompleteMultipartUpload,
             "POST",
             "/own/k",
-            "uploadId=u1",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
             CL,
         ),
         (
             O::AbortMultipartUpload,
             "DELETE",
             "/own/k",
-            "uploadId=u1",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
             &[],
         ),
     ];
@@ -2505,6 +2564,17 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         authz::action_of(S3OperationId::DeleteBucket),
         Some("s3:DeleteBucket")
     );
+    for op in [
+        S3OperationId::CreateMultipartUpload,
+        S3OperationId::UploadPart,
+        S3OperationId::CompleteMultipartUpload,
+    ] {
+        assert_eq!(authz::action_of(op), Some("s3:PutObject"), "{op:?}");
+    }
+    assert_eq!(
+        authz::action_of(S3OperationId::AbortMultipartUpload),
+        Some("s3:AbortMultipartUpload")
+    );
 }
 
 // ---- framing --------------------------------------------------------------------------------------------------
@@ -2570,6 +2640,51 @@ fn an_expect_put_refused_before_accepted_gets_no_100() {
     );
     assert_refused(&a[0], 403, "SignatureDoesNotMatch", "a wrong signature");
     assert_eq!(a[1].stage, Stage::Authorized, "the good PUT is authorized");
+    assert_eq!(a[1].response.status, 503, "and never accepted");
+    assert!(
+        !a[0].keep_alive && !a[1].keep_alive,
+        "an unsent body closes the connection"
+    );
+    assert!(
+        p.written.is_empty(),
+        "no 100 Continue before Accepted: {:?}",
+        String::from_utf8_lossy(&p.written)
+    );
+}
+
+/// SEAM-07 §3.2 step 7 for UploadPart (#782's rule): `100 Continue` only once storage accepted the part. An UploadPart
+/// with `Expect: 100-continue` refused at authorization (a non-owner, 403) or authorized but never accepted (no storage
+/// session: the not-ready 503) gets its final response alone, with nothing written on the connection. The accepted
+/// half (100, then the body, then 200) needs a storage worker: proven on the bed with `aws s3api upload-part`.
+#[test]
+fn an_expect_upload_part_refused_before_accepted_gets_no_100() {
+    let query = "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs";
+    let expect = [("content-length", "5"), ("expect", "100-continue")];
+    let other = signed_query_at(
+        "PUT",
+        NAME,
+        "/own/k",
+        query,
+        &expect,
+        OTHER_KEY,
+        OTHER_SECRET,
+        0,
+    );
+    let own = signed_query_at("PUT", NAME, "/own/k", query, &expect, OWNER_KEY, SECRET, 0);
+    let (a, _, p) = answers_probed(
+        "p-expect-part",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, other), (NAME, own)],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner's UploadPart");
+    assert_eq!(a[1].op, Some(S3OperationId::UploadPart));
+    assert_eq!(
+        a[1].stage,
+        Stage::Authorized,
+        "the owner's part is authorized"
+    );
     assert_eq!(a[1].response.status, 503, "and never accepted");
     assert!(
         !a[0].keep_alive && !a[1].keep_alive,
@@ -2716,6 +2831,61 @@ fn the_body_validator_gets_a_grant_fetched_again_never_the_stale_cache() {
     assert_eq!(revoked, Err(auz::AUZ_CREDENTIAL_REVOKED));
 }
 
+/// #800's rule for the pilot multipart bodies: an UploadPart's part and a Complete's part list are read by the same
+/// body validator, so the pipeline fetches their grant again too ([`relay::takes_body`]) and the validator gets that
+/// pinned grant, never the stale cache. DENY: the cache is the 500; a credential revoked since verify is refused at the
+/// body. PRESERVE: the re-fetched grant validates.
+#[test]
+fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
+    let up = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let part = format!("partNumber=1&{up}");
+    for (method, query) in [("PUT", part.as_str()), ("POST", up)] {
+        let head = || {
+            signed_query_at(
+                method,
+                NAME,
+                "/own/k",
+                query,
+                &[("content-length", "5")],
+                OWNER_KEY,
+                SECRET,
+                0,
+            )
+        };
+        let (old, new) = body_case_for(head(), vec![Ok(SECRET), Ok(SECRET)]);
+        assert_eq!(
+            old,
+            Err(err::ERR_INTERNAL),
+            "{method} {query}: the cache is the 500"
+        );
+        assert_eq!(
+            new,
+            Ok(()),
+            "{method} {query}: the re-fetched grant validates"
+        );
+        let (_, revoked) =
+            body_case_for(head(), vec![Ok(SECRET), Err(auz::AUZ_CREDENTIAL_REVOKED)]);
+        assert_eq!(
+            revoked,
+            Err(auz::AUZ_CREDENTIAL_REVOKED),
+            "{method} {query}"
+        );
+    }
+    // the pipeline re-fetches the grant for exactly the served operations whose body the validator reads
+    let with_body: Vec<S3OperationId> = SERVED
+        .into_iter()
+        .filter(|op| relay::takes_body(*op))
+        .collect();
+    assert_eq!(
+        with_body,
+        vec![
+            S3OperationId::PutObject,
+            S3OperationId::UploadPart,
+            S3OperationId::CompleteMultipartUpload
+        ]
+    );
+}
+
 /// A PUT authenticated with its grant fetched at 0 ns, then, 5 s + 1 ns later (the cache calls the entry stale): the
 /// body validator handed the cache (the old wiring), and the one handed `authn::body_grant`'s re-fetch (the C2 front
 /// answering `answers` in turn: the first for `verify`, the second for the re-fetch).
@@ -2725,8 +2895,18 @@ fn body_case(
     Result<(), nv_stx_errors::ErrorCode>,
     Result<(), nv_stx_errors::ErrorCode>,
 ) {
+    body_case_for(signed("PUT", "/own/k", &[("content-length", "5")]), answers)
+}
+
+/// [`body_case`] for any signed request head with a body.
+fn body_case_for(
+    head: Vec<u8>,
+    answers: Vec<Result<&'static str, nv_stx_errors::ErrorCode>>,
+) -> (
+    Result<(), nv_stx_errors::ErrorCode>,
+    Result<(), nv_stx_errors::ErrorCode>,
+) {
     let fetch = Scripted(std::sync::Mutex::new(answers));
-    let head = signed("PUT", "/own/k", &[("content-length", "5")]);
     let dir = directory(NAME);
     let ep = dir.lookup(NAME).unwrap().clone();
     let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);

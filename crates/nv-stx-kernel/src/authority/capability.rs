@@ -164,10 +164,11 @@ pub struct IssueRow {
     pub target: TargetForm,
 }
 
-/// The issuer's table, v1. A kind or operation without a row is refused: `ObjectPublish` (multipart arrives later; a
-/// single-shot PUT is `ObjectStage` with `STAGE | PUBLISH`) and LIST (OD-AUZ-33).
+/// The issuer's table, v1. A row is found by kind and operation together: `ObjectStage` serves a single-shot PUT and
+/// three multipart steps (UploadPart, Create, Abort), `ObjectPublish` only CompleteMultipartUpload. A (kind, operation)
+/// pair without a row is refused, and LIST has none (OD-AUZ-33).
 // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST has no row in v1 (no prefix binding in CapabilityBinding); MetadataRead is HEAD only
-pub const ISSUE_TABLE: [IssueRow; 4] = [
+pub const ISSUE_TABLE: [IssueRow; 8] = [
     IssueRow {
         kind: CapKind::ObjectRead,
         operation: op::GET_OBJECT,
@@ -198,7 +199,45 @@ pub const ISSUE_TABLE: [IssueRow; 4] = [
         access: AccessClass::Delete,
         target: TargetForm::Resolved,
     },
+    // PILOT multipart (nv-stx6's storage table): every step binds the key and a generation the lb kernel draws for
+    // that one call, as a PUT does. Storage ties the claim's operation to the target (UploadPart 31, Create 30,
+    // Abort 34, Complete 33) and refuses a Complete whose token is not ObjectPublish
+    IssueRow {
+        kind: CapKind::ObjectStage,
+        operation: op::UPLOAD_PART,
+        ops: CapOps::STAGE.with(CapOps::PUBLISH),
+        access: AccessClass::Write,
+        target: TargetForm::Unresolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectStage,
+        operation: op::CREATE_MULTIPART_UPLOAD,
+        ops: CapOps::STAGE.with(CapOps::PUBLISH),
+        access: AccessClass::Write,
+        target: TargetForm::Unresolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectStage,
+        operation: op::ABORT_MULTIPART_UPLOAD,
+        ops: CapOps::STAGE.with(CapOps::PUBLISH),
+        access: AccessClass::Write,
+        target: TargetForm::Unresolved,
+    },
+    IssueRow {
+        kind: CapKind::ObjectPublish,
+        operation: op::COMPLETE_MULTIPART_UPLOAD,
+        ops: CapOps::PUBLISH,
+        access: AccessClass::Write,
+        target: TargetForm::Unresolved,
+    },
 ];
+
+/// The row of `kind` serving `operation`, if any (K2).
+pub fn issue_row(kind: CapKind, operation: OperationCode) -> Option<&'static IssueRow> {
+    ISSUE_TABLE
+        .iter()
+        .find(|r| r.kind == kind && r.operation == operation)
+}
 
 /// The holder, from the lb's verified `nvrpc/1` session to the chosen storage worker (SEAM-08 HELLO_ACK; P5-3c-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,15 +413,15 @@ fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     if req.ops.contains(CapOps::LIST) || ctx.access() == AccessClass::List {
         return Err(refused("K2", "LIST is not issued in this version"));
     }
-    let Some(row) = ISSUE_TABLE.iter().find(|r| r.kind == req.kind) else {
+    if !ISSUE_TABLE.iter().any(|r| r.kind == req.kind) {
         return Err(refused("K2", "the kind has no issuance row"));
+    }
+    // SEAM-14 INV-AUZ-68: the token's operation is the context's, and it must be one the kind serves
+    let Some(row) = issue_row(req.kind, ctx.operation()) else {
+        return Err(refused("K2", "the context's operation is not the kind's"));
     };
     if req.ops != row.ops {
         return Err(refused("K2", "the ops are not the kind's"));
-    }
-    // SEAM-14 INV-AUZ-68: the token's operation is the context's, and it must be the kind's
-    if ctx.operation() != row.operation {
-        return Err(refused("K2", "the context's operation is not the kind's"));
     }
     // K8: the access class matches the kind, and the context was minted by an lb kernel
     if ctx.access() != row.access {

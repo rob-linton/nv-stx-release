@@ -20,7 +20,7 @@ use nv_stx_types::{ArtifactDigest, PublicVersionId, PublicVersionSelector};
 
 use crate::op::{
     Addressing, AuthForm, BodyPlan, Conditions, GetArgs, NormalizedOperation, OperationArgs,
-    PayloadMode, PutArgs, RangeSpec, S3OperationId, SourceAddr, TransportFacts,
+    PartArgs, PayloadMode, PutArgs, RangeSpec, S3OperationId, SourceAddr, TransportFacts,
     VerifiedRequestEvidence,
 };
 
@@ -153,9 +153,8 @@ fn check_range(r: &RangeSpec) -> Result<(), S3WireError> {
 
 /// The rules the encoder and the decoder both hold.
 fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
-    match o.op {
-        S3OperationId::PutObject | S3OperationId::GetObject | S3OperationId::DeleteObject => {}
-        _ => return Err(S3WireError::UnsupportedOperation),
+    if !on_wire(o.op) {
+        return Err(S3WireError::UnsupportedOperation);
     }
     // the conditions key (9) is reserved in v1: an operation that still carries a precondition is never sent, since a
     // receiver that dropped it would run the request unconditionally
@@ -169,7 +168,16 @@ fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
     match (&o.args, o.body) {
         (OperationArgs::PutObject(p), BodyPlan::Relay { declared_length })
             if declared_length == p.content_length => {}
-        (OperationArgs::GetObject(_) | OperationArgs::DeleteObject, BodyPlan::None) => {}
+        (OperationArgs::UploadPart(p), BodyPlan::Relay { declared_length })
+            if declared_length == p.content_length => {}
+        (
+            OperationArgs::GetObject(_)
+            | OperationArgs::DeleteObject
+            | OperationArgs::CreateMultipartUpload
+            | OperationArgs::CompleteMultipartUpload
+            | OperationArgs::AbortMultipartUpload,
+            BodyPlan::None,
+        ) => {}
         _ => return Err(S3WireError::ArgsMismatch),
     }
     bucket_name(&o.bucket)?;
@@ -219,7 +227,15 @@ fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
                 check_range(r)?;
             }
         }
-        OperationArgs::DeleteObject => {}
+        OperationArgs::UploadPart(p) => {
+            if !(1..=MAX_PART_NUMBER).contains(&p.part_number) {
+                return Err(S3WireError::Malformed("part_number"));
+            }
+        }
+        OperationArgs::DeleteObject
+        | OperationArgs::CreateMultipartUpload
+        | OperationArgs::CompleteMultipartUpload
+        | OperationArgs::AbortMultipartUpload => {}
     }
     if o.required_capabilities.len() > MAX_REQUIRED_CAPABILITIES
         || o.required_capabilities.contains(&0)
@@ -354,12 +370,42 @@ fn args_value(a: &OperationArgs) -> DValue {
             }
             DValue::Array(vec![u(u64::from(a.op().code())), DValue::Map(m)])
         }
-        OperationArgs::DeleteObject => DValue::Array(vec![
-            u(u64::from(S3OperationId::DeleteObject.code())),
-            DValue::Map(Vec::new()),
-        ]),
+        OperationArgs::UploadPart(p) => {
+            let mut m = vec![
+                kv(1, u(u64::from(p.part_number))),
+                kv(2, u(p.content_length)),
+            ];
+            if let Some(md5) = p.content_md5 {
+                m.push(kv(3, DValue::Bytes(md5.to_vec())));
+            }
+            DValue::Array(vec![u(u64::from(a.op().code())), DValue::Map(m)])
+        }
+        // pilot multipart: what these name travels in the SEAM-08 target, so the arguments are empty
+        OperationArgs::DeleteObject
+        | OperationArgs::CreateMultipartUpload
+        | OperationArgs::CompleteMultipartUpload
+        | OperationArgs::AbortMultipartUpload => {
+            DValue::Array(vec![u(u64::from(a.op().code())), DValue::Map(Vec::new())])
+        }
     }
 }
+
+/// The operations with a v1 wire form (§3.9.1).
+fn on_wire(op: S3OperationId) -> bool {
+    matches!(
+        op,
+        S3OperationId::PutObject
+            | S3OperationId::GetObject
+            | S3OperationId::DeleteObject
+            | S3OperationId::CreateMultipartUpload
+            | S3OperationId::UploadPart
+            | S3OperationId::CompleteMultipartUpload
+            | S3OperationId::AbortMultipartUpload
+    )
+}
+
+/// The highest S3 part number.
+const MAX_PART_NUMBER: u16 = 10_000;
 
 /// The wire bytes of `o` (§3.9.1).
 ///
@@ -651,6 +697,30 @@ fn decode_args(v: &DValue, op: S3OperationId) -> Result<OperationArgs, S3WireErr
             f.only(&[])?;
             Ok(OperationArgs::DeleteObject)
         }
+        S3OperationId::UploadPart => {
+            f.only(&[1, 2, 3])?;
+            let n = as_uint(f.req(1, "part_number")?, "part_number")?;
+            Ok(OperationArgs::UploadPart(PartArgs {
+                part_number: u16::try_from(n).map_err(|_| S3WireError::Malformed("part_number"))?,
+                content_length: as_uint(f.req(2, "content_length")?, "content_length")?,
+                content_md5: f
+                    .get(3)
+                    .map(|v| fixed::<16>(v, "content_md5"))
+                    .transpose()?,
+            }))
+        }
+        S3OperationId::CreateMultipartUpload => {
+            f.only(&[])?;
+            Ok(OperationArgs::CreateMultipartUpload)
+        }
+        S3OperationId::CompleteMultipartUpload => {
+            f.only(&[])?;
+            Ok(OperationArgs::CompleteMultipartUpload)
+        }
+        S3OperationId::AbortMultipartUpload => {
+            f.only(&[])?;
+            Ok(OperationArgs::AbortMultipartUpload)
+        }
         _ => Err(S3WireError::UnsupportedOperation),
     }
 }
@@ -693,10 +763,7 @@ pub fn decode_operation(bytes: &[u8]) -> Result<NormalizedOperation, S3WireError
     }
     let op = S3OperationId::from_code(as_uint(f.req(T_OP, "op")?, "op")?)
         .ok_or(S3WireError::Malformed("op"))?;
-    if !matches!(
-        op,
-        S3OperationId::PutObject | S3OperationId::GetObject | S3OperationId::DeleteObject
-    ) {
+    if !on_wire(op) {
         return Err(S3WireError::UnsupportedOperation);
     }
     let key = match f.req(T_KEY, "key")? {

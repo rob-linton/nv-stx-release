@@ -1070,6 +1070,56 @@ fn ct_s3_49_delete_object_and_get_object_normalize() {
 /// HeadObject normalizes to a GET's arguments (SEAM-07 §3.9 `HeadObject(GetArgs)`). DENY: a ranged HEAD is `501`
 /// (never answered as the whole object). PRESERVE: a GET keeps its range for the lb to resolve, and an unsatisfiable
 /// one renders `416 InvalidRange` (§3.11).
+/// Pilot multipart (row L). PRESERVE: Create, UploadPart (its part number and length, a relayed body), Complete and
+/// Abort normalize. DENY: a malformed `uploadId` is `404 NoSuchUpload` (never 501), a `partNumber` of 0, 10,001 or with a
+/// leading zero is `400`, and a Create or Abort with a body is `501`.
+#[test]
+fn ct_s3_49_multipart_steps_normalize() {
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let ev = evidence(PayloadMode::Unsigned);
+    let norm = |method: &str, query: &str, headers: &[(&str, &str)]| {
+        let w = wire(&unverified(method, "ep", "/bk1/k", query, headers));
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        a.normalize(&p, &ev)
+    };
+    let op = norm("POST", "uploads", &[]).unwrap();
+    assert_eq!(op.args, OperationArgs::CreateMultipartUpload);
+    assert_eq!(op.body, BodyPlan::None);
+    let op = norm(
+        "PUT",
+        &format!("partNumber=7&{UP}"),
+        &[("Content-Length", "5")],
+    )
+    .unwrap();
+    assert!(matches!(
+        op.args,
+        OperationArgs::UploadPart(p) if p.part_number == 7 && p.content_length == 5
+    ));
+    assert_eq!(op.body, BodyPlan::Relay { declared_length: 5 });
+    let op = norm("POST", UP, &[("Content-Length", "100")]).unwrap();
+    assert_eq!(op.args, OperationArgs::CompleteMultipartUpload);
+    let op = norm("DELETE", UP, &[]).unwrap();
+    assert_eq!(op.args, OperationArgs::AbortMultipartUpload);
+    // DENY
+    let e = norm("DELETE", "uploadId=u1", &[]).unwrap_err();
+    assert_eq!(code(&e), "ERR_CONCEALED_NOT_FOUND");
+    for n in ["0", "10001", "07"] {
+        let e = norm(
+            "PUT",
+            &format!("partNumber={n}&{UP}"),
+            &[("Content-Length", "5")],
+        )
+        .unwrap_err();
+        assert_eq!(code(&e), "S3_URI_INVALID", "partNumber={n}");
+    }
+    let e = norm("POST", "uploads", &[("Content-Length", "3")]).unwrap_err();
+    assert_eq!(rendered(&e).0, 501);
+    let e = norm("DELETE", UP, &[("Content-Length", "3")]).unwrap_err();
+    assert_eq!(rendered(&e).0, 501);
+}
+
 #[test]
 fn ct_s3_49_head_object_normalizes_and_a_ranged_head_is_501() {
     let a = adapter();

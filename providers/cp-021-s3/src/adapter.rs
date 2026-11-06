@@ -19,7 +19,8 @@ use nv_stx_s3::adapter::{
 };
 use nv_stx_s3::op::{
     Addressing, AuthForm, BodyPlan, Conditions, GetArgs, IfMatch, NormalizedOperation,
-    OperationArgs, PayloadMode, PutArgs, RangeSpec, S3OperationId, VerifiedRequestEvidence,
+    OperationArgs, PartArgs, PayloadMode, PutArgs, RangeSpec, S3OperationId,
+    VerifiedRequestEvidence,
 };
 use nv_stx_s3::sigv4::{
     AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyGrant, SigningKeyProvider, SigningRegion,
@@ -601,6 +602,52 @@ fn delete_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// A CreateMultipartUpload's checks (pilot multipart): no request body, and no conditional, SSE, ACL, lock, tagging or
+/// other header a PUT refuses (SEAM-07 INV-S3-22: an explicit 501, never ignored).
+fn create_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    if req.headers().iter().any(|&(n, v)| {
+        cuobject(n) || od_md_33_refused(n, v) || conditional(n) || put_header_unsupported(n, v)
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    if req
+        .headers()
+        .iter()
+        .any(|&(n, v)| storage_class_invalid(n, v))
+    {
+        return Err(fail(codes::S3_STORAGE_CLASS_INVALID));
+    }
+    Ok(())
+}
+
+/// An UploadPart's `partNumber`: exactly one, a decimal 1..=10,000 with no sign or leading zero.
+///
+/// # Errors
+/// `S3_URI_INVALID` (400) for an absent, repeated or out-of-range value.
+fn part_number(raw_query: &[u8]) -> Result<u16, S3Error> {
+    let bad = || fail(codes::S3_URI_INVALID);
+    let mut found: Option<u16> = None;
+    for p in raw_query.split(|b| *b == b'&') {
+        let Some(value) = p.strip_prefix(b"partNumber=") else {
+            continue;
+        };
+        if found.is_some() || value.first() == Some(&b'0') || value.len() > 5 {
+            return Err(bad());
+        }
+        let n = core::str::from_utf8(value)
+            .ok()
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|n| (1..=10_000).contains(n))
+            .ok_or_else(bad)?;
+        found = Some(n);
+    }
+    found.ok_or_else(bad)
+}
+
 fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
     // SEAM-07 INV-S3-33: a cuObject-selecting GET is refused before qualification, never served as an HTTPS body
@@ -948,6 +995,43 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 delete_args(req)?;
                 (OperationArgs::DeleteObject, BodyPlan::None)
             }
+            // pilot multipart (row L): what the target carries is checked here (an upload ID that is not canonical is
+            // NoSuchUpload before any lookup), the rest by each step's own checks
+            S3OperationId::CreateMultipartUpload => {
+                create_args(req)?;
+                (OperationArgs::CreateMultipartUpload, BodyPlan::None)
+            }
+            S3OperationId::UploadPart => {
+                upload_id(req)?;
+                let part_number = part_number(req.raw_query())?;
+                let put = put_args(req, ev)?;
+                let declared_length = put.content_length;
+                (
+                    OperationArgs::UploadPart(PartArgs {
+                        part_number,
+                        content_length: put.content_length,
+                        content_md5: put.content_md5,
+                    }),
+                    BodyPlan::Relay { declared_length },
+                )
+            }
+            // the part list is the request body, which the lb reads and bounds itself (complete::parse_complete)
+            S3OperationId::CompleteMultipartUpload => {
+                upload_id(req)?;
+                if req
+                    .headers()
+                    .iter()
+                    .any(|&(n, _)| conditional(n) || refused_on_any_op(n))
+                {
+                    return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+                }
+                (OperationArgs::CompleteMultipartUpload, BodyPlan::None)
+            }
+            S3OperationId::AbortMultipartUpload => {
+                upload_id(req)?;
+                delete_args(req)?;
+                (OperationArgs::AbortMultipartUpload, BodyPlan::None)
+            }
             // a HEAD takes a GET's headers and refusals (§3.9 `HeadObject(GetArgs)`)
             S3OperationId::HeadObject => {
                 let head = get_args(req)?;
@@ -958,8 +1042,8 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 }
                 (OperationArgs::HeadObject(head), BodyPlan::None)
             }
-            // SEAM-07 INV-S3-22: only PutObject, GetObject, HeadObject and DeleteObject are normalized in this version
-            // (§3.9.1)
+            // SEAM-07 INV-S3-22: only PutObject, GetObject, HeadObject, DeleteObject and the four pilot multipart steps
+            // are normalized in this version (§3.9.1)
             _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
         };
         // Per SEAM-07 §3.11, a GET's or HEAD's If-Match (put_args refuses every precondition on a PUT)

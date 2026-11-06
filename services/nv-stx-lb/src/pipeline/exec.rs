@@ -556,12 +556,18 @@ impl ExecClient {
     ) -> Result<Stream, ExecFail> {
         // a GET's plan carries its release token; a PUT's and a DELETE's carry none (SEAM-08 validate_plan)
         let read = matches!(target, px::target_identity::Kind::Read(_));
-        // only a PUT sends after its Dispatch (its body and permit); a GET's and a unary DELETE's half closes with it
-        let close = !matches!(target, px::target_identity::Kind::Put(_));
-        // a PUT or a GET carries a body; a DELETE is unary
+        // only a PUT or a part sends after its Dispatch (its body and permit); a GET's and a unary operation's half
+        // closes with it
+        let close = !matches!(
+            target,
+            px::target_identity::Kind::Put(_) | px::target_identity::Kind::Part(_)
+        );
+        // a PUT, a part or a GET carries a body; a DELETE and the other upload operations are unary
         let stream = matches!(
             target,
-            px::target_identity::Kind::Put(_) | px::target_identity::Kind::Read(_)
+            px::target_identity::Kind::Put(_)
+                | px::target_identity::Kind::Part(_)
+                | px::target_identity::Kind::Read(_)
         );
         let storage = self.peer.storage.instance;
         let d = px::Dispatch {
@@ -626,11 +632,6 @@ impl ExecClient {
         declared_len: u64,
         generation: [u8; 16],
     ) -> Result<PutStream, ExecFail> {
-        let slot = self.slot(h).await?;
-        let mut op = Operation::put(h.scope.clone());
-        let grant = self
-            .reserve(h, &mut op, OP_CLASS_WRITE, declared_len)
-            .await?;
         let target = px::target_identity::Kind::Put(px::PutTarget {
             bucket,
             key,
@@ -638,6 +639,57 @@ impl ExecClient {
             // SEAM-08 INV-RPC-37: the lb-minted write generation the capability binds
             generation: generation.to_vec(),
         });
+        self.begin_stream(
+            h,
+            parts,
+            Operation::put(h.scope.clone()),
+            target,
+            declared_len,
+            None,
+        )
+        .await
+    }
+
+    /// Pilot multipart: starts an UploadPart of `target.declared_len` bytes; it streams exactly as a PUT does, and its
+    /// permit is a `PermitPart` naming the target's upload, part number and generation.
+    pub(crate) async fn begin_part(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::PartTarget,
+    ) -> Result<PutStream, ExecFail> {
+        let declared_len = target
+            .declared_len
+            .ok_or_else(|| internal("a part without its declared length"))?;
+        let op = Operation::part(
+            h.scope.clone(),
+            target.upload_id.clone(),
+            target.part_number,
+        );
+        let of = PartPermit {
+            upload_id: target.upload_id.clone(),
+            part_number: target.part_number,
+            generation: target.generation.clone(),
+        };
+        let kind = px::target_identity::Kind::Part(target);
+        self.begin_stream(h, parts, op, kind, declared_len, Some(of))
+            .await
+    }
+
+    /// Reserve, dispatch, `Accepted`: the returned [`PutStream`] takes the body.
+    async fn begin_stream(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        mut op: Operation,
+        target: px::target_identity::Kind,
+        declared_len: u64,
+        part: Option<PartPermit>,
+    ) -> Result<PutStream, ExecFail> {
+        let slot = self.slot(h).await?;
+        let grant = self
+            .reserve(h, &mut op, OP_CLASS_WRITE, declared_len)
+            .await?;
         let stream = Owned(self.dispatch(h, parts, target, grant).await?);
         let mut put = PutStream {
             stream,
@@ -648,6 +700,7 @@ impl ExecClient {
             exec: None,
             ended: false,
             in_flight: None,
+            part,
             _slot: slot,
         };
         put.accepted().await?;
@@ -786,27 +839,97 @@ impl ExecClient {
         parts: DispatchParts,
         target: px::DeleteTarget,
     ) -> Result<(), ExecFail> {
-        let _slot = self.slot(h).await?;
-        let until = until(h.deadline);
-        let mut op = Operation::delete(h.scope.clone(), target.generation.clone());
-        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
-        let mut stream = Owned(
-            self.dispatch(h, parts, px::target_identity::Kind::Delete(target), grant)
-                .await?,
-        );
-        match recv_until(&mut stream, until).await? {
-            Inbound::Response { body, .. } => {
-                let c = completed(&body, "the DELETE")?;
-                // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
-                match op.on_completed(&c) {
-                    Ok(Step::Done(px::outcome::Kind::Committed(_))) => Ok(()),
-                    _ => Err(internal("a DELETE Completed outside its shape")),
-                }
-            }
-            Inbound::Event { .. } => Err(internal("storage sent a stream event on a DELETE")),
-            Inbound::Cancel { .. } => Err(fail(err::ERR_CANCELLED, "storage cancelled the DELETE")),
+        let op = Operation::delete(h.scope.clone(), target.generation.clone());
+        // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
+        match self
+            .unary(h, parts, op, px::target_identity::Kind::Delete(target))
+            .await?
+        {
+            px::outcome::Kind::Committed(_) => Ok(()),
+            _ => Err(internal("a DELETE Completed outside its shape")),
         }
     }
+
+    /// Pilot multipart: one unary CreateMultipartUpload or AbortMultipartUpload (`target.op`). Its only answer is
+    /// `Completed` with `Meta` naming `target.upload_id`. Never replayed: a lost session is an unknown outcome.
+    pub(crate) async fn upload(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::UploadTarget,
+    ) -> Result<(), ExecFail> {
+        let op = Operation::upload(h.scope.clone(), target.upload_id.clone());
+        match self
+            .unary(h, parts, op, px::target_identity::Kind::Upload(target))
+            .await?
+        {
+            px::outcome::Kind::Meta(_) => Ok(()),
+            _ => Err(internal("an upload Completed outside its shape")),
+        }
+    }
+
+    /// Pilot multipart: one unary CompleteMultipartUpload publishing `target.generation`. Its only answer is
+    /// `Completed` with `Committed` (the multipart ETag). Never replayed: a lost session or `IO_COMMIT_AMBIGUOUS` is an
+    /// unknown outcome, never success.
+    pub(crate) async fn complete(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::CompleteTarget,
+    ) -> Result<Committed, ExecFail> {
+        let op = Operation::complete(h.scope.clone(), target.generation.clone());
+        match self
+            .unary(h, parts, op, px::target_identity::Kind::Complete(target))
+            .await?
+        {
+            px::outcome::Kind::Committed(o) => Ok(Committed {
+                etag: o.etag,
+                public_version_id: o.public_version_id,
+            }),
+            _ => Err(internal("a Complete Completed outside its shape")),
+        }
+    }
+
+    /// Reserve (write), then a unary `Dispatch` whose only answer is `Completed`, checked by `op`.
+    async fn unary(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        mut op: Operation,
+        target: px::target_identity::Kind,
+    ) -> Result<px::outcome::Kind, ExecFail> {
+        let _slot = self.slot(h).await?;
+        let until = until(h.deadline);
+        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
+        let mut stream = Owned(self.dispatch(h, parts, target, grant).await?);
+        match recv_until(&mut stream, until).await? {
+            Inbound::Response { body, .. } => {
+                let c = completed(&body, "a unary operation")?;
+                match op.on_completed(&c) {
+                    Ok(Step::Done(kind)) => Ok(kind),
+                    other => {
+                        tracing::warn!(result = ?other, audit = c.audit.is_some(), "a unary Completed is refused");
+                        Err(internal("a unary Completed outside its shape"))
+                    }
+                }
+            }
+            Inbound::Event { .. } => {
+                Err(internal("storage sent a stream event on a unary operation"))
+            }
+            Inbound::Cancel { .. } => Err(fail(
+                err::ERR_CANCELLED,
+                "storage cancelled a unary operation",
+            )),
+        }
+    }
+}
+
+/// What a part's permit names besides its commit (SEAM-08 `PermitPart`).
+#[derive(Clone, Debug)]
+struct PartPermit {
+    upload_id: Vec<u8>,
+    part_number: u32,
+    generation: Vec<u8>,
 }
 
 /// An exec stream that is abandoned when dropped (review H2): every exit (a `?`, a refusal, a stalled client, a
@@ -854,6 +977,8 @@ pub(crate) struct PutStream {
     /// The last window posted, queued on the session task and not yet confirmed (at most one), with its event for a
     /// resend when it went out without a credit.
     in_flight: Option<(EventSent, Zeroizing<Vec<u8>>)>,
+    /// Pilot multipart: set for an UploadPart, whose permit is a `PermitPart`.
+    part: Option<PartPermit>,
     _slot: OwnedMutexGuard<()>,
 }
 
@@ -1000,12 +1125,43 @@ impl PutStream {
     /// Ends the body: `StreamEnd` and the signed permit over what was posted (`md5` and `sha256` of the decoded body,
     /// `validated` = what CP-021's validator proved), then waits for `Completed`.
     pub(crate) async fn finish(
-        mut self,
+        self,
         peer: &ExecPeer,
         md5: [u8; 16],
         sha256: [u8; 32],
         validated: u32,
     ) -> Result<Committed, ExecFail> {
+        match self.finish_outcome(peer, md5, sha256, validated).await? {
+            px::outcome::Kind::Committed(o) => Ok(Committed {
+                etag: o.etag,
+                public_version_id: o.public_version_id,
+            }),
+            _ => Err(internal("a PUT Completed that is not its commit")),
+        }
+    }
+
+    /// Pilot multipart: ends a part's body as [`PutStream::finish`] does, with a `PermitPart`; the staged part's ETag
+    /// (quoted, as storage stored it).
+    pub(crate) async fn finish_part(
+        self,
+        peer: &ExecPeer,
+        md5: [u8; 16],
+        sha256: [u8; 32],
+        validated: u32,
+    ) -> Result<Vec<u8>, ExecFail> {
+        match self.finish_outcome(peer, md5, sha256, validated).await? {
+            px::outcome::Kind::PartStaged(s) => Ok(s.etag),
+            _ => Err(internal("a part Completed that is not its staged part")),
+        }
+    }
+
+    async fn finish_outcome(
+        mut self,
+        peer: &ExecPeer,
+        md5: [u8; 16],
+        sha256: [u8; 32],
+        validated: u32,
+    ) -> Result<px::outcome::Kind, ExecFail> {
         // SEAM-09 INV-TR-12: the permit covers what was posted, so the last window is confirmed sent before it
         self.settle().await?;
         let key = peer
@@ -1022,7 +1178,16 @@ impl PutStream {
             tenant: self.scope.tenant.clone(),
             namespace: self.scope.namespace.clone(),
             target: Some(px::PermitTarget {
-                kind: Some(px::permit_target::Kind::Put(px::PermitPut { commit_id })),
+                kind: Some(match &self.part {
+                    None => px::permit_target::Kind::Put(px::PermitPut { commit_id }),
+                    // pilot multipart: the commit, upload, part number and generation the worker matches its part to
+                    Some(p) => px::permit_target::Kind::Part(px::PermitPart {
+                        commit_id,
+                        upload_id: p.upload_id.clone(),
+                        part_number: p.part_number,
+                        generation: p.generation.clone(),
+                    }),
+                }),
             }),
             exec: self.exec.clone(),
             actual_len: self.op.bytes(),
@@ -1060,10 +1225,7 @@ impl PutStream {
                 Inbound::Response { body, .. } => {
                     let c = completed(&body, "the PUT")?;
                     return match self.op.on_completed(&c) {
-                        Ok(Step::Done(px::outcome::Kind::Committed(o))) => Ok(Committed {
-                            etag: o.etag,
-                            public_version_id: o.public_version_id,
-                        }),
+                        Ok(Step::Done(kind)) => Ok(kind),
                         other => {
                             // as the GET's: the refusal names its rule or field, never a payload byte or secret
                             tracing::warn!(result = ?other, audit = c.audit.is_some(), "the PUT's Completed is refused");

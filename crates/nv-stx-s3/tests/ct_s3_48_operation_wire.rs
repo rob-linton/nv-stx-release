@@ -273,6 +273,78 @@ fn ct_s3_48_a_delete_object_round_trips_with_no_args_and_no_body() {
     assert!(decode_operation(&extra).is_err(), "a DeleteObject argument");
 }
 
+/// Pilot multipart (row L): Create, Complete and Abort encode as `[code, {}]` with no body, UploadPart as
+/// `[31, {part_number, content_length, md5}]` with a relayed body of that length, and each decodes back to itself.
+/// DENY: part number 0 or 10,001, a part without its body, a body length other than the part's, and a Create with a
+/// body.
+#[test]
+fn ct_s3_48_multipart_steps_round_trip() {
+    use nv_stx_s3::op::PartArgs;
+    let base = decode_operation(&case("ok-get-whole")).unwrap();
+    let with = |op, args, body| {
+        let mut o = base.clone();
+        o.op = op;
+        o.args = args;
+        o.body = body;
+        o
+    };
+    for (op, args) in [
+        (
+            S3OperationId::CreateMultipartUpload,
+            OperationArgs::CreateMultipartUpload,
+        ),
+        (
+            S3OperationId::CompleteMultipartUpload,
+            OperationArgs::CompleteMultipartUpload,
+        ),
+        (
+            S3OperationId::AbortMultipartUpload,
+            OperationArgs::AbortMultipartUpload,
+        ),
+    ] {
+        let o = with(op, args.clone(), BodyPlan::None);
+        assert_eq!(decode_operation(&encode_operation(&o).unwrap()).unwrap(), o);
+        let bodied = with(op, args, BodyPlan::Relay { declared_length: 0 });
+        assert_eq!(
+            encode_operation(&bodied),
+            Err(S3WireError::ArgsMismatch),
+            "{op:?}"
+        );
+    }
+    let part = |n, len, body| {
+        with(
+            S3OperationId::UploadPart,
+            OperationArgs::UploadPart(PartArgs {
+                part_number: n,
+                content_length: len,
+                content_md5: Some([0x5D; 16]),
+            }),
+            body,
+        )
+    };
+    let ok = part(
+        7,
+        5_242_880,
+        BodyPlan::Relay {
+            declared_length: 5_242_880,
+        },
+    );
+    assert_eq!(
+        decode_operation(&encode_operation(&ok).unwrap()).unwrap(),
+        ok
+    );
+    assert!(encode_operation(&part(0, 1, BodyPlan::Relay { declared_length: 1 })).is_err());
+    assert!(encode_operation(&part(10_001, 1, BodyPlan::Relay { declared_length: 1 })).is_err());
+    assert_eq!(
+        encode_operation(&part(1, 1, BodyPlan::None)),
+        Err(S3WireError::ArgsMismatch)
+    );
+    assert_eq!(
+        encode_operation(&part(1, 2, BodyPlan::Relay { declared_length: 1 })),
+        Err(S3WireError::ArgsMismatch)
+    );
+}
+
 /// SEAM-07 §3.11 "Ranges": one range resolves against the object's length; oracle RFC 9110 §14.1.2 (a last byte past
 /// the end is clamped, a suffix longer than the object is all of it, a first byte at or past the end is unsatisfiable).
 #[test]

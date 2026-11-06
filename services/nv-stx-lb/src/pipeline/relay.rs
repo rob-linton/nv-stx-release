@@ -35,8 +35,8 @@ use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
-    ContentRange, Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response,
-    SuccessOutcome,
+    BodyValidator, ContentRange, Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _,
+    S3Response, SuccessOutcome,
 };
 use nv_stx_s3::op::{
     Conditions, OperationArgs, PayloadMode, S3OperationId, VerifiedRequestEvidence,
@@ -55,7 +55,9 @@ use zeroize::Zeroizing;
 
 use super::Pipeline;
 use super::authz::Decided;
-use super::exec::{BODY_IDLE, DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW};
+use super::exec::{
+    BODY_IDLE, DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW, PutStream,
+};
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 use crate::session::ExecPeer;
@@ -137,6 +139,7 @@ impl Md5Lane {
 }
 
 /// One authorized request, as the relay needs it.
+#[derive(Clone, Copy)]
 pub(crate) struct Relay<'r, 'p> {
     /// The parsed request.
     pub(crate) p: &'r ParsedRequest<'p>,
@@ -148,8 +151,8 @@ pub(crate) struct Relay<'r, 'p> {
     pub(crate) authority: &'r AuthenticatedNamespaceAuthority,
     /// The request's META header (its id, deadline, trace).
     pub(crate) header: &'r MetaHeader,
-    /// A PUT's grant, fetched again after the decision and pinned to the request's key (`authn::body_grant`): the body
-    /// validator's key. `None` for an operation with no body.
+    /// The grant of a request with a body ([`takes_body`]), fetched again after the decision and pinned to the
+    /// request's key (`authn::body_grant`): the body validator's key. `None` for an operation with no body.
     pub(crate) key: Option<&'r dyn SigningKeyProvider>,
     /// The connection ends after this response: a head the relay writes itself says `Connection: close`.
     pub(crate) close: bool,
@@ -170,7 +173,30 @@ pub(crate) enum Relayed {
     },
 }
 
-fn code(c: ErrorCode) -> S3Error {
+/// The operations whose body CP-021's validator reads (a PUT, an UploadPart and a Complete's part list): the pipeline
+/// fetches their grant again after the decision (`authn::body_grant`) and pins it in [`Relay::key`].
+pub(crate) fn takes_body(op: S3OperationId) -> bool {
+    matches!(
+        op,
+        S3OperationId::PutObject
+            | S3OperationId::UploadPart
+            | S3OperationId::CompleteMultipartUpload
+    )
+}
+
+/// The body validator's key: the grant fetched again after the decision and pinned (SEAM-07 §3.9 "Body"), never the
+/// grant cache, whose synchronous path is a 500 once the entry aged past 5 s.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the pipeline handed no re-fetched grant ([`takes_body`] and the dispatch disagree).
+pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvider, S3Error> {
+    r.key.ok_or_else(|| {
+        tracing::error!(op = ?r.p.op(), "a request with a body reached the relay without its re-fetched grant");
+        code(err::ERR_INTERNAL)
+    })
+}
+
+pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
 }
 
@@ -401,10 +427,12 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<Relayed, S3Error> {
         // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed; a HEAD is `head`'s.
         // Every other operation is refused here, by name, never taken for another (a LIST would reach the PUT path)
+        // pilot multipart (row L): the four steps are relayed too, then `multipart` takes them
         if !matches!(
             r.p.op(),
             S3OperationId::GetObject | S3OperationId::PutObject | S3OperationId::DeleteObject
-        ) {
+        ) && super::multipart::operation_code(r.p.op()).is_none()
+        {
             tracing::error!(op = ?r.p.op(), "an operation that is not relayed reached the relay");
             return Err(code(err::ERR_INTERNAL));
         }
@@ -430,11 +458,14 @@ impl<C: MonotonicClock> Pipeline<C> {
         key_bytes: &[u8],
         body: &mut R,
     ) -> Result<Relayed, S3Error> {
+        // pilot multipart (row L): the four steps share this setup, then `multipart` takes them
+        let multipart = super::multipart::operation_code(normalized.op);
         // SEAM-07 INV-S3-22: by the normalized operation, never another taken for it
         let (get, delete) = match normalized.op {
             S3OperationId::GetObject => (true, false),
             S3OperationId::PutObject => (false, false),
             S3OperationId::DeleteObject => (false, true),
+            _ if multipart.is_some() => (false, false),
             other => {
                 tracing::error!(op = ?other, "an operation that is not relayed reached the relay");
                 return Err(code(err::ERR_INTERNAL));
@@ -467,9 +498,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             RequestParts {
                 request_id: r.header.request_id,
                 target_scope: scope,
-                operation: match (get, delete) {
-                    (true, _) => cap_op::GET_OBJECT,
-                    (_, true) => cap_op::DELETE_OBJECT,
+                // SEAM-14 INV-AUZ-31: the context's operation is the step's, and storage binds the target to it
+                operation: match (get, delete, multipart) {
+                    (true, _, _) => cap_op::GET_OBJECT,
+                    (_, true, _) => cap_op::DELETE_OBJECT,
+                    (_, _, Some(m)) => m,
                     _ => cap_op::PUT_OBJECT,
                 },
                 access: match (get, delete) {
@@ -514,9 +547,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                           read: Option<nv_stx_types::id::InternalGenerationId>,
                           range: ByteRange,
                           kind: CapKind| {
-            let ops = capability::ISSUE_TABLE
-                .iter()
-                .find(|row| row.kind == kind)
+            // a row is the kind's for this operation: ObjectStage serves a PUT and three multipart steps
+            let ops = capability::issue_row(kind, ctx.operation())
                 .map(|row| row.ops)
                 .ok_or_else(|| code(err::ERR_INTERNAL))?;
             // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
@@ -544,6 +576,21 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
         };
+        if multipart.is_some() {
+            let m = super::multipart::Step {
+                exec,
+                r: &r,
+                eh: &eh,
+                normalized: &normalized,
+                bucket: bucket.bucket,
+                key: key_bytes,
+                issue: &issue_with,
+            };
+            return self
+                .multipart(m, parts, &mut entropy, body)
+                .await
+                .map(Relayed::Response);
+        }
         if delete {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
             let resolve = Self::resolve_request(&r, scope, key_bytes);
@@ -673,21 +720,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         let token = issue_with(Some(generation), None, range, CapKind::ObjectStage)?;
         parts.capability = Zeroizing::new(token.into_token());
-        // SEAM-07 INV-S3-02: (§3.9 "Body") the validator compares the grant fetched again after the decision (pinned)
-        // with the evidence; never the grant cache, whose synchronous path is a 500 once the entry aged past 5 s
-        let Some(key) = r.key else {
-            tracing::error!("a PUT reached the relay without its re-fetched grant");
-            return Err(code(err::ERR_INTERNAL));
-        };
-        let mut validator = self.adapter.body_validator(r.p, r.ev, key)?;
-        // A Content-Length body is read to that length. An HTTP-chunked body (botocore's aws-chunked trailer PUT: no
-        // Content-Length; SEAM-07 §3.6.1) is read until the validator reports its framed end; CP-021 builds a validator
-        // for one only in a streaming payload mode, and the connection closes after it (`Pipeline::answer`)
-        let mut left: Option<u64> = match r.p.framing() {
-            Framing::Length(n) => Some(n),
-            Framing::Chunked if matches!(r.ev.payload, PayloadMode::Streaming { .. }) => None,
-            _ => return Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
-        };
+        let validator = self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?;
+        let left = body_left(&r)?;
         let mut put = exec
             .begin_put(
                 &eh,
@@ -699,11 +733,36 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .await
             .map_err(exec_err)?;
-        // SEAM-07 INV-S3-09: a client that waits for `100 Continue` (botocore, every SDK PUT) gets it, or it never
-        // sends the body and the PUT ends in a timeout. Sent only now (§3.2 step 7): after authentication, authorization
-        // and storage's `Accepted`. Every refusal before this point is the final response with no 100, and a request
-        // whose body was not read to its end never keeps its connection (`Pipeline::answer`), so the unsent body is
-        // never read as the next head
+        Self::send_continue(&r, body).await?;
+        let (md5, sha256, validated) = self
+            .pump(&r, body, validator, left, declared, Sink::Put(&mut put))
+            .await?;
+        let committed = put
+            .finish(peer, md5, sha256, validated)
+            .await
+            .map_err(exec_err)?;
+        Ok(Relayed::Response(self.adapter.render_success(
+            SuccessOutcome::PutObject {
+                etag: &committed.etag,
+                version_id: Some(committed.public_version_id.as_slice()),
+            },
+            &r.header.request_id,
+        )))
+    }
+
+    /// Answers `Expect: 100-continue` with the interim `100 Continue` (RFC 9110 §15.2.1) when the request sent it.
+    /// Per SEAM-07 INV-S3-09 a client that waits for it (botocore: every SDK PUT and UploadPart) otherwise never sends
+    /// the body and the request ends in a timeout. Call it only after authentication, authorization and storage's
+    /// `Accepted` (SEAM-07 §3.2 step 7): every refusal before that is the final response with no 100, and a request whose
+    /// body was not read to its end never keeps its connection (`Pipeline::answer`), so the unsent body is never read as
+    /// the next head.
+    ///
+    /// # Errors
+    /// `S3_BODY_PROGRESS_TIMEOUT` or `S3_INCOMPLETE_BODY` when the connection does not take the write.
+    pub(super) async fn send_continue<R: AsyncWrite + Unpin>(
+        r: &Relay<'_, '_>,
+        body: &mut R,
+    ) -> Result<(), S3Error> {
         if r.p.expect_continue() {
             tokio::time::timeout(BODY_PROGRESS, async {
                 body.write_all(CONTINUE).await?;
@@ -713,6 +772,25 @@ impl<C: MonotonicClock> Pipeline<C> {
             .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
             .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
         }
+        Ok(())
+    }
+
+    /// Reads a body through `validator` (SigV4 payload hash, aws-chunked, its checksum trailer, MD5) into `sink`, one
+    /// window at a time, and checks its decoded length is `declared`. `left`: the wire bytes of a `Content-Length`
+    /// body, or `None` for an HTTP-chunked one ([`body_left`]), read until the validator reports its framed end.
+    /// Returns the decoded body's MD5, SHA-256 and the permit's `validated` bits.
+    ///
+    /// # Errors
+    /// The [`S3Error`] of a stalled, short or invalid body, or of the sink.
+    pub(super) async fn pump<R: AsyncBufRead + Unpin>(
+        &self,
+        r: &Relay<'_, '_>,
+        body: &mut R,
+        mut validator: Box<dyn BodyValidator>,
+        mut left: Option<u64>,
+        declared: u64,
+        mut sink: Sink<'_>,
+    ) -> Result<([u8; 16], [u8; 32], u32), S3Error> {
         let mut md5 = Md5Lane::spawn();
         let mut window = Vec::with_capacity(INLINE_WINDOW);
         let mut out = vec![0u8; INLINE_WINDOW];
@@ -741,7 +819,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 window.extend_from_slice(produced);
                 used = used.saturating_add(fed.consumed);
                 if window.len() >= INLINE_WINDOW {
-                    put.post(&window).await.map_err(exec_err)?;
+                    sink.take(&window).await?;
                     md5.push(core::mem::replace(
                         &mut window,
                         Vec::with_capacity(INLINE_WINDOW),
@@ -763,7 +841,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err(code(s3_codes::S3_INCOMPLETE_BODY));
         }
         if !window.is_empty() {
-            put.post(&window).await.map_err(exec_err)?;
+            sink.take(&window).await?;
             md5.push(window).await?;
         }
         // SEAM-07 INV-S3-20: the permit states only what the validator checked
@@ -784,17 +862,45 @@ impl<C: MonotonicClock> Pipeline<C> {
             _ => VALIDATED_FRAMING_LENGTH,
         };
         let md5 = md5.finish().await?;
-        let committed = put
-            .finish(peer, md5, fin.received_digest, validated)
-            .await
-            .map_err(exec_err)?;
-        Ok(Relayed::Response(self.adapter.render_success(
-            SuccessOutcome::PutObject {
-                etag: &committed.etag,
-                version_id: Some(committed.public_version_id.as_slice()),
-            },
-            &r.header.request_id,
-        )))
+        Ok((md5, fin.received_digest, validated))
+    }
+}
+
+/// A PUT's or a part's body bound (#819): a `Content-Length` body is read to that length; an HTTP-chunked one
+/// (botocore's aws-chunked trailer PUT: no Content-Length; SEAM-07 §3.6.1) is `None`, read until the validator reports
+/// its framed end. CP-021 builds a validator for one only in a streaming payload mode, and the connection closes after
+/// it (`Pipeline::answer`).
+///
+/// # Errors
+/// `S3_MISSING_CONTENT_LENGTH` for any other framing.
+pub(super) fn body_left(r: &Relay<'_, '_>) -> Result<Option<u64>, S3Error> {
+    match r.p.framing() {
+        Framing::Length(n) => Ok(Some(n)),
+        Framing::Chunked if matches!(r.ev.payload, PayloadMode::Streaming { .. }) => Ok(None),
+        _ => Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
+    }
+}
+
+/// Where [`Pipeline::pump`] puts the decoded body.
+pub(super) enum Sink<'a> {
+    /// A PUT's or a part's stream to storage, one window per post.
+    Put(&'a mut PutStream),
+    /// A control body the lb reads itself, at most `max` bytes (over it: `S3_CONTROL_TOO_LARGE`).
+    Buf(&'a mut Vec<u8>, usize),
+}
+
+impl Sink<'_> {
+    async fn take(&mut self, window: &[u8]) -> Result<(), S3Error> {
+        match self {
+            Sink::Put(put) => put.post(window).await.map_err(exec_err),
+            Sink::Buf(buf, max) => {
+                if buf.len().saturating_add(window.len()) > *max {
+                    return Err(code(s3_codes::S3_CONTROL_TOO_LARGE));
+                }
+                buf.extend_from_slice(window);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -809,7 +915,10 @@ fn precondition(c: &Conditions, plan: &LbReadPlan) -> Result<(), S3Error> {
 }
 
 /// A PUT's decoded length: `x-amz-decoded-content-length` for aws-chunked, else `Content-Length`.
-fn declared_len(p: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<u64, S3Error> {
+pub(super) fn declared_len(
+    p: &ParsedRequest<'_>,
+    ev: &VerifiedRequestEvidence,
+) -> Result<u64, S3Error> {
     let parse = |v: &[u8]| {
         core::str::from_utf8(v)
             .ok()

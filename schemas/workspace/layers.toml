@@ -151,7 +151,7 @@ allowed-literals = [
                           # (`[mint.kind-codes]` is retired: call-site names resolve through the DM registry,
                           # schemas/records/dm/id-kinds.v1.json)
 "nv-stx-storage" = ["*"]
-"nv-stx-lb"      = ["0x0004", "0x0016", "0x00D6"]   # a PUT's InternalGenerationId (SEAM-02 0.28, X7); RequestId; ScopedCapabilityId (SEAM-14 §3.15)
+"nv-stx-lb"      = ["0x0004", "0x0005", "0x0016", "0x00D6"]   # a PUT's InternalGenerationId (SEAM-02 0.28, X7); a CreateMultipartUpload's UploadId (pilot multipart); RequestId; ScopedCapabilityId (SEAM-14 §3.15)
 "nv-stx-agent"   = ["0x0016"]             # the management requests it receives (SEAM-02 §3.2 0x0016)
 "nv-stx-kms"     = ["0x0016"]             # its KEY/KMS kinds are not kernel-issued yet (SEAM-01 §3.5)
 
