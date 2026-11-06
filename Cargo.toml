@@ -183,7 +183,7 @@ tracing       = { version = "=0.1.44", default-features = false, features = ["st
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "fmt", "env-filter"] }
 # KMS consensus/state store under test (SEAM-22 OD-KMS-02 fallback (b); PLANS/implementation/notes/
 # OD-KMS-02-consensus-library-evidence.md §3): nv-stx-kms-core only; licence allowances land with the PR that adds
-# them to the graph. tokio is held at 1.53.3 until 1.54.1 clears the 14-day quarantine (2026-11-04).
+# them to the graph. tokio is pinned at 1.53.3 (no minimum publication age applies, D30).
 openraft      = { version = "=0.9.25" }
 redb          = { version = "=4.4.0" }
 tokio         = { version = "=1.53.3", default-features = false }
@@ -195,8 +195,8 @@ tokio         = { version = "=1.53.3", default-features = false }
 # feature.
 quinn               = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 web-transport-quinn = { version = "=0.13.2", default-features = false, features = ["aws-lc-rs"] }   # 2026-10-07
-web-transport-proto = { version = "=0.6.2", default-features = false }   # 2026-09-02 (0.6.3 of 2026-10-23 is < 14 days)
-web-transport-trait = { version = "=0.5.0", default-features = false }   # 2026-09-27 (0.5.1, 0.5.2 are < 14 days)
+web-transport-proto = { version = "=0.6.2", default-features = false }   # 2026-09-02
+web-transport-trait = { version = "=0.5.0", default-features = false }   # 2026-09-27
 kio                 = { version = "=0.5.9", default-features = false }   # 2026-09-14 (web-transport-quinn needs ^0.5.4)
 # request and buffer types of the WebTransport API (bytes 1.12.1 is already in Cargo.lock)
 http                = { version = "=1.5.0", default-features = false, features = ["std"] }
@@ -204,11 +204,11 @@ bytes               = { version = "=1.12.1", default-features = false, features 
 url                 = { version = "=2.5.8", default-features = false, features = ["std"] }
 # Safe Linux syscall wrappers (fallocate, pwritev2 with RWF_DSYNC, O_DIRECT, statvfs) for the WP-M0-12 durability
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.
-# 1.1.5 (2026-09-16): 1.1.6 (2026-10-27) is inside the 14-day quarantine (INV-WS-38).
+# 1.1.5 (2026-09-16).
 rustix        = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
 # Concurrency model checker for the SEAM-10 registered-memory lifecycle (WP-M0-09 task 1 part B3b): a
 # dev-dependency of nv-stx-nvidia only, never in a release graph. The loom chain was already in Cargo.lock and
-# dependency-policy.toml [library] (WP-M0-14, cfg(loom) entries) at these versions, past the 14-day quarantine.
+# dependency-policy.toml [library] (WP-M0-14, cfg(loom) entries) at these versions.
 loom          = { version = "=0.7.2" }
 # Pure-Rust zstd decoder for the `.nvx` verifier in nv-stx-package (SEAM-19 §3.14 per-file `zstd`, bounded decode).
 # 0.9.1 (2026-10-11, MIT); with default features off and only `std` it has no dependency (no checksum hashing: the
@@ -222,7 +222,7 @@ serde_json  = "1.0.154"
 # layer nvstx-dcbor-v1 in a new pure L1 crate, the only first-party user of ciborium/coset
 # (PLANS/implementation/notes/WP-M0-17-cbor-cose-qualification.md §7). Unused until the adoption PR, so Cargo.lock does
 # not change. ciborium 0.2.2 (2024-01-24) and coset 0.4.2 (2026-03-02), both
-# Apache-2.0 and past the 14-day quarantine; COSE signatures through aws-lc-rs fixed-length ECDSA (RFC 9053 §2.1).
+# Apache-2.0; COSE signatures through aws-lc-rs fixed-length ECDSA (RFC 9053 §2.1).
 ciborium    = { version = "=0.2.2", default-features = false, features = ["std"] }
 ciborium-io = { version = "=0.2.2", default-features = false, features = ["std"] }
 ciborium-ll = { version = "=0.2.2", default-features = false, features = ["std"] }

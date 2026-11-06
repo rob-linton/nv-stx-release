@@ -1,5 +1,5 @@
-# SEAM-01 §3.15, OD-WS-01 (closed 1 Nov 2026): newest stable at least 6 weeks old that also passes the 14-day
-# quarantine. 1.98.1 was released 2026-09-03 (static.rust-lang.org channel-rust-1.98.1.toml). The same pin lives in
+# SEAM-01 §3.15, OD-WS-01 (closed 1 Nov 2026): newest stable at least 6 weeks old (the separate 14-day package-age
+# rule is gone, D30). 1.98.1 was released 2026-09-03 (static.rust-lang.org channel-rust-1.98.1.toml). The same pin lives in
 # plugins/rust-toolchain.toml and every nv-stx-plugin template (CT-WS-14, `cargo xtask check-seams`).
 [toolchain]
 channel    = "1.98.1"
