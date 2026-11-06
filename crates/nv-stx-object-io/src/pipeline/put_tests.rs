@@ -947,6 +947,7 @@ async fn preserve_complete_then_get_round_trip() {
             commit_id: CommitId::from_bytes([0xC1; 16]).unwrap(),
             now_ns,
             placement_generation: 7,
+            checksum_alg: 0,
         },
     )
     .await
@@ -989,6 +990,7 @@ async fn preserve_complete_then_get_round_trip() {
                 staged: &staged,
                 upload_id: upload_id(),
                 part_number: u16::from(n) + 1,
+                checksum_alg: 0,
             },
         )
         .await

@@ -390,7 +390,7 @@ fn od_md_33_refused(name: &[u8], value: &[u8]) -> bool {
 /// the permit. #786's UploadPart normalizes through `put_args`, so it gets the same check.
 ///
 /// # Errors
-/// `S3_HEADER_UNSUPPORTED` for an `x-amz-trailer` naming an algorithm not served (SHA1, CRC64NVME, a list) or sent
+/// `S3_HEADER_UNSUPPORTED` for an `x-amz-trailer` naming an algorithm not served (SHA1, a list) or sent
 /// without a `-TRAILER` mode (it could not be honoured, SEAM-07 INV-S3-22); `S3_CHUNK_FRAMING_INVALID` for a `-TRAILER`
 /// mode with no `x-amz-trailer`, or with two.
 pub(crate) fn trailer_algorithm(
@@ -724,13 +724,19 @@ fn delete_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
 }
 
 /// A CreateMultipartUpload's checks (pilot multipart): no request body, and no conditional, SSE, ACL, lock, tagging or
-/// other header a PUT refuses (SEAM-07 INV-S3-22: an explicit 501, never ignored).
+/// other header a PUT refuses (SEAM-07 INV-S3-22: an explicit 501, never ignored). One `x-amz-checksum-algorithm`
+/// naming a served algorithm is accepted ([`create_checksum_algorithm`]): the upload records it and every part's
+/// checksum must name it.
 fn create_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
         return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
     }
+    create_checksum_algorithm(req)?;
     if req.headers().iter().any(|&(n, v)| {
-        cuobject(n) || od_md_33_refused(n, v) || conditional(n) || put_header_unsupported(n, v)
+        cuobject(n)
+            || (od_md_33_refused(n, v) && !n.eq_ignore_ascii_case(b"x-amz-checksum-algorithm"))
+            || conditional(n)
+            || put_header_unsupported(n, v)
     }) {
         return Err(fail(codes::S3_HEADER_UNSUPPORTED));
     }
@@ -742,6 +748,37 @@ fn create_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
         return Err(fail(codes::S3_STORAGE_CLASS_INVALID));
     }
     Ok(())
+}
+
+/// The checksum algorithm a CreateMultipartUpload requests (`x-amz-checksum-algorithm`; a stock aws-cli 2.31.35
+/// `aws s3 cp` sends `CRC64NVME`), `None` when it requests none. The lb carries it to storage, which records it on the
+/// upload.
+///
+/// # Errors
+/// `S3_HEADER_UNSUPPORTED` (`501`) for an algorithm not served (SHA1) or the header sent twice (SEAM-07 INV-S3-22).
+pub fn create_checksum_algorithm(
+    req: &ParsedRequest<'_>,
+) -> Result<Option<checksum::Algorithm>, S3Error> {
+    match single(req.headers(), b"x-amz-checksum-algorithm") {
+        Ok(None) => Ok(None),
+        Ok(Some(v)) => checksum::Algorithm::from_sdk_name(v.trim_ascii())
+            .map(Some)
+            .ok_or_else(|| fail(codes::S3_HEADER_UNSUPPORTED)),
+        Err(()) => Err(fail(codes::S3_HEADER_UNSUPPORTED)),
+    }
+}
+
+/// The checksum algorithm an UploadPart's checksum names: its aws-chunked trailer's (the body validator compares the
+/// trailing value with the checksum it computes before the permit), `None` for a part without one. Storage refuses a
+/// part naming another algorithm than its upload's.
+///
+/// # Errors
+/// As the trailer checks of a PUT (`S3_HEADER_UNSUPPORTED`, `S3_CHUNK_FRAMING_INVALID`).
+pub fn part_checksum_algorithm(
+    req: &ParsedRequest<'_>,
+    ev: &VerifiedRequestEvidence,
+) -> Result<Option<checksum::Algorithm>, S3Error> {
+    trailer_algorithm(req, ev.payload)
 }
 
 /// An UploadPart's `partNumber`: exactly one, a decimal 1..=10,000 with no sign or leading zero.

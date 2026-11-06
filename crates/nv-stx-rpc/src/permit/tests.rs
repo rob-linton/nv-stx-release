@@ -192,6 +192,7 @@ fn a_part_permit_binds_upload_part_and_generation() {
         part_number: 7,
         declared_len: Some(5),
         generation: vec![0x5A; 16],
+        checksum_alg: 0,
     };
     assert_eq!(exec::validate_permit_part(&p, &mine), Ok(()));
     for (what, other, field) in [

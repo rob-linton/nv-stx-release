@@ -70,12 +70,23 @@ fn upload_req<'a>(ctx: &'a RequestContext, k: &'a ObjectKey, commit: u8) -> Uplo
         commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
         now_ns: 1_762_000_000_000_000_000,
         placement_generation: 7,
+        checksum_alg: 0,
     }
 }
 
 fn create(md: &Mem, ctx: &RequestContext, k: &[u8]) -> Result<(), NvStxError> {
     let k = key(k);
     block_on(create_upload(md, &upload_req(ctx, &k, 0xC1)))
+}
+
+/// [`create`] requesting checksum algorithm `alg` (SEAM-08 code).
+fn create_alg(md: &Mem, ctx: &RequestContext, alg: u32) -> Result<(), NvStxError> {
+    let k = key(KEY);
+    let req = UploadRequest {
+        checksum_alg: alg,
+        ..upload_req(ctx, &k, 0xC1)
+    };
+    block_on(create_upload(md, &req))
 }
 
 fn abort(md: &Mem, ctx: &RequestContext, k: &[u8], commit: u8) -> Result<(), NvStxError> {
@@ -91,6 +102,18 @@ fn part(
     g: u8,
     c: u8,
 ) -> Result<PartOutcome, NvStxError> {
+    part_alg(md, ctx, part, g, c, 0)
+}
+
+/// [`part`] whose checksum names algorithm `alg` (SEAM-08 code; 0 = none).
+fn part_alg(
+    md: &Mem,
+    ctx: &RequestContext,
+    part: u16,
+    g: u8,
+    c: u8,
+    alg: u32,
+) -> Result<PartOutcome, NvStxError> {
     let case = Case::new(g, c, &[5]);
     let staged = case.req(ctx);
     block_on(commit_part(
@@ -99,6 +122,7 @@ fn part(
             staged: &staged,
             upload_id: upload_id(),
             part_number: part,
+            checksum_alg: alg,
         },
     ))
 }
@@ -153,6 +177,37 @@ fn create_allow_writes_the_upload_initiated_with_its_pins() {
     let s = md.0.lock().unwrap();
     assert_eq!(s.markers.len(), 1);
     assert_eq!(s.markers[0].commit_id, vec![0xC1; 16]);
+}
+
+/// The checksum algorithm requested at Create (a stock aws-cli 2.31.35 `aws s3 cp` sends `x-amz-checksum-algorithm:
+/// CRC64NVME`, SEAM-08 code 4) is recorded on the upload. PRESERVE: parts naming that algorithm, or none, commit.
+/// DENY: a part naming another algorithm (CRC32, 1) is `S3_CHECKSUM_MISMATCH` (400 BadDigest) and writes no part.
+/// PRESERVE: an upload that requested none takes a part of any algorithm.
+#[test]
+fn the_requested_checksum_algorithm_is_recorded_and_a_part_of_another_is_refused() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create_alg(&md, &ctx, 4).unwrap();
+    let u = read::<MultipartUpload>(&md, &ctx, &upload_key())
+        .unwrap()
+        .record;
+    assert_eq!(u.checksum_alg, 4);
+    part_alg(&md, &ctx, 1, 0x31, 0xD1, 4).expect("a part naming the upload's algorithm");
+    part_alg(&md, &ctx, 2, 0x32, 0xD2, 0).expect("a part naming none");
+    let before = rows(&md);
+    assert_eq!(
+        part_alg(&md, &ctx, 3, 0x33, 0xD3, 1).unwrap_err().code(),
+        s3::S3_CHECKSUM_MISMATCH
+    );
+    assert_eq!(rows(&md), before, "the refused part wrote nothing");
+    assert!(read::<MultipartPart>(&md, &ctx, &part_key(3)).is_none());
+    // an upload that requested none: no algorithm is fixed, so a part of any commits
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    part_alg(&md, &ctx, 1, 0x31, 0xD1, 1).expect("no algorithm requested");
 }
 
 /// DENY: a versioned or suspended bucket is `ERR_UNSUPPORTED` (versioned multipart is out of the pilot), and nothing
@@ -417,6 +472,7 @@ fn part_with(
             staged: &staged,
             upload_id: upload_id(),
             part_number: n,
+            checksum_alg: 0,
         },
     ))
 }

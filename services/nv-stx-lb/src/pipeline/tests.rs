@@ -2551,9 +2551,11 @@ fn wp_d0_17_bucket_policy_operations_are_the_owners_alone() {
     };
     let good = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec();
     let bad = br#"{"version":"v0"}"#.to_vec();
-    // the headers a current AWS SDK sends on PutBucketPolicy (a CRC32 is required): `good`'s CRC32 is "hN8cNg=="
-    // (Python zlib.crc32, independent of the crate); "NhCmhg==" is the CRC32 of "hello"
-    let crc32_put = |value: &str| {
+    // the headers a current AWS SDK sends on PutBucketPolicy (a checksum is required): `good`'s CRC32 is "hN8cNg=="
+    // (Python zlib.crc32, independent of the crate); "NhCmhg==" is the CRC32 of "hello". aws-cli 2.31.35 sends
+    // CRC64NVME: "PlKqc8Ik2RE=" for `good` (its own --debug header, and an independent Python CRC-64/NVME);
+    // "M3eFcAZSQlc=" is the CRC64NVME of "hello"
+    let sum_put = |header: &'static str, alg: &'static str, value: &str| {
         signed_query_at(
             "PUT",
             NAME,
@@ -2561,8 +2563,8 @@ fn wp_d0_17_bucket_policy_operations_are_the_owners_alone() {
             "policy",
             &[
                 ("content-length", "52"),
-                ("x-amz-checksum-crc32", value),
-                ("x-amz-sdk-checksum-algorithm", "CRC32"),
+                (header, value),
+                ("x-amz-sdk-checksum-algorithm", alg),
             ],
             OWNER_KEY,
             SECRET,
@@ -2588,8 +2590,22 @@ fn wp_d0_17_bucket_policy_operations_are_the_owners_alone() {
             (req("DELETE", "own", OTHER_KEY, OTHER_SECRET, 0), vec![]),
             (req("GET", "own", FOREIGN_KEY, SECRET, 0), vec![]),
             (req("GET", "bonly", OWNER_KEY, SECRET, 0), vec![]),
-            (crc32_put("hN8cNg=="), good.clone()),
-            (crc32_put("NhCmhg=="), good.clone()),
+            (
+                sum_put("x-amz-checksum-crc32", "CRC32", "hN8cNg=="),
+                good.clone(),
+            ),
+            (
+                sum_put("x-amz-checksum-crc32", "CRC32", "NhCmhg=="),
+                good.clone(),
+            ),
+            (
+                sum_put("x-amz-checksum-crc64nvme", "CRC64NVME", "PlKqc8Ik2RE="),
+                good.clone(),
+            ),
+            (
+                sum_put("x-amz-checksum-crc64nvme", "CRC64NVME", "M3eFcAZSQlc="),
+                good.clone(),
+            ),
         ],
     );
     assert_eq!(
@@ -2630,6 +2646,17 @@ fn wp_d0_17_bucket_policy_operations_are_the_owners_alone() {
     assert_authorized(&a[9], "the owner's PUT with the SDK's correct CRC32");
     assert_refused(&a[10], 400, "BadDigest", "a CRC32 that is not the body's");
     assert_eq!(a[10].code, nv_stx_errors::s3::S3_CHECKSUM_MISMATCH);
+    assert_authorized(
+        &a[11],
+        "the owner's PUT with the aws-cli's correct CRC64NVME",
+    );
+    assert_refused(
+        &a[12],
+        400,
+        "BadDigest",
+        "a CRC64NVME that is not the body's",
+    );
+    assert_eq!(a[12].code, nv_stx_errors::s3::S3_CHECKSUM_MISMATCH);
     // DENY: an owner-only namespace does not serve the policy operations at all
     let (a, _, _) = answers_with_bodies(
         "bpol-none",
@@ -2648,6 +2675,23 @@ fn wp_d0_17_bucket_policy_operations_are_the_owners_alone() {
             x.op
         );
     }
+}
+
+/// Each checksum algorithm CP-021 serves maps to its SEAM-08 `checksum_alg` code (the codes exec.proto lists), and
+/// none to 0: the lb carries the code a CreateMultipartUpload requested (a stock aws-cli 2.31.35 `aws s3 cp` sends
+/// `CRC64NVME`) and each part's trailer names. Whether the header is accepted is CP-021's `normalize`, run by the relay
+/// (`ct_s3_49_create_multipart_takes_a_served_checksum_algorithm`); the mismatch refusal is storage's
+/// (`the_requested_checksum_algorithm_is_recorded_and_a_part_of_another_is_refused`).
+#[test]
+fn checksum_algorithms_map_to_their_seam_08_codes() {
+    use super::multipart::checksum_alg;
+    use nv_stx_cp_021_s3::checksum::Algorithm as A;
+    use nv_stx_rpc::proto::exec as px;
+    assert_eq!(checksum_alg(None), px::CHECKSUM_ALG_NONE);
+    assert_eq!(checksum_alg(Some(A::Crc32)), 1);
+    assert_eq!(checksum_alg(Some(A::Crc32c)), 2);
+    assert_eq!(checksum_alg(Some(A::Sha256)), 3);
+    assert_eq!(checksum_alg(Some(A::Crc64Nvme)), 4);
 }
 
 #[test]

@@ -15,8 +15,8 @@
 //!   bucket context's pipeline generation and encryption profile (the values a publication of the same context writes
 //!   into its version); the placement generation from the Dispatch's pins. Pilot stand-ins: no writer fence (no
 //!   `WriterFenceRef` bytes yet), no provider profile generation (0, "not pinned"), no requested headers
-//!   (`content_type`, `user_metadata`) and no checksum algorithm (none reaches storage yet), no staging lease or quota
-//!   reservation.
+//!   (`content_type`, `user_metadata`), no staging lease or quota reservation. The checksum algorithm the client
+//!   requested (`UploadTarget.checksum_alg`) is stored, and [`commit_part`] refuses a part naming another one.
 //! - [`abort_upload`] marks an `Initiated` upload `Aborted`. Its parts become unreferenced staging (SEAM-05 §3.17 Abort
 //!   row): the part records and their staged manifests and payload records stay for CP-017 reclamation. They are not
 //!   deleted here because `GuardedTxn` has no range scan (SEAM-03 §3.7a), so the transaction cannot find them without
@@ -112,6 +112,9 @@ pub struct UploadRequest<'a> {
     pub now_ns: u64,
     /// Create: the placement generation the Dispatch pins; 0 = not pinned. Unused by Abort.
     pub placement_generation: u64,
+    /// Create: `UploadTarget.checksum_alg`, the algorithm `x-amz-checksum-algorithm` requested (SEAM-08 codes 1..=4),
+    /// stored as the upload's `checksum_alg`; 0 = none requested. Unused by Abort.
+    pub checksum_alg: u32,
 }
 
 /// One part's commit: its staged candidate as a publication would carry it, and the upload and part it belongs to.
@@ -127,6 +130,9 @@ pub struct PartCommitRequest<'a> {
     pub upload_id: UploadId,
     /// The part number, 1..=10,000.
     pub part_number: u16,
+    /// `PartTarget.checksum_alg`, the algorithm of the checksum the lb verified over the part (SEAM-08 codes 1..=4);
+    /// 0 = none. A part naming another algorithm than the upload requested is refused.
+    pub checksum_alg: u32,
 }
 
 /// A committed part.
@@ -263,6 +269,8 @@ pub async fn create_upload<Md: MetadataAuthority>(
         placement_generation: req.placement_generation,
         // SEAM-05 INV-IO-13: the bucket's encryption profile is pinned, explicit none included
         encryption_profile: bucket.encryption.id.as_bytes().to_vec(),
+        // the algorithm the client requested at Create; each part's checksum must name it (commit_part)
+        checksum_alg: req.checksum_alg,
         ..Default::default()
     };
     let upload_key = MultipartUploadKey {
@@ -347,6 +355,7 @@ pub async fn abort_upload<Md: MetadataAuthority>(
 ///   `ERR_UNSUPPORTED` above 16 records, `ERR_INTERNAL` for a wiring fault).
 /// - `ERR_INTERNAL`: a part number outside 1..=10,000, or `committed_at_ns` not positive.
 /// - `ERR_CONCEALED_NOT_FOUND`: the upload is absent, another key's, or not `Initiated`.
+/// - `S3_CHECKSUM_MISMATCH` (`400 BadDigest`): the part's checksum names another algorithm than the upload's.
 /// - `IO_INTEGRITY_FAILURE`: the stored part at this number names another part number.
 /// - `IO_PUBLISH_CONFLICT`, `IO_COMMIT_AMBIGUOUS` (with the stream's `CommitId`) and any other store error.
 pub async fn commit_part<Md: MetadataAuthority>(
@@ -387,7 +396,13 @@ pub async fn commit_part<Md: MetadataAuthority>(
     let mut part_generation = 0u64;
     let commit_ts = run(md, staged.ctx, &marker, staged.commit_id, async |txn| {
         // the upload first, for update: a concurrent Abort or Complete conflicts this commit
-        initiated_upload(txn, &upload_key, key).await?;
+        let upload = initiated_upload(txn, &upload_key, key).await?;
+        // a part whose checksum names another algorithm than the upload requested at Create is refused, never stored
+        // under the upload (S3: the upload's checksum type is fixed at Create)
+        let wanted = upload.record.checksum_alg;
+        if req.checksum_alg != 0 && wanted != 0 && req.checksum_alg != wanted {
+            return Err(refuse(s3::S3_CHECKSUM_MISMATCH));
+        }
         let previous = txn.get_for_update::<MultipartPart>(&part_key).await?;
         let (generation, base) = match &previous {
             None => (1, None),

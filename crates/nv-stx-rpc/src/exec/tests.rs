@@ -563,7 +563,7 @@ fn audit_none() -> Option<AuditEvidence> {
 /// part generation 0 or no ETag, and a `Committed` answer.
 #[test]
 fn part_target_both_halves() {
-    let part = |n: u32, upload: Vec<u8>, generation: Vec<u8>| {
+    let part_alg = |n: u32, upload: Vec<u8>, generation: Vec<u8>, checksum_alg: u32| {
         with_target(target_identity::Kind::Part(PartTarget {
             bucket: vec![0x66; 16],
             key: b"photos/a b.jpg".to_vec(),
@@ -571,8 +571,22 @@ fn part_target_both_halves() {
             part_number: n,
             declared_len: Some(5),
             generation,
+            checksum_alg,
         }))
     };
+    let part = |n: u32, upload: Vec<u8>, generation: Vec<u8>| part_alg(n, upload, generation, 0);
+    // the checksum algorithm the part names: 0..=4 (none, CRC32, CRC32C, SHA256, CRC64NVME), nothing else
+    for alg in 0..=4 {
+        assert_eq!(
+            dispatched(&part_alg(1, vec![0xAB; 16], vec![0x5A; 16], alg)),
+            Ok(TargetKind::Part),
+            "checksum_alg {alg}"
+        );
+    }
+    assert_eq!(
+        dispatched(&part_alg(1, vec![0xAB; 16], vec![0x5A; 16], 5)),
+        Err("BadCode")
+    );
     for n in [1, 10_000] {
         assert_eq!(
             dispatched(&part(n, vec![0xAB; 16], vec![0x5A; 16])),
@@ -739,16 +753,49 @@ fn complete_target_both_halves() {
 /// answer.
 #[test]
 fn upload_target_both_halves() {
-    let upload_at = |op: u32, id: Vec<u8>, generation: Vec<u8>| {
+    let upload_alg = |op: u32, id: Vec<u8>, generation: Vec<u8>, checksum_alg: u32| {
         with_target(target_identity::Kind::Upload(UploadTarget {
             bucket: vec![0x66; 16],
             key: b"photos/a b.jpg".to_vec(),
             upload_id: id,
             op,
             generation,
+            checksum_alg,
         }))
     };
+    let upload_at = |op: u32, id: Vec<u8>, generation: Vec<u8>| upload_alg(op, id, generation, 0);
     let upload = |op: u32, id: Vec<u8>| upload_at(op, id, vec![0x5C; 16]);
+    // a Create records the requested algorithm (0..=4); an Abort names none, and 5 is no algorithm
+    for alg in 0..=4 {
+        assert_eq!(
+            dispatched(&upload_alg(
+                UPLOAD_OP_CREATE,
+                vec![0xAB; 16],
+                vec![0x5C; 16],
+                alg
+            )),
+            Ok(TargetKind::Upload),
+            "create checksum_alg {alg}"
+        );
+    }
+    assert_eq!(
+        dispatched(&upload_alg(
+            UPLOAD_OP_CREATE,
+            vec![0xAB; 16],
+            vec![0x5C; 16],
+            5
+        )),
+        Err("BadCode")
+    );
+    assert_eq!(
+        dispatched(&upload_alg(
+            UPLOAD_OP_ABORT,
+            vec![0xAB; 16],
+            vec![0x5C; 16],
+            4
+        )),
+        Err("Inconsistent")
+    );
     // the token's binding names a generation, so the target carries one: a zero one is malformed
     assert_eq!(
         dispatched(&upload_at(1, vec![0xAB; 16], vec![0; 16])),

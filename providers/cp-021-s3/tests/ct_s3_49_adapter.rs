@@ -1120,6 +1120,50 @@ fn ct_s3_49_multipart_steps_normalize() {
     assert_eq!(rendered(&e).0, 501);
 }
 
+/// CreateMultipartUpload's `x-amz-checksum-algorithm` (a stock aws-cli 2.31.35 `aws s3 cp` over 8 MiB sends
+/// `CRC64NVME`; botocore 1.43.62 sends `CRC32`). PRESERVE: each served algorithm normalizes and is the one
+/// `create_checksum_algorithm` hands the lb; no header is none. DENY: SHA1 (not served), an unknown value and the
+/// header twice are `501` (SEAM-07 INV-S3-22: refused, never ignored).
+#[test]
+fn ct_s3_49_create_multipart_takes_a_served_checksum_algorithm() {
+    use nv_stx_cp_021_s3::adapter::create_checksum_algorithm;
+    use nv_stx_cp_021_s3::checksum::Algorithm;
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let ev = evidence(PayloadMode::Unsigned);
+    let create = |headers: &[(&str, &str)]| {
+        let w = wire(&unverified("POST", "ep", "/bk1/k", "uploads", headers));
+        let p = a.parse_head(&conn.ctx(), &w).unwrap();
+        (
+            a.normalize(&p, &ev).map(|o| o.args),
+            create_checksum_algorithm(&p),
+        )
+    };
+    for (v, alg) in [
+        ("CRC64NVME", Algorithm::Crc64Nvme),
+        ("CRC32", Algorithm::Crc32),
+        ("CRC32C", Algorithm::Crc32c),
+        ("SHA256", Algorithm::Sha256),
+    ] {
+        let (op, got) = create(&[("x-amz-checksum-algorithm", v)]);
+        assert_eq!(op.unwrap(), OperationArgs::CreateMultipartUpload, "{v}");
+        assert_eq!(got.unwrap(), Some(alg), "{v}");
+    }
+    assert_eq!(create(&[]).1.unwrap(), None);
+    for headers in [
+        &[("x-amz-checksum-algorithm", "SHA1")][..],
+        &[("x-amz-checksum-algorithm", "MD5")],
+        &[
+            ("x-amz-checksum-algorithm", "CRC32"),
+            ("x-amz-checksum-algorithm", "CRC32"),
+        ],
+    ] {
+        let e = create(headers).0.unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{headers:?}");
+        assert_eq!(rendered(&e).0, 501);
+    }
+}
+
 #[test]
 fn ct_s3_49_head_object_normalizes_and_a_ranged_head_is_501() {
     let a = adapter();
@@ -2605,9 +2649,9 @@ fn ct_s3_49_upload_part_bodies_go_through_the_same_trailer_validator() {
     assert_eq!(rendered(&e), (400, "BadDigest".into()));
 }
 
-/// SEAM-07 §3.6.1 header rules (INV-S3-22). DENY: `x-amz-trailer` naming SHA1 or CRC64NVME, or sent without a trailer
+/// SEAM-07 §3.6.1 header rules (INV-S3-22). DENY: `x-amz-trailer` naming SHA1, or sent without a trailer
 /// mode, and an `x-amz-sdk-checksum-algorithm` other than the trailer's, are `501`; a trailer mode without
-/// `x-amz-trailer` is a framing refusal. PRESERVE: the matching pair normalizes.
+/// `x-amz-trailer` is a framing refusal. PRESERVE: the matching pair normalizes, CRC64NVME included.
 #[test]
 fn ct_s3_49_trailer_headers_are_checked() {
     let a = adapter();
@@ -2638,14 +2682,21 @@ fn ct_s3_49_trailer_headers_are_checked() {
         )
         .is_ok()
     );
+    // the current SDK default (aws-cli 2.31.35)
+    assert!(
+        norm(
+            UNSIGNED_TRAILER,
+            &[
+                ("x-amz-trailer", "x-amz-checksum-crc64nvme"),
+                ("x-amz-sdk-checksum-algorithm", "CRC64NVME")
+            ]
+        )
+        .is_ok()
+    );
     for (payload, extra) in [
         (
             UNSIGNED_TRAILER,
             vec![("x-amz-trailer", "x-amz-checksum-sha1")],
-        ),
-        (
-            UNSIGNED_TRAILER,
-            vec![("x-amz-trailer", "x-amz-checksum-crc64nvme")],
         ),
         (
             UNSIGNED_TRAILER,

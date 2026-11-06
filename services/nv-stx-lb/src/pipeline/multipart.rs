@@ -16,7 +16,8 @@
 //! A unary step is never replayed (its second send is refused by storage), so a lost answer is an unknown outcome.
 
 use nv_stx_auth::capability::CapKind;
-use nv_stx_cp_021_s3::adapter::upload_id;
+use nv_stx_cp_021_s3::adapter::{create_checksum_algorithm, part_checksum_algorithm, upload_id};
+use nv_stx_cp_021_s3::checksum::Algorithm;
 use nv_stx_cp_021_s3::complete::{BODY_MAX, parse_complete};
 use nv_stx_errors::{err, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{IssuedCapability, op as cap_op};
@@ -42,6 +43,17 @@ use crate::serve::respond::Entropy;
 /// The most bytes a `CompleteTarget` may encode to: the session's 64 KiB `max_frame_body` less room for the rest of the
 /// `Dispatch` (the capability is at most 4,096 bytes, the context, evidence and plan a few more). About 1,100 parts.
 pub(crate) const COMPLETE_TARGET_MAX: usize = 49_152;
+
+/// The SEAM-08 `checksum_alg` code of a checksum algorithm; [`px::CHECKSUM_ALG_NONE`] for none.
+pub(super) fn checksum_alg(a: Option<Algorithm>) -> u32 {
+    match a {
+        None => px::CHECKSUM_ALG_NONE,
+        Some(Algorithm::Crc32) => px::CHECKSUM_ALG_CRC32,
+        Some(Algorithm::Crc32c) => px::CHECKSUM_ALG_CRC32C,
+        Some(Algorithm::Sha256) => px::CHECKSUM_ALG_SHA256,
+        Some(Algorithm::Crc64Nvme) => px::CHECKSUM_ALG_CRC64NVME,
+    }
+}
 
 /// The kernel operation code of a multipart step; `None` for any other operation.
 pub(super) fn operation_code(op: S3OperationId) -> Option<OperationCode> {
@@ -114,6 +126,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     upload_id: upload.as_bytes().to_vec(),
                     op: px::UPLOAD_OP_CREATE,
                     generation: gen_bytes,
+                    // the algorithm x-amz-checksum-algorithm requested (CP-021 refused one not served), recorded on
+                    // the upload by storage
+                    checksum_alg: checksum_alg(create_checksum_algorithm(r.p)?),
                 };
                 m.exec.upload(m.eh, parts, target).await.map_err(exec_err)?;
                 let object = object_key(m.key)?;
@@ -135,6 +150,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     upload_id: upload.as_bytes().to_vec(),
                     op: px::UPLOAD_OP_ABORT,
                     generation: gen_bytes,
+                    checksum_alg: px::CHECKSUM_ALG_NONE,
                 };
                 m.exec.upload(m.eh, parts, target).await.map_err(exec_err)?;
                 Ok(self
@@ -161,6 +177,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     part_number: u32::from(a.part_number),
                     declared_len: Some(declared),
                     generation: gen_bytes,
+                    // the algorithm of the trailer checksum the validator compares; storage refuses one other than
+                    // the upload's
+                    checksum_alg: checksum_alg(part_checksum_algorithm(r.p, r.ev)?),
                 };
                 let mut put = m
                     .exec

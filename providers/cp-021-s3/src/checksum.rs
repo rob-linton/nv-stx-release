@@ -1,5 +1,6 @@
 //! Client checksums over the decoded payload (SEAM-07 §3.11; OD-S3-15's default set, the subset served now: CRC32,
-//! CRC32C and SHA256). The aws-chunked trailer (`x-amz-checksum-<alg>`) names one, and nv-stx-lb compares the value the
+//! CRC32C, CRC64NVME and SHA256). CRC64NVME is what current AWS SDKs send by default (aws-cli 2.31.35 sends
+//! `x-amz-checksum-crc64nvme` on PutBucketPolicy, captured 6 November 2026). The aws-chunked trailer (`x-amz-checksum-<alg>`) names one, and nv-stx-lb compares the value the
 //! client sent with the one computed over the decoded bytes before the final-validation permit (INV-S3-20). Nothing
 //! is stored (SEAM-03 OD-MD-33 (a): validated, not stored, so not returned on GET).
 
@@ -13,13 +14,15 @@ pub enum Algorithm {
     Crc32,
     /// CRC-32C (Castagnoli), 4 bytes big-endian.
     Crc32c,
+    /// CRC-64/NVME, 8 bytes big-endian.
+    Crc64Nvme,
     /// SHA-256, 32 bytes.
     Sha256,
 }
 
 impl Algorithm {
     /// The algorithm a checksum header (or trailer) name names, `x-amz-checksum-<alg>`, case-insensitively; `None`
-    /// for any other name, SHA1 and CRC64NVME included (not served yet).
+    /// for any other name, SHA1 included (not served yet).
     pub fn from_header_name(name: &[u8]) -> Option<Self> {
         const P: &[u8] = b"x-amz-checksum-";
         let alg = name
@@ -29,12 +32,15 @@ impl Algorithm {
         Self::from_sdk_name(alg)
     }
 
-    /// The algorithm an `x-amz-sdk-checksum-algorithm` value names (`CRC32`, `CRC32C`, `SHA256`), case-insensitively.
+    /// The algorithm an `x-amz-sdk-checksum-algorithm` value names (`CRC32`, `CRC32C`, `CRC64NVME`, `SHA256`),
+    /// case-insensitively.
     pub fn from_sdk_name(v: &[u8]) -> Option<Self> {
         if v.eq_ignore_ascii_case(b"crc32") {
             Some(Self::Crc32)
         } else if v.eq_ignore_ascii_case(b"crc32c") {
             Some(Self::Crc32c)
+        } else if v.eq_ignore_ascii_case(b"crc64nvme") {
+            Some(Self::Crc64Nvme)
         } else if v.eq_ignore_ascii_case(b"sha256") {
             Some(Self::Sha256)
         } else {
@@ -47,13 +53,17 @@ impl Algorithm {
         match self {
             Self::Crc32 => b"x-amz-checksum-crc32",
             Self::Crc32c => b"x-amz-checksum-crc32c",
+            Self::Crc64Nvme => b"x-amz-checksum-crc64nvme",
             Self::Sha256 => b"x-amz-checksum-sha256",
         }
     }
 }
 
 enum Inner {
+    /// A CRC-32 variant: the result is in the low 32 bits.
     Crc(Box<Digest>),
+    /// CRC-64/NVME: all 64 bits.
+    Crc64(Box<Digest>),
     Sha(Box<Context>),
 }
 
@@ -75,6 +85,7 @@ impl Running {
         let inner = match alg {
             Algorithm::Crc32 => Inner::Crc(Box::new(Digest::new(CrcAlgorithm::Crc32IsoHdlc))),
             Algorithm::Crc32c => Inner::Crc(Box::new(Digest::new(CrcAlgorithm::Crc32Iscsi))),
+            Algorithm::Crc64Nvme => Inner::Crc64(Box::new(Digest::new(CrcAlgorithm::Crc64Nvme))),
             Algorithm::Sha256 => Inner::Sha(Box::new(Context::new(&SHA256))),
         };
         Self { alg, inner }
@@ -88,12 +99,12 @@ impl Running {
     /// Absorb the next decoded bytes.
     pub fn update(&mut self, data: &[u8]) {
         match &mut self.inner {
-            Inner::Crc(d) => d.update(data),
+            Inner::Crc(d) | Inner::Crc64(d) => d.update(data),
             Inner::Sha(c) => c.update(data),
         }
     }
 
-    /// The checksum's bytes: 4 big-endian bytes for the CRCs, 32 for SHA-256.
+    /// The checksum's bytes: 4 big-endian bytes for the CRC-32s, 8 for CRC-64/NVME, 32 for SHA-256.
     pub fn finish(self) -> Vec<u8> {
         match self.inner {
             // both CRC-32 variants keep their result in the low 32 bits
@@ -101,6 +112,7 @@ impl Running {
                 .unwrap_or(0)
                 .to_be_bytes()
                 .to_vec(),
+            Inner::Crc64(d) => d.finalize().to_be_bytes().to_vec(),
             Inner::Sha(c) => (*c).finish().as_ref().to_vec(),
         }
     }
@@ -174,6 +186,30 @@ mod tests {
         assert_eq!(of(Algorithm::Crc32, &[]), [0, 0, 0, 0]);
     }
 
+    /// CRC-64/NVME against three sources independent of crc-fast: the CRC catalogue's check value 0xAE8B14860A799888
+    /// over "123456789"; a bitwise Python implementation (reflected polynomial 0x9A6C9329AC4BC9B5, init and xorout all
+    /// ones); and the header a stock aws-cli 2.31.35 sent for this exact PutBucketPolicy document, `PlKqc8Ik2RE=`
+    /// (captured with `--debug` against a closed local port, 6 November 2026), which the Python value equals.
+    #[test]
+    fn crc64nvme_matches_the_catalogue_python_and_the_aws_cli() {
+        for split in [&[&b"123456789"[..]][..], &[b"1234", b"", b"56789"]] {
+            assert_eq!(
+                of(Algorithm::Crc64Nvme, split),
+                0xAE8B_1486_0A79_9888u64.to_be_bytes()
+            );
+        }
+        let doc: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
+        assert_eq!(
+            of(Algorithm::Crc64Nvme, &[&doc[..20], &doc[20..]]),
+            decode_base64(b"PlKqc8Ik2RE=").unwrap()
+        );
+        assert_eq!(
+            of(Algorithm::Crc64Nvme, &[b"hello"]),
+            decode_base64(b"M3eFcAZSQlc=").unwrap()
+        );
+        assert_eq!(of(Algorithm::Crc64Nvme, &[]), [0u8; 8]);
+    }
+
     #[test]
     fn names_map_to_the_served_algorithms_only() {
         assert_eq!(
@@ -185,15 +221,24 @@ mod tests {
             Some(Algorithm::Crc32c)
         );
         assert_eq!(Algorithm::from_sdk_name(b"SHA256"), Some(Algorithm::Sha256));
+        assert_eq!(
+            Algorithm::from_sdk_name(b"CRC64NVME"),
+            Some(Algorithm::Crc64Nvme)
+        );
         for not_served in [
             &b"x-amz-checksum-sha1"[..],
-            b"x-amz-checksum-crc64nvme",
+            b"x-amz-checksum-crc64",
             b"x-amz-checksum-",
             b"x-amz-meta-crc32",
         ] {
             assert_eq!(Algorithm::from_header_name(not_served), None);
         }
-        for a in [Algorithm::Crc32, Algorithm::Crc32c, Algorithm::Sha256] {
+        for a in [
+            Algorithm::Crc32,
+            Algorithm::Crc32c,
+            Algorithm::Crc64Nvme,
+            Algorithm::Sha256,
+        ] {
             assert_eq!(Algorithm::from_header_name(a.header_name()), Some(a));
         }
     }
