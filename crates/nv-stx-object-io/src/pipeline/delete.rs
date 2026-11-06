@@ -67,9 +67,11 @@ async fn attempt<T: GuardedTxn>(
     version_key: &ObjectVersionKey,
 ) -> Result<(), NvStxError> {
     // R2: only an unversioned bucket, where a key DELETE removes the null version; never a marker. Unspecified is not
-    // unversioned
+    // unversioned. A key DELETE's token is the same as a version DELETE's for this generation, and the lb cannot see
+    // the bucket's versioning, so this is the one check that keeps a key DELETE from removing a versioned bucket's
+    // current version: read for update in this transaction, so a concurrent versioning change conflicts the commit
     let bucket = txn
-        .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+        .get_for_update::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
         .await?
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
     if bucket.record.versioning != Versioning::Unversioned as i32 {
