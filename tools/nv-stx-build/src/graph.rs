@@ -68,6 +68,12 @@ pub fn forbidden_feature(name: &str) -> bool {
         .contains(&name)
 }
 
+/// A fault-point feature: the name rule `nv-stx-package::assemble::is_development_only` uses (`failpoint*`). Such a
+/// build is `development_only`, so a release artifact never resolves one on any package of its graph.
+pub fn failpoint_feature(name: &str) -> bool {
+    name.starts_with("failpoint")
+}
+
 /// Third-party crates of the test tier only (SEAM-01 0.33, INV-WS-59): the AWS SDK for Rust of the DEV-0 S3 test
 /// driver. They are dev-dependencies of `nv-stx-scenarios` and may never be resolved in a release graph. `aws-lc-rs`
 /// and `aws-lc-sys` (the workspace's crypto provider) are not SDK crates and never match.
