@@ -1471,11 +1471,16 @@ fn local_meta_refusals_render_and_life() {
     assert_eq!(b["endless"][3], true, "read past the cap: {r}");
     // a cut download is refused with its cause, and no partial tarball stays in the cache
     assert_eq!(b["cut"][0], "refused", "{r}");
+    // local_meta fetches this host's tarball (PINS_BY_ARCH), so the refusal names it
+    let tar_arch = if std::env::consts::ARCH == "aarch64" {
+        "arm64"
+    } else {
+        "amd64"
+    };
     assert!(
-        b["cut"][1]
-            .as_str()
-            .unwrap()
-            .contains("cannot fetch pd-v8.5.8-linux-amd64.tar.gz: IncompleteRead"),
+        b["cut"][1].as_str().unwrap().contains(&format!(
+            "cannot fetch pd-v8.5.8-linux-{tar_arch}.tar.gz: IncompleteRead"
+        )),
         "{r}"
     );
     assert_eq!(b["cut"][2], json!([]), "{r}");
