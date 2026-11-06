@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use nv_stx_package::DeploymentProfile;
 
 use super::facts::ProbeSnapshot;
-use super::probe::{MissingFacts, PlatformProber, ProbeError, snapshot_for};
+use super::probe::{
+    CpuArch, MissingFacts, PlatformProber, ProbeError, normalise_cpu_features, snapshot_for,
+};
 
 /// The card (`bluefield`) snapshot these tests pin, in every build: with `--all-features` the `generic` feature makes
 /// the agent's own `snapshot` the host one, which has its own tests below.
@@ -425,7 +427,7 @@ fn a_symlink_out_of_the_probe_root_is_refused() {
 
 /// The XO's fail-closed rule: the card facts have no ruled production source, so on a host with every OS fact readable
 /// the snapshot still refuses, naming ALL the card facts at once; on an empty root every fact is named. Never a
-/// default. `cpu_features` is not probed in this version and so is never named.
+/// default. `cpu_features` with no cpuinfo is no features (fail closed at step 5), so it is never named.
 #[test]
 fn the_snapshot_names_every_missing_fact_at_once() {
     let empty = root("empty");
@@ -532,7 +534,10 @@ fn the_injected_prober_reads_the_card_facts_file() {
     assert_eq!(s.bsp, bom.bsp);
     assert_eq!(s.doca.as_deref(), Some(bom.doca.as_str()));
     assert_eq!(s.kernel, bom.kernel);
-    assert!(s.cpu_features.is_empty(), "not probed in this version");
+    assert!(
+        s.cpu_features.is_empty(),
+        "no cpuinfo under the root: no features, none invented"
+    );
     let none = card_facts_text(&bom).replace(&format!("doca={}", bom.doca), "doca=none");
     put(&r, "nv-stx-test/card-facts", none.as_bytes());
     assert_eq!(snapshot(&injected(&r)).unwrap().doca, None);
@@ -631,9 +636,120 @@ fn b1_like(root: &Path) {
         "sys/devices/virtual/dmi/id/product_name",
         b"c7i.16xlarge\n",
     );
-    let cpu = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8488C\n\n\
-               processor\t: 1\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8488C\n";
-    put(root, "proc/cpuinfo", cpu.as_bytes());
+    put(root, "proc/cpuinfo", B1_CPUINFO.as_bytes());
+}
+
+/// The first two processors of b1's `/proc/cpuinfo` (c7i, Intel Xeon Platinum 8488C), recorded verbatim on
+/// 7 November 2026.
+const B1_CPUINFO: &str = include_str!("../../tests/data/cpuinfo-b1-c7i-2cpu.txt");
+
+/// fsp01's CPU flags as `lscpu` recorded them on 1 November 2026 (`evidence/runs/bf3-b3220-fsp01-bom-raw-20261101/
+/// s2-lscpu.txt`): on arm64 `lscpu`'s `Flags` is the cpuinfo `Features` line.
+const FSP01_FEATURES: &str = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc \
+                              dcpop asimddp uscat ilrcpc flagm paca pacg";
+
+/// The normaliser on b1's recorded cpuinfo: every kernel flag with a manifest name maps to it (`sse4_2` → `sse4.2`,
+/// `pni` → `sse3`, `sha_ni` → `sha`), every other flag (`hypervisor`, `amx_tile`, `abm`, …) is dropped, and every
+/// name fits the manifest's `cpu_features` item pattern.
+#[test]
+fn the_normaliser_maps_b1s_recorded_flags_to_manifest_names() {
+    let got = normalise_cpu_features(B1_CPUINFO, CpuArch::X86_64);
+    let want = [
+        "adx",
+        "aes",
+        "avx",
+        "avx2",
+        "avx512bf16",
+        "avx512bitalg",
+        "avx512bw",
+        "avx512cd",
+        "avx512dq",
+        "avx512f",
+        "avx512fp16",
+        "avx512ifma",
+        "avx512vbmi",
+        "avx512vbmi2",
+        "avx512vl",
+        "avx512vnni",
+        "avx512vpopcntdq",
+        "avxvnni",
+        "bmi1",
+        "bmi2",
+        "cmpxchg16b",
+        "f16c",
+        "fma",
+        "fxsr",
+        "gfni",
+        "movbe",
+        "pclmulqdq",
+        "popcnt",
+        "rdrand",
+        "rdseed",
+        "sha",
+        "sse",
+        "sse2",
+        "sse3",
+        "sse4.1",
+        "sse4.2",
+        "ssse3",
+        "vaes",
+        "vpclmulqdq",
+        "xsave",
+        "xsavec",
+        "xsaveopt",
+        "xsaves",
+    ];
+    assert_eq!(got, want);
+    // the manifest schema's item pattern ^[a-z0-9_+.-]{1,32}$, checked here without a regex dependency
+    assert!(got.iter().all(|n| {
+        (1..=32).contains(&n.len())
+            && n.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_+.-".contains(&b))
+    }));
+    // an x86 cpuinfo read as aarch64 has no `Features` line: no features
+    assert!(normalise_cpu_features(B1_CPUINFO, CpuArch::Aarch64).is_empty());
+}
+
+/// fsp01's recorded flags give every feature the fsp01 platform fixture lists, so the fixture's facts are what the
+/// probe reports on that card; a Rust name that needs two hwcaps needs both.
+#[test]
+fn the_normaliser_maps_fsp01s_recorded_flags_to_the_fixture_features() {
+    let cpuinfo = format!("processor\t: 0\nFeatures\t: {FSP01_FEATURES}\n");
+    let got = normalise_cpu_features(&cpuinfo, CpuArch::Aarch64);
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../schemas/formats/fixtures/artifact/platform-fixture.json"
+    ))
+    .unwrap();
+    let listed: Vec<&str> = fixture["cpu_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["aes", "crc", "lse", "neon", "sha2"]);
+    for f in &listed {
+        assert!(got.iter().any(|g| g == f), "{f} missing from {got:?}");
+    }
+    // aes without pmull, sha2 without sha1: neither Rust name
+    let half = "processor\t: 0\nFeatures\t: fp asimd aes sha2\n";
+    assert_eq!(normalise_cpu_features(half, CpuArch::Aarch64), ["neon"]);
+}
+
+/// Only flags every processor reports count; unknown flags are ignored; no flags line is no features; no cpuinfo is
+/// no features, while an oversized one is a missing fact.
+#[test]
+fn cpu_features_are_the_flags_every_processor_reports() {
+    let two = "processor\t: 0\nflags\t\t: sse4_2 avx2 aes made_up\n\nprocessor\t: 1\nflags\t\t: sse4_2 aes\n";
+    assert_eq!(
+        normalise_cpu_features(two, CpuArch::X86_64),
+        ["aes", "sse4.2"]
+    );
+    assert!(normalise_cpu_features("processor\t: 0\n", CpuArch::X86_64).is_empty());
+    let r = root("cpu-features");
+    assert_eq!(injected(&r).cpu_features(), Ok(Vec::new()));
+    put(&r, "proc/cpuinfo", &vec![b'x'; (4 << 20) + 1]);
+    assert_eq!(injected(&r).cpu_features(), Err(ProbeError::Unreadable));
+    let _ = std::fs::remove_dir_all(r);
 }
 
 /// The build's OWN `snapshot` follows the build's profile (PR-1b review HIGH: the bed tests that exercise the card path
@@ -758,6 +874,13 @@ fn the_generic_snapshot_reads_host_facts_and_no_card_facts() {
         s.cpu_model.as_deref(),
         Some("Intel(R) Xeon(R) Platinum 8488C")
     );
+    if std::env::consts::ARCH == "x86_64" {
+        assert!(
+            s.cpu_features.iter().any(|f| f == "sse4.2"),
+            "{:?}",
+            s.cpu_features
+        );
+    }
     assert_eq!(
         (s.kernel.as_str(), s.glibc.as_str(), s.systemd.as_str()),
         ("6.8.0-1066-aws", "2.35", "249")
