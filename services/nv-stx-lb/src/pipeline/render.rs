@@ -9,6 +9,7 @@ use nv_stx_s3::adapter::S3Response;
 pub(crate) fn reason(status: u16) -> &'static str {
     match status {
         204 => "No Content",
+        206 => "Partial Content",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",

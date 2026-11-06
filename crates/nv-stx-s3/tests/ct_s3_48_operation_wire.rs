@@ -233,6 +233,13 @@ fn ct_s3_48_the_encoder_refuses_what_the_decoder_refuses() {
         range: Some(RangeSpec::FromTo(1, 5)),
     });
     assert!(encode_operation(&get).is_ok());
+    // a HeadObject, args and all, has no wire form (answered by the lb, never relayed)
+    get.op = S3OperationId::HeadObject;
+    get.args = OperationArgs::HeadObject(GetArgs { range: None });
+    assert_eq!(
+        encode_operation(&get),
+        Err(S3WireError::UnsupportedOperation)
+    );
     // the key the encoder takes is already a SEAM-02 ObjectKey: an empty one cannot even be built
     assert!(ObjectKey::from_wire_bytes(b"").is_err());
 }
@@ -264,6 +271,28 @@ fn ct_s3_48_a_delete_object_round_trips_with_no_args_and_no_body() {
         );
     });
     assert!(decode_operation(&extra).is_err(), "a DeleteObject argument");
+}
+
+/// SEAM-07 §3.11 "Ranges": one range resolves against the object's length; oracle RFC 9110 §14.1.2 (a last byte past
+/// the end is clamped, a suffix longer than the object is all of it, a first byte at or past the end is unsatisfiable).
+#[test]
+fn ct_s3_48_a_range_resolves_against_the_length_or_is_unsatisfiable() {
+    for (r, len, want) in [
+        (RangeSpec::FromTo(0, 9), 100, Some((0, 9))),
+        (RangeSpec::FromTo(90, 200), 100, Some((90, 99))),
+        (RangeSpec::FromTo(99, 99), 100, Some((99, 99))),
+        (RangeSpec::From(10), 100, Some((10, 99))),
+        (RangeSpec::Suffix(3), 100, Some((97, 99))),
+        (RangeSpec::Suffix(500), 100, Some((0, 99))),
+        // DENY: past the end, an empty object, a backwards range
+        (RangeSpec::FromTo(100, 120), 100, None),
+        (RangeSpec::From(100), 100, None),
+        (RangeSpec::FromTo(0, 0), 0, None),
+        (RangeSpec::Suffix(1), 0, None),
+        (RangeSpec::FromTo(5, 1), 100, None),
+    ] {
+        assert_eq!(r.resolve(len), want, "{r:?} of {len}");
+    }
 }
 
 /// SEAM-07 INV-S3-39: `Debug` shows no bucket name, key, host or metadata value.

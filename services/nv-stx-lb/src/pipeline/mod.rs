@@ -84,8 +84,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// `list_buckets_args`, and it is answered by C2 `ListBuckets`, never relayed. CreateBucket likewise (bucket ops PR2b):
 /// its oracle is CP-021's `create_bucket_args`, and it is dispatched as a `Bucket` target, never as a normalized
 /// operation.
-pub(crate) const SERVED: [S3OperationId; 7] = [
+pub(crate) const SERVED: [S3OperationId; 8] = [
     S3OperationId::GetObject,
+    S3OperationId::HeadObject,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,

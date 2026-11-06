@@ -207,7 +207,8 @@ fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
                 return Err(S3WireError::Malformed("user_metadata size"));
             }
         }
-        OperationArgs::GetObject(g) => {
+        // a HeadObject never gets here: the op check above refuses it (no wire form, §3.9.1)
+        OperationArgs::GetObject(g) | OperationArgs::HeadObject(g) => {
             if let Some(r) = &g.range {
                 check_range(r)?;
             }
@@ -334,7 +335,8 @@ fn args_value(a: &OperationArgs) -> DValue {
                 DValue::Map(m),
             ])
         }
-        OperationArgs::GetObject(g) => {
+        // only after `check`, which refuses a HeadObject
+        OperationArgs::GetObject(g) | OperationArgs::HeadObject(g) => {
             let mut m = Vec::new();
             if let Some(r) = g.range {
                 let range = match r {
@@ -344,10 +346,7 @@ fn args_value(a: &OperationArgs) -> DValue {
                 };
                 m.push(kv(1, range));
             }
-            DValue::Array(vec![
-                u(u64::from(S3OperationId::GetObject.code())),
-                DValue::Map(m),
-            ])
+            DValue::Array(vec![u(u64::from(a.op().code())), DValue::Map(m)])
         }
         OperationArgs::DeleteObject => DValue::Array(vec![
             u(u64::from(S3OperationId::DeleteObject.code())),

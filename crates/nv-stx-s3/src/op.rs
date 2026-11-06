@@ -267,6 +267,23 @@ pub enum RangeSpec {
     Suffix(u64),
 }
 
+impl RangeSpec {
+    /// The inclusive `(first, last)` bytes this range selects of an object of `length` bytes (§3.11 "Ranges"): a `last`
+    /// past the end is clamped, a suffix longer than the object is the whole object, and `None` is unsatisfiable
+    /// (`416 InvalidRange`): a first byte at or past the end, or any range of an empty object.
+    pub fn resolve(self, length: u64) -> Option<(u64, u64)> {
+        let end = length.checked_sub(1)?;
+        match self {
+            RangeSpec::FromTo(first, last) if first <= last && first <= end => {
+                Some((first, last.min(end)))
+            }
+            RangeSpec::From(first) if first <= end => Some((first, end)),
+            RangeSpec::Suffix(n) if n >= 1 => Some((length.saturating_sub(n), end)),
+            _ => None,
+        }
+    }
+}
+
 /// PutObject arguments, S2b-2 subset (§3.9 `PutArgs`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PutArgs {
@@ -309,6 +326,9 @@ pub enum OperationArgs {
     GetObject(GetArgs),
     /// DeleteObject of the current version (XO ruling R2): no arguments, no body.
     DeleteObject,
+    /// HeadObject (§3.9 `HeadObject(GetArgs)`): answered by nv-stx-lb from the resolved version, never relayed, so it
+    /// has no wire form (§3.9.1).
+    HeadObject(GetArgs),
 }
 
 impl OperationArgs {
@@ -318,6 +338,7 @@ impl OperationArgs {
             OperationArgs::PutObject(_) => S3OperationId::PutObject,
             OperationArgs::GetObject(_) => S3OperationId::GetObject,
             OperationArgs::DeleteObject => S3OperationId::DeleteObject,
+            OperationArgs::HeadObject(_) => S3OperationId::HeadObject,
         }
     }
 }
