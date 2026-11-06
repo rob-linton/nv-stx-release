@@ -52,6 +52,12 @@ pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3
 /// `RecordLargerThanSlot`, and the read window is 1 MiB. Derived, never retyped.
 pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
 
+/// Records each GET stream reads ahead of its consumer. 4 lets a single cold stream keep reads in flight while it
+/// sends: b1, 6 November 2026, 64 MiB GET at c1 cold, 235 and 213 MiB/s at 2 → 257 and 264 MiB/s at 4 (with the read
+/// stage reading side by side, #835; evidence/verification/2026/get-readahead-4.json). It sizes the pool: see
+/// [`GET_POOL_BYTES`].
+pub(crate) const GET_READAHEAD: usize = 4;
+
 /// The GET engine's read path.
 pub(crate) const GET_READ: ReadConfig = ReadConfig {
     read_workers: 2,
@@ -61,22 +67,27 @@ pub(crate) const GET_READ: ReadConfig = ReadConfig {
     // D9-4c PILOT: 32 concurrent GET streams (T1-37's c32 tier; the lb's exec pool of 32 sessions); at 4 a fifth
     // concurrent GET failed with ERR_RESERVE_EXHAUSTED (b1 warp get: c4 0 errors, c5 1, c8 3)
     max_streams: 32,
-    readahead: 2,
+    readahead: GET_READAHEAD,
     respawn: DEFAULT_RESPAWN,
 };
 
 /// The GET engine's lease pool: `max_streams × (readahead + 1)` slots (each stream's windows in flight plus the one
-/// lease its consumer holds) of [`GET_SLOT_BYTES`], 384 MiB allocated once (D9-4c; 48 MiB at 4 streams). Memory is
-/// fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a stream and never waits. No ResourcePreset
-/// budget exists yet for it.
+/// lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: 160 slots, [`GET_POOL_BYTES`] = 640 MiB (384 MiB
+/// at readahead 2). Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a stream and
+/// never waits. No ResourcePreset budget exists yet for it.
 pub(crate) const GET_POOL: PoolConfig = PoolConfig {
-    slots: 96,
+    slots: 160,
     slot_bytes: GET_SLOT_BYTES,
     align: 4096,
 };
 
-const _: () =
-    assert!(GET_POOL.slots == 96 && GET_READ.max_streams * (GET_READ.readahead + 1) == 96);
+/// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 640 MiB per storage process.
+pub(crate) const GET_POOL_BYTES: u64 = GET_POOL.slots as u64 * GET_POOL.slot_bytes;
+
+const _: () = assert!(
+    GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 1)
+        && GET_POOL_BYTES == 640 << 20
+);
 
 /// The longest one open pass may take before it is aborted (and not retried in this process).
 pub(crate) const POOL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
