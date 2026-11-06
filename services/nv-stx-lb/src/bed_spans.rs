@@ -3,8 +3,9 @@
 //! one request are read together by the `x-amz-request-id` its client saw: `tools/bed/bed-remote.py bed-spans`.
 //!
 //! - Fields: the request ID (the canonical `rq_` text, SEAM-07 INV-S3-40), the trace ID (the lb roots every request's
-//!   trace at its `RequestId`, SEAM-18 INV-TEL-45, so it is the same 16 bytes in hex), `parent_span_id` zero (the
-//!   root), the S3 operation, the start (unix ns), the duration from the head's first byte to the answer (ns), the
+//!   trace at its `RequestId`, SEAM-18 INV-TEL-45, so it is the same 16 bytes in hex), `span_id` (the lb's root span,
+//!   `pipeline::root_span_id`, which every envelope to storage carries as its `parent_span_id`, so storage's span
+//!   names this one as its parent), `parent_span_id` zero (the root), the S3 operation, the start (unix ns), the duration from the head's first byte to the answer (ns), the
 //!   HTTP status and, on an error, the registered code name. No header, path, key, bucket, principal, credential or
 //!   body byte is read (SEAM-18 INV-TEL-07, INV-TEL-09).
 //! - Bounded: rotated once at [`SPAN_FILE_CAP`], so spans hold at most 4 MiB; with the stage file's 8 MiB and the log
@@ -37,14 +38,12 @@ pub(crate) fn line(
     http_status: u16,
     code: Option<&str>,
 ) -> String {
-    let trace: String = request
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let hex = |b: &[u8]| -> String { b.iter().map(|b| format!("{b:02x}")).collect() };
+    let trace = hex(request.as_bytes());
+    let span = hex(&crate::pipeline::root_span_id(request));
     let mut s = format!(
         "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"lb\",\"request_id\":\"{}\",\"trace_id\":\"{trace}\",\
-         \"parent_span_id\":\"0000000000000000\",\"op\":\"{op}\",\"start_unix_ns\":{start_unix_ns},\
+         \"span_id\":\"{span}\",\"parent_span_id\":\"0000000000000000\",\"op\":\"{op}\",\"start_unix_ns\":{start_unix_ns},\
          \"duration_ns\":{duration_ns},\"status\":\"{http_status}\"",
         request.to_text()
     );
@@ -140,10 +139,11 @@ mod tests {
             l,
             format!(
                 "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"lb\",\"request_id\":\"{}\",\"trace_id\":\"{}\",\
-                 \"parent_span_id\":\"0000000000000000\",\"op\":\"GetObject\",\"start_unix_ns\":10,\
+                 \"span_id\":\"{}\",\"parent_span_id\":\"0000000000000000\",\"op\":\"GetObject\",\"start_unix_ns\":10,\
                  \"duration_ns\":20,\"status\":\"200\"}}",
                 rid().to_text(),
-                "09".repeat(16)
+                "09".repeat(16),
+                "09".repeat(8)
             )
         );
         let refused = line(&rid(), "PutObject", 1, 2, 403, Some("AUZ_DENIED"));

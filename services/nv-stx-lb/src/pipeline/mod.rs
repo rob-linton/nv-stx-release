@@ -304,17 +304,34 @@ pub(crate) enum Streamed {
 }
 
 /// The `TraceContext` of a request the lb roots: its `RequestId` is the trace ID (SEAM-18 INV-TEL-45), namespace scope,
-/// not sampled, no parent span.
+/// not sampled, and the parent span is the lb's own root span ([`root_span_id`]), so a receiver's span names the lb's
+/// span as its parent (SEAM-18 §3.13: `parent_span_id` is the sender's current span).
 fn root_trace(request_id: &RequestId) -> [u8; 32] {
     // SEAM-18 INV-TEL-45: the root trace ID of an external request is its RequestId, minted by the lb
     TraceContext {
         flags: TraceFlags::default(),
         scope: TraceScope::Namespace,
         trace_id: *request_id.as_bytes(),
-        parent_span_id: [0; 8],
+        parent_span_id: root_span_id(request_id),
         sample_rate_ppm: 0,
     }
     .encode()
+}
+
+/// The span ID of the lb's root span of a request: the last 8 of its `RequestId`'s 16 CSPRNG bytes (SEAM-02 §3.2), never
+/// all zero (W3C: an all-zero span ID is invalid), so the envelope's `parent_span_id` and the lb's own span line name the
+/// same span without per-request state.
+pub(crate) fn root_span_id(request_id: &RequestId) -> [u8; 8] {
+    let mut span = [0u8; 8];
+    for (s, b) in span.iter_mut().zip(request_id.as_bytes().iter().skip(8)) {
+        *s = *b;
+    }
+    if span == [0; 8]
+        && let Some(last) = span.last_mut()
+    {
+        *last = 1;
+    }
+    span
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
