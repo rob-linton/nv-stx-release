@@ -50,7 +50,8 @@ use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{
-    EncodedStore, MAX_READ_WINDOW, ReadRequest, StoreOps, StoreScope, StoredRange, VerifiedBlocks,
+    EncodedRecord, EncodedStore, MAX_READ_WINDOW, PfError, ReadRequest, StoreOps, StoreScope,
+    StoredRange, VerifiedBlocks,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
@@ -437,6 +438,26 @@ fn verified_bytes(v: &VerifiedLease) -> u64 {
     v.buf().len()
 }
 
+/// The store's read for one window. CP-014's `read_record` is synchronous file I/O behind an async signature (it
+/// never yields), so on the multi-thread read runtime it runs under `block_in_place`: the tasks this worker has woken
+/// (the next read worker, released from the stage's shared receiver lock) are handed to another thread instead of
+/// waiting behind the read. Without it the read stage ran one read at a time whatever `read_workers` was (b1,
+/// 6 November 2026: at most one read in flight at 32 streams; 2.4 GB/s hot and 270 MiB/s cold, 64 MiB GETs). Another
+/// runtime flavour (a current-thread test runtime) awaits the read in place.
+async fn read_off_the_worker<'b, S: EncodedStore>(
+    store: &S,
+    scope: &StoreScope,
+    req: ReadRequest,
+    buf: &'b mut [u8],
+) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| h.block_on(store.read_record(scope, req, buf)))
+        }
+        _ => store.read_record(scope, req, buf).await,
+    }
+}
+
 /// The read stage: a lease granted from the window's own request context, filled by `read_record` under the window's
 /// own store scope.
 async fn fetch<S: EncodedStore>(
@@ -459,8 +480,7 @@ async fn fetch<S: EncodedStore>(
         let buf = lease
             .spare(want)
             .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
-        let rec = store
-            .read_record(&win.store_scope, win.req, buf)
+        let rec = read_off_the_worker(store, &win.store_scope, win.req, buf)
             .await
             .map_err(|e| {
                 // SEAM-04 INV-PF-50: a covering window longer than the read window is refused by the store; the GET

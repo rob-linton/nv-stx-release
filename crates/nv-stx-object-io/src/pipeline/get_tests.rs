@@ -369,6 +369,11 @@ struct MemStore {
     lie_blocks: Mutex<i64>,
     /// A record whose read panics (a bug in the store): `deny_a_store_read_that_panics_ends_its_get_and_spares_the_other`.
     panic_on: Mutex<Option<[u8; 16]>>,
+    /// A synchronous pause at the start of every read, as CP-014's blocking file I/O
+    /// (`preserve_the_read_workers_read_side_by_side`), with the reads in that pause and the most seen at once.
+    read_pause: Mutex<Option<Duration>>,
+    reading: AtomicUsize,
+    most_reading: AtomicUsize,
 }
 
 fn owner_mismatch() -> PfError {
@@ -404,6 +409,14 @@ impl MemStore {
         let boom = *self.panic_on.lock().unwrap() == Some(*req.record_id.as_bytes());
         if boom {
             panic!("the store's read panicked (test)");
+        }
+        let pause = *self.read_pause.lock().unwrap();
+        if let Some(pause) = pause {
+            let now = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_reading.fetch_max(now, Ordering::SeqCst);
+            // blocks the calling thread, never yields: the shape of CP-014's read
+            std::thread::sleep(pause);
+            self.reading.fetch_sub(1, Ordering::SeqCst);
         }
         scope.ops.check(StoreOps::READ)?;
         self.reads.lock().unwrap().push(*req.record_id.as_bytes());
@@ -1097,6 +1110,46 @@ async fn preserve_a_whole_object_reads_back_in_order_from_one_snapshot() {
         0,
         "every slot released after the consumer dropped it"
     );
+}
+
+/// PRESERVE: the read stage's workers read side by side. Every store read blocks its thread for 50 ms without
+/// yielding (CP-014's shape); four whole GETs of three records each run at once, and the two read workers have two
+/// reads in flight together while every GET still reads back exactly its own bytes. Before the read moved off the
+/// worker (`read_off_the_worker`), a blocking read held the next read worker behind it (b1: one read in flight at 32
+/// streams).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_the_read_workers_read_side_by_side() {
+    let w = world_with(16, 4);
+    let ctx = context(NS_A, BUCKET);
+    let keys: [&[u8]; 4] = [b"rd0", b"rd1", b"rd2", b"rd3"];
+    let mut bodies = Vec::new();
+    for (i, k) in keys.iter().enumerate() {
+        let b = data(25_000, 40 + i as u8);
+        put(&w, &ctx, BUCKET, k, &b, &Opts::default());
+        bodies.push(b);
+    }
+    *w.store.read_pause.lock().unwrap() = Some(Duration::from_millis(50));
+    let mut s0 = open(&w, &ctx, &whole(keys[0])).await.unwrap();
+    let mut s1 = open(&w, &ctx, &whole(keys[1])).await.unwrap();
+    let mut s2 = open(&w, &ctx, &whole(keys[2])).await.unwrap();
+    let mut s3 = open(&w, &ctx, &whole(keys[3])).await.unwrap();
+    let (d0, d1, d2, d3) = tokio::join!(
+        drain(&mut s0),
+        drain(&mut s1),
+        drain(&mut s2),
+        drain(&mut s3)
+    );
+    for (d, b) in [d0, d1, d2, d3].iter().zip(&bodies) {
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        assert_eq!(&d.bytes, b);
+        assert_eq!(d.chunks, 3);
+    }
+    assert_eq!(
+        w.store.most_reading.load(Ordering::SeqCst),
+        2,
+        "both read workers read at once, and never more than the two configured"
+    );
+    assert_eq!(w.pool.stats().in_use, 0);
 }
 
 /// PRESERVE: ranges that cover whole records read exactly those records, by `Current` and by `Generation(g)`.
