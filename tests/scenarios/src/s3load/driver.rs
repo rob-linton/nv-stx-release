@@ -45,10 +45,30 @@ pub struct Target {
     pub bucket: String,
     pub region: String,
     pub creds: Credentials,
-    /// The health probe's path: `/health` for nv-stx and the null sink, `/minio/health/cluster` (503 until write
+    /// The health probe's path: `/health` for the null sink, `/minio/health/cluster` (503 until write
     /// quorum) for the MinIO arm (T1 Addendum 2). It must start with `/` and hold only visible ASCII, because it goes into the request line.
+    /// Read only by [`HealthProbe::Head`].
     pub health_path: String,
+    /// How [`probe`] checks the server.
+    pub health_probe: HealthProbe,
 }
+
+/// The harness probe's form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthProbe {
+    /// An unsigned `HEAD <health_path>`: the null sink and MinIO.
+    Head,
+    /// A signed PUT of the canary object ([`CANARY_SEED`], index 0, [`CANARY_SIZE`] bytes) to the target's bucket,
+    /// then a signed GET of it, credited by the same rules as a timed operation (the exact MD5 ETag, then the length
+    /// and SHA-256). For a server that serves no unauthenticated route, such as nv-stx-lb's `lb.s3` (signed GetObject
+    /// and PutObject only): the probe then proves TLS, authentication, authorization and the object path end to end.
+    Canary,
+}
+
+/// The canary object's seed: no run seed (`--seed`, default 20261110) shares its keys.
+pub const CANARY_SEED: u64 = 0x4341_4e41_5259; // the ASCII bytes of "CANARY"
+/// The canary object's size.
+pub const CANARY_SIZE: u64 = 4096;
 
 #[derive(Clone)]
 pub struct Config {
@@ -254,9 +274,37 @@ async fn get(
     check_get(r.status, n, size, &got, want)
 }
 
-/// The harness probe: `HEAD /health` on a fresh connection; the status, or why it failed. A run whose probe fails
-/// before or after is NO DATA, never a result (T1 pre-registration §7).
+/// The harness probe on a fresh connection, per [`Target::health_probe`]: the status (200 is healthy), or why it
+/// failed. A run whose probe fails before or after is NO DATA, never a result (T1 pre-registration §7).
 pub async fn probe(t: &Target) -> Result<u16, String> {
+    match t.health_probe {
+        HealthProbe::Head => probe_head(t).await,
+        HealthProbe::Canary => probe_canary(t).await,
+    }
+}
+
+/// [`HealthProbe::Canary`]: 200 when the canary's PUT and its GET are both credited; any refusal is the reason.
+async fn probe_canary(t: &Target) -> Result<u16, String> {
+    let mut c = connect(t).await?;
+    put(
+        &mut c,
+        t,
+        gen_data::Content::Random,
+        CANARY_SEED,
+        0,
+        CANARY_SIZE,
+    )
+    .await
+    .map_err(|r| format!("canary PUT refused: {r:?}"))?;
+    let want = gen_data::sha256(CANARY_SEED, 0, CANARY_SIZE);
+    get(&mut c, t, CANARY_SEED, 0, CANARY_SIZE, &want)
+        .await
+        .map_err(|r| format!("canary GET refused: {r:?}"))?;
+    Ok(200)
+}
+
+/// [`HealthProbe::Head`]: `HEAD <health_path>`.
+async fn probe_head(t: &Target) -> Result<u16, String> {
     // the path is placed in the request line, which write_head does not check: refuse anything that could split it
     let p = &t.health_path;
     if !p.starts_with('/') || !p.bytes().all(|b| b.is_ascii_graphic()) {

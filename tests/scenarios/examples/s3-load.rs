@@ -5,12 +5,14 @@
 //! s3-load --connect <ip:port> --host <tls name> --ca <pem> --creds <0600 file> --bucket <b>
 //!         --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N]
 //!         [--warmup-s S] [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P]
-//!         [--content random|compressible:<ratio>] --out <jsonl>
+//!         [--health-probe head|canary] [--content random|compressible:<ratio>] --out <jsonl>
 //! ```
 //!
 //! `--content` (default `random`) picks the object bytes (`s3load::data::Content`); the summary records it.
 //!
-//! Before and after the run it probes `HEAD /health` (a failed probe exits 3: NO DATA). It writes one JSON line per
+//! Before and after the run it probes the server (a failed probe exits 3: NO DATA): `--health-probe head` (the default)
+//! is `HEAD <--health-path>` (default `/health`); `canary` is a signed PUT and GET of the canary object
+//! (`driver::HealthProbe::Canary`), for nv-stx-lb, which serves no unauthenticated route. It writes one JSON line per
 //! window and a summary line, and exits 0 on a clean run, 1 on a product failure (a read-back mismatch), 2 on a usage
 //! error and 3 on NO DATA. Credentials come only from the 0600 file, never from argv or the environment. There is no
 //! way to skip server verification and no plain-HTTP mode.
@@ -18,7 +20,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
 use nv_stx_scenarios::s3load::data::Content;
-use nv_stx_scenarios::s3load::driver::{self, Config, Mode, Target};
+use nv_stx_scenarios::s3load::driver::{self, Config, HealthProbe, Mode, Target};
 use nv_stx_scenarios::s3load::tls;
 use nv_stx_scenarios::sigv4::Credentials;
 use std::path::PathBuf;
@@ -43,7 +45,7 @@ fn usage(e: &str) -> ExitCode {
         "s3-load: {e}\nusage: s3-load --connect <ip:port> --host <name> --ca <pem> --creds <0600 file> --bucket <b> \
          --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N] [--warmup-s S] \
          [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P] \
-         [--content random|compressible:<ratio>] --out <jsonl>"
+         [--health-probe head|canary] [--content random|compressible:<ratio>] --out <jsonl>"
     );
     ExitCode::from(2)
 }
@@ -78,6 +80,11 @@ fn main() -> ExitCode {
             region: arg(&a, "--region").unwrap_or_else(|| "us-east-1".into()),
             creds,
             health_path: arg(&a, "--health-path").unwrap_or_else(|| "/health".into()),
+            health_probe: match arg(&a, "--health-probe").as_deref() {
+                None | Some("head") => HealthProbe::Head,
+                Some("canary") => HealthProbe::Canary,
+                Some(v) => return Err(format!("--health-probe `{v}` is not head or canary")),
+            },
         };
         let c = Config {
             mode,
