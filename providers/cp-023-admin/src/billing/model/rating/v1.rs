@@ -72,6 +72,9 @@ pub enum RatingError {
     InvalidInputs(&'static str),
     /// A usage row that is not `Closed` or `ClosedWithGaps` (`BIL_INTERVAL_NOT_CLOSED`).
     IntervalNotClosed,
+    /// A `ClosedWithGaps` row: step 1 needs every gap covered by an `Estimate` or `AcceptGap` adjustment, and the
+    /// inputs cannot carry that coverage yet (`BIL_UNRESOLVED_GAP`; SEAM-25 owner ruling, nv-stx3, 7 November 2026).
+    UnresolvedGap,
 }
 
 impl RatingError {
@@ -85,6 +88,7 @@ impl RatingError {
             | Self::DuplicatePrice(_)
             | Self::InvalidInputs(_) => "BIL_RATE_VERSION_INVALID",
             Self::IntervalNotClosed => "BIL_INTERVAL_NOT_CLOSED",
+            Self::UnresolvedGap => "BIL_UNRESOLVED_GAP",
         }
     }
 }
@@ -300,11 +304,12 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
     // step 2: q_i = usage plus corrections, per (meter, interval)
     let mut q: BTreeMap<(MeterOrdinal, i64), Quantity> = BTreeMap::new();
     for u in &i.usage {
-        if !matches!(
-            u.state,
-            IntervalState::Closed | IntervalState::ClosedWithGaps
-        ) {
-            return Err(RatingError::IntervalNotClosed);
+        match u.state {
+            IntervalState::Closed => {}
+            IntervalState::ClosedWithGaps => return Err(RatingError::UnresolvedGap),
+            IntervalState::Open | IntervalState::Closing => {
+                return Err(RatingError::IntervalNotClosed);
+            }
         }
         in_period(u.meter, u.interval_start_ms)?;
         let e = q

@@ -365,6 +365,11 @@ fn step_1_and_pricing_refusals() {
         with(&|i| i.usage[0].state = IntervalState::Closing).code(),
         "BIL_INTERVAL_NOT_CLOSED"
     );
+    // Per the SEAM-25 owner ruling (nv-stx3, 7 November 2026), a gap the inputs cannot cover refuses the run
+    assert_eq!(
+        with(&|i| i.usage[0].state = IntervalState::ClosedWithGaps).code(),
+        "BIL_UNRESOLVED_GAP"
+    );
     for (what, f) in [
         (
             "gap between segments",
