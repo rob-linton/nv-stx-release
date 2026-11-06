@@ -24,6 +24,10 @@ const NEEDLES: [&str; 5] = [
     concat!("spawn", "_batch_stage"),
 ];
 
+/// D9 pilot (MASTER_PLAN "INTEGRATE FIRST", with the stub digest and segment generation accepted): the PUT path is
+/// product code, and these files alone may name a write path.
+const PUT_PATH: [&str; 2] = ["exec/put.rs", "exec/route_put.rs"];
+
 fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|e| panic!("harness: {}: {e}", p.display()))
 }
@@ -111,6 +115,7 @@ fn the_product_binary_compiles_no_write_path() {
             read.len()
         );
     }
+    let put_path: Vec<PathBuf> = PUT_PATH.iter().map(|p| canon(&src.join(p))).collect();
     for f in &read {
         assert!(
             f.starts_with(&src) && f.extension().is_some_and(|x| x == "rs"),
@@ -122,6 +127,9 @@ fn the_product_binary_compiles_no_write_path() {
             "the product build compiles the test file {}",
             f.display()
         );
+        if put_path.contains(f) {
+            continue;
+        }
         let body = std::fs::read_to_string(f).unwrap();
         for (n, line) in body.lines().enumerate() {
             for needle in NEEDLES {

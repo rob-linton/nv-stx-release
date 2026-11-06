@@ -977,7 +977,14 @@ fn no_write_path_reaches_an_opened_pool() {
         }
         scanned += 1;
         let lines = code_lines(&std::fs::read_to_string(f).unwrap());
-        for (n, line) in &lines {
+        // D9 pilot (MASTER_PLAN "INTEGRATE FIRST"): the PUT path is product code, and these files alone may name a
+        // write path (the same list as `tests/q5_product_sources.rs`'s `PUT_PATH`)
+        let put_path = f.strip_prefix(crate_dir.join("src")).is_ok_and(|r| {
+            ["exec/put.rs", "exec/route_put.rs"]
+                .iter()
+                .any(|p| r == std::path::Path::new(p))
+        });
+        for (n, line) in lines.iter().filter(|_| !put_path) {
             for (needle, _, _) in needles {
                 assert!(
                     !line.contains(needle),
