@@ -287,10 +287,10 @@ where
                 0,
             )),
             Ok(EntryKind::Object) => {
-                let (pages, confidence) = self
+                let (pages, confidence, page_count) = self
                     .one_page(snap, scope, &req.ctx.endpoint, &version)
                     .await?;
-                let plan = self.seal_plan(scope, req, generation, now)?;
+                let plan = self.seal_plan(scope, req, generation, page_count, now)?;
                 Ok(common(
                     VersionKind::Object,
                     plan,
@@ -313,19 +313,19 @@ where
         }
     }
 
-    /// (vi) the object's one inline manifest page, verified against the version's root digest (SEAM-04 `verify_root`,
-    /// R12), and its holders. Returns the one `PageSummary` and the plan's confidence. `endpoint` is for the log only.
+    /// (vi) the object's root manifest page, verified against the version's root digest (SEAM-04 `verify_root`, R12),
+    /// and its holders. Returns the `PageSummary` list, the plan's confidence and the manifest's page count. A
+    /// multi-page manifest answers page 0 with no candidates (OD-MD-29). `endpoint` is for the log only.
     async fn one_page<Q: PolicySnapshot>(
         &self,
         snap: &mut Q,
         scope: &NamespaceScope,
         endpoint: &EndpointId,
         version: &ObjectVersion,
-    ) -> Result<(Vec<PageSummary>, u8), MdError> {
+    ) -> Result<(Vec<PageSummary>, u8, u32), MdError> {
         let root = version.manifest_root.as_ref().ok_or_else(malformed)?;
-        // SEAM-03 INV-MD-34 OD-MD-29: one inline page only; a larger manifest needs PageWindow (DEV-1)
-        if root.page_count != 1 {
-            return Err(disabled());
+        if root.page_count == 0 {
+            return Err(malformed());
         }
         let manifest_id = id16(&root.manifest_id)?;
         let digest: [u8; 32] = root
@@ -356,6 +356,20 @@ where
             || p.object_logical_length != version.logical_length
         {
             return Err(malformed());
+        }
+        // SEAM-03 INV-MD-33 OD-MD-29: a manifest of more than one page is served with page-0 hints only: one summary of
+        // the whole object with no candidates and confidence 0 (a hint, never authority; the LB uses the head fields and
+        // selects any eligible worker). The root page is verified above; storage's GET reads the full manifest under
+        // its own snapshot (SEAM-05 §3.21), and the token seals the real page count
+        if root.page_count > 1 {
+            let summary = PageSummary {
+                page: 0,
+                logical_start: 0,
+                logical_len: version.logical_length,
+                candidates: Vec::new(),
+                layout: LayoutTag::new(vec![LAYOUT_V1]).map_err(|_| malformed())?,
+            };
+            return Ok((vec![summary], 0, root.page_count));
         }
         let entries = match (&p.entries, p.assembly) {
             (Entries::Leaf(entries), false) => entries.clone(),
@@ -463,22 +477,30 @@ where
             candidates: candidates.into_iter().map(|(_, c)| c).collect(),
             layout: LayoutTag::new(vec![LAYOUT_V1]).map_err(|_| malformed())?,
         };
-        Ok((vec![summary], confidence))
+        Ok((vec![summary], confidence, 1))
     }
 
-    /// The kind-8 token: bucket-bound, `scope_generation` = the context's endpoint generation, one page, expiring
-    /// `PLAN_TTL_MS` after trusted `now`, never past the §3.23 lifetime (SEAM-02 §3.14 header fields; L4).
+    /// The kind-8 token: bucket-bound, `scope_generation` = the context's endpoint generation, the manifest's real
+    /// `page_count` with page 1 answered (`next_page` 1), expiring `PLAN_TTL_MS` after trusted `now`, never past the
+    /// §3.23 lifetime (SEAM-02 §3.14 header fields; L4).
     fn seal_plan(
         &self,
         scope: &NamespaceScope,
         req: &nv_stx_metadata::lb_adapter::ResolveRead,
         generation: InternalGenerationId,
+        page_count: u32,
         now: u64,
     ) -> Result<ReadPlanToken, MdError> {
-        let payload =
-            ReadPlanPayload::new(req.bucket, req.key.clone(), generation, req.range, 1, 1)
-                .and_then(|p| read_plan::encode(&p))
-                .map_err(|_| error(err::ERR_INTERNAL))?;
+        let payload = ReadPlanPayload::new(
+            req.bucket,
+            req.key.clone(),
+            generation,
+            req.range,
+            page_count,
+            1,
+        )
+        .and_then(|p| read_plan::encode(&p))
+        .map_err(|_| error(err::ERR_INTERNAL))?;
         let expires = now
             .saturating_add(u64::from(PLAN_TTL_MS))
             .min(now.saturating_add(TOKEN_LIFETIME_MS));
