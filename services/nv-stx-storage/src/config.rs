@@ -60,6 +60,30 @@ pub(crate) struct Values {
     /// carries them for the lb; storage's HELLO_ACK sends them. Bed build only: the HELLO exists only there.
     #[cfg(feature = "bed-file-identity")]
     topology: TopologyValues,
+    /// PILOT: the per-namespace profile switches ([`NamespaceProfiles`]). Bed build only.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    namespace_profiles: NamespaceProfiles,
+}
+
+/// The key path of the per-namespace whole-object GET digest switch.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const GET_WHOLE_DIGEST_OFF_KEY: &str = "namespace_profiles.get_whole_digest_off";
+
+/// At most this many namespaces in [`GET_WHOLE_DIGEST_OFF_KEY`] (a bound on a list read at start).
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MAX_GET_WHOLE_DIGEST_OFF: usize = 1024;
+
+/// PILOT (XO, 7 November 2026; the SEAM-05 owner nv-stx's ruling (b)): the per-namespace profile switches storage
+/// applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown key (exit 78).
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamespaceProfiles {
+    /// The namespaces (SEAM-02 canonical text) whose whole-object GET skips the version's `payload_sha256` check
+    /// (switch OFF; the per-record CRC-32C still verifies every byte). Every other namespace checks it (ON, the default).
+    #[serde(default)]
+    get_whole_digest_off: Vec<String>,
 }
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
@@ -171,6 +195,10 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
+    /// PILOT: the namespaces whose whole-object GET skips the `payload_sha256` check ([`GET_WHOLE_DIGEST_OFF_KEY`]);
+    /// empty (the default) checks it in every namespace.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) get_whole_digest_off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -469,6 +497,23 @@ fn parse_inner(
         .as_deref()
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
+    #[cfg(feature = "bed-config-source")]
+    let get_whole_digest_off = {
+        let off = &v.namespace_profiles.get_whole_digest_off;
+        if off.len() > MAX_GET_WHOLE_DIGEST_OFF {
+            return Err(field(GET_WHOLE_DIGEST_OFF_KEY, "at most 1024 namespaces"));
+        }
+        off.iter()
+            .map(|s| {
+                nv_stx_types::id::NamespaceId::parse_text(s).map_err(|_| {
+                    field(
+                        GET_WHOLE_DIGEST_OFF_KEY,
+                        "each must be a namespace ID in its canonical text",
+                    )
+                })
+            })
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?
+    };
     Ok(StorageConfig {
         pools,
         pd_endpoints,
@@ -481,6 +526,8 @@ fn parse_inner(
         bed_source,
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
+        #[cfg(feature = "bed-config-source")]
+        get_whole_digest_off,
         generation: eff.generation,
     })
 }

@@ -623,6 +623,22 @@ pub enum PayloadCheck {
     DigestPending,
     /// The whole object matched the version's `payload_sha256` (only after the last chunk was checked).
     DigestVerified,
+    /// A whole-object GET whose namespace profile turned the digest off ([`WholeDigest::Skip`]): each record's CRC-32C
+    /// still verified every byte before it was sent; the version's `payload_sha256` was not checked.
+    DigestSkipped,
+}
+
+/// Whether a whole-object GET checks the version's `payload_sha256` (SEAM-03 R19): the namespace profile's switch
+/// (owner nv-stx's ruling (b), 7 November 2026). It defaults ON; a profile may turn it OFF, and then only the digest is
+/// skipped: the per-record CRC-32C still verifies every byte before it is sent, and the session reports
+/// [`PayloadCheck::DigestSkipped`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WholeDigest {
+    /// Check it, withholding the last chunk until it matches (the default).
+    #[default]
+    Verify,
+    /// Do not check it.
+    Skip,
 }
 
 /// The GET engine: a metadata snapshot source, the GET's host pool and one shared read path.
@@ -704,8 +720,10 @@ struct PlannedRead {
 
 struct Plan {
     meta: GetMeta,
-    /// The version's `payload_sha256`, kept only for a whole-object GET.
+    /// The version's `payload_sha256`, kept only for a whole-object GET whose profile checks it.
     digest: Option<[u8; 32]>,
+    /// A whole-object GET of a version with a recorded digest whose profile turned the check off.
+    digest_skipped: bool,
     reads: Vec<PlannedRead>,
 }
 
@@ -773,11 +791,29 @@ impl<M: SnapshotSource> GetEngine<M> {
         store_scope: StoreScope,
         exec: ExecutionGeneration,
     ) -> Result<GetSession, GetError> {
+        self.get_with(ctx, req, store_scope, exec, WholeDigest::Verify)
+            .await
+    }
+
+    /// [`GetEngine::get`] with the namespace profile's whole-object digest switch ([`WholeDigest`]); `get` is
+    /// `get_with(.., WholeDigest::Verify)`.
+    ///
+    /// # Errors
+    /// As [`GetEngine::get`].
+    pub async fn get_with(
+        &self,
+        ctx: Arc<RequestContext>,
+        req: &GetRequest,
+        store_scope: StoreScope,
+        exec: ExecutionGeneration,
+        whole_digest: WholeDigest,
+    ) -> Result<GetSession, GetError> {
         debug_assert!(
             ctx.bucket().is_some_and(|b| b.bucket == req.bucket),
             "GetEngine::get precondition: the caller admits the context for the request's bucket"
         );
-        self.get_admitted(ctx, req, store_scope, exec).await
+        self.get_admitted(ctx, req, store_scope, exec, whole_digest)
+            .await
     }
 
     async fn get_admitted(
@@ -786,11 +822,12 @@ impl<M: SnapshotSource> GetEngine<M> {
         req: &GetRequest,
         store_scope: StoreScope,
         exec: ExecutionGeneration,
+        whole_digest: WholeDigest,
     ) -> Result<GetSession, GetError> {
         // SEAM-05 INV-IO-14: the request's bucket is the context's, so every key below is in its own namespace
         admit_get(&ctx, req).map_err(|_| GetError::NotFound)?;
         bind_store_scope(&ctx, &store_scope, StoreOps::READ).map_err(GetError::Scope)?;
-        let plan = self.plan(&ctx, req).await?;
+        let plan = self.plan(&ctx, req, whole_digest).await?;
         let mut session = GetSession {
             meta: plan.meta,
             stream: None,
@@ -802,7 +839,11 @@ impl<M: SnapshotSource> GetEngine<M> {
             hasher: None,
             hashing: None,
             pending: None,
-            check: PayloadCheck::RecordCrcs,
+            check: if plan.digest_skipped {
+                PayloadCheck::DigestSkipped
+            } else {
+                PayloadCheck::RecordCrcs
+            },
             emitted: 0,
             ended: false,
         };
@@ -853,7 +894,12 @@ impl<M: SnapshotSource> GetEngine<M> {
     }
 
     /// The plan of SEAM-05 R1 and R5, all from one snapshot: resolve, release check, root page, directory entries.
-    async fn plan(&self, ctx: &RequestContext, req: &GetRequest) -> Result<Plan, GetError> {
+    async fn plan(
+        &self,
+        ctx: &RequestContext,
+        req: &GetRequest,
+        whole_digest: WholeDigest,
+    ) -> Result<Plan, GetError> {
         let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)
             .map_err(GetError::Metadata)?;
         let mut snap = self.meta.open_snapshot(&scope).await.map_err(md)?;
@@ -985,7 +1031,15 @@ impl<M: SnapshotSource> GetEngine<M> {
                 logical_length: length,
                 range,
             },
-            digest: if whole { view.payload_sha256 } else { None },
+            // SEAM-05 INV-IO-12: with the digest skipped, each record's CRC-32C still verifies every byte before it is
+            // sent; only the whole-object check of the version's `payload_sha256` is not made
+            digest: match whole_digest {
+                WholeDigest::Verify if whole => view.payload_sha256,
+                _ => None,
+            },
+            digest_skipped: whole
+                && whole_digest == WholeDigest::Skip
+                && view.payload_sha256.is_some(),
             reads,
         })
     }

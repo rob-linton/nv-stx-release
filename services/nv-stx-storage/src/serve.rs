@@ -506,14 +506,17 @@ async fn start_and_serve(
     // GET engine and the store once the pool is open)
     #[cfg(feature = "bed-config-source")]
     let exec_host: Option<Arc<crate::exec::serve::ExecHost>> = match (&bed, ident.exec_service()) {
-        (Some(b), Some((service, digest))) => Some(Arc::new(crate::exec::serve::ExecHost::new(
-            b.meta.clone(),
-            b.source.clone(),
-            service,
-            digest,
-            tokio::runtime::Handle::current(),
-            ident.audit_seal_key(),
-        ))),
+        (Some(b), Some((service, digest))) => Some(Arc::new(
+            crate::exec::serve::ExecHost::new(
+                b.meta.clone(),
+                b.source.clone(),
+                service,
+                digest,
+                tokio::runtime::Handle::current(),
+                ident.audit_seal_key(),
+            )
+            .with_whole_digest_off(cfg.get_whole_digest_off.clone()),
+        )),
         (Some(_), None) => {
             tracing::error!(
                 err.code = "ERR_INTERNAL",

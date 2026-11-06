@@ -1552,6 +1552,7 @@ async fn deny_a_foreign_bucket_even_when_it_holds_the_key() {
                 &get_req(OTHER_BUCKET, b"k", VersionSelector::Current, r),
                 store_scope(&ctx),
                 exec(),
+                WholeDigest::Verify,
             )
             .await
             .unwrap_err();
@@ -2464,6 +2465,87 @@ async fn deny_a_payload_digest_mismatch_withholds_the_last_chunk() {
     );
 }
 
+/// The namespace profile's whole-object digest switch (owner nv-stx's ruling (b), 7 November 2026). ON (the default,
+/// `WholeDigest::Verify`): a version whose `payload_sha256` differs withholds the last chunk and ends with the
+/// integrity error. OFF (`WholeDigest::Skip`): only the digest is skipped: every byte arrives, the session reports
+/// `DigestSkipped` (never verified), and a flipped stored byte is still refused by its record's CRC-32C before it is
+/// sent. A ranged GET is not affected by the switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_whole_digest_switch_on_withholds_the_last_chunk_and_off_skips_only_the_digest() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 21);
+    let mut wrong = sha(&bytes);
+    wrong[7] ^= 1;
+    let wr = put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"obj",
+        &bytes,
+        &Opts {
+            digest: Some(Some(wrong)),
+            ..Opts::default()
+        },
+    );
+    let with = |rule: WholeDigest, req: GetRequest| {
+        let (w, ctx) = (&w, &ctx);
+        async move {
+            w.engine
+                .get_with(Arc::clone(ctx), &req, store_scope(ctx), exec(), rule)
+                .await
+        }
+    };
+    // ON: verified, the last chunk withheld
+    let mut s = with(WholeDigest::Verify, whole(b"obj")).await.unwrap();
+    assert_eq!(s.payload_check(), PayloadCheck::DigestPending);
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(integrity(&d.failure), Some(Integrity::PayloadDigest)),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(d.chunks, 2, "ON: the last chunk is withheld");
+    assert_eq!(d.bytes, bytes[..20_000]);
+    // OFF: the digest is not checked, every byte arrives, and the session says so
+    let mut s = with(WholeDigest::Skip, whole(b"obj")).await.unwrap();
+    assert_eq!(s.payload_check(), PayloadCheck::DigestSkipped);
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(s.payload_check(), PayloadCheck::DigestSkipped);
+    // OFF on a range: as ON, record CRCs only
+    let s = with(
+        WholeDigest::Skip,
+        get_req(
+            BUCKET,
+            b"obj",
+            VersionSelector::Current,
+            range(10_000, 25_000),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+    // OFF still verifies every record: a flipped stored byte is refused before any of its bytes are sent
+    w.store.flip(&wr.records[1], 4_321);
+    let mut s = with(WholeDigest::Skip, whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            integrity(&d.failure),
+            Some(Integrity::Record(VerifyError::Crc { block: None, .. }))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(
+        d.bytes,
+        bytes[..10_000],
+        "OFF: only the record before the bad one"
+    );
+}
+
 /// An absent `payload_sha256` means no digest check, and the session never reports digest-verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_absent_digest_is_never_reported_verified() {
@@ -2740,6 +2822,7 @@ async fn deny_a_context_without_a_bucket_is_the_concealed_not_found() {
             &whole(b"obj"),
             store_scope(&no_bucket),
             exec(),
+            WholeDigest::Verify,
         )
         .await
         .unwrap_err();
