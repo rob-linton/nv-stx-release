@@ -19,6 +19,8 @@ pub enum NameKind {
     ActionId,
     /// An object key that is empty (SEAM-02 §3.3, 0.16); an over-long key is `KeyTooLong`, invalid UTF-8 `InvalidUtf8`.
     ObjectKey,
+    /// A bucket name outside the SEAM-02 §3.3 `BucketName` rule.
+    BucketName,
 }
 
 impl fmt::Display for NameKind {
@@ -29,7 +31,60 @@ impl fmt::Display for NameKind {
             Self::FolderPrefix => f.write_str("folder prefix"),
             Self::ActionId => f.write_str("action identifier"),
             Self::ObjectKey => f.write_str("object key"),
+            Self::BucketName => f.write_str("bucket name"),
         }
+    }
+}
+
+/// An S3 bucket name (SEAM-02 §3.3): 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no `..`, `.-` or `-.`,
+/// and not formatted as an IPv4 address. Customer data: no `Display`, and a redacted `Debug`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BucketName(Box<str>);
+
+impl BucketName {
+    /// A bucket name, checked against the §3.3 rule.
+    ///
+    /// # Errors
+    /// `InvalidName { kind: BucketName }`.
+    pub fn new(name: &str) -> Result<Self, DomainError> {
+        let b = name.as_bytes();
+        let inner =
+            |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
+        let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+        let ipv4 = {
+            let labels: Vec<&str> = name.split('.').collect();
+            labels.len() == 4
+                && labels
+                    .iter()
+                    .all(|l| !l.is_empty() && l.bytes().all(|c| c.is_ascii_digit()))
+        };
+        let ok = (3..=63).contains(&b.len())
+            && b.iter().all(inner)
+            && edge(b.first())
+            && edge(b.last())
+            && !name.contains("..")
+            && !name.contains(".-")
+            && !name.contains("-.")
+            && !ipv4;
+        if ok {
+            Ok(Self(name.into()))
+        } else {
+            Err(DomainError::InvalidName {
+                kind: NameKind::BucketName,
+            })
+        }
+    }
+
+    /// The name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for BucketName {
+    // SEAM-02 INV-DM-34: names are customer data; only the length is rendered
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BucketName(<{} bytes>)", self.0.len())
     }
 }
 
