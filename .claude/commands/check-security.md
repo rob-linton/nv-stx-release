@@ -6,6 +6,10 @@ argument-hint: "(no args — scans the current branch's change-set vs origin/mai
 
 # /check-security — real-detector security gate
 
+> **PROCESS: pilot (operator decision, 6 November 2026):** this is not a merge gate. Each PR gets one combined
+> review instead: `/pilot-review` (one reviewer subagent, one pass, only HIGH findings block). Run this command
+> only when someone asks for it.
+
 **Strictly non-interactive.** No picker, no `AskUserQuestion`, no prompt of any kind. Every path is
 `$ROOT`-anchored (git toplevel), so it completes unattended.
 
