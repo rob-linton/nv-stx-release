@@ -82,30 +82,58 @@ struct ExecSlot {
     progress: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// How long an operation waits for its session's exec slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotWait {
+    /// A PUT, UploadPart or GET body stream: while the session progresses ([`SLOT_IDLE`]), with no total limit, and
+    /// the request's head deadline excludes the wait.
+    Stream,
+    /// A unary or bucket operation (DELETE, CreateBucket, Create/Complete/AbortMultipartUpload): within the request's
+    /// head deadline, its SEAM-20 §3.13 budget (XO ruling on the #slot review, 6 November 2026), as before this change.
+    Head,
+}
+
 impl ExecSlot {
-    /// Takes the slot, in queue order, waiting while the session progresses: `ERR_DEADLINE_EXCEEDED` only after `idle`
-    /// with no step and no release on it.
-    async fn take(&self, idle: Duration) -> Result<Slot, ExecFail> {
+    /// Takes the slot, in queue order, waiting while the session progresses: `ERR_DEADLINE_EXCEEDED` after `idle` with
+    /// no step and no release on it, or at `until` (a [`SlotWait::Head`] wait's head deadline) whichever comes first.
+    async fn take(
+        &self,
+        idle: Duration,
+        until: Option<tokio::time::Instant>,
+    ) -> Result<Slot, ExecFail> {
         use std::sync::atomic::Ordering;
         // one lock future for the whole wait, so a waiter keeps its place in the queue (tokio's Mutex is fair, FIFO)
         let lock = self.one.clone().lock_owned();
         tokio::pin!(lock);
         let mut seen = self.progress.load(Ordering::Acquire);
+        let mut window = tokio::time::Instant::now() + idle;
         loop {
-            if let Ok(guard) = tokio::time::timeout(idle, &mut lock).await {
+            let wake = until.map_or(window, |u| u.min(window));
+            if let Ok(guard) = tokio::time::timeout_at(wake, &mut lock).await {
                 return Ok(Slot {
                     _guard: guard,
                     progress: std::sync::Arc::clone(&self.progress),
                 });
             }
-            let now = self.progress.load(Ordering::Acquire);
-            if now == seen {
+            let now = tokio::time::Instant::now();
+            if until.is_some_and(|u| now >= u) {
+                return Err(fail(
+                    err::ERR_DEADLINE_EXCEEDED,
+                    "waiting for the session's exec slot",
+                ));
+            }
+            if now < window {
+                continue;
+            }
+            let p = self.progress.load(Ordering::Acquire);
+            if p == seen {
                 return Err(fail(
                     err::ERR_DEADLINE_EXCEEDED,
                     "the session's exec slot made no progress",
                 ));
             }
-            seen = now;
+            seen = p;
+            window = now + idle;
         }
     }
 }
@@ -479,15 +507,18 @@ impl ExecClient {
         &self.peer
     }
 
-    /// Takes the session's one exec slot, waiting while the session progresses ([`SLOT_IDLE`]), and returns it with
-    /// `h` whose head deadline excludes that wait ([`past_slot_wait`]): the operation's head phase starts when it holds
-    /// the slot. Boxed (the wait and the result), so the relay futures that hold them stay within clippy's large-future
-    /// bound.
-    async fn slot(&self, h: &MetaHeader) -> Result<Box<Held>, ExecFail> {
+    /// Takes the session's one exec slot as `wait` says ([`SlotWait`]) and returns it with the header the operation
+    /// runs under: for a [`SlotWait::Stream`], `h` with its head deadline moved past the wait ([`past_slot_wait`]), so
+    /// the head phase starts at the slot; for a [`SlotWait::Head`], `h` unchanged (the wait spent its budget). Boxed
+    /// (the wait and the result), so the relay futures that hold them stay within clippy's large-future bound.
+    async fn slot(&self, h: &MetaHeader, wait: SlotWait) -> Result<Box<Held>, ExecFail> {
         let entry = Instant::now();
-        let slot = Box::pin(self.one.take(SLOT_IDLE)).await?;
+        let until = (wait == SlotWait::Head).then(|| until(h.deadline));
+        let slot = Box::pin(self.one.take(SLOT_IDLE, until)).await?;
         let mut header = h.clone();
-        header.deadline = past_slot_wait(header.deadline, entry, Instant::now());
+        if wait == SlotWait::Stream {
+            header.deadline = past_slot_wait(header.deadline, entry, Instant::now());
+        }
         Ok(Box::new(Held { slot, header }))
     }
 
@@ -763,7 +794,7 @@ impl ExecClient {
         declared_len: u64,
         part: Option<PartPermit>,
     ) -> Result<PutStream, ExecFail> {
-        let held = self.slot(h).await?;
+        let held = self.slot(h, SlotWait::Stream).await?;
         let h = &held.header;
         let grant = self
             .reserve(h, &mut op, OP_CLASS_WRITE, declared_len)
@@ -805,7 +836,7 @@ impl ExecClient {
         expected: u64,
         out: &mut GetOut<'_, W>,
     ) -> Result<(), ExecFail> {
-        let held = self.slot(h).await?;
+        let held = self.slot(h, SlotWait::Stream).await?;
         let h = &held.header;
         let until = until(h.deadline);
         let mut op = Operation::read_range(h.scope.clone(), head, start, expected);
@@ -886,7 +917,7 @@ impl ExecClient {
         parts: DispatchParts,
         target: px::BucketTarget,
     ) -> Result<px::BucketDone, ExecFail> {
-        let held = self.slot(h).await?;
+        let held = self.slot(h, SlotWait::Head).await?;
         let h = &held.header;
         let until = until(h.deadline);
         let mut op = Operation::bucket(h.scope.clone());
@@ -981,7 +1012,7 @@ impl ExecClient {
         mut op: Operation,
         target: px::target_identity::Kind,
     ) -> Result<px::outcome::Kind, ExecFail> {
-        let held = self.slot(h).await?;
+        let held = self.slot(h, SlotWait::Head).await?;
         let h = &held.header;
         let until = until(h.deadline);
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
@@ -1537,7 +1568,7 @@ mod slot_tests {
                 let picked = pool.pick();
                 let entry = Instant::now();
                 let deadline = Deadline::after(entry, head);
-                let slot = picked.take(WINDOW).await?;
+                let slot = picked.take(WINDOW, None).await?;
                 let now = Instant::now();
                 let waited = now.duration_since(entry);
                 let left = past_slot_wait(deadline, entry, now)
@@ -1575,9 +1606,9 @@ mod slot_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deny_a_waiter_behind_a_stalled_holder_gets_deadline_exceeded_after_one_window() {
         let one = std::sync::Arc::new(ExecSlot::default());
-        let held = one.take(WINDOW).await.expect("free slot");
+        let held = one.take(WINDOW, None).await.expect("free slot");
         let start = Instant::now();
-        let refused = one.take(WINDOW).await;
+        let refused = one.take(WINDOW, None).await;
         let waited = start.elapsed();
         let e = refused
             .err()
@@ -1589,8 +1620,48 @@ mod slot_tests {
         );
         drop(held);
         let start = Instant::now();
-        let _next = one.take(WINDOW).await.expect("the released slot");
+        let _next = one.take(WINDOW, None).await.expect("the released slot");
         assert!(start.elapsed() < WINDOW, "a released slot is taken at once");
+    }
+
+    /// XO ruling (6 November 2026): a unary or bucket operation keeps its SEAM-20 §3.13 budget. With the session's slot
+    /// held by a stream that keeps progressing (as a 1 GiB PUT would), a `SlotWait::Head` waiter answers
+    /// `ERR_DEADLINE_EXCEEDED` at its head deadline, not after the stream; a stream waiter behind the same holder keeps
+    /// waiting past that deadline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preserve_a_unary_op_answers_within_its_head_budget_while_the_slot_is_held() {
+        let one = std::sync::Arc::new(ExecSlot::default());
+        let held = one.take(WINDOW, None).await.expect("free slot");
+        let holder = tokio::spawn(async move {
+            for _ in 0..(3 * STEPS) {
+                tokio::time::sleep(STEP).await;
+                held.step();
+            }
+        });
+        let head = Duration::from_millis(300);
+        let start = Instant::now();
+        let unary = one
+            .take(WINDOW, Some(tokio::time::Instant::now() + head))
+            .await;
+        let waited = start.elapsed();
+        let e = unary
+            .err()
+            .expect("a unary op never waits out a progressing stream");
+        assert_eq!(e.code, err::ERR_DEADLINE_EXCEEDED);
+        assert!(
+            waited >= head && waited < WINDOW,
+            "answered at its head deadline, within its budget: {waited:?}"
+        );
+        let start = Instant::now();
+        let _stream = one
+            .take(WINDOW, None)
+            .await
+            .expect("a stream waiter gets the slot once the holder is done");
+        assert!(
+            start.elapsed() > head,
+            "the stream waiter waited past the unary op's head deadline"
+        );
+        holder.await.expect("holder");
     }
 
     /// The head budget left when the wait began is left when the slot is taken; an expired deadline stays expired.
