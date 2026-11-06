@@ -57,7 +57,7 @@ fn main() -> ExitCode {
                 "nv-stxctl: {e}\n{}\n       nv-stxctl core enable|disable",
                 remote::USAGE
             );
-            // SEAM-20 §3.26 invalid_argument (2), the same exit for either grammar
+            // Per SEAM-20 §3.26, invalid_argument (2): the same exit for either grammar
             ExitCode::from(crate::core::usage_exit())
         }
     }
