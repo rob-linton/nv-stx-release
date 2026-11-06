@@ -23,7 +23,7 @@
 //!   INV-PF-32);
 //! - trivial: G6 and G7 (the zero-plugin plan's required set is empty and the release row is `Released`); not
 //!   applicable: G9 (no reuse) and G11 (no versioning or lock provider bound);
-//! - partial (WP-D0-13 task 5, [`fence_guards`]): G1's namespace epoch (the NamespaceFence record present, `Active`
+//! - partial (WP-D0-13 task 5, [`fenced_bucket`]): G1's namespace epoch (the NamespaceFence record present, `Active`
 //!   and at the admitted epoch, a snapshot read; `LK_NAMESPACE_EPOCH_STALE`, SEAM-06 §3.9 row 1, where SEAM-05 §3.14
 //!   names the held `IO_FENCED`) and G4's lock-record read (no WriterLock record for the key; a present one refuses
 //!   with `ERR_FEATURE_DISABLED`, as no lock can be honoured yet);
@@ -905,11 +905,10 @@ pub(crate) fn version_absent(
 /// serialize every write in it (#836). Residuals: a write whose commit overlaps DeleteBucket's commit is not caught (a
 /// plain read is not validated at commit); an absent record passes, since no writer removes a BucketRecord today (the
 /// `Tombstoned` reclaim, SEAM-03 §3.20, must refuse it when it comes) and the PUT path's callers predate this read.
-pub(crate) async fn bucket_accepts_writes<T: GuardedTxn>(
-    txn: &mut T,
-    bucket: nv_stx_types::id::BucketId,
+pub(crate) fn bucket_accepts_writes(
+    bucket: Option<&Versioned<BucketRecord>>,
 ) -> Result<(), NvStxError> {
-    match txn.get::<BucketRecord>(&BucketRecordKey { bucket }).await? {
+    match bucket {
         Some(b) if b.record.state != BucketState::Active as i32 => {
             tracing::debug!(
                 origin = ORIGIN,
@@ -925,20 +924,25 @@ pub(crate) async fn bucket_accepts_writes<T: GuardedTxn>(
 /// DEV-0 row): the NamespaceFence `0x0F` record must be present, `Active` and at the epoch the request was admitted
 /// under (`LK_NAMESPACE_EPOCH_STALE` otherwise, SEAM-06 §3.9 row 1), and no WriterLock `0x12` record may exist for the
 /// key (`ERR_FEATURE_DISABLED`: no lock can be honoured yet). The fence is a snapshot read and the lock key joins the
-/// commit's one locking batch, so neither serialises the namespace's publications.
-pub(crate) async fn fence_guards<T: GuardedTxn>(
+/// commit's one locking batch, so neither serialises the namespace's publications. The fence is read with the
+/// bucket's BucketRecord, which every publication path reads (never locked) anyway, so it adds no round trip (the D36
+/// fold): the record is returned for the caller's own checks.
+pub(crate) async fn fenced_bucket<T: GuardedTxn>(
     txn: &mut T,
     epoch: NamespaceEpoch,
     bucket: nv_stx_types::id::BucketId,
     key: &ObjectKey,
-) -> Result<(), NvStxError> {
+) -> Result<Option<Versioned<BucketRecord>>, NvStxError> {
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
-    txn.guard(Guard::NamespaceEpoch { expected: epoch }).await?;
+    let record = txn
+        .get_fenced::<BucketRecord>(&BucketRecordKey { bucket }, epoch)
+        .await?;
     txn.guard(Guard::NoWriterLock {
         bucket,
         key: key.clone(),
     })
-    .await
+    .await?;
+    Ok(record)
 }
 
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
@@ -950,14 +954,14 @@ async fn attempt<T: GuardedTxn>(
     manifest: &StagedManifest,
     metering: Metering,
 ) -> Result<(PublicationSet, Option<LifecycleDelta>), NvStxError> {
-    bucket_accepts_writes(txn, head_key.bucket).await?;
-    fence_guards(
+    let bucket = fenced_bucket(
         txn,
         req.ctx.fencing().namespace_epoch,
         head_key.bucket,
         &head_key.key,
     )
     .await?;
+    bucket_accepts_writes(bucket.as_ref())?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition

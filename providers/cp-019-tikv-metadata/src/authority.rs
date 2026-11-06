@@ -1064,6 +1064,36 @@ impl GuardedTxn for TikvTxn<'_> {
         }
     }
 
+    async fn get_fenced<R: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        // SEAM-06 INV-LK-04: the epoch is rechecked inside the publication from the same snapshot read as `k`: one
+        // round trip for both keys, and the fence is never locked (D36). Residual as `Guard::NamespaceEpoch`'s
+        let key = k.encode(&self.scope)?;
+        let fence_key = NamespaceFenceKey.encode(&self.scope)?;
+        let mut keys = vec![fence_key.clone()];
+        if key != fence_key {
+            keys.push(key.clone());
+        }
+        let got: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
+            .txn
+            .batch_get(keys)
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+            .collect();
+        let fence = got
+            .get(&fence_key)
+            .map(|bytes| decode::<NamespaceFence>(&self.scope, &fence_key, bytes))
+            .transpose()?;
+        fence_admits(fence.as_ref().map(|f| &f.record), expected)?;
+        got.get(&key)
+            .map(|bytes| decode::<R>(&self.scope, &key, bytes))
+            .transpose()
+    }
+
     async fn commit(mut self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError> {
         let commit_id = match &marker {
             Some(m) => {

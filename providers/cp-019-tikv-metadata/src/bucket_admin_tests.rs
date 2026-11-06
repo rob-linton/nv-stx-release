@@ -236,6 +236,13 @@ impl GuardedTxn for MemTxn<'_> {
     async fn guard(&mut self, _g: nv_stx_metadata::authority::Guard) -> Result<(), MdError> {
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
     }
+    async fn get_fenced<R: Record>(
+        &mut self,
+        _k: &R::Key,
+        _expected: NamespaceEpoch,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
     async fn commit(mut self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError> {
         // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13)
         if marker.is_none() && !self.writes.is_empty() {

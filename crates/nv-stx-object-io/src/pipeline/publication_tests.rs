@@ -83,6 +83,9 @@ pub(crate) struct Store {
     /// WP-D0-13 task 5: when set, `Guard::NamespaceEpoch` refuses an absent fence row as CP-019 does. Unset, an
     /// absent row passes (the tests that predate the fence seed none); a present row is always checked.
     pub(crate) enforce_fence: bool,
+    /// `Guard::NamespaceEpoch` evaluated on its own, outside `get_fenced`: a fence read of its own round trip in
+    /// CP-019, which the publication paths fold into their bucket read (the D36 fold), so it stays 0 there.
+    pub(crate) separate_fence_reads: usize,
 }
 
 /// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
@@ -208,6 +211,22 @@ fn head_condition_holds(head: Option<&Versioned<ObjectHead>>, cond: HeadConditio
 }
 
 impl MemTxn {
+    /// As CP-019's `fence_admits`: present, Active and at the admitted epoch, or `LK_NAMESPACE_EPOCH_STALE`.
+    fn fence_check(&self, expected: NamespaceEpoch) -> Result<(), NvStxError> {
+        let fence = self.read::<NamespaceFence>(&NamespaceFenceKey)?;
+        let enforce = self.store.lock().unwrap().enforce_fence;
+        match fence {
+            None if !enforce => Ok(()),
+            Some(f)
+                if f.record.namespace_epoch == expected.get()
+                    && f.record.state().ok() == Some(FenceState::Active) =>
+            {
+                Ok(())
+            }
+            _ => Err(refuse(nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE)),
+        }
+    }
+
     fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
         let kb = k.encode(&self.scope)?;
         let s = self.store.lock().unwrap();
@@ -301,18 +320,8 @@ impl GuardedTxn for MemTxn {
             }
             // as CP-019's `fence_admits`: present, Active and at the admitted epoch, or LK_NAMESPACE_EPOCH_STALE
             Guard::NamespaceEpoch { expected } => {
-                let fence = self.read::<NamespaceFence>(&NamespaceFenceKey)?;
-                let enforce = self.store.lock().unwrap().enforce_fence;
-                match fence {
-                    None if !enforce => Ok(()),
-                    Some(f)
-                        if f.record.namespace_epoch == expected.get()
-                            && f.record.state().ok() == Some(FenceState::Active) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(refuse(nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE)),
-                }
+                self.store.lock().unwrap().separate_fence_reads += 1;
+                self.fence_check(expected)
             }
             // as CP-019: a present writer-lock record refuses (no lock can be honoured yet)
             Guard::NoWriterLock { bucket, key } => {
@@ -325,6 +334,15 @@ impl GuardedTxn for MemTxn {
             }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
         }
+    }
+    async fn get_fenced<R: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+    ) -> Result<Option<Versioned<R>>, NvStxError> {
+        // as CP-019: the fence first, then the record, from one read
+        self.fence_check(expected)?;
+        self.read(k)
     }
     async fn commit(self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, NvStxError> {
         let mut s = self.store.lock().unwrap();
@@ -741,6 +759,8 @@ fn a_put_commits_under_an_active_fence_at_its_epoch() {
     let out = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
     assert_eq!(out.version_seq, 1);
     assert_eq!(counts(&md).1, 1);
+    // the D36 fold: the fence is read with the BucketRecord (`get_fenced`), never by a round trip of its own
+    assert_eq!(md.0.lock().unwrap().separate_fence_reads, 0);
 }
 
 /// DENY (tenancy): an absent fence, another epoch (a stale admission) and every non-Active state refuse the PUT

@@ -706,6 +706,19 @@ impl GuardedTxn for MemTxn<'_> {
         };
         async move { r }
     }
+    fn get_fenced<R: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        // as `guard`'s NamespaceEpoch arm, then `get`
+        let r = if expected == self.scope.namespace_epoch() {
+            self.read(k)
+        } else {
+            Err(conflict())
+        };
+        async move { r }
+    }
     fn commit(
         self,
         marker: Option<PublicationMarker>,
