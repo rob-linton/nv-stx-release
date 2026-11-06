@@ -1833,3 +1833,28 @@ fn the_limits_are_seam_07s() {
         l.requests_per_connection
     );
 }
+
+/// An accepted lb.s3 connection gets TCP_NODELAY (b1, 7 November 2026: Nagle held each response's last segment for
+/// the client's 40 ms delayed ACK). The oracle is the kernel's own `getsockopt`, read on the accepted socket, which
+/// starts with Nagle on, so the check can fail.
+#[test]
+fn an_accepted_connection_has_nagle_off() {
+    let rt = rt();
+    let l = rt
+        .block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+        .expect("harness: bind");
+    let addr = l.local_addr().expect("harness: addr");
+    let c =
+        std::thread::spawn(move || std::net::TcpStream::connect(addr).expect("harness: connect"));
+    let (tcp, _) = rt.block_on(l.accept()).expect("harness: accept");
+    let _client = c.join().expect("harness: client thread");
+    assert!(
+        !tcp.nodelay().expect("getsockopt"),
+        "a fresh accepted socket has Nagle on"
+    );
+    super::nodelay(&tcp);
+    assert!(
+        tcp.nodelay().expect("getsockopt"),
+        "the lb turned Nagle off"
+    );
+}
