@@ -84,6 +84,8 @@ pub(crate) struct ClaimHost {
     /// The product realm's login, reached only through CP-023 (S1.17 task 4). It is `None` until that dispatch exists,
     /// so a `Cluster` login fails closed (SEAM-14 INV-AUZ-04). Tests inject a double.
     pub(crate) product_login: Option<Arc<dyn super::session::LocalLogin>>,
+    /// The packages store behind the upload routes (S1.7 PR-1); `None` when it could not be opened at start.
+    pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -181,11 +183,18 @@ impl ClaimHost {
                 policy: PasswordPolicy::DEFAULT,
                 node_login,
                 product_login: None,
+                packages: None,
                 origin: Instant::now(),
                 wall_origin_ms,
             },
             created,
         ))
+    }
+
+    /// The host with its packages store (S1.7 PR-1).
+    pub(crate) fn with_packages(mut self, packages: Arc<super::package::PackageHost>) -> Self {
+        self.packages = Some(packages);
+        self
     }
 
     /// Milliseconds on the session clock (monotonic from start).
@@ -662,7 +671,7 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S, uid: u32) -> Result<Claim
 }
 
 /// SEAM-20 §3.16: 16-128 bytes of `[A-Za-z0-9._~-]`.
-fn valid_idempotency_key(k: &str) -> bool {
+pub(crate) fn valid_idempotency_key(k: &str) -> bool {
     (16..=128).contains(&k.len())
         && k.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
@@ -732,6 +741,7 @@ pub(crate) fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -801,6 +811,14 @@ pub(crate) fn problem_body(
                     constraint: match f {
                         "password" => "15-256 bytes of UTF-8".to_owned(),
                         "mechanism" => "\"local\"".to_owned(),
+                        "total_size" => "1 to 2147483648 bytes".to_owned(),
+                        "expires_in_s" => "1 to 604800 seconds".to_owned(),
+                        "offset" => {
+                            "a decimal byte offset; offset + length within total_size".to_owned()
+                        }
+                        "nv-stx-chunk-sha256" => {
+                            "the lowercase hex SHA-256 of the chunk's bytes".to_owned()
+                        }
                         _ => {
                             "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
                         }

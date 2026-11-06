@@ -141,8 +141,10 @@ allowed-literals = [
 # other §3.2 kinds (among them OperationId 0x0017, ConsoleBindingId 0x001A and DebugGrantId 0x001E) are deferred until
 # a slice needs them, not denied on principle. SEAM-01 0.63 (SEAM-02 0.31; SEAM-18 0.10 §3.7 "Interim J1 admission",
 # OD-TEL-23 (a)) adds AuditEventId 0x00A3: the agent's J1 writer mints the event ID of each 0x0100 record it writes
-# until the kernel AuditAdmission replaces it, with no change to the bytes.
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x00A3", "0x00D0"]
+# until the kernel AuditAdmission replaces it, with no change to the bytes. WP-D0-07 S1.7 PR-1 (XO ruling Q1, code
+# first; the SEAM-01 row follows in the docs PR) adds PackageUploadId 0x004E: the upload session ID the management host
+# issues at reservation (SEAM-17 §3.14.2; SEAM-02 §3.2).
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x004E", "0x00A3", "0x00D0"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"

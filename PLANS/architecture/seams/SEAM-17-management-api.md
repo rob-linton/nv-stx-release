@@ -3408,6 +3408,7 @@ Each enforcement point carries `// SEAM-17 INV-MGT-NN: <reason>`.
 |---|---|---|
 | Seam version | `nv-stx-mgmt-api::SEAM_VERSION` equals this document's version; a change to any §3 contract bumps it | [PROPOSED] (brief §4) |
 | HTTP API | All routes under `/v1`; additive changes only within `v1` (new operations, new optional response fields, new error codes, new enum values documented as open). A breaking change creates `/v2` operations served alongside `/v1` for at least one release stage | [ARCH] versioned API (ADMIN §1 L11); [PROPOSED] policy |
+| Management API ABI | `nv-stx-mgmt-api::MGMT_API_ABI` (`"1.0"`) is the agent's installed `mgmt_api` ABI: the `major.minor` that SEAM-19 §3.14 manifest `abi.mgmt_api` is compared against at §3.15 step 6. The agent serves `api_versions` `"v1"` with it. It is separate from `SEAM_VERSION`, so a document bump never changes which artifacts a node admits | [PROPOSED] (XO ruling, WP-D0-07 S1.7 PR-1) |
 | Request schemas | Writable fields are whitelisted; unknown request fields → `validation_failed` | [ARCH] whitelist (ADMIN §3 L98) |
 | Response schemas | Clients ignore unknown response fields and treat unknown error codes by HTTP status class | [PROPOSED] |
 | Operation names, error codes, feature IDs | Append-only; never reused with another meaning; retired entries stay listed as `retired` | [PROPOSED] (brief §3 append-only rule) |

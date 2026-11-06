@@ -16,8 +16,9 @@
 //! - **Bearer.** Every other route needs `Authorization: Bearer nvx1a_…` verified for `NodeMgmt(<this node>)`. Anything
 //!   else, including an S3 SigV4 `Authorization`, gets the §3.8 401 `AUZ_TOKEN_INVALID` (CT-AUZ-12, management half). A
 //!   verified caller on an unknown route gets the concealed 404.
-//! - **Framing.** One request per connection; the head at most the listener's 16 KiB, the body by `Content-Length` only
-//!   and at most 16 KiB.
+//! - **Framing.** One request per connection; the head at most the listener's 16 KiB, the body by `Content-Length` only.
+//!   The body is read after the route and the session are decided: at most 16 KiB, or one upload chunk on
+//!   [`super::package`]'s chunk route (S1.7 PR-1). A request refused before its body is answered without reading it.
 //!
 //! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; login and
 //! logout are logged with `tracing`, not audited (the J1 writer); the throttle's source key is an interim encoding of
@@ -37,6 +38,7 @@ use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, Verifie
 use nv_stx_errors::{ErrorCode, auz, err};
 use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginRequest, ME_PATH, MeView, SESSIONS_PATH};
 use nv_stx_mgmt_api::health::{HEALTH_PATH, HealthStatus, HealthView};
+use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_types::id::RealmId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -45,6 +47,7 @@ use super::local::{
     ClaimHost, Factor, Headers, MAX_BODY_BYTES, Refusal, parse_headers, problem_body, reason,
     response, response_with,
 };
+use super::package;
 use crate::bootstrap_store::JournalBootstrapStore;
 
 /// The authority of the listener a login arrived on (SEAM-17 OD-MGT-01).
@@ -174,12 +177,23 @@ pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
 struct Request {
     method: String,
     target: String,
-    headers: Headers,
     body: Vec<u8>,
 }
 
+/// A request head, its body not read yet: the session is verified and the route picked first, so each route bounds
+/// its own body (16 KiB, an upload chunk [`super::package::MAX_CHUNK_BYTES`]).
+pub(crate) struct Head {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Headers,
+    /// The `Content-Length` (0 when absent).
+    pub(crate) declared: usize,
+    /// Body bytes read with the head.
+    prefix: Vec<u8>,
+}
+
 /// What a route answered.
-enum Answer {
+pub(crate) enum Answer {
     Json(u16, Vec<u8>),
     NoContent,
     Refused(Refusal),
@@ -196,8 +210,8 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) {
-    let answer = match read(s).await {
-        Ok(rq) => route(rq, source, host, authority).await,
+    let answer = match read_head(s).await {
+        Ok(head) => route(s, head, source, host, authority).await,
         Err(r) => Answer::Refused(r),
     };
     let Some(rq) = request_id() else {
@@ -250,9 +264,8 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = s.shutdown().await;
 }
 
-/// Reads one request: the head (a malformed request line closes with nothing rendered, as before PR-3), then the body
-/// by `Content-Length`.
-async fn read<S: AsyncRead + Unpin>(s: &mut S) -> Result<Request, Refusal> {
+/// Reads one request head (a malformed request line closes with nothing rendered, as before PR-3) and its framing.
+async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Result<Head, Refusal> {
     // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
@@ -287,15 +300,36 @@ async fn read<S: AsyncRead + Unpin>(s: &mut S) -> Result<Request, Refusal> {
             .map_err(|_| Refusal::status(err::ERR_LIMIT_EXCEEDED, 413))?,
         _ => return Err(malformed()),
     };
-    if declared > MAX_BODY_BYTES {
-        return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
-    }
-    let mut body: Vec<u8> = buf
+    let prefix = buf
         .get(head_end.saturating_add(4)..)
         .unwrap_or_default()
         .to_vec();
+    Ok(Head {
+        method,
+        target,
+        headers,
+        declared,
+        prefix,
+    })
+}
+
+/// Reads `head`'s body, at most `cap` bytes (413 over it, before a byte of it is read).
+pub(crate) async fn read_body<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: &Head,
+    cap: usize,
+) -> Result<Vec<u8>, Refusal> {
+    let declared = head.declared;
+    if declared > cap {
+        return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    let mut body = head.prefix.clone();
+    // on the heap: a stack buffer this size would be carried in every route's future
+    let mut chunk = vec![0u8; 16 * 1024];
     while body.len() < declared {
-        let n = s.read(&mut chunk).await.map_err(|_| Refusal::Close)?;
+        let want = declared.saturating_sub(body.len()).min(chunk.len());
+        let buf = chunk.get_mut(..want).ok_or(Refusal::Close)?;
+        let n = s.read(buf).await.map_err(|_| Refusal::Close)?;
         if n == 0 {
             return Err(Refusal::Close);
         }
@@ -303,37 +337,54 @@ async fn read<S: AsyncRead + Unpin>(s: &mut S) -> Result<Request, Refusal> {
     }
     // a byte received after the declared body (a pipelined request)
     if body.len() != declared {
-        return Err(malformed());
+        return Err(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
     }
+    Ok(body)
+}
+
+/// `head` with its body, at most [`MAX_BODY_BYTES`].
+async fn small<S: AsyncRead + Unpin>(s: &mut S, head: Head) -> Result<Request, Refusal> {
+    let body = read_body(s, &head, MAX_BODY_BYTES).await?;
     Ok(Request {
-        method,
-        target,
-        headers,
+        method: head.method,
+        target: head.target,
         body,
     })
 }
 
-async fn route(
-    rq: Request,
+async fn route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) -> Answer {
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
-    if rq.method == "POST" && rq.target == SESSIONS_PATH {
-        return login(&rq, source, host, authority).await;
+    if head.method == "POST" && head.target == SESSIONS_PATH {
+        return match small(s, head).await {
+            Ok(rq) => login(&rq, source, host, authority).await,
+            Err(r) => Answer::Refused(r),
+        };
     }
     // SEAM-14 INV-AUZ-04: there is no cluster session verifier on this host, and a node token is no cluster credential
     if matches!(authority, Authority::Cluster) {
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
-    let session = match bearer(&rq.headers, host) {
+    let session = match bearer(&head.headers, host) {
         Ok(s) => s,
         // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again
         Err(code) if code == auz::AUZ_DEPENDENCY_UNAVAILABLE => {
             return Answer::Refused(Refusal::problem(code));
         }
         Err(code) => return Answer::Unauthenticated(code),
+    };
+    // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
+    if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
+        return package::route(s, head, &session, host).await;
+    }
+    let rq = match small(s, head).await {
+        Ok(rq) => rq,
+        Err(r) => return Answer::Refused(r),
     };
     match (rq.method.as_str(), rq.target.as_str()) {
         ("GET", ME_PATH) => me(&session, host),
