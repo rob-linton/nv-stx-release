@@ -74,7 +74,7 @@ fn upload_req<'a>(ctx: &'a RequestContext, k: &'a ObjectKey, commit: u8) -> Uplo
     }
 }
 
-fn create(md: &Mem, ctx: &RequestContext, k: &[u8]) -> Result<(), NvStxError> {
+pub(crate) fn create(md: &Mem, ctx: &RequestContext, k: &[u8]) -> Result<(), NvStxError> {
     let k = key(k);
     block_on(create_upload(md, &upload_req(ctx, &k, 0xC1)))
 }
@@ -89,13 +89,18 @@ fn create_alg(md: &Mem, ctx: &RequestContext, alg: u32) -> Result<(), NvStxError
     block_on(create_upload(md, &req))
 }
 
-fn abort(md: &Mem, ctx: &RequestContext, k: &[u8], commit: u8) -> Result<(), NvStxError> {
+pub(crate) fn abort(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    commit: u8,
+) -> Result<(), NvStxError> {
     let k = key(k);
     block_on(abort_upload(md, &upload_req(ctx, &k, commit)))
 }
 
 /// Commits part `part` from a 5-byte candidate of generation `g`, commit `c` (manifest `g + 0x60`).
-fn part(
+pub(crate) fn part(
     md: &Mem,
     ctx: &RequestContext,
     part: u16,

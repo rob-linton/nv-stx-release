@@ -27,14 +27,19 @@
 use aws_lc_rs::digest::SHA256;
 use nv_stx_encoded_store::store::{EncodedStore, ScannedSegment, StoreScope};
 use nv_stx_errors::{NvStxError, err};
-use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
-use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectVersionKey, RecordDirectoryKey, TxnOptions,
+use nv_stx_format::manifest::{
+    AuthTagPolicy, Entries, decode_manifest_page, verify_part, verify_root,
 };
+use nv_stx_metadata::authority::{
+    BucketRecordKey, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
+    MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey,
+    RecordDirectoryKey, TxnOptions,
+};
+use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
-    ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, PublicationMarker,
+    ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
+    PublicationMarker,
 };
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry,
@@ -43,7 +48,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use nv_stx_types::id::{
-    BucketId, CommitId, InternalGenerationId, ManifestId, RecordId, StagingLeaseId,
+    BucketId, CommitId, InternalGenerationId, ManifestId, RecordId, StagingLeaseId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 
@@ -353,15 +358,68 @@ pub async fn retire<M: MetadataAuthority>(
             None => return Ok(0),
         }
     };
+    let flipped = flip(md, scope, &records, now_ms, &mut mint, Recheck::Version(s)).await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: a superseded version's records are retiring"
+        );
+    }
+    Ok(flipped)
+}
+
+/// What the transaction that flips a batch rechecks first (SEAM-05 INV-IO-33), and what its marker names.
+#[derive(Clone, Copy)]
+enum Recheck<'a> {
+    /// The superseded version is still unreachable.
+    Version(&'a Superseded),
+    /// The upload is still `Aborted` (terminal: no Complete can reference its parts).
+    Upload(&'a AbortedUpload),
+}
+
+impl Recheck<'_> {
+    async fn holds<T: GuardedTxn>(self, txn: &mut T) -> Result<bool, NvStxError> {
+        match self {
+            Self::Version(s) => Ok(unreachable_root(txn, s).await?.is_some()),
+            Self::Upload(u) => aborted(txn, u).await,
+        }
+    }
+
+    fn marker(self, commit_id: CommitId) -> PublicationMarker {
+        match self {
+            Self::Version(s) => marker(s, commit_id),
+            Self::Upload(u) => PublicationMarker {
+                commit_id: commit_id.as_bytes().to_vec(),
+                outcome: MarkerOutcome::Committed as i32,
+                bucket_id: u.bucket.as_bytes().to_vec(),
+                key: u.key.as_bytes().to_vec(),
+                generation: u.generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            },
+        }
+    }
+}
+
+/// Flips every `Protected` row of `records` to `Retiring` at `now_ms`, in batches of [`ROWS_PER_TXN`], each its own
+/// transaction that runs `check` first and commits under a fresh `CommitId` from `mint`. Stops when `check` fails.
+async fn flip<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    records: &[RecordId],
+    now_ms: u64,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+    check: Recheck<'_>,
+) -> Result<usize, NvStxError> {
     let mut flipped = 0usize;
     for batch in records.chunks(ROWS_PER_TXN) {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
         // SEAM-05 INV-IO-33: reachability is rechecked in the transaction that retires, never only at planning
-        match unreachable_root(&mut txn, s).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
+        match check.holds(&mut txn).await {
+            Ok(true) => {}
+            Ok(false) => {
                 let _ = txn.rollback().await;
                 return Ok(flipped);
             }
@@ -406,14 +464,209 @@ pub async fn retire<M: MetadataAuthority>(
                 return Err(e);
             }
         };
-        txn.commit(Some(marker(s, id))).await?;
+        txn.commit(Some(check.marker(id))).await?;
         flipped += n;
     }
+    Ok(flipped)
+}
+
+/// The version just before `version_seq` at `bucket`/`key`, from the version-order index (one read, rolled back).
+/// An overwrite whose commit answer was lost and then reconciled as committed never read the head it replaced; this is
+/// that head, for [`retire`] (whose recheck keeps a version still reachable). `None` for the first version or a row
+/// that is gone.
+///
+/// # Errors
+/// Store errors; a malformed generation is `ERR_INTERNAL`.
+pub async fn previous_version<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    version_seq: u64,
+) -> Result<Option<InternalGenerationId>, NvStxError> {
+    let Some(previous) = version_seq.checked_sub(1).filter(|s| *s > 0) else {
+        return Ok(None);
+    };
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let row = txn
+        .get::<ObjectVersionOrder>(&ObjectVersionOrderKey {
+            bucket,
+            key: key.clone(),
+            version_seq: previous,
+        })
+        .await;
+    let _ = txn.rollback().await;
+    let Some(row) = row? else {
+        return Ok(None);
+    };
+    let g: [u8; 16] = row
+        .record
+        .generation
+        .as_slice()
+        .try_into()
+        .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(Some(
+        InternalGenerationId::from_bytes(g).map_err(|_| refuse(err::ERR_INTERNAL))?,
+    ))
+}
+
+/// The manifest root of the version at `bucket`/`key`/`generation` (one read, rolled back). A key DELETE reads it
+/// before its transaction, so a DELETE whose answer is lost and then reconciled as committed still hands the removed
+/// version's root to [`retire`]. A generation's version row never changes, so the root read here is the one the
+/// DELETE removes. `None` when there is no such version.
+///
+/// # Errors
+/// Store errors.
+pub async fn version_root<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: InternalGenerationId,
+) -> Result<Option<ManifestRootRef>, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let version = txn
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket,
+            key: key.clone(),
+            generation,
+        })
+        .await;
+    let _ = txn.rollback().await;
+    Ok(version?.and_then(|v| v.record.manifest_root))
+}
+
+/// An aborted multipart upload whose committed parts CP-017 retires (WP-D0-13 task 6, the abort handoff).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbortedUpload {
+    /// The upload's bucket.
+    pub bucket: BucketId,
+    /// The upload's object key.
+    pub key: ObjectKey,
+    /// The upload.
+    pub upload: UploadId,
+    /// The Abort's own generation (`UploadTarget.generation`); the retirement's markers name it.
+    pub generation: InternalGenerationId,
+}
+
+/// The highest S3 part number (SEAM-02 `PartNumber`).
+const MAX_PART: u16 = 10_000;
+/// Part numbers read per transaction when an aborted upload's parts are found.
+pub const PARTS_PER_TXN: u16 = 500;
+
+/// The upload of `u` is `Aborted` under its key (terminal: no Complete can reference its parts).
+async fn aborted<T: GuardedTxn>(txn: &mut T, u: &AbortedUpload) -> Result<bool, NvStxError> {
+    let upload = txn
+        .get::<MultipartUpload>(&MultipartUploadKey {
+            bucket: u.bucket,
+            upload: u.upload,
+        })
+        .await?;
+    Ok(upload.is_some_and(|r| {
+        r.record.key == u.key.as_bytes() && r.record.state == UploadState::Aborted as i32
+    }))
+}
+
+/// The records of one committed part: its staged manifest's page 0, decoded and checked as Complete checks it (a root
+/// leaf page of this manifest and this namespace; SEAM-04 INV-PF-33). A page that is not is `ERR_INTERNAL`.
+async fn part_records<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    part: &MultipartPart,
+) -> Result<Vec<RecordId>, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    let id: [u8; 16] = part
+        .staged_manifest_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| bad())?;
+    let manifest = ManifestId::from_bytes(id).map_err(|_| bad())?;
+    let Some(page) = txn
+        .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let decoded =
+        decode_manifest_page(page.record.as_bytes(), AuthTagPolicy::Absent).map_err(|_| bad())?;
+    let own = (
+        scope.tenant_id().map(|t| *t.as_bytes()),
+        scope.namespace_id().map(|n| *n.as_bytes()),
+    );
+    if !decoded.root
+        || decoded.assembly
+        || decoded.manifest_id != id
+        || own != (Some(decoded.tenant_id), Some(decoded.namespace_id))
+    {
+        return Err(bad());
+    }
+    let Entries::Leaf(leaves) = &decoded.entries else {
+        return Err(bad());
+    };
+    leaves
+        .iter()
+        .map(|l| RecordId::from_bytes(l.record_id).map_err(|_| bad()))
+        .collect()
+}
+
+/// Marks the records of every committed part of the aborted upload `u` `Retiring` at `now_ms` (the abort handoff;
+/// SEAM-05 INV-IO-23: cleanup through CP-017's rechecked path, never a hook). The parts are found by reading part
+/// numbers 1..=10,000 under the upload ([`PARTS_PER_TXN`] per read transaction), each read and each flip batch only
+/// while the upload is still `Aborted`. Returns the rows flipped; an upload that is not `Aborted` retires nothing.
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged part manifest page (`ERR_INTERNAL`).
+pub async fn retire_aborted_upload<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    u: &AbortedUpload,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<usize, NvStxError> {
+    let mut records = Vec::new();
+    let mut first = 1u16;
+    while first <= MAX_PART {
+        let last = first.saturating_add(PARTS_PER_TXN - 1).min(MAX_PART);
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if !aborted(&mut txn, u).await? {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            for part in first..=last {
+                let key = MultipartPartKey {
+                    bucket: u.bucket,
+                    upload: u.upload,
+                    part,
+                };
+                if let Some(p) = txn.get::<MultipartPart>(&key).await? {
+                    out.extend(part_records(&mut txn, scope, &p.record).await?);
+                }
+            }
+            Ok::<_, NvStxError>(Some(out))
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Some(r) => records.extend(r),
+            None => return Ok(0),
+        }
+        first = last.saturating_add(1);
+    }
+    records.sort_unstable();
+    records.dedup();
+    let flipped = flip(md, scope, &records, now_ms, &mut mint, Recheck::Upload(u)).await?;
     if flipped > 0 {
         tracing::info!(
             rows = flipped,
             origin = ORIGIN,
-            "io.reclaim: a superseded version's records are retiring"
+            "io.reclaim: an aborted upload's part records are retiring"
         );
     }
     Ok(flipped)

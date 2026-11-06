@@ -26,10 +26,12 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
 use nv_stx_object_io::pipeline::reclaim::{
-    LiveLeases, OrphanClock, Orphans, Superseded, apply_sweep, plan_sweep, retire,
+    AbortedUpload, LiveLeases, OrphanClock, Orphans, Superseded, apply_sweep, plan_sweep,
+    previous_version, retire, retire_aborted_upload,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{CommitId, CommitKind};
+use nv_stx_types::id::{BucketId, CommitId, CommitKind};
+use nv_stx_types::name::ObjectKey;
 
 use super::entropy::OsEntropy;
 
@@ -46,7 +48,22 @@ const STEP_DEADLINE: Duration = Duration::from_secs(30);
 
 struct Handoff {
     ctx: RequestContext,
-    superseded: Superseded,
+    work: Work,
+}
+
+/// What a handoff asks CP-017 to retire.
+enum Work {
+    /// A version the request took out of the head, read in its commit (or, for a DELETE, before it).
+    Version(Superseded),
+    /// The version before `version_seq` at the key: an overwrite whose commit answer was lost was reconciled as
+    /// committed, so the head it replaced was never read back (the version-order index finds it).
+    Previous {
+        bucket: BucketId,
+        key: ObjectKey,
+        version_seq: u64,
+    },
+    /// An aborted upload's committed parts.
+    Upload(AbortedUpload),
 }
 
 /// A namespace's (tenant, namespace) bytes.
@@ -161,6 +178,36 @@ impl Reclaimer {
     /// Hands `s`, which the request of `ctx` (holding `capability`) just took out of the head, to CP-017. Called after
     /// the commit; it never fails the request.
     pub(crate) fn superseded(&self, ctx: &RequestContext, capability: [u8; 16], s: Superseded) {
+        self.hand(ctx, capability, Work::Version(s));
+    }
+
+    /// An overwrite at `bucket`/`key` whose lost commit answer was reconciled as committed at `version_seq`: CP-017
+    /// retires the version before it (found through the version-order index when the handoff is due).
+    pub(crate) fn reconciled_overwrite(
+        &self,
+        ctx: &RequestContext,
+        capability: [u8; 16],
+        bucket: BucketId,
+        key: ObjectKey,
+        version_seq: u64,
+    ) {
+        self.hand(
+            ctx,
+            capability,
+            Work::Previous {
+                bucket,
+                key,
+                version_seq,
+            },
+        );
+    }
+
+    /// An upload the request of `ctx` just aborted: CP-017 retires its committed parts' records.
+    pub(crate) fn aborted(&self, ctx: &RequestContext, capability: [u8; 16], u: AbortedUpload) {
+        self.hand(ctx, capability, Work::Upload(u));
+    }
+
+    fn hand(&self, ctx: &RequestContext, capability: [u8; 16], work: Work) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
@@ -169,7 +216,7 @@ impl Reclaimer {
             now_ms(),
             Handoff {
                 ctx: ctx.clone(),
-                superseded: s,
+                work,
             },
         ) {
             tracing::warn!(
@@ -199,7 +246,29 @@ impl Reclaimer {
         let deadline = || Deadline::after(Instant::now(), STEP_DEADLINE);
         for h in due {
             let scope = MetadataScope::for_maintenance(&h.ctx, deadline());
-            match retire(md, &scope, &h.superseded, now, mint).await {
+            let done = match &h.work {
+                Work::Version(s) => retire(md, &scope, s, now, mint).await,
+                Work::Previous {
+                    bucket,
+                    key,
+                    version_seq,
+                } => match previous_version(md, &scope, *bucket, key, *version_seq).await {
+                    // the recheck in `retire` keeps it if it is still (or again) reachable
+                    Ok(Some(generation)) => {
+                        let s = Superseded {
+                            bucket: *bucket,
+                            key: key.clone(),
+                            generation,
+                            root: None,
+                        };
+                        retire(md, &scope, &s, now, mint).await
+                    }
+                    Ok(None) => Ok(0),
+                    Err(e) => Err(e),
+                },
+                Work::Upload(u) => retire_aborted_upload(md, &scope, u, now, mint).await,
+            };
+            match done {
                 Ok(n) => run.retired_rows += n,
                 Err(e) => {
                     tracing::warn!(code = %e.code(), "exec: a superseded version was not retired")

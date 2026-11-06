@@ -183,6 +183,17 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                 // commit_ts is not read back (unused by the answer); a version removed since keeps the marker's word
                 Resolution::Committed { version } => {
                     let (version_commit, version_seq) = version.unwrap_or((commit_id, 0));
+                    // WP-D0-13 task 6: the lost answer named no superseded version; CP-017 finds the one before this
+                    // stream's own version through the version-order index (its recheck keeps a reachable one)
+                    if let (Some((reclaimer, cap)), true) = (self.1, version_commit == commit_id) {
+                        reclaimer.reconciled_overwrite(
+                            ctx,
+                            cap,
+                            put.bucket,
+                            put.key.clone(),
+                            version_seq,
+                        );
+                    }
                     Reconciled::Committed {
                         version_commit,
                         generation: put.generation,
