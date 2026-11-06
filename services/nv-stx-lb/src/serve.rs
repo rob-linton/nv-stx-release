@@ -412,6 +412,16 @@ where
     }
 }
 
+/// Turns Nagle off on an admitted client connection. Without it the last segment of each response waited for the
+/// client's delayed ACK: 40 ms between a GET's end and the next request on a kept-alive connection (b1, 7 November
+/// 2026, one binary A/B: the gap's p50 40.6 ms -> 0.3 ms; c1 hot 64 MiB GET 369 -> 406 MiB/s). A socket that refuses
+/// the option still works, only slower.
+pub(crate) fn nodelay(tcp: &tokio::net::TcpStream) {
+    if let Err(e) = tcp.set_nodelay(true) {
+        tracing::debug!(error = %e, "lb.s3: TCP_NODELAY not set on an accepted connection");
+    }
+}
+
 /// Closes a refused connection with a TCP reset (SEAM-07 §3.3 "Refuse accept (TCP RST)"): nothing is rendered.
 pub(crate) fn refuse(tcp: tokio::net::TcpStream) {
     // SEAM-12 INV-NET-18: interim lb-local gate: a pre-authentication refusal renders nothing; SO_LINGER 0 resets
@@ -456,6 +466,7 @@ pub(crate) async fn run(
                         )]
                         let front = front.clone();
                         tasks.spawn(async move {
+                            nodelay(&tcp);
                             let entropy = respond::Entropy::new();
                             match front {
                                 #[cfg(feature = "provider-cp-021")]
