@@ -1278,8 +1278,14 @@ def stages(self):
 t1_bed_run.Run.preflight = pf
 t1_bed_run.Run.stages = stages
 t1_bed_run.precheck = lambda mode, c: []
+body0, oracle0 = t1_bed_run.sessions_body, t1_bed_run.Run.oracle
+t1_bed_run.sessions_body = lambda r, s: None if MODE['m'] == 'oracle-interrupted' else body0(r, s)
+def oracle(self):
+    if MODE['m'] == 'oracle-interrupted': raise KeyboardInterrupt('operator')  # Ctrl-C during closing's warp
+    return oracle0(self)
+t1_bed_run.Run.oracle = oracle
 out = {{}}
-for m, cap in (('plan-nodata', 1), ('exception', 600), ('preflight-refused', 600)):
+for m, cap in (('plan-nodata', 1), ('exception', 600), ('preflight-refused', 600), ('oracle-interrupted', 600)):
     MODE['m'] = m; rd = os.path.join(D, m)
     cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(rd, 'ob'),
            'run_dir': rd, 'remote_dir': os.path.join(rd, 'rem'), 'bindir': rd, 'profile': 'rehearsal',
@@ -1295,7 +1301,12 @@ for m, cap in (('plan-nodata', 1), ('exception', 600), ('preflight-refused', 600
 print(json.dumps(out))
 "##
     ));
-    for m in ["plan-nodata", "exception", "preflight-refused"] {
+    for m in [
+        "plan-nodata",
+        "exception",
+        "preflight-refused",
+        "oracle-interrupted",
+    ] {
         let c = &r[m];
         assert_eq!(c["rc"], 3, "{m}: NO DATA: {r}");
         let steps: Vec<(String, String)> = c["steps"]
@@ -1310,7 +1321,13 @@ print(json.dumps(out))
             })
             .collect();
         let has = |step: &str, dec: &str| steps.iter().any(|(s, d)| s == step && d == dec);
-        assert!(has("exit", "NoData"), "{m}: the exit names why: {r}");
+        // an interrupted oracle is recorded as its own NoData step (the exit was not yet known to be NoData)
+        let why = if m == "oracle-interrupted" {
+            "oracle"
+        } else {
+            "exit"
+        };
+        assert!(has(why, "NoData"), "{m}: the exit names why: {r}");
         assert!(
             steps.iter().any(|(s, _)| s == "closing"),
             "{m}: closing ran: {r}"
@@ -1353,6 +1370,16 @@ print(json.dumps(out))
             .iter()
             .any(|e| e[0] == "plan" && e[1] == "NoData"),
         "a 1-minute cap cannot hold the plan: {r}"
+    );
+    let oi: Vec<&str> = r["oracle-interrupted"]["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        oi.contains(&"minio stop"),
+        "an interrupted oracle stops every arm (review H1 of this PR): {r}"
     );
     let ex = &r["exception"];
     let note = ex["steps"]
