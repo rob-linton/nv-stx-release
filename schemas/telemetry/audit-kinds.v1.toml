@@ -189,3 +189,15 @@ requirement    = "A1"
 details_schema = "auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (security audit; one namespace's administrator cannot inspect another's records); MVP §16 L1107 (security observations of unsure tenant attribution stay system-only); MVP §6 L448 (credential, endpoint binding and namespace service identity agree)"
+
+# Core enable (WP-D0-11 (S1.11) (d), XO rulings Q1-Q3 of 7 November 2026): the J1 record of the first enable, which
+# activates the node (SEAM-13 §3.5), written in the same journal batch as the first identity floors, before READY=1.
+# `action` 1 = `core.enable` (SEAM-19); the actor is System `nv-stxctl core enable`, claim class RuntimeObserved.
+[[kind]]
+code           = 0x000A0001
+name           = "dep.core.enabled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.5 (core enable); SEAM-13 §3.5 (first enable activates the node)"
