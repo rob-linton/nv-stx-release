@@ -1,0 +1,50 @@
+# x-nv-stx-seam: SEAM-25
+# x-nv-stx-seam-version: 1.0
+#
+# SEAM-25 §3.7 request classes v1: the requests.* meter each SEAM-07 S3OperationId code (§3.9) counts under.
+# Every SEAM-07 operation has exactly one class (CT-BIL-05, run in nv-stx-lb, which sees both crates). Append-only.
+# Codes 8, 9 and 13 (the WP-D0-17 bucket-policy operations) are requests.other like the other bucket-configuration
+# operations; SEAM-25 §3.7's table lists the earlier 37 and gains them in the daily docs PR.
+# Mirrored by nv_stx_billing::request_class::REQUEST_CLASSES_V1.
+
+[classes]
+1 = "requests.list"
+2 = "requests.other"
+3 = "requests.other"
+4 = "requests.other"
+5 = "requests.other"
+6 = "requests.other"
+7 = "requests.other"
+8 = "requests.other"
+9 = "requests.other"
+10 = "requests.list"
+11 = "requests.list"
+12 = "requests.list"
+13 = "requests.other"
+20 = "requests.write"
+21 = "requests.read"
+22 = "requests.read"
+23 = "requests.delete"
+24 = "requests.delete"
+25 = "requests.write"
+26 = "requests.read"
+27 = "requests.write"
+28 = "requests.write"
+30 = "requests.write"
+31 = "requests.write"
+32 = "requests.write"
+33 = "requests.write"
+34 = "requests.delete"
+35 = "requests.list"
+36 = "requests.list"
+40 = "requests.other"
+41 = "requests.other"
+42 = "requests.write"
+43 = "requests.read"
+44 = "requests.write"
+45 = "requests.read"
+50 = "requests.other"
+51 = "requests.other"
+52 = "requests.other"
+53 = "requests.other"
+54 = "requests.other"

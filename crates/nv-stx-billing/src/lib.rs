@@ -22,6 +22,7 @@ pub mod meter;
 pub mod money;
 pub mod quantity;
 pub mod rating_id;
+pub mod request_class;
 
 pub use meter::{MeterId, MeterOrdinal};
 pub use money::{BilError, Currency, Money, RoundingMode, UnitPrice};
