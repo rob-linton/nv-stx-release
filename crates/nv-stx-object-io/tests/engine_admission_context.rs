@@ -226,7 +226,8 @@ fn deny_a_store_scope_not_bound_to_the_context() {
         pf::PF_OWNERSHIP_MISMATCH
     );
     assert_eq!(
-        code(store_scope(1, 2, StoreOps::from_bits(0b101), Some(1)), w),
+        // bit 8 is reserved (bit 4 is RECLAIM since SEAM-04 0.14)
+        code(store_scope(1, 2, StoreOps::from_bits(0b1001), Some(1)), w),
         pf::PF_OWNERSHIP_MISMATCH
     );
     assert_eq!(code(store_scope(1, 2, w, None), w), err::ERR_INTERNAL);

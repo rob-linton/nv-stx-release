@@ -8,8 +8,12 @@
 //! - `AlignedBufMut` is `&mut [u8]`.
 //! - `Representation` uses SEAM-02 `ReprTag`.
 //!
+//! 0.14: stream lanes ([`WriteBatch::stream`]) and [`EncodedStore::release_stream`], which reclaims exactly the named
+//! segments of a stream whose publication never began (§3.7, §3.18 "Abandoned stream segments").
+//!
 //! Deferred by §3.21a and never stood in for:
-//! - `descriptor`, `verify`, `relocate`, `reclaim`, `seal_lanes`, `recover`, `inspect`, `capacity`, and their ops;
+//! - `descriptor`, `verify`, `relocate`, the general `reclaim`, `seal_lanes`, `recover`, `inspect`, `capacity`, and
+//!   their ops;
 //! - the rest of `PoolLifecycle` (its `open` subset is in `pool`, since 0.13) and `ProtectionProvider`;
 //! - the receipt's encoding;
 //! - the OD-PF-05 worker pool (v1's futures run their blocking I/O on the polling thread);
@@ -33,15 +37,18 @@ use crate::receipt::DurabilityReceipt;
 /// §3.21a `PfError`: SEAM-20 `NvStxError` carrying a registered `PF_*` code.
 pub type PfError = NvStxError;
 
-/// §3.21 `StoreOps`, the §3.21a subset: `WRITE` and `READ`. Any other bit is reserved and refused.
+/// §3.21 `StoreOps`, the §3.21a subset: `WRITE`, `READ` and (0.14) `RECLAIM`, for a stream's own segments only
+/// ([`EncodedStore::release_stream`]). Any other bit is reserved and refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreOps(u8);
 
 impl StoreOps {
     pub const WRITE: Self = Self(1);
     pub const READ: Self = Self(2);
+    /// (0.14) Unlink exactly the named segments of an abandoned stream (§3.18 "Abandoned stream segments").
+    pub const RECLAIM: Self = Self(4);
     /// The bits the subset defines.
-    const KNOWN: u8 = 0b11;
+    const KNOWN: u8 = 0b111;
 
     /// Ops from raw bits, unchecked; [`StoreOps::check`] refuses a reserved bit.
     pub const fn from_bits(bits: u8) -> Self {
@@ -141,6 +148,28 @@ pub struct WriteBatch<'a> {
     pub lane: LaneClass,
     pub media: MediaClass,
     pub records: &'a [RecordWrite<'a>],
+    /// (0.14, §3.7 "Stream lanes") `Some` puts the batch on a lane of its own for this stream (the writer's staging
+    /// lease), so the stream's segments hold only its records and [`EncodedStore::release_stream`] can reclaim them
+    /// whole. Every record must carry this lease. `None` is the shared lane.
+    pub stream: Option<StagingLeaseId>,
+}
+
+/// (0.14) One segment a stream wrote, named exactly as its receipts' locators name it: the kernel's RECLAIM scope
+/// names exact generations (INV-PF-21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentRef {
+    pub segment_id: [u8; 16],
+    pub segment_generation: u64,
+}
+
+impl SegmentRef {
+    /// The segment `receipt` names.
+    pub fn of(receipt: &DurabilityReceipt) -> Self {
+        Self {
+            segment_id: receipt.locator.segment_id,
+            segment_generation: receipt.locator.segment_generation,
+        }
+    }
 }
 
 /// §3.21a `StoredRange`: a range of the stored payload.
@@ -317,4 +346,28 @@ pub trait EncodedStore: Send + Sync + 'static {
         req: ReadRequest,
         buf: &'b mut [u8],
     ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send;
+
+    /// (0.14) Ends `stream`'s lanes (written with [`WriteBatch::stream`]). An empty `reclaim` keeps every segment
+    /// (needs WRITE). A non-empty one unlinks exactly those segments (needs RECLAIM): each must be a segment this store
+    /// opened for `stream` in the scope's allocation, and its on-disk generation must equal the named one, or the call
+    /// refuses `PF_OWNERSHIP_MISMATCH` before any unlink (INV-PF-21). The caller names only segments nothing in
+    /// metadata references: a stream whose publication never began.
+    ///
+    /// The default is for stores without stream lanes: they hold no stream segment, so they keep everything and
+    /// reclaim nothing.
+    fn release_stream(
+        &self,
+        scope: &StoreScope,
+        stream: StagingLeaseId,
+        reclaim: &[SegmentRef],
+    ) -> impl Future<Output = Result<(), PfError>> + Send {
+        let _ = (scope, stream);
+        let refused = !reclaim.is_empty();
+        async move {
+            if refused {
+                return Err(NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build());
+            }
+            Ok(())
+        }
+    }
 }

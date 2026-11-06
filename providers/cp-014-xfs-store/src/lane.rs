@@ -46,7 +46,9 @@ use nv_stx_format::record::{
 use nv_stx_format::segment::{
     SegmentHeaderV1, decode_segment_header, encode_segment_header, first_record_offset,
 };
-use rustix::fs::{Mode, OFlags, ResolveFlags, fdatasync, fsync, mkdirat, openat2};
+use rustix::fs::{
+    AtFlags, Mode, OFlags, ResolveFlags, fdatasync, fsync, mkdirat, openat2, unlinkat,
+};
 use rustix::io::{Errno, pread, pwritev};
 
 /// The segment header block (§3.7).
@@ -508,6 +510,38 @@ impl ReadScratch {
     pub fn header(&self) -> Option<&RecordHeaderV1> {
         self.prefix.as_ref().map(|d| &d.header)
     }
+}
+
+/// (SEAM-04 0.14, §3.18 "Abandoned stream segments") Unlinks one segment named by a RECLAIM scope: opens it beneath
+/// the pool root, checks its header against `owner` and `generation`, unlinks it and makes the removal durable
+/// (`fsync` of its directory).
+///
+/// # Errors
+/// `PF_OWNERSHIP_MISMATCH` for a missing segment, an owner disagreement or another generation (nothing is unlinked);
+/// `PF_IO`; `PF_FLUSH_FAILED` if the directory sync fails after the unlink.
+pub fn reclaim_segment(
+    pool_root: BorrowedFd<'_>,
+    segment_id: &[u8; 16],
+    owner: &SegmentOwner,
+    generation: u64,
+) -> Result<(), NvStxError> {
+    let r = SegmentReader::open(pool_root, segment_id, owner)?;
+    // SEAM-04 INV-PF-21: the generation the scope names is rechecked on disk before the unlink
+    if r.header().segment_generation != generation {
+        return Err(mismatch(
+            "segment generation differs from the reclaim scope's",
+        ));
+    }
+    drop(r);
+    let [ss, ..] = *segment_id;
+    let dir = open_dir(
+        pool_root,
+        &format!("{}/s/{ss:02x}", allocation_dir(&owner.allocation_id)),
+    )?;
+    let name = format!("{}.seg", hex(segment_id));
+    unlinkat(&dir, name.as_str(), AtFlags::empty()).map_err(|e| err(pf::PF_IO, e))?;
+    fsync(&dir).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
+    Ok(())
 }
 
 /// An open segment, verified against its expected owner (§3.17 step 2).

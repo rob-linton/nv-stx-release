@@ -31,20 +31,20 @@ use std::sync::{Arc, Mutex};
 
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, PfError, ReadRequest, Representation, StoreOps, StoreScope,
-    StoredRange, WriteBatch,
+    EncodedRecord, EncodedStore, PfError, ReadRequest, Representation, SegmentRef, StoreOps,
+    StoreScope, StoredRange, WriteBatch,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
 use nv_stx_format::record::{RecordHeaderV1, ReprField, ReprRegistry, TLV_PROFILE_CONTEXT, Tlv};
 use nv_stx_format::segment::{LaneClass, SegmentHeaderV1};
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::NodeId;
+use nv_stx_types::id::{NodeId, StagingLeaseId};
 use nv_stx_types::repr;
 
 use crate::lane::{
     Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader,
-    read_allocation_descriptor,
+    read_allocation_descriptor, reclaim_segment,
 };
 
 /// Fresh segment IDs from the kernel's OS CSPRNG (INV-PF-34). Never content-derived.
@@ -95,6 +95,17 @@ struct LaneKey {
     security_domain: [u8; 16],
     lane_class: u16,
     profile: Vec<u8>,
+    /// (0.14) `Some` for a stream lane: the stream's own segments (§3.7 "Stream lanes").
+    stream: Option<[u8; 16]>,
+}
+
+/// (0.14) A segment this store opened for a stream: the only segments `release_stream` may reclaim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StreamSegment {
+    allocation: [u8; 16],
+    security_domain: [u8; 16],
+    segment_id: [u8; 16],
+    generation: u64,
 }
 
 /// CP-014's node-local `EncodedStore` (§3.21a) over one verified pool root.
@@ -105,6 +116,8 @@ pub struct XfsStore {
     reg: Arc<dyn ReprRegistry + Send + Sync>,
     next_generation: AtomicU64,
     lanes: Mutex<HashMap<LaneKey, Arc<Mutex<Lane>>>>,
+    /// (0.14) Per stream (its staging lease), every segment opened for it, until `release_stream`.
+    streams: Mutex<HashMap<[u8; 16], Vec<StreamSegment>>>,
 }
 
 fn mismatch() -> NvStxError {
@@ -139,6 +152,7 @@ impl XfsStore {
             reg,
             next_generation,
             lanes: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
         }
     }
 
@@ -256,13 +270,20 @@ impl XfsStore {
         let writer_epoch = scope.writer_epoch.ok_or_else(mismatch)?;
         let reserved_to = self.check_allocation(scope)?;
         // group record indices by lane, in first-seen order; every record is checked before any I/O
+        let stream = batch.stream.map(|s| *s.as_bytes());
         let mut groups: Vec<(LaneKey, Vec<usize>)> = Vec::new();
         for (i, r) in batch.records.iter().enumerate() {
+            // SEAM-04 INV-PF-51: a stream lane holds only its own stream's records, so reclaiming its segments touches
+            // no other writer's
+            if stream.is_some_and(|s| s != *r.staging_lease.as_bytes()) {
+                return Err(mismatch());
+            }
             let key = LaneKey {
                 allocation: *scope.allocation.as_bytes(),
                 security_domain: *r.security_domain.as_bytes(),
                 lane_class: batch.lane.code(),
                 profile: profile_of(r.tlvs)?.value.clone(),
+                stream,
             };
             match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, v)) => v.push(i),
@@ -279,14 +300,29 @@ impl XfsStore {
                 .ok_or_else(mismatch)?;
             let profile = profile_of(first.tlvs)?;
             let make = || {
-                self.new_lane(
+                let lane = self.new_lane(
                     &owner,
                     batch.lane,
                     batch.media,
                     writer_epoch,
                     profile,
                     reserved_to,
-                )
+                )?;
+                if let Some(s) = key.stream {
+                    let h = lane.header();
+                    self.streams
+                        .lock()
+                        .map_err(|_| poisoned_lock())?
+                        .entry(s)
+                        .or_default()
+                        .push(StreamSegment {
+                            allocation: h.allocation_id,
+                            security_domain: h.security_domain_id,
+                            segment_id: h.segment_id,
+                            generation: h.segment_generation,
+                        });
+                }
+                Ok(lane)
             };
             let mut writes: Vec<RecordWrite<'_>> = Vec::with_capacity(idx.len());
             for &i in idx {
@@ -489,7 +525,87 @@ fn header_for(
     })
 }
 
+impl XfsStore {
+    /// (0.14) The §3.18 "Abandoned stream segments" release, synchronously (the future of
+    /// [`EncodedStore::release_stream`] runs this).
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` before any unlink for a scope without the op (WRITE to keep, RECLAIM to reclaim), an
+    /// allocation that does not match its `ALLOC.desc`, or a named segment this store did not open for `stream` in the
+    /// scope's allocation; then each unlink's own errors ([`crate::lane::reclaim_segment`]).
+    pub fn release_blocking(
+        &self,
+        scope: &StoreScope,
+        stream: StagingLeaseId,
+        reclaim: &[SegmentRef],
+    ) -> Result<(), PfError> {
+        // SEAM-04 INV-PF-21: a destructive call needs the kernel's RECLAIM scope; keeping needs only WRITE
+        let needed = if reclaim.is_empty() {
+            StoreOps::WRITE
+        } else {
+            StoreOps::RECLAIM
+        };
+        scope.ops.check(needed)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let s = *stream.as_bytes();
+        // never held with the lane map: `write_blocking` takes `streams` inside the map's lock
+        let opened: Vec<StreamSegment> = self
+            .streams
+            .lock()
+            .map_err(|_| poisoned_lock())?
+            .get(&s)
+            .map(|v| {
+                v.iter()
+                    .filter(|x| x.allocation == alloc)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        // SEAM-04 INV-PF-21: every named segment is one this store opened for this stream, at that exact generation;
+        // all are checked before the first unlink
+        let mut targets: Vec<StreamSegment> = Vec::with_capacity(reclaim.len());
+        for r in reclaim {
+            let t = opened
+                .iter()
+                .find(|x| x.segment_id == r.segment_id && x.generation == r.segment_generation)
+                .ok_or_else(mismatch)?;
+            if !targets.contains(t) {
+                targets.push(*t);
+            }
+        }
+        // the stream's lanes end here, kept or not: nothing appends to a stream after its release
+        self.lanes
+            .lock()
+            .map_err(|_| poisoned_lock())?
+            .retain(|k, _| !(k.allocation == alloc && k.stream == Some(s)));
+        {
+            let mut streams = self.streams.lock().map_err(|_| poisoned_lock())?;
+            if let Some(v) = streams.get_mut(&s) {
+                v.retain(|x| x.allocation != alloc);
+                if v.is_empty() {
+                    streams.remove(&s);
+                }
+            }
+        }
+        for t in targets {
+            let owner = self.owner(scope, t.security_domain);
+            reclaim_segment(self.root.as_fd(), &t.segment_id, &owner, t.generation)?;
+        }
+        Ok(())
+    }
+}
+
 impl EncodedStore for XfsStore {
+    async fn release_stream(
+        &self,
+        scope: &StoreScope,
+        stream: StagingLeaseId,
+        reclaim: &[SegmentRef],
+    ) -> Result<(), PfError> {
+        self.release_blocking(scope, stream, reclaim)
+    }
+
     async fn write_records(
         &self,
         scope: &StoreScope,

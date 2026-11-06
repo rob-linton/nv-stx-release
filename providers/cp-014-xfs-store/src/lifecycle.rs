@@ -355,6 +355,15 @@ impl EncodedStore for OpenPool {
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
         self.store.read_record(scope, req, buf).await
     }
+
+    async fn release_stream(
+        &self,
+        scope: &StoreScope,
+        stream: nv_stx_types::id::StagingLeaseId,
+        reclaim: &[nv_stx_encoded_store::store::SegmentRef],
+    ) -> Result<(), PfError> {
+        self.store.release_stream(scope, stream, reclaim).await
+    }
 }
 
 /// Why a configured pool row is not opened (§8a). `as_str` is the name in the refusal log line.

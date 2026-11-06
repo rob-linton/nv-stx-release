@@ -32,7 +32,7 @@ use std::task::{Context, Poll, Waker};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, ReadRequest, StoreOps, StoreScope, WriteBatch,
+    EncodedRecord, EncodedStore, ReadRequest, SegmentRef, StoreOps, StoreScope, WriteBatch,
 };
 use nv_stx_errors::{Effect, ErrorKind, NvStxError, ReconcileRef, io};
 use nv_stx_format::desc::{FlushProfile, Qualification};
@@ -1141,6 +1141,96 @@ fn preserve_a_cancel_before_the_permit_abandons() {
     nothing_published(&put, &publisher);
 }
 
+/// SEAM-04 0.14 stream lanes: a 100-byte PUT at 4-byte records and the full page width is 25 records, so chunked.
+fn open_chunked<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
+    let g = reserve_write(fx, A, 1);
+    let mut env = put_with(
+        A,
+        &lb_put_claim(A),
+        v("token-put-stage-a"),
+        GEN,
+        Some(100),
+        g,
+    );
+    set_attempt(&mut env, 1);
+    let a = admitted(fx.admit(&env, fx.at(1)));
+    PutExec::accept(
+        &fx.s,
+        a,
+        store,
+        store_scope(),
+        lb_peer(),
+        Timeouts::default(),
+        &EngineLimits {
+            record_size: 4,
+            max_inline_records: EngineLimits::DEFAULT.max_inline_records,
+        },
+        Seq(0xC1),
+        fx.at(1),
+    )
+    .unwrap()
+}
+
+/// DENY (SEAM-04 0.14 §3.18 "Abandoned stream segments"; SEAM-05 INV-IO-23): a chunked PUT cancelled mid-body, before
+/// any publication, names for reclaim exactly the segment its receipts name, on its own stream (every record the
+/// store saw carries that stream's lease).
+#[test]
+fn deny_a_cancelled_chunked_put_names_its_stream_segments_for_reclaim() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open_chunked(&mut fx, &store);
+    let w = px::WindowPosted {
+        seq: 0,
+        logical_offset: 0,
+        len: 80,
+        ..px::WindowPosted::default()
+    };
+    block_on(put.window(&fx.s, &w, &[7u8; 80], fx.at(2))).unwrap();
+    let c = px::Cancel {
+        reason: CANCEL_CLIENT_ABORT,
+        ..px::Cancel::default()
+    };
+    let _ = put.cancel(&c);
+    let (stream, segments) = put
+        .stream_release(false)
+        .expect("a chunked PUT has a stream");
+    assert_eq!(
+        segments,
+        [SegmentRef {
+            segment_id: [0x33; 16],
+            segment_generation: 1
+        }]
+    );
+    let w = store.written.lock().unwrap();
+    assert_eq!(w.len(), 20, "20 whole 4-byte records were written");
+    assert!(w.iter().all(|(_, _, lease)| lease == stream.as_bytes()));
+}
+
+/// PRESERVE: a completed chunked PUT keeps its stream's segments (released with nothing to reclaim), and a PUT of one
+/// page has no stream at all.
+#[test]
+fn preserve_a_completed_chunked_put_and_a_one_page_put_reclaim_nothing() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open_chunked(&mut fx, &store);
+    let w = px::WindowPosted {
+        seq: 0,
+        logical_offset: 0,
+        len: 8,
+        ..px::WindowPosted::default()
+    };
+    block_on(put.window(&fx.s, &w, &[7u8; 8], fx.at(2))).unwrap();
+    let (_, segments) = put
+        .stream_release(true)
+        .expect("a chunked PUT has a stream");
+    assert!(segments.is_empty());
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut small = open(&mut fx, &store, 3);
+    send(&fx, &mut small, b"abc");
+    assert!(small.stream_release(false).is_none());
+}
+
 // =====================================================================================================================
 // F6, LOW-2 and aws-chunked: the length the token binds is the decoded one
 // =====================================================================================================================
@@ -1551,6 +1641,7 @@ mod bed_rerun {
                     reads: &reads,
                     store: &store,
                     scope: store_scope(),
+                    reclaim: None,
                     publisher,
                     rt: rt.handle(),
                 },

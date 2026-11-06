@@ -127,6 +127,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) store: &'a St,
     /// The pool's store scope.
     pub(crate) scope: StoreScope,
+    /// (SEAM-04 0.14) The kernel's RECLAIM scope over the same allocation, for an abandoned chunked PUT's stream
+    /// segments; `None` keeps them for CP-017.
+    pub(crate) reclaim: Option<StoreScope>,
     /// The publication port: in product `MdPublisher` over the metadata store the GET engine reads.
     pub(crate) publisher: &'a Pb,
     /// The runtime the async engine and metadata calls run on.
@@ -168,6 +171,7 @@ where
     Pb: Publish,
     E: IdEntropy,
 {
+    let write_scope = a.scope.clone();
     let mut put = PutExec::accept(
         a.session,
         a.admitted,
@@ -179,6 +183,86 @@ where
         entropy,
         Instant::now(),
     )?;
+    let drive = Drive {
+        session: a.session,
+        reads: a.reads,
+        lb_admission: a.lb_admission,
+        publisher: a.publisher,
+        rt: a.rt,
+    };
+    let out = serve_put(&mut put, &drive, io);
+    release_stream(
+        &put,
+        out.is_ok(),
+        a.store,
+        &write_scope,
+        a.reclaim.as_ref(),
+        a.rt,
+    );
+    out
+}
+
+/// (SEAM-04 0.14 §3.18 "Abandoned stream segments") Ends a chunked PUT's stream: kept when it completed or its
+/// publication began, its segments reclaimed under `reclaim` when it was abandoned before. A failed release only logs:
+/// the segments stay for CP-017, and the PUT's answer is unchanged.
+fn release_stream<St: EncodedStore, E: IdEntropy>(
+    put: &PutExec<'_, St, E>,
+    completed: bool,
+    store: &St,
+    write_scope: &StoreScope,
+    reclaim: Option<&StoreScope>,
+    rt: &tokio::runtime::Handle,
+) {
+    let Some((stream, segments)) = put.stream_release(completed) else {
+        return;
+    };
+    let scope = if segments.is_empty() {
+        write_scope
+    } else if let Some(r) = reclaim {
+        r
+    } else {
+        tracing::warn!(
+            segments = segments.len(),
+            "exec: no RECLAIM scope; an abandoned PUT's stream segments stay for CP-017"
+        );
+        return;
+    };
+    match rt.block_on(store.release_stream(scope, stream, segments)) {
+        Ok(()) if !segments.is_empty() => tracing::info!(
+            segments = segments.len(),
+            "exec: an abandoned PUT's stream segments reclaimed"
+        ),
+        Ok(()) => {}
+        Err(e) => tracing::warn!(
+            code = %e.code(),
+            segments = segments.len(),
+            "exec: a PUT stream's release failed; its segments stay for CP-017"
+        ),
+    }
+}
+
+/// What the event loop reads from the session and the node.
+struct Drive<'a, S, G, Pb> {
+    session: &'a ExecSession,
+    reads: &'a ExecReads<S, G>,
+    lb_admission: AdmissionRef,
+    publisher: &'a Pb,
+    rt: &'a tokio::runtime::Handle,
+}
+
+/// The accepted PUT's events, from `Accepted` to `Completed` or a failure (module doc).
+fn serve_put<St, S, G, Pb, E>(
+    put: &mut PutExec<'_, St, E>,
+    a: &Drive<'_, S, G, Pb>,
+    io: &mut dyn StreamIo,
+) -> Result<px::Completed, PutFailure>
+where
+    St: EncodedStore,
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    Pb: Publish,
+    E: IdEntropy,
+{
     let mut accepted = put.accepted();
     // The payload-channel token (SEAM-09 §3.13) that `validate_accepted` requires of every Accepted: the pilot carries
     // the bytes inline, so the token is a fresh random value that nothing ever presents

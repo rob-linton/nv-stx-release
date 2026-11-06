@@ -41,7 +41,7 @@ use nv_stx_cp_014_xfs_store::lane::{SegmentOwner, allocation_dir, segment_path};
 use nv_stx_cp_014_xfs_store::store::{BaselineRepr, SegmentIdSource, XfsStore, XfsStoreConfig};
 use nv_stx_encoded_store::store::{
     EncodedStore, MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, ReadRequest, RecordWrite, Representation,
-    StoreOps, StoreScope, StoredRange, WriteBatch,
+    SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, pf};
 use nv_stx_format::crc32c::crc32c_table;
@@ -203,6 +203,7 @@ fn batch<'a>(records: &'a [RecordWrite<'a>]) -> WriteBatch<'a> {
         lane: LaneClass::LargeSequential,
         media: MediaClass::Nvme,
         records,
+        stream: None,
     }
 }
 
@@ -224,6 +225,30 @@ fn segments(pool: &Pool) -> usize {
             .count()
     })
     .sum()
+}
+
+/// The bytes of every `.seg` file of `OWNER`'s allocation, from the filesystem (the oracle of CT-PF-53).
+fn pool_bytes(pool: &Pool) -> u64 {
+    let s = pool.file(&format!("{}/s", allocation_dir(&OWNER.allocation_id)));
+    let Ok(dirs) = std::fs::read_dir(&s) else {
+        return 0;
+    };
+    dirs.flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum()
+}
+
+fn stream() -> StagingLeaseId {
+    StagingLeaseId::from_bytes(STAGING).unwrap()
+}
+
+fn stream_batch<'a>(records: &'a [RecordWrite<'a>]) -> WriteBatch<'a> {
+    WriteBatch {
+        stream: Some(stream()),
+        ..batch(records)
+    }
 }
 
 fn read_all(
@@ -404,7 +429,11 @@ fn t2_the_scope_both_halves() {
             scope(&other(|o| o.allocation_generation = 2), rw()),
         ),
         ("read-only ops", scope(&OWNER, StoreOps::READ)),
-        ("reserved op bit", scope(&OWNER, StoreOps::from_bits(0b111))),
+        // bit 8 is reserved (bit 4 is RECLAIM since SEAM-04 0.14)
+        (
+            "reserved op bit",
+            scope(&OWNER, StoreOps::from_bits(0b1011)),
+        ),
     ];
     let mut no_epoch = scope(&OWNER, rw());
     no_epoch.writer_epoch = None;
@@ -616,6 +645,102 @@ impl SegmentIdSource for FailFirst {
         }
         Ok(test_id(0x5C, i))
     }
+}
+
+/// CT-PF-53 (SEAM-04 0.14, INV-PF-51, INV-PF-21): stream lanes and `release_stream`. A stream's records, written in
+/// three calls as a PUT writes them, land in one segment of their own, apart from another writer's record on the
+/// shared lane. The oracle is the filesystem: `.seg` file count and bytes.
+/// - DENY (nothing is unlinked, every case): a stream batch holding a record of another lease; a release under a
+///   WRITE-only scope; a named segment at another generation; the shared lane's segment; a lease never written as a
+///   stream; after the release, the same segments again.
+/// - PRESERVE: the stream's RECLAIM release unlinks exactly its segment, the pool's bytes and segment count return to
+///   the baseline, and the other writer's record still reads back byte for byte.
+#[test]
+fn ct_pf_53_an_abandoned_streams_segments_are_reclaimed_exactly() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let rc = scope(&OWNER, StoreOps::RECLAIM);
+    let tlvs = [profile_context()];
+    let other_lease = StagingLeaseId::from_bytes([0xD1; 16]).unwrap();
+    let other = pattern(9, 5000);
+    let mut o = record(100, OWNER.security_domain_id, &other, &tlvs);
+    o.staging_lease = other_lease;
+    let kept = block_on(st.write_records(&sc, batch(&[o]))).unwrap();
+    let (base_bytes, base_segs) = (pool_bytes(&pool), segments(&pool));
+    assert_eq!(base_segs, 1);
+
+    let ps: Vec<Vec<u8>> = (0..3).map(|i| pattern(20 + i, 70_000)).collect();
+    let mut receipts = Vec::new();
+    for (i, p) in ps.iter().enumerate() {
+        let r = [record(i as u64, OWNER.security_domain_id, p, &tlvs)];
+        receipts.extend(block_on(st.write_records(&sc, stream_batch(&r))).unwrap());
+    }
+    assert_eq!(
+        segments(&pool),
+        2,
+        "the stream's three records share one segment of their own"
+    );
+    assert!(
+        receipts
+            .iter()
+            .all(|r| r.locator.segment_id != kept[0].locator.segment_id)
+    );
+    assert!(pool_bytes(&pool) > base_bytes + 3 * 70_000);
+    let named = [SegmentRef::of(&receipts[0])];
+    assert!(receipts.iter().all(|r| SegmentRef::of(r) == named[0]));
+
+    // DENY: a stream lane takes only its own lease's records, before any I/O
+    let mut foreign = record(50, OWNER.security_domain_id, &other, &tlvs);
+    foreign.staging_lease = other_lease;
+    let e = block_on(st.write_records(&sc, stream_batch(&[foreign]))).unwrap_err();
+    assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+    // DENY: reclaiming needs RECLAIM; exact generations; only the stream's own segments; only a stream's
+    let refused = |scope: &StoreScope, s: StagingLeaseId, segs: &[SegmentRef]| {
+        let e = block_on(st.release_stream(scope, s, segs)).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&pool), 2, "nothing unlinked");
+    };
+    refused(&sc, stream(), &named);
+    refused(
+        &rc,
+        stream(),
+        &[SegmentRef {
+            segment_generation: named[0].segment_generation + 1,
+            ..named[0]
+        }],
+    );
+    refused(&rc, stream(), &[SegmentRef::of(&kept[0])]);
+    refused(&rc, other_lease, &named);
+
+    // PRESERVE: exactly the stream's segment goes, and the pool is back to its baseline
+    block_on(st.release_stream(&rc, stream(), &named)).unwrap();
+    assert_eq!(segments(&pool), base_segs);
+    assert_eq!(pool_bytes(&pool), base_bytes);
+    assert_eq!(read_all(&st, &sc, &kept[0]), other);
+    // DENY: released is final; the same names are no longer the stream's
+    let e = block_on(st.release_stream(&rc, stream(), &named)).unwrap_err();
+    assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+}
+
+/// CT-PF-53, the keep half: a release with nothing to reclaim (WRITE) ends the stream's lane and keeps its segment,
+/// whose records still read back; the stream's next write opens a new segment.
+#[test]
+fn ct_pf_53_a_kept_stream_keeps_its_segment_and_reads_back() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let p = pattern(31, 70_000);
+    let r = [record(0, OWNER.security_domain_id, &p, &tlvs)];
+    let receipts = block_on(st.write_records(&sc, stream_batch(&r))).unwrap();
+    block_on(st.release_stream(&sc, stream(), &[])).unwrap();
+    assert_eq!(segments(&pool), 1);
+    assert_eq!(read_all(&st, &sc, &receipts[0]), p);
+    let r2 = [record(1, OWNER.security_domain_id, &p, &tlvs)];
+    let again = block_on(st.write_records(&sc, stream_batch(&r2))).unwrap();
+    assert_ne!(again[0].locator.segment_id, receipts[0].locator.segment_id);
+    assert_eq!(segments(&pool), 2);
 }
 
 /// E2b task 5: a failing segment-ID source refuses the write with its own code before any file is created and burns
