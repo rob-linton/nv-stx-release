@@ -3525,7 +3525,8 @@ print(json.dumps(out))
 ///   directory. The oracle is the script's own text.
 /// - **DENY:** in a two-arm session whose MinIO arm cannot start (minio-baseline's record write fails), or starts but
 ///   fails its object check (B3 NoData, pilot review HIGH), the tier raises `Unpaired` before any nv-stx call, so the
-///   session closes as NoData instead of running the nv-stx arm alone.
+///   session closes as NoData instead of running the nv-stx arm alone. Tier 4 follows the same rule (XO ruling on
+///   #904's M1): no nv-stx Tier 4 step, populate or GET without MinIO's.
 /// - **PRESERVE:** a MinIO-only session records MinIO's NoData and goes on; a two-arm session whose MinIO starts and
 ///   passes its object check goes on to the nv-stx arm.
 /// - **analysis-src:** the closing analysis refuses a `src` outside `evidence/` (r3's analysis exited 2), so precheck
@@ -3571,6 +3572,23 @@ for key, arms, rc, check in (('paired_fails', ['minio', 'nvstx'], 3, True),
         res = 'Unpaired'
     out[key] = [res, any(a == '/bin/true' or str(a).endswith('bed-meta.py') for c in t.calls for a in c),
                 [x['step'] for x in s.ledger if x['step'].startswith('tier 1 nvstx')]]
+# Tier 4 (XO ruling on #904's M1): the same rule; B4's rehearsal withholding is lifted so MinIO reaches its bring-up
+for key, arms, rc, check in (('t4_paired_fails', ['minio', 'nvstx'], 3, True),
+                             ('t4_paired_check_red', ['minio', 'nvstx'], 0, False),
+                             ('t4_minio_only_fails', ['minio'], 3, True)):
+    t = T(rc)
+    s = t1_bed.Session('rehearsal', cfg(arms), transport=t, clock=lambda: 0.0)
+    r = t1_bed_run.Run(s)
+    r.bg, r.cuts, r.iface, r.skew = [], [], {'st': 'lo', 'cl': 'lo'}, 0.0
+    r.object_ok = {'minio': (check, 'stub'), 'nvstx': (True, 'stub')}
+    r.perf_withheld = lambda arm: None
+    try:
+        r.tier4()
+        res = 'returned'
+    except t1_bed_run.Unpaired:
+        res = 'Unpaired'
+    out[key] = [res, [x['step'] for x in s.ledger if x['step'].startswith('tier 4 nvstx')],
+                any('nvstx-t4' in str(a) for c in t.calls for a in c)]
 pre = lambda c: [ok for i, ok, _ in t1_bed.precheck('rehearsal', c) if i == 'analysis-src']
 out['src'] = [pre({}), pre({'src': 'evidence/runs/t1-37-r4/README.md'}), pre({'src': 'main 59166915d (T1-37 r3)'})]
 print(json.dumps(out))
@@ -3596,6 +3614,11 @@ print(json.dumps(out))
         "the nv-stx arm's tier step was reached: {r}"
     );
     assert_eq!(r["src"], json!([[true], [true], [false]]));
+    // Tier 4: never nv-stx alone (no nv-stx step, no nv-stx populate or GET); a MinIO-only session goes on
+    for k in ["t4_paired_fails", "t4_paired_check_red"] {
+        assert_eq!(r[k], json!(["Unpaired", [], false]), "{k}: {r}");
+    }
+    assert_eq!(r["t4_minio_only_fails"], json!(["returned", [], false]));
 }
 
 /// A GET is a media measure only at or below the stage-A read ceiling (XO ruling, 6 November 2026: T1-37 r3's GET ran
