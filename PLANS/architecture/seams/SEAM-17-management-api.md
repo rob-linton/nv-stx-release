@@ -344,6 +344,7 @@ requested by SEAM-18 0.10 §13).
   | 1 | `unrouted` | none: no compiled row matched |
   | 2 | `local.node.claim` | `POST /local/v1/node/claim` (§3.10.5) |
   | 3 | `local.node.claim_info` | `POST /local/v1/node/claim-info` (§3.10.5) |
+  | 4 | `package.upload` | `POST /v1/system/plugin-packages/uploads` and its session routes (chunks, `complete`, `DELETE` of a session; §3.14.2): the `action` of the J1 `ext.package.verified` / `ext.package.rejected` / `ext.package.upload_aborted` records (SEAM-18 kinds 0x00080001-0x00080003, SEAM-16) |
 
   Later rows take the next free code in the order they are added (§13). The other `LocalOnly` routes (`GET
   /local/v1/development`, `POST /local/v1/audit/external-evidence`, `POST /local/v1/recovery/policy`) get theirs
@@ -1542,6 +1543,12 @@ pub struct UploadSession {
 | Abort | `DELETE .../uploads/{upload_id}` | Reclaims staging; an expired session is reclaimed by the host within one compaction cycle |
 | Mode change | Any development enable/disable | Every `Open`/`Completing` session bound to the old epoch becomes `Failed` with kind `fenced` (`DEP_MODE_EPOCH_STALE`); verified unsigned artifacts become ineligible [ARCH] (ADMIN §5.2 L200; PDE §3 L68) |
 | Expiry | `expires_at` passed | Further chunk or complete requests fail with kind `state_conflict` (`MGT_UPLOAD_EXPIRED`); the client starts a new session |
+
+[PROPOSED] `nv-stxctl plugins upload` (§3.24.2) derives its two `Idempotency-Key`s from the artifact digest instead
+of drawing random ones (§3.24.1), so a retried run replays the same reservation and completion rather than opening
+a second session: reserve `ik_nvstxctl_r_<first 32 hex>`, complete `ik_nvstxctl_c_<first 32 hex>`, the first 32
+hex digits of `expected_digest` (`nv_stx_mgmt_api::package::reserve_idempotency_key`, `complete_idempotency_key`;
+#988).
 
 Permission action, channel group and permitted consumers per `artifact_kind` [PROPOSED] (enumeration SEAM-19
 OD-DEP-09). The uploads routes use `ActionSelector::ByArtifactKind` (§3.2): the reservation's kind selects the SEAM-14
@@ -2887,7 +2894,7 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 | `development` | `enable`, `disable` (local only, uid 0, `agent.admin.local`), `status` (local, `agent.mgmt.local`) | §3.18.2 |
 | `console` (card side) | `register --url`, `status`, `renew` (re-authorization claim), `transfer --url`, `allow <groups>`, `deny <groups>`, `channel enable\|disable`, `credentials renew\|revoke`, `revoke`, `unregister` | §3.17; SEAM-23 §3.23 |
 | `console` (console authority, `--authority console`) | `devices list\|show\|revoke\|remove\|desired-state`, `authorizations approve\|deny`, `sources`, `packages import\|upload\|import-dir\|cache`, `deploy`, `jobs list\|show\|devices\|cancel\|retry\|pause\|resume` | SEAM-23 §3.22-§3.23 |
-| `plugins` | `catalog`, `upload`, `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
+| `plugins` | `catalog`, `upload <file.nvx> [--resume <upload_id>]`, `uploads show <upload_id>`, `uploads delete <upload_id>`, `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
 | `providers` | `list`, `show`, `select`, `replace` | system installations, `N/provider-selections` |
 | `upgrade` | `plan`, `start`, `cancel`, `status` | §3.15, `S/upgrades` |
 | `config` | `get`, `export`, `validate`, `apply` | §3.22 |
@@ -2915,6 +2922,13 @@ resume), `recovery login` (signing with a local key), `keys unseal-share submit`
 (writes the share only to a descriptor or a 0600 file, never the terminal), `network check` (local socket
 comparison). Each still calls only documented operations; the coverage drift check (§3.26) fails if a CLI command
 reaches an undocumented route.
+
+[PROPOSED] `plugins upload` (WP-D0-07 S1.7 PR-3, #988) derives the §3.14.2 reservation only from the artifact,
+never from flags: `expected_digest` is `sha256:` + the SHA-256 of the `manifest.json` entry
+(`schemas/formats/artifact-container.v1.md` §3); `artifact_kind`, name, version and `release_id` are the manifest's;
+`total_size` is the file's length. `--resume <upload_id>` reads the session, requires its digest and size to be the
+file's, and plans the chunks to send from the server's `received` ranges, never from local state. `plugins uploads
+show` and `plugins uploads delete` are `GET` and `DELETE .../uploads/{upload_id}`.
 
 [PROPOSED] Local/offline commands call no management API and are exempt from the route drift check, but each is
 listed in the coverage manifest under `interface_class = development-recovery` with its owning seam: `sudo nv-stxctl
@@ -2949,6 +2963,11 @@ no codes of its own. Copied for reference (SEAM-20 is normative):
 | 14 | Integrity failure | `integrity_failure` |
 | 15 | Partially succeeded | `effect = partial` |
 | 17 | Accepted, not complete (`--no-wait`, or `--wait` timed out) | — |
+
+[PROPOSED] `plugins upload` (#988) exits 0 only when the session is `verified`; a `failed` session exits by its
+failure code's `ErrorKind` (1 when the code is unregistered); a problem document exits by its kind and effect; 17
+when the poll deadline (300 s) passes while the session is still `completing`; 12 when a mutation was sent and no
+answer came (never 13, which means nothing was done).
 
 ### 3.25 OpenAPI documents and generated clients
 

@@ -136,7 +136,7 @@ crates/nv-stx-billing/              L1, #![forbid(unsafe_code)], no I/O, no asyn
   src/meter.rs                      MeterId, MeterOrdinal, MeterDefinition, AttributionRule, CorrectionPolicy
   src/catalogue.rs                  base meter catalogue v1 (generated from schemas/records/bil/meters.v1.toml)
   src/request_class.rs              RequestClass and the success rules (§3.7)
-  src/evidence.rs                   MeteringEvidence and its bodies (generated from metering-evidence.v1.proto)
+  src/evidence.rs                   MeteringEvidence and its bodies (hand-written to metering-evidence.v1.proto)
   src/producer.rs                   ProducerId/ProducerKind re-exports (SEAM-18), SeriesKey, MeterCounterSet,
                                     SealedCheckpoint
   src/ledger.rs                     interval arithmetic, level integration, dedup decisions, IntervalState,
@@ -164,6 +164,8 @@ Rules [PROPOSED]:
   workflows here [CP-023]; the kernel retains identity, limit reservations, publication and audit guards" (CPD §4
   L163) and "CP-023 keeps product/tenant administration and billing outside the small kernel" (MVP §23 L1708).
   CT-BIL-36 checks that `nv-stx-billing` has no such module.
+- `evidence.rs` conforms to `metering-evidence.v1.proto` (hand-written; the golden vectors from
+  `tools/fixture-ref/bil_evidence.py` are the oracle) (owner ruling, nv-stx3, review of #983).
 - `nv-stx-billing` depends only on `nv-stx-types`, `nv-stx-errors`, `nv-stx-telemetry` (a same-layer L1 edge
   that SEAM-01 §3.3 lists in its complete L1 same-layer allowlist and in `layers.toml` as
   `["nv-stx-billing", "nv-stx-telemetry"]`, and that SEAM-18 §3.3 lists as a same-layer consumer; the edge
@@ -516,6 +518,11 @@ When metering is disabled for the deployment (§3.22.4), nothing is captured.
 | Bucket ownership transfer | `AttributionTransfer` (§3.21) | | | old → new owner |
 | Restore promotion (SEAM-24) | `MeteringBoundary` kind `Restored` (levels per OD-BIL-24) | | | owners after restore |
 | Quota reconciliation correction (SEAM-21 §3.9.2) | `ReconcileDelta` (drift) | `ReconcileDelta` (drift) | - | bucket owner |
+
+[PROPOSED] Each transition row gets a stable u32 code, never 0, append-only, starting VersionPublished = 1,
+NullVersionOverwrite = 2, then the remaining rows in table order (owner ruling, nv-stx3, review of #983). The
+kernel produces 1 and 2 today (`kernel::resources::metering::LifecycleTransition`); `nv_stx_billing::evidence`
+refuses transition 0, and the golden sample `lifecycle-delete-anonymous` carries 4 (version permanently deleted).
 
 Payload (`schemas/records/bil/metering-evidence.v1.proto`) [PROPOSED]:
 
@@ -1045,7 +1052,10 @@ pub fn canonical_result(r: &RatingResult) -> Vec<u8>;
    quantity is priced at the tier price of the version in force for that interval. `Volume` pricing takes the
    tier index k of the period total under the last segment's version; each segment's quantity is then priced at
    its own version's tier-k price, one line per (meter, segment, tier), and a version with fewer than k tiers
-   prices at its highest tier.
+   prices at its highest tier. When versions in one period price a meter in different tier modes, each segment
+   is priced in its own version's mode; `Volume` takes k under the last segment's version that prices the meter
+   `Volume`, and the tier position for `Graduated` segments is the cumulative priced quantity across all priced
+   segments.
 5. For each `(meter, segment, tier)` the engine forms the exact amount
    `Σ q × price.value / (base_units_per_pricing_unit × 10^price.scale)` as an `Exact` rational and applies the
    meter's `QuantityRounding` once to the summed quantity before pricing.
