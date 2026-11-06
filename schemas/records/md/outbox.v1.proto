@@ -1,0 +1,35 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6.6 / §3.6.11 (WP-D0-11 (e), XO rulings of 7 November 2026): the value bodies v1 of the namespace outbox,
+// OutboxEvent `0x70` (`schema_id` 0x030F, `schema_version` 1), keyed by `partition:u16, commit_order:u64,
+// event_id:id128`, and OutboxPartitionHead `0x71` (`schema_id` 0x0310, `schema_version` 1), keyed by `partition:u16`.
+// (0x030D and 0x030E are taken by the multipart records, nv-stx-metadata `records::multipart`.)
+// Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership is in the §3.5 value header,
+// never in the body (INV-MD-05). The event and its partition head are written in one transaction, the head last
+// (§3.12, INV-MD-30, INV-MD-31). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x030F, family 0x70. The §3.6.6 CloudEvents-compatible fields `specversion` ("1.0") and `source`
+// (`nvstx:md/<deployment>/<tenant>/<namespace>/<partition>`) are derived on read and never stored: tenant and
+// namespace from the §3.5 header, partition from the key, deployment from the deployment's `md_deployment_id`.
+message OutboxEvent {
+  bytes id = 1;                   // OutboxEventId (SEAM-02 0x0022), 16 B, never all-zero; equal to the key's event_id
+  string type = 2;                // `nvstx.<class>.v1`, <class> a §3.6.6 registry name (e.g. `nvstx.audit.required.v1`)
+  int64 time_ns = 3;              // advisory wall clock; ordering uses commit_order (§3.6.6)
+  uint32 partition = 4;           // equal to the key's partition, < the namespace's P (§3.12)
+  uint64 commit_order = 5;        // equal to the key's commit_order, >= 1 (§3.12: gap-free per partition)
+  bytes commit_id = 6;            // CommitId, 16 B, for events of publication-class transactions; else empty
+  uint64 policy_generation = 7;   // >= 1
+  bytes trace_id = 8;             // empty or 16 B
+  reserved 9;                     // touched_keys: broker-filled from the write set (§3.6.6, SEAM-24 OD-BAK-07); not in v1
+  bytes data = 10;                // the class's payload, <= 16384 B, namespace-private
+}
+
+// 0x0310, family 0x71.
+message OutboxPartitionHead {
+  uint64 next_order = 1;          // the commit_order the partition's next event takes, >= 1 (§3.12: starts at 1)
+  bytes last_event_id = 2;        // OutboxEventId of the event at next_order - 1, 16 B; empty only while next_order = 1
+}

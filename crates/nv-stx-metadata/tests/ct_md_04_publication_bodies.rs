@@ -577,6 +577,9 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x20, 0x0401, "SEAM-04 page body"),
         ns(0x22, 0x0307, "RecordDirectoryEntry"),
         ns(0x45, 0x030B, "S3CredentialById"),
+        // WP-D0-11 (e): the outbox bodies (outbox.v1.proto)
+        ns(0x70, 0x030F, "OutboxEvent"),
+        ns(0x71, 0x0310, "OutboxPartitionHead"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
     ];
     assert_eq!(listed, want);
