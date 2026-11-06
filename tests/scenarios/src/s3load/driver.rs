@@ -115,6 +115,9 @@ pub struct Report {
     /// Milliseconds from the run's start to its first completed op (any outcome), or `None` with no op: the first
     /// connect, TLS handshake and request together. It settles a stall like train-20261104T014043Z's from the record.
     pub first_completion_ms: Option<f64>,
+    /// TCP+TLS connects the run's own ops opened (the read-back excluded): one per worker against a keep-alive server,
+    /// one per op against one that closes after each response (nv-stx-lb after a body), so the record shows the cost
+    pub connects: u64,
     pub readback_checked: u64,
     pub readback_failed: u64,
     /// A read-back mismatch or missing object: the run is a product failure, never a pass.
@@ -392,13 +395,15 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     let timed = cfg.mode != Mode::Populate && limit.is_none();
     let deadline = timed.then(|| t0 + cfg.warmup + cfg.window * cfg.windows);
     let next = Arc::new(AtomicU64::new(0));
+    let connects = Arc::new(AtomicU64::new(0));
     let ops = Arc::new(Mutex::new(Vec::new()));
     let t = Arc::new(t);
     let mut tasks = Vec::new();
     for _ in 0..cfg.concurrency {
-        let (t, next, ops, expected, cfg) = (
+        let (t, next, connects, ops, expected, cfg) = (
             t.clone(),
             next.clone(),
+            connects.clone(),
             ops.clone(),
             expected.clone(),
             cfg.clone(),
@@ -421,7 +426,10 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                 let start = Instant::now();
                 let outcome = match &mut conn {
                     Some(c) => Ok(c),
-                    None => connect(&t).await.map(|c| conn.insert(c)),
+                    None => {
+                        connects.fetch_add(1, Ordering::Relaxed);
+                        connect(&t).await.map(|c| conn.insert(c))
+                    }
                 };
                 let mut keep = false;
                 let outcome = match outcome {
@@ -501,6 +509,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     }
 
     let mut rep = tally(&ops, &cfg, timed, t0, unix0, &withdrawn);
+    rep.connects = connects.load(Ordering::Relaxed);
     (
         rep.readback_checked,
         rep.readback_failed,
