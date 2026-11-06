@@ -33,7 +33,12 @@
 //!   (digest, owner, root, not nested, length = the entry's range) before it is interpreted; the range is mapped
 //!   into the part's own offsets and planned through the part's leaves exactly as a single-part object's. Every part
 //!   read belongs to the one resolved version, pinned by its generation (INV-IO-28). A multi-page part manifest is
-//!   refused `StagedManifest`, as a multi-page root is.
+//!   refused `StagedManifest`.
+//! - **Multi-page manifests** (SEAM-04 §3.13). A root of interior entries (`page_count` > 1) is descended depth-first
+//!   in object order: a child page is read in the same snapshot only when its range overlaps the served range, and
+//!   is checked by SEAM-04 `verify_child` against its parent's `child_sha256`, owner, level, page number and range
+//!   before it is interpreted. A level-0 root with `page_count` other than 1, or a child outside `1..page_count`, is
+//!   `ManifestMismatch`.
 //! - **Payload digest** (SEAM-03 R19 `payload_sha256`). Checked only on a whole-object GET, with the last chunk withheld
 //!   until it matches; absent means no digest check, and the session never reports [`PayloadCheck::DigestVerified`].
 //!
@@ -56,7 +61,11 @@ use nv_stx_encoded_store::store::{
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::locator::decode_locator;
-use nv_stx_format::manifest::{AuthTagPolicy, Entries, LeafEntry, verify_part, verify_root};
+use nv_stx_format::manifest::{
+    AuthTagPolicy, Entries, LeafEntry, ManifestPageV1, verify_part, verify_root,
+};
+
+use super::manifest_walk::{Descent, Next, WalkError};
 use nv_stx_format::record::RecordHeaderV1;
 use nv_stx_kernel::resources::buffers::{
     CheckRange, HostLease, HostPool, RecordCheck, RecordFacts, RecordRepr, VerifiedLease,
@@ -112,7 +121,8 @@ impl<A: MetadataAuthority> SnapshotSource for A {
 /// Why a GET refused something it was asked to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsupported {
-    /// The manifest has more than one page (staged manifests are X5-a's later slice, SEAM-05 OD-IO-03).
+    /// A part manifest has more than one page (a multi-page root is read since the interior descent; a multi-page part
+    /// manifest is a later slice, SEAM-05 OD-IO-03).
     StagedManifest,
     /// A manifest page format other than v1.
     PageFormat,
@@ -890,9 +900,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             .manifest_root
             .as_ref()
             .ok_or_else(|| bad(Integrity::ManifestMissing))?;
-        if root.page_count != 1 {
-            return Err(GetError::Unsupported(Unsupported::StagedManifest));
-        }
+        // `page_count` counts the root page (SEAM-04 §3.13); `Descent::new` checks it against the root's level
+        let page_count = root.page_count;
         if root.page_format_version != 1 {
             return Err(GetError::Unsupported(Unsupported::PageFormat));
         }
@@ -930,10 +939,69 @@ impl<M: SnapshotSource> GetEngine<M> {
         {
             return Err(bad(Integrity::ManifestMismatch));
         }
+        let walk_err = |e: WalkError| match e {
+            WalkError::Mismatch => bad(Integrity::ManifestMismatch),
+            WalkError::Format(e) => reported(manifest_error(&e), &generation, None),
+        };
+        // SEAM-04 INV-PF-33: a depth-first descent from the root, in object order (`manifest_walk`, SEAM-04 §3.13). A
+        // child page is read in this GET's one snapshot (SEAM-05 INV-IO-28) only when its range overlaps the served
+        // range, and is checked by `verify_child` before it is interpreted; a level-0 root is the whole manifest.
+        let mut walk = Descent::new(
+            page,
+            page_count,
+            Some((range.start(), range.end_exclusive())),
+        )
+        .map_err(walk_err)?;
         let mut reads = Vec::new();
+        loop {
+            if let Some(p) = walk.take_level0() {
+                self.plan_level0(&mut snap, &p, &range, &generation, &mut reads)
+                    .await?;
+            }
+            match walk.next().map_err(walk_err)? {
+                Next::Done => break,
+                Next::Fetch(child) => {
+                    let bytes = snap
+                        .get::<ManifestPageBody>(&ManifestPageKey {
+                            manifest,
+                            page: child,
+                        })
+                        .await
+                        .map_err(md)?
+                        .ok_or_else(|| bad(Integrity::ManifestMissing))?
+                        .record;
+                    walk.child(bytes.as_bytes(), AuthTagPolicy::Absent, &sha256)
+                        .map_err(walk_err)?;
+                }
+            }
+        }
+        drop(snap);
+        Ok(Plan {
+            meta: GetMeta {
+                generation,
+                version_seq: view.version_seq,
+                logical_length: length,
+                range,
+            },
+            digest: if whole { view.payload_sha256 } else { None },
+            reads,
+        })
+    }
+
+    /// The record reads of one level-0 page (a leaf page, or an ASSEMBLY page of part entries) that `range` (object
+    /// offsets) touches, appended to `reads` in order.
+    async fn plan_level0<Sn: ReadSnapshot>(
+        &self,
+        snap: &mut Sn,
+        page: &ManifestPageV1,
+        range: &ByteRange,
+        generation: &InternalGenerationId,
+        reads: &mut Vec<PlannedRead>,
+    ) -> Result<(), GetError> {
+        let bad = |k: Integrity| reported(GetError::Integrity(k), generation, None);
         match (&page.entries, page.assembly) {
             (Entries::Leaf(leaves), false) => {
-                self.plan_leaves(&mut snap, leaves, &range, &generation, &mut reads)
+                self.plan_leaves(snap, leaves, range, generation, reads)
                     .await?;
             }
             (Entries::Part(parts), true) => {
@@ -959,13 +1027,13 @@ impl<M: SnapshotSource> GetEngine<M> {
                     // SEAM-05 INV-IO-24: the part's manifest is reached only through the assembly's entry, and its root
                     // page is checked against the entry's digest, owner and range before it is interpreted
                     let part_page = verify_part(
-                        &page,
+                        page,
                         index,
                         bytes.as_bytes(),
                         AuthTagPolicy::Absent,
                         &sha256,
                     )
-                    .map_err(|e| reported(manifest_error(&e), &generation, None))?;
+                    .map_err(|e| reported(manifest_error(&e), generation, None))?;
                     let Entries::Leaf(leaves) = &part_page.entries else {
                         return Err(GetError::Unsupported(Unsupported::StagedManifest));
                     };
@@ -973,27 +1041,16 @@ impl<M: SnapshotSource> GetEngine<M> {
                     // pinned version, never another generation's
                     let rel = |x: u64| x.checked_sub(lo).ok_or(GetError::Internal);
                     let in_part = ByteRange::new(rel(a)?, rel(b)?).ok_or(GetError::Internal)?;
-                    self.plan_leaves(&mut snap, leaves, &in_part, &generation, &mut reads)
+                    self.plan_leaves(snap, leaves, &in_part, generation, reads)
                         .await?;
                 }
             }
-            (Entries::Interior(_), _) => {
-                return Err(GetError::Unsupported(Unsupported::StagedManifest));
-            }
+            // the descent hands only level-0 pages here
+            (Entries::Interior(_), _) => return Err(GetError::Internal),
             // SEAM-04 INV-PF-33: an assembly flag that disagrees with the entry kind is a damaged page
             _ => return Err(bad(Integrity::ManifestMismatch)),
         }
-        drop(snap);
-        Ok(Plan {
-            meta: GetMeta {
-                generation,
-                version_seq: view.version_seq,
-                logical_length: length,
-                range,
-            },
-            digest: if whole { view.payload_sha256 } else { None },
-            reads,
-        })
+        Ok(())
     }
 
     /// The record reads of one leaf page's entries that `range` (in the page's own offsets: the object's, or a part's)
