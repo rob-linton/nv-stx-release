@@ -191,6 +191,18 @@ fn internal(rule: &'static str) -> ExecFail {
     fail(err::ERR_INTERNAL, rule)
 }
 
+/// Whether `body` is a CompleteMultipartUpload Dispatch.
+fn is_complete(body: &proto::envelope::Body) -> bool {
+    matches!(
+        body,
+        proto::envelope::Body::Dispatch(d)
+            if matches!(
+                d.target.as_ref().and_then(|t| t.kind.as_ref()),
+                Some(px::target_identity::Kind::Complete(_))
+            )
+    )
+}
+
 /// Whether `body` is a Dispatch of a continued Complete (SEAM-08 §3.3).
 fn is_continued_complete(body: &proto::envelope::Body) -> bool {
     matches!(
@@ -567,8 +579,12 @@ impl ExecClient {
         // largest budget a wire carries, so storage's context (staging, publication) is not cut at the request's 30 s.
         // The lb bounds each body step by BODY_IDLE; storage has no per-step idle timer yet, so its context still ends
         // MAX_WIRE_BUDGET (900 s) after the Dispatch (D9-4e review MED-1, open)
+        // A Complete's one transaction grows with its part count, past the head deadline: it gets BODY_IDLE, inside the
+        // lb's wait for its answer (`unary`), so storage commits while the lb still waits or refuses in time
         let parent = if stream {
             Deadline::after(now, MAX_WIRE_BUDGET)
+        } else if is_complete(&body) {
+            Deadline::after(now, BODY_IDLE)
         } else {
             h.deadline
         };
@@ -1096,13 +1112,18 @@ impl ExecClient {
         let held = self.slot(h, SlotWait::Head).await?;
         let h = &held.header;
         let until = until(h.deadline);
+        let complete = matches!(target, px::target_identity::Kind::Complete(_));
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
         let mut stream = Owned(self.dispatch(h, parts, target, grant).await?);
         let n = trailer.len();
         for (i, ev) in trailer.into_iter().enumerate() {
             send(&stream.0, ev, i + 1 == n, until).await?;
         }
-        match recv_until(&mut stream, until).await? {
+        // a Complete's one transaction grows with its part count (about 37 s for 10,000 parts on b1), past the 30 s head
+        // deadline: its answer is awaited for BODY_IDLE from here, while storage answers PING (a dead storage still ends
+        // the session); a Complete that commits is never answered with a timeout
+        let answer_by = if complete { until.max(idle()) } else { until };
+        match recv_until(&mut stream, answer_by).await? {
             Inbound::Response { body, .. } => {
                 let c = completed(&body, "a unary operation")?;
                 match op.on_completed(&c) {

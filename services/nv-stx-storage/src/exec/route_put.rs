@@ -96,6 +96,14 @@ pub(crate) trait StreamIo {
     fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed>;
     /// Sends one `EVENT` frame; `false` when the session is gone.
     fn send_event(&mut self, ev: px::StreamEvent) -> bool;
+    /// Serves the session for about `slice` while an operation runs off this thread: the timer runs and every frame
+    /// that arrives is fed to the machine, so a PING is answered (SEAM-08 §3.6 rule 10) and the peer's liveness never
+    /// closes a session whose worker is still busy. An `EVENT` of this stream is kept for [`StreamIo::recv_event`].
+    /// `Err` when the stream or the session ended. The default (test doubles, which have no session) does nothing.
+    fn keepalive(&mut self, slice: std::time::Duration) -> Result<(), StreamClosed> {
+        let _ = slice;
+        Ok(())
+    }
 }
 
 /// The stream ended before the PUT did.
