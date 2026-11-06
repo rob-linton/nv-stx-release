@@ -347,6 +347,8 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::CREATE_BUCKET => "s3:CreateBucket",
         op::CREATE_PRINCIPAL => "nvstx:CreateTenantPrincipal",
         op::DELETE_BUCKET => "s3:DeleteBucket",
+        op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
+        op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -2274,4 +2276,42 @@ fn ct_auz_68_a_namespace_acceptance_issues_only_for_its_own_action() {
     // ALLOW: each acceptance issues for its own operation, on the same fixtures
     assert!(issue_principal(&principal_ctx, &create_principal, &authority(NS), b"").is_ok());
     assert!(issue_create(&bucket_ctx, &create_bucket, &authority(NS), holder()).is_ok());
+}
+
+/// #1020 review M1, the bucket target (PR-B2 review MED-1), CT-AUZ-68: DeleteBucket, PutBucketPolicy and
+/// DeleteBucketPolicy all act on the bucket, so their acceptances have equal target digests. DENY: for each of the
+/// three contexts, an acceptance for either of the other two actions is refused. ALLOW on the same fixture: the
+/// context's own action issues.
+#[test]
+fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
+    let ops = [
+        (op::DELETE_BUCKET, "s3:DeleteBucket"),
+        (op::PUT_BUCKET_POLICY, "s3:PutBucketPolicy"),
+        (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
+    ];
+    for (operation, own) in ops {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)), "{own}");
+        let as_action = |action: &str| {
+            AcceptedDecision::for_test(
+                guards(),
+                ctx.principal().principal,
+                ns(NS),
+                target_digest(&ns(NS), &AuthzTarget::Bucket(tid(3))),
+                action.parse().unwrap(),
+            )
+        };
+        for (_, other) in ops.iter().filter(|(o, _)| *o != operation) {
+            assert_eq!(
+                issue_delete(&ctx, &as_action(other), b"").map(|_| ()),
+                Err(AuthError::CapabilityInvalid),
+                "an {other} acceptance for a {own} context"
+            );
+        }
+        // ALLOW: the context's own action, on the same fixture
+        assert!(
+            issue_delete(&ctx, &as_action(own), b"").is_ok(),
+            "the {own} acceptance for its own context"
+        );
+    }
 }
