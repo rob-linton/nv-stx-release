@@ -293,6 +293,13 @@ fn preserve_a_full_session_counts_and_tears_down() {
         assert_eq!(steps(&l, id).len(), 1, "step {id}: {l}");
     }
     assert_eq!(steps(&l, "reentry")[0]["decision"], "none-pending");
+    // grub.cfg is root-only in the stub as on the card (0600 root): the 8-core check read it through sudo
+    let grubcfg_reads =
+        std::fs::read_to_string(b.p("stub/shared/sudo-grubcfg")).unwrap_or_default();
+    assert!(
+        grubcfg_reads.trim().parse::<u32>().unwrap_or(0) >= 1,
+        "grub.cfg was never read through sudo"
+    );
     // the boot log's benign XFS mount lines and an nvme0 (boot SSD) line are not pool events
     assert_eq!(steps(&l, "pre.pool")[0]["decision"], "clean", "{l}");
     assert_eq!(steps(&l, "pre.kingston")[0]["decision"], "watched");
@@ -2145,6 +2152,61 @@ fn deny_stage_a_unreadable_fio_or_a_left_file_stops() {
         assert!(
             mc["why"].as_str().unwrap_or_default().contains(check),
             "{name}: {mc}"
+        );
+    }
+}
+
+/// Reads a committed pin table the way a reader who only knows its header would: `(name arch) -> column`.
+fn tsv_column(rel: &str, column: &str) -> Vec<(String, String)> {
+    let path = manifest()
+        .join("../../tests/benchmarks/d36-raw-s3/t1")
+        .join(rel);
+    let src = std::fs::read_to_string(&path).unwrap();
+    let head: Vec<&str> = src
+        .lines()
+        .find_map(|l| l.strip_prefix("# name\t"))
+        .map(|h| std::iter::once("name").chain(h.split('\t')).collect())
+        .expect("the table has a column header");
+    let i = head.iter().position(|c| *c == column).unwrap();
+    src.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            (format!("{} {}", c[0], c[1]), c[i].to_owned())
+        })
+        .collect()
+}
+
+/// The real gate (no test `pins_file`) pins the extracted binaries the session checks: MinIO's and mc's `sha256` and
+/// warp's `binary_sha256`, never warp's `tarball_sha256`. The first card run (g1-20261106-r1) stopped at `gate.pin`
+/// because the loader took warp's tarball column.
+#[test]
+fn preserve_the_committed_pins_name_each_extracted_binary() {
+    let dir = driver().parent().unwrap().to_owned();
+    let code = format!(
+        "import json, sys, types\nsys.path.insert(0, {dir:?})\nimport minio_session as m\n\
+         print(json.dumps(m.Session.pins(types.SimpleNamespace(c={{}}))))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let o = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .output()
+        .expect("HARNESS: python3 runs");
+    assert!(o.status.success(), "{}", text(&o));
+    let got: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let mut want = tsv_column("minio/pins.tsv", "sha256");
+    want.extend(tsv_column("warp/pins.tsv", "binary_sha256"));
+    assert_eq!(want.len(), 6, "{want:?}");
+    for (k, v) in &want {
+        assert_eq!(got[k].as_str(), Some(v.as_str()), "{k}: {got}");
+    }
+    for (k, tarball) in tsv_column("warp/pins.tsv", "tarball_sha256") {
+        assert_ne!(
+            got[&k].as_str(),
+            Some(tarball.as_str()),
+            "{k} pinned to its tarball"
         );
     }
 }
