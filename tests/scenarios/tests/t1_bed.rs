@@ -370,6 +370,47 @@ fn the_settle_wait_is_quiet_only_on_a_measured_span_under_the_bound() {
     assert_eq!(r["lines"], json!(3));
 }
 
+/// The settle wait never takes a GET configuration's place or the closing reserve (review HIGH on d24f5156a). The
+/// clock is fake and the transport records calls; MinIO's PID is known, and the sampler file stays empty, so the host
+/// is never quiet.
+/// - **DENY:** with too little time before the reserve to wait and still run the GET, the wait is cut, and no host
+///   is touched.
+/// - **BOUND:** when each poll spends the time left, the wait stops early, and the GET and the closing reserve still
+///   fit as config()'s watchdog computes them.
+/// - **PRESERVE:** with time to spare, the wait runs to its cap and records an unsettled host (rc 1).
+#[test]
+fn the_settle_wait_never_spends_the_get_or_the_closing_reserve() {
+    let d = scratch("settle-cap");
+    let r = py(&format!(
+        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\nnow = [0.0]\n\
+class T:\n    def __init__(self, tick): self.calls = []; self.tick = tick\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv)\n        if argv[:1] == ['cat'] and argv[-1].endswith('minio.pid'): return 0, '4242', ''\n        if argv[:1] == ['cat'] and argv[-1].endswith('.jsonl'): now[0] += self.tick\n        return 0, '', ''\n    def put(self, *a): pass\n    def get(self, *a): pass\n\
+need_s = 1 + 10 * 1\n\
+def go(budget_s, tick):\n    now[0] = 0.0\n    cap = (t1_bed.CLOSING_RESERVE * 60 + need_s + budget_s + 0.5 + 15) / 60\n    cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
+'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['minio'], 'cap_min': cap}}\n    t = T(tick)\n    s = t1_bed.Session('rehearsal', cfg, transport=t, clock=lambda: now[0])\n    r = t1_bed_run.Run(s); r.bg = []; r.cuts = []; r.iface = {{'l': 'lo'}}; r.skew = 0.0\n    r.settle('minio', 64 << 20, 32, 10)\n    e = [x for x in s.ledger if x['step'].startswith('settle')][-1]\n    fits = s.remaining_min() - need_s / 60 >= t1_bed.CLOSING_RESERVE\n    return {{'decision': e['decision'], 'rc': e.get('rc'), 'waited': e.get('waited_s'), 'calls': len(t.calls), 'fits': fits}}\n\
+print(json.dumps({{'deny': go(1.0, 0), 'bound': go(10.0, 8.0), 'preserve': go(3600.0, 0)}}))"
+    ));
+    assert_eq!(r["deny"]["decision"], json!("cut"), "{r}");
+    assert_eq!(r["deny"]["calls"], json!(0), "no host touched: {r}");
+    assert_eq!(r["bound"]["decision"], json!("run"), "{r}");
+    assert!(
+        r["bound"]["waited"].as_f64().unwrap() < 3.0,
+        "stopped before its cap: {r}"
+    );
+    assert_eq!(
+        r["bound"]["fits"],
+        json!(true),
+        "the GET and the reserve still fit: {r}"
+    );
+    assert_eq!(r["preserve"]["decision"], json!("run"), "{r}");
+    assert_eq!(
+        r["preserve"]["rc"],
+        json!(1),
+        "an unsettled host is recorded: {r}"
+    );
+    assert!(r["preserve"]["waited"].as_f64().unwrap() >= 3.0, "{r}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// No host address reaches a record: every file under the outbox has the known addresses replaced by role tokens,
 /// and the pass fails (exit 3) if any is left (it cannot be, here; the PRESERVE half is loopback, which is kept).
 #[test]
