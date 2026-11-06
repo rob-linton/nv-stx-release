@@ -1399,6 +1399,100 @@ print(json.dumps({{'rc': rc, 'ops': t.ops, 'steps': [[e['step'], e['decision'], 
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// warp exits 0 and prints an average even when requests failed (nv-stx2's probe on b1, 6 November 2026: "* Average:
+/// 29.32 MiB/s, 0.77 obj/s, 4 errors", rc 0). The oracle checks `t1_bed.warp_errors` beside the parse (XO launch
+/// requirement). The fixtures are warp 1.3.1's report lines, as captured; a recording transport; no host touched.
+/// - **DENY:** a report counting errors, or an `<ERROR>` line, makes that mix NoData with its count in
+///   `session.json`'s `warp_errors`, never a score; the step closes rc 3 naming it.
+/// - **PRESERVE:** a clean report is scored as before.
+#[test]
+fn a_warp_run_with_failed_requests_is_no_data_never_a_score() {
+    let d = scratch("warp-errors");
+    let r = py(&format!(
+        r##"
+import os
+import t1_bed, t1_bed_run
+D = {d:?}
+OUT = {{}}
+class T:
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]
+        if a[:1] == ['cat'] and '/warp-minio-' in a[1]:
+            return 0, OUT['put' if a[1].endswith('-put.stdout') else 'get'], ''
+        return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+clean = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+cases = {{
+    'clean': (clean.format(op='PUT'), clean.format(op='GET')),
+    'report errors': ('Report: PUT. Concurrency: 32. Ran: 16s\n * Average: 29.32 MiB/s, 0.77 obj/s, 4 errors\n',
+                      clean.format(op='GET')),
+    'error lines': (clean.format(op='PUT'),
+                    'warp: <ERROR> GET d36/d36-get/x: 503 Service Unavailable\n'
+                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean.format(op='GET')),
+}}
+out = {{}}
+for case, (put, get) in cases.items():
+    OUT.update(put=put, get=get)
+    rd = os.path.join(D, case.replace(' ', '-')); os.makedirs(rd)
+    cfg = {{'hosts': {{'storage': {{'alias': 'l', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'l'}}}},
+           'outbox': os.path.join(rd, 'ob'), 'run_dir': rd, 'remote_dir': os.path.join(rd, 'rem'), 'bindir': rd,
+           'profile': 'rehearsal', 'arms': ['minio'], 'drives': ['/x/d1']}}
+    s = t1_bed.Session('rehearsal', cfg, transport=T()); r = t1_bed_run.Run(s)
+    r.missing, r.object_ok, r.object_row_ok = {{}}, {{'minio': (True, 'green')}}, True
+    r.arm_start = lambda arm: (True, None); r.arm_health = lambda arm: True
+    r.arm_empty = lambda arm: True; r.arm_stop = lambda arm: True
+    rows = r.oracle()
+    out[case] = {{'rows': sorted([w['mix'], round(w['warp_gb_per_s'], 3)] for w in rows),
+                 'errors': s.session.get('warp_errors'),
+                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio']}}
+print(json.dumps(out))
+"##
+    ));
+    let clean = &r["clean"];
+    assert_eq!(
+        clean["rows"].as_array().unwrap().len(),
+        2,
+        "both mixes scored: {r}"
+    );
+    assert_eq!(clean["errors"], Value::Null, "{r}");
+    assert_eq!(clean["step"], json!([[0, null]]), "{r}");
+    let rep = &r["report errors"];
+    assert_eq!(
+        rep["rows"].as_array().unwrap().len(),
+        1,
+        "only GET scored: {r}"
+    );
+    assert_eq!(rep["rows"][0][0], "get", "{r}");
+    assert_eq!(rep["errors"][0]["mix"], "put", "{r}");
+    assert_eq!(rep["errors"][0]["errors"], 4, "the report's count: {r}");
+    assert_eq!(rep["step"][0][0], 3, "{r}");
+    assert!(
+        rep["step"][0][1]
+            .as_str()
+            .unwrap()
+            .contains("warp PUT (4 failed requests): not scored"),
+        "{r}"
+    );
+    let lines = &r["error lines"];
+    assert_eq!(
+        lines["rows"].as_array().unwrap().len(),
+        1,
+        "only PUT scored: {r}"
+    );
+    assert_eq!(lines["rows"][0][0], "put", "{r}");
+    assert_eq!(lines["errors"][0]["mix"], "get", "{r}");
+    assert_eq!(lines["errors"][0]["errors"], 2, "two <ERROR> lines: {r}");
+    assert!(
+        lines["errors"][0]["first"]
+            .as_str()
+            .unwrap()
+            .contains("<ERROR>"),
+        "{r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// Review M3 (XO ruling, 6 November 2026): once preflight has touched a host, every exit runs closing (the nv-stx
 /// teardown and the credential removal), the outbox, the analysis and the §9 pull with its SHA256SUMS: a plan that
 /// cannot fit (NoData), a harness exception in the timed part, and a preflight refusal after staging. Each exits 3
