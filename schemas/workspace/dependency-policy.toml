@@ -45,6 +45,10 @@ crates = [
   # `crypto-common` and `typenum` here also cover the 0.11 majors of xtask's sha2 chain ([library] is usable by L8;
   # its own block-buffer and hybrid-array stay [tool]).
   "digest", "crypto-common", "typenum", "generic-array", "version_check", "spin",
+  # md-5 0.11.0 (OD-S3-20; pure Rust, default features off, so no `md5-asm`): nv-stx-lb computes the PUT body's MD5 for
+  # SEAM-08 `FinalValidationPermit.content_md5` (pilot goal 1); aws-lc-rs 1.18.2 has no MD5. Moved from the test-only
+  # list (it is still nv-stx-identity's bench dev-dependency); its digest 0.11 chain is classed by version-free name.
+  "md-5",
   # aws-lc-sys build-time chain (build dependencies only, never linked into an artifact). Two of them are also used
   # directly since WP-M0-09 task 1 part B1 (SEAM-10 §3.13-§3.14): `libc` as a runtime dependency of
   # nv-stx-nvidia-sys and nv-stx-nvidia (dlopen/dlsym of the admitted shim, fstat), and `cc` as the build dependency
@@ -183,7 +187,8 @@ crates = [
   # one of them a normal dependency of a product crate reclassifies it. crc-fast itself and its digest 0.10 chain moved
   # to [library] (D36 WP-D0-15, SEAM-04 OD-PF-02; SEAM-01 §3.14, lane nv-stx's review of #384); argon2 and its chain
   # moved to [library] for nv-stx-auth in SEAM-01 0.29 (nv-stx ruling, 3 November 2026), confined below.
-  "md-5", "crc32c",
+  # md-5 moved to [library] for nv-stx-lb (pilot goal 1, the S3 PUT Content-MD5 the final-validation permit carries).
+  "crc32c",
   # test-only (layer T): the DEV-0 S3 test driver (WP-D0-03 task 4; OQ-D0-11 working default: per-process resolver,
   # AWS SDK test driver; XO ruling, 3 November 2026; SEAM-01 0.33). Dev-dependencies of nv-stx-scenarios only
   # (examples/s3drv), never a normal dependency and never in a release graph: INV-WS-59, checked by check-deps over

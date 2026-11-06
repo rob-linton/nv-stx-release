@@ -360,6 +360,7 @@ fn request<'a>(
         accepted,
         authority,
         write_generation,
+        read_generation: None,
         range,
         kind,
         ops,
@@ -723,6 +724,98 @@ fn ct_auz_68_reads_bind_only_the_resolved_version() {
     .unwrap();
     assert_eq!(&v.body().binding.object, version.object());
     assert_eq!(v.body().binding.generation, version.generation());
+}
+
+/// `request` with a read generation (the lb's C2 `ResolveRead` answer) and no write generation.
+fn read_request<'a>(
+    ctx: &'a RequestContext,
+    guards: &'a PolicyGuardSet,
+    kind: CapKind,
+    ops: CapOps,
+    read_generation: Option<InternalGenerationId>,
+) -> IssueRequest<'a> {
+    IssueRequest {
+        read_generation,
+        ..request(ctx, guards, kind, ops, range(0, 512), None)
+    }
+}
+
+/// PRESERVE (pilot goal 1): a GET from an unresolved `Current` context, with the generation the lb resolved through C2
+/// `ResolveRead`, issues an `ObjectRead` bound to the context's object at that generation, and the holder refuses
+/// another generation (step 5). DENY: the same read generation with a resolved context, with a write kind, and with a
+/// named version selector.
+#[test]
+fn ct_auz_68_a_get_binds_the_read_generation_it_resolved() {
+    let g = guards();
+    let unresolved = Spec::get().unresolved();
+    let c = issued(&read_request(
+        &unresolved,
+        &g,
+        CapKind::ObjectRead,
+        CapOps::READ,
+        Some(generation()),
+    ));
+    let at = |named: InternalGenerationId| {
+        at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            named,
+            range(0, 512),
+            op::GET_OBJECT,
+            CapOps::READ,
+        )
+    };
+    let v = at(generation()).unwrap();
+    assert_eq!(v.body().binding.object, object(NS));
+    assert_eq!(
+        v.body().binding.generation.as_bytes(),
+        generation().as_bytes()
+    );
+    assert_eq!(
+        at(tid(5)).unwrap_err().error,
+        AuthError::CapabilityInvalid,
+        "another generation (step 5)"
+    );
+
+    let resolved = Spec::get().resolved();
+    refused(
+        &read_request(
+            &resolved,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            Some(generation()),
+        ),
+        "a read generation with a resolved context",
+    );
+    let put = Spec::put().unresolved();
+    refused(
+        &read_request(
+            &put,
+            &g,
+            CapKind::ObjectStage,
+            CapOps::STAGE.with(CapOps::PUBLISH),
+            Some(generation()),
+        ),
+        "a read generation for a write kind",
+    );
+    let named = Spec {
+        selector: version_selector(),
+        ..Spec::get()
+    }
+    .unresolved();
+    refused(
+        &read_request(
+            &named,
+            &g,
+            CapKind::ObjectRead,
+            CapOps::READ,
+            Some(generation()),
+        ),
+        "a read generation for a named version",
+    );
 }
 
 /// DENY: a write kind from a resolved context, and from an unresolved one without a write generation. PRESERVE: the

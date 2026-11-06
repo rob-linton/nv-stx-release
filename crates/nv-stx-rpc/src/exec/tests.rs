@@ -754,7 +754,7 @@ fn accepted_both_halves() {
         ("no head", |a| a.head = None, "Missing"),
         ("commit id on read", |a| a.commit_id = COMMIT.to_vec(), "Unexpected"),
         ("windows on read", |a| a.windows = accepted(TargetKind::Put).windows, "Unexpected"),
-        ("empty etag", |a| a.head.as_mut().expect("h").etag.clear(), "Length"),
+        ("etag over 64 bytes", |a| a.head.as_mut().expect("h").etag = vec![b'e'; MAX_ETAG + 1], "Length"),
         ("zero generation", |a| a.head.as_mut().expect("h").internal_generation = vec![0; 16], "BadId"),
     ];
     for (what, m, name) in read_deny {
@@ -763,6 +763,10 @@ fn accepted_both_halves() {
         let r = validate_accepted(&a, TargetKind::Read, &s).expect_err(what);
         assert_eq!(r.name(), *name, "{what}: {r:?}");
     }
+    // (pilot, goal 1) the worker's GET engine confirms the generation and length with no ETag of its own yet
+    let mut a = accepted(TargetKind::Read);
+    a.head.as_mut().expect("h").etag.clear();
+    assert!(validate_accepted(&a, TargetKind::Read, &s).is_ok());
 }
 
 #[test]
@@ -800,6 +804,11 @@ fn window_events() {
         validate_event(&w, 1 << 20).map_err(ExecError::name),
         Err("Unexpected")
     );
+    // (pilot, goal 1) inline bytes: exactly `len` of them pass
+    if let Some(Event::WindowPosted(p)) = w.event.as_mut() {
+        p.window = vec![1; 5];
+    }
+    assert!(validate_event(&w, 1 << 20).is_ok());
     let grant = |g: Vec<u32>| {
         ev(Event::WindowGrant(WindowGrant {
             grants: g

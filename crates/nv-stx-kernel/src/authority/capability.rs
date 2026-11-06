@@ -40,6 +40,7 @@
 //!         accepted,
 //!         authority,
 //!         write_generation: None,
+//!         read_generation: None,
 //!         range,
 //!         kind: CapKind::ObjectRead,
 //!         ops: CapOps::READ,
@@ -75,6 +76,7 @@
 //!         ctx,
 //!         accepted,
 //!         write_generation: None,
+//!         read_generation: None,
 //!         range,
 //!         kind: CapKind::ObjectRead,
 //!         ops: CapOps::READ,
@@ -234,6 +236,10 @@ pub struct IssueRequest<'a> {
     /// A PUT's fresh write generation (`ids::mint::<Lb, InternalGenerationKind>`, the same bytes as SEAM-08
     /// `PutTarget.generation`, INV-AUZ-64); `None` for every resolved kind (K1).
     pub write_generation: Option<InternalGenerationId>,
+    /// A GET's current version as the caller resolved it through C2 `ResolveRead` (the same bytes as SEAM-08
+    /// `ReadTarget.generation`): the generation an `ObjectRead` token binds when it is issued from an unresolved
+    /// `Current` context; `None` otherwise (K1). Pilot goal 1: storage admits an unresolved GET claim.
+    pub read_generation: Option<InternalGenerationId>,
     /// The range the token binds; within `ctx.authorized_range()` when that is set (K8).
     pub range: ByteRange,
     /// The token kind: a kind of [`ISSUE_TABLE`] (K2).
@@ -512,11 +518,14 @@ fn object_version(
         TargetForm::Resolved => {
             // SEAM-05 INV-IO-29: read authority only after version resolution; the caller cannot pick the version
             // SEAM-14 INV-AUZ-68 OD-AUZ-34: an unresolved DELETE (a marker-creating one included) is refused
-            let Some(version) = ctx.object_version() else {
-                return Err(refused("K1", "a resolved kind from an unresolved context"));
-            };
             if req.write_generation.is_some() {
                 return Err(refused("K1", "a write generation for a resolved kind"));
+            }
+            let Some(version) = ctx.object_version() else {
+                return read_from_unresolved(req, row, target);
+            };
+            if req.read_generation.is_some() {
+                return Err(refused("K1", "a read generation with a resolved context"));
             }
             // SEAM-14 INV-AUZ-68 OD-AUZ-34: a DELETE token binds a version the request named (`versionId` = a token or
             // `null`, SEAM-05 §3.19 "Permanent version deletion"); a DELETE without a `versionId` (`Current`) may create
@@ -538,6 +547,9 @@ fn object_version(
             let ObjectTarget::Unresolved { key, .. } = target else {
                 return Err(refused("K1", "a write kind from a resolved context"));
             };
+            if req.read_generation.is_some() {
+                return Err(refused("K1", "a read generation for a write kind"));
+            }
             let Some(generation) = req.write_generation else {
                 return Err(refused("K1", "a write kind without a write generation"));
             };
@@ -559,4 +571,47 @@ fn object_version(
             ))
         }
     }
+}
+
+/// K1 for a GET whose context is still unresolved: the caller resolved `Current` through C2 `ResolveRead` and names
+/// the generation it will read (`IssueRequest::read_generation`); the token binds that exact version, so storage reads
+/// one generation and never another (SEAM-05 INV-IO-28). Only `ObjectRead` at `Current` qualifies.
+fn read_from_unresolved(
+    req: &IssueRequest<'_>,
+    row: &IssueRow,
+    target: &ObjectTarget,
+) -> Result<ObjectVersionIdentity, Refused> {
+    let ctx = req.ctx;
+    let Some(generation) = req.read_generation else {
+        return Err(refused("K1", "a resolved kind from an unresolved context"));
+    };
+    if row.kind != CapKind::ObjectRead {
+        return Err(refused(
+            "K1",
+            "a read generation for a kind other than ObjectRead",
+        ));
+    }
+    let ObjectTarget::Unresolved {
+        key,
+        selector: PublicVersionSelector::Current,
+    } = target
+    else {
+        return Err(refused("K1", "a read generation for a named version"));
+    };
+    let Some(bucket) = ctx.bucket() else {
+        return Err(refused("K1", "the context names no bucket"));
+    };
+    // SEAM-14 INV-AUZ-68: tenant, namespace, bucket and key are the context's; only the resolved generation is the
+    // caller's, read through C2 ResolveRead under the same authority
+    Ok(ObjectVersionIdentity::new(
+        &SEAL,
+        ObjectIdentity {
+            bucket: BucketScope {
+                ns: *ctx.scope(),
+                bucket: bucket.bucket,
+            },
+            key: key.clone(),
+        },
+        generation,
+    ))
 }

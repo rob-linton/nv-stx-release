@@ -252,8 +252,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         // the not-ready 503 and the session is only held
         #[cfg(feature = "provider-cp-021")]
         let held = {
-            let (client, task) = session::serve(ready, stop);
-            let front = std::sync::Arc::new(front.into_pipeline(meta::MetaClient::new(client)));
+            // pilot goal 1: the session's EXEC part (cap key, permit key, storage facts) goes to the relay
+            let (client, exec, task) = session::serve_exec(ready, stop);
+            let exec = pipeline::exec::ExecClient::new(client.clone(), exec);
+            let front =
+                std::sync::Arc::new(front.into_pipeline(meta::MetaClient::new(client), exec));
             let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
             tokio::select! {
                 h = task => h,
@@ -337,8 +340,12 @@ struct FrontInputs {
 
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
 impl FrontInputs {
-    /// The pipeline over the session's META client.
-    fn into_pipeline(self, meta: meta::MetaClient) -> pipeline::Pipeline {
+    /// The pipeline over the session's META and EXEC clients.
+    fn into_pipeline(
+        self,
+        meta: meta::MetaClient,
+        exec: pipeline::exec::ExecClient,
+    ) -> pipeline::Pipeline {
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
@@ -350,6 +357,7 @@ impl FrontInputs {
             ),
             config_generation: self.config_generation,
             cluster: self.cluster,
+            exec: Some(exec),
             #[cfg(test)]
             probe: pipeline::Probe::default(),
         }
