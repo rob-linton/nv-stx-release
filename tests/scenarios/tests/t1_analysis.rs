@@ -555,6 +555,16 @@ fn addendum_3_ex_d0_16_rules() {
         conf(&a, "nvstx", "get")["media_note"],
         "GET read path measured cached (A4.5)"
     );
+    // a Tier 1/2 GET reads a set below RAM with the page cache kept: never a media measure (XO ruling, 6 Nov 2026)
+    let g = conf(&a, "nvstx", "get");
+    assert_eq!(g["media_measure"], false, "{g}");
+    assert!(
+        g["media_measure_note"]
+            .as_str()
+            .unwrap()
+            .starts_with("cached GET (a set below RAM"),
+        "{g}"
+    );
     done(ob);
     let ob = outbox(
         "a3-ec2",

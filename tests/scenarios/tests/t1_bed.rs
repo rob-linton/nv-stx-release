@@ -3442,3 +3442,178 @@ print(json.dumps(res))
     std::fs::remove_dir_all(d).unwrap();
     std::fs::remove_dir_all(pool).unwrap();
 }
+
+/// §6's background CPU is the host's busy time minus the arm's own processes. T1-37 r3 listed only the lb, so the
+/// storage, PD and TiKV CPU was scored as background and every window was excluded (XO ruling, 6 November 2026).
+/// - **The sampler** counts each listed PID's whole process tree, so a wrapper (`timeout`, `setsid`) counts its server
+///   child. Oracles: a hand-built process table, and the real `/proc` for a running `timeout` wrapper whose shell child
+///   burns CPU (the wrapper alone reads about 0 ticks; the tree reads the child's).
+/// - **The bed** writes every arm process to the storage host's `.pids` file: the lb and storage from the launcher, PD
+///   and TiKV from bed-meta's PID files; MinIO's server for MinIO. DENY: a role it cannot find is named, and that
+///   config's windows are then marked bg_unavailable instead of being scored on a wrong figure.
+#[test]
+fn every_co_hosted_arm_process_is_the_arms_and_never_background() {
+    let r = py(r#"
+import bg_sampler, t1_bed, t1_bed_run, os, subprocess, time, tempfile
+out = {}
+table = {'10': ('1', 0), '11': ('10', 500), '12': ('11', 300), '20': ('1', 100), '30': ('10', 50)}
+out['tree'] = bg_sampler.tree_ticks(['10', '30', '99'], table)
+p = subprocess.Popen(['timeout', '60', 'sh', '-c', 'i=0; while [ $i -lt 2000000 ]; do i=$((i+1)); done; sleep 60'])
+time.sleep(1.5)
+w = str(p.pid)
+out['real'] = [bg_sampler.pid_ticks(w), bg_sampler.tree_ticks([w])[w]]
+p.kill(); p.wait()
+d = tempfile.mkdtemp()
+class T:
+    def __init__(self, gone=()): self.calls, self.gone = [], gone
+    def run(self, h, argv, timeout=0, env=None):
+        self.calls.append(argv)
+        if 'pid' in argv and '--role' in argv:
+            return 0, {'lb': '101\n', 'storage': '102\n'}[argv[argv.index('--role') + 1]], ''
+        if argv[0] == 'cat' and argv[1].endswith('.pid'):
+            n = os.path.basename(argv[1])[:-4]
+            return (1, '', 'gone') if n in self.gone else (0, {'pd': '103\n', 'tikv': '104\n', 'minio': '105\n'}[n], '')
+        return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+cfg = {'hosts': {'storage': {'alias': 'st'}, 'client': {'alias': 'cl'}}, 'outbox': d + '/ob', 'run_dir': d,
+       'remote_dir': d, 'bindir': d, 'profile': 'rehearsal', 'arms': ['minio', 'nvstx'], 'cap_min': 180,
+       'nvstx_launcher': '/bin/true'}
+for key, gone in (('all', ()), ('tikv_gone', ('tikv',))):
+    t = T(gone)
+    r = t1_bed_run.Run(t1_bed.Session('rehearsal', cfg, transport=t, clock=lambda: 0.0))
+    r.bg, r.cuts, r.iface, r.skew = [], [], {'st': 'lo', 'cl': 'lo'}, 0.0
+    out[key] = {'bg_pids': list(r.arm_bg_pids('nvstx'))}
+    r.config(1, 'nvstx', 'put', 64 << 20, 32, 10)
+    out[key]['pidfiles'] = [a[2].split(' > ')[0] for a in t.calls
+                            if a[:2] == ['sh', '-c'] and 'printf' in a[2] and '-storage.pids' in a[2]]
+out['minio'] = list(t1_bed_run.Run(t1_bed.Session('rehearsal', cfg, transport=T(), clock=lambda: 0.0))
+                    .arm_bg_pids('minio'))
+print(json.dumps(out))
+"#);
+    // a wrapper's tree holds its children; a listed descendant counts once, under itself; a gone PID is null
+    assert_eq!(r["tree"], json!({"10": 800, "30": 50, "99": null}), "{r}");
+    let (own, tree) = (
+        r["real"][0].as_u64().unwrap(),
+        r["real"][1].as_u64().unwrap(),
+    );
+    assert!(own <= 2 && tree >= 5, "the wrapper's own ticks miss its child's CPU: {r}");
+    assert_eq!(
+        r["all"]["bg_pids"],
+        json!([{"lb": "101", "storage": "102", "pd": "103", "tikv": "104"}, []])
+    );
+    assert_eq!(
+        r["all"]["pidfiles"],
+        json!(["printf '%s\\n' 101 102 103 104"]),
+        "every arm process is listed for the storage host: {r}"
+    );
+    assert_eq!(
+        r["tikv_gone"]["bg_pids"],
+        json!([{"lb": "101", "storage": "102", "pd": "103"}, ["tikv"]])
+    );
+    assert_eq!(r["minio"], json!([{"minio": "105"}, []]));
+}
+
+/// D37 is mandatory (XO ruling, 6 November 2026, after T1-37 r3 ran unpaired: its MinIO arm never started because the
+/// bed lacked `pins.tsv`).
+/// - **The kit:** every file `minio-baseline.sh` reads beside itself (`$HERE/<name>`) is shipped to the bed's tools
+///   directory. The oracle is the script's own text.
+/// - **DENY:** in a two-arm session whose MinIO arm cannot start (minio-baseline's record write fails), the tier raises
+///   `Unpaired` before any nv-stx call, so the session closes as NoData instead of running the nv-stx arm alone.
+/// - **PRESERVE:** a MinIO-only session records MinIO's NoData and goes on; a two-arm session whose MinIO starts goes
+///   on to the nv-stx arm.
+/// - **analysis-src:** the closing analysis refuses a `src` outside `evidence/` (r3's analysis exited 2), so precheck
+///   refuses it first; an `evidence/` path and the default pass.
+#[test]
+fn a_two_arm_session_never_runs_the_nvstx_arm_unpaired() {
+    let r = py(r#"
+import t1_bed, t1_bed_run, os, re, tempfile
+out = {}
+class T:
+    def __init__(self, rc=0): self.calls, self.rc = [], rc
+    def run(self, h, argv, timeout=0, env=None):
+        self.calls.append(argv)
+        if any(str(a).endswith('minio-baseline.sh') for a in argv) and 'start' in argv:
+            return self.rc, '', 'minio-baseline: could not write the record'
+        return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+d = tempfile.mkdtemp()
+def cfg(arms, profile='rehearsal'):
+    return {'hosts': {'storage': {'alias': 'st'}, 'client': {'alias': 'cl'}}, 'outbox': d + '/ob', 'run_dir': d,
+            'remote_dir': d, 'bindir': d, 'profile': profile, 'arms': arms, 'cap_min': 180,
+            'nvstx_launcher': '/bin/true', 'drives': ['/x']}
+r = t1_bed_run.Run(t1_bed.Session('bed', cfg(['minio', 'nvstx'], 'bed'), transport=T(), clock=lambda: 0.0))
+ms = r.local_tools['minio-baseline.sh']
+beside = sorted(set(re.findall(r'\$HERE/([A-Za-z0-9_.-]+)', open(ms).read())))
+out['beside'] = {n: n in r.local_tools and os.path.isfile(r.local_tools[n]) and r.tool(n) == os.path.join(d, 'tools', n)
+                 for n in beside}
+for key, arms, rc in (('paired_fails', ['minio', 'nvstx'], 3), ('minio_only_fails', ['minio'], 3),
+                      ('paired_starts', ['minio', 'nvstx'], 0)):
+    t = T(rc)
+    s = t1_bed.Session('rehearsal', cfg(arms), transport=t, clock=lambda: 0.0)
+    r = t1_bed_run.Run(s)
+    r.bg, r.cuts, r.iface, r.skew = [], [], {'st': 'lo', 'cl': 'lo'}, 0.0
+    try:
+        r.tier(1, [('put', 64 << 20, 32)], 10)
+        res = 'returned'
+    except t1_bed_run.Unpaired:
+        res = 'Unpaired'
+    out[key] = [res, any(a == '/bin/true' or str(a).endswith('bed-meta.py') for c in t.calls for a in c),
+                [x['step'] for x in s.ledger if x['step'].startswith('tier 1 nvstx')]]
+pre = lambda c: [ok for i, ok, _ in t1_bed.precheck('rehearsal', c) if i == 'analysis-src']
+out['src'] = [pre({}), pre({'src': 'evidence/runs/t1-37-r4/README.md'}), pre({'src': 'main 59166915d (T1-37 r3)'})]
+print(json.dumps(out))
+"#);
+    assert_eq!(r["beside"], json!({"pins.tsv": true}), "{r}");
+    assert_eq!(
+        r["paired_fails"],
+        json!(["Unpaired", false, []]),
+        "no nv-stx call: {r}"
+    );
+    assert_eq!(r["minio_only_fails"], json!(["returned", false, []]));
+    assert_eq!(
+        r["paired_starts"][0], "returned",
+        "MinIO started: the nv-stx arm is next: {r}"
+    );
+    assert!(
+        !r["paired_starts"][2].as_array().unwrap().is_empty(),
+        "the nv-stx arm's tier step was reached: {r}"
+    );
+    assert_eq!(r["src"], json!([[true], [true], [false]]));
+}
+
+/// A GET is a media measure only at or below the stage-A read ceiling (XO ruling, 6 November 2026: T1-37 r3's GET ran
+/// at 4.64 GB/s against a 2.897 GB/s read ceiling, so the page cache served it). Tier 4's uncached pass (a set of
+/// 1.5 x RAM read once, A3.9) is the media GET: above the ceiling it is NoData and not a media measure, and a MinIO
+/// pass above it voids the comparison; at or below, it is assessed against min(L, read) as before.
+#[test]
+fn an_uncached_get_above_the_read_ceiling_is_not_a_media_measure() {
+    let r = py(r#"
+import os
+sys.path.insert(0, os.path.dirname(sys.path[0]))
+import t1_analyse
+summ = {'content': 'random', 'refused': {}, 'product_failure': False}
+out = {}
+for key, gbs in (('above', 4.64), ('at', 2.897), ('below', 2.5)):
+    t1_analyse.uncached_pass = lambda d_, arm, name, g=gbs: (g, dict(summ))
+    a = t1_analyse.uncached_assessment('x', {'nvstx': 'n', 'minio': 'm'}, 4.1, {'read_gb_per_s': 2.897})
+    out[key] = [a.get('media_measure'), a['status'], a.get('comparison')]
+print(json.dumps(out))
+"#);
+    assert_eq!(r["above"][0], json!({"nvstx": false, "minio": false}), "{r}");
+    assert!(
+        r["above"][1]
+            .as_str()
+            .unwrap()
+            .starts_with("NoData: the nv-stx uncached pass (4.640 GB/s) is above"),
+        "{r}"
+    );
+    assert!(r["above"][2].as_str().unwrap().starts_with("void:"), "{r}");
+    assert_eq!(
+        r["at"],
+        json!([{"nvstx": true, "minio": true}, "not demonstrated (single pass, no CI)", null])
+    );
+    // 2.5 / min(4.1, 2.897) = 86 % < 90 %
+    assert_eq!(r["below"][1], "defect candidate (single pass)");
+}
