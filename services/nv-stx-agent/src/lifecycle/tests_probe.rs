@@ -6,7 +6,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::probe::{PlatformProber, ProbeError, snapshot};
+use nv_stx_package::DeploymentProfile;
+
+use super::facts::ProbeSnapshot;
+use super::probe::{MissingFacts, PlatformProber, ProbeError, snapshot_for};
+
+/// The card (`bluefield`) snapshot these tests pin, in every build: with `--all-features` the `generic` feature makes
+/// the agent's own `snapshot` the host one, which has its own tests below.
+fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts> {
+    snapshot_for(p, DeploymentProfile::Bluefield)
+}
 
 /// A fresh, empty temp root, unique per call.
 fn root(tag: &str) -> PathBuf {
@@ -585,4 +594,169 @@ fn the_card_facts_grammar_fails_closed() {
     let e = snapshot(&injected(&r)).unwrap_err();
     assert_eq!(e.facts.len(), 7, "{e}");
     let _ = std::fs::remove_dir_all(r);
+}
+
+/// The b1 bed host's files (EC2 c7i.16xlarge, Ubuntu 22.04: systemd under `/usr/lib/systemd/`), values from the
+/// committed generic BOM `evidence/bom/generic-x86_64-c7i.16xlarge-dev/`.
+fn b1_like(root: &Path) {
+    put(root, "proc/sys/kernel/osrelease", b"6.8.0-1066-aws\n");
+    put(
+        root,
+        "etc/os-release",
+        b"NAME=\"Ubuntu\"\nVERSION_ID=\"22.04\"\nID=ubuntu\nID_LIKE=debian\n",
+    );
+    put(
+        root,
+        "proc/mounts",
+        b"cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n",
+    );
+    put(
+        root,
+        "proc/self/maps",
+        b"7f00000-7f01000 r-xp 00000000 103:02 1 /usr/lib/x86_64-linux-gnu/libc.so.6\n",
+    );
+    put(
+        root,
+        "usr/lib/x86_64-linux-gnu/libc.so.6",
+        b"\x7fELF\0GNU C Library (Ubuntu GLIBC 2.35-0ubuntu3.11) stable release version 2.35.\n\0",
+    );
+    put(root, "usr/lib/systemd/libsystemd-shared-249.so", b"");
+    put(
+        root,
+        "sys/devices/virtual/dmi/id/sys_vendor",
+        b"Amazon EC2\n",
+    );
+    put(
+        root,
+        "sys/devices/virtual/dmi/id/product_name",
+        b"c7i.16xlarge\n",
+    );
+    let cpu = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8488C\n\n\
+               processor\t: 1\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) Platinum 8488C\n";
+    put(root, "proc/cpuinfo", cpu.as_bytes());
+}
+
+/// Ubuntu 22.04 keeps `libsystemd-shared` in `/usr/lib/systemd/`: found there, one version across both directories,
+/// two distinct versions ambiguous, neither directory absent.
+#[test]
+fn systemd_is_read_from_usr_lib_systemd_too() {
+    let r = root("sd22");
+    assert_eq!(injected(&r).systemd(), Err(ProbeError::Absent));
+    put(&r, "usr/lib/systemd/libsystemd-shared-249.so", b"");
+    assert_eq!(injected(&r).systemd().unwrap(), "249");
+    put(
+        &r,
+        &format!("{}/libsystemd-shared-249.so", multiarch_systemd()),
+        b"",
+    );
+    assert_eq!(injected(&r).systemd().unwrap(), "249", "same version twice");
+    put(
+        &r,
+        &format!("{}/libsystemd-shared-255.so", multiarch_systemd()),
+        b"",
+    );
+    assert_eq!(injected(&r).systemd(), Err(ProbeError::Ambiguous));
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// The instance type is the DMI product name only on an EC2 vendor; no DMI or another vendor is none; an EC2 vendor
+/// without a product name is unreadable, never none.
+#[test]
+fn the_instance_type_is_read_only_on_ec2() {
+    let r = root("dmi");
+    assert_eq!(injected(&r).instance_type(), Ok(None), "no DMI");
+    put(&r, "sys/devices/virtual/dmi/id/sys_vendor", b"Amazon EC2\n");
+    assert_eq!(injected(&r).instance_type(), Err(ProbeError::Unreadable));
+    put(
+        &r,
+        "sys/devices/virtual/dmi/id/product_name",
+        b"c7i.16xlarge\n",
+    );
+    assert_eq!(
+        injected(&r).instance_type().unwrap().as_deref(),
+        Some("c7i.16xlarge")
+    );
+    put(&r, "sys/devices/virtual/dmi/id/sys_vendor", b"Dell Inc.\n");
+    assert_eq!(
+        injected(&r).instance_type(),
+        Ok(None),
+        "a server model is not an instance type"
+    );
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// The CPU model is the one distinct `model name`; none reported is none; two distinct are ambiguous; no cpuinfo is
+/// absent (a missing fact, not none).
+#[test]
+fn the_cpu_model_needs_one_distinct_model_name() {
+    let r = root("cpu");
+    assert_eq!(injected(&r).cpu_model(), Err(ProbeError::Absent));
+    put(&r, "proc/cpuinfo", b"processor\t: 0\nBogoMIPS\t: 50.00\n");
+    assert_eq!(injected(&r).cpu_model(), Ok(None), "an Arm cpuinfo");
+    put(
+        &r,
+        "proc/cpuinfo",
+        b"model name\t: Intel(R) Xeon(R) Platinum 8488C\nmodel name\t: Intel(R) Xeon(R) Platinum 8488C\n",
+    );
+    assert_eq!(
+        injected(&r).cpu_model().unwrap().as_deref(),
+        Some("Intel(R) Xeon(R) Platinum 8488C")
+    );
+    put(
+        &r,
+        "proc/cpuinfo",
+        b"model name\t: Intel(R) Xeon(R) Platinum 8488C\nmodel name\t: AMD EPYC 9R14\n",
+    );
+    assert_eq!(injected(&r).cpu_model(), Err(ProbeError::Ambiguous));
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// A `generic-host` snapshot (OD-DEP-32 (a)): the host facts are read, the card facts are not probed and stay empty
+/// (no card-facts file is consulted, even injected); an empty root names the OS facts and the CPU model as missing,
+/// never a card fact.
+#[test]
+fn the_generic_snapshot_reads_host_facts_and_no_card_facts() {
+    let r = root("generic");
+    b1_like(&r);
+    let s = snapshot_for(&injected(&r), DeploymentProfile::GenericHost).unwrap();
+    assert_eq!(
+        s.host_class.as_deref(),
+        Some(format!("generic-{}-nvme", std::env::consts::ARCH)).as_deref()
+    );
+    assert_eq!(s.instance_type.as_deref(), Some("c7i.16xlarge"));
+    assert_eq!(
+        s.cpu_model.as_deref(),
+        Some("Intel(R) Xeon(R) Platinum 8488C")
+    );
+    assert_eq!(
+        (s.kernel.as_str(), s.glibc.as_str(), s.systemd.as_str()),
+        ("6.8.0-1066-aws", "2.35", "249")
+    );
+    assert_eq!(
+        (
+            s.card_part_number.as_str(),
+            s.card_psid.as_str(),
+            s.bsp.as_str(),
+            s.firmware.as_str(),
+            s.doca.as_deref()
+        ),
+        ("", "", "", "", None)
+    );
+    let _ = std::fs::remove_dir_all(r);
+
+    let empty = root("generic-empty");
+    let e = snapshot_for(&injected(&empty), DeploymentProfile::GenericHost).unwrap_err();
+    let names: Vec<&str> = e.facts.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        names,
+        [
+            "os",
+            "os.kernel",
+            "os.glibc",
+            "os.systemd",
+            "os.cgroup_mode",
+            "host.cpu_model"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(empty);
 }

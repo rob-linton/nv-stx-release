@@ -346,8 +346,9 @@ mod bed {
         );
         put(&probe, "nv-stx-test/card-facts", card_facts().as_bytes());
         let share = dir.join("share");
-        let digest = field("bom_digest");
-        put(&share, &format!("bom/{digest}.json"), r2_raw().as_bytes());
+        host_files(&probe);
+        let (digest, bom) = bound_bom();
+        put(&share, &format!("bom/{digest}.json"), bom.as_bytes());
         put(
             &share,
             "presets/empty-core@1.json",
@@ -365,6 +366,64 @@ mod bed {
             node_toml,
             port,
         }
+    }
+
+    /// The digest and text of the BOM the bed's preset binds: the fsp01 card's r2 record in a `bluefield` build.
+    #[cfg(not(feature = "generic"))]
+    pub(super) fn bound_bom() -> (String, String) {
+        (field("bom_digest"), r2_raw())
+    }
+
+    /// The host facts below the probe root: none in a `bluefield` build (the card facts file is written instead).
+    #[cfg(not(feature = "generic"))]
+    fn host_files(_probe: &Path) {}
+
+    /// In a `generic` build (`--all-features`), the EC2 host facts the generic BOM names (SEAM-19 OD-DEP-32 (a)).
+    #[cfg(feature = "generic")]
+    fn host_files(probe: &Path) {
+        put(
+            probe,
+            "sys/devices/virtual/dmi/id/sys_vendor",
+            b"Amazon EC2\n",
+        );
+        put(
+            probe,
+            "sys/devices/virtual/dmi/id/product_name",
+            b"c7i.16xlarge\n",
+        );
+        put(
+            probe,
+            "proc/cpuinfo",
+            b"model name\t: Intel(R) Xeon(R) Platinum 8488C\n",
+        );
+    }
+
+    /// In a `generic` build: a generic-host BOM of this machine's host class with the r2 OS values the probe root
+    /// holds; the digest is recomputed by `nv_stx_config::bom::digest_of` (the bound path then re-checks it four
+    /// ways). Deterministic, so a test can name the same digest.
+    #[cfg(feature = "generic")]
+    pub(super) fn bound_bom() -> (String, String) {
+        let mut v = serde_json::json!({
+            "schema": "nv-stx.platform-bom.v1",
+            "status": "proposed",
+            "host": {
+                "host_class": format!("generic-{}-nvme", std::env::consts::ARCH),
+                "instance_type": "c7i.16xlarge",
+                "cpu_model": "Intel(R) Xeon(R) Platinum 8488C",
+            },
+            "os": {
+                "kernel": field("kernel"),
+                "glibc": field("glibc"),
+                "systemd": field("systemd"),
+                "cgroup_mode": "cgroup2fs",
+            },
+            "doca": null,
+        });
+        let digest = nv_stx_config::bom::digest_of(&v).unwrap_or_else(|e| {
+            panic!("harness: the bed's generic BOM has no digest (NO DATA): {e}")
+        });
+        v["bom_digest"] = serde_json::Value::String(digest.clone());
+        (digest, v.to_string())
     }
 
     /// The test's notification socket (a path datagram socket) and its `NOTIFY_SOCKET` value.
@@ -528,11 +587,28 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
 fn a_bom_mismatch_exits_69_naming_the_fields_and_never_readies() {
     healthy();
     let b = bed::new("mismatch");
-    let facts = bed::card_facts().replace(
-        &format!("firmware={}", bed::field("firmware")),
-        "firmware=32.0.0",
-    );
-    put(&b.probe, "nv-stx-test/card-facts", facts.as_bytes());
+    // a card dimension in a `bluefield` build; a host dimension in a `generic` build (OD-DEP-32 (a))
+    #[cfg(not(feature = "generic"))]
+    let (wanted, found) = {
+        let facts = bed::card_facts().replace(
+            &format!("firmware={}", bed::field("firmware")),
+            "firmware=32.0.0",
+        );
+        put(&b.probe, "nv-stx-test/card-facts", facts.as_bytes());
+        ("firmware expected 32.50.1002 found 32.0.0", "firmware")
+    };
+    #[cfg(feature = "generic")]
+    let (wanted, found) = {
+        put(
+            &b.probe,
+            "sys/devices/virtual/dmi/id/product_name",
+            b"c7i.8xlarge\n",
+        );
+        (
+            "host.instance_type expected c7i.16xlarge found c7i.8xlarge",
+            "host.instance_type",
+        )
+    };
     put(
         &b.probe,
         "proc/sys/kernel/osrelease",
@@ -544,10 +620,7 @@ fn a_bom_mismatch_exits_69_naming_the_fields_and_never_readies() {
     let (code, err) = run(&argv, &[("NOTIFY_SOCKET", &path)]);
     assert_eq!(code, 69, "{err}");
     assert!(err.contains("DEP_PLATFORM_UNSUPPORTED"), "{err}");
-    assert!(
-        err.contains("firmware expected 32.50.1002 found 32.0.0"),
-        "{err}"
-    );
+    assert!(err.contains(wanted), "{found}: {err}");
     assert!(
         err.contains("os.kernel expected 6.8.0-1030-bluefield found 6.8.0-1031-bluefield"),
         "{err}"
@@ -568,23 +641,28 @@ fn a_bom_mismatch_exits_69_naming_the_fields_and_never_readies() {
 fn a_missing_or_empty_fact_exits_78_naming_it() {
     healthy();
     let b = bed::new("missing");
-    std::fs::remove_file(b.probe.join("nv-stx-test/card-facts")).unwrap();
+    // the card facts in a `bluefield` build; the CPU model in a `generic` build (OD-DEP-32 (a))
+    #[cfg(not(feature = "generic"))]
+    let (file, names) = (
+        "nv-stx-test/card-facts",
+        &[
+            "card.psid (absent)",
+            "firmware (absent)",
+            "doca.release (absent)",
+        ][..],
+    );
+    #[cfg(feature = "generic")]
+    let (file, names) = ("proc/cpuinfo", &["host.cpu_model (absent)"][..]);
+    let saved = std::fs::read(b.probe.join(file)).unwrap();
+    std::fs::remove_file(b.probe.join(file)).unwrap();
     let args = b.args();
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let (code, err) = run(&argv, &[]);
     assert_eq!(code, 78, "{err}");
-    for name in [
-        "card.psid (absent)",
-        "firmware (absent)",
-        "doca.release (absent)",
-    ] {
+    for name in names {
         assert!(err.contains(name), "{name}: {err}");
     }
-    put(
-        &b.probe,
-        "nv-stx-test/card-facts",
-        bed::card_facts().as_bytes(),
-    );
+    put(&b.probe, file, &saved);
     put(&b.probe, "proc/sys/kernel/osrelease", b"\n");
     let (code, err) = run(&argv, &[]);
     assert_eq!(code, 78, "{err}");
@@ -598,23 +676,19 @@ fn a_missing_or_empty_fact_exits_78_naming_it() {
 fn a_bom_not_bound_to_the_preset_exits_78() {
     healthy();
     let b = bed::new("unbound");
-    let digest = bed::field("bom_digest");
+    let (digest, bound) = bed::bound_bom();
     let args = b.args();
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // the PRESERVE twin passes the BOM step (the run reaches READY in ready_then_watchdog_then_sigterm_stops_cleanly)
-    let edited = bed::r2_raw().replace("\"glibc\": \"2.39\"", "\"glibc\": \"2.40\"");
-    assert_ne!(edited, bed::r2_raw(), "harness: edit did not apply");
+    let edited = bound.replace("\"2.39\"", "\"2.40\"");
+    assert_ne!(edited, bound, "harness: edit did not apply");
     put(&b.share, &format!("bom/{digest}.json"), edited.as_bytes());
     let (code, err) = run(&argv, &[]);
     assert_eq!(code, 78, "{err}");
     assert!(err.contains(&format!("BOM `{digest}`")), "{err}");
     // the r2 record under another name, and a preset binding that name
     let other = "1".repeat(64);
-    put(
-        &b.share,
-        &format!("bom/{other}.json"),
-        bed::r2_raw().as_bytes(),
-    );
+    put(&b.share, &format!("bom/{other}.json"), bound.as_bytes());
     put(
         &b.share,
         "presets/empty-core@1.json",
@@ -633,7 +707,7 @@ fn a_bom_not_bound_to_the_preset_exits_78() {
 fn an_absent_bom_exits_78_naming_it() {
     healthy();
     let b = bed::new("bom-absent");
-    let digest = bed::field("bom_digest");
+    let (digest, _) = bed::bound_bom();
     let args = b.args();
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let bom = b.share.join(format!("bom/{digest}.json"));

@@ -55,6 +55,9 @@ fn fsp01_facts() -> NodeFacts {
         glibc: s("os.glibc"),
         systemd: s("os.systemd"),
         cgroup_mode: s("os.cgroup_mode"),
+        host_class: None,
+        instance_type: None,
+        cpu_model: None,
     }
 }
 
@@ -81,6 +84,9 @@ fn changed(mut f: NodeFacts, d: Dimension) -> NodeFacts {
         Dimension::Glibc => f.glibc = x,
         Dimension::Systemd => f.systemd = x,
         Dimension::CgroupMode => f.cgroup_mode = x,
+        Dimension::HostClass => f.host_class = Some(x),
+        Dimension::InstanceType => f.instance_type = Some(x),
+        Dimension::CpuModel => f.cpu_model = Some(x),
     }
     f
 }

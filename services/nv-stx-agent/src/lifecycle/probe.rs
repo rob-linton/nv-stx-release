@@ -12,8 +12,12 @@
 //!   `PlatformFacts.kernel`;
 //! - glibc: the one `release version <X.Y>` string inside the `libc.so.6` that `/proc/self/maps` names as executable,
 //!   read up to a hard cap (`2.39`);
-//! - systemd: `N` of the one `libsystemd-shared-<N>.so` in `/usr/lib/<multiarch>/systemd/` (`255`): the installed
-//!   version, as `systemctl --version` (the BOM's source) reports it, not PID 1's;
+//! - systemd: `N` of the one `libsystemd-shared-<N>.so` in `/usr/lib/<multiarch>/systemd/` (`255`) or
+//!   `/usr/lib/systemd/` (Ubuntu 22.04: `249`): the installed version, as `systemctl --version` (the BOM's source)
+//!   reports it, not PID 1's;
+//! - on a `generic-host` build only (SEAM-19 OD-DEP-32 (a)): the EC2 instance type from the DMI `product_name` when
+//!   `sys_vendor` is `Amazon EC2` (else none), and the one CPU `model name` in `/proc/cpuinfo` (else none); the card
+//!   facts below are not probed there (a generic host has none, §3.28.1);
 //! - cgroup mode: the `/proc/mounts` entry mounted exactly at `/sys/fs/cgroup`; `cgroup2` is `stat -fc %T`'s
 //!   `cgroup2fs` (the BOM's source), any other type passes through verbatim and so mismatches (69);
 //! - os: `<ID>-<VERSION_ID>` from os-release, valid under the manifest `target.os` grammar
@@ -251,30 +255,83 @@ impl PlatformProber {
         })
     }
 
-    /// The installed systemd version from `libsystemd-shared-N.so` under `/usr/lib/<multiarch>/systemd/` (the
-    /// installed package's version, as the BOM's `systemctl --version` oracle reports it, not PID 1's).
+    /// The installed systemd version from `libsystemd-shared-N.so` under `/usr/lib/<multiarch>/systemd/` (Ubuntu
+    /// 24.04) or `/usr/lib/systemd/` (Ubuntu 22.04, the b1 bed host): the installed package's version, as the BOM's
+    /// `systemctl --version` oracle reports it, not PID 1's. Both directories are read; one version across them.
     pub(crate) fn systemd(&self) -> Result<String, ProbeError> {
-        let dir = self.resolve(&format!(
-            "/usr/lib/{}-linux-gnu/systemd",
-            std::env::consts::ARCH
-        ))?;
-        let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => ProbeError::Absent,
-            _ => ProbeError::Unreadable,
-        })?;
         let mut versions = BTreeSet::new();
-        for entry in entries {
-            let name = entry.map_err(|_| ProbeError::Unreadable)?.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if let Some(n) = name
-                .strip_prefix("libsystemd-shared-")
-                .and_then(|r| r.strip_suffix(".so"))
-                .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
-            {
-                versions.insert(n.to_owned());
+        let mut any_dir = false;
+        for abs in [
+            format!("/usr/lib/{}-linux-gnu/systemd", std::env::consts::ARCH),
+            "/usr/lib/systemd".to_owned(),
+        ] {
+            let dir = match self.resolve(&abs) {
+                Err(ProbeError::Absent) => continue,
+                other => other?,
+            };
+            let entries = match std::fs::read_dir(&dir) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other.map_err(|_| ProbeError::Unreadable)?,
+            };
+            any_dir = true;
+            for entry in entries {
+                let name = entry.map_err(|_| ProbeError::Unreadable)?.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if let Some(n) = name
+                    .strip_prefix("libsystemd-shared-")
+                    .and_then(|r| r.strip_suffix(".so"))
+                    .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                {
+                    versions.insert(n.to_owned());
+                }
             }
         }
+        if !any_dir {
+            return Err(ProbeError::Absent);
+        }
         single(versions)
+    }
+
+    /// The EC2 instance type (SEAM-19 OD-DEP-32 (a), `HostMatch.instance_type`): the DMI `product_name`, read only
+    /// when the DMI `sys_vendor` is `Amazon EC2` (elsewhere `product_name` is a server model, never an instance type).
+    /// No DMI, or another vendor, is `Ok(None)`: this host has no instance type.
+    pub(crate) fn instance_type(&self) -> Result<Option<String>, ProbeError> {
+        let vendor = match self.read_text("/sys/devices/virtual/dmi/id/sys_vendor", MAX_SMALL) {
+            Err(ProbeError::Absent) => return Ok(None),
+            other => other?,
+        };
+        if vendor.trim_end_matches('\n') != "Amazon EC2" {
+            return Ok(None);
+        }
+        let t = self
+            .read_text("/sys/devices/virtual/dmi/id/product_name", MAX_SMALL)
+            .map_err(|e| match e {
+                // an EC2 vendor without a product name is not "no instance type"
+                ProbeError::Absent => ProbeError::Unreadable,
+                other => other,
+            })?;
+        one_token(t.strip_suffix('\n').unwrap_or(&t)).map(Some)
+    }
+
+    /// The CPU model name (`HostMatch.cpu_model`): the one distinct `model name` value in `/proc/cpuinfo`, trimmed.
+    /// None reported (Arm cores print no `model name`) is `Ok(None)`; two distinct models are ambiguous.
+    pub(crate) fn cpu_model(&self) -> Result<Option<String>, ProbeError> {
+        let t = self.read_text("/proc/cpuinfo", MAX_TABLE)?;
+        let models: BTreeSet<&str> = t
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                (k.trim_end() == "model name").then_some(v.trim())
+            })
+            .collect();
+        match single(models) {
+            Err(ProbeError::Absent) => Ok(None),
+            Err(e) => Err(e),
+            Ok(m) if !m.is_empty() && m.bytes().all(|c| c == b' ' || c.is_ascii_graphic()) => {
+                Ok(Some(m.to_owned()))
+            }
+            Ok(_) => Err(ProbeError::Unreadable),
+        }
     }
 
     /// The Rust target triple of this build (a closed list, `TargetTriple`).
@@ -340,9 +397,33 @@ fn deployment_profile() -> DeploymentProfile {
 /// # Errors
 /// [`MissingFacts`] listing all of them (exit 78).
 pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts> {
+    snapshot_for(p, deployment_profile())
+}
+
+/// The card facts of a snapshot; all empty (and no DOCA) on a generic host, which has no card (SEAM-19 §3.28.1).
+#[derive(Default)]
+struct CardSnap {
+    part_number: String,
+    psid: String,
+    generation: String,
+    execution_mode: String,
+    firmware: String,
+    bsp: String,
+    doca: Option<String>,
+}
+
+/// [`snapshot`] for `deployment_profile`: a `bluefield` build probes the card facts and no host facts; a
+/// `generic-host` build probes the host facts (SEAM-19 OD-DEP-32 (a): instance type, CPU model) and no card facts.
+/// Every fact the profile needs has a value, or the refusal names all the missing ones.
+///
+/// # Errors
+/// [`MissingFacts`] listing all of them (exit 78).
+pub(crate) fn snapshot_for(
+    p: &PlatformProber,
+    deployment_profile: DeploymentProfile,
+) -> Result<ProbeSnapshot, MissingFacts> {
     let mut missing: Vec<(&'static str, ProbeError)> = Vec::new();
     let m = &mut missing;
-    let deployment_profile = deployment_profile();
     let triple = take(m, "triple", p.triple());
     let host_class = match deployment_profile {
         DeploymentProfile::Bluefield => None,
@@ -356,13 +437,52 @@ pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts
     let glibc = take(m, "os.glibc", p.glibc());
     let systemd = take(m, "os.systemd", p.systemd());
     let cgroup_mode = take(m, "os.cgroup_mode", p.cgroup_mode());
-    let card_part_number = take(m, "card.part_number", p.card("part_number"));
-    let card_psid = take(m, "card.psid", p.card("psid"));
-    let card_generation = take(m, "card.generation", p.card("generation"));
-    let execution_mode = take(m, "card.execution_mode", p.card("execution_mode"));
-    let firmware = take(m, "firmware", p.card("firmware"));
-    let bsp = take(m, "os.bsp", p.card("bsp"));
-    let doca = take(m, "doca.release", p.doca());
+    let (card, instance_type, cpu_model) = match deployment_profile {
+        DeploymentProfile::Bluefield => {
+            let part_number = take(m, "card.part_number", p.card("part_number"));
+            let psid = take(m, "card.psid", p.card("psid"));
+            let generation = take(m, "card.generation", p.card("generation"));
+            let execution_mode = take(m, "card.execution_mode", p.card("execution_mode"));
+            let firmware = take(m, "firmware", p.card("firmware"));
+            let bsp = take(m, "os.bsp", p.card("bsp"));
+            let doca = take(m, "doca.release", p.doca());
+            let card = match (
+                part_number,
+                psid,
+                generation,
+                execution_mode,
+                firmware,
+                bsp,
+                doca,
+            ) {
+                (
+                    Some(part_number),
+                    Some(psid),
+                    Some(generation),
+                    Some(execution_mode),
+                    Some(firmware),
+                    Some(bsp),
+                    Some(doca),
+                ) => Some(CardSnap {
+                    part_number,
+                    psid,
+                    generation,
+                    execution_mode,
+                    firmware,
+                    bsp,
+                    doca,
+                }),
+                _ => None,
+            };
+            (card, Some(None), Some(None))
+        }
+        // SEAM-19 OD-DEP-32: default (a), a generic host is matched by its host facts, never by card facts it has not
+        DeploymentProfile::GenericHost => (
+            Some(CardSnap::default()),
+            take(m, "host.instance_type", p.instance_type()),
+            take(m, "host.cpu_model", p.cpu_model()),
+        ),
+    };
     // every value present, or the refusal naming all of the absent ones: never a partial snapshot with defaults
     match (
         triple,
@@ -371,13 +491,9 @@ pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts
         glibc,
         systemd,
         cgroup_mode,
-        card_part_number,
-        card_psid,
-        card_generation,
-        execution_mode,
-        firmware,
-        bsp,
-        doca,
+        card,
+        instance_type,
+        cpu_model,
     ) {
         (
             Some(triple),
@@ -386,13 +502,9 @@ pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts
             Some(glibc),
             Some(systemd),
             Some(cgroup_mode),
-            Some(card_part_number),
-            Some(card_psid),
-            Some(card_generation),
-            Some(execution_mode),
-            Some(firmware),
-            Some(bsp),
-            Some(doca),
+            Some(card),
+            Some(instance_type),
+            Some(cpu_model),
         ) if missing.is_empty() => Ok(ProbeSnapshot {
             deployment_profile,
             host_class,
@@ -402,15 +514,17 @@ pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts
             os,
             kernel,
             glibc,
-            bsp,
-            doca,
-            card_part_number,
-            card_psid,
-            card_generation,
-            execution_mode,
-            firmware,
+            bsp: card.bsp,
+            doca: card.doca,
+            card_part_number: card.part_number,
+            card_psid: card.psid,
+            card_generation: card.generation,
+            execution_mode: card.execution_mode,
+            firmware: card.firmware,
             systemd,
             cgroup_mode,
+            instance_type,
+            cpu_model,
         }),
         _ => Err(MissingFacts { facts: missing }),
     }
