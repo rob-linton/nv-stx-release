@@ -124,7 +124,81 @@ fn record(s: NamespaceScope, akid: &str, cid: u8, state: CredentialState) -> S3C
 }
 
 type Adapter =
-    LbAdapter<Endpoints, Assignments, MemPolicyStore, (), RingSecretOpener, FixedClock, (), ()>;
+    LbAdapter<Endpoints, Assignments, MemPolicyStore, Facts, RingSecretOpener, FixedClock, (), ()>;
+
+/// (SEAM-03 0.32) The lookup tests' guard stand-in: the principal facts it lists, per exact (namespace, principal),
+/// and nothing else. Never a blanket answer: a principal or namespace not listed has no facts (M1's fallback would
+/// make every absence DENY here pass vacuously). Each row carries its own mirror generation (§12 D13), and `mirrors`
+/// holds the separate `principal_mirror()` answers a later `ReadPolicyState` would see, which `principal_facts` never
+/// consults (the one-snapshot DENY gives them a different value).
+struct Facts {
+    rows: Vec<(NamespaceScope, PrincipalId, PrincipalFacts, NonZeroU64)>,
+    mirrors: Vec<(NamespaceScope, PrincipalId, NonZeroU64)>,
+}
+
+/// The generation [`Facts::of`] gives every row.
+const ROW_GEN: u64 = 3;
+
+impl Facts {
+    /// Rows at generation [`ROW_GEN`], with no sibling `principal_mirror()` answers.
+    fn of(rows: Vec<(NamespaceScope, PrincipalId, PrincipalFacts)>) -> Self {
+        Self {
+            rows: rows
+                .into_iter()
+                .map(|(s, p, f)| (s, p, f, NonZeroU64::new(ROW_GEN).unwrap()))
+                .collect(),
+            mirrors: vec![],
+        }
+    }
+}
+
+impl crate::lb_adapter::seal::Sealed for Facts {}
+
+impl GuardStandIns for Facts {
+    fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
+        self.mirrors
+            .iter()
+            .find(|(ms, mp, _)| ms == s && mp == p)
+            .map(|(.., g)| *g)
+    }
+    fn principal_facts(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<FencedFacts> {
+        self.rows
+            .iter()
+            .find(|(fs, fp, ..)| fs == s && fp == p)
+            .map(|(.., f, g)| FencedFacts {
+                facts: *f,
+                mirror_generation: *g,
+            })
+    }
+    fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> {
+        None
+    }
+    fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> {
+        None
+    }
+    fn namespace_authority(&self, _: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        None
+    }
+}
+
+/// A local user homed in tenant `[t; 16]`, membership active.
+fn local_user_active(t: u8) -> PrincipalFacts {
+    PrincipalFacts {
+        kind: PrincipalKind::LocalUser,
+        home: PrincipalHome::Tenant(TenantId::from_bytes([t; 16]).unwrap()),
+        membership: MembershipFact::Active,
+    }
+}
+
+/// The credential principal `0x50` of every stored record.
+fn p50() -> PrincipalId {
+    PrincipalId::from_bytes([0x50; 16]).unwrap()
+}
+
+/// The default stand-in: principal `0x50`'s facts in namespace A only.
+fn facts_a() -> Facts {
+    Facts::of(vec![(scope(0x11, 0x22), p50(), local_user_active(0x11))])
+}
 
 /// Namespace A holds the active AKID and a revoked, a disabled and an expired one; namespace B holds a foreign key.
 /// Every credential is stored as its real coupled `0x08`/`0x45` rows (SEAM-03 0.21).
@@ -174,11 +248,15 @@ fn store() -> MemPolicyStore {
 }
 
 fn adapter_over(store: MemPolicyStore) -> Adapter {
+    adapter_with(store, facts_a())
+}
+
+fn adapter_with(store: MemPolicyStore, guards: Facts) -> Adapter {
     LbAdapter::new(AdapterPorts {
         endpoints: Endpoints,
         assignments: Assignments,
         store,
-        guards: (),
+        guards,
         opener: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),
         clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
         ring: (),
@@ -325,6 +403,343 @@ fn deny_foreign_and_missing_keys_answer_identically() {
             "{akid}"
         );
     }
+}
+
+// --- SEAM-03 0.32: the principal's facts ---------------------------------------------------------------------------
+
+/// Decodes a namespace-A answer.
+fn answer_a(bytes: &[u8]) -> CredentialAnswer {
+    wire::decode_credential_answer(bytes, &scope(0x11, 0x22).namespace).unwrap()
+}
+
+#[test]
+fn preserve_the_principal_facts_ride_in_the_answer() {
+    let service_system = PrincipalFacts {
+        kind: PrincipalKind::ServiceAccount,
+        home: PrincipalHome::System,
+        membership: MembershipFact::Active,
+    };
+    for facts in [local_user_active(0x11), service_system] {
+        let a = adapter_with(store(), Facts::of(vec![(scope(0x11, 0x22), p50(), facts)]));
+        let ans = answer_a(&lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap());
+        assert_eq!(
+            PrincipalFacts {
+                kind: ans.principal_kind,
+                home: ans.principal_home,
+                membership: ans.membership,
+            },
+            facts
+        );
+        // (§12 D13) with the generation of the row the facts came from
+        assert_eq!(ans.principal_mirror_generation.get(), ROW_GEN);
+        // the key is unchanged by the facts: SEAM-14's derivation of the fixture secret
+        assert_eq!(
+            ans.k_signing.expose(),
+            &*sigv4_signing_key(&secret(), DATE, REGION)
+        );
+        assert_eq!(ans.principal, p50());
+    }
+}
+
+#[test]
+fn deny_inactive_membership_is_a_normal_answer_carrying_inactive() {
+    let inactive = PrincipalFacts {
+        membership: MembershipFact::Inactive,
+        ..local_user_active(0x11)
+    };
+    let a = adapter_with(
+        store(),
+        Facts::of(vec![(scope(0x11, 0x22), p50(), inactive)]),
+    );
+    // XO ruling (i): Inactive is a normal answer (the lb refuses it at check 4 after the signature), never the unknown
+    // key; the key is still derived, byte for byte the Active case's
+    let ans = answer_a(&lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap());
+    assert_eq!(ans.membership, MembershipFact::Inactive);
+    assert_eq!(
+        (ans.principal_kind, ans.principal_home),
+        (
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(scope(0x11, 0x22).tenant)
+        )
+    );
+    let active = answer_a(&lookup(&adapter(), &lb(), &request(0x45, 7, AKID)).unwrap());
+    assert_eq!(active.membership, MembershipFact::Active);
+    assert_eq!(ans.k_signing.expose(), active.k_signing.expose());
+    // a revoked key of the same inactive principal stays revoked: derive (check 3) runs before the facts (check 4)
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
+        auz::AUZ_CREDENTIAL_REVOKED
+    );
+}
+
+#[test]
+fn deny_no_facts_answers_byte_identically_to_an_unknown_key() {
+    let other_ns = Facts::of(vec![(scope(0x11, 0x23), p50(), local_user_active(0x11))]);
+    let other_principal = Facts::of(vec![(
+        scope(0x11, 0x22),
+        PrincipalId::from_bytes([0x51; 16]).unwrap(),
+        local_user_active(0x11),
+    )]);
+    // the administrative 0x04 Principal record of 0x50 planted in the store: the adapter never reads it, so it is no
+    // fallback for missing namespace facts
+    // (key_format 1, administrative, tenant scope 0x01 + tenant 0x11, family 0x04, principal_id)
+    let admin_key = [
+        &[0x01u8, 0x20, 0x01][..],
+        &[0x11; 16],
+        &[0x04],
+        p50().as_bytes(),
+    ]
+    .concat();
+    nv_stx_metadata::families::validate_key(&admin_key).expect("harness: a valid 0x04 key");
+    let mut planted = store();
+    planted.insert(admin_key, vec![0x4D, 0x44, 0x01]);
+    for (what, a) in [
+        ("no facts", adapter_with(store(), Facts::of(vec![]))),
+        ("another namespace only", adapter_with(store(), other_ns)),
+        (
+            "another principal only",
+            adapter_with(store(), other_principal),
+        ),
+        (
+            "administrative record only",
+            adapter_with(planted, Facts::of(vec![])),
+        ),
+    ] {
+        let absent = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err(what);
+        let unknown = lookup(&a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")).expect_err(what);
+        assert_eq!(absent.code(), auz::AUZ_CREDENTIAL_UNKNOWN, "{what}");
+        assert_eq!(absent.code(), unknown.code(), "{what}");
+        assert_eq!(format!("{absent}"), format!("{unknown}"), "{what}");
+        assert_eq!(format!("{absent:?}"), format!("{unknown:?}"), "{what}");
+        // the facts are read after derive: a revoked key answers revoked whatever the facts
+        assert_eq!(
+            code(lookup(&a, &lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
+            auz::AUZ_CREDENTIAL_REVOKED,
+            "{what}"
+        );
+    }
+    // PRESERVE pair: the same store and key with namespace A's facts answer
+    lookup(&adapter(), &lb(), &request(0x45, 7, AKID)).unwrap();
+}
+
+#[test]
+fn deny_facts_homed_in_another_tenant_answer_byte_identically_to_an_unknown_key() {
+    // (post-gate delta of 6 November 2026, security LOW-2) namespace A (tenant 0x11) mirrors principal 0x50 with a
+    // home in tenant 0x12: corruption (SEAM-02 INV-DM-30), refused in depth exactly as a key with no 0x08 record
+    let foreign_home = Facts::of(vec![(scope(0x11, 0x22), p50(), local_user_active(0x12))]);
+    let a = adapter_with(store(), foreign_home);
+    let foreign = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("foreign home");
+    let unknown =
+        lookup(&a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")).expect_err("unknown key");
+    assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(foreign.code(), unknown.code());
+    assert_eq!(format!("{foreign}"), format!("{unknown}"));
+    assert_eq!(format!("{foreign:?}"), format!("{unknown:?}"));
+    // PRESERVE pairs: the same store and key answer when the home is the endpoint's tenant or the system
+    // (preserve_the_principal_facts_ride_in_the_answer checks the facts carried)
+    let system = PrincipalFacts {
+        kind: PrincipalKind::ServiceAccount,
+        home: PrincipalHome::System,
+        membership: MembershipFact::Active,
+    };
+    for facts in [local_user_active(0x11), system] {
+        let a = adapter_with(store(), Facts::of(vec![(scope(0x11, 0x22), p50(), facts)]));
+        let ans = answer_a(&lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap());
+        assert_eq!(ans.principal_home, facts.home);
+    }
+}
+
+#[test]
+fn deny_the_product_path_holds_no_facts_so_every_key_is_unknown() {
+    let a = LbAdapter::new(AdapterPorts {
+        endpoints: Endpoints,
+        assignments: Assignments,
+        store: store(),
+        guards: NoStandIns,
+        opener: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),
+        clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
+        ring: (),
+        holders: (),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+    });
+    let absent = run(a.lookup_credential(&lb(), &request(0x45, 7, AKID))).expect_err("no facts");
+    let unknown = run(a.lookup_credential(&lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")))
+        .expect_err("unknown");
+    assert_eq!(absent.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(format!("{absent:?}"), format!("{unknown:?}"));
+}
+
+#[test]
+fn the_fixture_refuses_facts_listed_twice_unfenced_or_homed_in_another_tenant() {
+    use crate::test_doubles::{FixtureParts, LbAdapterFixture};
+    let a = scope(0x11, 0x22);
+    let parts =
+        |mirrors: Vec<(NamespaceScope, PrincipalId, u64)>,
+         facts: Vec<(NamespaceScope, PrincipalId, PrincipalFacts)>| FixtureParts {
+            endpoints: vec![],
+            assignments: vec![],
+            credentials: vec![],
+            now_ms: 1,
+            ring_key: zeroize::Zeroizing::new(RING_KEY),
+            principal_mirrors: mirrors,
+            principal_facts: facts,
+            tenant_mirrors: vec![],
+            namespace_owners: vec![],
+            namespace_authorities: vec![],
+            token_root: vec![],
+            token_root_active: None,
+            cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+            holders: vec![],
+        };
+    let fenced = || vec![(a, p50(), 4)];
+    // listed twice: the answer would depend on list order
+    assert!(
+        LbAdapterFixture::for_test(parts(
+            fenced(),
+            vec![
+                (a, p50(), local_user_active(0x11)),
+                (a, p50(), local_user_active(0x11))
+            ]
+        ))
+        .is_err()
+    );
+    // no PrincipalMirror(p) generation for the same (namespace, principal): nothing would fence a change (M-4)
+    assert!(
+        LbAdapterFixture::for_test(parts(
+            vec![(scope(0x11, 0x23), p50(), 4)],
+            vec![(a, p50(), local_user_active(0x11))]
+        ))
+        .is_err()
+    );
+    // a tenant home of another tenant than the namespace's (SEAM-02 INV-DM-30)
+    assert!(
+        LbAdapterFixture::for_test(parts(fenced(), vec![(a, p50(), local_user_active(0x12))]))
+            .is_err()
+    );
+    // PRESERVE pair: fenced, once, homed in its own tenant (and a system home) loads and serves exactly that
+    // (§13 L-14) a (namespace, principal) listed twice in the mirrors: the facts' join would depend on list order
+    assert!(
+        LbAdapterFixture::for_test(parts(
+            vec![(a, p50(), 4), (a, p50(), 5)],
+            vec![(a, p50(), local_user_active(0x11))]
+        ))
+        .is_err()
+    );
+    let fenced_at = |g: u64, f: PrincipalFacts| {
+        Some(FencedFacts {
+            facts: f,
+            mirror_generation: NonZeroU64::new(g).unwrap(),
+        })
+    };
+    let fx = LbAdapterFixture::for_test(parts(fenced(), vec![(a, p50(), local_user_active(0x11))]))
+        .unwrap();
+    assert_eq!(
+        (&fx).principal_facts(&a, &p50()),
+        fenced_at(4, local_user_active(0x11))
+    );
+    assert_eq!((&fx).principal_facts(&scope(0x11, 0x23), &p50()), None);
+    // a system-homed, inactive row is served exactly as written (the fixture never maps a row to Active)
+    let system_inactive = PrincipalFacts {
+        kind: PrincipalKind::ServiceAccount,
+        home: PrincipalHome::System,
+        membership: MembershipFact::Inactive,
+    };
+    let fx =
+        LbAdapterFixture::for_test(parts(fenced(), vec![(a, p50(), system_inactive)])).unwrap();
+    assert_eq!(
+        (&fx).principal_facts(&a, &p50()),
+        fenced_at(4, system_inactive)
+    );
+}
+
+// --- SEAM-03 0.32 §12 (F2): the facts' fencing generation comes from their own row, at one read ---------------------
+
+/// The §12.4 layout, in this order (M-7): principal `0x50` at 13 in **another** namespace first, then `0x51` at 9 in the
+/// endpoint's namespace A, then `0x50` at 5 in A. With this order, "the first mirror row of the namespace" (M12) gives 9
+/// and "the principal's first row, whatever its namespace" (M13) gives 13, so neither picks 5 by accident.
+fn f2_layout() -> Vec<(NamespaceScope, PrincipalId, u64)> {
+    vec![
+        (scope(0x11, 0x23), p50(), 13),
+        (
+            scope(0x11, 0x22),
+            PrincipalId::from_bytes([0x51; 16]).unwrap(),
+            9,
+        ),
+        (scope(0x11, 0x22), p50(), 5),
+    ]
+}
+
+/// Asserts the order [`f2_layout`]'s mutants rely on: the first row is `0x50` outside A, the second `0x51` in A.
+fn assert_f2_order<T>(rows: &[(NamespaceScope, PrincipalId, T)]) {
+    let first_two: Vec<_> = rows.iter().take(2).map(|(s, p, _)| (*s, *p)).collect();
+    assert_eq!(
+        first_two,
+        vec![
+            (scope(0x11, 0x23), p50()),
+            (
+                scope(0x11, 0x22),
+                PrincipalId::from_bytes([0x51; 16]).unwrap()
+            ),
+        ],
+        "the F2 layout order changed: M12/M13 could pick the right row by accident"
+    );
+}
+
+#[test]
+fn deny_the_answer_carries_the_generation_of_the_facts_row_never_a_sibling_read() {
+    let layout = f2_layout();
+    assert_f2_order(&layout);
+    let guards = Facts {
+        rows: layout
+            .iter()
+            .map(|(s, p, g)| {
+                (
+                    *s,
+                    *p,
+                    local_user_active(0x11),
+                    NonZeroU64::new(*g).unwrap(),
+                )
+            })
+            .collect(),
+        // the PrincipalMirror(A, 0x50) a later ReadPolicyState would see: never the answer's generation
+        mirrors: vec![(scope(0x11, 0x22), p50(), NonZeroU64::new(7).unwrap())],
+    };
+    let a = adapter_with(store(), guards);
+    let ans = answer_a(&lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap());
+    assert_eq!(ans.principal, p50());
+    // DENY: 7 (sibling call, M11), 9 (another principal's row, M12) and 13 (another namespace's row, M13) are wrong
+    assert_eq!(ans.principal_mirror_generation.get(), 5);
+}
+
+#[test]
+fn deny_the_fixture_joins_each_facts_row_with_its_own_mirror_generation() {
+    let mut parts = fixture_parts();
+    parts.principal_mirrors = f2_layout();
+    assert_f2_order(&parts.principal_mirrors);
+    parts.principal_facts = vec![
+        (
+            scope(0x11, 0x22),
+            PrincipalId::from_bytes([0x51; 16]).unwrap(),
+            local_user_active(0x11),
+        ),
+        (scope(0x11, 0x22), p50(), local_user_active(0x11)),
+    ];
+    let fx = crate::test_doubles::LbAdapterFixture::for_test(parts).unwrap();
+    let a = LbAdapter::new(AdapterPorts {
+        endpoints: &fx,
+        assignments: &fx,
+        store: fx.store().unwrap(),
+        guards: &fx,
+        opener: &fx,
+        clock: &fx,
+        ring: &fx,
+        holders: &fx,
+        cluster: fx.cluster(),
+    });
+    let bytes = run(a.lookup_credential(&lb(), &request(0x45, 7, AKID))).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+    // DENY: 9 is the namespace's first row (M12), 13 the principal's first row in another namespace (M13)
+    assert_eq!(ans.principal_mirror_generation.get(), 5);
 }
 
 #[test]
@@ -509,8 +924,13 @@ fn fixture_store_with_stripe0(
 }
 
 fn fixture() -> crate::test_doubles::LbAdapterFixture {
-    use crate::test_doubles::{FixtureCredential, FixtureParts, LbAdapterFixture};
-    LbAdapterFixture::for_test(FixtureParts {
+    crate::test_doubles::LbAdapterFixture::for_test(fixture_parts()).unwrap()
+}
+
+/// The parts [`fixture`] is built from, for a test that changes one list.
+fn fixture_parts() -> crate::test_doubles::FixtureParts {
+    use crate::test_doubles::{FixtureCredential, FixtureParts};
+    FixtureParts {
         endpoints: vec![(
             endpoint(0x45),
             EndpointGeneration::new(7).unwrap(),
@@ -527,10 +947,23 @@ fn fixture() -> crate::test_doubles::LbAdapterFixture {
         }],
         now_ms: date_start_ms(DATE).unwrap() + 3_600_000,
         ring_key: zeroize::Zeroizing::new(RING_KEY),
-        principal_mirrors: vec![(
+        principal_mirrors: vec![
+            (
+                scope(0x11, 0x22),
+                PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+                9,
+            ),
+            // (SEAM-03 0.32) the credential's principal, whose mirror generation fences its facts
+            (
+                scope(0x11, 0x22),
+                PrincipalId::from_bytes([0x50; 16]).unwrap(),
+                4,
+            ),
+        ],
+        principal_facts: vec![(
             scope(0x11, 0x22),
-            PrincipalId::from_bytes([0x0F; 16]).unwrap(),
-            9,
+            PrincipalId::from_bytes([0x50; 16]).unwrap(),
+            local_user_active(0x11),
         )],
         tenant_mirrors: vec![(scope(0x11, 0x22), 2)],
         namespace_owners: vec![(
@@ -548,8 +981,7 @@ fn fixture() -> crate::test_doubles::LbAdapterFixture {
         cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
         // storage node 0x5A is served by instance 0x5A at generation 3 (ResolveRead's holder stand-in)
         holders: vec![(NodeId::from_bytes([0x5A; 16]).unwrap(), holder())],
-    })
-    .unwrap()
+    }
 }
 
 /// The fixture's one storage instance (node 0x5A).
@@ -610,6 +1042,7 @@ fn the_sealed_fixture_ring_seals_and_opens_a_read_plan_token() {
             now_ms: 1,
             ring_key: zeroize::Zeroizing::new(RING_KEY),
             principal_mirrors: vec![],
+            principal_facts: vec![],
             tenant_mirrors: vec![],
             namespace_owners: vec![],
             namespace_authorities: vec![],
@@ -660,6 +1093,22 @@ fn the_sealed_fixture_serves_the_real_adapter_both_halves() {
     assert_eq!(
         ans.k_signing.expose(),
         &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    // (SEAM-03 0.32) and the fixture's facts for its principal, with that principal's mirror generation (4), not the
+    // namespace's first mirror row (0x0F at 9)
+    assert_eq!(
+        (
+            ans.principal_kind,
+            ans.principal_home,
+            ans.membership,
+            ans.principal_mirror_generation.get()
+        ),
+        (
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(scope(0x11, 0x22).tenant),
+            MembershipFact::Active,
+            4
+        )
     );
     // DENY: an unassigned LB, a stale endpoint generation, an unknown key
     let refused = |p: &ServiceInstanceRef, r: Vec<u8>| {
@@ -764,6 +1213,10 @@ fn follow_up_an_unencodable_answer_is_internal() {
             vec![],
         )),
         not_after_ms: 9,
+        principal_kind: PrincipalKind::LocalUser,
+        principal_home: PrincipalHome::Tenant(scope(0x11, 0x22).tenant),
+        membership: MembershipFact::Active,
+        principal_mirror_generation: NonZeroU64::new(4).unwrap(),
     };
     assert_eq!(
         super::encode_answer(&bad).expect_err("refused").code(),
@@ -900,7 +1353,8 @@ fn adapter_with_ring(store: MemPolicyStore, members: Vec<(u32, [u8; 32])>) -> Ad
         endpoints: Endpoints,
         assignments: Assignments,
         store,
-        guards: (),
+        // (SEAM-03 0.32) the default stand-in of adapter_over, so a held ring's active key still derives and answers
+        guards: facts_a(),
         opener: RingSecretOpener::new(
             members
                 .into_iter()
@@ -1019,14 +1473,15 @@ impl SecretOpener for Toggle {
 }
 
 type ToggleAdapter =
-    LbAdapter<Endpoints, Assignments, MemPolicyStore, (), Toggle, FixedClock, (), ()>;
+    LbAdapter<Endpoints, Assignments, MemPolicyStore, Facts, Toggle, FixedClock, (), ()>;
 
 fn toggle_adapter() -> ToggleAdapter {
     LbAdapter::new(AdapterPorts {
         endpoints: Endpoints,
         assignments: Assignments,
         store: store(),
-        guards: (),
+        // the principal facts stand-in of adapter_over, so a held step still answers after derive
+        guards: facts_a(),
         opener: Toggle {
             held: core::sync::atomic::AtomicBool::new(true),
             inner: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),
@@ -2237,6 +2692,7 @@ mod policy_state {
             now_ms: 1,
             ring_key: zeroize::Zeroizing::new(RING_KEY),
             principal_mirrors: vec![],
+            principal_facts: vec![],
             tenant_mirrors: vec![],
             namespace_owners: owners,
             namespace_authorities: vec![],

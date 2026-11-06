@@ -16,10 +16,11 @@
 //!    (SEAM-14 §3.8 binding check 6), the kernel's `S3AuthorityInput::bind`, the evaluator, the kernel's
 //!    `accept_decision` (P5-3d-3a);
 //! 7. `AuthenticatedNamespaceAuthority::from_s3(input, accepted)` (the kernel feature `capabilities`; the acceptance
-//!    must be for the input's principal and namespace): SEAM-03's `CredentialAnswer` carries no principal kind or home yet,
-//!    so it refuses `PrincipalFactsMissing` and the request gets the not-ready 503 (`DEP_NOT_READY`) with no authority
-//!    and no request context minted, until the kind and home are served and P5-3d-3b dispatches. No capability is
-//!    issued before P5-3d-3b (`tests.rs` scans this crate's sources for an issuer call).
+//!    must be for the input's principal and namespace): until SEAM-03's `CredentialAnswer` carries the principal's kind
+//!    and home it refuses `PrincipalFactsMissing`, and the request gets the not-ready 503 (`DEP_NOT_READY`) with no
+//!    authority and no request context minted;
+//! 8. (pilot goal 1) with an authority, [`relay`] mints the request context, issues the capability for the session's
+//!    storage worker and relays the GET or PUT over [`exec`]; with no EXEC client the request is the not-ready 503.
 //!
 //! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
 
@@ -36,6 +37,7 @@ use nv_stx_s3::adapter::{
 use nv_stx_s3::op::{S3OperationId, SourceAddr, TransportFacts};
 use nv_stx_telemetry::{TraceContext, TraceFlags, TraceScope};
 use nv_stx_types::id::RequestId;
+use tokio::io::AsyncBufRead;
 
 use crate::meta::{MetaClient, MetaCredentialFetch, MetaHeader};
 use crate::signing::LbSigningKeyProvider;
@@ -45,6 +47,8 @@ pub(crate) mod authz;
 pub(crate) mod clock;
 pub(crate) mod connection;
 pub(crate) mod endpoint;
+pub(crate) mod exec;
+mod relay;
 pub(crate) mod render;
 
 #[cfg(test)]
@@ -78,6 +82,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) config_generation: NonZeroU64,
     /// The cluster the lb was admitted to (its SEAM-13 admission signers'): an S3 principal acts under its authority.
     pub(crate) cluster: nv_stx_types::id::ClusterId,
+    /// The EXEC client on the storage session (pilot goal 1); `None`: an authorized request is the not-ready 503.
+    pub(crate) exec: Option<exec::ExecClient>,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,
@@ -143,8 +149,12 @@ pub(crate) enum Stage {
     Authn,
     /// Authorization refused it.
     Authz,
-    /// Authorized (answered not-ready until dispatch exists).
+    /// Authorized, and not relayed (no authority yet, or no EXEC client): the not-ready 503.
     Authorized,
+    /// The relay to storage refused or failed it.
+    Relay,
+    /// Served: storage committed the PUT or returned the GET's bytes.
+    Served,
 }
 
 impl Stage {
@@ -158,7 +168,38 @@ impl Stage {
             Stage::Authn => "authn",
             Stage::Authz => "authz",
             Stage::Authorized => "authorized",
+            Stage::Relay => "relay",
+            Stage::Served => "served",
         }
+    }
+}
+
+/// The registered code of an answer; `None` for a success (no `ErrorCode` names one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnswerCode(Option<ErrorCode>);
+
+impl AnswerCode {
+    /// The error's code; `None` for a success.
+    #[cfg(test)]
+    pub(crate) fn error(self) -> Option<ErrorCode> {
+        self.0
+    }
+
+    /// The code's registered name, or `OK` for a success.
+    pub(crate) fn name(self) -> Option<&'static str> {
+        self.0.map_or(Some("OK"), ErrorCode::name)
+    }
+}
+
+impl PartialEq<ErrorCode> for AnswerCode {
+    fn eq(&self, other: &ErrorCode) -> bool {
+        self.0 == Some(*other)
+    }
+}
+
+impl From<ErrorCode> for AnswerCode {
+    fn from(c: ErrorCode) -> Self {
+        Self(Some(c))
     }
 }
 
@@ -173,8 +214,8 @@ pub(crate) struct Answer {
     pub(crate) keep_alive: bool,
     /// How far the request got.
     pub(crate) stage: Stage,
-    /// The registered code of the response.
-    pub(crate) code: ErrorCode,
+    /// The registered code of the response (`OK` for a success).
+    pub(crate) code: AnswerCode,
     /// The classified operation, once `parse_head` succeeded.
     pub(crate) op: Option<S3OperationId>,
 }
@@ -195,13 +236,14 @@ fn root_trace(request_id: &RequestId) -> [u8; 32] {
 
 impl<C: MonotonicClock> Pipeline<C> {
     /// The answer to one request head. `deadline` is the request's own (from its first byte); the META calls forward
-    /// what is left of it.
-    pub(crate) async fn answer(
+    /// what is left of it. `body` is the connection after the head: a relayed PUT reads its body from it.
+    pub(crate) async fn answer<R: AsyncBufRead + Unpin>(
         &self,
         conn: &ConnFacts,
         head: &[u8],
         request_id: RequestId,
         deadline: Deadline,
+        body: &mut R,
     ) -> Answer {
         let unparsed_head_only = head.starts_with(b"HEAD ");
         let refuse = |code: ErrorCode, target: ErrorTarget, stage: Stage, keep_alive: bool| {
@@ -213,7 +255,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 head_only: target.head_only,
                 keep_alive,
                 stage,
-                code,
+                code: code.into(),
                 op: target.op,
             }
         };
@@ -254,7 +296,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     head_only: target.head_only,
                     keep_alive: false,
                     stage: Stage::Parse,
-                    code: e.error().code(),
+                    code: e.error().code().into(),
                     op: None,
                 };
             }
@@ -271,7 +313,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 head_only: target.head_only,
                 keep_alive,
                 stage,
-                code: e.error().code(),
+                code: e.error().code().into(),
                 op: Some(p.op()),
             }
         };
@@ -379,21 +421,34 @@ impl<C: MonotonicClock> Pipeline<C> {
                 };
                 fail(S3Error::code(code), stage)
             }
-            Ok(_authority) => {
+            Ok(authority) => {
                 #[cfg(test)]
                 self.probe
                     .authorities
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // the lb fills no principal kind or home before SEAM-03 serves them, so an authority here is a kernel
-                // defect; the context mint and dispatch are P5-3d-3b's. Refused, never served
-                tracing::error!(
-                    err.code = nv_stx_errors::err::ERR_INTERNAL.name(),
-                    "an S3 authority was built without served principal facts"
-                );
-                fail(
-                    S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
-                    Stage::Authz,
-                )
+                // 8. The relay (pilot goal 1)
+                let Some(exec) = self.exec.as_ref() else {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                };
+                let r = relay::Relay {
+                    p: &p,
+                    ev,
+                    decided: &decided,
+                    authority: &authority,
+                    header: &header,
+                };
+                match self.relay(exec, r, body).await {
+                    Ok(response) => Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                    },
+                    Err(e) => fail(e, Stage::Relay),
+                }
             }
         }
     }

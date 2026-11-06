@@ -930,24 +930,41 @@ fn no_write_path_reaches_an_opened_pool() {
         } else {
             dir.with_extension("rs")
         };
+        let decl = format!("mod {name};");
+        // the line above each `mod <name>;` declaration in `src` (empty for a declaration on the first line)
+        let declared = |src: &str| -> Vec<String> {
+            let lines: Vec<&str> = src.lines().map(str::trim).collect();
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    l.ends_with(&decl)
+                        && (l.len() == decl.len() || l.ends_with(&format!(" {decl}")))
+                })
+                .map(|(i, _)| {
+                    i.checked_sub(1)
+                        .map_or(String::new(), |a| lines[a].to_string())
+                })
+                .collect()
+        };
+        let by_parent = std::fs::read_to_string(&parent)
+            .map(|src| declared(&src))
+            .unwrap_or_default();
+        // D9-3b (plan §21.8 item 2): `exec/put_tests.rs` is a child of the test-only `exec/tests.rs`, declared there as
+        // `#[path = "put_tests.rs"] mod put_tests;`. A file its parent never declares is test-only when its
+        // directory's `tests.rs` (itself asserted test-only when it is visited) declares it, every time, with that
+        // `#[path]` on the line above.
+        let path_attr = format!("#[path = \"{name}.rs\"]");
+        let by_tests_rs = if by_parent.is_empty() && !is_tests {
+            std::fs::read_to_string(dir.join("tests.rs"))
+                .map(|src| declared(&src))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let test_only = name != "main"
-            && std::fs::read_to_string(&parent).is_ok_and(|src| {
-                let lines: Vec<&str> = src.lines().map(str::trim).collect();
-                let decl = format!("mod {name};");
-                let declared: Vec<usize> = lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, l)| {
-                        l.ends_with(&decl)
-                            && (l.len() == decl.len() || l.ends_with(&format!(" {decl}")))
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                !declared.is_empty()
-                    && declared
-                        .iter()
-                        .all(|&i| i > 0 && lines[i - 1] == "#[cfg(test)]")
-            });
+            && ((!by_parent.is_empty() && by_parent.iter().all(|a| a == "#[cfg(test)]"))
+                || (!by_tests_rs.is_empty() && by_tests_rs.iter().all(|a| *a == path_attr)));
         assert!(
             !is_tests || test_only,
             "{}: tests.rs is not declared test-only by {}",

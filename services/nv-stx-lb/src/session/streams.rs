@@ -41,7 +41,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-use super::{Conn, Held, Ready, Rx, SessionError, TICK};
+use super::{Conn, Held, Live, Rx, SessionError, TICK};
 
 /// Commands queued between the callers and the session task (SEAM-08 INV-RPC-16: bounded; a full queue makes the caller
 /// wait, it never drops a command).
@@ -126,6 +126,32 @@ enum Command {
         stream: u64,
         events: u32,
     },
+    /// (pilot, goal 1) One EVENT of the lb's on an exec stream it opened; with `end` the lb's half closes on it.
+    Event {
+        stream: u64,
+        body: Zeroizing<Vec<u8>>,
+        end: bool,
+        reply: oneshot::Sender<Result<(), EventError>>,
+    },
+    /// (pilot, goal 1; review H2) The caller gave up on an exec stream: while the lb's half is open, a CANCEL (`body`,
+    /// an encoded `Cancel`) with END_STREAM closes it, so storage ends its half and the stream's slot is freed.
+    Abandon {
+        stream: u64,
+        body: Zeroizing<Vec<u8>>,
+    },
+}
+
+/// Why [`Stream::send_event`] sent nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventError {
+    /// No control-event credit left on the stream: storage has not yet returned one (SEAM-08 §3.12). Retry.
+    NoCredit,
+    /// The stream is gone, or the lb's half of it is closed.
+    NoStream,
+    /// The body is over the agreed `max_frame_body`.
+    TooLarge,
+    /// The session ended.
+    Lost,
 }
 
 /// A handle on the session task. Cloning it is cheap; every clone feeds the same bounded command queue.
@@ -281,11 +307,86 @@ impl Stream {
             None => Err(Ending::Lost),
         }
     }
+
+    /// (pilot, goal 1) Sends `body` (one encoded `StreamEvent`) as an EVENT of the lb's on this stream, spending one of
+    /// the lb's control-event credits; with `end` the lb's half closes on it. Returns once the frame is sent.
+    ///
+    /// # Errors
+    /// [`EventError`]; `NoCredit` sends nothing and may be retried once storage returns a credit.
+    pub(crate) async fn send_event(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        end: bool,
+    ) -> Result<(), EventError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Event {
+                stream: self.id,
+                body,
+                end,
+                reply,
+            })
+            .await
+            .map_err(|_| EventError::Lost)?;
+        answer.await.map_err(|_| EventError::Lost)?
+    }
+
+    /// (pilot, goal 1; review H2) Gives this stream up: the lb's half, if still open, is closed by a CANCEL (`cancel`,
+    /// an encoded `Cancel`) with END_STREAM, and the rest of storage's frames are drained, each EVENT's credit
+    /// returned, until storage ends its half. Either way the session frees the stream (SEAM-08 §3.17), so an abandoned
+    /// operation never holds a slot of the session's `rpc.max_streams_per_session`. A stream already ended is left as
+    /// it is. Never blocks: the work runs on its own task (callable from `Drop`); outside a runtime it sends the CANCEL
+    /// only, best effort.
+    pub(crate) fn abandon(&mut self, cancel: Zeroizing<Vec<u8>>) {
+        let stream = self.id;
+        let commands = self.commands.clone();
+        let owed = core::mem::take(&mut self.owed);
+        // the stream's queue moves to the drainer; this handle keeps a closed one
+        let (_closed, empty) = mpsc::channel(1);
+        let mut frames = core::mem::replace(&mut self.frames, empty);
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            let _ = commands.try_send(Command::Abandon {
+                stream,
+                body: cancel,
+            });
+            return;
+        };
+        rt.spawn(async move {
+            if commands
+                .send(Command::Abandon {
+                    stream,
+                    body: cancel,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let credit = |events| Command::Credit { stream, events };
+            if owed > 0 && commands.send(credit(owed)).await.is_err() {
+                return;
+            }
+            // SEAM-08 INV-RPC-16: the drained events' credits go back, so storage can reach its terminal frame
+            while let Some(Item::Frame(f)) = frames.recv().await {
+                match f {
+                    Inbound::Event { end: false, .. } => {
+                        if commands.send(credit(1)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Inbound::Event { end: true, .. }
+                    | Inbound::Response { end: true, .. }
+                    | Inbound::Cancel { end: true, .. } => return,
+                    Inbound::Response { .. } | Inbound::Cancel { .. } => {}
+                }
+            }
+        });
+    }
 }
 
 /// [`super::serve`].
 pub(crate) fn serve(
-    r: Ready,
+    r: Live,
     stop: impl Future<Output = ()>,
 ) -> (Client, impl Future<Output = Held>) {
     let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
@@ -308,7 +409,7 @@ enum Wake {
 type Routes = HashMap<u64, mpsc::Sender<Item>>;
 
 async fn run(
-    mut r: Ready,
+    mut r: Live,
     mut queue: mpsc::Receiver<Command>,
     stop: impl Future<Output = ()>,
 ) -> Held {
@@ -447,7 +548,70 @@ async fn command(
             // the stream ended (or storage's half closed): a credit for it is moot
             Err(_) => Ok(()),
         },
+        Command::Event {
+            stream,
+            body,
+            end,
+            reply,
+        } => {
+            let sent = event(conn, stream, &body, end).await?;
+            let _ = reply.send(sent);
+            Ok(())
+        }
+        Command::Abandon { stream, body } => cancel(conn, stream, &body).await,
     }
+}
+
+/// (review H2) The lb's CANCEL with END_STREAM on `stream`, when its half is still open; nothing otherwise (a REQUEST
+/// or EVENT already closed it, or the stream is gone). The error ends the session.
+async fn cancel(conn: &mut Conn, stream: u64, body: &[u8]) -> Result<(), SessionError> {
+    let limits = conn.session.decode_limits();
+    let Some(len) = u32::try_from(body.len())
+        .ok()
+        .filter(|l| *l <= limits.body_bound())
+    else {
+        return Ok(());
+    };
+    // SEAM-08 INV-RPC-16: the lb's half closes with the CANCEL and storage answers CANCELLED, so the stream's slot frees
+    // (§3.17)
+    if conn.session.local_end(stream).is_err() {
+        return Ok(());
+    }
+    let header = FrameHeader::new(FrameType::Cancel, END_STREAM, stream, len, limits)
+        .map_err(|_| SessionError::Local("a CANCEL header the session's limits refuse"))?;
+    conn.send_frame(&header, body).await
+}
+
+/// Sends one EVENT of the lb's. The outer error ends the session; the inner one refuses the call only.
+async fn event(
+    conn: &mut Conn,
+    stream: u64,
+    body: &[u8],
+    end: bool,
+) -> Result<Result<(), EventError>, SessionError> {
+    let limits = conn.session.decode_limits();
+    let Some(len) = u32::try_from(body.len())
+        .ok()
+        .filter(|l| *l <= limits.body_bound())
+    else {
+        return Ok(Err(EventError::TooLarge));
+    };
+    // SEAM-08 INV-RPC-16: the machine spends one of the lb's credits; none left refuses, it never sends past them
+    match conn.session.send_event(stream) {
+        Ok(()) => {}
+        Err(LocalError::NoCredit) => return Ok(Err(EventError::NoCredit)),
+        Err(_) => return Ok(Err(EventError::NoStream)),
+    }
+    let flags = if end { END_STREAM } else { 0 };
+    let header = FrameHeader::new(FrameType::Event, flags, stream, len, limits)
+        .map_err(|_| SessionError::Local("an EVENT header the session's limits refuse"))?;
+    conn.send_frame(&header, body).await?;
+    if end {
+        conn.session
+            .local_end(stream)
+            .map_err(|_| SessionError::Local("local_end on a stream whose EVENT was just sent"))?;
+    }
+    Ok(Ok(()))
 }
 
 /// Opens one stream and sends its REQUEST. The outer error ends the session; the inner one refuses the call only.

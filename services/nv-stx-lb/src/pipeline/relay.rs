@@ -1,0 +1,467 @@
+//! The relay of an authorized `PutObject` or `GetObject` to storage (pilot, goal 1: one S3 PUT and one GET end to end
+//! through the real nv-stx-lb and nv-stx-storage). It runs after `from_s3` built the request's authority:
+//!
+//! 1. the kernel mints the request context from that authority (SEAM-02 §3.13), for the bucket and the exact key as
+//!    the request named them (an unresolved target: storage resolves for itself, and its `revalidate` takes no
+//!    resolved claim);
+//! 2. GET: C2 `ResolveRead` pins the version (a delete marker is `404`, an unreleased version `403`); PUT: the lb kernel
+//!    mints the write generation (SEAM-08 INV-RPC-37);
+//! 3. the kernel issues the capability for the session's storage worker, over the accepted decision's guard set;
+//! 4. [`exec`](super::exec) relays it (`ReserveCredits`, `Dispatch`, the body), and CP-021 renders the success.
+//!
+//! Pilot limits: a PUT body is `Content-Length` framed (no `Transfer-Encoding: chunked`); a GET's bytes are gathered
+//! whole before the response starts, so an object over [`GET_LIMIT`] is refused.
+
+use md5::{Digest as _, Md5};
+use nv_stx_auth::capability::CapKind;
+use nv_stx_errors::{ErrorCode, auz, err, io, s3 as s3_codes};
+use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_kernel::ids;
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_metadata::lb_adapter::{LbVerifiedContext, NamespaceAuthorityView, ResolveRead};
+use nv_stx_rpc::exec::client::ResolvedHead;
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_s3::adapter::{
+    Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
+};
+use nv_stx_s3::op::{PayloadMode, S3OperationId, VerifiedRequestEvidence};
+use nv_stx_types::context::{AccessClass, ObjectTarget};
+use nv_stx_types::handle::ByteRange;
+use nv_stx_types::id::{InternalGenerationKind, ScopedCapabilityKind};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::scope::BucketScope;
+use nv_stx_types::version::VersionKind;
+use nv_stx_types::{Cbe as _, DomainError, NamespaceScope, PublicVersionSelector};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
+use zeroize::Zeroizing;
+
+use super::Pipeline;
+use super::authz::Decided;
+use super::exec::{DispatchParts, ExecClient, ExecFail, INLINE_WINDOW};
+use crate::meta::MetaHeader;
+use crate::serve::respond::Entropy;
+use crate::session::ExecPeer;
+
+/// The largest object a pilot GET gathers before it responds.
+pub(crate) const GET_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// SEAM-07 §3.3's body progress deadline: the longest a PUT body may go without a byte.
+const BODY_PROGRESS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// SEAM-05 `ValidatedChecks` (SEAM-08 permit `validated`): framing complete, declared length == actual length.
+const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
+/// `STREAM_SIGNATURE`: every aws-chunked chunk signature checked.
+const VALIDATED_STREAM_SIGNATURE: u32 = 0b0100;
+
+/// One authorized request, as the relay needs it.
+pub(crate) struct Relay<'r, 'p> {
+    /// The parsed request.
+    pub(crate) p: &'r ParsedRequest<'p>,
+    /// CP-021's evidence.
+    pub(crate) ev: &'r VerifiedRequestEvidence,
+    /// The accepted decision and what it was read with.
+    pub(crate) decided: &'r Decided,
+    /// The authority `from_s3` built.
+    pub(crate) authority: &'r AuthenticatedNamespaceAuthority,
+    /// The request's META header (its id, deadline, trace).
+    pub(crate) header: &'r MetaHeader,
+}
+
+fn code(c: ErrorCode) -> S3Error {
+    S3Error::code(c)
+}
+
+fn exec_err(e: ExecFail) -> S3Error {
+    tracing::warn!(
+        err.code = e.code.name(),
+        rule = e.rule,
+        "a relayed S3 operation failed"
+    );
+    code(e.code)
+}
+
+/// A refused mint: `ScopeMismatch` is the concealed `403` (SEAM-02 INV-DM-18), anything else an internal error.
+fn domain(e: DomainError) -> S3Error {
+    if e == DomainError::ScopeMismatch {
+        code(auz::AUZ_DENIED)
+    } else {
+        tracing::error!(error = ?e, "the kernel refused a request context the decision allowed");
+        code(err::ERR_INTERNAL)
+    }
+}
+
+/// The SEAM-08 envelope scope of the EXEC and resolution calls: the namespace and the authority view the decision was
+/// read with, so the claim and the envelope agree (storage's d2).
+fn envelope_scope(s: &NamespaceScope, v: &NamespaceAuthorityView) -> proto::EnvelopeScope {
+    proto::EnvelopeScope {
+        tenant: s.tenant.as_bytes().to_vec(),
+        namespace: s.namespace.as_bytes().to_vec(),
+        profile_id: v.profile_id.as_bytes().to_vec(),
+        profile_version: v.profile_version.get(),
+        policy_generation: v.policy_generation.get(),
+        namespace_epoch: v.namespace_epoch.get(),
+        storage_format_version: u32::from(v.storage_format_version.get()),
+    }
+}
+
+/// The original request, byte-exact (SEAM-08 INV-RPC-20).
+fn evidence(p: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> px::OriginalRequestEvidence {
+    let names: Vec<Vec<u8>> = ev
+        .signed_headers
+        .iter()
+        .map(|n| n.as_bytes().to_vec())
+        .collect();
+    let values = names
+        .iter()
+        .map(|n| p.header(n).unwrap_or_default().to_vec())
+        .collect();
+    let mut scope = p.date().as_bytes().to_vec();
+    scope.push(b'/');
+    scope.extend_from_slice(p.region().as_str().as_bytes());
+    scope.extend_from_slice(b"/s3/aws4_request");
+    px::OriginalRequestEvidence {
+        method: p.method().to_vec(),
+        host: p.authority().to_vec(),
+        raw_path: p.raw_path().to_vec(),
+        raw_query: p.raw_query().to_vec(),
+        signed_header_names: names,
+        signed_header_values: values,
+        credential_scope: scope,
+    }
+}
+
+/// The generations the dispatch pins (SEAM-08 §3.8): the decision's view and the bucket's pipeline; the bed has no
+/// placement, topology or binding counters (generation 1, as the session's HELLO).
+fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
+    px::PinnedGenerations {
+        bucket_pipeline: d.bucket.pipeline_generation.get(),
+        provider_profile: d.view.storage_provider_profile_generation.get(),
+        policy: d.view.policy_generation.get(),
+        binding: 1,
+        placement: 1,
+        topology: 1,
+        configuration: config,
+        namespace_epoch: d.view.namespace_epoch.get(),
+        lock_policy: None,
+        writer_fence: Vec::new(),
+    }
+}
+
+/// The capability holder: the session's storage worker, as verified at HELLO_ACK (SEAM-14 §3.15, K3).
+fn holder(peer: &ExecPeer) -> HolderFacts {
+    let s = &peer.storage;
+    HolderFacts {
+        instance: s.instance,
+        service: s.admission_ref.service,
+        admission: s.admission_ref,
+        device_context_digest: nv_stx_auth::capability::device_context_digest(
+            &s.node_id,
+            &s.device_admission,
+            &s.service_key_spki_sha256,
+        ),
+    }
+}
+
+impl<C: MonotonicClock> Pipeline<C> {
+    /// Relays one authorized GET or PUT; `body` is the connection, positioned after the request head.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn relay<R: AsyncBufRead + Unpin>(
+        &self,
+        exec: &ExecClient,
+        r: Relay<'_, '_>,
+        body: &mut R,
+    ) -> Result<S3Response, S3Error> {
+        let peer = exec.peer();
+        let normalized = self.adapter.normalize(r.p, r.ev)?;
+        let op =
+            nv_stx_s3::wire::encode_operation(&normalized).map_err(|_| code(err::ERR_INTERNAL))?;
+        let scope = *r.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &r.decided.view),
+            ..r.header.clone()
+        };
+        let Some(key_bytes) = r.p.key() else {
+            return Err(code(err::ERR_INTERNAL));
+        };
+        let key = ObjectKey::from_wire_bytes(key_bytes).map_err(|_| code(err::ERR_INTERNAL))?;
+        let get = r.p.op() == S3OperationId::GetObject;
+        let bucket = r.decided.bucket.clone();
+        // SEAM-02 INV-DM-09: the context comes from the authority alone; the request only narrows it
+        let local = LocalService {
+            issuer: peer.own_admission.service,
+            admission: peer.own_admission,
+        };
+        let ctx = mint_request_context(
+            r.authority,
+            &local,
+            RequestParts {
+                request_id: r.header.request_id,
+                target_scope: scope,
+                operation: if get {
+                    cap_op::GET_OBJECT
+                } else {
+                    cap_op::PUT_OBJECT
+                },
+                access: if get {
+                    AccessClass::Read
+                } else {
+                    AccessClass::Write
+                },
+                bucket: Some(OwnedBucket {
+                    scope: BucketScope {
+                        ns: scope,
+                        bucket: bucket.bucket,
+                    },
+                    context: bucket.clone(),
+                }),
+                object: Some(ObjectTarget::Unresolved {
+                    key: key.clone(),
+                    selector: PublicVersionSelector::Current,
+                }),
+                authorized_range: None,
+                writer: None,
+                placement: None,
+                deadline: r.header.deadline,
+            },
+        )
+        .map_err(domain)?;
+        let mut entropy = Entropy::new();
+        let capability_id = ids::mint::<ids::Lb, ScopedCapabilityKind>(&mut entropy)
+            .map_err(|_| code(err::ERR_INTERNAL))?;
+        let claim = ctx.to_claim().to_cbe_vec();
+        let mut parts = DispatchParts {
+            op,
+            context: claim,
+            capability: Zeroizing::new(Vec::new()),
+            capability_id: *capability_id.as_bytes(),
+            evidence: evidence(r.p, r.ev),
+            pins: pins(r.decided, r.header.config_generation.get()),
+            // SEAM-14 INV-AUZ-68: the accepted decision's guard set, exactly as accepted; storage checks the token's
+            // guard digest over these bytes
+            policy_guards: r.decided.accepted.guard_bytes().to_vec(),
+        };
+        let issue_with = |write: Option<nv_stx_types::id::InternalGenerationId>,
+                          read: Option<nv_stx_types::id::InternalGenerationId>,
+                          range: ByteRange,
+                          kind: CapKind| {
+            let ops = capability::ISSUE_TABLE
+                .iter()
+                .find(|row| row.kind == kind)
+                .map(|row| row.ops)
+                .ok_or_else(|| code(err::ERR_INTERNAL))?;
+            // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
+            capability::issue(
+                &IssueRequest {
+                    ctx: &ctx,
+                    accepted: &r.decided.accepted,
+                    authority: r.authority,
+                    write_generation: write,
+                    read_generation: read,
+                    range,
+                    kind,
+                    ops,
+                    holder: holder(peer),
+                    issuer: peer.own,
+                    provider_profile: r.decided.view.storage_provider_profile_generation,
+                    plugin_binding: None,
+                    // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
+                    issued_at_ms: 0,
+                    ttl_ms: None,
+                    io: None,
+                },
+                capability_id,
+                &peer.cap_key,
+            )
+            .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
+        };
+        if get {
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
+            let resolve = ResolveRead {
+                ctx: LbVerifiedContext {
+                    endpoint: r.ev.endpoint,
+                    endpoint_generation: r.ev.endpoint_generation,
+                    scope,
+                    principal: r.ev.principal,
+                    credential: nv_stx_types::principal::CredentialRef {
+                        id: r.ev.credential,
+                        generation: r.ev.credential_generation,
+                    },
+                    policy_generation: r.decided.view.policy_generation,
+                    guards: r.decided.accepted.guards().clone(),
+                },
+                bucket: bucket.bucket,
+                key: key_bytes.to_vec(),
+                version: PublicVersionSelector::Current,
+                range: None,
+                window_pages: 1,
+            };
+            let plan = self.meta.resolve_read(&eh, &resolve).await.map_err(|e| {
+                tracing::debug!(class = e.class(), "ResolveRead refused");
+                code(e.policy_code())
+            })?;
+            if plan.kind == VersionKind::DeleteMarker {
+                // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
+                return Err(code(io::IO_NOT_FOUND));
+            }
+            if plan.release_state != ReleaseState::Released {
+                // SEAM-07 INV-S3-35: a version not released is never readable
+                return Err(code(io::IO_NOT_RELEASED));
+            }
+            if plan.logical_length == 0 || plan.logical_length > GET_LIMIT {
+                return Err(code(err::ERR_UNSUPPORTED));
+            }
+            let range =
+                ByteRange::new(0, plan.logical_length).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead)?;
+            parts.capability = Zeroizing::new(token.into_token());
+            let target = px::ReadTarget {
+                bucket: bucket.bucket.as_bytes().to_vec(),
+                key: key_bytes.to_vec(),
+                generation: plan.generation.as_bytes().to_vec(),
+                range: Some(px::ByteRange {
+                    start: 0,
+                    end_exclusive: plan.logical_length,
+                }),
+            };
+            // the worker's HeadConfirm pins the generation and length; its ETag is empty in the pilot
+            let head = ResolvedHead {
+                internal_generation: plan.generation.as_bytes().to_vec(),
+                length: plan.logical_length,
+                etag: Vec::new(),
+            };
+            let bytes = exec
+                .get(&eh, parts, target, head, plan.logical_length)
+                .await
+                .map_err(exec_err)?;
+            let version = plan.public_version.map(|v| v.to_string());
+            return Ok(self.adapter.render_success(
+                SuccessOutcome::GetObject {
+                    etag: &plan.etag,
+                    content_type: &plan.content_type,
+                    last_modified_ms: plan.last_modified_ms.get(),
+                    version_id: version.as_deref().map(str::as_bytes),
+                    body: bytes,
+                },
+                &r.header.request_id,
+            ));
+        }
+        // PUT
+        let declared = declared_len(r.p, r.ev)?;
+        let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
+            .map_err(|_| code(err::ERR_INTERNAL))?;
+        let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
+        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage)?;
+        parts.capability = Zeroizing::new(token.into_token());
+        let mut validator = self.adapter.body_validator(r.p, r.ev, &self.keys)?;
+        let Framing::Length(mut left) = r.p.framing() else {
+            // pilot: a Content-Length body only
+            return Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH));
+        };
+        let mut put = exec
+            .begin_put(
+                &eh,
+                parts,
+                bucket.bucket.as_bytes().to_vec(),
+                key_bytes.to_vec(),
+                declared,
+                *generation.as_bytes(),
+            )
+            .await
+            .map_err(exec_err)?;
+        let mut md5 = Md5::new();
+        let mut window = Vec::with_capacity(INLINE_WINDOW);
+        let mut out = vec![0u8; INLINE_WINDOW];
+        while left > 0 {
+            // SEAM-07 INV-S3-07: a stalled body is bounded (review H1): each read waits at most the body progress
+            // deadline, and never past the request's own; the PUT's stream is then cancelled as it drops
+            let wait = r
+                .header
+                .deadline
+                .remaining(std::time::Instant::now())
+                .unwrap_or_default()
+                .min(BODY_PROGRESS);
+            let chunk = tokio::time::timeout(wait, body.fill_buf())
+                .await
+                .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
+                .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
+            if chunk.is_empty() {
+                return Err(code(s3_codes::S3_INCOMPLETE_BODY));
+            }
+            let take = usize::try_from(left).map_or(chunk.len(), |l| l.min(chunk.len()));
+            let wire = chunk.get(..take).unwrap_or_default();
+            // the decoded bytes of `wire`, one validator call at a time (it may stop short of the input)
+            let mut used = 0usize;
+            while used < wire.len() {
+                let room = INLINE_WINDOW.saturating_sub(window.len());
+                let slots = out.get_mut(..room).unwrap_or_default();
+                let fed = validator.feed(wire.get(used..).unwrap_or_default(), slots)?;
+                let produced = slots.get(..fed.produced).unwrap_or_default();
+                md5.update(produced);
+                window.extend_from_slice(produced);
+                used = used.saturating_add(fed.consumed);
+                if window.len() >= INLINE_WINDOW {
+                    put.post(&window).await.map_err(exec_err)?;
+                    window.clear();
+                }
+                if fed.consumed == 0 && fed.produced == 0 {
+                    break;
+                }
+            }
+            body.consume(used);
+            left = left.saturating_sub(u64::try_from(used).unwrap_or(u64::MAX));
+            if used == 0 {
+                return Err(code(s3_codes::S3_INCOMPLETE_BODY));
+            }
+        }
+        let fin = validator.finish()?;
+        if fin.decoded_length != declared {
+            return Err(code(s3_codes::S3_INCOMPLETE_BODY));
+        }
+        if !window.is_empty() {
+            put.post(&window).await.map_err(exec_err)?;
+        }
+        let validated = match r.ev.payload {
+            PayloadMode::Streaming {
+                chunk_signed: true, ..
+            } => VALIDATED_FRAMING_LENGTH | VALIDATED_STREAM_SIGNATURE,
+            _ => VALIDATED_FRAMING_LENGTH,
+        };
+        let md5: [u8; 16] =
+            <[u8; 16]>::try_from(md5.finalize().as_slice()).map_err(|_| code(err::ERR_INTERNAL))?;
+        let committed = put
+            .finish(peer, md5, fin.received_digest, validated)
+            .await
+            .map_err(exec_err)?;
+        Ok(self.adapter.render_success(
+            SuccessOutcome::PutObject {
+                etag: &committed.etag,
+                version_id: Some(committed.public_version_id.as_slice()),
+            },
+            &r.header.request_id,
+        ))
+    }
+}
+
+/// A PUT's decoded length: `x-amz-decoded-content-length` for aws-chunked, else `Content-Length`.
+fn declared_len(p: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<u64, S3Error> {
+    let parse = |v: &[u8]| {
+        core::str::from_utf8(v)
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+    match (ev.payload, p.framing()) {
+        (PayloadMode::Streaming { .. }, _) => p
+            .header(b"x-amz-decoded-content-length")
+            .and_then(parse)
+            .ok_or_else(|| code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
+        (_, Framing::Length(n)) => Ok(n),
+        _ => Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
+    }
+}

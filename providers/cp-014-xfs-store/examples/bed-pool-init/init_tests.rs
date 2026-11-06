@@ -194,6 +194,7 @@ impl Bed {
             fs_uuid: UUID_BYTES,
             attachment: AttachmentClass::HostExported,
             allocations: (0..n).map(spec).collect(),
+            plain_dir: false,
         }
     }
 
@@ -1124,4 +1125,37 @@ fn d3_the_tools_own_resolver_refuses_a_symlink_at_any_component() {
         "a symlink as an inner component"
     );
     assert!(read_image(&root, "link/inner/x").is_err());
+}
+
+/// PILOT (`--plain-dir yes`, a bed-plain-dir build): on an ext4 host whose mountinfo does not list the directory as a
+/// mount, the bed's plain directory gets the pool, in the §3.5 order; the same host without the flag refuses before any
+/// write (d5's rule).
+#[cfg(feature = "bed-plain-dir")]
+#[test]
+fn pilot_plain_dir_writes_the_pool_without_xfs_or_a_mount() {
+    require_mapped();
+    let bed = Bed::new("plain-dir");
+    bed.mountinfo("");
+    let host = HostView {
+        roots: bed.roots(),
+        statfs_type: ext4,
+        proc_ids: card_proc_ids,
+    };
+    let args = bed.args(1);
+    let refused = denied(&bed, &args, &host);
+    assert!(
+        matches!(
+            refused,
+            Kind::DiscoveryFailed | Kind::MountAbsent | Kind::NotXfs
+        ),
+        "{refused:?}"
+    );
+    let plain = Args {
+        plain_dir: true,
+        ..args
+    };
+    let (r, t) = run(&plain, &host, &ids(1), &mut |_, _| false);
+    r.expect("the plain-directory pool is written");
+    assert!(bed.pool().join("POOL.desc").is_file());
+    check_protocol(&t, 1).unwrap();
 }

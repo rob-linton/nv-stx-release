@@ -20,7 +20,7 @@ use core::num::{NonZeroU16, NonZeroU64};
 use std::time::Duration;
 
 use nv_stx_auth::s3cred::{SECRET_LEN, date_start_ms, sigv4_signing_key};
-use nv_stx_cp_019_tikv_metadata::lb_adapter::NamespaceAuthorityStandIn;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{NamespaceAuthorityStandIn, PrincipalFacts};
 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
 use nv_stx_cp_019_tikv_metadata::test_doubles::{
     FixtureCredential, FixtureParts, LbAdapterFixture, MemPolicyStore,
@@ -30,7 +30,8 @@ use nv_stx_errors::{auz, md};
 use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage as BedUsage};
 use nv_stx_metadata::authority::{NamespaceKey, PolicyStripeKey, STRIPES, StripeScope};
 use nv_stx_metadata::lb_adapter::{
-    LbVerifiedContext, LookupCredential, ReadAudit, ReadPolicyState, ResolveRead, wire,
+    LbVerifiedContext, LookupCredential, MembershipFact, ReadAudit, ReadPolicyState, ResolveRead,
+    wire,
 };
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -45,6 +46,7 @@ use nv_stx_types::id::{
     BucketId, ClusterId, CredentialId, EndpointId, NamespaceId, NamespaceProfileId, NodeId,
     PrincipalId, TenantId,
 };
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::version::PublicVersionSelector;
 use nv_stx_types::{
@@ -104,7 +106,20 @@ fn fixture(assigned: [u8; 16]) -> &'static LbAdapterFixture {
             }],
             now_ms: date_start_ms(DATE).unwrap() + 3_600_000,
             ring_key: zeroize::Zeroizing::new(RING_KEY),
-            principal_mirrors: vec![(scope(), PrincipalId::from_bytes([0x0F; 16]).unwrap(), 9)],
+            principal_mirrors: vec![
+                (scope(), PrincipalId::from_bytes([0x0F; 16]).unwrap(), 9),
+                // (SEAM-03 0.32) the credential's principal, whose mirror generation fences its facts
+                (scope(), PrincipalId::from_bytes([0x50; 16]).unwrap(), 4),
+            ],
+            principal_facts: vec![(
+                scope(),
+                PrincipalId::from_bytes([0x50; 16]).unwrap(),
+                PrincipalFacts {
+                    kind: PrincipalKind::LocalUser,
+                    home: PrincipalHome::Tenant(scope().tenant),
+                    membership: MembershipFact::Active,
+                },
+            )],
             tenant_mirrors: vec![(scope(), 2)],
             namespace_owners: vec![(scope(), PrincipalId::from_bytes([0x5B; 16]).unwrap())],
             namespace_authorities: vec![(

@@ -393,6 +393,10 @@ pub(crate) fn gather(args: &Args, host: &HostView) -> Result<Gathered, Refusal> 
             format!("umask {:04o} masks owner bits", ids.umask),
         ));
     }
+    // PILOT (`--plain-dir yes`): a plain directory has no discovery record, mount, XFS type or udev fs UUID
+    if args.plain_dir {
+        return gather_plain(args, ids.euid);
+    }
     // (b) discovery: one record for the mount, not excluded, no descriptor
     let recs = discover_host(&host.roots, *args.cluster.as_bytes())
         .map_err(|e| refuse(Kind::DiscoveryFailed, format!("{e}")))?;
@@ -508,11 +512,67 @@ pub(crate) fn gather(args: &Args, host: &HostView) -> Result<Gathered, Refusal> 
             "--fs-uuid differs from udev's ID_FS_UUID",
         ));
     }
-    // (f) the pool root: absent, or empty, 0700 and the caller's
+    let pool_root = pool_root_of(&root, args, ids.euid)?;
+    Ok(Gathered {
+        root,
+        entry,
+        pool_root,
+        euid: ids.euid,
+        media: rec.media_class,
+        attachment: rec.attachment,
+        statfs_type,
+        observed_uuid: observed.uuid,
+        warnings,
+    })
+}
+
+/// PILOT (`--plain-dir yes`, XO 6 Nov 2026; the Captain's q15 fallback): the bed's plain-directory pool. It has no
+/// discovery record, mountinfo entry, XFS type or udev fs UUID, so those checks are skipped:
+/// - the attachment is observed `unknown` (a warning), and the media class is recorded as the bed host's NVMe root;
+/// - the fs UUID is the flag's, which the bed's `pools[]` row repeats and `bed_plain_dir`'s open checks;
+/// - the fd's own device and mount ID stand in for the mountinfo entry.
+///
+/// The ownership checks before it and the pool-root check (absent, or empty, 0700 and the caller's) are unchanged, and
+/// the pool is development-only (the parser accepts no other qualification).
+fn gather_plain(args: &Args, euid: u32) -> Result<Gathered, Refusal> {
+    let root = rustix::fs::open(
+        Path::new(&args.mount),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| refuse(Kind::MountUnreadable, format!("{:?}: {e}", args.mount)))?;
+    let st = fstat(&root).map_err(|e| refuse(Kind::MountUnreadable, format!("fstat: {e}")))?;
+    let mount_id = statx(&root, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+        .map_err(|e| refuse(Kind::MountUnreadable, format!("statx: {e}")))?
+        .stx_mnt_id;
+    let entry = MountEntry {
+        mount_id,
+        dev: (major(st.st_dev), minor(st.st_dev)),
+        root: "/".to_string(),
+        mount_point: args.mount.clone(),
+        fstype: "plain-dir".to_string(),
+        source: "plain-dir".to_string(),
+    };
+    let pool_root = pool_root_of(&root, args, euid)?;
+    Ok(Gathered {
+        root,
+        entry,
+        pool_root,
+        euid,
+        media: MediaClass::Nvme,
+        attachment: Attachment::Unknown,
+        statfs_type: XFS_SUPER_MAGIC,
+        observed_uuid: args.fs_uuid,
+        warnings: vec!["attachment-unknown", "plain-dir"],
+    })
+}
+
+/// (f) the pool root: absent, or empty, 0700 and the caller's.
+fn pool_root_of(root: &OwnedFd, args: &Args, euid: u32) -> Result<Option<OwnedFd>, Refusal> {
     let pool_root = match open_dir(root.as_fd(), POOL_ROOT) {
         Ok(fd) => {
             let s = fstat(&fd).map_err(|e| refuse(Kind::PoolRootUnreadable, format!("{e}")))?;
-            check_pool_root(s.st_uid, s.st_mode, ids.euid).map_err(|k| {
+            check_pool_root(s.st_uid, s.st_mode, euid).map_err(|k| {
                 refuse(
                     k,
                     format!(
@@ -545,17 +605,7 @@ pub(crate) fn gather(args: &Args, host: &HostView) -> Result<Gathered, Refusal> 
         }
         Err(e) => return Err(refuse(Kind::PoolRootUnreadable, format!("{e}"))),
     };
-    Ok(Gathered {
-        root,
-        entry,
-        pool_root,
-        euid: ids.euid,
-        media: rec.media_class,
-        attachment: rec.attachment,
-        statfs_type,
-        observed_uuid: observed.uuid,
-        warnings,
-    })
+    Ok(pool_root)
 }
 
 /// One write-side operation, by path relative to the mount root, in the order performed.

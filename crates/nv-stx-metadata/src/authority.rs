@@ -94,6 +94,39 @@ pub fn stripe_from_digest(digest: &[u8; 32]) -> u16 {
     u16::from_be_bytes([a, b]) % STRIPES
 }
 
+/// What a `PrincipalMirror` or `TenantMirror` write (PolicyStripe `0x05` kinds `0x03`/`0x04`) carries (§3.8 (b1)).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MirrorWrite {
+    /// A change of the principal's facts in this namespace: kind, home or membership state.
+    FactsChange,
+    /// Step 2 of a §3.13 propagation (suspend, delete, reactivate, or a pending creation), carrying the
+    /// administrative generation its step 1 read.
+    Propagation {
+        administrative: core::num::NonZeroU64,
+    },
+}
+
+/// §3.8 (b1): the generation a mirror write stores. Every write strictly advances the stored generation, so a write
+/// always moves the guard that decisions bound: a facts change writes stored + 1, and a propagation writes
+/// max(stored + 1, administrative), or the administrative generation when no row exists yet. `None` means the write
+/// is refused: a facts change with no row to advance (the first membership is a creation, a propagation), or a stored
+/// generation of `u64::MAX`.
+pub fn mirror_generation_after(
+    stored: Option<core::num::NonZeroU64>,
+    write: MirrorWrite,
+) -> Option<core::num::NonZeroU64> {
+    // SEAM-03 INV-MD-16 OD-MD-24: strictly advancing, never max(stored, administrative), which leaves a mirror that a
+    // membership change moved past the administrative generation unmoved by a later suspend
+    match (stored, write) {
+        (None, MirrorWrite::FactsChange) => None,
+        (None, MirrorWrite::Propagation { administrative }) => Some(administrative),
+        (Some(s), MirrorWrite::FactsChange) => s.checked_add(1),
+        (Some(s), MirrorWrite::Propagation { administrative }) => {
+            s.checked_add(1).map(|next| next.max(administrative))
+        }
+    }
+}
+
 /// The keys of one simple publication (§3.8, §3.9): the guard stripes it locks and the records it writes. Every key is
 /// built by this crate's codec (INV-MD-06) under one namespace header, so a publication never touches another
 /// namespace (INV-MD-04).

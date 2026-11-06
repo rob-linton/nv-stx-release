@@ -193,6 +193,9 @@ fn doc(token: &Path, seal: &Path) -> serde_json::Value {
             "principal_mirrors": [{
                 "principal": PrincipalId::from_bytes([0x0F; 16]).unwrap().to_text(),
                 "generation": 9,
+                "kind": "local-user",
+                "home": format!("tenant:{}", tn()),
+                "membership": "active",
             }],
             "owner": PrincipalId::from_bytes([0x5B; 16]).unwrap().to_text(),
             "default_bucket_profile": "none",
@@ -311,6 +314,24 @@ fn preserve_a_valid_file_answers_every_port() {
         NonZeroU64::new(9)
     );
     assert_eq!(src.tenant_mirror(&s), NonZeroU64::new(2));
+    // (SEAM-03 0.32) the row's facts, exactly as written, for that (namespace, principal) only
+    let p0f = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    // (§12 D13) with the generation of that same tuple (9), served together
+    assert_eq!(
+        src.principal_facts(&s, &p0f),
+        Some(FencedFacts {
+            facts: PrincipalFacts {
+                kind: PrincipalKind::LocalUser,
+                home: PrincipalHome::Tenant(s.tenant),
+                membership: MembershipFact::Active,
+            },
+            mirror_generation: NonZeroU64::new(9).unwrap(),
+        })
+    );
+    assert_eq!(
+        src.principal_facts(&s, &PrincipalId::from_bytes([0x5B; 16]).unwrap()),
+        None
+    );
     assert_eq!(
         src.namespace_owner(&s),
         Some(PrincipalId::from_bytes([0x5B; 16]).unwrap())
@@ -326,6 +347,13 @@ fn preserve_a_valid_file_answers_every_port() {
     };
     assert_eq!(src.tenant_mirror(&other), None);
     assert_eq!(src.namespace_owner(&other), None);
+    assert_eq!(src.principal_facts(&other, &p0f), None);
+    // the shared source forwards the same facts
+    let shared = SharedBedSource::new(load(&doc(&token, &seal)).unwrap());
+    assert_eq!(
+        shared.principal_facts(&s, &p0f),
+        src.principal_facts(&s, &p0f)
+    );
     assert_eq!(src.cluster(), ClusterId::from_bytes([0x31; 16]).unwrap());
     assert_eq!(src.trust_domain().as_str(), "dev-t1");
     // the token-root ring seals and opens a token; the same token never opens in another namespace
@@ -463,6 +491,119 @@ fn deny_every_field_rule_names_its_key_and_never_a_value() {
     assert!(load(&v).is_err());
     // PRESERVE pair: the base document loads
     assert!(load(&base).is_ok());
+}
+
+/// SEAM-03 0.32 §3.16 item (e): every principal fact is required and explicit. A missing one (a pre-0.32 file) is
+/// refused by its key with the re-seed fix, a bad one by its key, and a tenant home other than the row's own tenant is
+/// refused at load (SEAM-02 INV-DM-30), never a value echoed and never a default.
+#[test]
+fn deny_principal_facts_missing_bad_or_foreign_named_by_key() {
+    let d = Dir::new("facts");
+    let (token, seal) = keys(&d);
+    let base = doc(&token, &seal);
+    let foreign = format!(
+        "tenant:{}",
+        TenantId::from_bytes([0x12; 16]).unwrap().to_text()
+    );
+    let row = |v: &mut serde_json::Value| -> serde_json::Value {
+        v["namespaces"][0]["principal_mirrors"][0].take()
+    };
+    let cases: Vec<(&str, serde_json::Value, &str, bool)> = vec![
+        // (what, the row with the edit, the key named, whether the message names the re-seed)
+        ("kind missing", serde_json::Value::Null, "kind", true),
+        ("home missing", serde_json::Value::Null, "home", true),
+        (
+            "membership missing",
+            serde_json::Value::Null,
+            "membership",
+            true,
+        ),
+        ("kind unknown", "svc-acct".into(), "kind", false),
+        ("kind wrong case", "Local-User".into(), "kind", false),
+        ("home variant", "realm:x".into(), "home", false),
+        (
+            "home tenant not canonical",
+            "tenant:TN_X".into(),
+            "home",
+            false,
+        ),
+        ("home foreign tenant", foreign.clone().into(), "home", false),
+        (
+            "membership unknown",
+            "suspended".into(),
+            "membership",
+            false,
+        ),
+    ];
+    for (what, value, key, reseed) in cases {
+        let mut v = base.clone();
+        let mut r = row(&mut v);
+        if value.is_null() {
+            r.as_object_mut().unwrap().remove(key);
+        } else {
+            r[key] = value;
+        }
+        v["namespaces"][0]["principal_mirrors"][0] = r;
+        let e = load(&v).expect_err(what);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{what}: {e}");
+        let msg = e.to_string();
+        assert!(
+            msg.contains(&format!("namespaces[].principal_mirrors[].{key}")),
+            "{what}: {msg}"
+        );
+        assert_eq!(msg.contains("re-seed"), reseed, "{what}: {msg}");
+        for leak in [
+            "svc-acct",
+            "Local-User",
+            "realm",
+            "TN_X",
+            "suspended",
+            foreign.as_str(),
+        ] {
+            assert!(!msg.contains(leak), "{what}: {msg}");
+        }
+    }
+    // PRESERVE: an inactive local user and a system-homed service account load exactly as written
+    let mut v = base.clone();
+    let mut r = row(&mut v);
+    r["membership"] = "inactive".into();
+    v["namespaces"][0]["principal_mirrors"][0] = r;
+    let p0f = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    assert_eq!(
+        load(&v)
+            .unwrap()
+            .principal_facts(&scope(), &p0f)
+            .map(|f| f.facts),
+        Some(PrincipalFacts {
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(scope().tenant),
+            membership: MembershipFact::Inactive,
+        })
+    );
+    for (text, kind) in [
+        ("service-account", PrincipalKind::ServiceAccount),
+        ("mapped-external", PrincipalKind::MappedExternal),
+        ("service-identity", PrincipalKind::ServiceIdentity),
+        ("node-maintenance", PrincipalKind::NodeMaintenance),
+    ] {
+        let mut v = base.clone();
+        let mut r = row(&mut v);
+        r["kind"] = text.into();
+        r["home"] = "system".into();
+        v["namespaces"][0]["principal_mirrors"][0] = r;
+        assert_eq!(
+            load(&v)
+                .unwrap()
+                .principal_facts(&scope(), &p0f)
+                .map(|f| f.facts),
+            Some(PrincipalFacts {
+                kind,
+                home: PrincipalHome::System,
+                membership: MembershipFact::Active,
+            }),
+            "{text}"
+        );
+    }
 }
 
 /// SEAM-03 0.25 (OD-MD-36; lane nv-stx8's C3, plan-check M1): the namespace authority stand-in loads exactly as written
@@ -656,7 +797,13 @@ fn the_seed_tool_fragment_shape_loads() {
                 "tenant": tn(),
                 "namespace": ns(),
                 "tenant_mirror": 1,
-                "principal_mirrors": [{ "principal": principal.to_text(), "generation": 1 }],
+                "principal_mirrors": [{
+                    "principal": principal.to_text(),
+                    "generation": 1,
+                    "kind": "local-user",
+                    "home": format!("tenant:{}", tn()),
+                    "membership": "active",
+                }],
                 "owner": principal.to_text(),
                 "default_bucket_profile": "none",
                 "namespace_authority": {

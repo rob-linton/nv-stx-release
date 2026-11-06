@@ -121,6 +121,12 @@ fn same_answer(a: &CredentialAnswer, b: &CredentialAnswer) -> bool {
         && a.namespace_id == b.namespace_id
         && a.restriction == b.restriction
         && a.not_after_ms == b.not_after_ms
+        // (SEAM-03 0.32) the principal's facts travel too
+        && a.principal_kind == b.principal_kind
+        && a.principal_home == b.principal_home
+        && a.membership == b.membership
+        // (SEAM-03 0.32 §12 D13) and the generation that fences them
+        && a.principal_mirror_generation == b.principal_mirror_generation
 }
 
 fn golden_lookup() -> LookupCredential {
@@ -157,6 +163,9 @@ fn preserve_lookup_credential_round_trip_yields_the_grant() {
         same_answer(&answer, &want),
         "the answer is the golden answer, field for field"
     );
+    // (§13 L-13) an absolute value, not only a comparison of two decodes: the golden's field 10 is 2^32 + 1, so a
+    // 32-bit narrowing in the decoder (which same_answer cannot see) reads 1 here
+    assert_eq!(answer.principal_mirror_generation.get(), (1u64 << 32) + 1);
     assert_eq!(held, Held::Stopped);
     // the request as storage saw it: method 4, one REQUEST with END_STREAM, valid on the receiver's side, the SEAM-03
     // golden body byte for byte, and the caller's header values

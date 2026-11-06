@@ -2471,6 +2471,7 @@ name = "nv-stx-lb"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "md-5",
  "nv-stx-admission",
  "nv-stx-alloc-count",
  "nv-stx-auth",
@@ -2756,6 +2757,7 @@ dependencies = [
  "nv-stx-extension",
  "nv-stx-extension-api",
  "nv-stx-fabric-transport",
+ "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-kernel",
  "nv-stx-kms-client",

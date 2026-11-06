@@ -252,13 +252,47 @@ pub(crate) trait Discover: Send + Sync + 'static {
 #[cfg(feature = "bed-config-source")]
 pub(crate) struct HostDiscovery {
     cluster: [u8; 16],
+    /// PILOT (`[metadata] bed_plain_pools`): the configured plain-directory pools, reported without reading the host.
+    plain: Option<Vec<PathBuf>>,
 }
 
 #[cfg(feature = "bed-config-source")]
 impl Discover for HostDiscovery {
     fn discover(&self) -> Result<Vec<StorageDiscovery>, NvStxError> {
         use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host};
-        discover_host(&HostRoots::card(), self.cluster)
+        match &self.plain {
+            Some(mounts) => Ok(mounts.iter().map(|m| plain_record(m)).collect()),
+            None => discover_host(&HostRoots::card(), self.cluster),
+        }
+    }
+}
+
+/// PILOT (XO, 6 Nov 2026; the Captain's q15 fallback): the record of a bed plain-directory pool. Nothing is read from
+/// the host: the attachment is `unknown` (the §8a check then opens it with its warning, and CP-014 admits no production
+/// pool on it), and the sizes are not observed. CP-014's `bed_plain_dir` lifecycle then opens it.
+#[cfg(feature = "bed-config-source")]
+fn plain_record(mount: &Path) -> StorageDiscovery {
+    use nv_stx_encoded_store::pool::{
+        DescriptorPresence, DeviceIdKind, DeviceIdentity, MediaClass,
+    };
+    let attachment = Attachment::Unknown;
+    StorageDiscovery {
+        // the configured path itself, which check_attachment compares with `Path::new(&mount_ref)`
+        mount_ref: mount.to_string_lossy().into_owned(),
+        fs_uuid: None,
+        device: DeviceIdentity {
+            kind: DeviceIdKind::None,
+            id: Vec::new(),
+            serial: String::new(),
+        },
+        attachment,
+        size_bytes: 0,
+        free_bytes: 0,
+        media_class: MediaClass::Nvme,
+        descriptor: DescriptorPresence::None,
+        occupied: false,
+        qualification: attachment.discovery_qualification(),
+        excluded: None,
     }
 }
 
@@ -607,6 +641,7 @@ impl<L: PoolLifecycle, D: Discover, H: Host<L::Pool>> OpenDriver for Opening<L, 
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn bed_opening(
     mounts: &[PathBuf],
+    plain_pools: bool,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
 ) -> Opening<
@@ -624,18 +659,24 @@ pub(crate) fn bed_opening(
         .iter()
         .map(|r| ConfiguredRow::from_bed(cluster, r))
         .collect();
-    let lc = XfsLifecycle::new(XfsLifecycleConfig {
+    let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
         repr: Arc::new(BaselineRepr),
         provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
         target_size_bytes: SEGMENT_TARGET_BYTES,
         first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
-    });
+    };
+    // PILOT (`[metadata] bed_plain_pools`): plain-directory pools, opened without block-device discovery
+    let (lc, plain) = if plain_pools {
+        (XfsLifecycle::bed_plain_dir(lcc), Some(mounts.to_vec()))
+    } else {
+        (XfsLifecycle::new(lcc), None)
+    };
     Opening {
         opener: Opener::start(
             lc,
-            HostDiscovery { cluster },
+            HostDiscovery { cluster, plain },
             mounts.to_vec(),
             rows,
             bed.own_node,

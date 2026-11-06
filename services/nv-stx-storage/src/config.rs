@@ -90,6 +90,13 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_source: Option<String>,
+    /// PILOT (XO, 6 Nov 2026; the Captain's q15 fallback): every configured pool is a plain directory, opened by CP-014's
+    /// `bed_plain_dir` lifecycle without block-device discovery. An explicit opt-in, so a missing mount never becomes a
+    /// plain directory silently. Accepted only in a `bed-config-source` build; every other build refuses it as an
+    /// unknown key (exit 78).
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bed_plain_pools: bool,
 }
 
 #[cfg(feature = "bed-file-identity")]
@@ -161,6 +168,9 @@ pub(crate) struct StorageConfig {
     /// Q8: the bed metadata source file ([`BED_SOURCE_KEY`]), absolute and normalized; `None` builds no META host.
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_source: Option<PathBuf>,
+    /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bed_plain_pools: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -469,6 +479,8 @@ fn parse_inner(
         topology,
         #[cfg(feature = "bed-config-source")]
         bed_source,
+        #[cfg(feature = "bed-config-source")]
+        bed_plain_pools: v.metadata.bed_plain_pools,
         generation: eff.generation,
     })
 }

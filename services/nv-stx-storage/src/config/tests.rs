@@ -644,6 +644,31 @@ fn a_bed_source_is_refused_outside_a_bed_config_source_build() {
     assert!(parse_t(&file(values("no-bed-source-ok"), ROLE)).is_ok());
 }
 
+/// PILOT plain-directory pools, DENY half: a build without `bed-config-source` refuses `[metadata] bed_plain_pools`
+/// as an unknown key (exit 78), so a product config can never carry it.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn pilot_bed_plain_pools_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-plain-pools");
+    v["metadata"]["bed_plain_pools"] = json!(true);
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// PILOT plain-directory pools, ALLOW half: a `bed-config-source` build takes `[metadata] bed_plain_pools`; absent is
+/// false (the full open with discovery).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
+    let mut v = values("plain-pools");
+    v["metadata"]["bed_plain_pools"] = json!(true);
+    assert!(parse_t(&file(v, ROLE)).expect("valid").bed_plain_pools);
+    assert!(
+        !parse_t(&file(values("plain-pools-absent"), ROLE))
+            .expect("valid")
+            .bed_plain_pools
+    );
+}
+
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
 /// absolute path, and its absence builds no META host (`None`). DENY: a relative path and a `..` component.
 #[cfg(feature = "bed-config-source")]

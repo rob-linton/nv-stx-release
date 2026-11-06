@@ -939,11 +939,12 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
-    use nv_stx_metadata::lb_adapter::SigningKey;
+    use nv_stx_metadata::lb_adapter::{MembershipFact, SigningKey};
     use nv_stx_types::NamespaceScope;
     use nv_stx_types::context::EndpointBinding;
     use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
     use nv_stx_types::id::{BucketId, TypedId};
+    use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 
     use super::*;
 
@@ -1042,6 +1043,10 @@ mod tests {
                         )
                     }),
                     not_after_ms: 1_900_000_000_000,
+                    principal_kind: PrincipalKind::ServiceAccount,
+                    principal_home: PrincipalHome::System,
+                    membership: MembershipFact::Active,
+                    principal_mirror_generation: core::num::NonZeroU64::new(3).unwrap(),
                 }),
             }
         }

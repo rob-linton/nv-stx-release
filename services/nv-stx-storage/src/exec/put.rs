@@ -1,0 +1,965 @@
+//! D36 D9-3b: one admitted PUT on the worker, from `Accepted` to `Completed` (plan
+//! `PLANS/implementation/notes/D36-D9-3-put-admission-permit-plan.md` §7 and §21).
+//!
+//! [`PutExec`] drives three machines together: SEAM-08's [`WorkerPut`] (the stream order and the permit gate,
+//! INV-RPC-06), SEAM-05's [`PutSession`] (ingest to durable records and the engine's own SHA-256, INV-IO-19) and a
+//! [`Publish`] port (the W6 transaction and its marker reconcile, INV-IO-21). Its steps are callable one by one:
+//!
+//! | Step | What it does |
+//! |---|---|
+//! | [`PutExec::accept`] | mints `CommitId`, `ManifestId` and `StagingLeaseId` (in that order), `PutSession::begin`, `WorkerPut::new` |
+//! | [`PutExec::window`] | `WorkerPut::on_window`, then `PutSession::write` |
+//! | [`PutExec::stream_end`] | `WorkerPut::on_stream_end`, `PutSession::finish`, `WorkerPut::manifest_staged` |
+//! | [`PutExec::permit`] | [`PutExec::prepare`] then [`PutExec::publish_prepared`] (below) |
+//!
+//! The permit runs in a fixed order (§21.3 F4), and the first failure abandons with nothing published:
+//! 1. `WorkerPut::on_permit`: binding, `alg`, key, constant-time tag, the worker's own digest;
+//! 2. `PutReady::verdict` (G12): the engine's own length and SHA-256 again, the only `PermitVerdict` constructor;
+//! 3. the SEAM-14 0.25 `PUBLISH` re-run, `reverify_publish`, over the admitted token bytes with the head's
+//!    `StagePass`, this execution, the session's holder and the live `Currency` (API named in SEAM-14 0.29, nv-stx7's
+//!    #718);
+//! 4. `WorkerPut::verdict_persisted`, then `ready_to_publish` must hold;
+//! 5. `Publish::publish`; an ambiguous outcome is reconciled through the marker (5a), never replayed;
+//! 6. `WorkerPut::committed`: the only place a `Completed` exists (INV-IO-01).
+//!
+//! Once `publish` has been called the outcome is `Publishing` until it resolves (§21.3 F2): a late permit or a
+//! `Cancel` is answered with the unresolved `IO_COMMIT_AMBIGUOUS` and never reaches `WorkerPut`.
+//!
+//! Every refusal is a [`PutRefused`]; only its status and error are rendered (§21.7 MED-B1). Until TR-REG registers
+//! `TR_PERMIT_MISMATCH`, every status 15 carries the XO's Q7 interim [`PERMIT_MISMATCH_INTERIM`] (§21.4).
+//!
+//! Not wired here (§22): the production `Publish` over a `MetadataAuthority` (X8, H9), the `Ingress` bridge and
+//! window credits (E5), the §3.18 timer, and audit admission (X10b): a permit refusal is one `tracing::warn!`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use nv_stx_auth::capability::{self, CapOps, Refusal, RequestFacts, StagePass};
+use nv_stx_auth::error::AuthError;
+use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
+use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz, dm, err, io, md};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutRequest};
+use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
+use nv_stx_rpc::exec::server::{
+    AbandonReason, PermitFailure, PutState, PutStep, Timeouts, WorkerPut,
+};
+use nv_stx_rpc::exec::{ExecError, TargetKind, validate_completed};
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::DomainError;
+use nv_stx_types::context::{ObjectTarget, RequestContext};
+use nv_stx_types::generation::ExecutionGeneration;
+use nv_stx_types::handle::ByteRange;
+use nv_stx_types::id::{
+    BucketId, CommitId, CommitKind, IdEntropy, InternalGenerationId, ManifestId, ManifestKind,
+    RecordId, RecordKind, StagingLeaseKind,
+};
+use nv_stx_types::scope::{BucketScope, NamespaceScope};
+use nv_stx_types::version::ObjectIdentity;
+
+use super::{Admitted, AdmittedTarget, AuthoritySource, ExecSession};
+#[cfg(feature = "bed-config-source")]
+use {
+    super::ExecAuthority,
+    super::bed_authority::ExecReads,
+    nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore},
+    nv_stx_types::context::AdmissionRef,
+};
+
+/// SEAM-08 15 `PERMIT_MISMATCH`'s code until TR-REG registers `TR_PERMIT_MISMATCH` (the XO's Q7 interim, D9-3 plan
+/// §21.4)†. Its kind (`payload_invalid`) and retry (`no`) are `TR_PERMIT_MISMATCH`'s (SEAM-20 §3.6); the swap is owed.
+pub(crate) const PERMIT_MISMATCH_INTERIM: ErrorCode = dm::DM_MALFORMED_ENCODING;
+
+/// The publication port (D9-3 plan §7.1): the W6 transaction and the in-request marker reconcile. The production impl
+/// over a `MetadataAuthority` is X8's (§22 H9); nothing in the product implements it yet.
+pub(crate) trait Publish {
+    /// SEAM-05 W6-W7 for one PUT (`nv_stx_object_io::pipeline::publication::publish`).
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError>;
+    /// One snapshot read of `commit_id`'s PublicationMarker and, when it says committed, of the version at
+    /// (`put.bucket`, `put.key`, `put.generation`), within `ctx`'s deadline and scope (§7.2 step 5a).
+    async fn reconcile(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError>;
+}
+
+/// What a marker reconcile read (§7.2 step 5a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reconciled {
+    /// The marker says committed; the version at the PUT's generation holds these values.
+    Committed {
+        /// The version's own `commit_id`, which must be the stream's (§21.3 F5).
+        version_commit: CommitId,
+        /// The published generation.
+        generation: InternalGenerationId,
+        /// Its commit-order sequence.
+        version_seq: u64,
+        /// Its commit timestamp.
+        commit_ts: u64,
+    },
+    /// The marker says abandoned: nothing was published.
+    Abandoned,
+    /// No marker yet: the outcome is still unknown.
+    Absent,
+}
+
+/// Which step refused. Diagnostic only and never sent; the falsification mutants are told apart by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PutCheck {
+    /// `verify_permit`'s binding (scope, commit, exec, length, issuer).
+    Binding,
+    /// The permit's `auth.alg` or its field rules.
+    Alg,
+    /// No permit key of that name and generation.
+    KeyUnknown,
+    /// The tag does not verify.
+    Tag,
+    /// The permit's digest is not the worker's own.
+    OwnDigest,
+    /// `PutReady::verdict` (G12) refused.
+    Verdict,
+    /// An event out of order, or a step not allowed in this state.
+    Order,
+    /// A structurally malformed permit (a status-21 `ExecError`, §21.3 F1).
+    Malformed,
+    /// A window or `StreamEnd` broke the byte rules.
+    Payload,
+    /// The publication failed.
+    Publish,
+    /// The SEAM-14 `PUBLISH` re-run refused.
+    Publication,
+    /// The engine (ID mint, `PutSession`) refused.
+    Engine,
+    /// The marker reconcile left the outcome open, abandoned it or contradicted it.
+    Reconcile,
+    /// The caller's audit evidence could never make a valid `Completed`.
+    Audit,
+    /// The lb cancelled the stream, or the session was lost.
+    Cancelled,
+}
+
+/// A refused PUT step: the response status and its SEAM-20 error. Only these two are rendered.
+#[derive(Debug)]
+pub(crate) struct PutRefused {
+    /// The SEAM-08 §6.1 status.
+    pub(crate) status: RpcStatus,
+    /// The registered error.
+    pub(crate) error: NvStxError,
+    /// The step that refused (never on the wire).
+    pub(crate) check: PutCheck,
+    /// SEAM-14 step 3a, or a pass that is not this execution's at the re-run (audited once X10b exists).
+    pub(crate) security_event: bool,
+}
+
+impl PutRefused {
+    /// The `ResponseEnvelope` D9-4 sends: status and `ErrorStatus`, no body.
+    pub(crate) fn to_response(&self) -> proto::ResponseEnvelope {
+        proto::ResponseEnvelope {
+            status: self.status.to_wire(),
+            error: Some(self.error.to_status().into()),
+            required: None,
+            body: None,
+        }
+    }
+}
+
+/// What a PUT step answers.
+#[derive(Debug)]
+pub(crate) enum PutAnswer {
+    /// The terminal OK body.
+    Completed(Box<px::Completed>),
+    /// A refusal.
+    Refused(PutRefused),
+    /// Nothing to send: the step arrived after the outcome resolved.
+    Ignored,
+}
+
+/// The F2 outcome (§21.3): `Publishing` from the call to `publish` until the outcome is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Nothing published yet.
+    Pending,
+    /// `publish` was called and its outcome is not yet known.
+    Publishing,
+    /// Committed, or abandoned with nothing published.
+    Resolved,
+}
+
+/// A permit that passed steps 1-4: the verdict to publish and the ETag. Holding one publishes nothing; dropping it
+/// leaves the candidate unpublished (D7).
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    verdict: PermitVerdict,
+    etag: Vec<u8>,
+}
+
+fn refusal(
+    check: PutCheck,
+    status: RpcStatus,
+    error: NvStxError,
+    security_event: bool,
+) -> PutRefused {
+    // SEAM-08 INV-RPC-19: the check and the status only; never the key, the tag, the digest or the permit_id
+    tracing::warn!(check = ?check, status = status.name(), "exec put refused");
+    PutRefused {
+        status,
+        error,
+        check,
+        security_event,
+    }
+}
+
+fn code(code: ErrorCode) -> NvStxError {
+    NvStxError::builder(code).build()
+}
+
+fn internal(check: PutCheck) -> PutRefused {
+    refusal(check, RpcStatus::Internal, code(err::ERR_INTERNAL), false)
+}
+
+fn out_of_order() -> PutRefused {
+    refusal(
+        PutCheck::Order,
+        RpcStatus::ProtocolViolation,
+        code(err::ERR_MALFORMED_MESSAGE),
+        false,
+    )
+}
+
+/// §21.3 F1: the status is `ExecError::status`'s, and each status has one code.
+fn permit_refusal(e: ExecError) -> PutRefused {
+    let status = e.status();
+    let (check, error) = match status {
+        RpcStatus::PermitMismatch => {
+            let check = match e {
+                ExecError::PermitAuthUnsupported { .. } | ExecError::PermitAuthMalformed { .. } => {
+                    PutCheck::Alg
+                }
+                ExecError::PermitKeyUnknown => PutCheck::KeyUnknown,
+                ExecError::PermitTagInvalid => PutCheck::Tag,
+                _ => PutCheck::Binding,
+            };
+            (check, PERMIT_MISMATCH_INTERIM)
+        }
+        RpcStatus::NamespaceMismatch => (PutCheck::Binding, dm::DM_OWNERSHIP),
+        _ => (PutCheck::Malformed, err::ERR_MALFORMED_MESSAGE),
+    };
+    refusal(check, status, code(error), false)
+}
+
+/// The answer to a `WorkerPut` abandonment.
+fn abandoned(reason: AbandonReason) -> PutRefused {
+    match reason {
+        AbandonReason::PermitMismatch(PermitFailure::Refused(e)) => permit_refusal(e),
+        AbandonReason::PermitMismatch(PermitFailure::Digest) => refusal(
+            PutCheck::OwnDigest,
+            RpcStatus::PermitMismatch,
+            code(PERMIT_MISMATCH_INTERIM),
+            false,
+        ),
+        AbandonReason::PayloadInvalid => refusal(
+            PutCheck::Payload,
+            RpcStatus::PayloadInvalid,
+            code(dm::DM_MALFORMED_ENCODING),
+            false,
+        ),
+        AbandonReason::Cancelled { .. } | AbandonReason::SessionLost => refusal(
+            PutCheck::Cancelled,
+            reason.status(),
+            code(err::ERR_CANCELLED),
+            false,
+        ),
+        AbandonReason::IdleTimeout | AbandonReason::PermitTimeout => refusal(
+            PutCheck::Order,
+            reason.status(),
+            code(err::ERR_DEADLINE_EXCEEDED),
+            false,
+        ),
+        AbandonReason::Order | AbandonReason::Fenced => out_of_order(),
+    }
+}
+
+/// The status of an engine or publication error, by its SEAM-20 effect and kind.
+fn engine_status(e: &NvStxError) -> RpcStatus {
+    if e.effect() == Effect::Unknown {
+        return RpcStatus::OutcomeUnknown;
+    }
+    match e.kind() {
+        ErrorKind::DeadlineExceeded => RpcStatus::DeadlineExceeded,
+        ErrorKind::AuthorityUnavailable | ErrorKind::QuorumUnavailable => {
+            RpcStatus::AuthorityUnavailable
+        }
+        ErrorKind::IntegrityFailure | ErrorKind::Internal => RpcStatus::Internal,
+        // Rule (SEAM-08 §6.1): FAILED (23) carries the code's kind; it is never mapped to INTERNAL
+        _ => RpcStatus::Failed,
+    }
+}
+
+/// The re-run's refusal, mapped as admission row b (D9-3 plan §4).
+fn rerun_refusal(r: Refusal) -> PutRefused {
+    let (status, error) = match r.error {
+        AuthError::StaleGeneration => (RpcStatus::StaleGeneration, auz::AUZ_STALE_GENERATION),
+        AuthError::DependencyUnavailable => (
+            RpcStatus::AuthorityUnavailable,
+            auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        ),
+        _ => (RpcStatus::CapabilityInvalid, auz::AUZ_CAPABILITY_INVALID),
+    };
+    refusal(PutCheck::Publication, status, code(error), r.security_event)
+}
+
+/// The unresolved outcome of a publication, with the reference that resolves it.
+fn commit_ambiguous(commit_id: CommitId) -> NvStxError {
+    // SEAM-20 INV-ERR-13: an unknown outcome is never answered as a definite failure
+    NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
+        .effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
+/// The ETag (D10): `"` + lower-case hex of the MAC-verified `content_md5` + `"`.
+fn etag_of(content_md5: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(content_md5.len().saturating_mul(2).saturating_add(2));
+    out.push(b'"');
+    for b in content_md5 {
+        out.push(HEX[usize::from(b >> 4)]);
+        out.push(HEX[usize::from(b & 0x0F)]);
+    }
+    out.push(b'"');
+    out
+}
+
+/// The record IDs of one PUT, minted by the storage kernel over the execution's entropy.
+struct Minted<'e, E: IdEntropy>(&'e mut E);
+
+impl<E: IdEntropy> RecordIds for Minted<'_, E> {
+    fn record_id(&mut self) -> Result<RecordId, NvStxError> {
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        Ok(ids::mint::<Storage, RecordKind>(self.0)?)
+    }
+}
+
+fn ms(session: &ExecSession, at: Instant) -> u64 {
+    session.now_ns(at) / 1_000_000
+}
+
+/// One admitted PUT (D9-3 plan §7.1). Not `Clone`: one admission, one execution.
+pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
+    ctx: Arc<RequestContext>,
+    req: PutRequest,
+    /// The admitted token bytes, the only bytes the re-run verifies (D9-3 plan §21.2).
+    token: Vec<u8>,
+    /// The head's pass, consumed by the re-run (a refusal consumes it too).
+    pass: Option<StagePass>,
+    execution: ExecutionGeneration,
+    exec: px::ExecutionRef,
+    commit_id: CommitId,
+    manifest_id: ManifestId,
+    placement: u64,
+    worker: WorkerPut,
+    ingest: Option<PutSession<'s, St>>,
+    ready: Option<PutReady>,
+    entropy: E,
+    outcome: Outcome,
+}
+
+impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-14 INV-AUZ-42: the token, the pass and the permit never appear here
+        f.debug_struct("PutExec")
+            .field("commit_id", &self.commit_id)
+            .field("execution", &self.execution)
+            .field("state", &self.worker.state())
+            .field("received", &self.worker.received())
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
+    /// `Accepted` for an admitted PUT: mints the commit, manifest and staging-lease IDs from `entropy`, begins the
+    /// engine's session over `store` and `scope`, and starts the stream's `WorkerPut` with `peer`, the session peer's
+    /// verified HELLO instance (§22 H6), as the only issuer a permit may name.
+    ///
+    /// # Errors
+    /// A [`PutRefused`] with nothing written: an admission that is not a PUT with its pass, an entropy failure (its
+    /// `From<DomainError>` code), or `PutSession::begin`'s refusal, passed through (§7.4).
+    #[allow(clippy::too_many_arguments, reason = "the stream's inputs, one each")]
+    pub(crate) fn accept(
+        session: &ExecSession,
+        admitted: Admitted,
+        store: &'s St,
+        scope: StoreScope,
+        peer: proto::InstanceRef,
+        timeouts: Timeouts,
+        limits: &EngineLimits,
+        mut entropy: E,
+        at: Instant,
+    ) -> Result<Self, PutRefused> {
+        let AdmittedTarget::Put {
+            generation,
+            declared_len,
+        } = admitted.target
+        else {
+            return Err(internal(PutCheck::Engine));
+        };
+        let pass = admitted
+            .stage_pass
+            .ok_or_else(|| internal(PutCheck::Engine))?;
+        let ctx = admitted.ctx;
+        let (bucket, key) = match (ctx.bucket(), ctx.object()) {
+            (Some(b), Some(ObjectTarget::Unresolved { key, .. })) => (b.bucket, key.clone()),
+            _ => return Err(internal(PutCheck::Engine)),
+        };
+        // SEAM-05 INV-IO-54: the PUT generation is adopted from PutTarget.generation; storage mints none
+        let req = PutRequest {
+            bucket,
+            key,
+            len: declared_len,
+            conditional: PutCondition::None,
+            generation,
+        };
+        let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
+        let minted = |e: DomainError| engine(NvStxError::from(e));
+        let commit_id = ids::mint::<Storage, CommitKind>(&mut entropy).map_err(minted)?;
+        let manifest_id = ids::mint::<Storage, ManifestKind>(&mut entropy).map_err(minted)?;
+        let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(minted)?;
+        let ingest = PutSession::begin(&ctx, store, scope, &req, limits, lease).map_err(engine)?;
+        let local = session.local;
+        let exec = px::ExecutionRef {
+            worker: local.instance.id.as_bytes().to_vec(),
+            instance_generation: local.instance.generation.get(),
+            execution_generation: admitted.execution.get(),
+        };
+        let p = ctx.profile();
+        let wire_scope = proto::EnvelopeScope {
+            tenant: ctx.scope().tenant.as_bytes().to_vec(),
+            namespace: ctx.scope().namespace.as_bytes().to_vec(),
+            profile_id: p.profile_id.as_bytes().to_vec(),
+            profile_version: p.profile_version.get(),
+            policy_generation: ctx.policy_generation().get(),
+            namespace_epoch: ctx.fencing().namespace_epoch.get(),
+            storage_format_version: u32::from(ctx.storage_format().0),
+        };
+        let worker = WorkerPut::new(
+            wire_scope,
+            exec.clone(),
+            commit_id.as_bytes().to_vec(),
+            peer,
+            timeouts,
+            ms(session, at),
+        );
+        Ok(Self {
+            ctx,
+            req,
+            token: admitted.token,
+            pass: Some(pass),
+            execution: admitted.execution,
+            exec,
+            commit_id,
+            manifest_id,
+            placement: admitted.placement,
+            worker,
+            ingest: Some(ingest),
+            ready: None,
+            entropy,
+            outcome: Outcome::Pending,
+        })
+    }
+
+    /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
+    pub(crate) fn accepted(&self) -> px::Accepted {
+        px::Accepted {
+            exec: Some(self.exec.clone()),
+            commit_id: self.commit_id.as_bytes().to_vec(),
+            ..px::Accepted::default()
+        }
+    }
+
+    /// The stream's commit.
+    pub(crate) fn commit_id(&self) -> CommitId {
+        self.commit_id
+    }
+
+    /// The F2 outcome.
+    pub(crate) fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// The stream's `WorkerPut` state.
+    pub(crate) fn state(&self) -> PutState {
+        self.worker.state()
+    }
+
+    /// Abandons the candidate after `on_permit` passed (or on an engine failure), so that nothing publishes it.
+    fn abandon(&mut self, r: PutRefused) -> PutRefused {
+        // general abandon owed to SEAM-08 rpc Publishing follow-up (lane nv-stx)
+        let _ = self.worker.fenced();
+        self.ingest = None;
+        self.outcome = Outcome::Resolved;
+        r
+    }
+
+    /// `WorkerPut` abandoned the stream itself.
+    fn abandoned_by_worker(&mut self, reason: AbandonReason) -> PutRefused {
+        self.ingest = None;
+        self.outcome = Outcome::Resolved;
+        abandoned(reason)
+    }
+
+    /// One posted window and its bytes.
+    ///
+    /// # Errors
+    /// A byte-rule, order or engine refusal; the stream is then abandoned.
+    pub(crate) async fn window(
+        &mut self,
+        session: &ExecSession,
+        posted: &px::WindowPosted,
+        bytes: &[u8],
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        if self.outcome != Outcome::Pending {
+            return Err(out_of_order());
+        }
+        if u64::try_from(bytes.len()).ok() != Some(u64::from(posted.len)) {
+            let r = refusal(
+                PutCheck::Payload,
+                RpcStatus::PayloadInvalid,
+                code(dm::DM_MALFORMED_ENCODING),
+                false,
+            );
+            return Err(self.abandon(r));
+        }
+        if let PutStep::Abandon(reason) = self.worker.on_window(posted, ms(session, at)) {
+            return Err(self.abandoned_by_worker(reason));
+        }
+        let Some(ingest) = self.ingest.as_mut() else {
+            let r = internal(PutCheck::Order);
+            return Err(self.abandon(r));
+        };
+        if let Err(e) = ingest.write(bytes, &mut Minted(&mut self.entropy)).await {
+            let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
+            return Err(self.abandon(r));
+        }
+        Ok(())
+    }
+
+    /// The lb's `StreamEnd`: the body is complete and every record is durable.
+    ///
+    /// # Errors
+    /// A byte-rule, order or engine refusal; the stream is then abandoned.
+    pub(crate) fn stream_end(
+        &mut self,
+        session: &ExecSession,
+        e: &px::StreamEnd,
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        if self.outcome != Outcome::Pending {
+            return Err(out_of_order());
+        }
+        if let PutStep::Abandon(reason) = self.worker.on_stream_end(e, ms(session, at)) {
+            return Err(self.abandoned_by_worker(reason));
+        }
+        let Some(ingest) = self.ingest.take() else {
+            let r = internal(PutCheck::Order);
+            return Err(self.abandon(r));
+        };
+        match ingest.finish() {
+            Ok(ready) => self.ready = Some(ready),
+            Err(e) => {
+                let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
+                return Err(self.abandon(r));
+            }
+        }
+        // MVP §9 step 4: every receipt is durable (PutSession::write returns after each record's fdatasync)
+        if self.worker.manifest_staged().is_err() {
+            let r = internal(PutCheck::Order);
+            return Err(self.abandon(r));
+        }
+        Ok(())
+    }
+
+    /// The lb's `FinalValidationPermit` (§7.2): [`Self::prepare`], then [`Self::publish_prepared`]. `authority` is a
+    /// view read for this permit, of [`Self::read_scope`] (D9 E3: per call, never the admission's and never kept), and
+    /// `None` when that read failed. `audit` is the caller's evidence for the `Completed` (D9; never fabricated here);
+    /// `committed_at_ns` is the caller's `Last-Modified` time, which D9-4 reads from SEAM-06 trusted time (this layer
+    /// reads no clock).
+    #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
+    pub(crate) async fn permit(
+        &mut self,
+        session: &ExecSession,
+        authority: AuthoritySource<'_>,
+        p: &px::FinalValidationPermit,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+        publisher: &impl Publish,
+        at: Instant,
+    ) -> PutAnswer {
+        match self.prepare(session, authority, p, at) {
+            Ok(Some(prepared)) => {
+                self.publish_prepared(prepared, audit, committed_at_ns, publisher)
+                    .await
+            }
+            Ok(None) => PutAnswer::Ignored,
+            Err(r) => PutAnswer::Refused(r),
+        }
+    }
+
+    /// The scope a permit's view is read for: the PUT's own namespace and bucket, from its admitted context.
+    pub(crate) fn read_scope(&self) -> (NamespaceScope, BucketId) {
+        (*self.ctx.scope(), self.req.bucket)
+    }
+
+    /// [`Self::permit`] over the bed's CP-019 reads (D9 E3): one fresh [`ExecReads::view`] of [`Self::read_scope`] per
+    /// permit, for the session's peer and its HELLO-verified `peer_admission`, never the admission's view. A failed
+    /// read is passed as `None` (12). The view's guard digest still fails closed, so every re-run here refuses 12
+    /// until E3's owed step 6 reads land.
+    #[cfg(feature = "bed-config-source")]
+    #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
+    pub(crate) async fn permit_over_reads<S, G>(
+        &mut self,
+        session: &ExecSession,
+        reads: &ExecReads<S, G>,
+        peer_admission: AdmissionRef,
+        p: &px::FinalValidationPermit,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+        publisher: &impl Publish,
+        at: Instant,
+    ) -> PutAnswer
+    where
+        S: PolicyStateStore,
+        G: GuardStandIns,
+    {
+        let (scope, bucket) = self.read_scope();
+        let view = reads
+            .view(&session.peer, peer_admission, scope, Some(bucket))
+            .await
+            .ok();
+        let authority = view.as_ref().map(|v| v as &dyn ExecAuthority);
+        self.permit(session, authority, p, audit, committed_at_ns, publisher, at)
+            .await
+    }
+
+    /// The unresolved answer while `publish`'s outcome is open (F2).
+    fn unresolved(&self) -> PutRefused {
+        refusal(
+            PutCheck::Reconcile,
+            RpcStatus::OutcomeUnknown,
+            commit_ambiguous(self.commit_id),
+            false,
+        )
+    }
+
+    /// Steps 1-4 of §7.2, in the F4 order. `Ok(None)`: the outcome is already resolved and the permit is ignored.
+    ///
+    /// # Errors
+    /// The first refused step; the candidate is abandoned and nothing is published. While a publication's outcome is
+    /// open, the unresolved `IO_COMMIT_AMBIGUOUS`, with `WorkerPut` untouched.
+    pub(crate) fn prepare(
+        &mut self,
+        session: &ExecSession,
+        authority: AuthoritySource<'_>,
+        p: &px::FinalValidationPermit,
+        at: Instant,
+    ) -> Result<Option<Prepared>, PutRefused> {
+        // §21.3 F2: once publish was called, a permit never reaches WorkerPut again
+        match self.outcome {
+            Outcome::Publishing => return Err(self.unresolved()),
+            Outcome::Resolved => return Ok(None),
+            Outcome::Pending => {}
+        }
+        // 1. Before StreamEnd there is no digest yet; WorkerPut answers Order without comparing it
+        let own = self.ready.as_ref().map_or([0u8; 32], |r| *r.sha256());
+        // SEAM-08 INV-RPC-06: the permit verifies under the session key and matches the worker's own digest
+        match self
+            .worker
+            .on_permit(p, &own, session.permit_key(), ms(session, at))
+        {
+            PutStep::PersistVerdict(_) => {}
+            PutStep::Abandon(reason) => return Err(self.abandoned_by_worker(reason)),
+            PutStep::Continue => {
+                self.outcome = Outcome::Resolved;
+                return Ok(None);
+            }
+        }
+        // 2. SEAM-05 INV-IO-19: G12, the engine's own length and digest, a second, independent match (D3)
+        let verdict = match (
+            self.ready.as_ref(),
+            <[u8; 16]>::try_from(p.permit_id.as_slice()),
+            p.digest
+                .as_ref()
+                .and_then(|d| <[u8; 32]>::try_from(d.value.as_slice()).ok()),
+        ) {
+            (Some(ready), Ok(permit_id), Some(digest)) => {
+                ready.verdict(self.commit_id, permit_id, p.actual_len, &digest)
+            }
+            _ => None,
+        };
+        let Some(verdict) = verdict else {
+            let r = refusal(
+                PutCheck::Verdict,
+                RpcStatus::PermitMismatch,
+                code(PERMIT_MISMATCH_INTERIM),
+                false,
+            );
+            return Err(self.abandon(r));
+        };
+        // 3. The SEAM-14 0.25 PUBLISH re-run over the admitted bytes, this execution's pass and live authority
+        if let Err(r) = self.rerun(session, authority, at) {
+            return Err(self.abandon(r));
+        }
+        // 4. SEAM-05 INV-IO-19: §3.12 walking skeleton, no StagingLease body; publish in-request
+        if self.worker.verdict_persisted().is_err() || !self.worker.ready_to_publish() {
+            let r = internal(PutCheck::Order);
+            return Err(self.abandon(r));
+        }
+        Ok(Some(Prepared {
+            verdict,
+            etag: etag_of(&p.content_md5),
+        }))
+    }
+
+    /// The SEAM-14 0.25 `PUBLISH` re-run (D9-3 plan §21.2): steps 1, 2, 3a, 3b, 5, 6 and 7, never step 4.
+    fn rerun(
+        &mut self,
+        session: &ExecSession,
+        authority: AuthoritySource<'_>,
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        let invalid = || {
+            refusal(
+                PutCheck::Publication,
+                RpcStatus::CapabilityInvalid,
+                code(auz::AUZ_CAPABILITY_INVALID),
+                false,
+            )
+        };
+        let Some(pass) = self.pass.take() else {
+            return Err(invalid());
+        };
+        // a torn-down session has no key, so the re-run fails step 2 before it runs (§21.7 MED-B3)
+        let Some(holder) = session.holder(at) else {
+            return Err(invalid());
+        };
+        // a failed read of this permit's view is 12, never "not yours" (D9 E3: no earlier view stands in for it)
+        let Some(source) = authority else {
+            return Err(refusal(
+                PutCheck::Publication,
+                RpcStatus::AuthorityUnavailable,
+                code(md::MD_AUTHORITY_UNAVAILABLE),
+                false,
+            ));
+        };
+        // SEAM-08 INV-RPC-01: authority is read afresh for the PUT's own scope (nothing from the admission is reused),
+        // and the session's peer must still authorize that scope; otherwise the concealed answer, as at admission
+        if !session.peer.authorizes(&self.ctx.scope().namespace) {
+            return Err(refusal(
+                PutCheck::Publication,
+                RpcStatus::NamespaceMismatch,
+                code(dm::DM_OWNERSHIP),
+                false,
+            ));
+        }
+        let object = ObjectIdentity {
+            bucket: BucketScope {
+                ns: *self.ctx.scope(),
+                bucket: self.req.bucket,
+            },
+            key: self.req.key.clone(),
+        };
+        let range = ByteRange::new(0, self.req.len).ok_or_else(invalid)?;
+        // SEAM-14 INV-AUZ-64: step 5 compares PutTarget.generation, never the token's
+        let facts = RequestFacts {
+            object: &object,
+            generation: self.req.generation,
+            range,
+            operation: self.ctx.operation(),
+            ops: CapOps::PUBLISH,
+        };
+        // steps 6 and 7 read live authority and the session's live revocation list at this call (no cached view): a
+        // policy change or a revoke after admission is seen here, and a failed read refuses with 12
+        let currency = session.currency(source);
+        // SEAM-14 INV-AUZ-32: verified again at publication, with the head's pass for this execution
+        capability::reverify_publish(
+            &self.token,
+            pass,
+            self.execution,
+            &holder,
+            &facts,
+            &currency,
+        )
+        .map(|_verified| ())
+        .map_err(rerun_refusal)
+    }
+
+    /// Steps 5, 5a and 6 of §7.2: publish once, reconcile an ambiguous outcome by `CommitId`, build `Completed`.
+    /// `committed_at_ns` is for `Last-Modified` only: informational, never a decision (SEAM-06 INV-LK-31).
+    pub(crate) async fn publish_prepared(
+        &mut self,
+        prepared: Prepared,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+        publisher: &impl Publish,
+    ) -> PutAnswer {
+        if self.outcome != Outcome::Pending {
+            return PutAnswer::Ignored;
+        }
+        // D9: evidence that could never make a valid Completed is refused before anything is published
+        let probe = px::Completed {
+            outcome: Some(px::Outcome {
+                kind: Some(px::outcome::Kind::Committed(
+                    self.committed_outcome(self.req.generation, &prepared.etag),
+                )),
+            }),
+            audit: Some(audit.clone()),
+        };
+        if validate_completed(&probe, TargetKind::Put, self.commit_id.as_bytes()).is_err() {
+            let r = internal(PutCheck::Audit);
+            return PutAnswer::Refused(self.abandon(r));
+        }
+        let Some(ready) = self.ready.as_ref() else {
+            let r = internal(PutCheck::Order);
+            return PutAnswer::Refused(self.abandon(r));
+        };
+        let req = PublishRequest {
+            ctx: &self.ctx,
+            put: &self.req,
+            verdict: &prepared.verdict,
+            commit_id: self.commit_id,
+            manifest_id: self.manifest_id,
+            receipts: ready.receipts(),
+            etag: prepared.etag.clone(),
+            committed_at_ns,
+            placement_generation: self.placement,
+        };
+        // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
+        self.outcome = Outcome::Publishing;
+        let published = publisher.publish(&req).await;
+        match published {
+            Ok(o) if o.commit_id == self.commit_id && o.generation == self.req.generation => {
+                self.complete(o.generation, &prepared.etag, audit)
+            }
+            // §21.3 F5: an outcome that is not this stream's is never this stream's success; the outcome stays open
+            Ok(_) => PutAnswer::Refused(refusal(
+                PutCheck::Publish,
+                RpcStatus::Internal,
+                code(io::IO_INTEGRITY_FAILURE),
+                false,
+            )),
+            // SEAM-05 INV-IO-21: an ambiguous commit is reconciled by CommitId through the marker, never replayed
+            Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
+                self.reconcile(publisher, &prepared.etag, audit).await
+            }
+            Err(e) => {
+                // a definite failure with nothing published (IO_GENERATION_EXISTS is 22 by its kind)
+                let r = refusal(PutCheck::Publish, engine_status(&e), e, false);
+                PutAnswer::Refused(self.abandon(r))
+            }
+        }
+    }
+
+    /// §7.2 step 5a: only a marker says what happened; absence never proves a failure (SEAM-03 INV-MD-60).
+    async fn reconcile(
+        &mut self,
+        publisher: &impl Publish,
+        etag: &[u8],
+        audit: px::AuditEvidence,
+    ) -> PutAnswer {
+        match publisher
+            .reconcile(&self.ctx, &self.req, self.commit_id)
+            .await
+        {
+            Ok(Reconciled::Committed {
+                version_commit,
+                generation,
+                ..
+            }) if version_commit == self.commit_id && generation == self.req.generation => {
+                self.complete(generation, etag, audit)
+            }
+            // §21.3 F5: a committed version that is not this stream's is never this stream's success
+            Ok(Reconciled::Committed { .. }) => PutAnswer::Refused(refusal(
+                PutCheck::Reconcile,
+                RpcStatus::Internal,
+                code(io::IO_INTEGRITY_FAILURE),
+                false,
+            )),
+            Ok(Reconciled::Abandoned) => {
+                let r = refusal(
+                    PutCheck::Reconcile,
+                    RpcStatus::Internal,
+                    code(io::IO_CANDIDATE_ABANDONED),
+                    false,
+                );
+                PutAnswer::Refused(self.abandon(r))
+            }
+            // still unknown: the outcome stays open, answered with the reference that resolves it
+            Ok(Reconciled::Absent) | Err(_) => PutAnswer::Refused(self.unresolved()),
+        }
+    }
+
+    fn committed_outcome(
+        &self,
+        generation: InternalGenerationId,
+        etag: &[u8],
+    ) -> px::CommittedOutcome {
+        px::CommittedOutcome {
+            internal_generation: generation.as_bytes().to_vec(),
+            // X5-b2 publishes Null versioning
+            public_version_id: b"null".to_vec(),
+            etag: etag.to_vec(),
+            commit_id: self.commit_id.as_bytes().to_vec(),
+        }
+    }
+
+    /// Step 6: the only place a `Completed` exists.
+    fn complete(
+        &mut self,
+        generation: InternalGenerationId,
+        etag: &[u8],
+        audit: px::AuditEvidence,
+    ) -> PutAnswer {
+        let outcome = self.committed_outcome(generation, etag);
+        // SEAM-05 INV-IO-01: success only after Committed, through WorkerPut's gate
+        match self.worker.committed(outcome, audit) {
+            Ok(c) => {
+                self.outcome = Outcome::Resolved;
+                PutAnswer::Completed(Box::new(c))
+            }
+            // unreachable after the evidence check; the publication stands, so the outcome stays open
+            Err(_) => PutAnswer::Refused(internal(PutCheck::Audit)),
+        }
+    }
+
+    /// The lb's `Cancel` (§3.17). After `publish` was called it is answered with the unresolved outcome and never
+    /// reaches `WorkerPut` (F2).
+    pub(crate) fn cancel(&mut self, c: &px::Cancel) -> PutAnswer {
+        match self.outcome {
+            Outcome::Publishing => PutAnswer::Refused(self.unresolved()),
+            Outcome::Resolved => PutAnswer::Ignored,
+            Outcome::Pending => match self.worker.on_cancel(c) {
+                PutStep::Abandon(reason) => PutAnswer::Refused(self.abandoned_by_worker(reason)),
+                _ => PutAnswer::Ignored,
+            },
+        }
+    }
+
+    /// The session to the lb ended: before a matched permit the stream is abandoned; an open publication keeps its
+    /// outcome (§22 H8).
+    pub(crate) fn session_lost(&mut self) {
+        if self.outcome == Outcome::Pending
+            && let PutStep::Abandon(_) = self.worker.session_lost()
+        {
+            self.ingest = None;
+            self.outcome = Outcome::Resolved;
+        }
+    }
+}

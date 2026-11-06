@@ -535,7 +535,12 @@ async fn start_and_serve(
     // D9 E2b: the open pass starts only now, after READY=1, on the read runtime; the step-8 loop never waits for it
     #[cfg(feature = "bed-config-source")]
     let mut open = match (&bed, read) {
-        (Some(b), Some(h)) => Some(crate::pools::bed_opening(&cfg.pools, b, h)),
+        (Some(b), Some(h)) => Some(crate::pools::bed_opening(
+            &cfg.pools,
+            cfg.bed_plain_pools,
+            b,
+            h,
+        )),
         _ => None,
     };
     #[cfg(not(feature = "bed-config-source"))]

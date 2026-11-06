@@ -10,10 +10,16 @@
 //! cargo run -p nv-stx-identity --features bed-files --example bed-admission-fixtures -- \
 //!   --trust-domain dev-bed --cluster-id <32 hex> --member-key <path, PKCS#8 DER, created 0600 if absent> \
 //!   --signers-out <path> --decision lb:<lb cert, PEM or DER>:<out> --decision storage:<cert>:<out> \
+//!   [--node lb=<nd_...>] [--node storage=<nd_...>] \
 //!   --now-ms "$(date +%s%3N)" [--audience peers]... [--ttl-s 86400]
 //! ```
 //!
 //! The issue time is an argument: the tool reads no clock (SEAM-06), and the bed passes its own.
+//!
+//! `--node` sets a decision's `node_id` to the bed's seeded node. Storage takes the lb peer's node, and its own, from the
+//! verified decision and matches it against the bed's `assignments[]` and `holders[]`, so a random node there is
+//! refused as not assigned. A role with no `--node` gets a random node; a value that is not a SEAM-02 `NodeId` is a
+//! usage error.
 //!
 //! Output files are created 0600 and never overwrite an existing path. Exit 0 on success, 2 on a usage error, 1 on any
 //! other failure (the message names the file, never key bytes).
@@ -47,6 +53,10 @@ struct Args {
     member_key: String,
     signers_out: String,
     decisions: Vec<(u64, String, String)>,
+    /// `--node <role>=<nd_…>`: the `node_id` of that role's decision. A role without one gets a random node, as before.
+    /// The bed seeds its assignments and holders by node, and storage takes the lb peer's node (and its own) from the
+    /// verified decision, so a bed passes the seeded nodes here.
+    nodes: Vec<(u64, [u8; 16])>,
     audience: Vec<String>,
     ttl_s: u64,
     now_ms: u64,
@@ -56,9 +66,18 @@ fn usage(msg: &str) -> ExitCode {
     eprintln!("bed-admission-fixtures: {msg}");
     eprintln!(
         "usage: --trust-domain dev-<id> --cluster-id <32 hex> --member-key <path> --signers-out <path> \
-         --decision <lb|storage>:<cert>:<out> [--decision ...] --now-ms <unix ms> [--audience <a>]... [--ttl-s <n>]"
+         --decision <lb|storage>:<cert>:<out> [--decision ...] [--node <lb|storage>=<nd_...>]... \
+         --now-ms <unix ms> [--audience <a>]... [--ttl-s <n>]"
     );
     ExitCode::from(2)
+}
+
+fn role_code(role: &str) -> Option<u64> {
+    match role {
+        "lb" => Some(2),
+        "storage" => Some(3),
+        _ => None,
+    }
 }
 
 fn hex16(s: &str) -> Option<[u8; 16]> {
@@ -72,10 +91,21 @@ fn hex16(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn parse() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+/// `--node <lb|storage>=<nd_…>`: the role and the SEAM-02 `NodeId` text. A value that does not parse is refused, so a
+/// typo never falls back to a random node.
+fn node_arg(v: &str) -> Result<(u64, [u8; 16]), String> {
+    let (role, id) = v.split_once('=').ok_or("--node: <lb|storage>=<nd_...>")?;
+    let role = role_code(role).ok_or("--node: role must be lb or storage")?;
+    let id = nv_stx_types::id::NodeId::parse_text(id)
+        .map_err(|e| format!("--node {v}: not a NodeId ({e})"))?;
+    Ok((role, *id.as_bytes()))
+}
+
+fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut it = args.into_iter();
     let (mut td, mut cluster, mut key, mut signers) = (None, None, None, None);
     let mut decisions = Vec::new();
+    let mut nodes: Vec<(u64, [u8; 16])> = Vec::new();
     let mut audience = Vec::new();
     let mut ttl_s = 86_400;
     let mut now_ms = None;
@@ -92,15 +122,21 @@ fn parse() -> Result<Args, String> {
             "--decision" => {
                 let v = val()?;
                 let mut p = v.splitn(3, ':');
-                let role = match p.next() {
-                    Some("lb") => 2,
-                    Some("storage") => 3,
-                    _ => return Err("--decision: role must be lb or storage".into()),
-                };
+                let role = p
+                    .next()
+                    .and_then(role_code)
+                    .ok_or("--decision: role must be lb or storage")?;
                 let (Some(cert), Some(out)) = (p.next(), p.next()) else {
                     return Err("--decision: <role>:<cert>:<out>".into());
                 };
                 decisions.push((role, cert.to_owned(), out.to_owned()));
+            }
+            "--node" => {
+                let (role, id) = node_arg(&val()?)?;
+                if nodes.iter().any(|(r, _)| *r == role) {
+                    return Err("--node: one per role".into());
+                }
+                nodes.push((role, id));
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -111,12 +147,20 @@ fn parse() -> Result<Args, String> {
     if decisions.is_empty() {
         return Err("at least one --decision".into());
     }
+    if let Some((r, _)) = nodes
+        .iter()
+        .find(|(r, _)| !decisions.iter().any(|(d, _, _)| d == r))
+    {
+        let role = if *r == 2 { "lb" } else { "storage" };
+        return Err(format!("--node {role}=...: no --decision {role}:..."));
+    }
     Ok(Args {
         trust_domain: td.ok_or("--trust-domain is required")?,
         cluster_id: cluster.ok_or("--cluster-id is required")?,
         member_key: key.ok_or("--member-key is required")?,
         signers_out: signers.ok_or("--signers-out is required")?,
         decisions,
+        nodes,
         audience,
         ttl_s,
         now_ms: now_ms.ok_or("--now-ms is required (the tool reads no clock)")?,
@@ -194,7 +238,10 @@ fn run(a: &Args) -> Result<(), String> {
                 generation: 1,
                 trust_domain: a.trust_domain.clone(),
                 cluster_id: a.cluster_id,
-                node_id: random16(&rng)?,
+                node_id: match a.nodes.iter().find(|(r, _)| r == role) {
+                    Some((_, id)) => *id,
+                    None => random16(&rng)?,
+                },
                 key_epoch: 1,
                 hardware_class: "dev-bed".to_owned(),
                 evidence_digest: [0; 32],
@@ -258,7 +305,7 @@ fn run(a: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let args = match parse() {
+    let args = match parse_from(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(m) => return usage(&m),
     };
@@ -308,6 +355,7 @@ mod tests {
             member_key: dir.join("member.p8").display().to_string(),
             signers_out: dir.join("signers.cbor").display().to_string(),
             decisions,
+            nodes: Vec::new(),
             audience: vec!["peers".to_owned()],
             ttl_s: 3600,
             now_ms: NOW,
@@ -315,6 +363,103 @@ mod tests {
     }
 
     const NOW: u64 = 1_800_000_000_000;
+
+    fn node_text(b: u8) -> String {
+        nv_stx_types::id::NodeId::from_bytes([b; 16])
+            .unwrap()
+            .to_text()
+    }
+
+    fn argv(extra: &[&str]) -> Vec<String> {
+        [
+            "--trust-domain",
+            "dev-bed",
+            "--cluster-id",
+            "c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7",
+            "--member-key",
+            "m.p8",
+            "--signers-out",
+            "s.cbor",
+            "--now-ms",
+            "1",
+            "--decision",
+            "lb:lb.der:lb.cose",
+        ]
+        .iter()
+        .chain(extra)
+        .map(|s| (*s).to_owned())
+        .collect()
+    }
+
+    /// PRESERVE: `--node` sets the decision's `node_id` to the seeded node (what storage compares with the bed's
+    /// assignments and holders); a role with no `--node` still gets a random node.
+    #[test]
+    fn node_flag_sets_the_decision_node() {
+        let dir = scratch("node");
+        let (lb, lb_spki) = cert(&dir, "lb");
+        let (st, st_spki) = cert(&dir, "storage");
+        let lb_out = dir.join("lb.cose").display().to_string();
+        let st_out = dir.join("storage.cose").display().to_string();
+        let mut a = args(
+            &dir,
+            "dev-bed",
+            vec![(2, lb, lb_out.clone()), (3, st, st_out.clone())],
+        );
+        let lb_node = node_arg(&format!("lb={}", node_text(0x5A))).unwrap();
+        assert_eq!(lb_node, (2, [0x5A; 16]));
+        a.nodes.push(lb_node);
+        run(&a).unwrap();
+        let signers = decode_admission_signers(&fs::read(&a.signers_out).unwrap()).unwrap();
+        let keys = signers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let node_of = |out: &str, spki: [u8; 32]| {
+            let cose = fs::read(out).unwrap();
+            let ctx = VerifyContext {
+                trust_domain: signers.trust_domain(),
+                cluster_id: *signers.cluster_id(),
+                audience: "peers",
+                expected_kind: DecisionKind::Service,
+                now_ms: NOW + 1,
+                member_keys: &keys,
+                require_production: false,
+                is_revoked: &never,
+                presented_spki_sha256: Some(spki),
+            };
+            verify_decision(&cose, &ctx)
+                .unwrap()
+                .decision
+                .common
+                .node_id
+        };
+        assert_eq!(node_of(&lb_out, lb_spki), [0x5A; 16]);
+        assert_ne!(node_of(&st_out, st_spki), [0x5A; 16]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DENY: a `--node` that does not parse as a `NodeId`, names an unknown role, repeats a role or names a role with
+    /// no `--decision` is a usage error, never a silent random node.
+    #[test]
+    fn refuses_bad_node_flags() {
+        let good = format!("lb={}", node_text(0x5A));
+        let parsed = parse_from(argv(&["--node", &good])).unwrap();
+        assert_eq!(parsed.nodes, vec![(2, [0x5A; 16])]);
+        assert!(parse_from(argv(&[])).unwrap().nodes.is_empty());
+        let typo = format!("lb={}", &node_text(0x5A)[..10]);
+        let storage = format!("storage={}", node_text(0x5B));
+        let bad_role = format!("agent={}", node_text(0x5A));
+        let zero = format!("lb=nd_{}", "0".repeat(26));
+        for extra in [
+            vec!["--node", &typo],
+            vec!["--node", "lb"],
+            vec!["--node", &zero],
+            vec!["--node", &bad_role],
+            vec!["--node", &good, "--node", &good],
+            vec!["--node", &storage],
+            vec!["--node"],
+        ] {
+            assert!(parse_from(argv(&extra)).is_err(), "{extra:?}");
+        }
+    }
 
     /// PRESERVE: the written files are what the lb's load check accepts: the signers file decodes, and each decision
     /// verifies with its file's member keys, bound to its own certificate's SPKI and to no other.
