@@ -476,3 +476,34 @@ fn a_refusal_is_recorded_at_the_mutation_floor() {
     let ev = nv_stx_telemetry::audit::decode(&new[0].payload).unwrap();
     assert_eq!(ev.event().kind_code, MGT_LOCAL_ONLY_REFUSED);
 }
+
+/// SEAM-18 §3.7: a clean stop writes the fold's outstanding counts. Three refusals of one uid give its window's record
+/// (0 folded) and, at the stop, a second record carrying the two folded refusals; a second flush writes nothing.
+#[test]
+fn a_clean_stop_writes_the_folded_refusals() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("flush");
+    let (h, _) = host(&d.0);
+    for _ in 0..3 {
+        assert_eq!(ask(&h, 1000, &good("admin")).0, 403);
+    }
+    assert_eq!(h.flush_refusals(), 1);
+    assert_eq!(
+        h.flush_refusals(),
+        0,
+        "nothing is outstanding after the flush"
+    );
+    drop(h);
+    let got: Vec<u32> = audits(&d.0)
+        .iter()
+        .filter_map(|(_, ev)| match &ev.details.as_ref()?.details {
+            Some(Details::MgtLocalOnlyRefused(r)) => Some(r.suppressed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![0, 2],
+        "the window's record, then the stop's with the folded count"
+    );
+}
