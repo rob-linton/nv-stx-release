@@ -553,8 +553,14 @@ impl ExecConn for SessionExec {
         let bucket_wire = match target {
             Some(px::target_identity::Kind::Read(t)) => &t.bucket,
             Some(px::target_identity::Kind::Put(t)) => &t.bucket,
-            // PILOT: the DELETE arm is nv-stx6's follow-up (#759); until it lands a DELETE is unsupported here
-            Some(px::target_identity::Kind::Delete(_)) => {
+            // PILOT: the DELETE arm is nv-stx6's follow-up (#759) and the multipart arms (#754's Part, Complete and
+            // Upload) are nv-stx6's S1/S2; until they land these targets are unsupported here
+            Some(
+                px::target_identity::Kind::Delete(_)
+                | px::target_identity::Kind::Part(_)
+                | px::target_identity::Kind::Complete(_)
+                | px::target_identity::Kind::Upload(_),
+            ) => {
                 return code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED);
             }
             None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
