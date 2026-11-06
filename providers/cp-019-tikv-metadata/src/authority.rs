@@ -649,9 +649,24 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     })
 }
 
-/// Keys per TiKV batch read in [`PolicySnapshot::get_many`] (the client splits a batch by region; this bounds one
-/// request's size).
-const GET_MANY_CHUNK: usize = 1024;
+/// Keys per TiKV batch read in [`PolicySnapshot::get_many`]. The bound is the answer, not the request: tikv-client
+/// refuses a response over its gRPC decoding cap (4 MiB by default; [`crate::client::client_config`] keeps the
+/// default), and a refused batch would turn a readable object into a retryable store failure. With every key present
+/// at the largest key and value the store holds, 48 pairs are about 3.06 MiB
+/// (`get_many_chunk_answer_fits_the_client_response_cap`).
+const GET_MANY_CHUNK: usize = 48;
+
+/// The framing allowance per pair in a `BatchGetResponse` (`KvPair` field tags and length prefixes, with margin).
+#[cfg(test)]
+const BATCH_PAIR_FRAMING: usize = 64;
+
+/// The largest answer one [`GET_MANY_CHUNK`] batch can draw: every key present at `MAX_KEY_LEN` with a value at
+/// `MAX_VALUE_LEN` (SEAM-03 §3.5 bounds, refused on write and read). The test checks it against the client's own cap.
+#[cfg(test)]
+const GET_MANY_CHUNK_MAX_ANSWER: usize = GET_MANY_CHUNK
+    * (nv_stx_metadata::key::MAX_KEY_LEN
+        + nv_stx_metadata::value::MAX_VALUE_LEN
+        + BATCH_PAIR_FRAMING);
 
 /// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a
 /// key the store did not return. A key asked twice gets its value twice.
