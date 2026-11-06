@@ -40,7 +40,9 @@ use nv_stx_s3::op::{
 use nv_stx_s3::sigv4::EndpointBindingRef;
 use nv_stx_types::context::{AccessClass, ObjectTarget, RequestContext};
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{InternalGenerationId, InternalGenerationKind, ScopedCapabilityKind};
+use nv_stx_types::id::{
+    InternalGenerationId, InternalGenerationKind, RequestKind, ScopedCapabilityKind,
+};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::BucketScope;
 use nv_stx_types::{Cbe as _, PublicVersionSelector};
@@ -188,9 +190,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         ))
     }
 
-    /// The request context of one side: from that side's authority alone, for its bucket and key (SEAM-02 INV-DM-09).
+    /// The request context of one side: from that side's authority alone, for its bucket and key (SEAM-02 INV-DM-09),
+    /// under the request id and deadline of `header`, the side's own envelope header.
     fn copy_context(
-        c: &Copy<'_, '_>,
+        header: &MetaHeader,
         side: &Side,
         exec: &ExecClient,
         key: &ObjectKey,
@@ -206,7 +209,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 admission: peer.own_admission,
             },
             RequestParts {
-                request_id: c.header.request_id,
+                request_id: header.request_id,
                 target_scope: scope,
                 operation: if read {
                     cap_op::GET_OBJECT
@@ -232,7 +235,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 authorized_range: None,
                 writer: None,
                 placement: None,
-                deadline: c.header.deadline,
+                deadline: header.deadline,
             },
         )
         .map_err(domain)
@@ -315,21 +318,33 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<Vec<u8>, S3Error> {
         let key = ObjectKey::from_wire_bytes(&c.source.key)
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
-        let scope = *src.authority.scope();
-        let eh = MetaHeader {
-            scope: envelope_scope(&scope, &src.decided.view),
-            ..c.header.clone()
-        };
         let total = plan.logical_length;
         if total == 0 {
             return Ok(Vec::new());
         }
-        let ctx = Self::copy_context(c, src, exec, &key, true)?;
+        // SEAM-08 §3.9: ReserveCredits and Dispatch are idempotent on (request_id, route_attempt), so the source read
+        // is a delegated request of its own: a request id the lb mints for it, never the client's, which the
+        // destination write carries (the bed showed the write's reservation declined when both shared it). The
+        // trace stays the client request's
+        let read_id = ids::mint::<ids::Lb, RequestKind>(&mut Entropy::new())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        tracing::debug!(
+            req = %c.header.request_id.to_text(),
+            read = %read_id.to_text(),
+            "copy: the source read's request"
+        );
+        let scope = *src.authority.scope();
+        let eh = MetaHeader {
+            request_id: read_id,
+            scope: envelope_scope(&scope, &src.decided.view),
+            ..c.header.clone()
+        };
+        let ctx = Self::copy_context(&eh, src, exec, &key, true)?;
         let bucket = String::from_utf8(c.source.bucket.clone())
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         let op = NormalizedOperation {
             op: S3OperationId::GetObject,
-            request_id: c.header.request_id,
+            request_id: read_id,
             evidence: c.ev.clone(),
             bucket,
             key,
@@ -395,7 +410,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             ..c.header.clone()
         };
         let len = u64::try_from(bytes.len()).map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
-        let ctx = Self::copy_context(c, dst, exec, &key, false)?;
+        let ctx = Self::copy_context(&eh, dst, exec, &key, false)?;
         let bucket = String::from_utf8(bucket_name.to_vec())
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         let op = NormalizedOperation {
