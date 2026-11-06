@@ -115,6 +115,70 @@
           "session": {"description": "The restricted host-maintenance session; null when the consume is durable and the session issue failed (warning `login_required`); omitted on a replay", "oneOf": [{"$ref": "#/components/schemas/LoginResponse"}, {"type": "null"}]},
           "warnings": {"type": "array", "items": {"$ref": "#/components/schemas/Warning"}}
         }
+      },
+      "ArtifactDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "SEAM-19 `artifact_digest`"},
+      "ReleaseIdentity": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["package_id", "release_id", "version"],
+        "properties": {
+          "package_id": {"type": "string", "description": "The manifest's `name`"},
+          "release_id": {"type": "string"},
+          "version": {"type": "string"}
+        }
+      },
+      "UploadReservation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifact_kind", "release", "expected_digest", "total_size"],
+        "properties": {
+          "artifact_kind": {"type": "string", "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "debug-tool", "profile"], "description": "SEAM-02 §3.7c `ArtifactKind`, immutable for the session (OD-MGT-05)"},
+          "release": {"$ref": "#/components/schemas/ReleaseIdentity"},
+          "expected_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "total_size": {"type": "integer", "minimum": 1, "maximum": 2147483648},
+          "expires_in_s": {"type": "integer", "minimum": 1, "maximum": 604800, "description": "Default 86400"}
+        }
+      },
+      "ByteRange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start", "end"],
+        "properties": {"start": {"type": "integer", "minimum": 0}, "end": {"type": "integer", "minimum": 1, "description": "Exclusive"}}
+      },
+      "VerificationResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifact_digest", "signature_status", "provenance_status"],
+        "properties": {
+          "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "signature_status": {"type": "string", "enum": ["verified", "not_required_development"]},
+          "provenance_status": {"type": "string", "enum": ["verified", "unverified"]}
+        }
+      },
+      "UploadFailure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "detail"],
+        "properties": {
+          "code": {"type": "string", "description": "The registered SEAM-19 code, e.g. `DEP_SIGNATURE_REQUIRED`"},
+          "step": {"type": "integer", "minimum": 1, "maximum": 14, "description": "The SEAM-19 §3.15 step that refused"},
+          "detail": {"type": "string"}
+        }
+      },
+      "UploadSession": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["upload_id", "reservation", "state", "received", "max_chunk_bytes", "expires_at"],
+        "properties": {
+          "upload_id": {"type": "string", "description": "SEAM-02 PackageUploadId text form `pu_...`"},
+          "reservation": {"$ref": "#/components/schemas/UploadReservation"},
+          "state": {"type": "string", "enum": ["open", "completing", "verified", "failed", "aborted", "expired"]},
+          "received": {"type": "array", "items": {"$ref": "#/components/schemas/ByteRange"}, "description": "Merged, digest-checked ranges, ascending"},
+          "max_chunk_bytes": {"type": "integer", "minimum": 1},
+          "expires_at": {"type": "string", "format": "date-time"},
+          "verification": {"$ref": "#/components/schemas/VerificationResult"},
+          "failure": {"$ref": "#/components/schemas/UploadFailure"}
+        }
       }
     },
     "responses": {
@@ -200,6 +264,119 @@
           "404": {"description": "The claim is already consumed (`AUZ_BOOTSTRAP_CLOSED`)", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}},
           "409": {"$ref": "#/components/responses/Problem"},
           "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/plugin-packages/uploads": {
+      "post": {
+        "operationId": "system.plugin_packages.uploads.create",
+        "summary": "Reserve a bounded upload session (SEAM-17 §3.14.2); needs an unrestricted node.admin session",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "parameters": [
+          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadReservation"}}}},
+        "responses": {
+          "201": {"description": "Reserved (or the replay of the same key and body)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/plugin-packages/uploads/{upload_id}": {
+      "parameters": [
+        {"name": "upload_id", "in": "path", "required": true, "schema": {"type": "string"}}
+      ],
+      "get": {
+        "operationId": "system.plugin_packages.uploads.get",
+        "summary": "Inspect a session: state, received ranges, verification outcome (SEAM-17 §3.14.2)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "responses": {
+          "200": {"description": "Session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      },
+      "delete": {
+        "operationId": "system.plugin_packages.uploads.delete",
+        "summary": "Abort an open session and reclaim its bytes, or forget a settled one (a staged artifact stays)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "responses": {
+          "204": {"description": "Removed"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}": {
+      "parameters": [
+        {"name": "upload_id", "in": "path", "required": true, "schema": {"type": "string"}},
+        {"name": "offset", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}
+      ],
+      "put": {
+        "operationId": "system.plugin_packages.uploads.chunks.put",
+        "summary": "Write one chunk at a byte offset; its digest is checked before the range is recorded (SEAM-17 §3.14.2)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "parameters": [
+          {"name": "nv-stx-chunk-sha256", "in": "header", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/octet-stream": {"schema": {"type": "string", "contentEncoding": "binary", "maxLength": 1048576}}}},
+        "responses": {
+          "200": {"description": "Recorded (identical overlapping bytes too)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/plugin-packages/uploads/{upload_id}/complete": {
+      "parameters": [
+        {"name": "upload_id", "in": "path", "required": true, "schema": {"type": "string"}}
+      ],
+      "post": {
+        "operationId": "system.plugin_packages.uploads.complete",
+        "summary": "Verify the whole artifact (SEAM-19 §3.15) and stage it inert; nothing is installed (SEAM-17 §3.14.2, INV-MGT-15)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "parameters": [
+          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "202": {"description": "Verification started; inspect the session for its outcome", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         }
       }

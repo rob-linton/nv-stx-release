@@ -302,10 +302,15 @@
       "title": "plugin framework and SDK",
       "interface_class": "public-management",
       "stage": "M0",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-B29"]
+      "state": "implemented-unqualified",
+      "operations": ["system.plugin_packages.uploads.create", "system.plugin_packages.uploads.get", "system.plugin_packages.uploads.delete", "system.plugin_packages.uploads.chunks.put", "system.plugin_packages.uploads.complete"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "uploads_need_an_unrestricted_node_admin", "chunks_are_bounded_checked_and_idempotent", "a_fixture_policy_is_honoured_only_in_a_bed_build", "a_signed_artifact_is_verified_and_staged_inert", "refused_artifacts_stage_nothing", "the_staging_sink_bounds_what_an_unverified_manifest_declares", "step_6_admits_the_binary_abi_and_refuses_another"],
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": null
+      },
+      "requirement_refs": ["COV API-B29", "SEAM-17 §3.14.2", "SEAM-19 §3.15"],
+      "notes": "Node package upload sessions on agent.mgmt (reserve, chunk, inspect, complete, abort): completion verifies the artifact (SEAM-19 §3.15 steps 2-14) and stages it inert under packages/staged/<digest>/, installing nothing (INV-MGT-15). Deny: no session, the restricted claim session, a non-admin account; allow: an unrestricted node.admin. A default build never honours a fixture-class trust policy (INV-DEP-52); the signed-artifact tests run only in a bed-probe-root build. Planned: package registration, plugin installations, the SDK and PCFG routes."
     },
     {
       "feature_id": "API-B30",
@@ -433,10 +438,15 @@
       "title": "Private package distribution",
       "interface_class": "public-management",
       "stage": "M1",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-P07"]
+      "state": "implemented-unqualified",
+      "operations": ["system.plugin_packages.uploads.create", "system.plugin_packages.uploads.get", "system.plugin_packages.uploads.delete", "system.plugin_packages.uploads.chunks.put", "system.plugin_packages.uploads.complete"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "uploads_need_an_unrestricted_node_admin", "chunks_are_bounded_checked_and_idempotent", "a_fixture_policy_is_honoured_only_in_a_bed_build", "a_signed_artifact_is_verified_and_staged_inert", "refused_artifacts_stage_nothing"],
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": null
+      },
+      "requirement_refs": ["COV API-P07", "SEAM-17 §3.14.2"],
+      "notes": "The node-authority upload of a private package to one node (the same five operations as API-B29). Planned: tenant private packages at cluster authority (/v1/tenants/{tenant_id}/plugin-packages), console distribution and import (SEAM-23)."
     },
     {
       "feature_id": "API-P08",

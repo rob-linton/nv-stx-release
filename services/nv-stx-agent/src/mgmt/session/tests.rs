@@ -494,21 +494,96 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     ))
     .unwrap();
     let (d, d2) = (tmp("ct35"), tmp("ct35-fresh"));
-    let h = host(&d.0, 11);
+    // the upload routes answer from a real packages store, so a documented upload operation is served, not the 503
+    // of a host without one
+    let packages = d.0.join("packages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: Vec::new(),
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let store = super::super::package::PackageHost::open(
+        &packages,
+        d.0.join("no-trust-policy.json"),
+        facts,
+        1_762_400_000_000,
+    )
+    .unwrap();
+    let h = Arc::new(
+        Arc::try_unwrap(host(&d.0.join("journal"), 11))
+            .ok()
+            .unwrap()
+            .with_packages(Some(Arc::new(store))),
+    );
     claim(&h, "admin");
     let bearer = format!("Bearer {}", login(&h, "admin"));
     let mut ops: Vec<(String, String)> = Vec::new();
     for (path, item) in doc["paths"].as_object().unwrap() {
         for (method, op) in item.as_object().unwrap() {
+            if method == "parameters" {
+                continue; // path-level parameters, not an operation
+            }
             assert!(op["operationId"].is_string(), "{method} {path}");
             ops.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert_eq!(ops.len(), 5, "the routes main serves: {ops:?}");
+    assert_eq!(ops.len(), 10, "the routes main serves: {ops:?}");
     // logout revokes the bearer, so it runs last
-    ops.sort_by_key(|(m, _)| m == "DELETE");
+    ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
+    let mut uploads = 0u32;
+    // a fresh one-byte session per templated operation, so each answers on an id this caller owns
+    let reserve = |key: u32| {
+        let body = br#"{"artifact_kind":"plugin","release":{"package_id":"p","release_id":"r","version":"1.0.0"},"expected_digest":"sha256:2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881","total_size":1}"#;
+        let mut req = format!(
+            "POST {UPLOADS_PATH} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+             idempotency-key: ik_ct35{key:020}\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(body);
+        req
+    };
     for (method, path) in &ops {
-        let (status, _, body) = if path.starts_with("/local/") {
+        let (status, _, body) = if path.contains("{upload_id}") {
+            uploads += 1;
+            let n = uploads;
+            let (s, _, b) = ask(&h, &reserve(n));
+            assert_eq!(s, 201, "{b}");
+            let id = json(&b)["upload_id"].as_str().unwrap().to_owned();
+            let target = path.replace("{upload_id}", &id).replace("{offset}", "0");
+            let mut req = format!(
+                "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+                 idempotency-key: ik_ct35op{n:018}\r\n"
+            );
+            let payload: &[u8] = if target.contains("/chunks/") {
+                let digest: String = nv_stx_package::sha256(b"x")
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                req.push_str(&format!(
+                    "{}: {digest}\r\n",
+                    nv_stx_mgmt_api::package::CHUNK_SHA256_HEADER
+                ));
+                b"x"
+            } else {
+                b""
+            };
+            let mut req = format!("{req}content-length: {}\r\n\r\n", payload.len()).into_bytes();
+            req.extend_from_slice(payload);
+            ask(&h, &req)
+        } else if (method.as_str(), path.as_str()) == ("POST", UPLOADS_PATH) {
+            ask(&h, &reserve(0))
+        } else if path.starts_with("/local/") {
             // on a fresh, unclaimed host, so the documented 201 is what comes back
             let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);
             let req = format!(
