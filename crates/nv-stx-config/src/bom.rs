@@ -39,6 +39,12 @@ pub enum Dimension {
     Systemd,
     /// cgroup mode (OD-DEP-23).
     CgroupMode,
+    /// Generic host class (`generic-x86_64-nvme`, `generic-aarch64-nvme`); none on a card.
+    HostClass,
+    /// EC2 instance type (`c7i.16xlarge`), or none.
+    InstanceType,
+    /// CPU model name, or none.
+    CpuModel,
 }
 
 impl Dimension {
@@ -56,6 +62,9 @@ impl Dimension {
             Self::Glibc => "os.glibc",
             Self::Systemd => "os.systemd",
             Self::CgroupMode => "os.cgroup_mode",
+            Self::HostClass => "host.host_class",
+            Self::InstanceType => "host.instance_type",
+            Self::CpuModel => "host.cpu_model",
         }
     }
 }
@@ -93,22 +102,37 @@ pub struct NodeFacts {
     pub systemd: String,
     /// cgroup mode.
     pub cgroup_mode: String,
+    /// The generic host class; `None` on a card.
+    pub host_class: Option<String>,
+    /// The EC2 instance type; `None` on a card and on a host that is not an EC2 instance.
+    pub instance_type: Option<String>,
+    /// The CPU model name; `None` on a card and where the CPU reports none.
+    pub cpu_model: Option<String>,
 }
 
 impl NodeFacts {
+    /// The value of `d`, `None` meaning "this node has none". The card dimensions and BSP are empty on a generic
+    /// host (no card, no BSP; `PlatformFacts.card` is empty there too, SEAM-19 §3.28.2) and read as `None`, so a
+    /// card BOM never matches a generic host and a host BOM never matches a card.
     fn get(&self, d: Dimension) -> Option<&str> {
+        fn card(s: &str) -> Option<&str> {
+            (!s.is_empty()).then_some(s)
+        }
         match d {
-            Dimension::CardPart => Some(&self.part_number),
-            Dimension::CardPsid => Some(&self.psid),
-            Dimension::CardGeneration => Some(&self.generation),
-            Dimension::Mode => Some(&self.execution_mode),
-            Dimension::Firmware => Some(&self.firmware),
-            Dimension::Bsp => Some(&self.bsp),
+            Dimension::CardPart => card(&self.part_number),
+            Dimension::CardPsid => card(&self.psid),
+            Dimension::CardGeneration => card(&self.generation),
+            Dimension::Mode => card(&self.execution_mode),
+            Dimension::Firmware => card(&self.firmware),
+            Dimension::Bsp => card(&self.bsp),
             Dimension::Doca => self.doca.as_deref(),
             Dimension::Kernel => Some(&self.kernel),
             Dimension::Glibc => Some(&self.glibc),
             Dimension::Systemd => Some(&self.systemd),
             Dimension::CgroupMode => Some(&self.cgroup_mode),
+            Dimension::HostClass => self.host_class.as_deref(),
+            Dimension::InstanceType => self.instance_type.as_deref(),
+            Dimension::CpuModel => self.cpu_model.as_deref(),
         }
     }
 }
@@ -120,7 +144,8 @@ pub struct BomExpectation {
     pub facts: NodeFacts,
     /// The manifest card slug (`target.cards`, e.g. `bf3-b3220`) this BOM binds to the card's part number, PSID and
     /// generation. It is not compared: the probes never yield a slug. After the preflight passes, the agent takes
-    /// `PlatformFacts.card` from here (nv-stx's SEAM-19 ruling, 3 November 2026), never from a probe.
+    /// `PlatformFacts.card` from here (nv-stx's SEAM-19 ruling, 3 November 2026), never from a probe. Empty for a
+    /// `generic-host` BOM (OD-DEP-32 (a)), whose node has no card.
     pub card_slug: String,
 }
 
@@ -141,6 +166,17 @@ pub const DIMENSIONS: [Dimension; 11] = [
     Dimension::Systemd,
     Dimension::CgroupMode,
 ];
+
+/// The host dimensions of a `generic-host` BOM (OD-DEP-32 (a)), compared after [`DIMENSIONS`]. A card BOM requires
+/// "none" in each, a host BOM requires "none" in each card dimension, BSP, firmware and DOCA.
+pub const HOST_DIMENSIONS: [Dimension; 3] = [
+    Dimension::HostClass,
+    Dimension::InstanceType,
+    Dimension::CpuModel,
+];
+
+/// The BOM record member that holds a generic host's facts (OD-DEP-32 (a)), in place of `card`.
+pub const HOST: &str = "host";
 
 /// Why a BOM record could not be read for preflight.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +254,13 @@ impl BomExpectation {
                 Some(_) => Err(BomError::Invalid { path }),
             }
         };
+        // SEAM-19 OD-DEP-32: default (a), a `host` object in place of `card`, so both profiles share one record shape
+        // and one preflight; a record with both, or a non-object `host`, is malformed
+        match v.get(HOST) {
+            None => {}
+            Some(Value::Object(_)) => return Self::host_from_value(v, &req),
+            Some(_) => return Err(BomError::Invalid { path: HOST }),
+        }
         // DOCA is optional, but only explicitly: `doca` absent, `doca: null` or `doca.release: null` means no DOCA. A
         // `doca` object without a `release` key (`{}`, a misspelt key) is a malformed BOM, never read as "no DOCA"
         // (a missing value is not a none; nv-stx's review of #527)
@@ -251,6 +294,9 @@ impl BomExpectation {
             glibc: req(Dimension::Glibc)?,
             systemd: req(Dimension::Systemd)?,
             cgroup_mode: req(Dimension::CgroupMode)?,
+            host_class: None,
+            instance_type: None,
+            cpu_model: None,
         };
         // the card slug binding is required (nv-stx's SEAM-19 ruling): absent or null is Missing, never "no slug"
         let card_slug = match at(CARD_SLUG_PATH) {
@@ -267,6 +313,60 @@ impl BomExpectation {
             }
         };
         Ok(Self { facts, card_slug })
+    }
+
+    /// A `generic-host` BOM (OD-DEP-32 (a)): `host.host_class` required; `host.instance_type` and `host.cpu_model`
+    /// present as a non-empty string or `null` ("none", explicitly: an absent key is Missing, never none); the OS
+    /// dimensions as for a card; no `card`, `firmware`, `os.bsp` or DOCA release (a generic host has none, SEAM-19
+    /// §3.28.1). The card slug is empty, as `PlatformFacts.card` is on a generic host (§3.28.2).
+    fn host_from_value(
+        v: &Value,
+        req: &dyn Fn(Dimension) -> Result<String, BomError>,
+    ) -> Result<Self, BomError> {
+        let at = |path: &'static str| -> Option<&Value> {
+            path.split('.').try_fold(v, |cur, seg| cur.get(seg))
+        };
+        // what a generic host never has: present and non-null is a malformed host BOM
+        for path in ["card", "firmware", "os.bsp", "doca.release"] {
+            if !matches!(at(path), None | Some(Value::Null)) {
+                return Err(BomError::Invalid { path });
+            }
+        }
+        if !matches!(
+            v.get("doca"),
+            None | Some(Value::Null) | Some(Value::Object(_))
+        ) {
+            return Err(BomError::Invalid { path: "doca" });
+        }
+        let opt = |d: Dimension| -> Result<Option<String>, BomError> {
+            let path = d.bom_path();
+            match at(path) {
+                None => Err(BomError::Missing { path }),
+                Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
+                Some(_) => Err(BomError::Invalid { path }),
+            }
+        };
+        let facts = NodeFacts {
+            part_number: String::new(),
+            psid: String::new(),
+            generation: String::new(),
+            execution_mode: String::new(),
+            firmware: String::new(),
+            bsp: String::new(),
+            doca: None,
+            kernel: req(Dimension::Kernel)?,
+            glibc: req(Dimension::Glibc)?,
+            systemd: req(Dimension::Systemd)?,
+            cgroup_mode: req(Dimension::CgroupMode)?,
+            host_class: Some(req(Dimension::HostClass)?),
+            instance_type: opt(Dimension::InstanceType)?,
+            cpu_model: opt(Dimension::CpuModel)?,
+        };
+        Ok(Self {
+            facts,
+            card_slug: String::new(),
+        })
     }
 }
 
@@ -461,6 +561,7 @@ impl std::error::Error for PlatformUnsupported {}
 pub fn preflight(bom: &BomExpectation, node: &NodeFacts) -> Result<(), PlatformUnsupported> {
     let mismatches: Vec<Mismatch> = DIMENSIONS
         .iter()
+        .chain(HOST_DIMENSIONS.iter())
         .filter_map(|&d| {
             let (want, got) = (bom.facts.get(d), node.get(d));
             (want != got).then(|| Mismatch {

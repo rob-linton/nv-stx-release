@@ -183,3 +183,55 @@ fn the_preflight_passes_the_bom_card_and_refuses_a_mismatch_with_exit_69() {
     }
     assert!(e.to_string().contains("os.cgroup_mode"), "{e}");
 }
+
+/// The b1 generic-host BOM (OD-DEP-32 (a)), as committed beside its preset `dev-generic-c7i-16xlarge@1`.
+fn b1_bom() -> BomExpectation {
+    BomExpectation::from_json(
+        &std::fs::read_to_string(
+            root().join("evidence/bom/generic-x86_64-c7i.16xlarge-dev/bom.json.raw"),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// A generic-host snapshot of b1 (what `snapshot_for(GenericHost)` reads there): no card facts, host facts set.
+fn b1_snapshot() -> ProbeSnapshot {
+    let b = b1_bom().facts;
+    ProbeSnapshot {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: b.host_class,
+        instance_type: b.instance_type,
+        cpu_model: b.cpu_model,
+        triple: "x86_64-unknown-linux-gnu".into(),
+        os: "ubuntu-22.04".into(),
+        kernel: b.kernel,
+        glibc: b.glibc,
+        systemd: b.systemd,
+        cgroup_mode: b.cgroup_mode,
+        ..ProbeSnapshot::default()
+    }
+}
+
+/// PRESERVE: the generic preset's BOM admits the generic host, with no card and the host class in `PlatformFacts`.
+/// DENY: the card BOM refuses the generic host (69, naming the card and the host class), and the generic BOM refuses
+/// the card (69).
+#[test]
+fn a_generic_bom_admits_the_generic_host_and_never_a_card_and_vice_versa() {
+    let (node, platform) = admit(&b1_bom(), &b1_snapshot()).unwrap();
+    assert_eq!(platform.card, "", "a generic host has no card");
+    assert_eq!(platform.host_class.as_deref(), Some("generic-x86_64-nvme"));
+    assert_eq!(node.instance_type.as_deref(), Some("c7i.16xlarge"));
+
+    let e = admit(&fsp01_bom(), &b1_snapshot()).unwrap_err();
+    assert_eq!(e.exit_code(), EX_UNAVAILABLE);
+    let shown = e.to_string();
+    assert!(
+        shown.contains("card.part_number") && shown.contains("host.host_class"),
+        "{shown}"
+    );
+
+    let e = admit(&b1_bom(), &fsp01_snapshot()).unwrap_err();
+    assert_eq!(e.exit_code(), EX_UNAVAILABLE);
+    assert!(e.to_string().contains("host.instance_type"), "{e}");
+}

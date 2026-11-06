@@ -33,6 +33,10 @@ pub(crate) struct ProbeSnapshot {
     pub(crate) firmware: String,
     pub(crate) systemd: String,
     pub(crate) cgroup_mode: String,
+    /// The EC2 instance type on a generic host that is an EC2 instance; `None` otherwise (and on a card).
+    pub(crate) instance_type: Option<String>,
+    /// The CPU model name on a generic host; `None` on a card (not probed) and where the CPU reports none.
+    pub(crate) cpu_model: Option<String>,
 }
 
 /// The node's preflight facts from the snapshot (no card slug: it is not compared).
@@ -49,6 +53,10 @@ fn node_facts(s: &ProbeSnapshot) -> NodeFacts {
         glibc: s.glibc.clone(),
         systemd: s.systemd.clone(),
         cgroup_mode: s.cgroup_mode.clone(),
+        // SEAM-19 OD-DEP-32: default (a), the host dimensions beside the card's, from the same snapshot
+        host_class: s.host_class.clone(),
+        instance_type: s.instance_type.clone(),
+        cpu_model: s.cpu_model.clone(),
     }
 }
 
@@ -73,7 +81,8 @@ pub(crate) fn admit(
         os: s.os.clone(),
         bsp: s.bsp.clone(),
         doca: s.doca.clone(),
-        // the slug the admitting BOM binds to the part, PSID and generation just compared (never a probe value)
+        // the slug the admitting BOM binds to the part, PSID and generation just compared (never a probe value); empty
+        // when a generic-host BOM admitted the node (SEAM-19 §3.28.2: a generic host has no card)
         card: bom.card_slug.clone(),
         // the installed set is the journal's, read with it (later slice); none at the preflight
         installed_abis: Default::default(),
