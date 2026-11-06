@@ -248,6 +248,18 @@ pub const CHECKSUM_ALG_SHA256: u32 = 3;
 /// `checksum_alg`: CRC-64/NVME.
 pub const CHECKSUM_ALG_CRC64NVME: u32 = 4;
 
+/// The `checksum_alg` code of a permit `ChecksumValue.algorithm` (the S3 SDK name the lb writes: `CRC32`, `CRC32C`,
+/// `SHA256`, `CRC64NVME`); `None` for any other.
+pub fn checksum_alg_code(algorithm: &[u8]) -> Option<u32> {
+    match algorithm {
+        b"CRC32" => Some(CHECKSUM_ALG_CRC32),
+        b"CRC32C" => Some(CHECKSUM_ALG_CRC32C),
+        b"SHA256" => Some(CHECKSUM_ALG_SHA256),
+        b"CRC64NVME" => Some(CHECKSUM_ALG_CRC64NVME),
+        _ => None,
+    }
+}
+
 /// A CompleteMultipartUpload target (pilot).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct CompleteTarget {
@@ -277,6 +289,13 @@ pub struct CompletedPart {
     /// The part's ETag as UploadPart answered it.
     #[prost(bytes = "vec", tag = "2")]
     pub etag: Vec<u8>,
+    /// The ChecksumAlg of the client's part `Checksum<ALG>` element (codes as `PartTarget.checksum_alg`); 0 none.
+    #[prost(uint32, tag = "3")]
+    pub checksum_alg: u32,
+    /// That element's decoded value, 4..=32 bytes; empty when `checksum_alg` is 0. Storage compares it with the
+    /// checksum the part was verified and stored with.
+    #[prost(bytes = "vec", tag = "4")]
+    pub checksum: Vec<u8>,
 }
 
 /// A CreateMultipartUpload or AbortMultipartUpload target (pilot).

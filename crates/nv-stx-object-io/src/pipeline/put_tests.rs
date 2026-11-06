@@ -991,6 +991,7 @@ async fn preserve_complete_then_get_round_trip() {
                 upload_id: upload_id(),
                 part_number: u16::from(n) + 1,
                 checksum_alg: 0,
+                checksum: None,
             },
         )
         .await
@@ -1004,6 +1005,8 @@ async fn preserve_complete_then_get_round_trip() {
         .map(|(e, n)| ListedPart {
             part_number: n,
             etag: e,
+            checksum_alg: 0,
+            checksum: &[],
         })
         .collect();
     let generation = InternalGenerationId::from_bytes([0xA7; 16]).unwrap();

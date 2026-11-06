@@ -123,6 +123,7 @@ fn part_alg(
             upload_id: upload_id(),
             part_number: part,
             checksum_alg: alg,
+            checksum: None,
         },
     ))
 }
@@ -463,6 +464,19 @@ fn part_with(
     len: u64,
     etag: &[u8],
 ) -> Result<PartOutcome, NvStxError> {
+    part_with_sum(md, ctx, n, (g, c), len, etag, (0, None))
+}
+
+/// [`part_with`] whose verified checksum is `(alg, value)` (the permit's, as storage passes it).
+fn part_with_sum(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    (g, c): (u8, u8),
+    len: u64,
+    etag: &[u8],
+    (alg, value): (u32, Option<&[u8]>),
+) -> Result<PartOutcome, NvStxError> {
     let case = Case::new(g, c, &[len]);
     let mut staged = case.req(ctx);
     staged.etag = etag.to_vec();
@@ -472,7 +486,8 @@ fn part_with(
             staged: &staged,
             upload_id: upload_id(),
             part_number: n,
-            checksum_alg: 0,
+            checksum_alg: alg,
+            checksum: value,
         },
     ))
 }
@@ -488,14 +503,27 @@ fn complete(
     parts: &[(u32, &[u8])],
     commit: u8,
 ) -> Result<CompleteOutcome, NvStxError> {
-    let k = key(k);
     let listed: Vec<ListedPart<'_>> = parts
         .iter()
         .map(|(n, e)| ListedPart {
             part_number: *n,
             etag: e,
+            checksum_alg: 0,
+            checksum: &[],
         })
         .collect();
+    complete_with(md, ctx, k, &listed, commit)
+}
+
+/// [`complete`] of a listed part list, part checksums included.
+fn complete_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    listed: &[ListedPart<'_>],
+    commit: u8,
+) -> Result<CompleteOutcome, NvStxError> {
+    let k = key(k);
     block_on(complete_upload(
         md,
         &CompleteRequest {
@@ -506,7 +534,7 @@ fn complete(
             generation: complete_gen(),
             commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
             manifest_id: ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap(),
-            parts: &listed,
+            parts: listed,
             committed_at_ns: 1_762_000_000_000_000_001,
             placement_generation: 7,
         },
@@ -709,6 +737,79 @@ fn complete_deny_missing_part_or_etag_mismatch_is_invalid_part() {
     assert_eq!(rows(&md), before);
     assert_eq!(state(&md, &ctx), UploadState::Initiated);
     complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+}
+
+/// SEAM-07 INV-S3-22 (the aws-cli CRT client lists a `Checksum<ALG>` per part): a part keeps its verified checksum,
+/// and Complete compares a listed one with it. PRESERVE: the stored value (one part listed with it, one without)
+/// completes. DENY, nothing written: another value or a part stored without one is `S3_PART_INVALID`; another
+/// algorithm is `S3_CHECKSUM_MISMATCH`.
+#[test]
+fn complete_verifies_a_listed_part_checksum_against_the_stored_one() {
+    // part 1's value: the CRC64NVME a real 5 MiB part had on the bed ("adN4Cmm6LcM=")
+    let v1: &[u8] = &[0x69, 0xd3, 0x78, 0x0a, 0x69, 0xba, 0x2d, 0xc3];
+    let v2: &[u8] = &[0x11; 8];
+    let lp = |part_number, etag, checksum_alg, checksum| ListedPart {
+        part_number,
+        etag,
+        checksum_alg,
+        checksum,
+    };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create_alg(&md, &ctx, 4).unwrap();
+    part_with_sum(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1, (4, Some(v1))).unwrap();
+    part_with_sum(&md, &ctx, 2, (0x22, 0x32), 7, E2, (4, Some(v2))).unwrap();
+    let stored = read::<MultipartPart>(&md, &ctx, &part_key(1))
+        .unwrap()
+        .record
+        .checksum
+        .expect("the part keeps its verified checksum");
+    assert_eq!((stored.alg, stored.value.as_slice()), (4, v1));
+    let before = rows(&md);
+    for (list, want) in [
+        (
+            vec![lp(1, E1, 4, v2), lp(2, E2, 4, v2)],
+            s3::S3_PART_INVALID,
+        ),
+        (
+            vec![lp(1, E1, 1, &[0; 4][..]), lp(2, E2, 0, &[][..])],
+            s3::S3_CHECKSUM_MISMATCH,
+        ),
+    ] {
+        assert_eq!(
+            complete_with(&md, &ctx, KEY, &list, 0xC5)
+                .unwrap_err()
+                .code(),
+            want
+        );
+    }
+    assert_eq!(rows(&md), before);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    complete_with(
+        &md,
+        &ctx,
+        KEY,
+        &[lp(1, E1, 4, v1), lp(2, E2, 0, &[][..])],
+        0xC5,
+    )
+    .expect("the stored value completes");
+    // a part stored without a checksum: a listed one cannot be verified, so it is InvalidPart
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    assert_eq!(
+        complete_with(
+            &md,
+            &ctx,
+            KEY,
+            &[lp(1, E1, 4, v1), lp(2, E2, 0, &[][..])],
+            0xC5
+        )
+        .unwrap_err()
+        .code(),
+        s3::S3_PART_INVALID
+    );
 }
 
 /// DENY (C4): a non-final part under 5 MiB is `S3_PART_TOO_SMALL`; nothing is written. PRESERVE: the same small part

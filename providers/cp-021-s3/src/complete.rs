@@ -23,16 +23,23 @@
 //!   - No part, more than [`PARTS_MAX`] parts, or bytes after the root.
 //!
 //!   The nesting is three levels, so the §3.3 depth (32) and element-count (70,000) bounds hold by construction.
-//! - **`S3_HEADER_UNSUPPORTED` (501).** A part `Checksum*` element: per-part checksums are not served in the pilot
-//!   (SEAM-07 INV-S3-22), so one is refused, never ignored.
+//! - **Part checksums.** One `Checksum<ALG>` element per part, for a served algorithm (CRC32, CRC32C, CRC64NVME,
+//!   SHA256), is read and decoded; the storage completion compares it with the checksum the part was verified and
+//!   stored with (SEAM-07 INV-S3-22: verified, never ignored). The aws-cli's CRT transfer client sends one per part.
+//!   A value that is not base64 of the algorithm's length, or a second checksum in a part, is `S3_DIGEST_MALFORMED`.
+//! - **`S3_HEADER_UNSUPPORTED` (501).** A part `Checksum*` element of an algorithm not served (SHA1, any other).
 //! - **`S3_PART_ORDER_INVALID` (`InvalidPartOrder`).** Part numbers that are not strictly ascending, a repeat included
 //!   (§3.15).
 //!
 //! The part list is checked against the stored parts later, by the storage completion: a missing part or a wrong ETag
 //! is `S3_PART_INVALID`, a small non-final part `S3_PART_TOO_SMALL`.
 
+use crate::checksum::{Algorithm, Running, decode_base64};
 use nv_stx_errors::{ErrorCode, s3 as codes};
 use nv_stx_s3::adapter::S3Error;
+
+/// The longest checksum text read: base64 of SHA-256 (44 characters), with room for whitespace-free padding.
+const MAX_CHECKSUM_TEXT: usize = 64;
 
 /// The completion envelope (SEAM-07 §3.3: `CompleteMultipartUpload` 8 MiB).
 pub const BODY_MAX: usize = 8_388_608;
@@ -49,6 +56,10 @@ pub struct CompletedPart {
     /// `ETag` with entities decoded and one surrounding pair of `"` removed: `"abc"` and `abc` both give `abc`. Printable
     /// ASCII, 1..=[`ETAG_MAX`] bytes. The storage completion compares it with the stored part's ETag in the same form.
     pub etag: String,
+    /// The part's `Checksum<ALG>` element (`ChecksumCRC32`, `ChecksumCRC32C`, `ChecksumCRC64NVME`, `ChecksumSHA256`),
+    /// decoded: the algorithm and the raw value. The storage completion compares it with the checksum the part was
+    /// verified and stored with; `None` when the part names none.
+    pub checksum: Option<(Algorithm, Vec<u8>)>,
 }
 
 fn malformed() -> S3Error {
@@ -287,6 +298,7 @@ impl Cursor<'_> {
     fn part(&mut self) -> Result<CompletedPart, S3Error> {
         let mut number: Option<u16> = None;
         let mut etag: Option<String> = None;
+        let mut checksum: Option<(Algorithm, Vec<u8>)> = None;
         loop {
             self.ws();
             if self.at(b"</") {
@@ -306,15 +318,31 @@ impl Cursor<'_> {
                     );
                     self.close("ETag")?;
                 }
-                // SEAM-07 INV-S3-22: a per-part checksum is not served in the pilot; refused, never ignored
+                // SEAM-07 INV-S3-22: a per-part checksum of a served algorithm is read for the storage completion to
+                // verify against the stored part; any other is refused, never ignored
                 n if n.starts_with(b"Checksum") => {
-                    return Err(refuse(codes::S3_HEADER_UNSUPPORTED));
+                    let alg = n
+                        .get(b"Checksum".len()..)
+                        .and_then(Algorithm::from_sdk_name)
+                        .ok_or_else(|| refuse(codes::S3_HEADER_UNSUPPORTED))?;
+                    let text = self.text(MAX_CHECKSUM_TEXT)?;
+                    let value = decode_base64(&text)
+                        .filter(|v| v.len() == Running::new(alg).finish().len())
+                        .ok_or_else(|| refuse(codes::S3_DIGEST_MALFORMED))?;
+                    if checksum.replace((alg, value)).is_some() {
+                        return Err(refuse(codes::S3_DIGEST_MALFORMED));
+                    }
+                    self.close(std::str::from_utf8(n).map_err(|_| malformed())?)?;
                 }
                 _ => return Err(malformed()),
             }
         }
         match (number, etag) {
-            (Some(part_number), Some(etag)) => Ok(CompletedPart { part_number, etag }),
+            (Some(part_number), Some(etag)) => Ok(CompletedPart {
+                part_number,
+                etag,
+                checksum,
+            }),
             _ => Err(malformed()),
         }
     }

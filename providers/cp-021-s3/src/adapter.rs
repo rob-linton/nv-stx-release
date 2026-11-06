@@ -15,7 +15,7 @@ use nv_stx_locks::time::QualifiedNow;
 use nv_stx_s3::adapter::{
     BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, Fed, FinalValidation,
     Framing, ParsedParts, ParsedRequest, ProtocolAdapter, S3Error, S3ProtocolAdapter, S3Response,
-    SuccessOutcome,
+    SuccessOutcome, VerifiedChecksum,
 };
 use nv_stx_s3::op::{
     Addressing, AuthForm, BodyPlan, Conditions, GetArgs, IfMatch, NormalizedOperation,
@@ -1298,6 +1298,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     checksum: algorithm.map(checksum::Running::new),
                     trailer,
                     checksum_verified: false,
+                    verified: None,
                     te,
                     wire_left: wire_len,
                     data_left: 0,
@@ -1585,8 +1586,17 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: body.into_bytes(),
                 }
             }
-            SuccessOutcome::UploadPart { etag } => {
+            SuccessOutcome::UploadPart { etag, checksum } => {
                 push("ETag", etag);
+                // as S3 answers: the part's verified checksum, which a client may send back in Complete's part list
+                if let Some(c) = checksum
+                    && let Some(alg) = checksum::Algorithm::from_sdk_name(c.algorithm.as_bytes())
+                {
+                    push(
+                        alg.header_str(),
+                        checksum::encode_base64(c.value()).as_bytes(),
+                    );
+                }
                 S3Response {
                     status: 200,
                     headers,
@@ -1892,6 +1902,7 @@ impl BodyValidator for Plain {
         Ok(FinalValidation {
             decoded_length: len,
             received_digest: digest,
+            checksum: None,
         })
     }
 }
@@ -1909,6 +1920,8 @@ struct Chunked {
     /// A `-TRAILER` mode: completion needs the trailer checksum (and, signed, the trailer signature) verified.
     trailer: bool,
     checksum_verified: bool,
+    /// The trailer checksum once matched, for [`FinalValidation::checksum`].
+    verified: Option<VerifiedChecksum>,
     /// The HTTP/1.1 chunked framing around the aws-chunked content, for a body sent with `Transfer-Encoding: chunked`
     /// and no `Content-Length` (then `wire_left` is unbounded and the end is this decoder's).
     te: Option<te_chunked::Decoder>,
@@ -1972,9 +1985,20 @@ impl Chunked {
         let sent = checksum::decode_base64(trailer.value).ok_or_else(framing)?;
         // SEAM-07 INV-S3-20: the trailer checksum equals the decoded bytes' before the permit; a mismatch publishes
         // nothing (S3_CHECKSUM_MISMATCH, `400 BadDigest`)
+        let algorithm = running.algorithm();
         if sent != running.finish() {
             return Err(fail(codes::S3_CHECKSUM_MISMATCH));
         }
+        let mut value = [0u8; 32];
+        value
+            .get_mut(..sent.len())
+            .ok_or_else(|| fail(err::ERR_INTERNAL))?
+            .copy_from_slice(&sent);
+        self.verified = Some(VerifiedChecksum {
+            algorithm: algorithm.sdk_name(),
+            value,
+            len: sent.len(),
+        });
         self.checksum_verified = true;
         Ok(())
     }
@@ -2114,6 +2138,7 @@ impl BodyValidator for Chunked {
         Ok(FinalValidation {
             decoded_length: len,
             received_digest: digest,
+            checksum: self.verified,
         })
     }
 }

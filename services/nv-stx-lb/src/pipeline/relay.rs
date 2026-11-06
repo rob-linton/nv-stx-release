@@ -908,6 +908,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             _ => VALIDATED_FRAMING_LENGTH,
         };
         let md5 = md5.finish().await?;
+        if let Sink::Put(put) = &mut sink {
+            // the matched trailer checksum, for the permit (storage keeps a part's) and UploadPart's answer
+            put.checksum = fin.checksum;
+        }
         Ok((md5, fin.received_digest, validated))
     }
 }

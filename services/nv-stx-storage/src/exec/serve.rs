@@ -986,6 +986,8 @@ impl SessionExec {
             .map(|p| ListedPart {
                 part_number: p.part_number,
                 etag: &p.etag,
+                checksum_alg: p.checksum_alg,
+                checksum: &p.checksum,
             })
             .collect();
         let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);

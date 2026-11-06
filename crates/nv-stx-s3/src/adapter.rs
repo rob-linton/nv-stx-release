@@ -243,6 +243,8 @@ pub enum SuccessOutcome<'a> {
     UploadPart {
         /// The stored part ETag bytes, rendered verbatim.
         etag: &'a [u8],
+        /// The part's verified trailer checksum, echoed as `x-amz-checksum-<alg>` (as S3 answers); `None` without one.
+        checksum: Option<&'a VerifiedChecksum>,
     },
     /// `CompleteMultipartUpload`: `200` with the `CompleteMultipartUploadResult` document, sent only once the
     /// completion's outcome is known (OD-S3-11 default: no `200` followed by an error body).
@@ -701,6 +703,28 @@ pub struct FinalValidation {
     pub decoded_length: u64,
     /// The SHA-256 of the decoded bytes, bound into the permit.
     pub received_digest: [u8; 32],
+    /// The trailer checksum the client sent and the validator matched over the decoded bytes (`-TRAILER` modes only);
+    /// `None` otherwise. It goes into the permit, so storage keeps it with a part and a completion can verify it.
+    pub checksum: Option<VerifiedChecksum>,
+}
+
+/// A client checksum verified over the decoded bytes: the algorithm's SDK name (`CRC32`, `CRC32C`, `CRC64NVME`,
+/// `SHA256`) and its value (at most 32 bytes, in `value[..len]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedChecksum {
+    /// The algorithm's SDK name, upper case.
+    pub algorithm: &'static str,
+    /// The value, zero-padded past `len`.
+    pub value: [u8; 32],
+    /// The value's length, 4..=32.
+    pub len: usize,
+}
+
+impl VerifiedChecksum {
+    /// The value's bytes.
+    pub fn value(&self) -> &[u8] {
+        self.value.get(..self.len).unwrap_or_default()
+    }
 }
 
 /// The stateful validator of one request body. It never buffers a whole object.

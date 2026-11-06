@@ -74,7 +74,8 @@ use nv_stx_metadata::records::multipart::{
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
-    ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, PublicationMarker,
+    Checksum, ChecksumScope, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
+    PublicationMarker,
 };
 use nv_stx_metadata::records::record_directory::ManifestPageBody;
 use nv_stx_types::context::RequestContext;
@@ -133,6 +134,9 @@ pub struct PartCommitRequest<'a> {
     /// `PartTarget.checksum_alg`, the algorithm of the checksum the lb verified over the part (SEAM-08 codes 1..=4);
     /// 0 = none. A part naming another algorithm than the upload requested is refused.
     pub checksum_alg: u32,
+    /// The checksum's value the lb matched (the permit's, MAC-covered), stored with the part for the completion to
+    /// compare; `None` without one.
+    pub checksum: Option<&'a [u8]>,
 }
 
 /// A committed part.
@@ -432,7 +436,15 @@ pub async fn commit_part<Md: MetadataAuthority>(
             attempt: 1,
             size: staged.put.len,
             etag: staged.etag.clone(),
-            checksum: None,
+            // the verified part checksum, for CompleteMultipartUpload's per-part comparison (SEAM-07 INV-S3-22)
+            checksum: match (req.checksum_alg, req.checksum) {
+                (alg, Some(value)) if alg != 0 => Some(Checksum {
+                    alg,
+                    scope: ChecksumScope::Full as i32,
+                    value: value.to_vec(),
+                }),
+                _ => None,
+            },
             staged_manifest_id: staged.manifest_id.as_bytes().to_vec(),
             receipt_set_ref: Vec::new(),
             uploaded_ns,
@@ -465,6 +477,10 @@ pub struct ListedPart<'a> {
     pub part_number: u32,
     /// The ETag as the client sent it (1..=64 bytes, quoted or not).
     pub etag: &'a [u8],
+    /// The client's part checksum algorithm (SEAM-08 codes 1..=4); 0 = none listed.
+    pub checksum_alg: u32,
+    /// That checksum's value; empty when `checksum_alg` is 0.
+    pub checksum: &'a [u8],
 }
 
 /// One CompleteMultipartUpload.
@@ -622,6 +638,18 @@ async fn assemble<T: GuardedTxn>(
         // the client's ETag must name this part's committed generation exactly (quotes aside)
         if unquoted(&p.record.etag) != unquoted(listed.etag) {
             return Err(refuse(s3::S3_PART_INVALID));
+        }
+        // SEAM-07 INV-S3-22: a part checksum the client lists is verified against the one the part was stored with
+        // (the trailer value the lb matched), never ignored: another algorithm is BadDigest, no stored checksum or
+        // another value is InvalidPart
+        if listed.checksum_alg != 0 {
+            match &p.record.checksum {
+                Some(c) if c.alg != listed.checksum_alg => {
+                    return Err(refuse(s3::S3_CHECKSUM_MISMATCH));
+                }
+                Some(c) if c.value.as_slice() == listed.checksum => {}
+                _ => return Err(refuse(s3::S3_PART_INVALID)),
+            }
         }
         parts.push(p.record);
     }

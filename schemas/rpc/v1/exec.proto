@@ -144,6 +144,10 @@ message CompleteTarget {
 message CompletedPart {
   uint32 part_number = 1;                     // 1..=10,000
   bytes etag = 2;                             // the part's ETag as UploadPart answered it, 1..=64 bytes
+  uint32 checksum_alg = 3;                    // the ChecksumAlg of the client's part Checksum<ALG> element (codes as
+                                              // PartTarget.checksum_alg); 0 none. Storage refuses one other than the
+                                              // upload's, and a value other than the part's stored checksum
+  bytes checksum = 4;                         // that element's decoded value, 4..=32 bytes; empty when checksum_alg is 0
 }
 
 message UploadTarget {
