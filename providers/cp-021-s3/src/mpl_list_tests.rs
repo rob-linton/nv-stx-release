@@ -131,14 +131,20 @@ fn the_documents_name_every_upload_and_part() {
         (1u16, 5u64 << 20, b"\"aa\"".to_vec(), 1_762_000_000_000),
         (2, 7, b"\"bb\"".to_vec(), 1_762_000_000_000),
     ];
-    let doc =
-        String::from_utf8(parts_document(b"bkt", b"k", &pargs, &parts, true, 2).unwrap()).unwrap();
-    assert!(doc.contains(&format!("<Key>k</Key><UploadId>{UP}</UploadId>")));
+    let doc = String::from_utf8(
+        parts_document(b"bkt", b"k", &pargs, "pi_init", "pi_own", &parts, true, 2).unwrap(),
+    )
+    .unwrap();
+    assert!(doc.contains(&format!(
+        "<Key>k</Key><UploadId>{UP}</UploadId><Initiator><ID>pi_init</ID></Initiator><Owner><ID>pi_own</ID></Owner><StorageClass>"
+    )));
     assert!(doc.contains("<NextPartNumberMarker>2</NextPartNumberMarker><MaxParts>2</MaxParts><IsTruncated>true</IsTruncated>"));
     assert!(doc.contains("<Part><PartNumber>1</PartNumber><LastModified>2025-11-01T12:26:40.000Z</LastModified><ETag>&quot;aa&quot;</ETag><Size>5242880</Size></Part>"));
     // a marker that is not the last part's number is never rendered
     assert_eq!(
-        code(parts_document(b"bkt", b"k", &pargs, &parts, true, 1).unwrap_err()),
+        code(
+            parts_document(b"bkt", b"k", &pargs, "pi_init", "pi_own", &parts, true, 1).unwrap_err()
+        ),
         err::ERR_INTERNAL
     );
 }

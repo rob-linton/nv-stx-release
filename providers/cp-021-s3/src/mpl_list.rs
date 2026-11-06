@@ -256,10 +256,13 @@ pub fn uploads_document(
 /// # Errors
 /// `ERR_INTERNAL` for a page outside its shape (more than `max-parts`, a marker that is not the last part's number
 /// exactly when truncated, an ETag or time that cannot be rendered).
+#[allow(clippy::too_many_arguments)]
 pub fn parts_document(
     bucket: &[u8],
     key: &[u8],
     args: &PartsArgs,
+    initiator: &str,
+    owner: &str,
     parts: &[PartRow],
     is_truncated: bool,
     next_part_number_marker: u16,
@@ -280,8 +283,13 @@ pub fn parts_document(
     name_text(key, false, &mut b)?;
     b.push_str("</Key><UploadId>");
     b.push_str(&args.upload.to_string());
+    // the upload's initiator and the bucket owner, as principal IDs (no display name), in S3's element order
+    b.push_str("</UploadId><Initiator><ID>");
+    crate::adapter::xml_text(initiator, &mut b);
+    b.push_str("</ID></Initiator><Owner><ID>");
+    crate::adapter::xml_text(owner, &mut b);
     b.push_str(&format!(
-        "</UploadId><StorageClass>STANDARD</StorageClass><PartNumberMarker>{}</PartNumberMarker>",
+        "</ID></Owner><StorageClass>STANDARD</StorageClass><PartNumberMarker>{}</PartNumberMarker>",
         args.part_number_marker
     ));
     if is_truncated {

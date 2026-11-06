@@ -23,7 +23,7 @@ use nv_stx_metadata::lb_adapter::{PartEntry, UploadEntry, wire};
 use nv_stx_metadata::list;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
 use nv_stx_types::ServiceInstanceRef;
-use nv_stx_types::id::UploadId;
+use nv_stx_types::id::{PrincipalId, UploadId};
 
 use super::resolve::screen_guards;
 use super::{
@@ -215,8 +215,19 @@ where
             if upload.key != req.key || upload.upload_state()? != UploadState::Initiated {
                 return Err(concealed());
             }
+            // the upload's initiator, from its own record in this snapshot: `initiator`, or `owner_principal` when that
+            // is empty (SEAM-03 §3.6.4: empty when the initiator is the owner); never one the request names
+            let initiator = if upload.initiator.is_empty() {
+                &upload.owner_principal
+            } else {
+                &upload.initiator
+            };
+            let initiator = <[u8; 16]>::try_from(initiator.as_slice())
+                .ok()
+                .and_then(|b| PrincipalId::from_bytes(b).ok())
+                .ok_or_else(list_malformed)?;
             if req.max_parts == 0 {
-                return Ok(list::parts_page(Vec::new(), 0, 0));
+                return Ok(list::parts_page(initiator, Vec::new(), 0, 0));
             }
             let (pairs, _) = scan_range(
                 &mut snap,
@@ -235,6 +246,7 @@ where
                 });
             }
             Ok(list::parts_page(
+                initiator,
                 parts,
                 req.part_number_marker,
                 req.max_parts,

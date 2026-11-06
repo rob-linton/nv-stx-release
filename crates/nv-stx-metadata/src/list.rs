@@ -485,10 +485,16 @@ fn uploads_page(mut found: Vec<UploadEntry>, max: u16) -> ListUploadsAnswer {
     }
 }
 
-/// One `ListParts` page from an upload's parts in part order (as its range scans): those after `marker`, cut at `max`
-/// parts or the answer's byte budget; the next marker is the last listed part's number when cut.
+/// One `ListParts` page of the upload `initiator` created, from its parts in part order (as its range scans): those
+/// after `marker`, cut at `max` parts or the answer's byte budget; the next marker is the last listed part's number when
+/// cut.
 #[must_use]
-pub fn parts_page(parts: Vec<PartEntry>, marker: u16, max: u16) -> ListPartsAnswer {
+pub fn parts_page(
+    initiator: nv_stx_types::id::PrincipalId,
+    parts: Vec<PartEntry>,
+    marker: u16,
+    max: u16,
+) -> ListPartsAnswer {
     let mut out = Vec::new();
     let mut bytes = 0usize;
     let mut is_truncated = false;
@@ -509,12 +515,14 @@ pub fn parts_page(parts: Vec<PartEntry>, marker: u16, max: u16) -> ListPartsAnsw
     // a page cut before its first part (max 0) is an empty, non-truncated page, as `max-keys=0` is
     if out.is_empty() {
         return ListPartsAnswer {
+            initiator,
             parts: out,
             is_truncated: false,
             next_part_number_marker: 0,
         };
     }
     ListPartsAnswer {
+        initiator,
         parts: out,
         is_truncated,
         next_part_number_marker,

@@ -242,10 +242,15 @@ fn uploads_page(body: &[u8]) -> Vec<u8> {
     ok(proto::response_envelope::Body::ListUploadsAnswer(bytes))
 }
 
+/// The upload initiator every `ListParts` page names (not the bucket owner, so a document that swaps them shows).
+pub(crate) const PARTS_INITIATOR: [u8; 16] = [0x5A; 16];
+
 /// The answer to every `ListParts`: an empty page.
 fn parts_page(body: &[u8]) -> Vec<u8> {
     wire::decode_list_parts(body).expect("harness: the lb's ListParts");
     let a = nv_stx_metadata::lb_adapter::ListPartsAnswer {
+        initiator: nv_stx_types::id::PrincipalId::from_bytes(PARTS_INITIATOR)
+            .expect("harness: a principal"),
         parts: Vec::new(),
         is_truncated: false,
         next_part_number_marker: 0,

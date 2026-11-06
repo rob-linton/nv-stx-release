@@ -728,6 +728,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                             stage: Stage::Served,
                             code: AnswerCode(None),
                             op: Some(p.op()),
+                            streamed: None,
                         },
                         Err(e) => fail(e, Stage::List),
                     };

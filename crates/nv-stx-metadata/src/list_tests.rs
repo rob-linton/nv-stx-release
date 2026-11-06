@@ -448,20 +448,26 @@ fn walking_the_pages_by_next_markers_lists_every_upload_once() {
 fn parts_after_the_marker_are_paged_with_the_last_number_as_next_marker() {
     let parts: Vec<PartEntry> = (1..=5).map(part).collect();
     let numbers = |a: &ListPartsAnswer| a.parts.iter().map(|p| p.part_number).collect::<Vec<_>>();
-    let all = parts_page(parts.clone(), 0, 1_000);
+    let who = nv_stx_types::id::PrincipalId::from_bytes([0x51; 16]).expect("principal");
+    let all = parts_page(who, parts.clone(), 0, 1_000);
     assert_eq!(numbers(&all), vec![1, 2, 3, 4, 5]);
     assert!(!all.is_truncated);
     assert_eq!(all.next_part_number_marker, 0);
-    let first = parts_page(parts.clone(), 0, 2);
+    assert_eq!(
+        all.initiator, who,
+        "every page names the upload's initiator"
+    );
+    let first = parts_page(who, parts.clone(), 0, 2);
     assert_eq!(numbers(&first), vec![1, 2]);
     assert!(first.is_truncated);
     assert_eq!(first.next_part_number_marker, 2);
-    let next = parts_page(parts.clone(), first.next_part_number_marker, 2);
+    let next = parts_page(who, parts.clone(), first.next_part_number_marker, 2);
     assert_eq!(numbers(&next), vec![3, 4]);
-    let last = parts_page(parts.clone(), 4, 2);
+    let last = parts_page(who, parts.clone(), 4, 2);
     assert_eq!(numbers(&last), vec![5]);
     assert!(!last.is_truncated);
-    let none = parts_page(parts, 0, 0);
+    let none = parts_page(who, parts, 0, 0);
+    assert_eq!(none.initiator, who);
     assert!(
         none.parts.is_empty() && !none.is_truncated,
         "max-parts 0 is an empty page"

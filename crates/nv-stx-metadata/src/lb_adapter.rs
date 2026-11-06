@@ -966,9 +966,12 @@ pub struct PartEntry {
 }
 
 /// The `ListParts` answer: one page in part order. `next_part_number_marker` is the last listed part's number when
-/// `is_truncated`, else 0.
+/// `is_truncated`, else 0. `initiator` is the principal that created the upload, read from its record in the same
+/// snapshot (the record's `initiator`, or its `owner_principal` when that is empty): wire field 4, a 16-byte non-zero
+/// id, required (S3 `ListPartsResult.Initiator`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListPartsAnswer {
+    pub initiator: PrincipalId,
     pub parts: Vec<PartEntry>,
     pub is_truncated: bool,
     pub next_part_number_marker: u16,

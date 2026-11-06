@@ -495,6 +495,9 @@ pub mod pb {
         pub is_truncated: bool,
         #[prost(uint32, tag = "3")]
         pub next_part_number_marker: u32,
+        /// The upload's initiator, a 16-byte non-zero `PrincipalId` (required).
+        #[prost(bytes = "vec", tag = "4")]
+        pub initiator: Vec<u8>,
     }
 
     /// `InstanceRef`, wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef` (mirrored, not imported).
@@ -1483,6 +1486,7 @@ pub fn encode_list_parts_answer(a: &ListPartsAnswer) -> Result<Vec<u8>, ShapeRej
             .collect(),
         is_truncated: a.is_truncated,
         next_part_number_marker: u32::from(a.next_part_number_marker),
+        initiator: a.initiator.as_bytes().to_vec(),
     }))
 }
 
@@ -1503,6 +1507,13 @@ pub fn decode_list_parts_answer(bytes: &[u8]) -> Result<ListPartsAnswer, ShapeRe
         });
     }
     let a = ListPartsAnswer {
+        // an initiator is a 16-byte non-zero PrincipalId, required; anything else is refused, never read as "none"
+        initiator: id(
+            &w.initiator,
+            PrincipalId::from_bytes,
+            op,
+            "initiator is not a 16-byte non-zero id",
+        )?,
         parts,
         is_truncated: w.is_truncated,
         next_part_number_marker: page_count(

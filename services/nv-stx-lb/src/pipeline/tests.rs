@@ -720,6 +720,20 @@ fn ct_s3_50_multipart_listing_a_non_owner_is_denied_and_the_owner_is_authorized(
             _ => "<ListMultipartUploadsResult",
         };
         assert!(body.contains(root), "{op:?}: {body}");
+        if op == S3OperationId::ListParts {
+            // the Initiator is the upload record's (the adapter's page), the Owner the bucket's, never swapped
+            let initiator = PrincipalId::from_bytes(double::PARTS_INITIATOR)
+                .unwrap()
+                .to_string();
+            let owner = PrincipalId::from_bytes(OWNER).unwrap().to_string();
+            assert_ne!(initiator, owner);
+            assert!(
+                body.contains(&format!(
+                    "</UploadId><Initiator><ID>{initiator}</ID></Initiator><Owner><ID>{owner}</ID></Owner><StorageClass>"
+                )),
+                "{body}"
+            );
+        }
     }
     assert_eq!(
         authz::action_of(S3OperationId::ListMultipartUploads),

@@ -102,6 +102,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                     tracing::debug!(class = e.class(), "ListParts refused");
                     S3Error::code(e.parts_code())
                 })?;
+                // the Owner is the bucket's, read with the accepted decision in this namespace; the Initiator is the
+                // upload record's own, from the adapter's snapshot; neither is one the request names
+                let Some(owner) = m.decided.bucket_owner else {
+                    tracing::error!("a ListParts was decided without its bucket owner");
+                    return Err(S3Error::code(err::ERR_INTERNAL));
+                };
                 let rows: Vec<_> = page
                     .parts
                     .into_iter()
@@ -112,6 +118,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                         m.bucket_name,
                         key,
                         a,
+                        &page.initiator.to_string(),
+                        &owner.to_string(),
                         &rows,
                         page.is_truncated,
                         page.next_part_number_marker,

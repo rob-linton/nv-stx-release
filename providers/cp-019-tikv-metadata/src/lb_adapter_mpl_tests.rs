@@ -166,7 +166,12 @@ fn store() -> MemPolicyStore {
         }
         .encode_in(&s)
         .unwrap();
-        put(&mut m, &s, key, &upload(id, k, st, ms));
+        let mut u = upload(id, k, st, ms);
+        if id == up(2) {
+            // initiated by a principal other than the owner
+            u.initiator = vec![0x1E; 16];
+        }
+        put(&mut m, &s, key, &u);
     }
     for n in [3u16, 1, 2] {
         let key = MultipartPartKey {
@@ -439,6 +444,16 @@ fn list_parts_shows_an_initiated_uploads_parts_in_order_and_conceals_the_rest() 
     assert_eq!(got.parts[1].etag, format!("\"{:032x}\"", 2).into_bytes());
     assert_eq!(got.parts[0].size, 5 << 20);
     assert!(!got.is_truncated);
+    // the Initiator is the record's own: its owner when `initiator` is empty, else the principal it names
+    assert_eq!(got.initiator.as_bytes(), &[0x0F; 16]);
+    let other = parts(&ad, "k0", up(2), 0, 1_000).unwrap();
+    assert!(other.parts.is_empty());
+    assert_eq!(other.initiator.as_bytes(), &[0x1E; 16]);
+    assert_eq!(
+        parts(&ad, "k0", up(2), 0, 0).unwrap().initiator.as_bytes(),
+        &[0x1E; 16],
+        "max-parts=0 names it too"
+    );
     // paging by part-number-marker
     let first = parts(&ad, "k1", up(1), 0, 2).unwrap();
     assert!(first.is_truncated);
