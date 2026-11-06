@@ -240,8 +240,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             capability_id: *capability_id.as_bytes(),
             evidence: evidence(r.p, r.ev),
             pins: pins(r.decided, r.header.config_generation.get()),
-            // SEAM-08 0.14: the accepted decision's guard set, exactly as accepted (storage checks the token's digest
-            // over these bytes)
+            // SEAM-14 INV-AUZ-68: the accepted decision's guard set, exactly as accepted; storage checks the token's
+            // guard digest over these bytes
             policy_guards: r.decided.accepted.guard_bytes().to_vec(),
         };
         let issue_with = |write: Option<nv_stx_types::id::InternalGenerationId>,
@@ -268,7 +268,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     issuer: peer.own,
                     provider_profile: r.decided.view.storage_provider_profile_generation,
                     plugin_binding: None,
-                    // SEAM-14 OD-AUZ-05 (XO Q4, 5 November 2026): never the bed clock; 0
+                    // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
                     issued_at_ms: 0,
                     ttl_ms: None,
                     io: None,
@@ -304,7 +304,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 code(e.policy_code())
             })?;
             if plan.kind == VersionKind::DeleteMarker {
-                // SEAM-07 §3.19: a current delete marker is NoSuchKey
+                // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
                 return Err(code(io::IO_NOT_FOUND));
             }
             if plan.release_state != ReleaseState::Released {

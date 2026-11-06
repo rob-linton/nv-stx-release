@@ -428,7 +428,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // 8. The relay (pilot goal 1)
                 let Some(exec) = self.exec.as_ref() else {
-                    // SEAM-07 §3.26: no EXEC client, so authorized and not ready
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                     return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
                 };
                 let r = relay::Relay {
