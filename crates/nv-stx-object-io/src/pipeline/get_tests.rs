@@ -25,7 +25,7 @@ use nv_stx_errors::Deadline;
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::{RecordLocatorV1, encode_locator};
 use nv_stx_format::manifest::{
-    LEAF_RECORD_KIND_DATA, ManifestPageV1, PartEntry, encode_manifest_page,
+    InteriorEntry, LEAF_RECORD_KIND_DATA, ManifestPageV1, PartEntry, encode_manifest_page,
 };
 use nv_stx_format::record::RecordKind;
 use nv_stx_format::segment::FIRST_RECORD_OFFSET;
@@ -1003,6 +1003,99 @@ fn put_assembly(
     (wr, manifests)
 }
 
+/// Publishes `parts` at `(BUCKET, key)` as a multi-page ASSEMBLY manifest (SEAM-04 §3.13): level-0 ASSEMBLY pages
+/// 1..=k of at most `per_page` part entries each, under a level-1 root (page 0) of interior entries naming each page's
+/// number, range and SHA-256, with `page_count` k + 1. Returns the version, the manifest ID and each level-0 page's
+/// bytes.
+fn put_paged_assembly(
+    w: &World,
+    ctx: &RequestContext,
+    key: &[u8],
+    parts: &[Vec<u8>],
+    per_page: usize,
+) -> (Written, [u8; 16], Vec<Vec<u8>>) {
+    let s = ctx.scope();
+    let o = Opts::default();
+    let manifest = fresh();
+    let page_of = |level: u8, root: bool, number: u32, lo: u64, hi: u64, len: u64, entries| {
+        encode_manifest_page(
+            &ManifestPageV1 {
+                page_level: level,
+                root,
+                assembly: true,
+                manifest_id: manifest,
+                page_number: number,
+                logical_start: lo,
+                logical_end: hi,
+                object_logical_length: len,
+                tenant_id: *s.tenant.as_bytes(),
+                namespace_id: *s.namespace.as_bytes(),
+                entries,
+                auth_tag: None,
+            },
+            AuthTagPolicy::Absent,
+        )
+        .unwrap()
+    };
+    let mut part_entries = Vec::new();
+    let mut records = Vec::new();
+    let mut at = 0u64;
+    for p in parts {
+        let (m, page, recs) = leaf_manifest(w, ctx, p, &o);
+        records.extend(recs);
+        let end = at + p.len() as u64;
+        part_entries.push(PartEntry {
+            part_manifest_id: m,
+            logical_start: at,
+            logical_end: end,
+            part_root_sha256: sha(&page),
+        });
+        at = end;
+    }
+    let len = at;
+    let put_page = |number: u32, bytes: &[u8]| {
+        w.meta.put(
+            &md_scope(ctx),
+            &ManifestPageKey {
+                manifest: ManifestId::from_bytes(manifest).unwrap(),
+                page: number,
+            },
+            &ManifestPageBody::new(bytes.to_vec()).unwrap(),
+        );
+    };
+    let mut interior = Vec::new();
+    let mut pages = Vec::new();
+    for (i, chunk) in part_entries.chunks(per_page).enumerate() {
+        let number = u32::try_from(i + 1).unwrap();
+        let (lo, hi) = (chunk[0].logical_start, chunk[chunk.len() - 1].logical_end);
+        let bytes = page_of(0, false, number, lo, hi, len, Entries::Part(chunk.to_vec()));
+        put_page(number, &bytes);
+        interior.push(InteriorEntry {
+            child_page_number: number,
+            logical_start: lo,
+            logical_end: hi,
+            child_sha256: sha(&bytes),
+        });
+        pages.push(bytes);
+    }
+    let page_count = u32::try_from(pages.len() + 1).unwrap();
+    let root = page_of(1, true, 0, 0, len, len, Entries::Interior(interior));
+    put_page(0, &root);
+    let wr = publish_root(
+        w,
+        ctx,
+        (BUCKET, key),
+        (manifest, root),
+        (len, None),
+        records,
+        &Opts {
+            page_count,
+            ..Opts::default()
+        },
+    );
+    (wr, manifest, pages)
+}
+
 fn get_req(
     bucket: u8,
     key: &[u8],
@@ -1816,8 +1909,9 @@ async fn deny_a_manifest_or_directory_the_version_does_not_name() {
     );
 }
 
-/// DENY: a staged (multi-page) manifest and a non-none representation are unsupported, before any read. PRESERVE: a
-/// one-page all-none object (above).
+/// DENY: a one-page (level-0) root whose version claims more pages is damage (`ManifestMismatch`, since the interior
+/// descent), and a non-none representation is unsupported, both before any read. PRESERVE: a one-page all-none object
+/// (above).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deny_a_staged_manifest_and_a_transformed_record() {
     let w = world();
@@ -1845,9 +1939,10 @@ async fn deny_a_staged_manifest_and_a_transformed_record() {
         },
     );
     let e = open(&w, &ctx, &whole(b"staged")).await.unwrap_err();
-    assert!(
-        matches!(e, GetError::Unsupported(Unsupported::StagedManifest)),
-        "{e:?}"
+    assert_eq!(
+        integrity(&Some(e)),
+        Some(Integrity::ManifestMismatch),
+        "a level-0 root with page_count 2"
     );
     let e = open(&w, &ctx, &whole(b"lz4")).await.unwrap_err();
     assert!(
@@ -3103,4 +3198,95 @@ async fn deny_a_part_manifest_page_the_assembly_does_not_name() {
     let d = drain(&mut s).await;
     assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, parts[0]);
+}
+
+// ---- multi-page manifests: the interior descent (SEAM-04 §3.13)
+
+/// The 600 parts of the XO's case (7 November 2026): 509 on level-0 page 1 and 91 on page 2, under a level-1 root.
+fn six_hundred_parts() -> Vec<Vec<u8>> {
+    (0..600u32).map(|i| data(100, (i % 251) as u8)).collect()
+}
+
+/// PRESERVE (SEAM-04 §3.13, SEAM-05 INV-IO-28): a 600-part assembly whose root is a level-1 page of interior entries
+/// (page_count 3) reads back whole and by ranges inside one page and across the page 1/2 boundary, byte-exact, from
+/// one snapshot and one pinned generation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_multi_page_assembly_reads_whole_and_across_pages() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let parts = six_hundred_parts();
+    let all: Vec<u8> = parts.concat();
+    let (wr, _, pages) = put_paged_assembly(&w, &ctx, b"mpu600", &parts, 509);
+    assert_eq!(pages.len(), 2, "509 + 91 part entries: two level-0 pages");
+    assert_eq!(wr.root.page_count, 3);
+    let before = w.meta.opens();
+    let mut s = open(&w, &ctx, &whole(b"mpu600")).await.unwrap();
+    assert_eq!(
+        w.meta.opens(),
+        before + 1,
+        "one snapshot, every page included"
+    );
+    assert_eq!(s.meta().generation, wr.generation);
+    assert_eq!(s.meta().logical_length, 60_000);
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(sha(&d.bytes), sha(&all), "whole object, SHA-256 equal");
+    assert_eq!(s.emitted(), 60_000);
+    // across the page 1/2 boundary (part 508 into part 509); inside page 2 only; inside page 1 only; the last byte
+    for (a, b) in [
+        (50_850, 50_950),
+        (50_899, 50_901),
+        (55_000, 56_000),
+        (100, 40_000),
+        (59_999, 60_000),
+    ] {
+        let req = get_req(BUCKET, b"mpu600", VersionSelector::Current, range(a, b));
+        let mut s = open(&w, &ctx, &req).await.unwrap();
+        assert_eq!(s.meta().generation, wr.generation);
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{a}..{b}: {:?}", d.failure);
+        assert_eq!(sha(&d.bytes), sha(&all[a as usize..b as usize]), "{a}..{b}");
+    }
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY (SEAM-04 INV-PF-33, SEAM-05 INV-IO-12): a level-0 page whose bytes are not the ones its parent's
+/// `child_sha256` names (page 1's valid bytes stored as page 2) is refused `ManifestDigest` before any record read, for
+/// the whole object and for a range inside page 2. PRESERVE: a range inside page 1 still reads, so page 2 is fetched
+/// only for ranges that overlap it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_child_page_its_parent_does_not_name() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let parts = six_hundred_parts();
+    let all: Vec<u8> = parts.concat();
+    let (_, manifest, pages) = put_paged_assembly(&w, &ctx, b"mpu600", &parts, 509);
+    w.meta.put(
+        &md_scope(&ctx),
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes(manifest).unwrap(),
+            page: 2,
+        },
+        &ManifestPageBody::new(pages[0].clone()).unwrap(),
+    );
+    for r in [None, range(55_000, 55_001), range(50_899, 50_901)] {
+        let req = get_req(BUCKET, b"mpu600", VersionSelector::Current, r);
+        let e = open(&w, &ctx, &req).await.unwrap_err();
+        assert_eq!(
+            integrity(&Some(e)),
+            Some(Integrity::ManifestDigest),
+            "{r:?}"
+        );
+    }
+    assert!(w.store.reads().is_empty(), "no record read, no byte served");
+    let req = get_req(
+        BUCKET,
+        b"mpu600",
+        VersionSelector::Current,
+        range(0, 50_900),
+    );
+    let mut s = open(&w, &ctx, &req).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(sha(&d.bytes), sha(&all[..50_900]));
 }

@@ -33,6 +33,7 @@ pub mod export;
 pub mod failstop;
 pub mod get;
 pub mod health;
+pub(crate) mod manifest_walk;
 pub mod multipart;
 pub mod publication;
 pub(crate) mod published_audit;
