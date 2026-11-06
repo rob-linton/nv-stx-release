@@ -534,6 +534,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             mgmt::session::Authority::Cluster,
         ))
     });
+    let at_stop = std::sync::Arc::clone(&claim_host);
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
     let _node = node;
     let _ownership = ownership;
@@ -543,6 +544,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             event => {
                 // only this process's own socket is removed (SEAM-19 §3.9)
                 let _ = std::fs::remove_file(&local_path);
+                // a clean stop writes the refusal fold's outstanding counts (SEAM-18 §3.7)
+                if matches!(event, Some(SignalEvent::Stop(_))) {
+                    let host = std::sync::Arc::clone(&at_stop);
+                    let n = tokio::task::spawn_blocking(move || host.flush_refusals())
+                        .await
+                        .unwrap_or(0);
+                    if n > 0 {
+                        tracing::info!(
+                            f.records = n,
+                            "local-only refusals: outstanding counts written at stop"
+                        );
+                    }
+                }
                 return stop(event, &notifier, watchdog);
             }
         }

@@ -138,3 +138,26 @@ fn an_unwritten_record_carries_its_count_forward() {
     f.unwritten(1000, 2);
     assert_eq!(f.note(1000, 2 * FOLD_WINDOW_MS), Some(3));
 }
+
+/// A clean stop's drain: each key's folded count once (the spill key under the uid that opened it), then nothing.
+#[test]
+fn drain_returns_every_outstanding_count_once() {
+    let mut f = RefusalFold::default();
+    assert_eq!(f.note(1000, 0), Some(0));
+    assert_eq!(f.note(1000, 1), None);
+    assert_eq!(f.note(1000, 2), None);
+    assert_eq!(f.note(1001, 3), Some(0));
+    for uid in 2000..2000 + u32::try_from(FOLD_KEYS).unwrap() - 2 {
+        assert_eq!(f.note(uid, 4), Some(0));
+    }
+    assert_eq!(
+        f.note(9000, 5),
+        Some(0),
+        "the spill key opens under uid 9000"
+    );
+    assert_eq!(f.note(9001, 6), None);
+    assert_eq!(f.drain(), vec![(1000, 2), (9000, 1)]);
+    assert_eq!(f.drain(), vec![], "drained counts are not written twice");
+    assert_eq!(f.note(1000, 7), None, "the window stays open after a drain");
+    assert_eq!(f.drain(), vec![(1000, 1)]);
+}

@@ -20,8 +20,8 @@
 //!
 //! Residuals of this slice (in the PR body): the `0x0040` operation and `0x0042` idempotency record are not in the
 //! consume batch yet (S4c-2 codecs), so a retry with the same key is not replayed and `secret_not_replayed`/409 are not
-//! served; `claim-info`; the socket group `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2); a clean
-//! stop does not write the refusal fold's outstanding counts yet.
+//! served; `claim-info`; the socket group `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2). A clean
+//! stop writes the refusal fold's outstanding counts ([`ClaimHost::flush_refusals`]).
 
 use std::collections::HashMap;
 use std::io;
@@ -233,6 +233,33 @@ impl ClaimHost {
                 "local-only refusal: the J1 audit record was not written; its count moves to the next record"
             );
         }
+    }
+
+    /// Writes the refusal fold's outstanding counts at a clean stop (SEAM-18 §3.7): one `mgt.local_only.refused`
+    /// record per key with refusals folded since its last record, which can be that key's second record in its window.
+    /// Returns the records written; a record that is not written is logged (the stop goes on).
+    pub(crate) fn flush_refusals(&self) -> usize {
+        let held = self
+            .refusals
+            .lock()
+            .map(|mut f| f.drain())
+            .unwrap_or_default();
+        let mut written = 0usize;
+        for (uid, suppressed) in held {
+            match self
+                .store
+                .append_audit(super::claim_audit::ClaimEvent::Refused { uid, suppressed })
+            {
+                Ok(()) => written = written.saturating_add(1),
+                Err(e) => tracing::warn!(
+                    f.uid = uid,
+                    f.suppressed = suppressed,
+                    error = ?e,
+                    "local-only refusals at stop: the J1 audit record was not written"
+                ),
+            }
+        }
+        written
     }
 
     fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {

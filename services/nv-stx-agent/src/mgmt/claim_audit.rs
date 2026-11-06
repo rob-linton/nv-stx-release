@@ -190,6 +190,8 @@ struct Window {
 pub(crate) struct RefusalFold {
     keys: HashMap<u32, Window>,
     spill: Option<Window>,
+    /// The uid whose refusal last opened the spill key's window: the actor its records name.
+    spill_uid: u32,
 }
 
 impl RefusalFold {
@@ -217,6 +219,7 @@ impl RefusalFold {
         } else {
             if self.spill.is_none() {
                 self.spill = Some(fresh);
+                self.spill_uid = uid;
                 return Some(0);
             }
             let Some(w) = self.spill.as_mut() else {
@@ -227,11 +230,31 @@ impl RefusalFold {
         if now_ms.saturating_sub(w.start_ms) >= FOLD_WINDOW_MS {
             let suppressed = w.folded;
             *w = fresh;
+            if !self.keys.contains_key(&uid) {
+                self.spill_uid = uid;
+            }
             Some(suppressed)
         } else {
             w.folded = w.folded.saturating_add(1);
             None
         }
+    }
+
+    /// Every key's outstanding count, `(uid, folded)` for each key (the spill key under the uid that opened its window)
+    /// with refusals folded since its last record, each set back to 0: what a clean stop writes (SEAM-18 §3.7, "a
+    /// clean stop writes the outstanding counts, which can be a key's second record in one window").
+    pub(crate) fn drain(&mut self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = self
+            .keys
+            .iter_mut()
+            .filter(|(_, w)| w.folded > 0)
+            .map(|(uid, w)| (*uid, std::mem::take(&mut w.folded)))
+            .collect();
+        if let Some(w) = self.spill.as_mut().filter(|w| w.folded > 0) {
+            out.push((self.spill_uid, std::mem::take(&mut w.folded)));
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The record [`Self::note`] asked for was not written: this refusal and the count it carried fold back into
