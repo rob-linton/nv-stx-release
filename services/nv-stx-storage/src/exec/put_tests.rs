@@ -284,6 +284,7 @@ impl Publish for Pub {
             version_seq: 1,
             commit_id,
             commit_ts: 7,
+            superseded: None,
         };
         match self.then {
             Then::Commit => {

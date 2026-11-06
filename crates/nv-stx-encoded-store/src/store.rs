@@ -37,8 +37,9 @@ use crate::receipt::DurabilityReceipt;
 /// §3.21a `PfError`: SEAM-20 `NvStxError` carrying a registered `PF_*` code.
 pub type PfError = NvStxError;
 
-/// §3.21 `StoreOps`, the §3.21a subset: `WRITE`, `READ` and (0.14) `RECLAIM`, for a stream's own segments only
-/// ([`EncodedStore::release_stream`]). Any other bit is reserved and refused.
+/// §3.21 `StoreOps`, the §3.21a subset: `WRITE`, `READ` and (0.14) `RECLAIM`, for a stream's own segments
+/// ([`EncodedStore::release_stream`]) and (WP-D0-13 task 6) a segment whose every record is dead
+/// ([`EncodedStore::reclaim_dead_segment`]). Any other bit is reserved and refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreOps(u8);
 
@@ -300,6 +301,24 @@ impl core::fmt::Debug for VerifiedBlocks {
     }
 }
 
+/// (WP-D0-13 task 6, basic CP-017) One record a segment scan found, from its decoded prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScannedRecord {
+    pub record_id: RecordId,
+    pub staging_lease: StagingLeaseId,
+}
+
+/// (WP-D0-13 task 6) One segment of the scope's allocation, as [`EncodedStore::scan_segments`] read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedSegment {
+    /// The segment, at the generation its header carries.
+    pub segment: SegmentRef,
+    /// Every record from the first record offset to where the scan stopped, in file order.
+    pub records: Vec<ScannedRecord>,
+    /// The scan read the whole file on record boundaries. A segment scanned unclean is never reclaimed.
+    pub clean: bool,
+}
+
 /// §3.21a `ReadRequest`: §3.21's form plus the record's security domain, which CP-014 checks on every open
 /// (INV-PF-07, INV-PF-09).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,5 +388,39 @@ pub trait EncodedStore: Send + Sync + 'static {
             }
             Ok(())
         }
+    }
+
+    /// (WP-D0-13 task 6, basic CP-017) Lists every segment of the scope's allocation with the identity of each record
+    /// in it, read from the record prefixes (no payload byte). Needs READ. CP-017 decides from metadata which records
+    /// are dead; the store decides nothing.
+    ///
+    /// The default is for stores with no segments: it finds none.
+    fn scan_segments(
+        &self,
+        scope: &StoreScope,
+    ) -> impl Future<Output = Result<Vec<ScannedSegment>, PfError>> + Send {
+        let checked = scope.ops.check(StoreOps::READ);
+        async move {
+            checked?;
+            Ok(Vec::new())
+        }
+    }
+
+    /// (WP-D0-13 task 6, basic CP-017; §3.18 whole-segment reclaim) Unlinks `segment`, every one of whose records the
+    /// kernel found dead in metadata. Needs RECLAIM. The store first ends any lane still writing the segment (an
+    /// append in flight finishes first; none starts after), then re-reads the segment and refuses
+    /// `PF_OWNERSHIP_MISMATCH`, unlinking nothing, unless the scan is clean, the on-disk generation is the named one
+    /// and its records are exactly `dead` (INV-PF-21): a record written after the caller's scan, or one the caller did
+    /// not name, keeps the segment.
+    ///
+    /// The default is for stores with no segments: it refuses.
+    fn reclaim_dead_segment(
+        &self,
+        scope: &StoreScope,
+        segment: SegmentRef,
+        dead: &[RecordId],
+    ) -> impl Future<Output = Result<(), PfError>> + Send {
+        let _ = (scope, segment, dead);
+        async move { Err(NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()) }
     }
 }

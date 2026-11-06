@@ -149,6 +149,10 @@ pub struct PublishOutcome {
     pub commit_id: CommitId,
     /// The metadata commit timestamp.
     pub commit_ts: u64,
+    /// The generation this publication replaced as the head's current version (an unversioned overwrite), for CP-017's
+    /// reclamation after the commit (WP-D0-13 task 6). `None` for a new key, and for an outcome settled by the reconcile
+    /// (the attempt's head read is not known there).
+    pub superseded: Option<InternalGenerationId>,
 }
 
 /// Every record one publication writes, with the head revision it expects (R8).
@@ -953,7 +957,14 @@ async fn attempt<T: GuardedTxn>(
     version_key: &ObjectVersionKey,
     manifest: &StagedManifest,
     metering: Metering,
-) -> Result<(PublicationSet, Option<LifecycleDelta>), NvStxError> {
+) -> Result<
+    (
+        PublicationSet,
+        Option<LifecycleDelta>,
+        Option<InternalGenerationId>,
+    ),
+    NvStxError,
+> {
     let bucket = fenced_bucket(
         txn,
         req.ctx.fencing().namespace_epoch,
@@ -983,7 +994,13 @@ async fn attempt<T: GuardedTxn>(
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
-    Ok((set, evidence))
+    // WP-D0-13 task 6: the generation this commit takes the head from, read above (no extra read), for CP-017
+    let superseded = current
+        .as_ref()
+        .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
+        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+        .filter(|g| *g != req.put.generation);
+    Ok((set, evidence, superseded))
 }
 
 /// SEAM-25 §3.8: the metering capture point of this publication transaction. Disabled (the default), it reads and
@@ -1176,7 +1193,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     loop {
         let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
-            Ok((set, evidence)) => match txn.commit(Some(set.marker.clone())).await {
+            Ok((set, evidence, superseded)) => match txn.commit(Some(set.marker.clone())).await {
                 // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
                 Ok(CommitOutcome::Committed { commit_ts }) => {
                     let outcome = PublishOutcome {
@@ -1184,6 +1201,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
                         version_seq: set.version.version_seq,
                         commit_id: req.commit_id,
                         commit_ts,
+                        superseded,
                     };
                     return Ok((outcome, evidence));
                 }

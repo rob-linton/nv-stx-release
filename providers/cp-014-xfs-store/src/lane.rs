@@ -48,7 +48,7 @@ use nv_stx_format::segment::{
     SegmentHeaderV1, decode_segment_header, encode_segment_header, first_record_offset,
 };
 use rustix::fs::{
-    AtFlags, Mode, OFlags, ResolveFlags, fdatasync, fsync, mkdirat, openat2, unlinkat,
+    AtFlags, Mode, OFlags, ResolveFlags, fdatasync, fstat, fsync, mkdirat, openat2, unlinkat,
 };
 use rustix::io::{Errno, pread, pwritev};
 
@@ -130,7 +130,7 @@ pub fn segment_path(allocation: &[u8; 16], segment: &[u8; 16]) -> String {
     )
 }
 
-fn open_dir(parent: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, NvStxError> {
+pub(crate) fn open_dir(parent: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, NvStxError> {
     // SEAM-04 INV-PF-10: every path resolves beneath the verified root, never through a symlink or another mount
     openat2(
         parent,
@@ -409,6 +409,8 @@ pub struct Lane {
     sync: Arc<LaneSync>,
     next_sequence: u64,
     poisoned: bool,
+    /// (WP-D0-13 task 6) Ended by a dead-segment reclaim: every later append refuses before any I/O.
+    closed: bool,
     one_prefix: Vec<u8>,
     prefixes: Vec<u8>,
     crcs: Vec<u32>,
@@ -464,6 +466,7 @@ impl Lane {
             sync: Arc::new(LaneSync::new(sync_fd, first, pool)),
             next_sequence: 1,
             poisoned: false,
+            closed: false,
             one_prefix: Vec::with_capacity(MAX_PREFIX_LEN),
             prefixes: Vec::new(),
             crcs: Vec::new(),
@@ -484,6 +487,13 @@ impl Lane {
     /// The lane's group commit, for a writer that waits for its sync after releasing the lane ([`Lane::write`]).
     pub fn sync(&self) -> Arc<LaneSync> {
         Arc::clone(&self.sync)
+    }
+
+    /// (WP-D0-13 task 6) Ends the lane: every later [`Lane::write`] (and so [`Lane::append`]) refuses `PF_NO_CAPACITY`
+    /// before any I/O. Called with the lane's lock held, so a write in flight has put its bytes in the segment before
+    /// it (its group-commit sync may still be pending, and a rescan sees its record), and none starts after.
+    pub fn close(&mut self) {
+        self.closed = true;
     }
 
     /// Writes `batch` and makes it durable with an `fdatasync` covering it, then appends one receipt per record to
@@ -530,6 +540,11 @@ impl Lane {
         // SEAM-04 INV-PF-12: a lane whose write or sync failed is sealed, never resumed
         if self.poisoned || self.sync.failed() {
             return Err(NvStxError::builder(pf::PF_FLUSH_FAILED).build());
+        }
+        // WP-D0-13 task 6: a lane ended for a dead-segment reclaim takes no record; the refusal is the full-segment
+        // one, before any I/O, so the writer opens a fresh segment and retries (never a failed PUT)
+        if self.closed {
+            return Err(NvStxError::builder(pf::PF_NO_CAPACITY).build());
         }
         if batch.is_empty() {
             return Ok(0);
@@ -734,6 +749,103 @@ pub fn reclaim_segment(
     unlinkat(&dir, name.as_str(), AtFlags::empty()).map_err(|e| err(pf::PF_IO, e))?;
     fsync(&dir).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
     Ok(())
+}
+
+/// (WP-D0-13 task 6) One record a segment scan found: its identity from the decoded prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScannedSpan {
+    pub record_id: [u8; 16],
+    pub staging_lease_id: [u8; 16],
+}
+
+/// (WP-D0-13 task 6) What [`scan_segment`] read of one segment.
+#[derive(Clone, Debug)]
+pub struct SegmentScan {
+    pub header: SegmentHeaderV1,
+    /// Every record from the first record offset up to where the scan stopped, in file order.
+    pub records: Vec<ScannedSpan>,
+    /// The scan reached the end of the file on a record boundary. `false`: a record did not decode, named another
+    /// owner or generation, or ran past the end of the file; the records after it are unknown.
+    pub clean: bool,
+}
+
+/// (WP-D0-13 task 6) Reads every record prefix of segment `segment_id` of `allocation`, from the first record offset
+/// to the end of the file (a segment is never preallocated, so its length is the end of its written records), and no
+/// payload byte. The caller reclaims a segment only from a `clean` scan, so a segment it could not read whole is never
+/// reclaimed (INV-PF-21's exact naming covers every record in it).
+///
+/// # Errors
+/// `PF_OWNERSHIP_MISMATCH` for a missing or symlinked segment, or a header naming another segment or allocation; the
+/// header codec's errors; `PF_IO`.
+pub fn scan_segment(
+    pool_root: BorrowedFd<'_>,
+    allocation: &[u8; 16],
+    segment_id: &[u8; 16],
+    reg: &dyn ReprRegistry,
+) -> Result<SegmentScan, NvStxError> {
+    let seg = openat2(
+        pool_root,
+        segment_path(allocation, segment_id).as_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        resolve(),
+    )
+    .map_err(open_err)?;
+    let mut image = vec![0u8; SEGMENT_HEADER_LEN];
+    read_exact_at(seg.as_fd(), &mut image, 0)?;
+    let header = decode_segment_header(&image, DecodeOptions::default())?;
+    // SEAM-04 INV-PF-09: the file is the segment its path names, of the allocation the caller was granted
+    if header.segment_id != *segment_id || header.allocation_id != *allocation {
+        return Err(mismatch(
+            "segment header names another segment or allocation",
+        ));
+    }
+    let len = u64::try_from(fstat(&seg).map_err(|e| err(pf::PF_IO, e))?.st_size)
+        .map_err(|_| overflow())?;
+    let max_prefix = u64::try_from(MAX_PREFIX_LEN).map_err(|_| overflow())?;
+    let mut off = first_record_offset(header.record_alignment);
+    let mut records = Vec::new();
+    let mut buf = Vec::new();
+    let mut scratch: Option<DecodedPrefix> = None;
+    let mut clean = true;
+    while off < len {
+        let n = usize::try_from(len.saturating_sub(off).min(max_prefix)).map_err(|_| overflow())?;
+        buf.clear();
+        buf.resize(n, 0);
+        read_exact_at(seg.as_fd(), &mut buf, off)?;
+        let Ok(d) = decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch)
+        else {
+            clean = false;
+            break;
+        };
+        let h = &d.header;
+        if h.tenant != header.tenant_id
+            || h.namespace != header.namespace_id
+            || h.security_domain != header.security_domain_id
+            || h.allocation_id != header.allocation_id
+            || h.segment_generation != header.segment_generation
+        {
+            clean = false;
+            break;
+        }
+        let span = u64::try_from(d.prefix_len)
+            .ok()
+            .and_then(|p| span_len(p, h.stored_length, header.record_alignment).ok());
+        let Some(end) = span.and_then(|s| off.checked_add(s)).filter(|e| *e <= len) else {
+            clean = false;
+            break;
+        };
+        records.push(ScannedSpan {
+            record_id: h.record_id,
+            staging_lease_id: h.staging_lease_id,
+        });
+        off = end;
+    }
+    Ok(SegmentScan {
+        header,
+        records,
+        clean,
+    })
 }
 
 /// An open segment, verified against its expected owner (§3.17 step 2).
@@ -1082,6 +1194,48 @@ mod tests {
         lane.append(&mut ok, &Raw, &mut out).unwrap();
         assert_eq!(out.len(), 1);
         let synced = lane.synced_len();
+        // WP-D0-13 task 6: a closed lane (a dead-segment reclaim ended it) refuses the next append as a full segment,
+        // before any I/O, so the writer rolls to a fresh one; the scan sees exactly the records written before
+        {
+            let mut other = Lane::create(
+                root.as_fd(),
+                SegmentHeaderV1 {
+                    segment_id: id(0x6F),
+                    ..lane.header().clone()
+                },
+            )
+            .unwrap();
+            let mut first = [RecordWrite {
+                header: RecordHeaderV1 {
+                    record_id: id(0x7B),
+                    ..header.clone()
+                },
+                payload: &payload,
+            }];
+            other.append(&mut first, &Raw, &mut out).unwrap();
+            let before = other.synced_len();
+            other.close();
+            let mut late = [RecordWrite {
+                header: RecordHeaderV1 {
+                    record_id: id(0x7C),
+                    ..header.clone()
+                },
+                payload: &payload,
+            }];
+            let e = other.append(&mut late, &Raw, &mut out).unwrap_err();
+            assert_eq!(e.code(), pf::PF_NO_CAPACITY);
+            assert!(out.is_empty());
+            assert_eq!(other.synced_len(), before);
+            let scan = scan_segment(root.as_fd(), &alloc, &id(0x6F), &Raw).unwrap();
+            assert!(scan.clean);
+            assert_eq!(
+                scan.records,
+                vec![ScannedSpan {
+                    record_id: id(0x7B),
+                    staging_lease_id: id(0x79)
+                }]
+            );
+        }
         // DENY: swap in a read-only descriptor of the same segment; the pwritev fails (EBADF)
         let ro = openat2(
             root.as_fd(),

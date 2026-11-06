@@ -405,6 +405,24 @@ fn ct_pf_52_a_verified_pool_opens_locks_and_reads_back() {
     };
     let got = block_on(pool.read_record(&scope(StoreOps::READ), req, &mut buf)).unwrap();
     assert_eq!(got.payload, &payload[..]);
+    // WP-D0-13 task 6: the open pool reaches the store's scan and reclaim, not the trait's empty defaults (the bed's
+    // sweep scanned 0 segments while OpenPool did not forward them)
+    let scanned = block_on(pool.scan_segments(&scope(StoreOps::READ))).unwrap();
+    assert_eq!(scanned.len(), 1, "the written segment is scanned");
+    assert_eq!(scanned[0].records.len(), 1);
+    assert_eq!(scanned[0].records[0].record_id, receipt.record_id);
+    block_on(pool.reclaim_dead_segment(
+        &scope(StoreOps::RECLAIM),
+        scanned[0].segment,
+        &[receipt.record_id],
+    ))
+    .unwrap();
+    assert!(
+        block_on(pool.scan_segments(&scope(StoreOps::READ)))
+            .unwrap()
+            .is_empty(),
+        "the dead segment is gone"
+    );
 }
 
 #[test]

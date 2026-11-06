@@ -31,20 +31,20 @@ use std::sync::{Arc, Mutex};
 
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, PfError, ReadRequest, Representation, SegmentRef, StoreOps,
-    StoreScope, StoredRange, WriteBatch,
+    EncodedRecord, EncodedStore, PfError, ReadRequest, Representation, ScannedRecord,
+    ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
 use nv_stx_format::record::{RecordHeaderV1, ReprField, ReprRegistry, TLV_PROFILE_CONTEXT, Tlv};
 use nv_stx_format::segment::{LaneClass, SegmentHeaderV1};
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::{NodeId, StagingLeaseId};
+use nv_stx_types::id::{NodeId, RecordId, StagingLeaseId};
 use nv_stx_types::repr;
 
 use crate::lane::{
-    Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader,
-    read_allocation_descriptor, reclaim_segment,
+    Lane, LaneReceipt, ReadScratch, RecordWrite, SegmentOwner, SegmentReader, allocation_dir,
+    open_dir, read_allocation_descriptor, reclaim_segment, scan_segment,
 };
 
 /// Fresh segment IDs from the kernel's OS CSPRNG (INV-PF-34). Never content-derived.
@@ -244,22 +244,33 @@ impl XfsStore {
     /// Removes `lane` from `key`'s place if it is still there (a failed sync's writers each call this; the first
     /// removes it, and a lane another writer opened since is kept).
     fn drop_lane(&self, key: &LaneKey, lane: &Arc<Mutex<Lane>>) -> Result<(), PfError> {
-        let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
-        if map.get(key).is_some_and(|l| Arc::ptr_eq(l, lane)) {
-            map.remove(key);
-        }
-        Ok(())
+        self.replace_lane(key, lane, || Ok(None))
     }
 
-    fn replace_lane(&self, key: &LaneKey, lane: Option<Lane>) -> Result<(), PfError> {
+    /// Replaces `refused` at `key` with `lane()` (or removes it for `None`) if it is still there.
+    fn replace_lane(
+        &self,
+        key: &LaneKey,
+        refused: &Arc<Mutex<Lane>>,
+        lane: impl FnOnce() -> Result<Option<Lane>, PfError>,
+    ) -> Result<(), PfError> {
         let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
-        match lane {
-            Some(l) => {
-                map.insert(key.clone(), Arc::new(Mutex::new(l)));
-            }
-            None => {
-                map.remove(key);
-            }
+        // only the lane that refused is replaced: another writer that already replaced it leaves the new lane in place
+        // (this writer retries on it), so concurrent writers on a full segment open one successor, never a chain
+        if !map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, refused)) {
+            return Ok(());
+        }
+        let evicted = match lane()? {
+            Some(l) => map.insert(key.clone(), Arc::new(Mutex::new(l))),
+            None => map.remove(key),
+        };
+        // WP-D0-13 task 6 (SEAM-04 INV-PF-14): a lane leaving the map is closed under it (map -> lane, the order
+        // `reclaim_dead_blocking` takes; the caller has dropped its lane lock), so a writer still holding its Arc cannot
+        // append to a segment the reclaim no longer sees as current and may unlink; it rolls to the map's lane instead
+        if let Some(old) = evicted
+            && let Ok(mut old) = old.lock()
+        {
+            old.close();
         }
         Ok(())
     }
@@ -358,14 +369,14 @@ impl XfsStore {
                     Err(e) if e.code() == pf::PF_NO_CAPACITY && attempt == 0 => {
                         attempt = 1;
                         drop(l);
-                        self.replace_lane(key, Some(make()?))?;
+                        self.replace_lane(key, &lane, || make().map(Some))?;
                     }
                     Err(e) => {
                         // SEAM-04 INV-PF-12: a lane that failed I/O is poisoned; drop it so the next call opens a
                         // fresh segment and never appends after the failure
                         if e.code() == pf::PF_IO || e.code() == pf::PF_FLUSH_FAILED {
                             drop(l);
-                            self.replace_lane(key, None)?;
+                            self.replace_lane(key, &lane, || Ok(None))?;
                         }
                         return Err(e);
                     }
@@ -622,7 +633,196 @@ impl XfsStore {
     }
 }
 
+/// An opaque hex ID of exactly `2 * N` lowercase hex digits (the §3.4 path form); any other name is `None`.
+fn parse_hex<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
+    if s.len() != N.checked_mul(2)? {
+        return None;
+    }
+    let digit = |c: &u8| {
+        if c.is_ascii_uppercase() {
+            return None;
+        }
+        char::from(*c)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut digits = s.iter().map(digit);
+    let mut out = [0u8; N];
+    for o in &mut out {
+        let (hi, lo) = (digits.next()??, digits.next()??);
+        *o = hi.checked_mul(16)? | lo;
+    }
+    Some(out)
+}
+
+/// The entry names of a directory, without `.` and `..`.
+fn dir_names(fd: &OwnedFd) -> Result<Vec<Vec<u8>>, PfError> {
+    let io = |_| NvStxError::builder(pf::PF_IO).build();
+    let mut dir = rustix::fs::Dir::read_from(fd).map_err(io)?;
+    let mut out = Vec::new();
+    while let Some(e) = dir.read() {
+        let name = e.map_err(io)?.file_name().to_bytes().to_vec();
+        if name != b"." && name != b".." {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+impl XfsStore {
+    /// (WP-D0-13 task 6) [`EncodedStore::scan_segments`], synchronously.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ or an allocation that does not match its `ALLOC.desc`; `PF_IO`.
+    /// A segment that cannot be opened or decoded is skipped (it is never reclaimed) and logged.
+    pub fn scan_blocking(&self, scope: &StoreScope) -> Result<Vec<ScannedSegment>, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        // an allocation that never wrote a segment has no `s/` (refused as absent: nothing to scan)
+        let Ok(s) = open_dir(self.root.as_fd(), &format!("{}/s", allocation_dir(&alloc))) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for ss in dir_names(&s)? {
+            let Some([b]) = parse_hex::<1>(&ss) else {
+                continue;
+            };
+            let sub = open_dir(s.as_fd(), &format!("{b:02x}"))?;
+            for name in dir_names(&sub)? {
+                let Some(id) = name.strip_suffix(b".seg").and_then(parse_hex::<16>) else {
+                    continue;
+                };
+                if id[0] != b {
+                    continue;
+                }
+                // a segment that cannot be read is not reported, so it is never reclaimed
+                let Ok(scan) = scan_segment(self.root.as_fd(), &alloc, &id, self.reg.as_ref())
+                else {
+                    continue;
+                };
+                // SEAM-04 INV-PF-09: a segment of another tenant or namespace is never reported to this scope
+                if scan.header.tenant_id != *scope.tenant.as_bytes()
+                    || scan.header.namespace_id != *scope.namespace.as_bytes()
+                {
+                    continue;
+                }
+                let records: Vec<ScannedRecord> = scan
+                    .records
+                    .iter()
+                    .map_while(|r| {
+                        Some(ScannedRecord {
+                            record_id: RecordId::from_bytes(r.record_id).ok()?,
+                            staging_lease: StagingLeaseId::from_bytes(r.staging_lease_id).ok()?,
+                        })
+                    })
+                    .collect();
+                out.push(ScannedSegment {
+                    segment: SegmentRef {
+                        segment_id: id,
+                        segment_generation: scan.header.segment_generation,
+                    },
+                    clean: scan.clean && records.len() == scan.records.len(),
+                    records,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// (WP-D0-13 task 6) [`EncodedStore::reclaim_dead_segment`], synchronously.
+    ///
+    /// The lane race: every lane writing `segment` is ended while the lane map's lock is held (no writer reaches it
+    /// again) and under that lane's own lock (an append holds it from its first write to its `fdatasync`, so one in
+    /// flight has finished, and a writer holding the lane from before waits, then refuses `PF_NO_CAPACITY` before any
+    /// I/O and retries on a fresh segment). Only then is the segment re-read, so the re-read sees every record it will
+    /// ever hold.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH`, unlinking nothing, for a scope without RECLAIM, an allocation that does not match its
+    /// `ALLOC.desc`, an unclean re-read, another on-disk generation or another tenant or namespace, or records other
+    /// than exactly `dead`; then [`reclaim_segment`]'s errors.
+    pub fn reclaim_dead_blocking(
+        &self,
+        scope: &StoreScope,
+        segment: SegmentRef,
+        dead: &[RecordId],
+    ) -> Result<(), PfError> {
+        // SEAM-04 INV-PF-21: a destructive call needs the kernel's RECLAIM scope
+        scope.ops.check(StoreOps::RECLAIM)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        {
+            let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+            let mut ended = Vec::new();
+            for (k, l) in map.iter() {
+                if k.allocation != alloc {
+                    continue;
+                }
+                let mut lane = l.lock().map_err(|_| poisoned_lock())?;
+                if lane.header().segment_id == segment.segment_id {
+                    lane.close();
+                    ended.push(k.clone());
+                }
+            }
+            for k in ended {
+                map.remove(&k);
+            }
+        }
+        {
+            let mut streams = self.streams.lock().map_err(|_| poisoned_lock())?;
+            for v in streams.values_mut() {
+                v.retain(|x| !(x.allocation == alloc && x.segment_id == segment.segment_id));
+            }
+            streams.retain(|_, v| !v.is_empty());
+        }
+        let scan = scan_segment(
+            self.root.as_fd(),
+            &alloc,
+            &segment.segment_id,
+            self.reg.as_ref(),
+        )?;
+        let mut want: Vec<[u8; 16]> = dead.iter().map(|r| *r.as_bytes()).collect();
+        want.sort_unstable();
+        want.dedup();
+        let mut have: Vec<[u8; 16]> = scan.records.iter().map(|r| r.record_id).collect();
+        have.sort_unstable();
+        // SEAM-04 INV-PF-21: the segment is unlinked only as the kernel named it: this generation, read whole, and
+        // holding exactly the records found dead; a record written after the caller's scan keeps it
+        if !scan.clean
+            || scan.header.segment_generation != segment.segment_generation
+            || scan.header.tenant_id != *scope.tenant.as_bytes()
+            || scan.header.namespace_id != *scope.namespace.as_bytes()
+            || have.is_empty()
+            || have != want
+        {
+            return Err(mismatch());
+        }
+        let owner = self.owner(scope, scan.header.security_domain_id);
+        reclaim_segment(
+            self.root.as_fd(),
+            &segment.segment_id,
+            &owner,
+            segment.segment_generation,
+        )
+    }
+}
+
 impl EncodedStore for XfsStore {
+    async fn scan_segments(&self, scope: &StoreScope) -> Result<Vec<ScannedSegment>, PfError> {
+        self.scan_blocking(scope)
+    }
+
+    async fn reclaim_dead_segment(
+        &self,
+        scope: &StoreScope,
+        segment: SegmentRef,
+        dead: &[RecordId],
+    ) -> Result<(), PfError> {
+        self.reclaim_dead_blocking(scope, segment, dead)
+    }
+
     async fn release_stream(
         &self,
         scope: &StoreScope,

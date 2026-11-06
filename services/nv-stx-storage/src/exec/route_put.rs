@@ -36,6 +36,7 @@ use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::reclaim::Superseded;
 use nv_stx_object_io::pipeline::reconcile::{self, CommitTarget, Resolution};
 use nv_stx_rpc::exec::server::Timeouts;
 use nv_stx_rpc::proto;
@@ -49,6 +50,7 @@ use nv_stx_types::id::{CommitId, IdEntropy};
 use super::bed_authority::ExecReads;
 use super::entropy::OsEntropy;
 use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
 
 /// The window grants outstanding at any time: the lb posts only on a sequence number it holds.
@@ -124,12 +126,30 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 }
 
 /// [`Publish`] over a `MetadataAuthority`: SEAM-05 W6-W7 through object-io's `publish`, the rows the GET engine and
-/// the lb's `ResolveRead` read.
-pub(crate) struct MdPublisher<'a, Md>(pub(crate) &'a Md);
+/// the lb's `ResolveRead` read. With a [`Reclaimer`] and the request's capability, a committed unversioned overwrite
+/// hands the version it took out of the head to CP-017 after the commit (WP-D0-13 task 6; no read is added to the
+/// commit transaction, and a crash before the handoff leaves that version's records `Protected`, the named residual).
+pub(crate) struct MdPublisher<'a, Md>(
+    pub(crate) &'a Md,
+    pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
+);
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
-        publication::publish(self.0, req).await
+        let out = publication::publish(self.0, req).await?;
+        if let (Some((reclaimer, cap)), Some(generation)) = (self.1, out.superseded) {
+            reclaimer.superseded(
+                req.ctx,
+                cap,
+                Superseded {
+                    bucket: req.put.bucket,
+                    key: req.put.key.clone(),
+                    generation,
+                    root: None,
+                },
+            );
+        }
+        Ok(out)
     }
 
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {

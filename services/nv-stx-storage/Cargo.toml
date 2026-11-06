@@ -38,7 +38,7 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
 # an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
 # (tests/bed_log.rs).
-bed-config-source = ["bed-file-identity", "provider-cp-014", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber"]
+bed-config-source = ["bed-file-identity", "provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

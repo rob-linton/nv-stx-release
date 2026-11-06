@@ -364,6 +364,24 @@ impl EncodedStore for OpenPool {
     ) -> Result<(), PfError> {
         self.store.release_stream(scope, stream, reclaim).await
     }
+
+    // WP-D0-13 task 6: forwarded like the others; the trait's defaults (an empty scan, a refused reclaim) would make
+    // the open pool reclaim nothing (found on the bed: every sweep scanned 0 segments)
+    async fn scan_segments(
+        &self,
+        scope: &StoreScope,
+    ) -> Result<Vec<nv_stx_encoded_store::store::ScannedSegment>, PfError> {
+        self.store.scan_segments(scope).await
+    }
+
+    async fn reclaim_dead_segment(
+        &self,
+        scope: &StoreScope,
+        segment: nv_stx_encoded_store::store::SegmentRef,
+        dead: &[nv_stx_types::id::RecordId],
+    ) -> Result<(), PfError> {
+        self.store.reclaim_dead_segment(scope, segment, dead).await
+    }
 }
 
 /// Why a configured pool row is not opened (§8a). `as_str` is the name in the refusal log line.
