@@ -33,7 +33,7 @@ use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
-use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck};
+use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
     create_upload,
@@ -221,6 +221,9 @@ pub(crate) struct ExecHost {
     sealer: Arc<AuditSealer>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
     spans: super::spans::ExecSpans,
+    /// PILOT (owner nv-stx's ruling (b)): the namespaces whose whole-object GET skips the `payload_sha256` check
+    /// (`namespace_profiles.get_whole_digest_off`); empty checks it in every namespace.
+    whole_digest_off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
 }
 
 impl ExecHost {
@@ -273,6 +276,32 @@ impl ExecHost {
             failpoints: Failpoints::from_env(),
             sealer,
             spans: super::spans::ExecSpans::default(),
+            whole_digest_off: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// The per-namespace whole-object GET digest switch: `off` lists the namespaces that skip the check.
+    pub(crate) fn with_whole_digest_off(
+        mut self,
+        off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    ) -> Self {
+        if !off.is_empty() {
+            tracing::warn!(
+                namespaces = off.len(),
+                "exec: the whole-object GET digest is OFF for some namespaces (PILOT profile switch); \
+                 record CRCs still verify every byte"
+            );
+        }
+        self.whole_digest_off = off;
+        self
+    }
+
+    /// The namespace's whole-object digest rule: ON unless its profile turned it off.
+    fn whole_digest(&self, namespace: &nv_stx_types::id::NamespaceId) -> WholeDigest {
+        if self.whole_digest_off.contains(namespace) {
+            WholeDigest::Skip
+        } else {
+            WholeDigest::Verify
         }
     }
 }
@@ -598,10 +627,13 @@ impl SessionExec {
         };
         let rt = self.host.rt.clone();
         let t = super::spans::Timer::start();
-        let got = rt.block_on(
-            data.engine
-                .get(Arc::clone(&a.ctx), &req, store_scope, a.execution),
-        );
+        let got = rt.block_on(data.engine.get_with(
+            Arc::clone(&a.ctx),
+            &req,
+            store_scope,
+            a.execution,
+            self.host.whole_digest(&scope.namespace),
+        ));
         t.end("cp019.resolve", got.is_ok());
         let mut get = match got {
             Ok(g) => g,
@@ -669,7 +701,7 @@ impl SessionExec {
         }))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
-        tracing::info!(bytes = sent, windows = seq, "exec: GET served (pilot)");
+        tracing::info!(bytes = sent, windows = seq, payload_check = ?get.payload_check(), "exec: GET served (pilot)");
         ok_with(proto::response_envelope::Body::Completed(read_done(
             sent,
             get.payload_check() == PayloadCheck::DigestVerified,

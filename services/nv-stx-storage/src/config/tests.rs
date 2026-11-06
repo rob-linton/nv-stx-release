@@ -669,6 +669,39 @@ fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
     );
 }
 
+/// PILOT per-namespace GET digest switch, outside a bed build: `[namespace_profiles]` is an unknown key (exit 78), so a
+/// product config can never turn the digest off.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn pilot_namespace_profiles_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-ns-profiles");
+    v["namespace_profiles"] = json!({"get_whole_digest_off": []});
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// PILOT per-namespace GET digest switch (owner nv-stx's ruling (b)): a `bed-config-source` build takes
+/// `namespace_profiles.get_whole_digest_off`, a list of canonical namespace IDs; absent means ON for every namespace.
+/// DENY: a namespace ID that is not in its canonical text is refused (exit 78), never ignored.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn pilot_the_bed_build_takes_the_per_namespace_get_digest_switch() {
+    let ns = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).expect("a namespace ID");
+    let mut v = values("ns-profiles");
+    v["namespace_profiles"] = json!({"get_whole_digest_off": [ns.to_text()]});
+    let off = parse_t(&file(v, ROLE)).expect("valid").get_whole_digest_off;
+    assert_eq!(off.into_iter().collect::<Vec<_>>(), vec![ns]);
+    assert!(
+        parse_t(&file(values("ns-profiles-absent"), ROLE))
+            .expect("valid")
+            .get_whole_digest_off
+            .is_empty(),
+        "absent: ON in every namespace"
+    );
+    let mut v = values("ns-profiles-bad");
+    v["namespace_profiles"] = json!({"get_whole_digest_off": ["not-a-namespace"]});
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+}
+
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
 /// absolute path, and its absence builds no META host (`None`). DENY: a relative path and a `..` component.
 #[cfg(feature = "bed-config-source")]
