@@ -39,7 +39,7 @@ use nv_stx_rpc::machine::{GoAwayReason, LocalError, Phase};
 use nv_stx_rpc::status::RpcStatus;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::{Conn, Held, Live, Rx, SessionError, TICK};
 
@@ -86,11 +86,77 @@ impl OpenError {
 /// One stream frame from storage.
 pub(crate) enum Inbound {
     /// A `RESPONSE` (`end`: it carried END_STREAM).
-    Response { body: Zeroizing<Vec<u8>>, end: bool },
+    Response { body: Body, end: bool },
     /// An `EVENT`; its credit is returned as it is handed over.
-    Event { body: Zeroizing<Vec<u8>>, end: bool },
+    Event { body: Body, end: bool },
     /// A `CANCEL`.
-    Cancel { body: Zeroizing<Vec<u8>>, end: bool },
+    Cancel { body: Body, end: bool },
+}
+
+/// One received stream frame's body: the packet the session's reader received, moved here whole (never copied).
+///
+/// SEAM-08 INV-RPC-19: a frame may carry a secret (a RESPONSE a CredentialAnswer's signing key, an `Accepted` the
+/// payload-channel token), so the frame is wiped once, when it is dropped, unless its consumer decoded it as a
+/// `WindowPosted` ([`Body::payload`]): the object bytes the lb relays to its client, which no rule makes secret. The
+/// split is by frame type and event kind, never by size (the rule storage's send side follows too, agreed with lane
+/// nv-stx6, 7 November 2026).
+pub(crate) struct Body {
+    frame: Vec<u8>,
+    start: usize,
+    payload: bool,
+}
+
+impl Body {
+    /// The body of `frame` from `start` (the frame header's length).
+    pub(crate) fn of_frame(frame: Vec<u8>, start: usize) -> Body {
+        Body {
+            frame,
+            start,
+            payload: false,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.frame.get(self.start..).unwrap_or_default()
+    }
+
+    /// Its consumer decoded it as a `WindowPosted`: object payload, dropped without the wipe.
+    pub(crate) fn payload(&mut self) {
+        self.payload = true;
+    }
+
+    /// The bytes as the drop leaves them, for a test: wiped unless marked payload.
+    #[cfg(test)]
+    pub(crate) fn retire(mut self) -> Vec<u8> {
+        let mut frame = std::mem::take(&mut self.frame);
+        if !self.payload {
+            // as `Drop`, over the length only so a test can read the wiped bytes
+            frame.iter_mut().for_each(|b| *b = 0);
+        }
+        frame
+    }
+}
+
+impl From<Vec<u8>> for Body {
+    /// A bare body (no frame header), as a test double hands it over.
+    fn from(body: Vec<u8>) -> Body {
+        Body::of_frame(body, 0)
+    }
+}
+
+impl core::ops::Deref for Body {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        if !self.payload {
+            self.frame.zeroize();
+        }
+    }
 }
 
 impl core::fmt::Debug for Inbound {
@@ -721,14 +787,15 @@ async fn frame(conn: &mut Conn, routes: &mut Routes, got: Rx) -> Result<(), Sess
     if fed.is_ok() {
         route(conn, routes, h, n);
     }
+    // a frame no stream took (a control frame, a refused one); a routed frame moved to its Body, which wipes it
     conn.wipe(n);
     fed
 }
 
-fn route(conn: &Conn, routes: &mut Routes, h: FrameHeader, n: usize) {
+fn route(conn: &mut Conn, routes: &mut Routes, h: FrameHeader, n: usize) {
     let id = h.stream_id();
     let end = h.flags() & END_STREAM != 0;
-    let make: fn(Zeroizing<Vec<u8>>, bool) -> Inbound = match h.frame_type() {
+    let make: fn(Body, bool) -> Inbound = match h.frame_type() {
         FrameType::Response => |body, end| Inbound::Response { body, end },
         FrameType::Event => |body, end| Inbound::Event { body, end },
         FrameType::Cancel => |body, end| Inbound::Cancel { body, end },
@@ -738,7 +805,10 @@ fn route(conn: &Conn, routes: &mut Routes, h: FrameHeader, n: usize) {
     let Some(tx) = routes.get(&id) else {
         return;
     };
-    let body = Zeroizing::new(conn.buf.get(HEADER_LEN..n).unwrap_or_default().to_vec());
+    // the frame moves to its stream as it is (no copy); the session's buffer is left empty
+    let mut frame = std::mem::take(&mut *conn.buf);
+    frame.truncate(n);
+    let body = Body::of_frame(frame, HEADER_LEN);
     match tx.try_send(Item::Frame(make(body, end))) {
         Ok(()) if end => {
             routes.remove(&id);
