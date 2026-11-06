@@ -12,15 +12,18 @@
 //!   `DEP_UPLOAD_UNBOUND`). A verified tree is renamed into `staged/<artifact-digest>/`: inert, nothing installed.
 //!   Anything else leaves nothing staged. The client polls `GET` for `verified` or `failed`.
 //! - **Durable resume (S1.7 PR-2a).** Every durable change of a session is one host-journal `0x0031 UploadProgress`
-//!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), a chunk that grows the received
-//!   ranges (after the chunk's bytes are `fdatasync`ed), complete (`completing`) and each terminal state. A failed
-//!   append answers the persistence error and the in-memory session does not change. At start the store folds the
+//!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), chunk progress once per
+//!   [`PROGRESS_STRIDE`] newly covered bytes (after the chunk's bytes are `fdatasync`ed), complete (`completing`, the
+//!   full ranges) and each terminal state. A failed append answers the persistence error and the in-memory session
+//!   does not change. A reserve needs [`JOURNAL_FLOOR`] left in the journal's state share. Compaction folds the
+//!   records under [`UploadProgressFold`]: a settled upload's frames all go. At start the store folds the
 //!   records ([`fold_progress`]): the last record of an upload wins, and only an `open` or `completing` session that has not
 //!   expired and whose artifact file still holds every received byte comes back, as `open`. Everything else, and every
 //!   upload with a record that does not decode, is dropped with its directory.
 //!
-//! Residuals (in the PR body): the `0x8030` staged record is PR-2b; `0x0031` frames are kept whole by compaction (no
-//! fold owner); no `0x0040` operation for the 202; the verification clock is the start-up
+//! Residuals (in the PR body): the `0x8030` staged record is PR-2b; `Store::compact` has no service caller yet (owed
+//! to WP-D0-05 S4c-2d), so the fold owner takes effect when it lands; no `0x0040` operation for the 202; the
+//! verification clock is the start-up
 //! system clock plus the monotonic clock, not SEAM-06 trusted time; development-mode (unsigned) uploads are refused
 //! like production; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
 //! logged with `tracing`, not audited.
@@ -54,6 +57,7 @@ use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
 use crate::bootstrap_store::Journal;
+use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistPhase;
 
 use super::listener::OsEntropy;
@@ -81,6 +85,11 @@ const STAGING_BUDGET: u64 = MAX_TOTAL_SIZE;
 const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
 /// The artifact's file inside its upload directory.
 const ARTIFACT_FILE: &str = "artifact";
+/// Chunk progress is journalled at most once per this many newly covered bytes (XO ruling on PR-2a HIGH-1); reserve,
+/// complete, abort and the terminal states are always journalled.
+const PROGRESS_STRIDE: u64 = 64 * 1024 * 1024;
+/// A reserve is refused while the journal's state share has less than this left (XO ruling on PR-2a HIGH-1).
+const JOURNAL_FLOOR: u64 = 256 * 1024;
 
 /// The node's packages store (SEAM-19 §3.9): [`PRODUCTION_PACKAGES_DIR`] and [`PRODUCTION_TRUST_POLICY`], or on a bed
 /// (`bed_state`, the test-only state root) `<state>/packages` and `<state>/trust/policy.json`. The sessions are
@@ -124,6 +133,8 @@ pub(crate) struct PackageHost {
     wall_origin_ms: u64,
     /// The node's host journal, shared with the claim store; locked after `inner`, never before.
     journal: Arc<Mutex<dyn Journal>>,
+    /// [`PROGRESS_STRIDE`] (a test lowers it).
+    progress_stride: u64,
     inner: Mutex<Inner>,
 }
 
@@ -151,6 +162,8 @@ struct Upload {
     reservation: UploadReservation,
     state: UploadState,
     received: Vec<ByteRange>,
+    /// The bytes `received` covered when its last record was journalled.
+    journalled: u64,
     in_flight: Vec<ByteRange>,
     /// On the monotonic clock.
     expires_ms: u64,
@@ -219,6 +232,7 @@ impl PackageHost {
             origin: Instant::now(),
             wall_origin_ms,
             journal,
+            progress_stride: PROGRESS_STRIDE,
             inner: Mutex::new(Inner::default()),
         };
         let resumed = host.resume();
@@ -347,6 +361,7 @@ impl PackageHost {
                 expires_in_s: None,
             },
             state: UploadState::Open,
+            journalled: covered(&received),
             received,
             in_flight: Vec::new(),
             expires_ms,
@@ -544,6 +559,12 @@ impl PackageHost {
         {
             return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
         }
+        // a new session needs JOURNAL_FLOOR left in the journal's state share, so uploads never crowd out the node's
+        // other writes; a journal that cannot report its share refuses too
+        let share = self.journal.lock().ok().and_then(|j| j.state_share());
+        if share.is_none_or(|(used, budget)| used.saturating_add(JOURNAL_FLOOR) >= budget) {
+            return refuse(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
+        }
         // SEAM-02 INV-DM-24: an unavailable CSPRNG yields no ID
         let Ok(upload_id) =
             PackageUploadId::generate(&mut OsEntropy(aws_lc_rs::rand::SystemRandom::new()))
@@ -583,6 +604,7 @@ impl PackageHost {
             reservation: r,
             state: UploadState::Open,
             received: Vec::new(),
+            journalled: 0,
             in_flight: Vec::new(),
             file: Arc::new(file),
             verification: None,
@@ -744,14 +766,17 @@ impl PackageHost {
             Some(u) if u.state == UploadState::Open => {
                 let mut received = u.received.clone();
                 merge(&mut received, range);
-                // a range is recorded only once its record is durable (the bytes were fdatasynced first, so a
-                // journalled range is never ahead of its bytes); an identical overlap changes nothing and writes none
-                if received != u.received {
+                // progress is journalled once per progress_stride newly covered bytes (the bytes were fdatasynced
+                // first, so a journalled range is never ahead of its bytes); a restart resumes from the last record and
+                // the client re-sends the rest. When due, the range is kept only once its record is durable
+                let now = covered(&received);
+                if now.saturating_sub(u.journalled) >= self.progress_stride {
                     if let Err(code) = self.persist(u, ProgressState::Open, &received) {
                         return refuse(Refusal::problem(code));
                     }
-                    u.received = received;
+                    u.journalled = now;
                 }
+                u.received = received;
                 self.answer(200, id, u)
             }
             // aborted or expired while the bytes were written: nothing is recorded
@@ -962,62 +987,127 @@ impl PackageHost {
     }
 }
 
-/// The `0x0031` fold: per upload, its last record, in the order uploads first appear. An upload is dropped when one
-/// of its records does not decode (the record still names it), when a record changes what the reservation fixed, or
-/// when any record follows a settled one. A record that names no upload at all drops every upload, since none can then
-/// be proven. An undecodable record never stops the agent and never resurrects anything.
-fn fold_progress(frames: &[Frame]) -> Vec<UploadProgressRecord> {
-    let mut order: Vec<PackageUploadId> = Vec::new();
-    // None: dropped for good
-    let mut last: HashMap<[u8; 16], Option<UploadProgressRecord>> = HashMap::new();
+/// The `0x0031` fold: per upload, its last record, in the order of those last records (which compaction keeps). An
+/// upload is dropped when one of its records does not decode (the record still names it), when a record changes what
+/// the reservation fixed, or when any record follows a settled one. A record that names no upload at all drops every
+/// upload, since none can then be proven. An undecodable record never stops the agent and never resurrects anything.
+fn fold_progress<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> Vec<UploadProgressRecord> {
+    fold_records(frames, true)
+}
+
+/// [`fold_progress`]; `warn` logs each record that does not decode (the start-up fold does, the compaction's owner
+/// does not).
+fn fold_records<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+    warn: bool,
+) -> Vec<UploadProgressRecord> {
+    // per upload: the seq and value of its last record, or None once it is dropped for good
+    let mut last: HashMap<[u8; 16], Option<(u64, UploadProgressRecord)>> = HashMap::new();
     for f in frames
-        .iter()
+        .into_iter()
         .filter(|f| f.record_type == progress::RECORD_TYPE)
     {
         match progress::decode(&f.payload, f.payload_version) {
             Ok(rec) => {
                 let key = *rec.upload_id.as_bytes();
                 let next = match last.get(&key) {
-                    None => {
-                        order.push(rec.upload_id);
-                        Some(rec)
-                    }
+                    None => Some((f.seq, rec)),
                     Some(None) => None,
-                    Some(Some(prev)) => {
-                        (prev.state.is_live() && same_reservation(prev, &rec)).then_some(rec)
-                    }
+                    Some(Some((_, prev))) => (prev.state.is_live() && same_reservation(prev, &rec))
+                        .then_some((f.seq, rec)),
                 };
                 last.insert(key, next);
             }
             Err(e) => {
-                let hint = (f.payload_version == progress::PAYLOAD_VERSION)
-                    .then(|| progress::upload_id_hint(&f.payload))
-                    .flatten();
-                let Some(id) = hint else {
-                    tracing::warn!(
-                        f.seq = f.seq,
-                        error = %e,
-                        "package uploads: a 0x0031 record names no upload; no upload is resumed"
-                    );
+                let Some(id) = progress_hint(f) else {
+                    if warn {
+                        tracing::warn!(
+                            f.seq = f.seq,
+                            error = %e,
+                            "package uploads: a 0x0031 record names no upload; no upload is resumed"
+                        );
+                    }
                     return Vec::new();
                 };
-                tracing::warn!(
-                    f.seq = f.seq,
-                    f.upload_id = %id.to_text(),
-                    error = %e,
-                    "package uploads: a 0x0031 record does not decode; its upload is not resumed"
-                );
-                if !last.contains_key(id.as_bytes()) {
-                    order.push(id);
+                if warn {
+                    tracing::warn!(
+                        f.seq = f.seq,
+                        f.upload_id = %id.to_text(),
+                        error = %e,
+                        "package uploads: a 0x0031 record does not decode; its upload is not resumed"
+                    );
                 }
                 last.insert(*id.as_bytes(), None);
             }
         }
     }
-    order
-        .iter()
-        .filter_map(|id| last.remove(id.as_bytes()).flatten())
-        .collect()
+    let mut out: Vec<(u64, UploadProgressRecord)> = last.into_values().flatten().collect();
+    out.sort_by_key(|(seq, _)| *seq);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The upload a `0x0031` record that does not decode still names: key 1 of a `payload_version` 1 map, if any.
+fn progress_hint(f: &Frame) -> Option<PackageUploadId> {
+    (f.payload_version == progress::PAYLOAD_VERSION)
+        .then(|| progress::upload_id_hint(&f.payload))
+        .flatten()
+}
+
+/// The `0x0031` fold owner (XO ruling on S1.7 PR-2a HIGH-1), for every caller of `Store::compact`. Frames are keyed by
+/// the upload they name (a record naming none is kept verbatim). A group is dropped whole when the start-up fold could
+/// never resume it from that group: its last record is settled, or the group alone folds to nothing (an undecodable
+/// record, a changed reservation, a record after a settled one). Otherwise only its last frame is kept. The journal
+/// then holds about one frame per open or completing upload, whatever the node's age.
+// Store::compact has no service caller yet (owed to the journal wiring, WP-D0-05 S4c-2d, with the other owners)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct UploadProgressFold;
+
+impl FoldOwner for UploadProgressFold {
+    fn record_types(&self) -> &'static [u16] {
+        &[progress::RECORD_TYPE]
+    }
+
+    fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError> {
+        let id = match progress::decode(&f.payload, f.payload_version) {
+            Ok(r) => Some(r.upload_id),
+            Err(_) => progress_hint(f),
+        };
+        Ok(id.map(|i| FoldKey(i.as_bytes().to_vec())))
+    }
+
+    fn may_drop(&self, _superseded: &Frame, _kept: &Frame) -> Result<bool, FoldError> {
+        // reached only for a group drops_group keeps: it folds to its last record, so older frames add nothing
+        Ok(true)
+    }
+
+    fn drops_group(&self, group: &[&Frame]) -> Result<bool, FoldError> {
+        Ok(fold_records(group.iter().copied(), false)
+            .first()
+            .is_none_or(|r| !r.state.is_live()))
+    }
+
+    fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
+        let live = |frames: &[&Frame]| {
+            let mut v = fold_records(frames.iter().copied(), false);
+            v.retain(|r| r.state.is_live());
+            v
+        };
+        // Per the XO ruling on PR-2a HIGH-1, the start-up fold gives the same open and completing sessions before
+        // and after the compaction
+        if live(full) != live(folded) {
+            return Err(FoldError::Refused(
+                "the fold would change the resumable upload sessions",
+            ));
+        }
+        for f in full {
+            if self.key(f)?.is_none() && !folded.iter().any(|g| g.seq == f.seq) {
+                return Err(FoldError::Refused(
+                    "a 0x0031 record naming no upload is not kept",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether two records of one upload agree on everything the reservation fixed.
@@ -1082,6 +1172,14 @@ fn write_chunk(
     file.write_all_at(body, offset)
         .map_err(|_| ChunkError::Io)?;
     file.sync_data().map_err(|_| ChunkError::Io)
+}
+
+/// The bytes the disjoint `ranges` cover.
+fn covered(ranges: &[ByteRange]) -> u64 {
+    ranges
+        .iter()
+        .map(|r| r.end.saturating_sub(r.start))
+        .fold(0, u64::saturating_add)
 }
 
 /// The intersection of two ranges, if not empty.

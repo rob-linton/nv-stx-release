@@ -8,8 +8,11 @@
 //! handle, because [`super::store::Store::compact`] runs under the journal lock.
 //!
 //! The per-type table:
-//! - **Folds under an owner rule:** [`FOLD_ELIGIBLE`] (`0x8013`, `0x8023` kind 4, `0x8060`), and nothing else. An
-//!   eligible type with no owner is kept whole.
+//! - **Folds under an owner rule:** [`FOLD_ELIGIBLE`] (`0x8013`, `0x8023` kind 4, `0x8060`, `0x0031`), and nothing
+//!   else. An eligible type with no owner is kept whole.
+//! - **May drop a whole group:** [`WHOLE_GROUP_ELIGIBLE`] (`0x0031` upload progress, whose owner in `mgmt/package.rs`
+//!   drops every frame of a settled upload): the owner's [`FoldOwner::drops_group`] says so for the group, and the
+//!   post-condition re-derives it. Every other type keeps its groups' max-seq frames.
 //! - **Never folds:** the event-type security records (`0x8050` mode transitions, `0x8020` consumed claims, `0x8012`
 //!   recovery policy, `0x80A2` NVP controller tasks), `0x0100` audit (moved to `audit-`, never dropped) and the store's
 //!   own `0x8001`/`0x8002`. An owner claiming one is refused.
@@ -18,7 +21,8 @@
 //!   0.25 §3.19).
 //!
 //! The procedure ([`plan`]): owners are validated against the allowlist; each owner sees only the frames of the types
-//! it claims; frames are grouped by `(record_type, key)`; the max-seq frame of each group is kept and every other
+//! it claims; frames are grouped by `(record_type, key)`; a group of a [`WHOLE_GROUP_ELIGIBLE`] type whose owner's
+//! `drops_group(group)` holds is dropped whole; otherwise the max-seq frame of the group is kept and every other
 //! frame of the group is dropped only if the owner's `may_drop(superseded, kept)` says so; the owner's `check(full,
 //! folded)` must then hold; and a store-side post-condition, independent of every owner, is checked before anything is
 //! written. Any refusal writes nothing and leaves the store writable.
@@ -28,8 +32,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use nv_stx_journal::frame::Frame;
 
 // SEAM-19 INV-DEP-09: the allowlist of record types an owner may fold (nv-stx MED-1 (a)); adding one is a SEAM-19
-// version change under the router
-pub(crate) const FOLD_ELIGIBLE: &[u16] = &[0x8013, 0x8023, 0x8060];
+// version change under the router, except 0x0031, added code first under pilot (XO ruling on S1.7 PR-2a HIGH-1) with
+// the SEAM-19 note in the PR body
+pub(crate) const FOLD_ELIGIBLE: &[u16] = &[0x8013, 0x8023, 0x8060, 0x0031];
+
+// SEAM-19 INV-DEP-09: the fold-eligible types whose groups an owner may drop whole, max-seq frame included (0x0031:
+// a settled upload proves nothing a restart could resume); the open-time re-verify exempts only these from LOW-8
+pub(crate) const WHOLE_GROUP_ELIGIBLE: &[u16] = &[0x0031];
 
 /// An owner-defined key, opaque to the store: frames of one record type with equal keys are copies of one live value.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,6 +61,11 @@ pub(crate) trait FoldOwner {
     fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError>;
     /// Whether `superseded` (an older frame of `kept`'s group) may be dropped beside `kept`, the group's max-seq frame.
     fn may_drop(&self, superseded: &Frame, kept: &Frame) -> Result<bool, FoldError>;
+    /// Whether the whole `group` (every frame of one `(record_type, key)`, in seq order) may be dropped, its max-seq
+    /// frame included. Honoured only for [`WHOLE_GROUP_ELIGIBLE`] types; by default no group is.
+    fn drops_group(&self, _group: &[&Frame]) -> Result<bool, FoldError> {
+        Ok(false)
+    }
     /// The whole-fold proof: the owner's own fold over `full` (every frame of its types) succeeds and equals its fold
     /// over `folded` (what the snapshot keeps of them); every `None`-keyed frame is in `folded`.
     fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError>;
@@ -101,6 +115,12 @@ pub(crate) fn plan(base: &[Frame], owners: &[&dyn FoldOwner]) -> Result<FoldPlan
             let Some(kept) = group.iter().max_by_key(|f| f.seq) else {
                 continue;
             };
+            if WHOLE_GROUP_ELIGIBLE.contains(ty)
+                && owner.drops_group(group).map_err(|e| refusal(*ty, e))?
+            {
+                dropped.extend(group.iter().map(|f| (f.seq, *ty)));
+                continue;
+            }
             for f in group {
                 if f.seq == kept.seq {
                     continue;
@@ -158,7 +178,8 @@ fn refusal(record_type: u16, e: FoldError) -> FoldRefusal {
 
 /// The store-side post-condition (MED-1 (d)), independent of the plan's own grouping: only claimed eligible types are
 /// dropped (never `0x0100`, `0x8001`, `0x8002` or an unclaimed type), and the max-seq frame of every `(record_type,
-/// key)` group, recomputed here from the owners' keys, is kept.
+/// key)` group, recomputed here from the owners' keys, is kept, unless the group is dropped whole: then its type is in
+/// [`WHOLE_GROUP_ELIGIBLE`], no frame of it is kept, and its owner's `drops_group` holds for it.
 ///
 /// # Errors
 /// [`FoldRefusal`] naming the first violation.
@@ -183,8 +204,9 @@ pub(crate) fn postcondition(
             return no(*ty, "a dropped frame's type is not claimed and eligible");
         }
     }
-    // the max-seq frame of every (record type, key) group stays; a None-keyed frame is never dropped
-    let mut max: BTreeMap<(u16, FoldKey), u64> = BTreeMap::new();
+    // the max-seq frame of every (record type, key) group stays, or the group goes whole; a None-keyed frame is never
+    // dropped
+    let mut groups: BTreeMap<(u16, FoldKey), (&dyn FoldOwner, Vec<&Frame>)> = BTreeMap::new();
     for owner in owners {
         for f in base
             .iter()
@@ -192,10 +214,11 @@ pub(crate) fn postcondition(
         {
             let key = owner.key(f).map_err(|e| refusal(f.record_type, e))?;
             match key {
-                Some(k) => {
-                    let m = max.entry((f.record_type, k)).or_insert(f.seq);
-                    *m = (*m).max(f.seq);
-                }
+                Some(k) => groups
+                    .entry((f.record_type, k))
+                    .or_insert_with(|| (*owner, Vec::new()))
+                    .1
+                    .push(f),
                 None if dropped.contains(&(f.seq, f.record_type)) => {
                     return no(f.record_type, "a frame the owner keeps verbatim is dropped");
                 }
@@ -203,11 +226,20 @@ pub(crate) fn postcondition(
             }
         }
     }
-    if let Some(((ty, _), _)) = max
-        .iter()
-        .find(|((ty, _), seq)| dropped.contains(&(**seq, *ty)))
-    {
-        return no(*ty, "a key's max-seq frame is dropped");
+    for ((ty, _), (owner, group)) in &groups {
+        let Some(max) = group.iter().map(|f| f.seq).max() else {
+            continue;
+        };
+        if !dropped.contains(&(max, *ty)) {
+            continue;
+        }
+        // SEAM-19 INV-DEP-09: only a whole-group type, wholly dropped, under its owner's own rule
+        let whole = WHOLE_GROUP_ELIGIBLE.contains(ty)
+            && group.iter().all(|f| dropped.contains(&(f.seq, *ty)))
+            && owner.drops_group(group).map_err(|e| refusal(*ty, e))?;
+        if !whole {
+            return no(*ty, "a key's max-seq frame is dropped");
+        }
     }
     Ok(())
 }

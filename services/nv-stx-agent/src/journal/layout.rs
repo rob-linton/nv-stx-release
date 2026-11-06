@@ -32,7 +32,7 @@ use nv_stx_journal::frame::{
 use nv_stx_journal::recover::{self, Recovery, SnapshotScan, State};
 use nv_stx_journal::tombstone::{self, RECORD_TYPE as TOMBSTONE, Tombstone};
 
-use super::fold::FOLD_ELIGIBLE;
+use super::fold::{FOLD_ELIGIBLE, WHOLE_GROUP_ELIGIBLE};
 use super::store::failpoint::{self, Fault};
 
 /// One open rule (§8.19.3's table). The preconditions are mutually exclusive; a state matching none, or more than one,
@@ -722,10 +722,12 @@ impl Analysis {
                 && counts.len() == snap.tombstones.len(),
             "a run's count",
         )?;
-        // LOW-8: the max-seq frame of every folded type is kept
+        // LOW-8: the max-seq frame of every folded type is kept, except a whole-group type's: its last upload may have
+        // settled and been dropped whole (the compaction's post-condition proved that drop)
         need(
             FOLD_ELIGIBLE
                 .iter()
+                .filter(|t| !WHOLE_GROUP_ELIGIBLE.contains(t))
                 .filter_map(|t| max_of.get(t))
                 .all(|q| kept.contains_key(q)),
             "a folded type's last frame is not kept",

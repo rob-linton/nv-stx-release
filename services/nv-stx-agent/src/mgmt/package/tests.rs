@@ -15,8 +15,10 @@ use nv_stx_types::id::NodeId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
-use crate::bootstrap_store::Journal;
-use crate::journal::store::Store;
+use crate::bootstrap_store::{BootstrapFold, Journal};
+use crate::journal::fold;
+use crate::journal::layout::{self, Rule};
+use crate::journal::store::{BUDGETS, Budgets, Store, audit_dir_of, failpoint};
 use crate::lifecycle::facts::binary_abis;
 use crate::mgmt::{local, session};
 
@@ -105,17 +107,31 @@ fn host(d: &Path, facts: PlatformFacts) -> Arc<ClaimHost> {
 }
 
 /// [`host`] whose packages store starts at wall clock `wall_ms`. Both share one host journal under `d`, so opening
-/// over a `d` an earlier host used, once every `Arc` of that host is dropped, is a restart of the agent.
+/// over a `d` an earlier host used, once every `Arc` of that host is dropped, is a restart of the agent. Chunk
+/// progress is journalled at every chunk that grows the ranges (stride 1).
 fn host_at(d: &Path, facts: PlatformFacts, wall_ms: u64) -> Arc<ClaimHost> {
-    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d.join("journal"), [9; 16]).unwrap(),
+    host_with(d, facts, wall_ms, BUDGETS, 1).0
+}
+
+/// [`host_at`] with the journal's shares `budgets` and the progress stride `stride`; also returns the journal, which a
+/// test compacts as the journal's owner would.
+fn host_with(
+    d: &Path,
+    facts: PlatformFacts,
+    wall_ms: u64,
+    budgets: Budgets,
+    stride: u64,
+) -> (Arc<ClaimHost>, Arc<Mutex<Store>>) {
+    let store = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.join("journal"), [9; 16], budgets).unwrap(),
     ));
+    let j: Arc<Mutex<dyn Journal>> = store.clone();
     let trust = d.join("trust");
     fs::create_dir_all(&trust).unwrap();
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let p = PackageHost::open(
+    let mut p = PackageHost::open(
         &packages,
         trust.join("policy.json"),
         facts,
@@ -123,8 +139,9 @@ fn host_at(d: &Path, facts: PlatformFacts, wall_ms: u64) -> Arc<ClaimHost> {
         Arc::clone(&j),
     )
     .unwrap();
+    p.progress_stride = stride;
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
-    Arc::new(h.with_packages(Some(Arc::new(p))))
+    (Arc::new(h.with_packages(Some(Arc::new(p)))), store)
 }
 
 fn rt() -> tokio::runtime::Runtime {
@@ -1011,4 +1028,347 @@ fn the_progress_fold_keeps_only_what_it_can_prove() {
     let mut future = progress_frame(1, enc(6, ProgressState::Open));
     future.payload_version = 2;
     assert!(fold_progress(&[progress_frame(0, enc(7, ProgressState::Open)), future]).is_empty());
+}
+
+fn delete(h: &Arc<ClaimHost>, token: &str, id: &str) -> u16 {
+    ask(
+        h,
+        request(
+            "DELETE",
+            &format!("{UPLOADS_PATH}/{id}"),
+            Some(token),
+            "",
+            b"",
+        ),
+    )
+    .0
+}
+
+/// The `0x0031` frames the journal holds, decoded.
+fn progress_frames(store: &Arc<Mutex<Store>>) -> Vec<UploadProgressRecord> {
+    store
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == progress::RECORD_TYPE)
+        .map(|f| progress::decode(&f.payload, f.payload_version).unwrap())
+        .collect()
+}
+
+/// Every owner the agent has, as `Store::compact`'s caller would pass them (identity floors hold no frame here).
+fn compact(store: &Arc<Mutex<Store>>, only_when_due: bool) -> u64 {
+    let mut s = store.lock().unwrap();
+    if !only_when_due || s.compaction_due() {
+        s.compact(&[&UploadProgressFold, &BootstrapFold]).unwrap();
+    }
+    s.usage().journal_used
+}
+
+/// XO ruling on PR-2a HIGH-1: 1,000 uploads, each settled (990 aborted after a chunk, 10 completed and verified or
+/// refused), with the journal compacted whenever it is due (segments lowered to 16 KiB so it is due often), keep the
+/// journal's state share under 64 KiB throughout, though they write over 2,000 `0x0031` batches (about 400 KB kept
+/// whole, ten times the bound, without the owner); once compacted, no `0x0031` frame of a settled upload is left.
+#[test]
+fn a_thousand_settled_uploads_keep_the_journal_share_flat() {
+    const BOUND: u64 = 64 * 1024;
+    let d = tmp("flat");
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, PROGRESS_STRIDE);
+    store.lock().unwrap().set_segment_max(16 * 1024);
+    let (_, admin) = tokens(&h);
+    let signed = fixture("valid-signed-fixture.nvx");
+    let tiny = reservation("core", "0.3.0", SIGNED_DIGEST, 16);
+    let full = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    let syncs_before = store.lock().unwrap().syncs();
+    let (mut peak, mut at_500) = (0, 0);
+    for i in 0..1000 {
+        let key = format!("ik_flat_{i:012}");
+        if i % 100 == 0 {
+            let v = upload(&h, &admin, &key, &full, &signed);
+            assert!(v["state"] == "verified" || v["state"] == "failed", "{v}");
+        } else {
+            let id = reserved(&h, &admin, &key, &tiny);
+            assert_eq!(put(&h, &admin, &id, 0, &signed[..16], None).0, 200);
+            assert_eq!(delete(&h, &admin, &id), 204);
+        }
+        let used = compact(&store, true);
+        peak = peak.max(used);
+        if i == 499 {
+            at_500 = used;
+        }
+    }
+    // at least two journal batches per upload (reserve and its settling record), each about 200 bytes
+    let batches = store.lock().unwrap().syncs() - syncs_before;
+    assert!(batches >= 2000, "{batches} batches");
+    assert!(peak <= BOUND, "the state share peaked at {peak} B");
+    assert!(at_500 <= BOUND && compact(&store, true) <= BOUND);
+    // a last compaction leaves no settled upload's frame
+    let after = compact(&store, false);
+    assert!(after <= BOUND, "{after} B");
+    assert!(
+        progress_frames(&store).is_empty(),
+        "{:?}",
+        progress_frames(&store)
+    );
+}
+
+/// XO ruling on PR-2a HIGH-1: after a compaction (a settled neighbour's frames gone, the open session folded to its
+/// last record) a restart still returns the same `pu_` session with its journalled ranges.
+#[test]
+fn a_resume_after_compaction_keeps_the_session_and_its_ranges() {
+    let d = tmp("resume-compact");
+    let signed = fixture("valid-signed-fixture.nvx");
+    let (q, half) = (signed.len() / 4, signed.len() / 2);
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    let id = {
+        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+        let (_, admin) = tokens(&h);
+        let id = reserved(&h, &admin, "ik_compact_resume_01", &body);
+        assert_eq!(put(&h, &admin, &id, 0, &signed[..q], None).0, 200);
+        assert_eq!(put(&h, &admin, &id, q, &signed[q..half], None).0, 200);
+        let other = reservation("core", "0.3.1", SIGNED_DIGEST, signed.len());
+        let gone = reserved(&h, &admin, "ik_compact_gone_0123", &other);
+        assert_eq!(delete(&h, &admin, &gone), 204);
+        assert_eq!(progress_frames(&store).len(), 5);
+        compact(&store, false);
+        let left = progress_frames(&store);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].upload_id.to_text(), id);
+        assert_eq!(left[0].received, vec![(0, u64::try_from(half).unwrap())]);
+        id
+    };
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    let (s, b) = get(&h, &admin, &id);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["state"], "open");
+    assert_eq!(
+        json(&b)["received"],
+        serde_json::json!([{"start": 0, "end": half}])
+    );
+    assert_eq!(upload_dirs(&d.0), vec![id]);
+}
+
+/// XO ruling on PR-2a HIGH-1: chunk progress is journalled once per stride of newly covered bytes (here 1,000 B for
+/// the default 64 MiB). GET shows the true ranges while the agent runs; after a restart it shows exactly the last
+/// journalled ranges, the client re-sends the rest, and complete still sees and journals the full ranges.
+#[test]
+fn chunk_progress_is_journalled_once_per_stride() {
+    let d = tmp("stride");
+    let signed = fixture("valid-signed-fixture.nvx");
+    assert!(
+        signed.len() > 1600,
+        "the fixture holds four 400-byte chunks"
+    );
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    let id = {
+        let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1000);
+        let (_, admin) = tokens(&h);
+        let id = reserved(&h, &admin, "ik_stride_0123456789", &body);
+        for at in [0, 400, 800, 1200] {
+            assert_eq!(put(&h, &admin, &id, at, &signed[at..at + 400], None).0, 200);
+        }
+        assert_eq!(
+            json(&get(&h, &admin, &id).1)["received"],
+            serde_json::json!([{"start": 0, "end": 1600}])
+        );
+        // reserve, then one record when 1,200 B were covered
+        let recs = progress_frames(&store);
+        assert_eq!(
+            recs.iter().map(|r| r.received.clone()).collect::<Vec<_>>(),
+            vec![vec![], vec![(0, 1200)]]
+        );
+        id
+    };
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(
+        json(&get(&h, &admin, &id).1)["received"],
+        serde_json::json!([{"start": 0, "end": 1200}])
+    );
+    let (s, b) = put(&h, &admin, &id, 1200, &signed[1200..], None);
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = complete(&h, &admin, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled(&h, &admin, &id);
+    assert!(v["state"] == "verified" || v["state"] == "failed", "{v}");
+}
+
+/// XO ruling on PR-2a HIGH-1: DENY a reserve while less than 256 KiB of the journal's state share is left
+/// (ERR_RESERVE_EXHAUSTED; here a 512 KiB share filled with real frames); ALLOW a reserve with the share free, and the
+/// open session's chunks and a replay of its reservation still pass at the floor.
+#[test]
+fn a_reserve_is_refused_near_the_journal_budget() {
+    let d = tmp("floor");
+    let budgets = Budgets {
+        journal: 512 * 1024,
+        ..BUDGETS
+    };
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, budgets, PROGRESS_STRIDE);
+    let (_, admin) = tokens(&h);
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, 16);
+    let id = reserved(&h, &admin, "ik_floor_first_0123", &body);
+    {
+        let mut s = store.lock().unwrap();
+        while s.usage().journal_used + JOURNAL_FLOOR < s.usage().budgets.journal {
+            s.append_batch(&[(0x0042, 1, vec![0u8; 32 * 1024])])
+                .unwrap();
+        }
+        assert!(s.usage().journal_used < s.usage().budgets.journal);
+    }
+    let (s, b) = reserve(&h, &admin, "ik_floor_second_012", &body);
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    let signed = fixture("valid-signed-fixture.nvx");
+    assert_eq!(put(&h, &admin, &id, 0, &signed[..16], None).0, 200);
+    let (s, b) = reserve(&h, &admin, "ik_floor_first_0123", &body);
+    assert_eq!(
+        (s, json(&b)["upload_id"].as_str()),
+        (201, Some(id.as_str()))
+    );
+}
+
+fn progress_refs(frames: &[Frame]) -> Vec<&Frame> {
+    frames.iter().collect()
+}
+
+/// XO ruling on PR-2a HIGH-1, at the owner and the store's post-condition: a settled upload's group (A aborted) and an
+/// upload with an undecodable record (D) are dropped whole; an open upload (B) keeps only its last frame; a completing
+/// one (C) is kept. DENY: the post-condition refuses a partial whole-group drop and a whole-group drop of a type that is
+/// not whole-group eligible, and `check` refuses a fold that loses an open session.
+#[test]
+fn the_progress_owner_drops_settled_groups_whole_and_check_keeps_open_ones() {
+    let enc = |id, state| progress::encode(&progress_record(id, state)).unwrap();
+    let mut grown = progress_record(2, ProgressState::Open);
+    grown.received = vec![(0, 5)];
+    let mut bad = enc(4, ProgressState::Open);
+    bad[0] = 0xae;
+    bad.extend_from_slice(&[0x0e, 0x00]);
+    let ty = progress::RECORD_TYPE;
+    let frames = vec![
+        progress_frame(1, enc(1, ProgressState::Open)),
+        progress_frame(2, enc(2, ProgressState::Open)),
+        progress_frame(3, enc(1, ProgressState::Aborted)),
+        progress_frame(4, progress::encode(&grown).unwrap()),
+        progress_frame(5, enc(3, ProgressState::Completing)),
+        progress_frame(6, enc(4, ProgressState::Open)),
+        progress_frame(7, bad),
+    ];
+    let plan = fold::plan(&frames, &[&UploadProgressFold]).unwrap();
+    let want: std::collections::BTreeSet<(u64, u16)> =
+        [1, 2, 3, 6, 7].into_iter().map(|s| (s, ty)).collect();
+    assert_eq!(plan.dropped, want);
+    // DENY: dropping only A's last frame would resurrect its open record
+    let partial = [(3, ty)].into_iter().collect();
+    assert!(fold::postcondition(&frames, &[&UploadProgressFold], &partial).is_err());
+    // DENY: a whole-group drop of a type outside WHOLE_GROUP_ELIGIBLE, even when its owner asks for it
+    struct AllGo;
+    impl FoldOwner for AllGo {
+        fn record_types(&self) -> &'static [u16] {
+            &[0x8060]
+        }
+        fn key(&self, _: &Frame) -> Result<Option<FoldKey>, FoldError> {
+            Ok(Some(FoldKey(Vec::new())))
+        }
+        fn may_drop(&self, _: &Frame, _: &Frame) -> Result<bool, FoldError> {
+            Ok(true)
+        }
+        fn drops_group(&self, _: &[&Frame]) -> Result<bool, FoldError> {
+            Ok(true)
+        }
+        fn check(&self, _: &[&Frame], _: &[&Frame]) -> Result<(), FoldError> {
+            Ok(())
+        }
+    }
+    let accounts: Vec<Frame> = (1..=2)
+        .map(|seq| Frame {
+            record_type: 0x8060,
+            ..progress_frame(seq, vec![0])
+        })
+        .collect();
+    let plan = fold::plan(&accounts, &[&AllGo]).unwrap();
+    assert_eq!(plan.dropped, [(1, 0x8060)].into_iter().collect());
+    let all = [(1, 0x8060), (2, 0x8060)].into_iter().collect();
+    assert!(fold::postcondition(&accounts, &[&AllGo], &all).is_err());
+    // DENY: check refuses a folded set that lost B, the open session; ALLOW the planned set
+    let full = progress_refs(&frames);
+    let kept: Vec<&Frame> = full.iter().copied().filter(|f| f.seq == 5).collect();
+    assert!(matches!(
+        UploadProgressFold.check(&full, &kept),
+        Err(FoldError::Refused(_))
+    ));
+    let planned: Vec<&Frame> = full
+        .iter()
+        .copied()
+        .filter(|f| [4, 5].contains(&f.seq))
+        .collect();
+    assert_eq!(UploadProgressFold.check(&full, &planned), Ok(()));
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &to.join(e.file_name()));
+        } else {
+            fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Every crash state of a compaction whose last `0x0031` frame belongs to an upload dropped whole: exactly one open
+/// rule holds and it is not rule 5 (layout.rs's LOW-8 exempts whole-group types), the journal reopens writable, and
+/// the open session is the one resumable upload.
+#[test]
+fn every_crash_state_of_a_whole_group_compaction_reopens() {
+    let d = tmp("crash");
+    let signed = fixture("valid-signed-fixture.nvx");
+    let open_id = {
+        let (h, _store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+        let (_, admin) = tokens(&h);
+        let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+        let id = reserved(&h, &admin, "ik_crash_open_012345", &body);
+        assert_eq!(put(&h, &admin, &id, 0, &signed[..64], None).0, 200);
+        let other = reservation("core", "0.3.1", SIGNED_DIGEST, signed.len());
+        let gone = reserved(&h, &admin, "ik_crash_gone_abcdef", &other);
+        assert_eq!(delete(&h, &admin, &gone), 204);
+        id
+    };
+    let (src, src_audit) = (d.0.join("journal"), audit_dir_of(&d.0.join("journal")));
+    let mut states = 0;
+    for k in 1..400u64 {
+        let e = tmp(&format!("crash-{k}"));
+        let j = e.0.join("journal");
+        copy_tree(&src, &j);
+        if src_audit.exists() {
+            copy_tree(&src_audit, &audit_dir_of(&j));
+        }
+        let mut s = Store::open_settled(&j, [9; 16]).unwrap();
+        failpoint::arm(k);
+        let r = s.compact(&[&UploadProgressFold, &BootstrapFold]);
+        let labels = failpoint::labels();
+        failpoint::arm(0);
+        drop(s);
+        let crashed = labels.len() as u64 >= k;
+        let held = layout::rules_holding(&j, &audit_dir_of(&j)).unwrap();
+        assert_eq!(held.len(), 1, "{k} {labels:?}: {held:?}");
+        assert_ne!(held[0], Rule::Five, "{k} {labels:?}");
+        let s = Store::open_settled(&j, [9; 16]).unwrap();
+        assert!(s.read_only().is_none(), "{k}: {:?}", s.read_only());
+        let live: Vec<String> = fold_progress(s.frames())
+            .into_iter()
+            .filter(|r| r.state.is_live())
+            .map(|r| r.upload_id.to_text())
+            .collect();
+        assert_eq!(live, vec![open_id.clone()], "{k}");
+        if !crashed {
+            assert!(matches!(r, Ok(Some(_))), "{r:?}");
+            break;
+        }
+        states += 1;
+    }
+    assert!(
+        states >= 10,
+        "the compaction ticks through its steps ({states})"
+    );
 }
