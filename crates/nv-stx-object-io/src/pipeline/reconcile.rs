@@ -96,7 +96,10 @@ pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
     let mut pause = PAUSE_FIRST;
     for n in 1..=RECONCILE_ATTEMPTS {
         match attempt(md, &scope, ctx, commit_id, target).await {
-            Ok(Step::Done(r)) => return Ok(r),
+            Ok(Step::Done(r)) => {
+                tracing::info!(attempt = n, resolution = ?r, "reconcile: an ambiguous commit is settled");
+                return Ok(r);
+            }
             Ok(Step::Again) => {}
             Err(e) if retryable(&e) => {
                 tracing::warn!(attempt = n, code = %e.code(), "reconcile: the marker read or write failed; retrying");
