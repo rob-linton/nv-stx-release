@@ -850,7 +850,8 @@ fn deny_layouts_outside_the_skeleton_and_bad_pages() {
     check(multi_digest, md::MD_VALUE_MALFORMED);
     let mut multi_foreign = object(a());
     multi_foreign.page_count = 3;
-    multi_foreign.page = Some(page(&b(), 4_000));
+    // an Interior root of namespace B: only the owner check (INV-MD-05) refuses it, not the shape check
+    multi_foreign.page = Some(interior_root(&b(), 4_000));
     check(multi_foreign, md::MD_VALUE_MALFORMED);
     let mut digest = object(a());
     digest.digest_override = Some([0x35; 32]);
