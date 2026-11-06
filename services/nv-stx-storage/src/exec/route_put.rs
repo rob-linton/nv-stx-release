@@ -36,7 +36,7 @@ use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
-use nv_stx_object_io::pipeline::reclaim::Superseded;
+use nv_stx_object_io::pipeline::reclaim::{LiveLeases, Superseded};
 use nv_stx_object_io::pipeline::reconcile::{self, CommitTarget, Resolution};
 use nv_stx_rpc::exec::server::Timeouts;
 use nv_stx_rpc::proto;
@@ -214,6 +214,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) keys: &'a KeyProviderHandle,
     /// The PUT arm's stage meters (WP-D0-11 PR-2a).
     pub(crate) meters: &'a PutMeters,
+    /// (WP-D0-13 task 6 PR-2) The leases of the requests in flight: this one holds its own from `accept` until it
+    /// returns, so CP-017 never takes its records as orphans; `None` holds nothing (tests without a reclaimer).
+    pub(crate) live: Option<&'a LiveLeases>,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -275,6 +278,9 @@ where
         entropy,
         Instant::now(),
     )?;
+    // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
+    // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
+    let _live = a.live.map(|l| l.hold(put.staging_lease()));
     let drive = Drive {
         session: a.session,
         reads: a.reads,

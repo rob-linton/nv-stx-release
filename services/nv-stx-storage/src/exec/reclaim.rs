@@ -11,9 +11,13 @@
 //!
 //! The namespace's scope comes from the latest request context and capability handed over for it (the kernel minted
 //! both; the maintenance scope changes only the deadline, `MetadataScope::for_maintenance`). Residual: rows retired
-//! before a restart are swept once a request in their namespace hands over a version after it.
+//! before a restart are swept once a PUT in their namespace notes it after the restart.
+//!
+//! PR-2 (orphans): every PUT and UploadPart notes its namespace and holds its staging lease in [`Reclaimer::live`]
+//! while it runs; the sweep also takes a record with no RecordDirectory row once no request holds its lease and the
+//! namespace's in-memory clock has seen it absent for the same delay (object-io `reclaim::Orphans`).
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_017_gc::ReclaimQueue;
@@ -21,7 +25,9 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
-use nv_stx_object_io::pipeline::reclaim::{Superseded, apply_sweep, plan_sweep, retire};
+use nv_stx_object_io::pipeline::reclaim::{
+    LiveLeases, OrphanClock, Orphans, Superseded, apply_sweep, plan_sweep, retire,
+};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -48,8 +54,35 @@ type NamespaceKey = ([u8; 16], [u8; 16]);
 
 struct Inner {
     queue: ReclaimQueue<Handoff>,
-    /// Each namespace's latest kernel-minted context and capability.
-    namespaces: HashMap<NamespaceKey, (RequestContext, [u8; 16])>,
+    /// Each namespace's latest kernel-minted context and capability, and its orphans' first sightings (PR-2).
+    namespaces: HashMap<NamespaceKey, Space>,
+}
+
+#[derive(Clone)]
+struct Space {
+    ctx: RequestContext,
+    capability: [u8; 16],
+    clock: Arc<OrphanClock>,
+}
+
+impl Inner {
+    fn note(&mut self, ctx: &RequestContext, capability: [u8; 16]) {
+        let scope = ctx.scope();
+        let ns = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+        if let Some(space) = self.namespaces.get_mut(&ns) {
+            space.ctx = ctx.clone();
+            space.capability = capability;
+        } else if self.namespaces.len() < NAMESPACES_CAP {
+            self.namespaces.insert(
+                ns,
+                Space {
+                    ctx: ctx.clone(),
+                    capability,
+                    clock: Arc::new(OrphanClock::default()),
+                },
+            );
+        }
+    }
 }
 
 /// What one [`Reclaimer::run_once`] did.
@@ -59,10 +92,11 @@ pub(crate) struct ReclaimRun {
     pub(crate) unlinked_segments: usize,
 }
 
-/// CP-017's queue and the namespaces its sweep visits.
+/// CP-017's queue, the namespaces its sweep visits, and the staging leases of the requests in flight (PR-2).
 pub(crate) struct Reclaimer {
     delay_ms: u64,
     inner: Mutex<Inner>,
+    live: LiveLeases,
 }
 
 /// The bed's system clock (SEAM-13 §3.15a, `bed_system_clock`): this module is bed-only. It times only the
@@ -86,6 +120,21 @@ impl Reclaimer {
                 queue: ReclaimQueue::new(QUEUE_CAP),
                 namespaces: HashMap::new(),
             }),
+            live: LiveLeases::default(),
+        }
+    }
+
+    /// (PR-2) The leases of the PUTs and UploadParts in flight: each holds its own from before its first record until
+    /// it returns, so the sweep never takes a live upload's records as orphans.
+    pub(crate) fn live(&self) -> &LiveLeases {
+        &self.live
+    }
+
+    /// (PR-2) Puts the request's namespace on the sweep (every PUT and UploadPart calls it, before any record), so its
+    /// orphans are found even where nothing was overwritten. Never fails the request.
+    pub(crate) fn note(&self, ctx: &RequestContext, capability: [u8; 16]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.note(ctx, capability);
         }
     }
 
@@ -115,11 +164,7 @@ impl Reclaimer {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        let scope = ctx.scope();
-        let ns = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
-        if inner.namespaces.contains_key(&ns) || inner.namespaces.len() < NAMESPACES_CAP {
-            inner.namespaces.insert(ns, (ctx.clone(), capability));
-        }
+        inner.note(ctx, capability);
         if !inner.queue.push(
             now_ms(),
             Handoff {
@@ -161,7 +206,18 @@ impl Reclaimer {
                 }
             }
         }
-        for (ctx, cap) in spaces {
+        for Space {
+            ctx,
+            capability: cap,
+            clock,
+        } in spaces
+        {
+            // PR-2: a row-less record is an orphan after the same delay, counted from this process's first sighting
+            let orphans = Some(Orphans {
+                live: &self.live,
+                clock: &clock,
+                grace_ms: self.delay_ms,
+            });
             let (Some(read), Some(rc)) = (
                 scope_of(&ctx, cap, StoreOps::READ),
                 scope_of(&ctx, cap, StoreOps::RECLAIM),
@@ -172,7 +228,8 @@ impl Reclaimer {
                 continue;
             };
             let scope = MetadataScope::for_maintenance(&ctx, deadline());
-            let plan = match plan_sweep(md, store, &scope, &read, now, self.delay_ms).await {
+            let plan = match plan_sweep(md, store, &scope, &read, now, self.delay_ms, orphans).await
+            {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::warn!(code = %e.code(), "exec: the reclaim sweep could not plan");
@@ -181,7 +238,7 @@ impl Reclaimer {
             };
             for d in &plan {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
-                match apply_sweep(md, store, &scope, &rc, d, now, self.delay_ms).await {
+                match apply_sweep(md, store, &scope, &rc, d, now, self.delay_ms, orphans).await {
                     Ok(true) => run.unlinked_segments += 1,
                     Ok(false) => {}
                     Err(e) => {

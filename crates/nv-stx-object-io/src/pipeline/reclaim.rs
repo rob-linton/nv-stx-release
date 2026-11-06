@@ -9,8 +9,9 @@
 //!   and the part roots of an assembly), and flips each of its RecordDirectory `0x22` rows from `Protected` to
 //!   `Retiring` with `retiring_since_ts`.
 //! - [`plan_sweep`] (SEAM-05 §3.26 MT1-MT4): scans the allocation's segments and proposes each segment whose every
-//!   record is dead: its row `Retiring` for at least the reclamation delay, admitted by the reclaim floor. A record with
-//!   any other row, or with no row (an orphan: PR-2's path, with its live-upload lease check), keeps its segment.
+//!   record is dead: its row `Retiring` for at least the reclamation delay, admitted by the reclaim floor, or (PR-2,
+//!   with [`Orphans`]) no row at all, on a staging lease no live request holds ([`LiveLeases`]), first seen absent at
+//!   least the grace ago ([`OrphanClock`], in memory). A record with any other row keeps its segment.
 //! - [`apply_sweep`] (MT5-MT7): for one proposal, locks every row of the segment in one transaction, rechecks each is
 //!   still `Retiring` past the delay, and only then, with the rows locked, asks CP-014 to unlink the segment (CP-014
 //!   ends any lane still writing it and refuses unless the segment holds exactly the named records).
@@ -19,6 +20,10 @@
 //! (a later full mark, DEV-3); a segment holding one live record keeps its dead neighbours until compaction (SEAM-04
 //! §3.18 [ARCH], DEV-3 full CP-017); an overwritten version's ObjectVersion, order, release and ManifestPage rows, and
 //! the `Retiring` RecordDirectory rows of an unlinked segment, stay (metadata only; nothing reads them for an object).
+//! PR-2: an orphan is a record a PUT or UploadPart wrote and never committed (cancelled, failed, or its process
+//! crashed). Residuals: an aborted multipart upload's committed parts keep `Protected` rows and are not reclaimed; a
+//! commit left ambiguous at its request's end that applies later than the grace would find its records gone (TiKV
+//! resolves a commit within its lock TTL, far below the 1 hour default grace).
 use aws_lc_rs::digest::SHA256;
 use nv_stx_encoded_store::store::{EncodedStore, ScannedSegment, StoreScope};
 use nv_stx_errors::{NvStxError, err};
@@ -34,7 +39,12 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry,
 };
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, ManifestId, RecordId};
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use nv_stx_types::id::{
+    BucketId, CommitId, InternalGenerationId, ManifestId, RecordId, StagingLeaseId,
+};
 use nv_stx_types::name::ObjectKey;
 
 const ORIGIN: &str = "io.reclaim";
@@ -58,6 +68,111 @@ pub struct Superseded {
 pub struct DeadSegment {
     pub segment: nv_stx_encoded_store::store::SegmentRef,
     pub records: Vec<RecordId>,
+    /// Each record's staging lease, in the order of `records` (an orphan's is rechecked at the unlink).
+    pub leases: Vec<StagingLeaseId>,
+}
+
+/// (PR-2) The staging leases of the PUTs and UploadParts this process is serving. A request holds its lease from
+/// before its first record is written until it returns (committed, so its rows exist, or failed); storage is the pool's
+/// one writer (SEAM-04 INV-PF-36), so a lease not held here belongs to no live upload. In memory: no request outlives a
+/// restart, so an empty set after one is exact.
+#[derive(Debug, Default)]
+pub struct LiveLeases {
+    held: Mutex<HashMap<[u8; 16], usize>>,
+}
+
+/// A [`LiveLeases`] hold; dropping it releases the lease.
+#[derive(Debug)]
+pub struct LeaseHold<'a> {
+    leases: &'a LiveLeases,
+    lease: [u8; 16],
+}
+
+impl LiveLeases {
+    /// Holds `lease` until the returned guard drops.
+    pub fn hold(&self, lease: StagingLeaseId) -> LeaseHold<'_> {
+        let lease = *lease.as_bytes();
+        if let Ok(mut held) = self.held.lock() {
+            let n = held.entry(lease).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        LeaseHold {
+            leases: self,
+            lease,
+        }
+    }
+
+    /// Whether a request holds `lease`. A poisoned set answers `true`: fail closed, nothing is reclaimed as an orphan.
+    pub fn is_live(&self, lease: StagingLeaseId) -> bool {
+        self.held
+            .lock()
+            .map_or(true, |held| held.contains_key(lease.as_bytes()))
+    }
+}
+
+impl Drop for LeaseHold<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.leases.held.lock()
+            && let Some(n) = held.get_mut(&self.lease)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                held.remove(&self.lease);
+            }
+        }
+    }
+}
+
+/// (PR-2; the XO's safety condition 2) When each row-less record was first seen absent, in this process's memory only.
+/// A record's first sighting is always the sweep's own `now`, never a persisted or earlier time, so a restart starts every
+/// grace again. Only records seen absent in the latest pass are kept.
+#[derive(Debug, Default)]
+pub struct OrphanClock {
+    first_absent: Mutex<HashMap<[u8; 16], u64>>,
+}
+
+impl OrphanClock {
+    /// The time `record` was first seen absent, recording `now_ms` on its first sighting. `None` on a poisoned clock.
+    fn observe(&self, record: RecordId, now_ms: u64) -> Option<u64> {
+        let mut m = self.first_absent.lock().ok()?;
+        Some(*m.entry(*record.as_bytes()).or_insert(now_ms))
+    }
+
+    /// The recorded first sighting of `record`, without recording one.
+    fn first(&self, record: RecordId) -> Option<u64> {
+        self.first_absent
+            .lock()
+            .ok()?
+            .get(record.as_bytes())
+            .copied()
+    }
+
+    fn keep_only(&self, seen: &HashSet<[u8; 16]>) {
+        if let Ok(mut m) = self.first_absent.lock() {
+            m.retain(|r, _| seen.contains(r));
+        }
+    }
+}
+
+/// (PR-2) What the sweep needs to take a record that has no RecordDirectory row (an orphan: a PUT or UploadPart that
+/// wrote records and never committed, cancelled or crashed). It is taken only when no live request holds its lease and
+/// it has been seen absent for at least `grace_ms`; otherwise it keeps its segment.
+#[derive(Clone, Copy, Debug)]
+pub struct Orphans<'a> {
+    pub live: &'a LiveLeases,
+    pub clock: &'a OrphanClock,
+    pub grace_ms: u64,
+}
+
+impl Orphans<'_> {
+    /// SEAM-05 INV-IO-23 (the XO's safety condition 1): a row-less record on a live request's lease is never an orphan.
+    fn taken(&self, lease: StagingLeaseId, since: Option<u64>, now_ms: u64) -> bool {
+        !self.live.is_live(lease)
+            && since.is_some_and(|s| {
+                s.checked_add(self.grace_ms)
+                    .is_some_and(|due| due <= now_ms)
+            })
+    }
 }
 
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
@@ -304,8 +419,10 @@ pub async fn retire<M: MetadataAuthority>(
     Ok(flipped)
 }
 
-/// Proposes every clean segment of `read`'s allocation whose every record is dead at `now_ms` (module doc). Reads only
-/// (one transaction, rolled back); it stops reading a segment at its first record that is not dead.
+/// Proposes every clean segment of `read`'s allocation whose every record is dead at `now_ms` (module doc): its row
+/// `Retiring` past the delay, or, with `orphans`, no row at all and taken as an orphan. Reads only (one transaction,
+/// rolled back). Without `orphans` it stops reading a segment at its first record that is not dead; with them it reads
+/// every record, so each orphan's clock starts on its first pass.
 ///
 /// # Errors
 /// The store's scan errors; metadata store errors.
@@ -316,6 +433,7 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
     read: &StoreScope,
     now_ms: u64,
     delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
 ) -> Result<Vec<DeadSegment>, NvStxError> {
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
     let floor = reclaim_floor(scope);
@@ -323,15 +441,18 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let mut out = Vec::new();
+    let mut absent = HashSet::new();
     let scanned = segments.len();
     for seg in segments {
-        if !seg.clean || seg.records.is_empty() {
+        if !seg.clean {
             tracing::warn!(
-                clean = seg.clean,
                 records = seg.records.len(),
                 origin = ORIGIN,
-                "io.reclaim: a scanned segment is not a candidate"
+                "io.reclaim: a scanned segment is not clean; it is never reclaimed"
             );
+            continue;
+        }
+        if seg.records.is_empty() {
             continue;
         }
         let mut all_dead = true;
@@ -348,10 +469,16 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                     return Err(e);
                 }
             };
-            if !row
-                .as_ref()
-                .is_some_and(|row| dead(&row.record, floor, now_ms, delay_ms))
-            {
+            let is_dead = match (&row, orphans) {
+                (Some(row), _) => dead(&row.record, floor, now_ms, delay_ms),
+                (None, Some(o)) => {
+                    absent.insert(*r.record_id.as_bytes());
+                    let since = o.clock.observe(r.record_id, now_ms);
+                    o.taken(r.staging_lease, since, now_ms)
+                }
+                (None, None) => false,
+            };
+            if !is_dead {
                 // normal for a segment holding a live record (the pin residual): debug, never a WARN per tick
                 tracing::debug!(
                     present = row.is_some(),
@@ -363,17 +490,27 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                     "io.reclaim: a segment keeps a record that is not dead"
                 );
                 all_dead = false;
-                break;
+                // a record with a row that is not dead pins the segment whatever the rest are: stop reading it (review
+                // MED: reading on would put every row of a busy namespace in one 30 s plan); only an orphan not yet due
+                // reads on, so its row-less neighbours' clocks start on this pass too
+                if orphans.is_none() || row.is_some() {
+                    break;
+                }
             }
         }
         if all_dead {
             out.push(DeadSegment {
                 segment: seg.segment,
                 records: seg.records.iter().map(|r| r.record_id).collect(),
+                leases: seg.records.iter().map(|r| r.staging_lease).collect(),
             });
         }
     }
     let _ = txn.rollback().await;
+    if let Some(o) = orphans {
+        // a record seen present (it committed) or gone (unlinked) leaves the clock; the rest keep their first sighting
+        o.clock.keep_only(&absent);
+    }
     tracing::debug!(
         scanned,
         proposed = out.len(),
@@ -390,6 +527,7 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
 ///
 /// # Errors
 /// Metadata store errors, before any unlink.
+#[allow(clippy::too_many_arguments)] // plan_sweep's inputs plus the proposal and the RECLAIM scope, each required
 pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
     store: &S,
@@ -398,14 +536,19 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     dead_segment: &DeadSegment,
     now_ms: u64,
     delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
 ) -> Result<bool, NvStxError> {
     let floor = reclaim_floor(scope);
+    if dead_segment.leases.len() != dead_segment.records.len() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
-    for r in &dead_segment.records {
+    for (r, lease) in dead_segment.records.iter().zip(&dead_segment.leases) {
         // SEAM-05 INV-IO-33: every row is locked and rechecked in the transaction that stays open while the segment
-        // goes, so none can return to Protected between the check and the unlink
+        // goes, so none can return to Protected between the check and the unlink. An orphan's absent row is locked
+        // too, and it is rechecked against the live leases and its first sighting (the XO's safety conditions 1-3)
         let row = match txn
             .get_for_update::<RecordDirectoryEntry>(&RecordDirectoryKey { record: *r })
             .await
@@ -416,7 +559,12 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
                 return Err(e);
             }
         };
-        if !row.is_some_and(|row| dead(&row.record, floor, now_ms, delay_ms)) {
+        let still_dead = match (row, orphans) {
+            (Some(row), _) => dead(&row.record, floor, now_ms, delay_ms),
+            (None, Some(o)) => o.taken(*lease, o.clock.first(*r), now_ms),
+            (None, None) => false,
+        };
+        if !still_dead {
             tracing::warn!(
                 origin = ORIGIN,
                 "io.reclaim: a proposed segment's record is no longer dead"
