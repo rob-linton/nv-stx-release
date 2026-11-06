@@ -16,7 +16,7 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{
     BucketId, EndpointId, InternalGenerationId, NamespaceId, NamespaceProfileId, PrincipalId,
-    ProducerId,
+    ProducerId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
@@ -684,6 +684,41 @@ impl core::fmt::Debug for ListedBucket {
     }
 }
 
+/// The most uploads or parts one multipart listing page holds (SEAM-07: `max-uploads` and `max-parts` clamp to 1,000).
+pub const MULTIPART_PAGE_MAX: u16 = 1_000;
+
+/// `ListUploads` (C2 method 12; pilot multipart listing): the bucket's in-progress (`Initiated`) uploads, ordered by
+/// key, then by upload ID bytes. Served by the adapter from the verified context with no capability, as
+/// `ListObjects` is (SEAM-14 OD-AUZ-33 (a)); nv-stx-lb has authorized `s3:ListBucketMultipartUploads` on the bucket.
+/// An empty `prefix` or `key_marker` means "not given". The page starts after the markers, as S3's do: keys above
+/// `key_marker`, plus, with `upload_id_marker`, the uploads of `key_marker` itself whose ID is above it. No delimiter.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ListUploads {
+    pub ctx: LbVerifiedContext,
+    pub bucket: BucketId,
+    pub prefix: Vec<u8>,
+    /// 0..=1,000 (0 is an empty, non-truncated page).
+    pub max_uploads: u16,
+    /// 0..=1,024 bytes of UTF-8; empty is "not given".
+    pub key_marker: Vec<u8>,
+    /// Only with a non-empty `key_marker` (S3 ignores it alone; CP-021 drops it).
+    pub upload_id_marker: Option<UploadId>,
+}
+
+impl core::fmt::Debug for ListUploads {
+    // SEAM-02 INV-DM-34: a prefix or marker is customer data; only its length is rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListUploads")
+            .field("ctx", &self.ctx)
+            .field("bucket", &self.bucket)
+            .field("prefix_len", &self.prefix.len())
+            .field("max_uploads", &self.max_uploads)
+            .field("key_marker_len", &self.key_marker.len())
+            .field("upload_id_marker", &self.upload_id_marker)
+            .finish()
+    }
+}
+
 /// The SEAM-07 §3.9.1 bucket-name rule (the rule CP-021 applies to a request's bucket): 3..=63 bytes of lowercase
 /// `a-z`, `0-9`, `.` and `-`, the first and last alphanumeric.
 pub fn bucket_name_ok(b: &[u8]) -> bool {
@@ -736,6 +771,242 @@ impl ListBucketsAnswer {
             return Err(ShapeReject::shape(
                 OP,
                 "bucket names not strictly ascending",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ListUploads {
+    /// The fixed shape: a prefix and a key marker of at most 1,024 bytes of UTF-8 each, an upload-ID marker only with a
+    /// key marker, at most 1,000 uploads.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ListUploads";
+        if !list_name(&self.prefix) {
+            return Err(ShapeReject::shape(
+                OP,
+                "prefix is not 0..=1024 bytes of UTF-8",
+            ));
+        }
+        if !list_name(&self.key_marker) {
+            return Err(ShapeReject::shape(
+                OP,
+                "key_marker is not 0..=1024 bytes of UTF-8",
+            ));
+        }
+        if self.upload_id_marker.is_some() && self.key_marker.is_empty() {
+            return Err(ShapeReject::shape(
+                OP,
+                "upload_id_marker without key_marker",
+            ));
+        }
+        if self.max_uploads > MULTIPART_PAGE_MAX {
+            return Err(ShapeReject::shape(OP, "max_uploads above 1,000"));
+        }
+        Ok(())
+    }
+
+    /// Whether `(key, upload)` lies after this request's markers (every upload does when no marker is given).
+    #[must_use]
+    pub fn after_markers(&self, key: &[u8], upload: &UploadId) -> bool {
+        after_upload_markers(
+            &self.key_marker,
+            self.upload_id_marker.as_ref(),
+            key,
+            upload,
+        )
+    }
+}
+
+/// S3's ListMultipartUploads marker rule: with no `key_marker` every upload; else keys above it, plus, with
+/// `upload_id_marker`, the uploads of `key_marker` itself whose ID bytes are above it.
+#[must_use]
+pub fn after_upload_markers(
+    key_marker: &[u8],
+    upload_id_marker: Option<&UploadId>,
+    key: &[u8],
+    upload: &UploadId,
+) -> bool {
+    if key_marker.is_empty() {
+        return true;
+    }
+    match key.cmp(key_marker) {
+        core::cmp::Ordering::Greater => true,
+        core::cmp::Ordering::Less => false,
+        core::cmp::Ordering::Equal => {
+            upload_id_marker.is_some_and(|m| upload.as_bytes() > m.as_bytes())
+        }
+    }
+}
+
+/// One in-progress upload.
+#[derive(Clone, Eq, PartialEq)]
+pub struct UploadEntry {
+    /// The exact object key, 1..=1,024 bytes of UTF-8.
+    pub key: Vec<u8>,
+    pub upload: UploadId,
+    /// Milliseconds since the Unix epoch.
+    pub initiated_ms: u64,
+}
+
+impl core::fmt::Debug for UploadEntry {
+    // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UploadEntry")
+            .field("key_len", &self.key.len())
+            .field("upload", &self.upload)
+            .field("initiated_ms", &self.initiated_ms)
+            .finish()
+    }
+}
+
+/// The `ListUploads` answer: one page in strictly ascending (key, upload ID bytes) order. `is_truncated` says more
+/// uploads follow the page; the next page starts after its last upload (S3's `NextKeyMarker`/`NextUploadIdMarker`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListUploadsAnswer {
+    pub uploads: Vec<UploadEntry>,
+    pub is_truncated: bool,
+}
+
+impl ListUploadsAnswer {
+    /// The fixed shape: at most 1,000 uploads in strictly ascending (key, upload ID) order, every key 1..=1,024 bytes
+    /// of UTF-8, and a truncated page never empty (it would name no next marker).
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP_ORDER: &str = "ListUploadsAnswer";
+        if self.is_truncated && self.uploads.is_empty() {
+            return Err(ShapeReject::shape(OP_ORDER, "a truncated page is empty"));
+        }
+        if self.uploads.windows(2).any(|w| match w {
+            [a, b] => (&a.key, a.upload.as_bytes()) >= (&b.key, b.upload.as_bytes()),
+            _ => false,
+        }) {
+            return Err(ShapeReject::shape(
+                OP_ORDER,
+                "uploads are not in strictly ascending (key, upload) order",
+            ));
+        }
+        self.check_entries()
+    }
+
+    fn check_entries(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ListUploadsAnswer";
+        if self.uploads.len() > usize::from(MULTIPART_PAGE_MAX) {
+            return Err(ShapeReject::shape(OP, "more than 1,000 uploads"));
+        }
+        if self
+            .uploads
+            .iter()
+            .any(|u| u.key.is_empty() || !list_name(&u.key))
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "upload key outside 1..=1024 bytes of UTF-8",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `ListParts` (C2 method 13; pilot multipart listing): the staged parts of one `Initiated` upload of `key`, in part
+/// order after `part_number_marker`. An upload that is absent, of another key or not `Initiated` is
+/// `ERR_CONCEALED_NOT_FOUND` (NoSuchUpload). nv-stx-lb has authorized `s3:ListMultipartUploadParts` on the object.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ListParts {
+    pub ctx: LbVerifiedContext,
+    pub bucket: BucketId,
+    pub key: Vec<u8>,
+    pub upload: UploadId,
+    /// 0..=10,000: parts after this number (0: from the first).
+    pub part_number_marker: u16,
+    /// 0..=1,000 (0 is an empty, non-truncated page).
+    pub max_parts: u16,
+}
+
+impl core::fmt::Debug for ListParts {
+    // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListParts")
+            .field("ctx", &self.ctx)
+            .field("bucket", &self.bucket)
+            .field("key_len", &self.key.len())
+            .field("upload", &self.upload)
+            .field("part_number_marker", &self.part_number_marker)
+            .field("max_parts", &self.max_parts)
+            .finish()
+    }
+}
+
+impl ListParts {
+    /// The fixed shape: a key of 1..=1,024 bytes of UTF-8, a marker of at most 10,000, at most 1,000 parts.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ListParts";
+        if self.key.is_empty() || !list_name(&self.key) {
+            return Err(ShapeReject::shape(OP, "key is not 1..=1024 bytes of UTF-8"));
+        }
+        if self.part_number_marker > crate::records::multipart::MAX_PART_NUMBER {
+            return Err(ShapeReject::shape(OP, "part_number_marker above 10,000"));
+        }
+        if self.max_parts > MULTIPART_PAGE_MAX {
+            return Err(ShapeReject::shape(OP, "max_parts above 1,000"));
+        }
+        Ok(())
+    }
+}
+
+/// One staged part.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PartEntry {
+    /// SEAM-02 `PartNumber`, 1..=10,000.
+    pub part_number: u16,
+    pub size: u64,
+    /// The part's ETag as stored (at most 64 bytes).
+    pub etag: Vec<u8>,
+    /// Milliseconds since the Unix epoch.
+    pub last_modified_ms: u64,
+}
+
+/// The `ListParts` answer: one page in part order. `next_part_number_marker` is the last listed part's number when
+/// `is_truncated`, else 0. `initiator` is the principal that created the upload, read from its record in the same
+/// snapshot (the record's `initiator`, or its `owner_principal` when that is empty): wire field 4, a 16-byte non-zero
+/// id, required (S3 `ListPartsResult.Initiator`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListPartsAnswer {
+    pub initiator: PrincipalId,
+    pub parts: Vec<PartEntry>,
+    pub is_truncated: bool,
+    pub next_part_number_marker: u16,
+}
+
+impl ListPartsAnswer {
+    /// The fixed shape: at most 1,000 parts in strictly ascending part numbers 1..=10,000, bounded ETags, and a
+    /// marker equal to the last part's number exactly when truncated.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ListPartsAnswer";
+        if self.parts.len() > usize::from(MULTIPART_PAGE_MAX) {
+            return Err(ShapeReject::shape(OP, "more than 1,000 parts"));
+        }
+        let mut prev = 0u16;
+        for p in &self.parts {
+            if p.part_number <= prev
+                || p.part_number > crate::records::multipart::MAX_PART_NUMBER
+                || p.etag.len() > LIST_ETAG_MAX
+            {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "part numbers not ascending in 1..=10,000, or an etag above its bound",
+                ));
+            }
+            prev = p.part_number;
+        }
+        let marker_ok = if self.is_truncated {
+            self.parts.last().map(|p| p.part_number) == Some(self.next_part_number_marker)
+        } else {
+            self.next_part_number_marker == 0
+        };
+        if !marker_ok {
+            return Err(ShapeReject::shape(
+                OP,
+                "next_part_number_marker is the last part's number exactly when truncated",
             ));
         }
         Ok(())

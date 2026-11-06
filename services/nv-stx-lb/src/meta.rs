@@ -28,7 +28,8 @@ use nv_stx_errors::{Deadline, ErrorCode, HopReserve, NvStxError, auz, err, md};
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
     CredentialAnswer, LbReadPlan, ListBuckets, ListBucketsAnswer, ListObjects, ListObjectsAnswer,
-    LookupCredential, PolicyStateAnswer, ReadPolicyState, ResolveRead,
+    ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, LookupCredential,
+    PolicyStateAnswer, ReadPolicyState, ResolveRead,
 };
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -162,6 +163,20 @@ impl MetaError {
     pub(crate) fn list_code(&self) -> ErrorCode {
         match self {
             MetaError::Peer { error, .. } if LIST_PEER_CODES.contains(&error.code) => error.code,
+            other => other.policy_code(),
+        }
+    }
+
+    /// The SEAM-20 code of a `ListParts` that failed this way: the concealed unknown upload passes through (NoSuchUpload
+    /// 404 by resource), as do [`LIST_PEER_CODES`]; every other answer is as [`MetaError::policy_code`].
+    pub(crate) fn parts_code(&self) -> ErrorCode {
+        match self {
+            MetaError::Peer { error, .. }
+                if error.code == err::ERR_CONCEALED_NOT_FOUND
+                    || LIST_PEER_CODES.contains(&error.code) =>
+            {
+                error.code
+            }
             other => other.policy_code(),
         }
     }
@@ -573,6 +588,19 @@ impl MetaClient {
         Ok(a)
     }
 
+    /// The envelope's scope is the verified context's namespace (SEAM-08 INV-RPC-01).
+    fn same_scope(h: &MetaHeader, s: &nv_stx_types::NamespaceScope) -> Result<(), MetaError> {
+        if h.scope.namespace.as_slice() != s.namespace.as_bytes().as_slice()
+            || h.scope.tenant.as_slice() != s.tenant.as_bytes().as_slice()
+        {
+            return Err(refused(
+                RpcStatus::NamespaceMismatch,
+                "the envelope scope is not the verified context's namespace",
+            ));
+        }
+        Ok(())
+    }
+
     /// C2 `ListBuckets` (method 11, bucket ops PR2a; read-only, no capability): every bucket of the verified context's
     /// namespace with its owner, which the pipeline filters per bucket (SEAM-14 §3.11.1 rule 3).
     ///
@@ -584,15 +612,7 @@ impl MetaClient {
         req: &ListBuckets,
     ) -> Result<ListBucketsAnswer, MetaError> {
         // SEAM-08 INV-RPC-01: the stream binds the namespace of the verified context it carries
-        let s = &req.ctx.scope;
-        if h.scope.namespace.as_slice() != s.namespace.as_bytes().as_slice()
-            || h.scope.tenant.as_slice() != s.tenant.as_bytes().as_slice()
-        {
-            return Err(refused(
-                RpcStatus::NamespaceMismatch,
-                "the envelope scope is not the verified context's namespace",
-            ));
-        }
+        Self::same_scope(h, &req.ctx.scope)?;
         let body = wire::encode_list_buckets(req).map_err(|_| {
             refused(
                 RpcStatus::ProtocolViolation,
@@ -613,6 +633,98 @@ impl MetaClient {
                 malformed("the ListBucketsAnswer is outside its SEAM-03 shape"),
             )
         })
+    }
+
+    /// C2 `ListUploads` (method 12, pilot multipart listing): one page of the bucket's in-progress uploads.
+    ///
+    /// # Errors
+    /// [`MetaError`].
+    pub(crate) async fn list_uploads(
+        &self,
+        h: &MetaHeader,
+        req: &ListUploads,
+    ) -> Result<ListUploadsAnswer, MetaError> {
+        Self::same_scope(h, &req.ctx.scope)?;
+        let body = wire::encode_list_uploads(req).map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ListUploads request is outside its SEAM-03 shape",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::LIST_UPLOADS,
+                proto::envelope::Body::ListUploads(body),
+            )
+            .await?;
+        let a = wire::decode_list_uploads_answer(&bytes).map_err(|_| {
+            fail(
+                method::LIST_UPLOADS,
+                malformed("the ListUploadsAnswer is outside its SEAM-03 shape"),
+            )
+        })?;
+        // SEAM-07 INV-S3-12: a page larger than the request's max-uploads is never rendered
+        if a.uploads.len() > usize::from(req.max_uploads) {
+            return Err(fail(
+                method::LIST_UPLOADS,
+                malformed("the ListUploadsAnswer holds more uploads than max-uploads"),
+            ));
+        }
+        // the page starts after the request's markers (its order is the answer's shape check)
+        if a.uploads
+            .first()
+            .is_some_and(|u| !req.after_markers(&u.key, &u.upload))
+        {
+            return Err(fail(
+                method::LIST_UPLOADS,
+                malformed("the ListUploadsAnswer starts at or before the request's markers"),
+            ));
+        }
+        Ok(a)
+    }
+
+    /// C2 `ListParts` (method 13, pilot multipart listing): one page of an in-progress upload's parts.
+    ///
+    /// # Errors
+    /// [`MetaError`].
+    pub(crate) async fn list_parts(
+        &self,
+        h: &MetaHeader,
+        req: &ListParts,
+    ) -> Result<ListPartsAnswer, MetaError> {
+        Self::same_scope(h, &req.ctx.scope)?;
+        let body = wire::encode_list_parts(req).map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ListParts request is outside its SEAM-03 shape",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::LIST_PARTS,
+                proto::envelope::Body::ListParts(body),
+            )
+            .await?;
+        let a = wire::decode_list_parts_answer(&bytes).map_err(|_| {
+            fail(
+                method::LIST_PARTS,
+                malformed("the ListPartsAnswer is outside its SEAM-03 shape"),
+            )
+        })?;
+        // SEAM-07 INV-S3-12: never more than max-parts, and never a part at or below the marker
+        if a.parts.len() > usize::from(req.max_parts)
+            || a.parts
+                .first()
+                .is_some_and(|p| p.part_number <= req.part_number_marker)
+        {
+            return Err(fail(
+                method::LIST_PARTS,
+                malformed("the ListPartsAnswer is outside max-parts or the marker"),
+            ));
+        }
+        Ok(a)
     }
 
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps

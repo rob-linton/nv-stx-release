@@ -272,6 +272,18 @@ pub enum SuccessOutcome<'a> {
         /// The XML document.
         document: Vec<u8>,
     },
+    /// `ListMultipartUploads` (pilot): `200` with the page's `ListMultipartUploadsResult` document (§3.15), built and
+    /// checked by CP-021's `mpl_list::uploads_document`; this arm only frames it.
+    ListMultipartUploads {
+        /// The XML document.
+        document: Vec<u8>,
+    },
+    /// `ListParts` (pilot): `200` with the page's `ListPartsResult` document (§3.15), built and checked by CP-021's
+    /// `mpl_list::parts_document`; this arm only frames it.
+    ListParts {
+        /// The XML document.
+        document: Vec<u8>,
+    },
     /// `HeadBucket` (§3.8 row 4): `200` with no body and `x-amz-bucket-region`, the endpoint's signing region.
     HeadBucket {
         /// The endpoint's `signing_region` (OD-S3-06).

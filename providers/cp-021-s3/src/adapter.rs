@@ -220,6 +220,8 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::UploadPart => S3OperationId::UploadPart,
         Op::CompleteMultipartUpload => S3OperationId::CompleteMultipartUpload,
         Op::AbortMultipartUpload => S3OperationId::AbortMultipartUpload,
+        Op::ListMultipartUploads => S3OperationId::ListMultipartUploads,
+        Op::ListParts => S3OperationId::ListParts,
     }
 }
 
@@ -1471,7 +1473,9 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 headers,
                 body: Vec::new(),
             },
-            SuccessOutcome::ListObjectsV2 { document } => {
+            SuccessOutcome::ListObjectsV2 { document }
+            | SuccessOutcome::ListMultipartUploads { document }
+            | SuccessOutcome::ListParts { document } => {
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
                     status: 200,

@@ -1186,8 +1186,15 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
+    // methods 12 and 13 (the pilot multipart listings) are served the same way
+    for m in [12, 13] {
+        match run(a.serve_meta(&lb(), m, &req)) {
+            Err(ServeMetaError::Failed(e)) => assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE),
+            other => panic!("method {m}: {other:?}"),
+        }
+    }
     // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code
-    for m in [0, 5, 12, u16::MAX] {
+    for m in [0, 5, 14, u16::MAX] {
         assert!(
             matches!(
                 run(a.serve_meta(&lb(), m, &req)),

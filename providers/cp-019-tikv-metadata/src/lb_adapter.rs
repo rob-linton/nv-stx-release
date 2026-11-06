@@ -71,6 +71,8 @@ use nv_stx_types::{
 mod buckets;
 #[path = "lb_adapter_list.rs"]
 mod listing;
+#[path = "lb_adapter_mpl.rs"]
+mod multipart_listing;
 #[path = "lb_adapter_resolve.rs"]
 mod resolve;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
@@ -593,6 +595,11 @@ pub mod method {
     pub const LIST_OBJECTS: u16 = 10;
     /// The namespace's buckets for ListBuckets (bucket ops PR2a, 6 November 2026: the next free ID, SEAM-08 §3.20).
     pub const LIST_BUCKETS: u16 = 11;
+    /// Pilot multipart listing: a bucket's in-progress uploads (the next free ID after main's 11
+    /// `ListBuckets`, #777).
+    pub const LIST_UPLOADS: u16 = 12;
+    /// Pilot multipart listing: one upload's parts.
+    pub const LIST_PARTS: u16 = 13;
 }
 
 /// Why `serve_meta` gave no answer.
@@ -1046,6 +1053,16 @@ where
                 .map_err(ServeMetaError::Failed),
             method::LIST_BUCKETS => self
                 .list_buckets(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
+            method::LIST_UPLOADS => self
+                .list_uploads(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
+            method::LIST_PARTS => self
+                .list_parts(peer, body)
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),

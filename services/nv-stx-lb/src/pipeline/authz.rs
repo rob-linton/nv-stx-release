@@ -67,6 +67,9 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         | S3OperationId::UploadPart
         | S3OperationId::CompleteMultipartUpload => Some("s3:PutObject"),
         S3OperationId::AbortMultipartUpload => Some("s3:AbortMultipartUpload"),
+        // pilot multipart listing (AWS): the bucket's uploads, and one upload's parts on its object
+        S3OperationId::ListMultipartUploads => Some("s3:ListBucketMultipartUploads"),
+        S3OperationId::ListParts => Some("s3:ListMultipartUploadParts"),
         _ => None,
     }
 }
@@ -79,6 +82,7 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::HeadBucket
             | S3OperationId::GetBucketLocation
             | S3OperationId::DeleteBucket
+            | S3OperationId::ListMultipartUploads
     )
 }
 

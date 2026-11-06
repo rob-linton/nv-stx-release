@@ -133,7 +133,7 @@ pub fn parse_query(raw: &[u8]) -> Result<ListV2Args, S3Error> {
 }
 
 /// A `prefix`, `delimiter` or `start-after` value: decoded once, UTF-8, at most [`NAME_MAX`] bytes.
-fn name_value(raw: &[u8]) -> Result<Vec<u8>, S3Error> {
+pub(crate) fn name_value(raw: &[u8]) -> Result<Vec<u8>, S3Error> {
     let v = decode_once(raw).map_err(|_| S3Error::code(s3_codes::S3_URI_INVALID))?;
     // SEAM-07 INV-S3-11: an overrun is the precise error, never a truncation
     if v.len() > NAME_MAX {
@@ -146,7 +146,7 @@ fn name_value(raw: &[u8]) -> Result<Vec<u8>, S3Error> {
 }
 
 /// `max-keys`: decimal digits only, clamped to [`PAGE_MAX`].
-fn max_keys(raw: &[u8]) -> Result<u16, S3Error> {
+pub(crate) fn max_keys(raw: &[u8]) -> Result<u16, S3Error> {
     if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
         return Err(S3Error::code(s3_codes::S3_URI_INVALID));
     }
@@ -391,7 +391,7 @@ pub fn list_document_for(
 
 /// A key, prefix, delimiter or start-after in the document: percent-encoded under `encoding-type=url` (every byte but
 /// the unreserved set and `/`, so both URL decoders clients use read it back exactly), else XML text.
-fn name_text(name: &[u8], url: bool, out: &mut String) -> Result<(), S3Error> {
+pub(crate) fn name_text(name: &[u8], url: bool, out: &mut String) -> Result<(), S3Error> {
     if url {
         for &c in name {
             if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~' | b'/') {

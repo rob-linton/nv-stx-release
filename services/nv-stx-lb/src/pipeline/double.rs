@@ -40,6 +40,8 @@ pub(crate) const LIST_OBJECTS: u32 = 10;
 pub(crate) const LIST_BUCKETS: u32 = 11;
 /// The creation time every listed bucket answers (2026-11-06T00:00:00.000Z).
 pub(crate) const CREATED_AT_NS: i64 = 1_793_923_200_000_000_000;
+pub(crate) const LIST_UPLOADS: u32 = 12;
+pub(crate) const LIST_PARTS: u32 = 13;
 
 /// A credential's state at the double.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +231,34 @@ fn list_page(body: &[u8], one: bool) -> Vec<u8> {
     ok(proto::response_envelope::Body::ListObjectsAnswer(bytes))
 }
 
+/// The answer to every `ListUploads`: an empty page (the double holds no uploads).
+fn uploads_page(body: &[u8]) -> Vec<u8> {
+    wire::decode_list_uploads(body).expect("harness: the lb's ListUploads");
+    let a = nv_stx_metadata::lb_adapter::ListUploadsAnswer {
+        uploads: Vec::new(),
+        is_truncated: false,
+    };
+    let bytes = wire::encode_list_uploads_answer(&a).expect("harness: an uploads answer");
+    ok(proto::response_envelope::Body::ListUploadsAnswer(bytes))
+}
+
+/// The upload initiator every `ListParts` page names (not the bucket owner, so a document that swaps them shows).
+pub(crate) const PARTS_INITIATOR: [u8; 16] = [0x5A; 16];
+
+/// The answer to every `ListParts`: an empty page.
+fn parts_page(body: &[u8]) -> Vec<u8> {
+    wire::decode_list_parts(body).expect("harness: the lb's ListParts");
+    let a = nv_stx_metadata::lb_adapter::ListPartsAnswer {
+        initiator: nv_stx_types::id::PrincipalId::from_bytes(PARTS_INITIATOR)
+            .expect("harness: a principal"),
+        parts: Vec::new(),
+        is_truncated: false,
+        next_part_number_marker: 0,
+    };
+    let bytes = wire::encode_list_parts_answer(&a).expect("harness: a parts answer");
+    ok(proto::response_envelope::Body::ListPartsAnswer(bytes))
+}
+
 /// The ETag of the version [`resolved_plan`] answers, as storage stores it (quoted).
 pub(crate) const PLAN_ETAG: &str = "\"0123456789abcdef0123456789abcdef\"";
 
@@ -388,6 +418,8 @@ impl Double {
         match method {
             LIST_OBJECTS => list_page(body, self.list_entry),
             LIST_BUCKETS => self.list_buckets(namespace, body),
+            LIST_UPLOADS => uploads_page(body),
+            LIST_PARTS => parts_page(body),
             RESOLVE_READ if self.serves_plan => resolved_plan(body),
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
