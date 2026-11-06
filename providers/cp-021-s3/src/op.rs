@@ -26,6 +26,7 @@ pub enum Op {
     HeadBucket,
     GetBucketLocation,
     ListObjectsV2,
+    DeleteObjects,
     PutObject,
     CopyObject,
     GetObject,
@@ -137,6 +138,10 @@ pub fn classify<'a>(
             {
                 Op::ListObjectsV2
             }
+            // `?delete` and nothing else, no value (botocore sends `delete`; `delete=` is the same empty value)
+            b"POST" if matches!(ps.as_slice(), [(n, v)] if *n == b"delete" && v.is_none_or(<[u8]>::is_empty)) => {
+                Op::DeleteObjects
+            }
             _ => return Classified::NotImplemented,
         },
         // An object.
@@ -192,6 +197,8 @@ mod tests {
             ("HEAD", "/b", None, false, Op::HeadBucket),
             ("GET", "/b", Some("location"), false, Op::GetBucketLocation),
             ("GET", "/b", Some("location="), false, Op::GetBucketLocation),
+            ("POST", "/b", Some("delete"), false, Op::DeleteObjects),
+            ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
             (
                 "GET",
                 "/b",
@@ -291,7 +298,10 @@ mod tests {
         for (m, p, q, copy) in [
             ("GET", "/b", None, false), // ListObjects v1 (DEV-1)
             ("GET", "/b", Some("list-type=2&versions"), false), // a parameter ListObjectsV2 does not take
-            ("POST", "/b", Some("delete"), false),              // DeleteObjects (DEV-1)
+            ("POST", "/b", Some("delete=x"), false),            // DeleteObjects takes no value
+            ("POST", "/b", Some("delete&prefix=a"), false),     // nor another parameter
+            ("POST", "/b/k", Some("delete"), false),            // nor a key
+            ("POST", "/b", None, false),                        // a bucket POST is not an operation
             ("GET", "/b", Some("acl"), false),                  // bucket subresources
             ("GET", "/b", Some("location=x"), false),           // GetBucketLocation takes no value
             ("GET", "/b", Some("location&acl"), false),         // nor a second parameter

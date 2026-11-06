@@ -7,6 +7,7 @@
 
 use core::num::NonZeroU64;
 
+use nv_stx_errors::map::s3::S3Resource;
 use nv_stx_errors::map::s3::{RetryAfterRule, to_s3};
 use nv_stx_errors::registry::lookup;
 use nv_stx_errors::{ErrorCode, ErrorKind, NvStxError, auz, dm, err, net, s3 as codes};
@@ -213,6 +214,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::GetObject => S3OperationId::GetObject,
         Op::HeadObject => S3OperationId::HeadObject,
         Op::DeleteObject => S3OperationId::DeleteObject,
+        Op::DeleteObjects => S3OperationId::DeleteObjects,
         Op::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
         Op::UploadPart => S3OperationId::UploadPart,
         Op::CompleteMultipartUpload => S3OperationId::CompleteMultipartUpload,
@@ -676,6 +678,29 @@ pub(crate) fn s3_message(
         return kind.title();
     }
     template
+}
+
+/// The S3 `Code` and `Message` an error renders with, for an error document and for a DeleteObjects `<Error>` entry
+/// alike. An internal error is `InternalError` with `ERR_INTERNAL`'s message, nothing else (SEAM-20 INV-ERR-05); its
+/// registered code goes to the log only.
+pub(crate) fn error_mapping(e: &NvStxError, resource: S3Resource) -> (&'static str, &'static str) {
+    let mapping = to_s3(e, resource);
+    if mapping.http == 500 || mapping.code == "InternalError" {
+        tracing::error!(
+            err.code = e.entry().map_or("unregistered", |en| en.name()),
+            err.kind = e.kind().public_code(),
+            err.retry = e.retry().name(),
+            err.effect = e.effect().name(),
+            resource = ?resource,
+            "s3: an internal error rendered as InternalError; the client sees the request id only"
+        );
+        let message = lookup(err::ERR_INTERNAL).map_or(INTERNAL_FALLBACK, |en| en.message());
+        return (mapping.code, message);
+    }
+    let message = e.entry().map_or(INTERNAL_FALLBACK, |en| {
+        s3_message(en.name(), en.message(), en.kind())
+    });
+    (mapping.code, message)
 }
 
 pub(crate) fn xml_text(s: &str, out: &mut String) {
@@ -1151,6 +1176,14 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 headers,
                 body: Vec::new(),
             },
+            SuccessOutcome::DeleteObjects { document } => {
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: document,
+                }
+            }
             SuccessOutcome::PutObject { etag, version_id } => {
                 push("ETag", etag);
                 if let Some(v) = version_id.filter(|v| !v.is_empty()) {

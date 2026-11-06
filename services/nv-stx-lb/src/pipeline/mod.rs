@@ -8,7 +8,7 @@
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
 //! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, GetBucketLocation, ListBuckets,
-//!    CreateBucket and DeleteBucket go further, every other operation is 501 before any lookup (D3); a ListObjectsV2 query and the
+//!    CreateBucket, DeleteBucket and DeleteObjects go further, every other operation is 501 before any lookup (D3); a ListObjectsV2 query and the
 //!    bucket operations' checks are parsed here, before any lookup (SEAM-07 §3.13, §3.8 rows 1-4);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
@@ -59,6 +59,7 @@ pub(crate) mod clock;
 pub(crate) mod connection;
 mod counted;
 mod create_bucket;
+mod delete_objects;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
@@ -86,7 +87,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// its oracle is CP-021's `create_bucket_args`, and it is dispatched as a `Bucket` target, never as a normalized
 /// operation. DeleteBucket likewise (bucket ops PR2c): its oracle is CP-021's `delete_bucket_args`. GetBucketLocation
 /// (mc and the SDKs call it before a listing) is answered like HeadBucket, with HeadBucket's checks as its oracle.
-pub(crate) const SERVED: [S3OperationId; 10] = [
+/// DeleteObjects likewise (XO task, 6 November 2026): its oracle is CP-021's `delete_objects_args`, and each of its
+/// keys is relayed as the key DELETE CP-021's `delete::normalize_entry` makes of it.
+pub(crate) const SERVED: [S3OperationId; 11] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -97,6 +100,7 @@ pub(crate) const SERVED: [S3OperationId; 10] = [
     S3OperationId::ListBuckets,
     S3OperationId::CreateBucket,
     S3OperationId::DeleteBucket,
+    S3OperationId::DeleteObjects,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -445,6 +449,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // per SEAM-07 §3.14, DeleteObjects' body framing, bound and required digest, before any lookup
+        let delete_args = if p.op() == S3OperationId::DeleteObjects {
+            match nv_stx_cp_021_s3::delete::delete_objects_args(&p) {
+                Ok(a) => Some(a),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -477,6 +490,31 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
         let ev = &verified.evidence;
         // 6. Authorization
+        // 6d. DeleteObjects: the body, then one decision and one key DELETE per key (the first decision gates the
+        // request)
+        if let Some(args) = delete_args.as_ref() {
+            let b = delete_objects::Batch {
+                p: &p,
+                ev,
+                endpoint: &ep.binding,
+                grant: verified.grant,
+                restriction: verified.restriction.as_ref(),
+                header: &header,
+                args,
+            };
+            return match self.delete_objects(b, body).await {
+                Ok(response) => Answer {
+                    response,
+                    head_only: target.head_only,
+                    keep_alive,
+                    stage: Stage::Served,
+                    code: AnswerCode(None),
+                    op: Some(p.op()),
+                    streamed: None,
+                },
+                Err((e, stage)) => fail(e, stage),
+            };
+        }
         // 6a. ListBuckets: a namespace read naming no bucket, one C2 list and a per-bucket evaluation; never relayed.
         // CreateBucket: the same namespace read, then the namespace-target decision and one `Bucket` dispatch
         if matches!(

@@ -100,9 +100,22 @@ pub fn parse_complete(body: &[u8]) -> Result<Vec<CompletedPart>, S3Error> {
     Ok(parts)
 }
 
-struct Cursor<'a> {
+/// The schema-bound reader, shared with DeleteObjects' document (`crate::delete`).
+pub(crate) struct Cursor<'a> {
     b: &'a [u8],
     i: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// A cursor at the start of `b`.
+    pub(crate) fn new(b: &'a [u8]) -> Self {
+        Cursor { b, i: 0 }
+    }
+
+    /// Whether every byte was consumed.
+    pub(crate) fn at_end(&self) -> bool {
+        self.i == self.b.len()
+    }
 }
 
 impl Cursor<'_> {
@@ -110,7 +123,7 @@ impl Cursor<'_> {
         self.b.get(self.i..).unwrap_or_default()
     }
 
-    fn at(&self, s: &[u8]) -> bool {
+    pub(crate) fn at(&self, s: &[u8]) -> bool {
         self.rest().starts_with(s)
     }
 
@@ -122,7 +135,7 @@ impl Cursor<'_> {
         self.i = self.i.saturating_add(n).min(self.b.len());
     }
 
-    fn ws(&mut self) {
+    pub(crate) fn ws(&mut self) {
         while self
             .peek()
             .is_some_and(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
@@ -133,7 +146,7 @@ impl Cursor<'_> {
 
     /// Optional whitespace, at most one leading `<?xml ...?>` declaration, then whitespace. Any other `<?` or `<!` (a
     /// DTD, comment or CDATA section) is refused (SEAM-07 INV-S3-08).
-    fn prolog(&mut self) -> Result<(), S3Error> {
+    pub(crate) fn prolog(&mut self) -> Result<(), S3Error> {
         self.ws();
         if self.at(b"<?xml") && self.rest().get(5).is_some_and(|c| c.is_ascii_whitespace()) {
             let end = find(self.rest(), b"?>").ok_or_else(malformed)?;
@@ -165,7 +178,7 @@ impl Cursor<'_> {
     }
 
     /// `<name>`, or on the root `<name xmlns="...">`: the namespace is the only attribute anywhere.
-    fn open(&mut self, want: &str, root: bool) -> Result<(), S3Error> {
+    pub(crate) fn open(&mut self, want: &str, root: bool) -> Result<(), S3Error> {
         let got = self.open_any()?;
         if got != want.as_bytes() {
             return Err(malformed());
@@ -174,7 +187,7 @@ impl Cursor<'_> {
     }
 
     /// `<name` with any name, consumed up to the name. `<!` and `<?` here are refused.
-    fn open_any(&mut self) -> Result<Vec<u8>, S3Error> {
+    pub(crate) fn open_any(&mut self) -> Result<Vec<u8>, S3Error> {
         if !self.at(b"<") || self.at(b"</") || self.at(b"<!") || self.at(b"<?") {
             return Err(malformed());
         }
@@ -184,7 +197,7 @@ impl Cursor<'_> {
 
     /// The rest of an open tag: none, or on the root one `xmlns="..."`, then `>`. A self-closing tag is refused: every
     /// element of this document has content.
-    fn attributes(&mut self, root: bool) -> Result<(), S3Error> {
+    pub(crate) fn attributes(&mut self, root: bool) -> Result<(), S3Error> {
         self.ws();
         if root && self.at(b"xmlns") {
             self.bump(5);
@@ -224,7 +237,7 @@ impl Cursor<'_> {
     }
 
     /// `</name>`.
-    fn close(&mut self, want: &str) -> Result<(), S3Error> {
+    pub(crate) fn close(&mut self, want: &str) -> Result<(), S3Error> {
         if !self.at(b"</") {
             return Err(malformed());
         }
@@ -242,7 +255,7 @@ impl Cursor<'_> {
 
     /// Character data up to the next `<`, entities decoded: the five predefined ones and decimal or hex character
     /// references to ASCII. Bounded by `max` decoded bytes.
-    fn text(&mut self, max: usize) -> Result<Vec<u8>, S3Error> {
+    pub(crate) fn text(&mut self, max: usize) -> Result<Vec<u8>, S3Error> {
         let mut out = Vec::new();
         loop {
             match self.peek() {

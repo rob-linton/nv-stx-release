@@ -17,6 +17,9 @@ nv-stx-s3    = { workspace = true }
 aws-lc-rs    = { workspace = true }
 # SEAM-07 §3.11 (OD-S3-15): CRC32 and CRC32C of the aws-chunked trailer checksum; [library], default features off, `std`
 crc-fast     = { workspace = true }
+# SEAM-07 §3.14: DeleteObjects' Content-MD5 compared with the body's MD5; [library], pure Rust, already in the graph (lb,
+# object-io)
+md-5         = { workspace = true }
 # SEAM-07 §3.9 (C2): the adapter builds the evidence and the normalized operation from SEAM-02 identity types
 nv-stx-types  = { workspace = true }
 # SEAM-07 §3.22, SEAM-20 §3.20 (C2): S3Error carries a registered code; render_error maps it through map::s3

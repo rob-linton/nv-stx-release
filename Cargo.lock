@@ -2250,6 +2250,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "crc-fast",
+ "md-5",
  "nv-stx-errors",
  "nv-stx-locks",
  "nv-stx-s3",

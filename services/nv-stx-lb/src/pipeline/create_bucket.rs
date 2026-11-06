@@ -79,14 +79,16 @@ fn pins(d: &NamespaceDecided, config: u64) -> px::PinnedGenerations {
     }
 }
 
-/// Reads and validates the whole `CreateBucketConfiguration` body (CP-021 bounded it at 1,024 bytes).
-async fn read_body<R: AsyncBufRead + Unpin>(
-    c: &Create<'_, '_>,
+/// Reads and validates a whole control body: CreateBucket's `CreateBucketConfiguration` (CP-021 bounded it at 1,024
+/// bytes) or DeleteObjects' `Delete` (bounded at 8 MiB by `delete_objects_args`).
+pub(super) async fn read_body<R: AsyncBufRead + Unpin>(
+    p: &ParsedRequest<'_>,
+    header: &MetaHeader,
     validator: Box<dyn nv_stx_s3::adapter::BodyValidator>,
     body: &mut R,
 ) -> Result<Vec<u8>, S3Error> {
     let mut validator = validator;
-    let mut left = match c.p.framing() {
+    let mut left = match p.framing() {
         Framing::None => 0,
         Framing::Length(n) => n,
         // CP-021's create_bucket_args refused every other framing
@@ -96,8 +98,7 @@ async fn read_body<R: AsyncBufRead + Unpin>(
     let mut out = [0u8; 1024];
     while left > 0 {
         // SEAM-07 INV-S3-07: a stalled body is bounded by the body progress deadline and the request's own
-        let wait = c
-            .header
+        let wait = header
             .deadline
             .remaining(std::time::Instant::now())
             .unwrap_or_default()
@@ -153,7 +154,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         let accepted = c.accepted;
         let validator = self.adapter.body_validator(c.p, c.ev, &self.keys)?;
-        let config = read_body(&c, validator, body).await?;
+        let config = read_body(c.p, c.header, validator, body).await?;
         nv_stx_cp_021_s3::bucket::create_bucket_config(&config, c.region)?;
         let authority = AuthenticatedNamespaceAuthority::from_s3(&c.decided.input, accepted)
             .map_err(|r| S3Error::code(authz::authority_code(r)))?;

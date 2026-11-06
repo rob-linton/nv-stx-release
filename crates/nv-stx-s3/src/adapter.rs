@@ -178,6 +178,12 @@ pub enum SuccessOutcome<'a> {
     },
     /// `DeleteBucket` (§3.8 row 3): `204` with no body.
     DeleteBucket,
+    /// `DeleteObjects` (§3.14): `200` with the `DeleteResult` document CP-021 built from the per-key outcomes
+    /// (`delete::delete_result_document`), so this arm only frames it.
+    DeleteObjects {
+        /// The XML document.
+        document: Vec<u8>,
+    },
     /// `PutObject`: `200` with the ETag as storage stored it (already quoted) and, for a versioned bucket, the version
     /// ID.
     PutObject {

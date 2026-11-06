@@ -2367,7 +2367,7 @@ fn the_evaluator_mapping_never_falls_back_to_owner_only() {
 }
 
 /// The op gate against its oracle, CP-021's `normalize`: for every operation CP-021's `parse_head` can classify (its
-/// DEV-0 subset, the 14 below), a request signed by the independent client signer that `parse_head` classifies as that
+/// DEV-0 subset, GetBucketLocation and DeleteObjects, the 16 below), a request signed by the independent client signer that `parse_head` classifies as that
 /// operation is authenticated through the lb's `authn::authenticate`, then normalized. SERVED holds the operation iff
 /// `normalize` answers it; every other one is `S3_OPERATION_UNSUPPORTED` (501). Operations outside the subset never
 /// reach the gate: `parse_head` itself answers them 501, so they have no request to build here.
@@ -2379,8 +2379,13 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     type Headers = &'static [(&'static str, &'static str)];
     const CL: Headers = &[("content-length", "0")];
     const COPY: Headers = &[("content-length", "0"), ("x-amz-copy-source", "/own/src")];
-    let cases: [Case; 15] = [
+    const DEL: Headers = &[
+        ("content-length", "64"),
+        ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
+    ];
+    let cases: [Case; 16] = [
         (O::ListBuckets, "GET", "/", "", &[]),
+        (O::DeleteObjects, "POST", "/own", "delete", DEL),
         (O::CreateBucket, "PUT", "/newb", "", CL),
         (O::DeleteBucket, "DELETE", "/own", "", &[]),
         (O::HeadBucket, "HEAD", "/own", "", &[]),
@@ -2436,6 +2441,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::DeleteBucket {
                 // dispatched as a Bucket target too: CP-021's DeleteBucket checks
                 nv_stx_cp_021_s3::bucket::delete_bucket_args(p)
+            } else if p.op() == O::DeleteObjects {
+                // never normalized as a whole: CP-021's DeleteObjects checks; each key becomes a key DELETE
+                nv_stx_cp_021_s3::delete::delete_objects_args(p).map(|_| ())
             } else {
                 adapter.normalize(p, &ev).map(|_| ())
             };
@@ -3232,4 +3240,198 @@ fn ct_s3_50_a_head_request_gets_no_body_and_keeps_the_connection() {
     );
     assert_eq!(served.matches("Content-Length").count(), 1, "{served}");
     assert_authorized_503(next.as_ref(), "the connection serves the next request");
+}
+
+// ---- DeleteObjects ---------------------------------------------------------------------------------------------
+
+/// Two keys, as `aws s3 rm --recursive` sends them (no declaration).
+const DEL_BODY: &[u8] =
+    b"<Delete><Object><Key>k1</Key></Object><Object><Key>k2</Key></Object></Delete>";
+/// Python: `base64.b64encode(hashlib.md5(DEL_BODY).digest())`.
+const DEL_MD5: &str = "CmeVhOioywlUL5daLcZJ+w==";
+
+/// A signed `POST /{bucket}?delete` carrying `body` with `Content-MD5: md5`.
+fn delete_objects(bucket: &str, akid: &str, secret: &str, body: &[u8], md5: &str) -> Vec<u8> {
+    let len = body.len().to_string();
+    signed_query_at(
+        "POST",
+        NAME,
+        &format!("/{bucket}"),
+        "delete",
+        &[("content-length", len.as_str()), ("content-md5", md5)],
+        akid,
+        secret,
+        0,
+    )
+}
+
+/// The probe's accepted pair lists, one per accepted decision.
+type AcceptedPairs = Vec<Vec<(nv_stx_types::PolicyGuardKey, u64)>>;
+
+/// The answers to `reqs` (head, body), in order, each on its own connection carrying its body, on one pipeline over a
+/// real session served by `d`; with the probe's accepted pair lists.
+fn answers_with_bodies(
+    tag: &str,
+    d: Double,
+    reqs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> (Vec<Answer>, Arc<Double>, AcceptedPairs) {
+    let d = Arc::new(d);
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let ((out, accepted), _, _) = with_streams(&c, storage, sc, async move |client| {
+        let p = pipeline(directory(NAME), true, client);
+        let mut out = Vec::new();
+        for (head, body) in reqs {
+            let mut conn = tokio::io::join(&body[..], Vec::new());
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            out.push(
+                p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)
+                    .await,
+            );
+        }
+        let accepted = p.probe.accepted.lock().unwrap().clone();
+        (out, accepted)
+    });
+    (out, d, accepted)
+}
+
+/// DeleteObjects tenancy (XO task, 6 November 2026; SEAM-07 INV-S3-15, INV-S3-14). The first key's decision gates the
+/// whole request.
+/// PRESERVE: the bucket owner's request passes its body checks and the first key's decision (`s3:DeleteObject` on the
+/// object, at that key's policy stripe) and is accepted; with no EXEC client that is the not-ready 503 at
+/// `Stage::Authorized`, which only an accepted decision reaches.
+/// DENY: a member who does not own the bucket is `403 AccessDenied` for the whole request, and a bucket of another
+/// namespace (`b`, only in B) is `404 NoSuchBucket` for the whole request, byte for byte as a bucket that exists
+/// nowhere; neither is a `200` listing a refusal per key.
+#[test]
+fn delete_objects_another_owner_is_403_another_namespace_404_and_the_owner_is_accepted() {
+    let body = DEL_BODY.to_vec();
+    let (a, d, accepted) = answers_with_bodies(
+        "p-dobj",
+        world(),
+        vec![
+            (
+                delete_objects("own", OWNER_KEY, SECRET, DEL_BODY, DEL_MD5),
+                body.clone(),
+            ),
+            (
+                delete_objects("own", OTHER_KEY, OTHER_SECRET, DEL_BODY, DEL_MD5),
+                body.clone(),
+            ),
+            (
+                delete_objects("b", OWNER_KEY, SECRET, DEL_BODY, DEL_MD5),
+                body.clone(),
+            ),
+            (
+                delete_objects("nowhere", OWNER_KEY, SECRET, DEL_BODY, DEL_MD5),
+                body,
+            ),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code, a[0].op),
+        (
+            503,
+            Stage::Authorized,
+            dep::DEP_NOT_READY.into(),
+            Some(S3OperationId::DeleteObjects)
+        ),
+        "PRESERVE the owner: accepted, got {:?}",
+        a[0].code.name()
+    );
+    // the owner's first key was decided at its own stripe, as a key DELETE of `k1` would be
+    use nv_stx_types::PolicyGuardKey as K;
+    let own = double::bucket_id(&A, b"own");
+    let stripe = authz::stripe_of(&nv_stx_types::id::BucketId::from_bytes(own).unwrap(), b"k1");
+    assert_eq!(accepted.len(), 1, "one accepted decision: {accepted:?}");
+    assert!(
+        accepted[0]
+            .iter()
+            .any(|(k, _)| *k == K::NsPolicy { stripe }),
+        "the first key's stripe {stripe}: {accepted:?}"
+    );
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "another member's request on the owner's bucket",
+    );
+    assert_eq!(a[1].code, auz::AUZ_DENIED);
+    assert_eq!(a[1].stage, Stage::Authz);
+    for (x, what) in [
+        (&a[2], "a bucket of namespace B"),
+        (&a[3], "a bucket that exists nowhere"),
+    ] {
+        assert_refused(x, 404, "NoSuchBucket", what);
+        assert_eq!(x.code, err::ERR_CONCEALED_NOT_FOUND, "{what}");
+        assert!(!String::from_utf8_lossy(&x.response.body).contains("DeleteResult"));
+    }
+    assert_eq!(
+        masked(&a[2]),
+        masked(&a[3]),
+        "a foreign bucket answers as an absent one"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+}
+
+/// DeleteObjects' body checks (SEAM-07 §3.14, §3.3), each paired with the owner's accepted request above.
+/// DENY: no digest is `400 InvalidDigest` before any lookup; a `Content-MD5` that does not match the body is `400
+/// BadDigest` and 1,001 keys `400 MalformedXML`, both after authentication and before any decision.
+#[test]
+fn delete_objects_body_refusals_come_before_any_decision() {
+    let no_digest = signed_query_at(
+        "POST",
+        NAME,
+        "/own",
+        "delete",
+        &[("content-length", "77")],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-dobj-nodigest", world(), no_digest);
+    assert_refused(&a, 400, "InvalidDigest", "no Content-MD5 and no checksum");
+    assert_eq!(a.stage, Stage::Parse);
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+    let many: Vec<u8> = {
+        let mut s = b"<Delete>".to_vec();
+        for i in 0..1001 {
+            s.extend_from_slice(format!("<Object><Key>k{i}</Key></Object>").as_bytes());
+        }
+        s.extend_from_slice(b"</Delete>");
+        s
+    };
+    let (a, d, accepted) = answers_with_bodies(
+        "p-dobj-body",
+        world(),
+        vec![
+            (
+                // the empty body's MD5 (RFC 1321 test suite) over a non-empty body
+                delete_objects(
+                    "own",
+                    OWNER_KEY,
+                    SECRET,
+                    DEL_BODY,
+                    "1B2M2Y8AsgTpgAmY7PhCfg==",
+                ),
+                DEL_BODY.to_vec(),
+            ),
+            (
+                // Python: base64.b64encode(hashlib.md5(many).digest())
+                delete_objects("own", OWNER_KEY, SECRET, &many, "qH4RsE4XBX79uAjxcaE8IQ=="),
+                many.clone(),
+            ),
+        ],
+    );
+    assert_refused(&a[0], 400, "BadDigest", "a Content-MD5 of other bytes");
+    assert_refused(&a[1], 400, "MalformedXML", "1,001 keys");
+    assert!(a.iter().all(|x| x.stage == Stage::Parse));
+    assert!(accepted.is_empty(), "no decision for a refused body");
+    assert!(
+        d.policy_keys.lock().unwrap().is_empty(),
+        "no ReadPolicyState for a refused body"
+    );
 }

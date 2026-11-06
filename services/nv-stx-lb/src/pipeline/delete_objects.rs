@@ -1,0 +1,219 @@
+//! DeleteObjects past authentication (XO task, 6 November 2026): `aws s3 rm --recursive` and `aws s3 sync --delete`.
+//!
+//! 1. The body (at most 8 MiB, bounded by CP-021's `delete_objects_args` before any lookup) through CP-021's body
+//!    validator, so a signed payload hash is checked; then the `Content-MD5` or `x-amz-checksum-*` the request named
+//!    (SEAM-07 §3.14, `400 BadDigest` on a mismatch); then the bounded parse (at most 1,000 keys, `400 MalformedXML`).
+//!    Nothing is decided or deleted for a refused body.
+//! 2. Each key, in document order, exactly as a `DELETE /{bucket}/{key}`: its own decision (`s3:DeleteObject` on the
+//!    object, its policy stripe; SEAM-07 INV-S3-15 "authorization per object"), `from_s3`, then the relay's key DELETE
+//!    (`ResolveRead`, one kind `ObjectDelete` capability for the resolved generation, one unary EXEC `Dispatch`). Each
+//!    entry runs under its own `RequestId` (minted by the lb kernel), since the storage worker deduplicates dispatches
+//!    by request (SEAM-08 §3.9); the trace stays the request's (SEAM-18 INV-TEL-45: its root is the client request).
+//! 3. The bucket gate: until one entry's decision has been accepted, a decision refusal answers the whole request.
+//!    Another owner's bucket is therefore `403 AccessDenied` and a bucket outside the endpoint's namespace `404
+//!    NoSuchBucket`, as for any request on that bucket, never a `200` listing a refusal per key. After that, a key's
+//!    refusal is its `<Error>` entry; the request is not atomic (§3.14).
+//! 4. CP-021 renders `200` with the `DeleteResult` document, `Quiet` honoured.
+
+use nv_stx_cp_021_s3::delete::{self, DeleteArgs, KeyOutcome};
+use nv_stx_errors::{ErrorCode, dep, err};
+use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_s3::adapter::{
+    ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
+};
+use nv_stx_s3::op::{S3OperationId, VerifiedRequestEvidence};
+use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
+use nv_stx_types::id::{RequestId, RequestKind};
+use tokio::io::{AsyncBufRead, AsyncWrite};
+
+use super::authn::GrantFacts;
+use super::exec::ExecClient;
+use super::{Pipeline, Stage, authz, create_bucket, relay};
+use crate::meta::MetaHeader;
+use crate::serve::respond::Entropy;
+
+/// What one DeleteObjects carries past authentication.
+pub(super) struct Batch<'r, 'p> {
+    /// The parsed request.
+    pub(super) p: &'r ParsedRequest<'p>,
+    /// The verified request.
+    pub(super) ev: &'r VerifiedRequestEvidence,
+    /// The endpoint the request arrived on.
+    pub(super) endpoint: &'r EndpointBindingRef,
+    /// The verified grant's binding.
+    pub(super) grant: GrantFacts,
+    /// The verified grant's restriction.
+    pub(super) restriction: Option<&'r CredentialRestrictionView>,
+    /// The request's META header.
+    pub(super) header: &'r MetaHeader,
+    /// CP-021's head checks' result.
+    pub(super) args: &'r DeleteArgs,
+}
+
+/// Why one entry was not deleted.
+enum Failed {
+    /// Its decision refused it (the bucket gate while no decision has been accepted).
+    Decision(S3Error),
+    /// Authorized, and no EXEC client: the not-ready 503 (the whole request while no decision has been accepted).
+    NotReady,
+    /// Its delete, after an accepted decision.
+    Delete(S3Error),
+}
+
+fn internal(what: &str) -> S3Error {
+    tracing::error!(what, "a DeleteObjects cannot be formed");
+    S3Error::code(err::ERR_INTERNAL)
+}
+
+impl<C: MonotonicClock> Pipeline<C> {
+    /// One DeleteObjects answer; `body` is the connection after the head.
+    ///
+    /// # Errors
+    /// The whole request's refusal and its stage: the body's, the bucket gate's (403, 404), or the not-ready 503.
+    pub(super) async fn delete_objects<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        b: Batch<'_, '_>,
+        body: &mut R,
+    ) -> Result<S3Response, (S3Error, Stage)> {
+        let parse = |e| (e, Stage::Parse);
+        let validator = self
+            .adapter
+            .body_validator(b.p, b.ev, &self.keys)
+            .map_err(parse)?;
+        let raw = create_bucket::read_body(b.p, b.header, validator, body)
+            .await
+            .map_err(parse)?;
+        // SEAM-07 INV-S3-20: (§3.14) the digest is checked over the whole body before any byte of it counts
+        delete::check_digest(&b.args.digest, &raw).map_err(parse)?;
+        let doc = delete::parse_delete(&raw).map_err(parse)?;
+        drop(raw);
+        let Some(bucket) = b.p.bucket() else {
+            return Err((internal("bucket"), Stage::Authz));
+        };
+        // D9-4c: one session for the whole request; each entry's capability is minted under its key
+        let picked = self.exec.as_ref().map(super::exec::ExecPool::pick);
+        let exec = picked.as_deref();
+        let mut gated = false;
+        let mut errors: Vec<Option<S3Error>> = Vec::with_capacity(doc.keys.len());
+        for key in &doc.keys {
+            match self.delete_entry(&b, bucket, key, exec, body).await {
+                Ok(()) => {
+                    gated = true;
+                    errors.push(None);
+                }
+                Err(Failed::Decision(e)) if !gated => return Err((e, Stage::Authz)),
+                Err(Failed::NotReady) if !gated => {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
+                }
+                Err(Failed::NotReady) => errors.push(Some(S3Error::code(dep::DEP_NOT_READY))),
+                Err(Failed::Delete(e)) => {
+                    gated = true;
+                    errors.push(Some(e));
+                }
+                Err(Failed::Decision(e)) => errors.push(Some(e)),
+            }
+        }
+        let outcomes: Vec<KeyOutcome<'_>> = doc
+            .keys
+            .iter()
+            .zip(&errors)
+            .map(|(key, e)| KeyOutcome {
+                key,
+                error: e.as_ref().map(S3Error::error),
+            })
+            .collect();
+        let failed = errors.iter().filter(|e| e.is_some()).count();
+        tracing::info!(
+            keys = doc.keys.len(),
+            failed,
+            quiet = doc.quiet,
+            "s3: DeleteObjects answered"
+        );
+        let document = delete::delete_result_document(doc.quiet, &outcomes);
+        Ok(self.adapter.render_success(
+            SuccessOutcome::DeleteObjects { document },
+            &b.header.request_id,
+        ))
+    }
+
+    /// One entry: its decision, its authority, and the relay's key DELETE, under the entry's own `RequestId`.
+    async fn delete_entry<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        b: &Batch<'_, '_>,
+        bucket: &[u8],
+        key: &[u8],
+        exec: Option<&ExecClient>,
+        body: &mut R,
+    ) -> Result<(), Failed> {
+        // SEAM-02 INV-DM-24: kernel-minted and random; an entropy failure is an error, never a substitute
+        let request_id: RequestId =
+            nv_stx_kernel::ids::mint::<nv_stx_kernel::ids::Lb, RequestKind>(&mut Entropy::new())
+                .map_err(|_| Failed::Decision(internal("an entry's request id")))?;
+        let header = MetaHeader {
+            request_id,
+            ..b.header.clone()
+        };
+        tracing::debug!(entry = %request_id.to_text(), "s3: a DeleteObjects entry");
+        let parts = authz::DecideParts {
+            endpoint: b.endpoint,
+            cluster: self.cluster,
+            op: S3OperationId::DeleteObject,
+            key: Some(key),
+            evidence: b.ev,
+            grant: b.grant,
+            restriction: b.restriction,
+        };
+        // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe
+        let refused = |code: ErrorCode| Failed::Decision(S3Error::code(code));
+        let answer = authz::read_policy_state(&self.meta, &header, b.ev, bucket, Some(key))
+            .await
+            .map_err(refused)?;
+        let decided = authz::decide(&parts, &answer).map_err(refused)?;
+        #[cfg(test)]
+        self.probe
+            .accepted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(
+                decided
+                    .accepted
+                    .guards()
+                    .pairs()
+                    .map(|(k, g)| (k.clone(), g.get()))
+                    .collect(),
+            );
+        let authority = AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted)
+            .map_err(|r| match authz::authority_code(r) {
+                c if c == dep::DEP_NOT_READY => Failed::NotReady,
+                c => refused(c),
+            })?;
+        #[cfg(test)]
+        self.probe
+            .authorities
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // after the decision, as a key DELETE normalizes after it (a key the parser accepted is always a SEAM-02 key; the
+        // bucket answered the decision, so its name is valid)
+        let normalized =
+            delete::normalize_entry(b.p, b.ev, key, request_id).map_err(Failed::Delete)?;
+        let Some(exec) = exec else {
+            return Err(Failed::NotReady);
+        };
+        let r = relay::Relay {
+            p: b.p,
+            ev: b.ev,
+            decided: &decided,
+            authority: &authority,
+            header: &header,
+            key: None,
+            close: false,
+        };
+        // the same path as `DELETE /{bucket}/{key}`: an absent key, a current delete marker and a key removed between
+        // the resolution and the commit are all deleted (§3.14: idempotent)
+        self.relay_normalized(exec, r, normalized, key, body)
+            .await
+            .map(|_| ())
+            .map_err(Failed::Delete)
+    }
+}

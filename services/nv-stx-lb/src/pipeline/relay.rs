@@ -339,7 +339,37 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<Relayed, S3Error> {
         // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed; a HEAD is `head`'s.
         // Every other operation is refused here, by name, never taken for another (a LIST would reach the PUT path)
-        let (get, delete) = match r.p.op() {
+        if !matches!(
+            r.p.op(),
+            S3OperationId::GetObject | S3OperationId::PutObject | S3OperationId::DeleteObject
+        ) {
+            tracing::error!(op = ?r.p.op(), "an operation that is not relayed reached the relay");
+            return Err(code(err::ERR_INTERNAL));
+        }
+        let normalized = self.adapter.normalize(r.p, r.ev)?;
+        let Some(key_bytes) = r.p.key() else {
+            return Err(code(err::ERR_INTERNAL));
+        };
+        self.relay_normalized(exec, r, normalized, key_bytes, body)
+            .await
+    }
+
+    /// [`Self::relay`] past normalization: `normalized` is the operation relayed and `key_bytes` its key. A
+    /// DeleteObjects entry comes here directly, as the key DELETE CP-021 normalized it to
+    /// (`delete::normalize_entry`), so every key DELETE takes this one path.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response (or the entry's `<Error>`) renders.
+    pub(crate) async fn relay_normalized<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        exec: &ExecClient,
+        r: Relay<'_, '_>,
+        mut normalized: nv_stx_s3::op::NormalizedOperation,
+        key_bytes: &[u8],
+        body: &mut R,
+    ) -> Result<Relayed, S3Error> {
+        // SEAM-07 INV-S3-22: by the normalized operation, never another taken for it
+        let (get, delete) = match normalized.op {
             S3OperationId::GetObject => (true, false),
             S3OperationId::PutObject => (false, false),
             S3OperationId::DeleteObject => (false, true),
@@ -349,16 +379,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
         };
         let peer = exec.peer();
-        let mut normalized = self.adapter.normalize(r.p, r.ev)?;
         // checked below against the version this GET pins, then never sent (the v1 wire has no conditions)
         let conditions = core::mem::take(&mut normalized.conditions);
         let scope = *r.authority.scope();
         let eh = MetaHeader {
             scope: envelope_scope(&scope, &r.decided.view),
             ..r.header.clone()
-        };
-        let Some(key_bytes) = r.p.key() else {
-            return Err(code(err::ERR_INTERNAL));
         };
         let key = ObjectKey::from_wire_bytes(key_bytes).map_err(|_| code(err::ERR_INTERNAL))?;
         let bucket = r.decided.bucket.clone();
