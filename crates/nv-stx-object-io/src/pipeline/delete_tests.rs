@@ -58,6 +58,8 @@ fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxE
             key: &key,
             generation: generation(g),
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            now_ns: 1_762_000_000_000_000_000,
         },
     ))
 }
@@ -91,8 +93,9 @@ fn r2_allow_unversioned_delete_of_the_current_generation_removes_it() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
     {
         let s = md.0.lock().unwrap();
-        // version, order and release removed; the head rewritten in place; the DELETE's marker added
-        assert_eq!(s.rows.len(), rows_before - 3 + 1);
+        // version, order and release removed; the head rewritten in place; the DELETE's marker added, and (WP-D0-13
+        // task 6) its gc.handoff event, in the partition the PUT's audit event already opened
+        assert_eq!(s.rows.len(), rows_before - 3 + 2);
         let m = s.markers.last().unwrap();
         assert_eq!(m.commit_id, vec![0xD0; 16]);
         assert_eq!(m.generation, vec![GEN_A; 16]);

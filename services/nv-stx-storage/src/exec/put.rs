@@ -997,8 +997,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
         // WP-D0-11 (e): the IDs of the publication's T1 audit record and of the outbox event carrying it (SEAM-02 0x00A3,
         // 0x0022: the storage kernel's), drawn before anything is published
-        let (Ok(audit_event_id), Ok(outbox_event_id)) = (
+        // WP-D0-13 task 6: and of the `gc.handoff` events an overwrite, and a chunked PUT's first chunk, commit with
+        let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id)) = (
             ids::mint::<Storage, AuditEventKind>(&mut self.entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
             ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
         ) else {
             let r = internal(PutCheck::Engine);
@@ -1022,6 +1024,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 chunks: &[],
                 audit_event_id,
                 outbox_event_id,
+                handoff_event_id,
+                staged_event_id: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1035,6 +1039,17 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let committed = publisher.commit_part(&req).await;
             return self.part_committed(&part, committed, &prepared.etag, audit);
         }
+        let staged_event_id = if chunks.is_empty() {
+            None
+        } else {
+            match ids::mint::<Storage, OutboxEventKind>(&mut self.entropy) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    let r = internal(PutCheck::Engine);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
+            }
+        };
         let req = PublishRequest {
             ctx: &self.ctx,
             put: &self.req,
@@ -1048,6 +1063,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             chunks: &chunks,
             audit_event_id,
             outbox_event_id,
+            handoff_event_id,
+            staged_event_id,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;

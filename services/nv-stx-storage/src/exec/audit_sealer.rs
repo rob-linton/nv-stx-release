@@ -255,6 +255,19 @@ pub(crate) fn plan(
     }))
 }
 
+/// WP-D0-13 task 6: the order to read on from when `page` (one `outbox_after` read) is full and holds no audit event:
+/// nothing in it is sealed, so the sealer reads past it rather than stalling there. `None`: plan over this page.
+pub(crate) fn skip_past(page: &[(OutboxEventKey, OutboxEvent)]) -> Option<u64> {
+    let audit = event_type(EventClass::AuditRequired);
+    let full = page.len() == MAX_OUTBOX_READ as usize;
+    match page.last() {
+        Some((k, _)) if full && !page.iter().any(|(_, e)| e.r#type == audit) => {
+            Some(k.commit_order)
+        }
+        _ => None,
+    }
+}
+
 /// Seals `p` for `scope`'s namespace and `partition`, at `sealed_unix_ns`, by `node`; signed when `signer` is present.
 ///
 /// # Errors
@@ -519,7 +532,19 @@ impl AuditSealer {
                 c.record.consumer_fence,
             )
         });
-        let events = t.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+        // WP-D0-13 task 6: the outbox also carries `gc.handoff` events, which a batch's range spans but never holds, and
+        // a batch is never empty. A full page with no audit event is skipped and the next one read, so a run of them
+        // (a burst of DELETEs, say) never stalls the sealer at one page; the run ends at the audit event that made the
+        // partition dirty, and the batch's range still starts at `acked + 1`. The read stays bounded by the
+        // transaction's deadline.
+        let mut after = acked;
+        let events = loop {
+            let page = t.outbox_after(partition, after, MAX_OUTBOX_READ).await?;
+            match skip_past(&page) {
+                Some(next) => after = next,
+                None => break page,
+            }
+        };
         if events.is_empty() {
             return Ok(None);
         }
