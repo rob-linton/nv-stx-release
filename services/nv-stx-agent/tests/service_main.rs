@@ -566,6 +566,18 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     let err = stderr_of(&mut child);
     assert_eq!(st.code(), Some(0), "{st:?} {err}");
     assert!(err.contains("stopped on SIGTERM"), "{err}");
+    // WP-D0-11 task 1: the agent's events are nvstx.log.v1 lines in its bounded log file under the state root
+    let log =
+        std::fs::read_to_string(b.state.join("log/log.v1.jsonl")).expect("the agent's log file");
+    assert!(
+        log.lines()
+            .all(|l| l.starts_with("{\"schema\":\"nvstx.log.v1\"")),
+        "{log}"
+    );
+    assert!(
+        log.contains("\"svc\":\"agent\"") && log.contains("node identity ready"),
+        "{log}"
+    );
     assert!(
         err.contains("activated now"),
         "first start activates: {err}"

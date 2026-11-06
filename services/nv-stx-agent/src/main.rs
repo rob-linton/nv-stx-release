@@ -68,6 +68,9 @@ mod footprint;
 // 69) and the service main. The items steps 3-10 will read (later slices) carry their own `dead_code` allows.
 mod lifecycle;
 
+// WP-D0-11 task 1: the agent's nvstx.log.v1 subscriber and its bounded log file
+mod log_sink;
+
 mod mgmt;
 
 mod build_info {
