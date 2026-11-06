@@ -2511,6 +2511,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 
@@ -2779,6 +2780,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 

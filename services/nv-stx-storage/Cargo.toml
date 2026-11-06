@@ -35,7 +35,10 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # DoD row (C4)
 # D9 E2b: it also names CP-014, whose `PoolLifecycle::open` opens the bed file's pools and whose store the GET engine
 # reads (already in `default`; named here so the bed build never depends on the default set)
-bed-config-source = ["bed-file-identity", "provider-cp-014", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir"]
+# The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
+# an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
+# (tests/bed_log.rs).
+bed-config-source = ["bed-file-identity", "provider-cp-014", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir", "dep:tracing-subscriber"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -85,6 +88,8 @@ rustix = { workspace = true, features = ["net", "fs", "event", "process"] }
 prost = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
+# The bed's stderr log, `bed-config-source` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
+tracing-subscriber = { workspace = true, optional = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]

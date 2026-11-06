@@ -176,6 +176,11 @@ cc            = "=1.8.0"
 # Diagnostic logging for nv-stx-nvidia (CLAUDE.md: log with tracing; SEAM-18 owns the fields). 0.1.44 is already in
 # Cargo.lock (no new package).
 tracing       = { version = "=0.1.44", default-features = false, features = ["std"] }
+# The bed's stderr log (XO ruling, 6 November 2026): nv-stx-lb (`bed-file-identity`) and nv-stx-storage
+# (`bed-config-source`) install a stderr fmt subscriber with an env filter in bed builds only; a product build links
+# none. 0.3.23 is already in Cargo.lock (loom's); no `ansi`, `tracing-log` or `json`. Confined to those two packages
+# in dependency-policy.toml.
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["std", "fmt", "env-filter"] }
 # KMS consensus/state store under test (SEAM-22 OD-KMS-02 fallback (b); PLANS/implementation/notes/
 # OD-KMS-02-consensus-library-evidence.md §3): nv-stx-kms-core only; licence allowances land with the PR that adds
 # them to the graph. tokio is held at 1.53.3 until 1.54.1 clears the 14-day quarantine (2026-11-04).

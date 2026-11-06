@@ -55,10 +55,26 @@ fn install_providers() -> Result<(), NvStxError> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(feature = "bed-config-source")]
+    install_bed_log();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
     ExitCode::from(run(std::env::args_os().skip(1)))
+}
+
+/// The bed's stderr log (XO ruling, 6 November 2026), bed builds only: a fmt subscriber on stderr whose env filter is
+/// `RUST_LOG`, else `info`. A product build installs no subscriber and links none (tests/bed_log.rs), so its events are
+/// still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
+#[cfg(feature = "bed-config-source")]
+fn install_bed_log() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // Installed once, first thing; a failed install leaves the events unwritten, as in a product build
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 /// Storage's start, from its arguments (SEAM-19 §3.2 L386: `nv-stx-storage --config <path>`, nothing else).
@@ -103,7 +119,8 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
     }
 }
 
-/// The one stderr line the T1 launcher prints on a refused start (no tracing subscriber is installed yet).
+/// The one stderr line the T1 launcher prints on a refused start (a product build installs no tracing subscriber; a
+/// `bed-config-source` build also writes the event above).
 #[allow(
     clippy::print_stderr,
     reason = "the launcher's refusal line; no subscriber yet"
