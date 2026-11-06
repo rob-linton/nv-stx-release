@@ -74,6 +74,9 @@ pub enum OdState {
     Closed,
     /// Retired ID.
     Retired,
+    /// WP-M0-23 (M0 freeze, D20 batch): the recommended default cell starts with "Interim (", the confirmed interim
+    /// contract until its decide-by stage (MVP plan F51); never counted as open by M0.
+    Interim,
 }
 
 /// The facts check-seams reads from one seam document.
@@ -166,6 +169,8 @@ impl SeamDoc {
                     OdState::Retired
                 } else if closed.as_ref().is_some_and(|r| r.is_match(&get(3))) {
                     OdState::Closed
+                } else if get(3).trim_start_matches('*').starts_with("Interim (") {
+                    OdState::Interim
                 } else {
                     OdState::Open
                 };
@@ -857,6 +862,8 @@ pub struct StatusRow {
     pub open_m0: usize,
     /// Open, decided later.
     pub open_later: usize,
+    /// Interim (the M0 freeze's D20 batch): a confirmed default, not open.
+    pub interim: usize,
 }
 
 /// Per-seam versions and open-decision counts (the router skill's counting rule: closed when the recommended default
@@ -881,6 +888,7 @@ pub fn status_rows(cat: &Catalogue, docs: &BTreeMap<String, SeamDoc>) -> Vec<Sta
                     match state {
                         OdState::Closed => r.closed += 1,
                         OdState::Retired => r.retired += 1,
+                        OdState::Interim => r.interim += 1,
                         OdState::Open => {
                             r.open += 1;
                             let by = d.od_decide_by.get(od).map_or("", String::as_str);
@@ -906,15 +914,15 @@ pub fn run_status(root: &Path) -> Result<bool> {
     let docs = load_docs(root, &cat);
     let rows = status_rows(&cat, &docs);
     println!(
-        "| Seam | Code | Version (catalogue) | Version (document) | ODs | Open | Closed in draft | Retired | Open, by M0 | Open, later |"
+        "| Seam | Code | Version (catalogue) | Version (document) | ODs | Open | Closed in draft | Retired | Open, by M0 | Open, later | Interim |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
     let mut all = StatusRow::default();
     let mut ok = true;
     for r in &rows {
         ok &= r.doc_version == r.catalogue_version;
         println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.id,
             r.code,
             r.catalogue_version,
@@ -924,7 +932,8 @@ pub fn run_status(root: &Path) -> Result<bool> {
             r.closed,
             r.retired,
             r.open_m0,
-            r.open_later
+            r.open_later,
+            r.interim
         );
         all.total += r.total;
         all.open += r.open;
@@ -932,10 +941,11 @@ pub fn run_status(root: &Path) -> Result<bool> {
         all.retired += r.retired;
         all.open_m0 += r.open_m0;
         all.open_later += r.open_later;
+        all.interim += r.interim;
     }
     println!(
-        "| **All** | | | | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |",
-        all.total, all.open, all.closed, all.retired, all.open_m0, all.open_later
+        "| **All** | | | | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** | **{}** |",
+        all.total, all.open, all.closed, all.retired, all.open_m0, all.open_later, all.interim
     );
     if !ok {
         println!(
