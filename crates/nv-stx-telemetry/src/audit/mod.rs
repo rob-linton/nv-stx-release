@@ -8,8 +8,12 @@
 //!
 //! - [`reserve`]: the §3.9 reserve-tier classifier [`reserve::tier_of`], the one definition of the thresholds.
 //!
-//! Batches, sealing and admission (`AuditAdmission`) are later slices (§3.7-§3.8).
+//! - [`batch`]: the §3.8 `AuditBatch` v1 codec, the unsigned [`batch::seal`] and the reader rule
+//!   [`batch::verify_chain`] (WP-D0-11 (e) slice 2b; crypto-free: the caller passes SHA-256 and checks signatures).
+//!
+//! The sealer itself and admission (`AuditAdmission`) are later slices (§3.7-§3.8).
 
+pub mod batch;
 pub mod kinds;
 pub mod proto;
 pub mod reserve;

@@ -16,6 +16,9 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }  # CT-TEL-59: written stage-meter lines parse as JSON (tests only)
+# CT-TEL-10 (WP-D0-11 (e) slice 2b): the SHA-256 the batch codec takes from its caller, in tests only; the crate itself
+# stays crypto-free (the services pass aws-lc-rs, SEAM-01 INV-WS-10)
+aws-lc-rs = { workspace = true }
 
 [lints]
 workspace = true
