@@ -961,6 +961,39 @@ fn events_beyond_the_initial_credit_flow_as_the_lb_consumes_them() {
     assert_eq!(held, Held::Stopped);
 }
 
+/// A PUT posts its next window while the session task sends the previous one (`queue_event`, then `EventSent::sent`):
+/// three EVENTs queued without waiting are each confirmed, and storage receives them in the order queued, the last
+/// with END_STREAM. Storage never answers, so both halves stay open.
+#[test]
+fn queued_events_are_sent_in_order_and_each_is_confirmed() {
+    let (c, storage) = case("queued");
+    let script = Script::meta(&storage, vec![Answer::Never]);
+    let (got, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let s = client.open(lookup_envelope(1), false).await.expect("open");
+        let mut queued = Vec::new();
+        for i in 0..3_u8 {
+            let body = Zeroizing::new(vec![0xD0, i]);
+            queued.push(s.queue_event(body, i == 2).await.expect("queued"));
+        }
+        let mut sent = Vec::new();
+        for q in queued {
+            sent.push(q.sent().await);
+        }
+        sent
+    });
+    assert_eq!(got, vec![Ok(()), Ok(()), Ok(())], "each EVENT confirmed");
+    assert_eq!(
+        r.lb_events,
+        vec![
+            (vec![0xD0, 0], false),
+            (vec![0xD0, 1], false),
+            (vec![0xD0, 2], true)
+        ],
+        "storage received them in the order queued"
+    );
+    assert_eq!(held, Held::Stopped);
+}
+
 #[test]
 fn an_event_beyond_the_credit_ends_the_session_and_fails_the_stream() {
     // DENY: 17 EVENTs against 16 credits, none returned yet: the lb's machine refuses the 17th (a PROTOCOL_VIOLATION

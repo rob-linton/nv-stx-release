@@ -141,6 +141,19 @@ enum Command {
     },
 }
 
+/// An EVENT queued by [`Stream::queue_event`], not yet confirmed by the session task.
+pub(crate) struct EventSent(oneshot::Receiver<Result<(), EventError>>);
+
+impl EventSent {
+    /// The session task's answer: the frame was sent, or why nothing was.
+    ///
+    /// # Errors
+    /// [`EventError`]; `NoCredit` sent nothing and the EVENT may be queued again.
+    pub(crate) async fn sent(self) -> Result<(), EventError> {
+        self.0.await.map_err(|_| EventError::Lost)?
+    }
+}
+
 /// Why [`Stream::send_event`] sent nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EventError {
@@ -323,6 +336,20 @@ impl Stream {
         body: Zeroizing<Vec<u8>>,
         end: bool,
     ) -> Result<(), EventError> {
+        self.queue_event(body, end).await?.sent().await
+    }
+
+    /// [`Stream::send_event`] without the wait: the EVENT is queued on the session task, in order after every command
+    /// queued before it, and [`EventSent::sent`] gives the session task's answer later. A PUT posts its next window
+    /// while the previous one is being sent (b1, 64 MiB at c1: the wait was 40 of the body's 230 ms).
+    ///
+    /// # Errors
+    /// [`EventError::Lost`] when the session ended; every other refusal comes from [`EventSent::sent`].
+    pub(crate) async fn queue_event(
+        &self,
+        body: Zeroizing<Vec<u8>>,
+        end: bool,
+    ) -> Result<EventSent, EventError> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Event {
@@ -333,7 +360,7 @@ impl Stream {
             })
             .await
             .map_err(|_| EventError::Lost)?;
-        answer.await.map_err(|_| EventError::Lost)?
+        Ok(EventSent(answer))
     }
 
     /// (pilot, goal 1; review H2) Gives this stream up: the lb's half, if still open, is closed by a CANCEL (`cancel`,

@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use crate::meta::MetaHeader;
 use crate::session::ExecPeer;
-use crate::session::streams::{Client, EventError, Inbound, Stream};
+use crate::session::streams::{Client, EventError, EventSent, Inbound, Stream};
 
 /// The most payload bytes one inline window carries: the session's 64 KiB `max_frame_body` less the `StreamEvent`
 /// framing (pilot rule agreed with storage).
@@ -622,6 +622,7 @@ impl ExecClient {
             scope: h.scope.clone(),
             exec: None,
             ended: false,
+            in_flight: None,
             _slot: slot,
         };
         put.accepted().await?;
@@ -825,6 +826,9 @@ pub(crate) struct PutStream {
     exec: Option<px::ExecutionRef>,
     /// `StreamEnd` was sent: later grants are moot.
     ended: bool,
+    /// The last window posted, queued on the session task and not yet confirmed (at most one), with its event for a
+    /// resend when it went out without a credit.
+    in_flight: Option<(EventSent, Zeroizing<Vec<u8>>)>,
     _slot: OwnedMutexGuard<()>,
 }
 
@@ -901,6 +905,9 @@ impl PutStream {
             .ok()
             .filter(|l| *l > 0 && usize::try_from(*l).is_ok_and(|l| l <= INLINE_WINDOW))
             .ok_or_else(|| internal("a window of 0 or more than INLINE_WINDOW bytes"))?;
+        // one window in flight: the previous one is confirmed before this one is queued, so windows go out in order
+        // and a failure is the window's own
+        self.settle().await?;
         while self.grants.is_empty() {
             // body phase: each grant wait has BODY_IDLE (no total limit while storage keeps granting)
             match recv_until(&mut self.stream, idle()).await? {
@@ -941,7 +948,28 @@ impl PutStream {
             window: bytes.to_vec(),
             crc32c: Crc32c.crc32c(bytes),
         }));
-        send(&self.stream, ev, false, idle()).await
+        // queued, not awaited: the relay validates the next window while the session task sends this one
+        let body = Zeroizing::new(ev.encode_to_vec());
+        let sent = self
+            .stream
+            .queue_event(body.clone(), false)
+            .await
+            .map_err(event_fail)?;
+        self.in_flight = Some((sent, body));
+        Ok(())
+    }
+
+    /// Waits for the window in flight to be sent; one that went out without a credit is sent again, waiting for a
+    /// credit as [`send`] does.
+    async fn settle(&mut self) -> Result<(), ExecFail> {
+        let Some((sent, body)) = self.in_flight.take() else {
+            return Ok(());
+        };
+        match sent.sent().await {
+            Ok(()) => Ok(()),
+            Err(EventError::NoCredit) => send_body(&self.stream, body, false, idle()).await,
+            Err(e) => Err(event_fail(e)),
+        }
     }
 
     /// Ends the body: `StreamEnd` and the signed permit over what was posted (`md5` and `sha256` of the decoded body,
@@ -953,6 +981,8 @@ impl PutStream {
         sha256: [u8; 32],
         validated: u32,
     ) -> Result<Committed, ExecFail> {
+        // SEAM-09 INV-TR-12: the permit covers what was posted, so the last window is confirmed sent before it
+        self.settle().await?;
         let key = peer
             .permit_key
             .as_ref()
@@ -1149,7 +1179,16 @@ async fn send(
     end: bool,
     until: tokio::time::Instant,
 ) -> Result<(), ExecFail> {
-    let body = Zeroizing::new(e.encode_to_vec());
+    send_body(stream, Zeroizing::new(e.encode_to_vec()), end, until).await
+}
+
+/// [`send`] of an event already encoded.
+async fn send_body(
+    stream: &Stream,
+    body: Zeroizing<Vec<u8>>,
+    end: bool,
+    until: tokio::time::Instant,
+) -> Result<(), ExecFail> {
     loop {
         match stream.send_event(body.clone(), end).await {
             Ok(()) => return Ok(()),
@@ -1162,14 +1201,20 @@ async fn send(
                 }
                 tokio::time::sleep(CREDIT_RETRY).await;
             }
-            Err(EventError::TooLarge) => return Err(internal("an EVENT over max_frame_body")),
-            Err(EventError::NoStream | EventError::Lost) => {
-                return Err(fail(
-                    err::ERR_TRANSPORT_LOST,
-                    "the PUT stream ended before its body",
-                ));
-            }
+            Err(e) => return Err(event_fail(e)),
         }
+    }
+}
+
+/// An event that was not sent and cannot be retried: the stream or the session is gone, or it was over the frame bound.
+fn event_fail(e: EventError) -> ExecFail {
+    match e {
+        EventError::TooLarge => internal("an EVENT over max_frame_body"),
+        EventError::NoCredit => internal("an EVENT refused for credit outside the credit wait"),
+        EventError::NoStream | EventError::Lost => fail(
+            err::ERR_TRANSPORT_LOST,
+            "the PUT stream ended before its body",
+        ),
     }
 }
 

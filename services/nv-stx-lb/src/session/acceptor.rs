@@ -350,6 +350,8 @@ pub(crate) struct Report {
     pub(crate) events_sent: u32,
     /// (P5-3d-1) The META requests received when the first batch was released.
     pub(crate) at_release: Option<usize>,
+    /// The lb's EVENT bodies, in arrival order, with END_STREAM.
+    pub(crate) lb_events: Vec<(Vec<u8>, bool)>,
 }
 
 /// Storage's offer: as storage's own (#576), `CORE_V1` required; P5-3d-1 scripts may add bit 15 and lower
@@ -780,6 +782,9 @@ fn take_lb_frame(machine: &mut Session, h: FrameHeader, body: &[u8], r: &mut Rep
             r.credits += u64::from(proto::Credit::decode(body).expect("credit").events);
         }
         FrameType::Cancel => r.cancels.push((h.stream_id(), h.flags() & END_STREAM != 0)),
+        FrameType::Event => r
+            .lb_events
+            .push((body.to_vec(), h.flags() & END_STREAM != 0)),
         _ => {}
     }
     !actions
