@@ -16,13 +16,17 @@ path = "src/main.rs"
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-provider-sdk = { workspace = true }
+# SEAM-25 §3.16: the pure billing::model (rating-v1) over nv-stx-billing's money and meter identities; num-bigint for
+# the `Exact` rational (confined to this crate, dependency-policy.toml)
+nv-stx-billing = { workspace = true }
+num-bigint = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-16", "SEAM-17", "SEAM-19"]
+seams-consumed = ["SEAM-16", "SEAM-17", "SEAM-19", "SEAM-25"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
