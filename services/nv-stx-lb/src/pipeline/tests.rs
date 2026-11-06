@@ -273,6 +273,8 @@ struct Probed {
     accepted: Vec<Vec<(nv_stx_types::PolicyGuardKey, u64)>>,
     facts_missing: usize,
     authorities: usize,
+    /// Every byte the pipeline wrote on the connection itself (only an interim `100 Continue` may be).
+    written: Vec<u8>,
 }
 
 /// The answers to `reqs` (SNI, head), in order, on one pipeline over a real session served by `d`.
@@ -301,23 +303,20 @@ fn answers_probed(
     let ((out, probed), _, _) = with_streams(&c, storage, sc, async move |client| {
         let p = pipeline(dir, clock, client);
         let mut out = Vec::new();
+        // the connection: no body bytes to read; what the pipeline writes on it (an interim 100) is kept
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                p.answer(
-                    &facts(sni),
-                    &head,
-                    mint(),
-                    deadline,
-                    &mut tokio::io::empty(),
-                )
-                .await,
+                p.answer(&facts(sni), &head, mint(), deadline, &mut conn)
+                    .await,
             );
         }
         let probed = Probed {
             accepted: p.probe.accepted.lock().unwrap().clone(),
             facts_missing: p.probe.facts_missing.load(Ordering::Relaxed),
             authorities: p.probe.authorities.load(Ordering::Relaxed),
+            written: conn.into_inner().1,
         };
         (out, probed)
     });
@@ -1930,6 +1929,44 @@ fn ct_s3_50_a_body_or_connection_close_ends_keep_alive() {
     assert!(
         a[4].keep_alive,
         "PRESERVE: an empty body keeps the connection"
+    );
+}
+
+/// SEAM-07 §3.2 step 7: `100 Continue` only once storage accepted the PUT. A PUT with `Expect: 100-continue` that is
+/// refused at authentication (a wrong signature, 403) or is authorized but never accepted (no storage session: the
+/// not-ready 503) gets its final response alone: nothing is written on the connection, so the client never sends the
+/// body, and the connection closes after the answer. The accepted half (the interim 100, then the body) needs a
+/// storage worker: proven on the bed with a raw client and `aws s3api put-object` (the PR's evidence).
+#[test]
+fn an_expect_put_refused_before_accepted_gets_no_100() {
+    let expect = [("content-length", "5"), ("expect", "100-continue")];
+    let bad = signed_at(
+        "PUT",
+        NAME,
+        "/own/k",
+        &expect,
+        OWNER_KEY,
+        "not-the-secret",
+        0,
+    );
+    let (a, _, p) = answers_probed(
+        "p-expect",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, bad), (NAME, signed("PUT", "/own/k", &expect))],
+    );
+    assert_refused(&a[0], 403, "SignatureDoesNotMatch", "a wrong signature");
+    assert_eq!(a[1].stage, Stage::Authorized, "the good PUT is authorized");
+    assert_eq!(a[1].response.status, 503, "and never accepted");
+    assert!(
+        !a[0].keep_alive && !a[1].keep_alive,
+        "an unsent body closes the connection"
+    );
+    assert!(
+        p.written.is_empty(),
+        "no 100 Continue before Accepted: {:?}",
+        String::from_utf8_lossy(&p.written)
     );
 }
 

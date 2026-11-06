@@ -37,7 +37,7 @@ use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::scope::BucketScope;
 use nv_stx_types::version::VersionKind;
 use nv_stx_types::{Cbe as _, DomainError, NamespaceScope, PublicVersionSelector};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 use super::Pipeline;
@@ -52,6 +52,8 @@ pub(crate) const GET_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// SEAM-07 §3.3's body progress deadline: the longest a PUT body may go without a byte.
 const BODY_PROGRESS: std::time::Duration = std::time::Duration::from_secs(60);
+/// The interim response to `Expect: 100-continue` (RFC 9110 §15.2.1), sent once storage has accepted the PUT.
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// SEAM-05 `ValidatedChecks` (SEAM-08 permit `validated`): framing complete, declared length == actual length.
 const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
@@ -171,11 +173,13 @@ fn holder(peer: &ExecPeer) -> HolderFacts {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
-    /// Relays one authorized GET, PUT or key DELETE; `body` is the connection, positioned after the request head.
+    /// Relays one authorized GET, PUT or key DELETE; `body` is the connection, positioned after the request head. A
+    /// PUT that sent `Expect: 100-continue` gets `100 Continue` on it once storage has accepted the PUT, before any
+    /// body byte is read.
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
-    pub(crate) async fn relay<R: AsyncBufRead + Unpin>(
+    pub(crate) async fn relay<R: AsyncBufRead + AsyncWrite + Unpin>(
         &self,
         exec: &ExecClient,
         r: Relay<'_, '_>,
@@ -423,6 +427,19 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .await
             .map_err(exec_err)?;
+        // SEAM-07 INV-S3-09: a client that waits for `100 Continue` (botocore, every SDK PUT) gets it, or it never
+        // sends the body and the PUT ends in a timeout. Sent only now (§3.2 step 7): after authentication, authorization
+        // and storage's `Accepted`. Every refusal before this point is the final response with no 100, and a request
+        // with a body never keeps its connection, so the unsent body is never read as the next head
+        if r.p.expect_continue() {
+            tokio::time::timeout(BODY_PROGRESS, async {
+                body.write_all(CONTINUE).await?;
+                body.flush().await
+            })
+            .await
+            .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
+            .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
+        }
         let mut md5 = Md5::new();
         let mut window = Vec::with_capacity(INLINE_WINDOW);
         let mut out = vec![0u8; INLINE_WINDOW];

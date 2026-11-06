@@ -45,7 +45,7 @@ use nv_stx_s3::adapter::{
 use nv_stx_s3::op::{S3OperationId, SourceAddr, TransportFacts};
 use nv_stx_telemetry::{TraceContext, TraceFlags, TraceScope};
 use nv_stx_types::id::RequestId;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use crate::meta::{MetaClient, MetaCredentialFetch, MetaHeader};
 use crate::signing::LbSigningKeyProvider;
@@ -258,7 +258,7 @@ fn root_trace(request_id: &RequestId) -> [u8; 32] {
 impl<C: MonotonicClock> Pipeline<C> {
     /// The answer to one request head. `deadline` is the request's own (from its first byte); the META calls forward
     /// what is left of it. `body` is the connection after the head: a relayed PUT reads its body from it.
-    pub(crate) async fn answer<R: AsyncBufRead + Unpin>(
+    pub(crate) async fn answer<R: AsyncBufRead + AsyncWrite + Unpin>(
         &self,
         conn: &ConnFacts,
         head: &[u8],
