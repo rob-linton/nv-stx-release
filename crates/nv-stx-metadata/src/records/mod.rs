@@ -10,3 +10,5 @@ pub mod record_directory;
 pub mod policy_state;
 // The S3Credential 0x08 body (SEAM-03 0.21 §3.6.11, R17).
 pub mod credential;
+// The multipart pilot bodies: MultipartUpload 0x30 and MultipartPart 0x31 (SEAM-03 §3.6.4).
+pub mod multipart;
