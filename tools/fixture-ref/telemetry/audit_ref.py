@@ -577,6 +577,11 @@ REQ3 = bytes.fromhex("7271000000000000000000000000000e")
 EXEC_DISPATCH = 0x0103  # SEAM-08 0.13 §3.26: service 1 EXEC x 0x100 + method 3 Dispatch
 PRE_DISPATCH = 0xFF00  # SEAM-08 0.13 §3.26: the reserved code of a rejection before a method is decoded
 K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable's J1 record (no details)
+# WP-D0-11 residual (1): an upload session's terminal J1 records (no details); action 1 = package.upload
+K_PKG_VERIFIED = 0x00080001
+K_PKG_REJECTED = 0x00080002
+K_PKG_UPLOAD_ABORTED = 0x00080003
+UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 
 
 def eid(n):
@@ -690,6 +695,17 @@ def goldens():
               details={"mgt_local_only_refused": {"common": common("local.node.claim"), "route": "/local/v1/node/claim",
                                                   "transport": 1, "suppressed": 3}})
     g["local-only-refused-claim-route"] = ev
+    # WP-D0-11 residual (1): an upload session's terminal state, by the agent in the batch of its 0x0031 record; the
+    # session's owner as a local principal, the session as the target, RuntimeObserved, no details member
+    for n, kind, name, outcome in ((25, K_PKG_VERIFIED, "kind-ext-package-verified", {"succeeded": {}}),
+                                   (26, K_PKG_REJECTED, "kind-ext-package-rejected",
+                                    {"failed": {"error_code": "DEP_SIGNATURE_REQUIRED"}}),
+                                   (27, K_PKG_UPLOAD_ABORTED, "kind-ext-package-upload-aborted", {"succeeded": {}})):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}}, action=1,
+                  outcome=outcome, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "package_upload", "resource_id": UPLOAD})
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -778,8 +794,8 @@ def goldens():
     # unknown kinds are kept and rendered unknown(<code>)
     ev = base(12, 0x00100001)  # 0x000F0001 until 0.15 registered it as rpc.request.rejected
     g["unknown-kind"] = ev
-    ev = base(13, 0x00080001)
-    ev["details"] = {"__raw__": key(0x00080001, 2) + bytes([2, 0x08, 0x01])}
+    ev = base(13, 0x00100002)  # 0x00080001 until WP-D0-11 registered it as ext.package.verified
+    ev["details"] = {"__raw__": key(0x00100002, 2) + bytes([2, 0x08, 0x01])}
     g["unknown-kind-raw-member"] = ev
     # SEAM-14's owed member: a writer that has it is accepted, its bytes kept
     ev = base(14, K_BOOT)

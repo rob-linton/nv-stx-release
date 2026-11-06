@@ -8,4 +8,5 @@ pub(crate) mod identity;
 pub(crate) mod listener;
 pub(crate) mod local;
 pub(crate) mod package;
+pub(crate) mod package_audit;
 pub(crate) mod session;

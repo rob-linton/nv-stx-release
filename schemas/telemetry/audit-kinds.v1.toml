@@ -201,3 +201,37 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.5 (core enable); SEAM-13 §3.5 (first enable activates the node)"
+
+# Package uploads (WP-D0-11 (S1.11) residual (1), EX-D0-11; XO order of 7 November 2026): the J1 records of an upload
+# session's terminal state, written by the agent in the same host-journal batch as the session's terminal 0x0031
+# UploadProgress record, so the state and its audit commit together or not at all. `action` 1 = `package.upload`
+# (SEAM-17 §3.14.2); the actor is the session's principal; claim class RuntimeObserved.
+# `verified`: the artifact passed SEAM-19 §3.15 verification and is staged (inert, nothing installed).
+[[kind]]
+code           = 0x00080001
+name           = "ext.package.verified"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-16"
+arch_source    = "MVP §16 L1087 (security audit); MKT §8 L269 (package lifecycle audited); ADMIN §3 L106 (every administrative mutation is audited)"
+
+# `rejected`: verification failed (or the verified tree could not be staged); nothing is staged.
+[[kind]]
+code           = 0x00080002
+name           = "ext.package.rejected"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-16"
+arch_source    = "MVP §16 L1087 (security audit); MKT §8 L269 (package lifecycle audited); ADMIN §3 L106 (every administrative mutation is audited)"
+
+# `upload_aborted`: the session's owner deleted (aborted) it before a terminal state; nothing is staged.
+[[kind]]
+code           = 0x00080003
+name           = "ext.package.upload_aborted"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.14.2 (upload sessions)"
