@@ -1752,10 +1752,25 @@ async fn s10_bed_seed_lookup_credential(
             ans.principal_kind, ans.principal_home, ans.membership
         ));
     }
-    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row (the stand-in's 9)
-    if ans.principal_mirror_generation.get() != 9 {
+    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row. Since #993 the seed writes
+    // the principal's mirror row at generation 1 and the adapter reads it before the stand-in, so the answer is the
+    // stored row's 1, never the stand-in's 9 for the same principal. LookupCredential's fallback is the stand-in's
+    // `principal_facts` (not `principal_mirror`), asked of the same fixture here, so its answer could not pass as the
+    // row's
+    let stand_in = S9StandIns {
+        a: n,
+        principals: Vec::new(),
+    }
+    .principal_facts(&n, &ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?)
+    .map(|f| f.mirror_generation.get());
+    if stand_in != Some(9) {
         return Err(format!(
-            "principal_mirror_generation {}",
+            "the stand-in serves {stand_in:?} for the principal, not 9"
+        ));
+    }
+    if ans.principal_mirror_generation.get() != 1 {
+        return Err(format!(
+            "principal_mirror_generation {} (the stored row is at 1; the stand-in serves 9)",
             ans.principal_mirror_generation
         ));
     }
@@ -2117,7 +2132,19 @@ async fn s12_bed_seed_bucket_policy_state(
     }
     // The decision reads (P5-3d-3a, SEAM-14 §3.12). Each principal's own read names the five keys nv-stx-lb's
     // decision read names: one namespace stripe, the bucket guard, its credential, its mirror and the tenant mirror.
-    // The two mirrors come from the stand-ins (OD-MD-29): the principal mirror at 3, the tenant mirror at 2.
+    // The tenant mirror comes from the stand-in (OD-MD-29) at 2. The principal mirror is the stored row each
+    // principal's credential seed wrote at 1 (#993, OD-MD-24 (a)): the adapter reads it before the stand-in, which
+    // serves 3 for both principals (checked below), so a stand-in answer cannot pass as the row's.
+    let stand = S9StandIns {
+        a: e,
+        principals: vec![principal, member],
+    };
+    for p in [principal, member] {
+        let s = stand.principal_mirror(&e, &p).map(NonZeroU64::get);
+        if s != Some(3) {
+            return Err(format!("the stand-in serves {s:?} for {p:?}, not 3"));
+        }
+    }
     let decision_keys = |cred: &S3CredentialRecord, p: PrincipalId| {
         vec![
             PolicyGuardKey::NsPolicy { stripe: 0 },
@@ -2142,7 +2169,7 @@ async fn s12_bed_seed_bucket_policy_state(
             decode_policy_state_answer(&got_d, &rps_d).map_err(|e| format!("answer: {e:?}"))?;
         let want_d = keys
             .into_iter()
-            .zip([1u64, 1, 1, 3, 2])
+            .zip([1u64, 1, 1, 1, 2])
             .map(|(k, n)| {
                 NonZeroU64::new(n)
                     .map(|g| (k, GuardRead::Present(g)))
