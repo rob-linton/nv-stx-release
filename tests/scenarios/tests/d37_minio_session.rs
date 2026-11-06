@@ -2210,3 +2210,86 @@ fn preserve_the_committed_pins_name_each_extracted_binary() {
         );
     }
 }
+
+const WAIVER: &str =
+    "XO ruling (c), 6 Nov 2026: fsp01 ip_forward=1 (docker) waived for this session";
+
+fn host_sudo_reads(b: &Bed) -> u32 {
+    std::fs::read_to_string(b.p("stub/shared/sudo-iptables"))
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or(0)
+}
+
+/// fsp01 forwarding IPv4 with no waiver stops the session before anything is staged, and reads no host rule
+/// with sudo: the waiver is the only path to the iptables read.
+#[test]
+fn deny_host_forwarding_without_a_waiver() {
+    let b = Bed::new("fwd-nowaiver", json!({"host_ip_forward": "1"}));
+    let o = b.run();
+    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(b.stop().as_deref(), Some("pre.host-forward"));
+    assert_eq!(host_sudo_reads(&b), 0);
+    assert_eq!(b.ledger()["teardown"], "complete");
+}
+
+/// A waiver quoted verbatim in the register row lets a forwarding fsp01 run while the evidence it cites holds
+/// (FORWARD policy DROP, IPv6 forwarding off), and the FORWARD chain is kept raw.
+#[test]
+fn preserve_a_quoted_forwarding_waiver_with_its_evidence() {
+    let b = Bed::new(
+        "fwd-waived",
+        json!({"host_ip_forward": "1", "row_extra": format!("; {WAIVER}"),
+               "config": {"host_forward_waiver": WAIVER}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let s = steps(&l, "pre.host-forward");
+    assert_eq!(s.len(), 1, "{l}");
+    assert_eq!(s[0]["decision"], "waived", "{l}");
+    assert_eq!(s[0]["waiver"], WAIVER);
+    assert_eq!(host_sudo_reads(&b), 1);
+    let raw = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/pre-host-forward.txt")))
+        .unwrap();
+    assert!(raw.contains("-P FORWARD DROP"), "{raw}");
+}
+
+/// The waiver never covers a world its evidence does not describe: a FORWARD policy other than DROP, IPv6
+/// forwarding on, or a waiver the register row does not quote each stop the session.
+#[test]
+fn deny_a_forwarding_waiver_whose_evidence_fails() {
+    for (name, extra, row, want) in [
+        (
+            "accept",
+            json!({"host_forward_rules": "-P FORWARD ACCEPT\n"}),
+            true,
+            "pre.host-forward",
+        ),
+        (
+            "ip6",
+            json!({"host_ip6_forward": "1"}),
+            true,
+            "pre.host-forward",
+        ),
+        ("unquoted", json!({}), false, "gate.ruling"),
+    ] {
+        let mut opts = json!({"host_ip_forward": "1", "config": {"host_forward_waiver": WAIVER}});
+        for (k, v) in extra.as_object().unwrap() {
+            opts[k] = v.clone();
+        }
+        if row {
+            opts["row_extra"] = json!(format!("; {WAIVER}"));
+        }
+        let b = Bed::new(&format!("fwd-{name}"), opts);
+        let o = b.run();
+        assert_ne!(o.status.code(), Some(0), "{name}: {}", text(&o));
+        assert_eq!(
+            b.stop().as_deref(),
+            Some(want),
+            "{name}: {}",
+            b.stop_detail()
+        );
+    }
+}
