@@ -35,6 +35,8 @@ pub mod get;
 pub mod health;
 pub(crate) mod manifest_walk;
 pub mod multipart;
+#[cfg(test)]
+pub(crate) mod paged_manifest_fixture;
 pub mod publication;
 pub(crate) mod published_audit;
 pub mod put;

@@ -24,11 +24,12 @@
 //! crashed). Residuals: an aborted multipart upload's committed parts keep `Protected` rows and are not reclaimed; a
 //! commit left ambiguous at its request's end that applies later than the grace would find its records gone (TiKV
 //! resolves a commit within its lock TTL, far below the 1 hour default grace).
+use super::manifest_walk::{Descent, Next};
 use aws_lc_rs::digest::SHA256;
 use nv_stx_encoded_store::store::{EncodedStore, ScannedSegment, StoreScope};
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::manifest::{
-    AuthTagPolicy, Entries, decode_manifest_page, verify_part, verify_root,
+    AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
@@ -259,9 +260,12 @@ async fn unreachable_root<T: GuardedTxn>(
     })
 }
 
-/// Every record the manifest of `root` names: its root page's leaves, or each part root's leaves of an assembly. Each
-/// page is checked against its digest before it is interpreted (SEAM-04 INV-PF-33). `None` for a form this basic
-/// reclamation does not walk (interior pages, another page format): nothing is retired.
+/// Every record the manifest of `root` names, from every page of it: a multi-page manifest (an interior root,
+/// `page_count` > 1) is walked depth-first by the descent GET uses ([`Descent`], SEAM-04 §3.13), unfiltered. Each
+/// level-0 page gives its leaves, or each part root's leaves for an ASSEMBLY page. Every page is checked against its
+/// parent's digest before it is interpreted (SEAM-04 INV-PF-33). `None` for a form this basic reclamation does not
+/// walk (another page format, a part whose own root is not a leaf page) or a page that is no longer there: nothing is
+/// retired. A page that fails its checks, or a root that disagrees with `page_count`, is `ERR_INTERNAL`.
 async fn manifest_records<T: GuardedTxn>(
     txn: &mut T,
     root: &ManifestRootRef,
@@ -286,7 +290,45 @@ async fn manifest_records<T: GuardedTxn>(
         &sha256,
     )
     .map_err(|_| bad())?;
+    // SEAM-04 INV-PF-33: the same bounded descent as GET; every child page is checked by `verify_child` first
+    let mut walk = Descent::new(page, root.page_count, None).map_err(|_| bad())?;
     let mut out = Vec::new();
+    loop {
+        if let Some(level0) = walk.take_level0()
+            && !level0_records(txn, &level0, &mut out).await?
+        {
+            return Ok(None);
+        }
+        match walk.next().map_err(|_| bad())? {
+            Next::Done => break,
+            Next::Fetch(child) => {
+                let Some(bytes) = txn
+                    .get::<ManifestPageBody>(&ManifestPageKey {
+                        manifest,
+                        page: child,
+                    })
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                walk.child(bytes.record.as_bytes(), AuthTagPolicy::Absent, &sha256)
+                    .map_err(|_| bad())?;
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(Some(out))
+}
+
+/// Appends the records of one level-0 page: its leaves, or for an ASSEMBLY page each part root's leaves (each part
+/// root checked by `verify_part` against its entry). `false` when a part's root is missing or is not a leaf page.
+async fn level0_records<T: GuardedTxn>(
+    txn: &mut T,
+    page: &ManifestPageV1,
+    out: &mut Vec<RecordId>,
+) -> Result<bool, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
     match (&page.entries, page.assembly) {
         (Entries::Leaf(leaves), false) => {
             for l in leaves {
@@ -303,10 +345,10 @@ async fn manifest_records<T: GuardedTxn>(
                     })
                     .await?
                 else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 let part_page = verify_part(
-                    &page,
+                    page,
                     index,
                     bytes.record.as_bytes(),
                     AuthTagPolicy::Absent,
@@ -314,18 +356,16 @@ async fn manifest_records<T: GuardedTxn>(
                 )
                 .map_err(|_| bad())?;
                 let Entries::Leaf(leaves) = &part_page.entries else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 for l in leaves {
                     out.push(RecordId::from_bytes(l.record_id).map_err(|_| bad())?);
                 }
             }
         }
-        _ => return Ok(None),
+        _ => return Err(bad()),
     }
-    out.sort_unstable();
-    out.dedup();
-    Ok(Some(out))
+    Ok(true)
 }
 
 /// Marks the records of the superseded version `s` `Retiring` at `now_ms` (module doc), in batches of
