@@ -551,6 +551,8 @@ pub(crate) fn create_principal_with(
     create: impl FnOnce(&CreatePrincipalRequest<'_>) -> Result<CreatedPrincipal, NvStxError>,
 ) -> proto::ResponseEnvelope {
     // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+    // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for
+    // CreateTenantPrincipal only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026)
     let (Ok(principal), Ok(credential), Ok(commit_id)) = (
         ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
         ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new()),

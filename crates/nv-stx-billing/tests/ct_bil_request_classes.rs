@@ -62,9 +62,10 @@ fn the_classes_equal_the_seam_table() {
             );
         }
     }
-    // §3.7 classifies all 40 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977)
+    // §3.7 classifies all 40 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977), and
+    // CreateTenantPrincipal 55 once the docs PR lists it (PILOT_PENDING_DOC below)
     assert_eq!(
-        seam.len(),
+        seam.keys().filter(|c| **c != 55).count(),
         40,
         "SEAM-25 §3.7 lists {} operations",
         seam.len()
@@ -78,16 +79,16 @@ fn the_classes_equal_the_seam_table() {
     }
     // (S1.14 task 3, pilot; XO ruling of 7 November 2026) CreateTenantPrincipal 55 is classified in code and in
     // `request-classes.v1.toml` (`requests.other`), and its §3.7 cell rides lane nv-stx's daily docs PR (pilot rule 3:
-    // no seam-doc edit in a code PR). Every other code is compared exactly; 55 must be the only difference, and once
-    // the docs PR lists it this fails, so PILOT_PENDING_DOC is then emptied and the full equality holds again.
+    // no seam-doc edit in a code PR). Every other code is compared exactly. A pending code is in the code table with
+    // its meter, and the document either does not list it yet or lists it with the same meter, so the docs PR can land
+    // in either order without turning main red; after it lands, PILOT_PENDING_DOC is emptied.
     const PILOT_PENDING_DOC: &[(u16, &str)] = &[(55, "requests.other")];
     let mut ours = ours();
     for &(code, meter) in PILOT_PENDING_DOC {
-        assert!(
-            !seam.contains_key(&code),
-            "SEAM-25 §3.7 lists {code} now: drop it from PILOT_PENDING_DOC"
-        );
         assert_eq!(ours.remove(&code).as_deref(), Some(meter), "code {code}");
+        if let Some(listed) = seam.remove(&code) {
+            assert_eq!(listed, meter, "SEAM-25 §3.7 classes {code} differently");
+        }
     }
     assert_eq!(seam, ours);
 }
