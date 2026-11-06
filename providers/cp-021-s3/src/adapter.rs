@@ -17,8 +17,8 @@ use nv_stx_s3::adapter::{
     SuccessOutcome,
 };
 use nv_stx_s3::op::{
-    Addressing, AuthForm, BodyPlan, GetArgs, NormalizedOperation, OperationArgs, PayloadMode,
-    PutArgs, RangeSpec, S3OperationId, VerifiedRequestEvidence,
+    Addressing, AuthForm, BodyPlan, Conditions, GetArgs, IfMatch, NormalizedOperation,
+    OperationArgs, PayloadMode, PutArgs, RangeSpec, S3OperationId, VerifiedRequestEvidence,
 };
 use nv_stx_s3::sigv4::{
     AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyGrant, SigningKeyProvider, SigningRegion,
@@ -564,8 +564,10 @@ fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
     }
     // SEAM-07 INV-S3-22: SSE-C, the other any-operation refusals of §3.10 and the processing-state opt-in (§3.19, not
     // carried by the 0.3 model) are explicit 501s on a GET
+    // `If-Match` is the one precondition served (normalize carries it; the lb checks it against the pinned version);
+    // the other three stay 501 until they are evaluated
     if req.headers().iter().any(|&(n, _)| {
-        conditional(n)
+        (conditional(n) && !n.eq_ignore_ascii_case(b"if-match"))
             || refused_on_any_op(n)
             || n.eq_ignore_ascii_case(b"x-nv-stx-processing-state")
     }) {
@@ -581,6 +583,37 @@ fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
         Err(()) => return Err(unsupported()),
     };
     Ok(GetArgs { range })
+}
+
+/// A GET's or HEAD's `If-Match` (RFC 9110 §13.1.1): `*`, or a comma-separated list of entity tags, quoted (`"x"`,
+/// `W/"x"`) or, leniently, bare. Absent: `None`. Anything else, an empty list or a repeated header included, is a 501:
+/// a precondition that cannot be read is never dropped, so the request is never served unconditionally.
+fn if_match(req: &ParsedRequest<'_>) -> Result<Option<IfMatch>, S3Error> {
+    let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
+    let v = match single(req.headers(), b"if-match") {
+        Ok(None) => return Ok(None),
+        Ok(Some(v)) => v,
+        Err(()) => return Err(unsupported()),
+    };
+    let v = core::str::from_utf8(v).map_err(|_| unsupported())?.trim();
+    if v == "*" {
+        return Ok(Some(IfMatch::Any));
+    }
+    let mut tags = Vec::new();
+    for t in v.split(',').map(str::trim) {
+        let (weak, rest) = t.strip_prefix("W/").map_or((false, t), |r| (true, r));
+        let inner = match rest.strip_prefix('"') {
+            Some(q) => q.strip_suffix('"').ok_or_else(unsupported)?,
+            None if !weak => rest,
+            None => return Err(unsupported()),
+        };
+        if inner.is_empty() || inner.bytes().any(|b| b == b'"' || !b.is_ascii_graphic()) {
+            return Err(unsupported());
+        }
+        // a weak tag is kept whole, so it never equals a stored strong tag
+        tags.push(if weak { t.as_bytes() } else { inner.as_bytes() }.to_vec());
+    }
+    Ok(Some(IfMatch::Tags(tags)))
 }
 
 /// The `<Message>` of a code rendered to an S3 client (SEAM-20 §3.20): its registry template, or, while the
@@ -858,6 +891,13 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // (§3.9.1)
             _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
         };
+        // Per SEAM-07 §3.11, a GET's or HEAD's If-Match (put_args refuses every precondition on a PUT)
+        let conditions = match &args {
+            OperationArgs::GetObject(_) | OperationArgs::HeadObject(_) => Conditions {
+                if_match: if_match(req)?,
+            },
+            _ => Conditions::default(),
+        };
         let (bucket, key) = target(req)?;
         Ok(NormalizedOperation {
             op: req.op(),
@@ -869,6 +909,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             args,
             body,
             required_capabilities: Vec::new(),
+            conditions,
         })
     }
 

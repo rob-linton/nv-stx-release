@@ -998,18 +998,18 @@ fn ct_s3_50_a_bad_list_token_is_refused_before_any_lookup() {
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
-/// HeadObject is decided as `s3:GetObject` (a HEAD discloses what a GET does): a non-owner is denied and the owner is
-/// authorized, both as head-only answers.
+/// HeadObject is decided as `s3:GetObject` (a HEAD discloses what a GET does): a non-owner is denied with no
+/// ResolveRead, and the owner's HEAD is served from the resolved plan, with no EXEC client at all.
 #[test]
 fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
     let other = signed_at("HEAD", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
     let own = signed("HEAD", "/own/k", &[]);
-    let (a, _) = answers(
+    let (a, d, p) = answers_probed(
         "p-head-owner",
         world(),
         directory(NAME),
         true,
-        vec![(NAME, other), (NAME, own)],
+        vec![(NAME, other)],
     );
     assert_eq!(
         (a[0].response.status, a[0].code, a[0].head_only),
@@ -1017,15 +1017,73 @@ fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
         "DENY a non-owner HEAD"
     );
     assert_eq!(a[0].op, Some(S3OperationId::HeadObject));
-    assert!(
-        a[1].head_only
-            && a[1].stage == Stage::Authorized
-            && a[1].response.status == 503
-            && a[1].code == nv_stx_errors::dep::DEP_NOT_READY,
-        "PRESERVE the owner's HEAD: authorized, got {} {:?}",
-        a[1].response.status,
-        a[1].stage
+    assert_eq!((p.authorities, d.calls(double::RESOLVE_READ)), (0, 0));
+    let (a, d) = one("p-head-owner-ok", world().serving_plan(), own);
+    assert_head_served(&a, "PRESERVE the owner's HEAD");
+    assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
+}
+
+/// A HEAD served from the double's plan: 200, head-only, the golden version's length and the stored ETag.
+fn assert_head_served(a: &Answer, what: &str) {
+    assert_eq!(
+        (a.response.status, a.stage, a.code.error(), a.head_only),
+        (200, Stage::Served, None, true),
+        "{what}: served, got {:?}",
+        a.code.name()
     );
+    assert_eq!(a.response.header("content-length"), Some("5"), "{what}");
+    assert_eq!(a.response.header("etag"), Some(double::PLAN_ETAG), "{what}");
+    assert!(a.response.body.is_empty(), "{what}");
+}
+
+/// SEAM-07 §3.11 `If-Match` through the lb pipeline, against the version ResolveRead pinned (the double's ETag
+/// [`double::PLAN_ETAG`]). PRESERVE: the stored tag quoted, unquoted, in a list, and `*` are served. DENY: another tag
+/// and a weak copy of the same one are `412 PreconditionFailed`, the status alone for a HEAD.
+#[test]
+fn ct_s3_50_if_match_is_served_when_it_names_the_version_and_412_otherwise() {
+    let tag = double::PLAN_ETAG.trim_matches('"');
+    let unquoted = tag.to_owned();
+    let listed = format!("\"x\", {}", double::PLAN_ETAG);
+    for (v, what) in [
+        (double::PLAN_ETAG, "the stored tag"),
+        (unquoted.as_str(), "unquoted"),
+        (listed.as_str(), "in a list"),
+        ("*", "any"),
+    ] {
+        let (a, _) = one(
+            "p-if-match",
+            world().serving_plan(),
+            signed("HEAD", "/own/k", &[("if-match", v)]),
+        );
+        assert_head_served(&a, what);
+    }
+    let weak = format!("W/{}", double::PLAN_ETAG);
+    for (v, what) in [
+        ("\"0123456789abcdef0123456789abcdee\"", "another tag"),
+        (weak.as_str(), "a weak tag"),
+    ] {
+        let (a, d) = one(
+            "p-if-match-412",
+            world().serving_plan(),
+            signed("HEAD", "/own/k", &[("if-match", v)]),
+        );
+        assert_eq!(
+            (a.response.status, a.code, a.stage, a.head_only),
+            (
+                412,
+                nv_stx_errors::io::IO_PRECONDITION_FAILED.into(),
+                Stage::Relay,
+                true
+            ),
+            "DENY {what}"
+        );
+        assert!(a.response.body.is_empty(), "{what}: the status alone");
+        assert_eq!(
+            d.calls(double::RESOLVE_READ),
+            1,
+            "{what}: decided on the pinned plan"
+        );
+    }
 }
 
 #[test]
@@ -2908,17 +2966,32 @@ fn ct_s3_50_the_request_cap_closes_after_its_last_request() {
 
 #[test]
 fn ct_s3_50_a_head_request_gets_no_body_and_keeps_the_connection() {
-    let ((h, next), _) = over_tls("t-head", world(), Limits::s3(), async |mut s| {
-        s.write_all(&signed("HEAD", "/own/k", &[])).await.unwrap();
-        let (h, body) = response(&mut s, true).await.expect("head");
-        assert!(body.is_empty());
-        s.write_all(&get_own()).await.unwrap();
-        (h, response(&mut s, false).await)
-    });
-    assert!(h.starts_with("HTTP/1.1 "), "{h}");
+    // a non-owner's HEAD is an error (the status alone); the owner's is served (its length, no body)
+    let other = signed_at("HEAD", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let ((h, served, next), _) = over_tls(
+        "t-head",
+        world().serving_plan(),
+        Limits::s3(),
+        async |mut s| {
+            s.write_all(&other).await.unwrap();
+            let (h, body) = response(&mut s, true).await.expect("head");
+            assert!(body.is_empty());
+            s.write_all(&signed("HEAD", "/own/k", &[])).await.unwrap();
+            let (served, body) = response(&mut s, true).await.expect("served head");
+            assert!(body.is_empty());
+            s.write_all(&get_own()).await.unwrap();
+            (h, served, response(&mut s, false).await)
+        },
+    );
+    assert!(h.starts_with("HTTP/1.1 403 "), "{h}");
     assert!(
         !h.contains("Content-Length"),
         "a HEAD error is the status alone: {h}"
     );
+    assert!(
+        served.starts_with("HTTP/1.1 200 ") && served.contains("\r\nContent-Length: 5\r\n"),
+        "a served HEAD carries the object's length once and no body: {served}"
+    );
+    assert_eq!(served.matches("Content-Length").count(), 1, "{served}");
     assert_authorized_503(next.as_ref(), "the connection serves the next request");
 }

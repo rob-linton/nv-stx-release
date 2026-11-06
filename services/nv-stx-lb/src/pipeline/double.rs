@@ -124,6 +124,8 @@ pub(crate) struct Double {
     /// (bucket ops PR2b) The namespace owner every `ReadPolicyState` answers instead of the golden answer's; `None`
     /// keeps the golden one.
     pub(crate) namespace_owner: Option<Option<[u8; 16]>>,
+    /// `ResolveRead` answers [`resolved_plan`] (a released 5-byte version); otherwise the availability failure.
+    pub(crate) serves_plan: bool,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -210,6 +212,20 @@ fn list_page(body: &[u8]) -> Vec<u8> {
     };
     let bytes = wire::encode_list_objects_answer(&a).expect("harness: a list answer");
     ok(proto::response_envelope::Body::ListObjectsAnswer(bytes))
+}
+
+/// The ETag of the version [`resolved_plan`] answers, as storage stores it (quoted).
+pub(crate) const PLAN_ETAG: &str = "\"0123456789abcdef0123456789abcdef\"";
+
+/// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
+/// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
+fn resolved_plan(body: &[u8]) -> Vec<u8> {
+    let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
+    let mut plan =
+        wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
+    plan.etag = PLAN_ETAG.as_bytes().to_vec();
+    let bytes = wire::encode_lb_read_plan(&plan, req.window_pages).expect("harness: a plan");
+    ok(proto::response_envelope::Body::LbReadPlan(bytes))
 }
 
 /// A `FAILED` `ResponseEnvelope` carrying `code`'s `ErrorStatus` (nv-stx-errors' encoder).
@@ -300,7 +316,14 @@ impl Double {
             envelopes: Mutex::new(Vec::new()),
             resolve_codes: Mutex::new(Vec::new()),
             namespace_owner: None,
+            serves_plan: false,
         }
+    }
+
+    /// The same double, with `ResolveRead` answering the released 5-byte version of [`resolved_plan`].
+    pub(crate) fn serving_plan(mut self) -> Self {
+        self.serves_plan = true;
+        self
     }
 
     /// Records one envelope's request id and trace bytes (the harness calls it with the acceptor's decode).
@@ -349,6 +372,7 @@ impl Double {
         match method {
             LIST_OBJECTS => list_page(body),
             LIST_BUCKETS => self.list_buckets(namespace, body),
+            RESOLVE_READ if self.serves_plan => resolved_plan(body),
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
             // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the
