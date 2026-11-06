@@ -26,6 +26,10 @@ const MIB: u64 = 1 << 20;
 pub const BIN_DIR: &str = "/usr/lib/nv-stx/core/bin";
 /// Where the core's shared files are installed (SEAM-19 §3.9).
 pub const SHARE_DIR: &str = "/usr/lib/nv-stx/core/share";
+/// The BOM `empty-core@1` binds: the fsp01 r2 record (`evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw`), named by
+/// its `bom_digest`.
+const SHIPPED_BOM: &str =
+    "share/bom/040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0.json";
 
 /// Directories that a systemd boot unit scans by itself (sysusers, tmpfiles, generators, sysctl, modules-load,
 /// binfmt, udev) or that hold local configuration (`/etc`). The core package installs nothing there: a dormant package
@@ -247,6 +251,19 @@ pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
         (
             "share/node.toml.example",
             format!("{SHARE_DIR}/node.toml.example"),
+        ),
+        // the preset `node.toml` selects by default and the BOM it binds, read by the agent's preflight (SEAM-19
+        // §3.27, §3.9 `<share>/presets/<id>.json`, `<share>/bom/<bom_digest>.json`)
+        (
+            "share/presets/empty-core@1.json",
+            format!("{SHARE_DIR}/presets/empty-core@1.json"),
+        ),
+        (
+            SHIPPED_BOM,
+            format!(
+                "{SHARE_DIR}/bom/{}",
+                SHIPPED_BOM.trim_start_matches("share/bom/")
+            ),
         ),
         // SEAM-19 INV-DEP-01: applied by `nv-stx-helper prepare` at first enable, never scanned at boot (§3.16)
         (
@@ -697,6 +714,8 @@ mod tests {
             "/usr/lib/nv-stx/core/share/sbom/nv-stxctl.cdx.json",
             "/usr/lib/nv-stx/core/share/supervision-profile.json",
             "/usr/lib/nv-stx/core/share/node.toml.example",
+            "/usr/lib/nv-stx/core/share/presets/empty-core@1.json",
+            "/usr/lib/nv-stx/core/share/bom/040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0.json",
             "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf",
             "/usr/lib/systemd/system-preset/90-nv-stx.preset",
@@ -776,7 +795,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         for sub in [
             "systemd",
-            "share",
+            "share/presets",
+            "share/bom",
             "sysusers.d",
             "tmpfiles.d",
             "system-preset",
@@ -786,6 +806,8 @@ mod tests {
         for f in [
             "share/supervision-profile.json",
             "share/node.toml.example",
+            "share/presets/empty-core@1.json",
+            SHIPPED_BOM,
             "sysusers.d/nv-stx.conf",
             "tmpfiles.d/nv-stx.conf",
         ] {
