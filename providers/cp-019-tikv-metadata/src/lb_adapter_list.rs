@@ -91,7 +91,11 @@ where
         let range = scan.range(&req.prefix)?;
         let binding = Binding {
             principal_hash: sha256(req.ctx.principal.as_bytes()),
-            query_fingerprint: sha256(&list::query_fingerprint_input(&req.prefix, &req.delimiter)),
+            query_fingerprint: sha256(&list::query_fingerprint_input(
+                &req.prefix,
+                &req.delimiter,
+                req.encoding_url,
+            )),
         };
         // §3.10 step 1: a valid token wins over `start-after` (SEAM-07 §3.13)
         let from = match &req.continuation {

@@ -269,6 +269,8 @@ pub mod pb {
         pub continuation: Option<Vec<u8>>,
         #[prost(uint32, tag = "7")]
         pub max_keys: u32,
+        #[prost(bool, tag = "8")]
+        pub encoding_url: bool,
     }
 
     impl core::fmt::Debug for ListObjectsRequest {
@@ -956,6 +958,7 @@ pub fn encode_list_objects(r: &ListObjects) -> Result<Vec<u8>, ShapeReject> {
         start_after: r.start_after.clone(),
         continuation: r.continuation.clone(),
         max_keys: u32::from(r.max_keys),
+        encoding_url: r.encoding_url,
     }))
 }
 
@@ -982,6 +985,7 @@ pub fn decode_list_objects(bytes: &[u8]) -> Result<ListObjects, ShapeReject> {
         start_after: w.start_after,
         continuation: w.continuation,
         max_keys: u16::try_from(w.max_keys).map_err(|_| reject(OP_LIST, "max_keys above 1,000"))?,
+        encoding_url: w.encoding_url,
     };
     r.check_shape()?;
     Ok(r)

@@ -139,17 +139,19 @@ impl HeadScan {
 }
 
 /// The canonical query a kind-1 token is bound to (§3.10 `query_fingerprint` input; CP-019 hashes it): the list kind,
+/// the flags byte (bit 0 `encoding-type=url`; `fetch-owner` is always false, since `true` is refused before any read),
 /// then `prefix` and `delimiter`, each u16-length-prefixed. `continuation-token`, `max-keys` and `start-after` are
 /// excluded (SEAM-07 §3.13).
 #[must_use]
-pub fn query_fingerprint_input(prefix: &[u8], delimiter: &[u8]) -> Vec<u8> {
+pub fn query_fingerprint_input(prefix: &[u8], delimiter: &[u8], encoding_url: bool) -> Vec<u8> {
     let mut v = Vec::with_capacity(
         prefix
             .len()
             .saturating_add(delimiter.len())
-            .saturating_add(5),
+            .saturating_add(6),
     );
     v.push(ListSubKind::ListObjectsV2 as u8);
+    v.push(u8::from(encoding_url));
     for part in [prefix, delimiter] {
         // both are at most 1,024 bytes (the request's shape check)
         let n = u16::try_from(part.len()).unwrap_or(u16::MAX);

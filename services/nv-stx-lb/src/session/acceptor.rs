@@ -144,6 +144,9 @@ pub(crate) enum After {
 pub(crate) enum Answer {
     /// The golden `exec.v1` case of this name (a `ResponseEnvelope`), as the RESPONSE with END_STREAM.
     Golden(&'static str),
+    /// These `ResponseEnvelope` bytes as the RESPONSE with END_STREAM (a META answer no golden case holds yet: the
+    /// test builds it with SEAM-03's encoder and nv-stx-rpc's prost mirror).
+    Envelope(&'static [u8]),
     /// A `FAILED` response carrying this code's `ErrorStatus` (nv-stx-errors' encoder).
     Code(ErrorCode),
     /// A `FAILED` response whose code is [`code_for`] the request's `RequestId`: each stream's answer names its own
@@ -772,9 +775,12 @@ fn meta(
             .map(nv_stx_rpc::exec::ExecError::name);
         use proto::envelope::Body;
         let inner = match &e.body {
-            Some(Body::ResolveRead(b) | Body::LookupCredential(b) | Body::ReadPolicyState(b)) => {
-                b.clone()
-            }
+            Some(
+                Body::ResolveRead(b)
+                | Body::LookupCredential(b)
+                | Body::ReadPolicyState(b)
+                | Body::ListObjects(b),
+            ) => b.clone(),
             _ => Vec::new(),
         };
         let ids = e.ids.clone().unwrap_or_default();
@@ -857,6 +863,10 @@ fn answer_one(
                 id,
                 &golden_exec(name),
             );
+            end(machine);
+        }
+        Answer::Envelope(bytes) => {
+            send_live(sock, machine, FrameType::Response, END_STREAM, id, bytes);
             end(machine);
         }
         Answer::Code(code) => {

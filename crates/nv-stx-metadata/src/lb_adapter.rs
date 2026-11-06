@@ -496,6 +496,9 @@ pub struct ListObjects {
     pub continuation: Option<Vec<u8>>,
     /// 0..=1,000 (SEAM-07 §3.13: the lb clamps a larger `max-keys`; 0 is an empty, non-truncated page).
     pub max_keys: u16,
+    /// `encoding-type=url`: changes only the rendering, but is a query fingerprint input (SEAM-07 §3.13), so a token
+    /// never crosses between the two forms.
+    pub encoding_url: bool,
 }
 
 impl core::fmt::Debug for ListObjects {
@@ -512,6 +515,7 @@ impl core::fmt::Debug for ListObjects {
                 &self.continuation.as_ref().map(Vec::len),
             )
             .field("max_keys", &self.max_keys)
+            .field("encoding_url", &self.encoding_url)
             .finish()
     }
 }

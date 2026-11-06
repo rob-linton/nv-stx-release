@@ -236,11 +236,16 @@ fn only_object_heads_are_listed() {
 #[test]
 fn the_query_fingerprint_input_separates_prefix_from_delimiter() {
     assert_ne!(
-        query_fingerprint_input(b"ab", b""),
-        query_fingerprint_input(b"a", b"b")
+        query_fingerprint_input(b"ab", b"", false),
+        query_fingerprint_input(b"a", b"b", false)
+    );
+    // SEAM-07 §3.13: encoding-type is a fingerprint input
+    assert_ne!(
+        query_fingerprint_input(b"p/", b"/", false),
+        query_fingerprint_input(b"p/", b"/", true)
     );
     assert_eq!(
-        query_fingerprint_input(b"p/", b"/"),
-        query_fingerprint_input(b"p/", b"/")
+        query_fingerprint_input(b"p/", b"/", true),
+        [&[1u8, 1, 0, 2][..], b"p/", &[0, 1], b"/"].concat()
     );
 }

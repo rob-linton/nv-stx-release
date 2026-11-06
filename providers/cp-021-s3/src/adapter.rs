@@ -561,7 +561,7 @@ pub(crate) fn s3_message(
     template
 }
 
-fn xml_text(s: &str, out: &mut String) {
+pub(crate) fn xml_text(s: &str, out: &mut String) {
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),

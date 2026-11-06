@@ -887,6 +887,7 @@ fn list_objects_request_and_answer_round_trip_and_refuse_out_of_shape() {
         start_after: b"photos/a".to_vec(),
         continuation: Some(vec![7; 40]),
         max_keys: 1_000,
+        encoding_url: true,
     };
     let bytes = encode_list_objects(&req).unwrap();
     assert_eq!(decode_list_objects(&bytes).unwrap(), req);

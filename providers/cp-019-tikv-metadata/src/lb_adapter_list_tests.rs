@@ -233,6 +233,7 @@ fn req(prefix: &str, delimiter: &str, max_keys: u16) -> ListObjects {
         start_after: Vec::new(),
         continuation: None,
         max_keys,
+        encoding_url: false,
     }
 }
 
@@ -321,6 +322,9 @@ fn deny_a_token_for_another_principal_query_or_bucket_before_any_read() {
     let mut other_principal = req("", "", 1);
     other_principal.ctx = ctx(0x0E, 4);
     let mut other_query = req("photos/", "", 1);
+    // SEAM-07 §3.13: encoding-type is a fingerprint input, so the same token under url encoding is another query
+    let mut other_encoding = req("", "", 1);
+    other_encoding.encoding_url = true;
     let mut other_bucket = req("", "", 1);
     other_bucket.bucket = BucketId::from_bytes([0x43; 16]).unwrap();
     let mut tampered = req("", "", 1);
@@ -328,10 +332,21 @@ fn deny_a_token_for_another_principal_query_or_bucket_before_any_read() {
     let last = t.len() - 1;
     t[last] ^= 1;
     tampered.continuation = Some(t);
-    for r in [&mut other_principal, &mut other_query, &mut other_bucket] {
+    for r in [
+        &mut other_principal,
+        &mut other_query,
+        &mut other_encoding,
+        &mut other_bucket,
+    ] {
         r.continuation = Some(token.clone());
     }
-    for r in [&other_principal, &other_query, &other_bucket, &tampered] {
+    for r in [
+        &other_principal,
+        &other_query,
+        &other_encoding,
+        &other_bucket,
+        &tampered,
+    ] {
         assert_eq!(
             ask(&ad, &lb(), r).unwrap_err(),
             nv_stx_errors::md::MD_TOKEN_INVALID

@@ -143,6 +143,7 @@ message ListObjectsRequest {
   bytes start_after = 5;
   optional bytes continuation = 6;  // 1..=2,169 bytes when present
   uint32 max_keys = 7;
+  bool encoding_url = 8;            // encoding-type=url: a query fingerprint input (SEAM-07 §3.13)
 }
 
 // One listed object: the ObjectHead summary of its current version (§3.6.1 HeadSummary).
