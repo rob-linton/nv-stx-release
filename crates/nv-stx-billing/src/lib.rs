@@ -4,7 +4,7 @@
 //! Bodies arrive with the work packages that own this crate. WP-M0-18 task 7 (the §3.27 identity freeze) adds the
 //! money identity ([`money`], `currencies.v1.toml`), the rating identity ([`rating_id`]), and the meter identity
 //! ([`meter`], [`quantity`], `meters.v1.toml`), request classes ([`request_class`]) and the ledger identity
-//! ([`family`], `families.v1.toml`).
+//! ([`family`], `families.v1.toml`) and the evidence identity ([`evidence`], `metering-evidence.v1.proto`).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -19,6 +19,7 @@
     clippy::cast_precision_loss
 )]
 
+pub mod evidence;
 pub mod family;
 pub mod meter;
 pub mod money;

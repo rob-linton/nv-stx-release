@@ -1,0 +1,105 @@
+// x-nv-stx-seam: SEAM-25
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-25 §3.8, §3.9 and §3.21 `metering-evidence.v1`: the payload of a `metering.evidence` outbox event (SEAM-03
+// §3.12). The kernel writes it in the transaction that commits the transition (§3.8, `MeteringBoundary`,
+// `ReconcileDelta`, §3.21 `AttributionTransfer`); a producer's sealed checkpoint is appended through the LB adapter
+// (`CounterCheckpoint`, §3.9). CP-023 intake is its only reader (consumer `cp023.metering`, class filter
+// `metering.evidence`, §3.10). Rust: `nv_stx_billing::evidence` (hand-written from this file, prost).
+//
+// The messages and field numbers are the seam's, verbatim. Rules (`nv_stx_billing::evidence::decode`):
+// - an encoded event is at most 16 KiB (the SEAM-03 outbox limit); `schema_version` is 1 and `body` is set, otherwise
+//   `BIL_EVIDENCE_UNSUPPORTED` (intake stops the cursor, never skips it);
+// - every `*_id`, `owner_principal`, `from_owner` and `to_owner` field is 16 bytes, or empty where the seam allows it
+//   (`actor_principal` empty = anonymous; `SeriesDelta.bucket_id`, `principal_id` and `binding_id` empty = none);
+//   `restore_id` only on a `Restored` boundary;
+// - `LifecycleDelta.deltas` holds at most 4 entries; `CounterCheckpoint` has `producer_kind` LbRelay (1),
+//   StorageWorker (2) or ExtensionHost (6), `boot_epoch` != 0, `seq` >= 1, 1 <= `parts` <= 52, `part` < `parts`, and
+//   at most 160 `series`;
+// - `schema_version` is read from the wire before any body is decoded (a later version need not be v1 wire);
+// - every `meter_ordinal` is in the SEAM-25 §3.6 catalogue, else `BIL_EVIDENCE_UNSUPPORTED`; each body carries only
+//   its kind (owner review of #983, nv-stx3, 7 November 2026): `LifecycleDelta.deltas` kernel-captured level meters;
+//   `AttributionTransfer.levels` and `BucketLevels.levels` level meters other than `storage.versions`, never negative;
+//   `ReconcileDelta.drift` the ADM-mapped meters of §3.13 (`storage.logical_retained`, `storage.staged`);
+//   `SeriesDelta` counter meters;
+// - `LifecycleDelta.transition` is never 0 (§3.8's codes start at VersionPublished = 1, NullVersionOverwrite = 2).
+// The payload never carries an object key, version ID, user metadata, tags, ACLs or content (INV-BIL-29).
+syntax = "proto3";
+
+package nvstx.bil.v1;
+
+message MeteringEvidence {
+  uint32 schema_version = 1;                 // 1
+  oneof body {
+    LifecycleDelta lifecycle = 2;
+    CounterCheckpoint counter = 3;           // §3.9
+    AttributionTransfer transfer = 4;        // §3.21
+    MeteringBoundary boundary = 5;           // enable/disable, namespace closed, restore promotion
+    ReconcileDelta reconcile = 6;            // SEAM-21 quota reconciliation correction (§3.13)
+  }
+}
+
+message LifecycleDelta {
+  bytes bucket_id = 1;                       // 16 bytes
+  bytes owner_principal = 2;                 // bucket owner read in the same transaction
+  bytes actor_principal = 3;                 // authenticated actor; empty = anonymous
+  uint32 transition = 4;                     // enum LifecycleTransition (§3.8 table)
+  repeated LevelDelta deltas = 5;            // ≤ 4 entries
+  int64 effective_ms = 6;                    // trusted authority time at transaction begin (SEAM-06)
+  uint32 time_quality = 7;                   // SEAM-06 TimeQuality
+  bytes commit_ref = 8;                      // CommitId or UploadId (opaque; for audit cross-reference only)
+}
+
+message LevelDelta { uint32 meter_ordinal = 1; sint64 delta = 2; }   // bytes or version count
+
+message MeteringBoundary {
+  uint32 kind = 1;                           // 1 Enabled, 2 Disabled, 3 NamespaceClosed, 4 Restored
+  int64 effective_ms = 2;                    // trusted authority time (SEAM-06)
+  uint32 time_quality = 3;                   // SEAM-06 TimeQuality
+  uint64 config_generation = 4;              // Enabled/Disabled: the configuration generation now effective (§3.22.4)
+  bytes restore_id = 5;                      // Restored only: SEAM-24 RestoreId (0x0083), 16 bytes
+  repeated BucketLevels levels = 6;          // Restored only: restored per-bucket levels; empty under OD-BIL-24 (b)
+}
+
+message BucketLevels { bytes bucket_id = 1; bytes owner_principal = 2; repeated LevelDelta levels = 3; }
+
+message ReconcileDelta {
+  bytes bucket_id = 1; bytes owner_principal = 2;
+  bytes reconciliation_id = 3;               // SEAM-21 QuotaReconciliationId (0x00B2), 16 bytes
+  uint64 reconciliation_generation = 4;      // SEAM-21 UsageReconciliation generation
+  int64 effective_ms = 5;                    // trusted time of the reconciliation snapshot T (SEAM-21 §3.9.2)
+  uint32 time_quality = 6;
+  repeated LevelDelta drift = 7;             // per byte storage meter, mapped from ADM dimensions by §3.13
+}
+
+message CounterCheckpoint {
+  bytes producer_id = 1;                     // 16 bytes, SEAM-18 ProducerId from the installed assignment
+  uint32 producer_kind = 2;                  // SEAM-18 ProducerKind: LbRelay, StorageWorker or ExtensionHost only
+  uint32 producer_index = 3;                 // SEAM-18 index (u16); the broker checks it against the assignment
+  fixed64 boot_epoch = 4;                    // SEAM-18 ProducerEpoch packed as (boot_seq << 32) | boot_nonce; never 0
+  uint64 seq = 5;                            // per (producer, boot_epoch, namespace), starts at 1, +1 per checkpoint
+  int64 interval_start_ms = 6;               // aligned to CHECKPOINT_PERIOD_MS when time is qualified
+  int64 interval_end_ms = 7;
+  uint64 monotonic_elapsed_ms = 8;
+  uint32 time_quality = 9;                   // SEAM-06
+  bool final = 10;                           // graceful end of this epoch for this namespace
+  uint32 part = 11; uint32 parts = 12;       // ≤ 160 series per event; ≤ 52 parts; parts share seq, one txn
+  uint64 topology_generation = 13;
+  repeated SeriesDelta series = 14;
+}
+
+message SeriesDelta {
+  bytes bucket_id = 1; bytes principal_id = 2; uint32 principal_kind = 3;   // principal | anonymous
+  bytes binding_id = 4; uint64 binding_generation = 5;
+  uint32 meter_ordinal = 6;
+  uint64 delta = 7;                          // since the previous acknowledged checkpoint of this epoch
+  uint64 cumulative = 8;                     // since epoch start; cross-check: Σ delta == cumulative
+}
+
+message AttributionTransfer {
+  bytes bucket_id = 1; bytes from_owner = 2; bytes to_owner = 3;
+  int64 effective_ms = 4; uint32 time_quality = 5;
+  repeated LevelDelta levels = 6;            // current level of the byte storage meters (§3.13 mapping); no
+                                             // storage.versions (no ADM counter)
+  bytes transfer_operation = 7;              // OperationId of the management action
+}
