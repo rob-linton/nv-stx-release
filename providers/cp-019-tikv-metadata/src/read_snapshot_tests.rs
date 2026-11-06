@@ -114,6 +114,16 @@ impl PolicySnapshot for Raw {
                 .map(|(_, v)| v.clone())
         }))
     }
+
+    async fn scan(
+        &mut self,
+        _start: Vec<u8>,
+        _end: Vec<u8>,
+        _limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        // the §3.7b tests read by key only; a scan here would be a test bug
+        panic!("read_snapshot tests never scan")
+    }
 }
 
 impl SnapshotSource for Source {

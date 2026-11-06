@@ -351,6 +351,31 @@ impl PolicySnapshot for MemSnapshot {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         Ok(self.0.get(&key).cloned())
     }
+
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        Ok(mem_scan(&self.0, start, end, limit))
+    }
+}
+
+/// `[start, end)` of an in-memory store, at most `limit` pairs, in key order (empty for a reverse range, as TiKV).
+pub(crate) fn mem_scan(
+    map: &BTreeMap<Vec<u8>, Vec<u8>>,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    limit: u32,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if start >= end {
+        return Vec::new();
+    }
+    map.range(start..end)
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 impl PolicyStateStore for MemPolicyStore {

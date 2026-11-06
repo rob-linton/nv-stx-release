@@ -67,6 +67,8 @@ use nv_stx_types::{
     NamespaceScope, PolicyGuardKey, ProviderRef, Selection, ServiceInstanceRef, ServiceRole,
 };
 
+#[path = "lb_adapter_list.rs"]
+mod listing;
 #[path = "lb_adapter_resolve.rs"]
 mod resolve;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
@@ -109,7 +111,23 @@ pub trait PolicySnapshot: Send {
         &mut self,
         key: Vec<u8>,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, MdError>> + Send;
+
+    /// At most `limit` stored `(key, value)` pairs in `[start, end)`, in key order, at the snapshot's timestamp. The
+    /// caller builds both bounds with `nv_stx_metadata`'s typed key builder (`list::HeadScan`), inside one family
+    /// header (SEAM-03 INV-MD-07).
+    ///
+    /// # Errors
+    /// The store's failure class, never a short or empty answer in place of a failure (INV-MD-19).
+    fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send;
 }
+
+/// Stored `(key, value)` pairs of one [`PolicySnapshot::scan`], in key order.
+pub type ScanPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Opens [`PolicySnapshot`]s: `TikvAuthority` in production, an in-memory store in unit tests. No write, lock or commit
 /// is reachable through it.
@@ -569,6 +587,8 @@ pub mod method {
     pub const APPEND_METER_CHECKPOINT: u16 = 7;
     pub const READ_POLICY_STATE: u16 = 8;
     pub const READ_TIME_STATE: u16 = 9;
+    /// ListObjectsV2 pages (XO ruling R1, 6 November 2026: the next free ID, SEAM-08 §3.20).
+    pub const LIST_OBJECTS: u16 = 10;
 }
 
 /// Why `serve_meta` gave no answer.
@@ -1012,6 +1032,11 @@ where
                 .map_err(ServeMetaError::Failed),
             method::RESOLVE_READ => self
                 .resolve_read(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
+            method::LIST_OBJECTS => self
+                .list_objects(peer, body)
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),

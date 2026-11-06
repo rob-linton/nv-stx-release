@@ -24,8 +24,8 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CandidateHolder, LayoutTag, LbReadPlan, PageSummary, ReadPlanToken, UserMetadataEntry,
-    release_state_from_code,
+    CandidateHolder, LayoutTag, LbReadPlan, LbVerifiedContext, PageSummary, ReadPlanToken,
+    UserMetadataEntry, release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
 use nv_stx_metadata::records::publication::{
@@ -83,10 +83,36 @@ fn id16(v: &[u8]) -> Result<[u8; 16], MdError> {
     v.try_into().map_err(|_| malformed())
 }
 
-fn sha256(b: &[u8]) -> [u8; 32] {
+pub(super) fn sha256(b: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(digest::digest(&digest::SHA256, b).as_ref());
     out
+}
+
+/// The context's guard kinds, before any read (§3.16 skeleton item (f) step 4; shared by `ResolveRead` and
+/// `ListObjects`).
+///
+/// # Errors
+/// `ERR_FEATURE_DISABLED` for a `Folder` guard; `ERR_MALFORMED_MESSAGE` for an `NsPolicy` stripe ≥ 16 or an
+/// administrative kind.
+pub(super) fn screen_guards(ctx: &LbVerifiedContext) -> Result<(), NvStxError> {
+    for (k, _) in ctx.guards.pairs() {
+        match k {
+            // SEAM-03 INV-MD-61 OD-MD-29: FolderSecurity 0x40 has no body yet; refused, never answered
+            PolicyGuardKey::Folder { .. } => return Err(disabled()),
+            PolicyGuardKey::NsPolicy { stripe } if *stripe >= STRIPES => {
+                return Err(error(err::ERR_MALFORMED_MESSAGE));
+            }
+            PolicyGuardKey::NsPolicy { .. }
+            | PolicyGuardKey::BucketPolicy { .. }
+            | PolicyGuardKey::Credential { .. }
+            | PolicyGuardKey::PrincipalMirror { .. }
+            | PolicyGuardKey::TenantMirror => {}
+            // the administrative kinds are outside the namespace (OD-MD-24); SystemMirror has no v1 emitter
+            _ => return Err(error(err::ERR_MALFORMED_MESSAGE)),
+        }
+    }
+    Ok(())
 }
 
 impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H>
@@ -125,42 +151,12 @@ where
         // SEAM-03 INV-MD-34: the fixed shape is checked before any read
         let req =
             wire::decode_resolve_read(request).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
-        // SEAM-03 INV-MD-61: the acceptance rule of skeleton item (c), with its one uniform answer
-        if peer.role != ServiceRole::Lb {
-            return Err(not_assigned());
-        }
-        let scope = self
-            .ports
-            .endpoints
-            .namespace_of(&req.ctx.endpoint, req.ctx.endpoint_generation)
-            .ok_or_else(not_assigned)?;
-        // SEAM-03 INV-MD-02: the verified context names the endpoint's namespace, never another
-        if scope != req.ctx.scope {
-            return Err(not_assigned());
-        }
-        if !self.ports.assignments.is_assigned(peer, &scope) {
-            return Err(not_assigned());
-        }
+        let scope = self.accept_context(peer, &req.ctx)?;
         // SEAM-03 INV-MD-34 OD-MD-29: the skeleton resolves the current version only (versioning is a plugin, D37)
         if req.version != PublicVersionSelector::Current {
             return Err(disabled());
         }
-        for (k, _) in req.ctx.guards.pairs() {
-            match k {
-                // SEAM-03 INV-MD-61 OD-MD-29: FolderSecurity 0x40 has no body yet; refused, never answered
-                PolicyGuardKey::Folder { .. } => return Err(disabled()),
-                PolicyGuardKey::NsPolicy { stripe } if *stripe >= STRIPES => {
-                    return Err(error(err::ERR_MALFORMED_MESSAGE));
-                }
-                PolicyGuardKey::NsPolicy { .. }
-                | PolicyGuardKey::BucketPolicy { .. }
-                | PolicyGuardKey::Credential { .. }
-                | PolicyGuardKey::PrincipalMirror { .. }
-                | PolicyGuardKey::TenantMirror => {}
-                // the administrative kinds are outside the namespace (OD-MD-24); SystemMirror has no v1 emitter
-                _ => return Err(error(err::ERR_MALFORMED_MESSAGE)),
-            }
-        }
+        screen_guards(&req.ctx)?;
         // SEAM-14 OD-AUZ-05: the token's expiry is on trusted time, never the local wall clock (lane nv-stx's A2 on #565)
         let now = self
             .ports
@@ -198,41 +194,7 @@ where
         now: u64,
     ) -> Result<LbReadPlan, MdError> {
         // (i) the context, at the snapshot's timestamp (SEAM-14 §3.11 step 3)
-        let ns0 = read_record::<PolicyStripe, _>(
-            snap,
-            PolicyStripeKey {
-                scope: StripeScope::Namespace,
-                stripe: 0,
-            }
-            .encode_in(scope)?,
-        )
-        .await?
-        .ok_or_else(malformed)?;
-        // SEAM-03 INV-MD-16 OD-MD-30: all S namespace stripes carry the one policy generation; stripe 0 answers
-        if ns0.policy_generation != req.ctx.policy_generation.get() {
-            return Err(policy_changed());
-        }
-        // the stripe 0 this snapshot just read answers an `NsPolicy{0}` guard pair without a second read (0.25)
-        let stripe0 = NonZeroU64::new(ns0.policy_generation).ok_or_else(malformed)?;
-        for (k, g) in req.ctx.guards.pairs() {
-            match read_guard(snap, scope, k, &self.ports.guards, stripe0).await {
-                // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
-                // state, never a policy change; ReadPolicyState refuses the same store (0.25)
-                Ok(GuardRead::Present(now_g))
-                    if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now_g != stripe0 =>
-                {
-                    return Err(malformed());
-                }
-                Ok(GuardRead::Present(now_g)) if now_g == g => {}
-                Ok(GuardRead::Present(_)) => return Err(policy_changed()),
-                // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
-                // ReadPolicyState answers it (M9)
-                Ok(GuardRead::Absent) => return Err(malformed()),
-                // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
-                Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Err(policy_changed()),
-                Err(e) => return Err(e),
-            }
-        }
+        self.check_context(snap, scope, &req.ctx).await?;
         // (ii) the head: absent, or no current version, is the concealed answer (INV-MD-34, as `resolve`)
         let head = read_record::<ObjectHead, _>(
             snap,
@@ -503,6 +465,87 @@ where
         // SEAM-03 INV-MD-27: a seal failure is ERR_INTERNAL, logged by the sealer with the key ID only
         let token = self.sealer.seal(&self.ports.ring, &header, &payload, now)?;
         Ok(ReadPlanToken(token))
+    }
+
+    /// The acceptance rule of skeleton item (c) for a request carrying an `LbVerifiedContext` (shared by `ResolveRead`
+    /// and `ListObjects`): the peer is nv-stx-lb, the endpoint is current, the context's scope is the endpoint's, and
+    /// the member is assigned to it. Returns that scope.
+    ///
+    /// # Errors
+    /// `AUZ_SERVICE_NOT_ASSIGNED`, uniform, before any read.
+    pub(super) fn accept_context(
+        &self,
+        peer: &ServiceInstanceRef,
+        ctx: &LbVerifiedContext,
+    ) -> Result<NamespaceScope, NvStxError> {
+        // SEAM-03 INV-MD-61: the acceptance rule of skeleton item (c), with its one uniform answer
+        if peer.role != ServiceRole::Lb {
+            return Err(not_assigned());
+        }
+        let scope = self
+            .ports
+            .endpoints
+            .namespace_of(&ctx.endpoint, ctx.endpoint_generation)
+            .ok_or_else(not_assigned)?;
+        // SEAM-03 INV-MD-02: the verified context names the endpoint's namespace, never another
+        if scope != ctx.scope {
+            return Err(not_assigned());
+        }
+        if !self.ports.assignments.is_assigned(peer, &scope) {
+            return Err(not_assigned());
+        }
+        Ok(scope)
+    }
+
+    /// The verified context against the store at the snapshot's timestamp (SEAM-14 §3.11 step 3; shared by
+    /// `ResolveRead` and `ListObjects`): NsPolicy stripe 0 equals the context's policy generation, and every guard pair
+    /// is current.
+    ///
+    /// # Errors
+    /// `AUZ_POLICY_CHANGED` for a moved generation or a named guard with no record; `MD_VALUE_MALFORMED` for malformed
+    /// or structurally absent state; the store's failure class.
+    pub(super) async fn check_context<Q: PolicySnapshot>(
+        &self,
+        snap: &mut Q,
+        scope: &NamespaceScope,
+        ctx: &LbVerifiedContext,
+    ) -> Result<(), MdError> {
+        let ns0 = read_record::<PolicyStripe, _>(
+            snap,
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(scope)?,
+        )
+        .await?
+        .ok_or_else(malformed)?;
+        // SEAM-03 INV-MD-16 OD-MD-30: all S namespace stripes carry the one policy generation; stripe 0 answers
+        if ns0.policy_generation != ctx.policy_generation.get() {
+            return Err(policy_changed());
+        }
+        // the stripe 0 this snapshot just read answers an `NsPolicy{0}` guard pair without a second read (0.25)
+        let stripe0 = NonZeroU64::new(ns0.policy_generation).ok_or_else(malformed)?;
+        for (k, g) in ctx.guards.pairs() {
+            match read_guard(snap, scope, k, &self.ports.guards, stripe0).await {
+                // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
+                // state, never a policy change; ReadPolicyState refuses the same store (0.25)
+                Ok(GuardRead::Present(now_g))
+                    if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now_g != stripe0 =>
+                {
+                    return Err(malformed());
+                }
+                Ok(GuardRead::Present(now_g)) if now_g == g => {}
+                Ok(GuardRead::Present(_)) => return Err(policy_changed()),
+                // a structural key with no record (TenantMirror, an NsPolicy stripe) is malformed state, as
+                // ReadPolicyState answers it (M9)
+                Ok(GuardRead::Absent) => return Err(malformed()),
+                // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
+                Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Err(policy_changed()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
