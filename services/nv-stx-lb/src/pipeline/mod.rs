@@ -144,6 +144,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) clock: Option<BedClock>,
     /// The C2 META client on the storage session.
     pub(crate) meta: MetaClient,
+    /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
+    pub(crate) policy_cache: authz::PolicyCache,
     /// The grant cache and its fetch front (D4).
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.
@@ -356,9 +358,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         body: &mut R,
     ) -> Answer {
         let mut counted = counted::Counted::new(body);
-        let mut answer = self
-            .answer_counted(conn, head, request_id, deadline, last, &mut counted)
-            .await;
+        // boxed to keep the request future's size bounded (clippy large_futures)
+        let mut answer =
+            Box::pin(self.answer_counted(conn, head, request_id, deadline, last, &mut counted))
+                .await;
         answer.keep_alive = answer.keep_alive && counted.complete();
         answer
     }
@@ -766,8 +769,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant: verified.grant,
             restriction: verified.restriction.as_ref(),
         };
-        let decided = match authz::read_policy_state(&self.meta, &header, ev, bucket, key).await {
-            Ok(answer) => authz::decide(&parts, &answer),
+        // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
+        // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
+        let cache = authz::policy_cacheable(p.op()).then_some(&self.policy_cache);
+        let mut from_cache = false;
+        let read = authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+        let decided = match read.await {
+            Ok((answer, cached)) => {
+                from_cache = cached;
+                authz::decide(&parts, &answer)
+            }
             Err(code) => Err(code),
         };
         let decided = match decided {
@@ -1011,6 +1022,26 @@ impl<C: MonotonicClock> Pipeline<C> {
                     let exec = pool.pick();
                     self.relay(&exec, r, body).await
                 };
+                // SEAM-14 INV-AUZ-29: a decision made from the cache whose ResolveRead found the policy moved is made
+                // once more on a fresh read; the request is refused only if that decision refuses (nothing was written:
+                // a relay that wrote a head answers `Streamed`, never `Err`)
+                let answered = match answered {
+                    Err(e) if from_cache && e.error().code() == auz::AUZ_POLICY_CHANGED => {
+                        let again = Redecide {
+                            parts: &parts,
+                            p: &p,
+                            ev,
+                            header: &header,
+                            bucket,
+                            close: !keep_alive || last,
+                        };
+                        match Box::pin(self.redecide(again, body)).await {
+                            Ok(a) => Ok(a),
+                            Err((e, stage)) => return fail(e, stage),
+                        }
+                    }
+                    other => other,
+                };
                 match answered {
                     Ok(relay::Relayed::Response(response)) => Answer {
                         response,
@@ -1043,4 +1074,60 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
         }
     }
+
+    /// A GetObject or HeadObject decided again after its cached decision's ResolveRead found the policy moved
+    /// (SEAM-14 INV-AUZ-29, D37 policy cache): the entry is dropped, read #2 is read afresh and kept, and the decision,
+    /// the authority and the relay are made once more. Any refusal on the way is the request's answer, at its stage.
+    async fn redecide<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        a: Redecide<'_, '_>,
+        body: &mut R,
+    ) -> Result<relay::Relayed, (S3Error, Stage)> {
+        let ev = a.ev;
+        let authz_fail = |code| (S3Error::code(code), Stage::Authz);
+        // never through the cache: this is the fresh read
+        let answer = authz::read_policy_state(&self.meta, a.header, ev, a.bucket, a.p.key())
+            .await
+            .map_err(authz_fail)?;
+        let decided = authz::decide(a.parts, &answer).map_err(authz_fail)?;
+        let authority = AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted)
+            .map_err(|refusal| authz_fail(authz::authority_code(refusal)))?;
+        if let Some(k) = a.p.key() {
+            self.policy_cache.put(
+                authz::slot_key(ev, a.bucket),
+                k,
+                &answer,
+                std::time::Instant::now(),
+            );
+        }
+        let r = relay::Relay {
+            p: a.p,
+            ev,
+            decided: &decided,
+            authority: &authority,
+            header: a.header,
+            key: None,
+            close: a.close,
+        };
+        let relayed = if a.p.op() == S3OperationId::HeadObject {
+            self.head(r).await.map(relay::Relayed::Response)
+        } else {
+            let Some(pool) = self.exec.as_ref() else {
+                return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
+            };
+            let exec = pool.pick();
+            self.relay(&exec, r, body).await
+        };
+        relayed.map_err(|e| (e, Stage::Relay))
+    }
+}
+
+/// What [`Pipeline::redecide`] needs of the request it decides again.
+struct Redecide<'r, 'p> {
+    parts: &'r authz::DecideParts<'r>,
+    p: &'r nv_stx_s3::adapter::ParsedRequest<'p>,
+    ev: &'r nv_stx_s3::op::VerifiedRequestEvidence,
+    header: &'r MetaHeader,
+    bucket: &'r [u8],
+    close: bool,
 }

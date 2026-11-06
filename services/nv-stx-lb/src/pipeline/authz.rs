@@ -258,6 +258,157 @@ pub(crate) async fn read_policy_state(
     Err(client_code(last))
 }
 
+/// How long a read #2 answer may decide later GetObject and HeadObject requests. Freshness never rests on this bound:
+/// such a request's ResolveRead carries the decision's policy generation and accepted guards, CP-019 rereads them in
+/// the snapshot it resolves from, and a moved one is `AUZ_POLICY_CHANGED` (SEAM-03 §3.16 item (f)), which evicts the
+/// entry ([`PolicyCache::evict`]). The bound only ages out answers no request disproves.
+pub(crate) const POLICY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most (endpoint, credential, bucket) slots the cache holds; a full cache is emptied before the next insert.
+const POLICY_CACHE_SLOTS: usize = 1_024;
+
+/// (endpoint, its generation, credential, its generation, bucket name): every input of read #2 but the object's
+/// stripe, which needs the bucket ID the slot holds.
+pub(crate) type SlotKey = ([u8; 16], u64, [u8; 16], u64, Vec<u8>);
+
+struct Slot {
+    at: std::time::Instant,
+    bucket: BucketId,
+    /// Read #2's answer per object policy stripe (at most `NS_POLICY_STRIPES`).
+    by_stripe: Vec<(u16, PolicyStateAnswer)>,
+}
+
+/// The lb's cache of read #2 answers for GetObject and HeadObject (D37: two of a small GET's three C2 calls, and the
+/// storage META sessions' load). Only those two operations use it, because only their ResolveRead rechecks the
+/// decision's generation and guards fail-closed in the same request (see [`POLICY_CACHE_TTL`]); every other operation
+/// reads the policy state each time. The decision itself (evaluator, restriction, acceptance) still runs per request.
+#[derive(Default)]
+pub(crate) struct PolicyCache {
+    slots: std::sync::Mutex<std::collections::HashMap<SlotKey, Slot>>,
+}
+
+impl std::fmt::Debug for PolicyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PolicyCache")
+    }
+}
+
+/// The slot of `bucket` under `ev`'s endpoint and credential.
+pub(crate) fn slot_key(ev: &VerifiedRequestEvidence, bucket: &[u8]) -> SlotKey {
+    (
+        *ev.endpoint.as_bytes(),
+        ev.endpoint_generation.get(),
+        *ev.credential.as_bytes(),
+        ev.credential_generation.get(),
+        bucket.to_vec(),
+    )
+}
+
+impl PolicyCache {
+    fn slots(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<SlotKey, Slot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The cached answer for object `key` in slot `k` ([`slot_key`]), if one younger than [`POLICY_CACHE_TTL`] exists
+    /// at `now`.
+    pub(crate) fn get(
+        &self,
+        k: &SlotKey,
+        key: &[u8],
+        now: std::time::Instant,
+    ) -> Option<PolicyStateAnswer> {
+        let mut slots = self.slots();
+        let slot = slots.get(k)?;
+        if now.saturating_duration_since(slot.at) >= POLICY_CACHE_TTL {
+            slots.remove(k);
+            return None;
+        }
+        let stripe = stripe_of(&slot.bucket, key);
+        slot.by_stripe
+            .iter()
+            .find(|(s, _)| *s == stripe)
+            .map(|(_, a)| a.clone())
+    }
+
+    /// Keeps read #2's `answer` for object `key` in slot `k`; an answer without a bucket is never kept.
+    pub(crate) fn put(
+        &self,
+        k: SlotKey,
+        key: &[u8],
+        answer: &PolicyStateAnswer,
+        now: std::time::Instant,
+    ) {
+        let Some(id) = answer.bucket.as_ref().map(|b| b.bucket) else {
+            return;
+        };
+        let stripe = stripe_of(&id, key);
+        let mut slots = self.slots();
+        if !slots.contains_key(&k) && slots.len() >= POLICY_CACHE_SLOTS {
+            slots.clear();
+        }
+        let slot = slots.entry(k).or_insert_with(|| Slot {
+            at: now,
+            bucket: id,
+            by_stripe: Vec::new(),
+        });
+        // a bucket replaced under the same name starts a new slot; its age is the new answer's
+        if slot.bucket != id {
+            *slot = Slot {
+                at: now,
+                bucket: id,
+                by_stripe: Vec::new(),
+            };
+        }
+        slot.by_stripe.retain(|(s, _)| *s != stripe);
+        slot.by_stripe.push((stripe, answer.clone()));
+    }
+
+    /// Drops every answer for `bucket` under `credential`: its ResolveRead found a guard or the policy generation
+    /// moved, so the next request reads the policy state again.
+    pub(crate) fn evict(&self, credential: &nv_stx_types::id::CredentialId, bucket: &BucketId) {
+        let c = *credential.as_bytes();
+        self.slots()
+            .retain(|k, s| !(k.2 == c && s.bucket == *bucket));
+    }
+}
+
+/// Steps 1-5, through `cache` when one is given and the request names a key (a GetObject or HeadObject,
+/// [`policy_cacheable`]): its answer when it holds one younger than [`POLICY_CACHE_TTL`], else
+/// [`read_policy_state`], whose answer it keeps. Without a cache, [`read_policy_state`] alone. The flag is whether the
+/// answer came from the cache (the caller re-decides once, uncached, when the request's ResolveRead finds it moved).
+///
+/// # Errors
+/// As [`read_policy_state`].
+pub(crate) async fn read_policy_state_via(
+    cache: Option<&PolicyCache>,
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+    bucket: &[u8],
+    key: Option<&[u8]>,
+) -> Result<(PolicyStateAnswer, bool), ErrorCode> {
+    let (Some(cache), Some(k)) = (cache, key) else {
+        return Ok((
+            read_policy_state(meta, header, ev, bucket, key).await?,
+            false,
+        ));
+    };
+    let now = std::time::Instant::now();
+    let slot = slot_key(ev, bucket);
+    if let Some(answer) = cache.get(&slot, k, now) {
+        return Ok((answer, true));
+    }
+    let answer = read_policy_state(meta, header, ev, bucket, key).await?;
+    cache.put(slot, k, &answer, now);
+    Ok((answer, false))
+}
+
+/// Whether `op` may be decided from a cached read #2 answer: an operation whose ResolveRead rechecks the decision.
+pub(crate) fn policy_cacheable(op: S3OperationId) -> bool {
+    matches!(op, S3OperationId::GetObject | S3OperationId::HeadObject)
+}
+
 /// The code a failed policy read is answered with. `MD_GUARD_KEY_UNKNOWN` is not client-facing (SEAM-03 §6): after its
 /// one refresh the lb fails the request closed as its own SEAM-14 decision, `AUZ_DENIED`, rendered as the evaluator's
 /// deny (403 `AccessDenied`), never a retryable 503 carrying the MD code. Every other code is unchanged.
