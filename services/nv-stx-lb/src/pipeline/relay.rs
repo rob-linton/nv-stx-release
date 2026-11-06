@@ -19,6 +19,8 @@
 //!
 //! Pilot limits: a PUT body is `Content-Length` framed (no `Transfer-Encoding: chunked`).
 
+use std::time::Instant;
+
 use md5::{Digest as _, Md5};
 use nv_stx_auth::capability::CapKind;
 use nv_stx_errors::{ErrorCode, auz, dm, err, io, s3 as s3_codes};
@@ -727,15 +729,19 @@ impl<C: MonotonicClock> Pipeline<C> {
                 return Ok(Relayed::Response(rendered));
             }
             let framed = super::render::frame(&rendered, true, r.close);
+            let emit_at = Instant::now();
             let mut out = GetOut::new(body, framed);
             return match exec
                 .get(&eh, parts, target, head, first, len, &mut out)
                 .await
             {
-                Ok(()) => Ok(Relayed::Streamed {
-                    head: rendered,
-                    aborted: None,
-                }),
+                Ok(()) => {
+                    self.stage.meters.emit.record(len, emit_at.elapsed());
+                    Ok(Relayed::Streamed {
+                        head: rendered,
+                        aborted: None,
+                    })
+                }
                 // nothing on the connection yet: the error renders as before streaming
                 Err(e) if !out.started() => Err(exec_err(e)),
                 Err(e) => {
@@ -829,6 +835,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         declared: u64,
         mut sink: Sink<'_>,
     ) -> Result<([u8; 16], [u8; 32], u32), S3Error> {
+        let body_at = Instant::now();
         let mut md5 = Md5Lane::spawn();
         let mut window = Vec::with_capacity(INLINE_WINDOW);
         let mut out = vec![0u8; INLINE_WINDOW];
@@ -878,6 +885,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         if fin.decoded_length != declared {
             return Err(code(s3_codes::S3_INCOMPLETE_BODY));
         }
+        self.stage.meters.ingest.record(declared, body_at.elapsed());
         if !window.is_empty() {
             sink.take(&window).await?;
             md5.push(window).await?;

@@ -594,6 +594,8 @@ fn loaded(
 struct FrontInputs {
     adapter: nv_stx_cp_021_s3::adapter::Cp021Adapter,
     endpoints: pipeline::EndpointDirectory,
+    /// WP-D0-11 PR-2b: the admitted stage spool directory (dev trust domain only), if configured.
+    stage_spool: Option<std::path::PathBuf>,
     clock: pipeline::BedClock,
     config_generation: core::num::NonZeroU64,
     cluster: nv_stx_types::id::ClusterId,
@@ -607,6 +609,24 @@ impl FrontInputs {
         meta: meta::MetaClient,
         exec: pipeline::exec::ExecPool,
     ) -> pipeline::Pipeline {
+        // WP-D0-11 PR-2b: instrumentation never stops serving: a spool that cannot be opened is a warning
+        let meters = std::sync::Arc::new(pipeline::stage::LbMeters::default());
+        let spool = self.stage_spool.as_deref().and_then(|dir| {
+            match pipeline::stage::StageSpool::start(
+                dir,
+                std::sync::Arc::clone(&meters),
+                pipeline::stage::EXPORT_INTERVAL,
+            ) {
+                Ok(s) => {
+                    tracing::info!(file = ?dir.join(pipeline::stage::STAGE_FILE), "lb: stage meters to the spool");
+                    Some(s)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "lb: the stage spool cannot be opened; the lb serves without it");
+                    None
+                }
+            }
+        });
         pipeline::Pipeline {
             adapter: self.adapter,
             endpoints: self.endpoints,
@@ -619,6 +639,10 @@ impl FrontInputs {
             config_generation: self.config_generation,
             cluster: self.cluster,
             exec: Some(exec),
+            stage: pipeline::stage::LbStage {
+                meters,
+                _spool: spool,
+            },
             #[cfg(test)]
             probe: pipeline::Probe::default(),
         }
@@ -644,6 +668,13 @@ fn front_end_inputs(
         Some(path) => pipeline::EndpointDirectory::load(path, trust_domain)?,
         None => pipeline::EndpointDirectory::empty(),
     };
+    // WP-D0-11 PR-2b: like the endpoint directory, a stage spool exists only on a dev trust domain
+    let stage_spool = cfg
+        .identity
+        .stage_spool
+        .as_deref()
+        .map(|p| pipeline::stage::admit(p, trust_domain))
+        .transpose()?;
     tracing::info!(
         endpoints = endpoints.len(),
         "S3 front end: endpoint directory loaded (bed fixture, OD-MD-29)"
@@ -678,6 +709,7 @@ fn front_end_inputs(
     Ok(FrontInputs {
         adapter,
         endpoints,
+        stage_spool,
         clock,
         config_generation,
         cluster,

@@ -69,6 +69,7 @@ mod mpl_list;
 mod multipart;
 mod relay;
 pub(crate) mod render;
+pub(crate) mod stage;
 
 #[cfg(test)]
 pub(crate) mod double;
@@ -148,6 +149,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// The EXEC clients on the storage sessions (pilot goal 1; D9-4c a pool); `None`: an authorized request is the
     /// not-ready 503.
     pub(crate) exec: Option<exec::ExecPool>,
+    /// WP-D0-11 PR-2b: the PUT ingest and GET emit meters, and their spool writer when one is configured.
+    pub(crate) stage: stage::LbStage,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,

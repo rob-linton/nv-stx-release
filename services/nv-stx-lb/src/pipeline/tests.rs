@@ -249,6 +249,7 @@ fn pipeline(
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
         exec: None,
+        stage: super::stage::LbStage::default(),
         probe: Probe::default(),
     }
 }
