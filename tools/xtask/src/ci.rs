@@ -26,6 +26,99 @@ pub struct Opts {
     pub base: Option<String>,
     /// The selected steps in run order (CT-WS-67), or `None` for every step. Built by [`selection`].
     pub select: Option<Vec<&'static str>>,
+    /// `--full`: the test steps cover the whole workspace whatever changed (the build train's 6-hourly backstop).
+    pub full: bool,
+    /// `--parallel`: the feature-package tests run beside the default tests, in their own target directory.
+    pub parallel: bool,
+}
+
+/// PROCESS: pilot §7c item 1: a changed path outside every root-workspace package that no root-workspace test can
+/// read. The docs on the merge queue's fast path (`merge_queue.FAST_RE`), the lab tooling no Rust code reads
+/// (`merge_queue.TOOLING_RE`), and the nested `plugins/` and `fuzz/` workspaces, which no root package depends on and
+/// which ci builds in their own steps. A `.rs` file or a manifest is never on the list. Keep it in step with
+/// merge_queue.py.
+pub(crate) fn outside_root_tests(path: &str) -> bool {
+    let docs = (path.starts_with("PLANS/implementation/")
+        && path.ends_with(".md")
+        && path != "PLANS/implementation/OPEN-DECISION-SCHEDULE.md")
+        || (!path.contains('/') && path.ends_with(".md"));
+    let tooling = ["tools/build-train/", "tools/builder/", "tools/pilot/"]
+        .iter()
+        .any(|d| path.starts_with(d))
+        || (path.starts_with(".claude/skills/") && path.split('/').nth(3) == Some("scripts"));
+    let nested = path.starts_with("plugins/") || path.starts_with("fuzz/");
+    let rust =
+        path.ends_with(".rs") || path.ends_with("Cargo.toml") || path.ends_with("Cargo.lock");
+    ((docs || tooling) && !rust) || nested
+}
+
+/// PROCESS: pilot §7c item 1: the root-workspace packages whose tests a change can affect. Each package that owns a
+/// changed file, plus every root-workspace package that depends on one of them, transitively, through any dependency
+/// kind. `None` means test the whole workspace. That covers no change list (a one-commit tree such as the aarch64
+/// leg's, where `origin/main` is HEAD) and any changed file outside every package and outside
+/// [`outside_root_tests`]: a root manifest, the lockfile, `.cargo/`, `schemas/`, or a seam document a test reads.
+pub(crate) fn affected_packages(
+    ws: &crate::workspace::Workspace,
+    changed: &[String],
+) -> Option<std::collections::BTreeSet<String>> {
+    if changed.is_empty() {
+        return None;
+    }
+    let plugins = ws.root.join("plugins");
+    let members: Vec<&crate::workspace::Pkg> = ws
+        .pkgs
+        .values()
+        .filter(|p| p.dir != ws.root && !p.dir.starts_with(&plugins))
+        .collect();
+    let mut hit = std::collections::BTreeSet::new();
+    for f in changed {
+        let abs = ws.root.join(f);
+        let owner = members
+            .iter()
+            .filter(|p| abs.starts_with(&p.dir))
+            .max_by_key(|p| p.dir.as_os_str().len());
+        match owner {
+            Some(p) => {
+                hit.insert(p.name.clone());
+            }
+            None if outside_root_tests(f) => {}
+            None => return None,
+        }
+    }
+    loop {
+        let more: Vec<String> = members
+            .iter()
+            .filter(|p| {
+                !hit.contains(&p.name)
+                    && p.deps
+                        .iter()
+                        .any(|d| d.first_party && hit.contains(&d.name))
+            })
+            .map(|p| p.name.clone())
+            .collect();
+        if more.is_empty() {
+            return Some(hit);
+        }
+        hit.extend(more);
+    }
+}
+
+/// The default-feature test step's arguments for a scope: the whole workspace for `None`, else one `-p` per package.
+pub(crate) fn scoped_test_args(scope: &Option<std::collections::BTreeSet<String>>) -> Vec<String> {
+    match scope {
+        None => DEFAULT_TEST_ARGS.iter().map(|s| (*s).to_owned()).collect(),
+        Some(pkgs) => {
+            let mut v: Vec<String> = ["test", "--locked", "--no-fail-fast"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            for p in pkgs {
+                v.push("-p".to_owned());
+                v.push(p.clone());
+            }
+            v
+        }
+    }
 }
 
 /// CT-WS-67: every step of `ci`, by its `== ci:` name, in run order. A step `run` uses must be listed here.
@@ -319,11 +412,61 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         "clippy (feature packages, all features)",
         "test (feature packages, all features)",
     ];
-    let feature_pkgs = if FEATURE_STEPS.iter().any(|s| r.selected(s)) {
-        crate::workspace::Workspace::load(root)?.feature_packages()
+    const TEST_STEPS: [&str; 2] = ["test", "test (feature packages, all features)"];
+    let ws = if FEATURE_STEPS
+        .iter()
+        .chain(TEST_STEPS.iter())
+        .any(|s| r.selected(s))
+    {
+        Some(crate::workspace::Workspace::load(root)?)
     } else {
-        Vec::new()
+        None
     };
+    let feature_pkgs = ws
+        .as_ref()
+        .map(crate::workspace::Workspace::feature_packages)
+        .unwrap_or_default();
+    // PROCESS: pilot §7c items 1-2: the tests cover the changed packages and their reverse dependencies (`--full`:
+    // the whole workspace, the backstop's form), and the feature-package tests only the affected feature packages
+    let scope = match &ws {
+        Some(w) if !o.full && TEST_STEPS.iter().any(|s| r.selected(s)) => {
+            affected_packages(w, &changed_files(root, &base))
+        }
+        _ => None,
+    };
+    if TEST_STEPS.iter().any(|s| r.selected(s)) {
+        match &scope {
+            None => println!("ci-scope: the whole workspace"),
+            Some(s) => println!(
+                "ci-scope: {} package(s) changed or depending on a change: {s:?}",
+                s.len()
+            ),
+        }
+    }
+    let feature_test_pkgs: Vec<String> = feature_pkgs
+        .iter()
+        .filter(|p| scope.as_ref().is_none_or(|s| s.contains(*p)))
+        .cloned()
+        .collect();
+    // §7c item 4: `--parallel` starts the feature-package tests now, beside the default tests, in their own target
+    // directory (two cargo builds cannot share one); their output is printed in their own step
+    let mut feature_job = None;
+    if o.parallel && TEST_STEPS.iter().all(|s| r.selected(s)) && !feature_test_pkgs.is_empty() {
+        let args = feature_step_args(FeatureStep::Test, &feature_test_pkgs);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("target"));
+        std::fs::create_dir_all(&target)?;
+        let log = target.join("ci-feature-tests.log");
+        let out = std::fs::File::create(&log)?;
+        let child = cargo(root, &args, j)
+            .env("CARGO_TARGET_DIR", target.join("ci-feature-tests"))
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()?;
+        feature_job = Some((child, log));
+    }
     r.step("clippy (feature packages, all features)", || {
         let clippy_args = feature_step_args(FeatureStep::Clippy, &feature_pkgs);
         let clippy_args: Vec<&str> = clippy_args.iter().map(String::as_str).collect();
@@ -331,16 +474,29 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             || run_status(cargo(root, &clippy_args, j).args(["--", "-D", "warnings"]))?)
     })?;
     r.step("test", || {
-        run_status(&mut cargo(root, DEFAULT_TEST_ARGS, j))
+        if scope.as_ref().is_some_and(|s| s.is_empty()) {
+            println!(
+                "ci-scope: no root-workspace package changed; the default tests have nothing to run"
+            );
+            return Ok(true);
+        }
+        let args = scoped_test_args(&scope);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_status(&mut cargo(root, &args, j))
     })?;
     // CT-WS-47 (0.26): the tests of feature-gated code run too. The workspace test above unifies only the
     // features some member enables, so a test behind a feature nobody enables in a default build (`nv-stx-attest-tpm`'s
     // `verify`, which only the verifier's `generic` set enables; until SEAM-13 0.25 `nv-stx-identity`'s `verify-tpm`)
     // never ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
     r.step("test (feature packages, all features)", || {
-        let test_args = feature_step_args(FeatureStep::Test, &feature_pkgs);
+        if let Some((mut child, log)) = feature_job.take() {
+            let st = child.wait()?;
+            print!("{}", std::fs::read_to_string(&log).unwrap_or_default());
+            return Ok(st.success());
+        }
+        let test_args = feature_step_args(FeatureStep::Test, &feature_test_pkgs);
         let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
-        Ok(feature_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?)
+        Ok(feature_test_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?)
     })?;
     // CT-WS-60 R4 (SEAM-01 0.44; the verifier since 0.50): every data service and the verifier build with no
     // provider, one invocation each so no other package's features unify in; the core-only artifacts link none at all
@@ -680,6 +836,94 @@ mod tests {
         );
         let e = selection(&s(&["fmt"]), true).expect_err("both flags");
         assert!(e.to_string().contains("mutually exclusive"), "{e}");
+    }
+
+    /// A synthetic workspace: `a`; `b` depends on `a`; `c` dev-depends on `b`; `d` stands alone; `p` is a plugin (the
+    /// nested workspace) that depends on `a`.
+    fn ws_abcd() -> crate::workspace::Workspace {
+        use crate::workspace::{Dep, DepKind, Pkg, Workspace};
+        let root = std::path::PathBuf::from("/repo");
+        let pkg = |name: &str, dir: &str, deps: &[(&str, DepKind)]| Pkg {
+            name: name.to_owned(),
+            version: "0.1.0".to_owned(),
+            dir: root.join(dir),
+            meta: None,
+            deps: deps
+                .iter()
+                .map(|(n, k)| Dep {
+                    name: (*n).to_owned(),
+                    kind: *k,
+                    optional: false,
+                    features: Vec::new(),
+                    first_party: true,
+                    vendored: false,
+                })
+                .collect(),
+            features: Default::default(),
+            targets: Vec::new(),
+            links: None,
+        };
+        let mut ws = Workspace {
+            root: root.clone(),
+            ..Workspace::default()
+        };
+        for p in [
+            pkg("a", "crates/a", &[]),
+            pkg("b", "crates/b", &[("a", DepKind::Normal)]),
+            pkg("c", "services/c", &[("b", DepKind::Dev)]),
+            pkg("d", "crates/d", &[]),
+            pkg("p", "plugins/p", &[("a", DepKind::Normal)]),
+        ] {
+            ws.pkgs.insert(p.name.clone(), p);
+        }
+        ws
+    }
+
+    /// PROCESS: pilot §7c item 1: a Rust change tests its own package and every package that depends on it, through
+    /// any dependency kind, and nothing else; docs and lab tooling add nothing; a file outside every package that a
+    /// test may read (a schema, the lockfile, a seam document) or no change list at all tests the whole workspace.
+    #[test]
+    fn a_rust_change_tests_only_its_crates_and_their_reverse_deps() {
+        let ws = ws_abcd();
+        let set = |v: &[&str]| -> Option<std::collections::BTreeSet<String>> {
+            Some(v.iter().map(|s| (*s).to_owned()).collect())
+        };
+        assert_eq!(
+            affected_packages(&ws, &s(&["crates/a/src/lib.rs"])),
+            set(&["a", "b", "c"])
+        );
+        assert_eq!(
+            affected_packages(&ws, &s(&["crates/d/Cargo.toml", "README.md"])),
+            set(&["d"])
+        );
+        assert_eq!(
+            affected_packages(
+                &ws,
+                &s(&[
+                    "PLANS/implementation/notes/x.md",
+                    "tools/build-train/train.sh",
+                    ".claude/skills/nv-stx-dev-deploy/scripts/offcard_build.py",
+                    "plugins/p/src/lib.rs",
+                ])
+            ),
+            set(&[]),
+            "docs, lab tooling and the nested plugins workspace affect no root package"
+        );
+        for whole in [
+            "schemas/records/md/x.json",
+            "Cargo.lock",
+            "PLANS/architecture/seams/SEAM-07-s3-api.md",
+            ".claude/commands/check-security.md",
+            "tools/build-train/x.rs",
+        ] {
+            assert_eq!(affected_packages(&ws, &s(&[whole])), None, "{whole}");
+        }
+        assert_eq!(affected_packages(&ws, &[]), None, "no change list");
+        assert_eq!(
+            scoped_test_args(&set(&["a", "b"])),
+            s(&["test", "--locked", "--no-fail-fast", "-p", "a", "-p", "b"])
+        );
+        assert_eq!(scoped_test_args(&None), s(DEFAULT_TEST_ARGS));
     }
 
     /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets and the dependency guards, in `STEPS`
