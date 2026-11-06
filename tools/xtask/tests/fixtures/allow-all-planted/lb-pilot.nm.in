@@ -1,0 +1,16 @@
+# WP-D0-17 task 5 PRESERVE fixture (CT-AUZ-45, artefact half): lines taken verbatim from `nm -C --defined-only` of a
+# release nv-stx-lb built `--no-default-features --features generic,bed-file-identity` (the pilot build) at c1e59020d.
+# The whole binary (11,562 symbols) passes the scan; these lines are its evaluator symbols and a sample of the rest.
+00000000002a1430 t core::ptr::drop_glue::<alloc::sync::Weak<dyn nv_stx_auth::decision::AuthorizationEvaluator, &alloc::alloc::Global>>
+000000000035c690 t <alloc::sync::Arc<dyn nv_stx_auth::decision::AuthorizationEvaluator>>::drop_slow
+0000000000733f78 d <nv_stx_cp_018_authz::bucket_policy::ProductPolicyEvaluator as nv_stx_auth::decision::AuthorizationEvaluator>::evaluate::{closure#1}::__CALLSITE
+000000000023f3e0 T <nv_stx_cp_018_authz::bucket_policy::ProductPolicyEvaluator as nv_stx_auth::decision::AuthorizationEvaluator>::evaluate
+000000000023fa60 T <nv_stx_cp_018_authz::bucket_policy::ProductPolicyEvaluator as nv_stx_auth::decision::AuthorizationEvaluator>::identity
+000000000022f2d0 T <nv_stx_auth::decision::OwnerOnlyEvaluator as nv_stx_auth::decision::AuthorizationEvaluator>::evaluate
+0000000000230180 T <nv_stx_auth::decision::OwnerOnlyEvaluator as nv_stx_auth::decision::AuthorizationEvaluator>::identity
+000000000029d8a0 t nv_stx_lb::session::serve_exec::<nv_stx_lb::start_client::{closure#0}::{closure#2}::{closure#0}>
+0000000000259c10 T nv_stx_cp_021_s3::sigv4::verify_header
+000000000026c5c0 T nv_stx_cp_021_s3::sigv4::canonical::signature
+0000000000386e90 t core::ptr::drop_glue::<core::option::Option<nv_stx_metadata::lb_adapter::wire::pb::NamespaceAuthorityView>>
+0000000000293580 T <nv_stx_kernel::authority::S3AuthorityInput>::bind
+00000000002007a0 t bytes::bytes::shallow_clone_vec

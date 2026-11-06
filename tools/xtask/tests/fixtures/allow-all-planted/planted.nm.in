@@ -1,0 +1,8 @@
+# WP-D0-17 task 5 falsification fixture (CT-AUZ-45, artefact half): an `nm -C --defined-only` listing with planted
+# symbols, read as text by `cargo xtask check-allow-all`'s tests (the tests drop these `#` lines). The artefact scan
+# must find each planted item; a scan that cannot is NO DATA.
+000000000022f2d0 T <nv_stx_auth::decision::OwnerOnlyEvaluator as nv_stx_auth::decision::AuthorizationEvaluator>::evaluate
+0000000000241000 T <nv_stx_lb::dev::Trusting as nv_stx_auth::decision::AuthorizationEvaluator>::evaluate
+0000000000241100 T <nv_stx_lb::dev::Wrapped<alloc::vec::Vec<u8>, core::option::Option<u32>> as nv_stx_auth::decision::AuthorizationEvaluator>::identity
+0000000000241200 t nv_stx_storage::serve::skip_auth
+0000000000241300 t <nv_stx_lb::dev::PermitAll>::new
