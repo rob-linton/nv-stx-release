@@ -2568,6 +2568,116 @@ print(json.dumps({{'rc': rc, 'file': kv.get('FILE'), 'dir': dr, 'key': kv.get('K
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The client path is part of every warp figure (XO, 7 November 2026: on b1 a Python CONNECT tunnel in the nv-stx arm
+/// alone capped c32 hot GET at 1.8-3.6 GB/s against 5.1 GB/s direct). A stand-in warp reports how the S3 name resolved
+/// (`getent hosts`, the host's resolver as warp sees it) and whether it was given a proxy.
+/// - **PRESERVE:** the default is direct with the host's resolver; `--resolve NAME=127.0.0.1` makes NAME resolve to
+///   loopback for warp alone (the host's /etc/hosts is unchanged), still direct; `--proxy` is used only when given,
+///   and every report's first line names its path. Two direct reports pair, with their ratio.
+/// - **DENY:** a pair whose arms took different paths, a report with no path line, or one with failed requests is NO
+///   DATA (exit 3), never "nv-stx vs MinIO"; `--resolve` to anything but loopback, or with `--proxy`, is refused before
+///   warp runs.
+#[test]
+fn warp_reports_name_their_client_path_and_only_like_paths_pair() {
+    let d = scratch("warppath");
+    let r = py(&format!(
+        r##"
+import os, subprocess, sys
+D = {d:?}
+NAME = 't1-s3.nvstx.internal'
+fake = os.path.join(D, 'warp')
+with open(fake, 'w') as f:
+    f.write('#!/bin/sh\n(getent hosts ' + NAME + ' || echo NORESOLVE) | tr -s " " | head -1\necho "PROXY=$HTTPS_PROXY"\n')
+os.chmod(fake, 0o755)
+ca = os.path.join(D, 'ca.crt'); open(ca, 'w').write('not a real CA\n')
+creds = os.path.join(D, 'creds')
+fd = os.open(creds, os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, b'access_key_id=AK1\nsecret_access_key=SK1\n'); os.close(fd)
+glue = os.path.join(sys.path[0], 'warp_glue.py')
+before = open('/etc/hosts', 'rb').read()
+def run(tag, *opt):
+    o = os.path.join(D, tag, 'w'); os.makedirs(os.path.dirname(o))
+    p = subprocess.run([sys.executable, '-I', glue, '--warp', fake, '--creds', creds, '--ca', ca, '--out', o, *opt,
+                        '--', 'get', '--host', NAME + ':1', '--tls'], capture_output=True, text=True)
+    txt = open(o + '.stdout').read() if os.path.exists(o + '.stdout') else None
+    return {{'rc': p.returncode, 'lines': txt.splitlines() if txt is not None else None, 'err': p.stderr.strip()[-160:]}}
+res = {{'system': run('sys'), 'ns': run('ns', '--resolve', NAME + '=127.0.0.1'), 'proxy': run('px', '--proxy', 'http://127.0.0.1:9'),
+       'far': run('far', '--resolve', NAME + '=10.0.0.1'), 'both': run('both', '--resolve', NAME + '=127.0.0.1', '--proxy', 'http://127.0.0.1:9')}}
+res['hosts_unchanged'] = open('/etc/hosts', 'rb').read() == before
+pair = os.path.join(sys.path[0], 'warp_pair.py')
+def report(name, path, body):
+    p = os.path.join(D, name); open(p, 'w').write((path + '\n' if path else '') + body); return p
+ok = ' * Average: 4000.00 MiB/s, 62.50 obj/s\n'
+a = report('a', 'warp_glue: path=direct resolver=namespace name=' + NAME, ok)
+b = report('b', 'warp_glue: path=direct resolver=system', ' * Average: 2000.00 MiB/s, 31.25 obj/s\n')
+c = report('c', 'warp_glue: path=proxy url=http://127.0.0.1:9', ok)
+e = report('e', None, ok)
+f = report('f', 'warp_glue: path=direct resolver=system', 'put error: connection reset\n' + ok)
+def pr(x, y):
+    p = subprocess.run([sys.executable, '-I', pair, x, y], capture_output=True, text=True)
+    return {{'rc': p.returncode, 'out': p.stdout.strip()}}
+res['pair'] = {{'like': pr(a, b), 'unlike': pr(c, b), 'unlabelled': pr(e, b), 'failed': pr(a, f)}}
+print(json.dumps(res))
+"##
+    ));
+    let first = |k: &str| r[k]["lines"][0].as_str().unwrap_or("").to_string();
+    let body = |k: &str| r[k]["lines"].to_string();
+    for k in ["system", "ns", "proxy"] {
+        assert_eq!(r[k]["rc"], 0, "{k}: {r}");
+    }
+    assert_eq!(
+        first("system"),
+        "warp_glue: path=direct resolver=system",
+        "{r}"
+    );
+    assert!(
+        body("system").contains("PROXY=\""),
+        "no proxy by default: {r}"
+    );
+    assert_eq!(
+        first("ns"),
+        "warp_glue: path=direct resolver=namespace name=t1-s3.nvstx.internal",
+        "{r}"
+    );
+    assert!(
+        body("ns").contains("127.0.0.1 t1-s3.nvstx.internal") && body("ns").contains("PROXY=\""),
+        "--resolve maps the name to loopback for warp, with no proxy: {r}"
+    );
+    assert_eq!(
+        r["hosts_unchanged"], true,
+        "the host's /etc/hosts is never touched: {r}"
+    );
+    assert!(
+        first("proxy").starts_with("warp_glue: path=proxy")
+            && body("proxy").contains("PROXY=http://127.0.0.1:9"),
+        "{r}"
+    );
+    for k in ["far", "both"] {
+        assert!(
+            r[k]["rc"] == 2 && r[k]["lines"].is_null(),
+            "{k}: refused before warp runs: {r}"
+        );
+    }
+    let p = &r["pair"];
+    assert_eq!(p["like"]["rc"], 0, "{r}");
+    assert_eq!(
+        p["like"]["out"], "nv-stx vs MinIO (path=direct): 4000.00 vs 2000.00 MiB/s, ratio 2.000",
+        "{r}"
+    );
+    for (k, why) in [
+        ("unlike", "different client paths"),
+        ("unlabelled", "no warp_glue path line"),
+        ("failed", "failed requests"),
+    ] {
+        assert!(
+            p[k]["rc"] == 3
+                && p[k]["out"].as_str().unwrap_or("").contains("NO DATA")
+                && p[k]["out"].as_str().unwrap_or("").contains(why),
+            "{k}: {r}"
+        );
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// The procedure's writer (`Run.write_outbox`, the code the session calls) produces an outbox the real
 /// `t1_analyse.py` accepts: the consumer test. A MinIO-only Tier 1 with ten windows per configuration, a background
 /// row for each, and warp figures equal to the driver's means; the analysis must score the rows (no NoData from a
