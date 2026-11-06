@@ -1548,6 +1548,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             admission_result: PathBuf::from("/x"),
             admission_signers: PathBuf::from("/x"),
             endpoints: None,
+            stage_spool: None,
         },
         topology: Topology {
             site: "bed".into(),

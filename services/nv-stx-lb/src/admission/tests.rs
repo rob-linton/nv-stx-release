@@ -49,6 +49,7 @@ fn files(b: &Bed) -> IdentityFiles {
         admission_result: b.admission_result.clone(),
         admission_signers: b.admission_signers.clone(),
         endpoints: None,
+        stage_spool: None,
     }
 }
 

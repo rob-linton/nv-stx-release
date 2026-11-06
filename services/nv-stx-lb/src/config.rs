@@ -141,6 +141,11 @@ pub(crate) struct IdentityFiles {
     /// trust domain at load.
     #[serde(default)]
     pub(crate) endpoints: Option<PathBuf>,
+    /// WP-D0-11 PR-2b (XO GO, 6 November 2026): the directory the lb's stage-meter lines go to
+    /// (`crate::pipeline::stage`). Optional: without it the lb writes no stage lines. Refused on a non-dev trust
+    /// domain at load.
+    #[serde(default)]
+    pub(crate) stage_spool: Option<PathBuf>,
 }
 
 /// The validated configuration.
@@ -387,6 +392,12 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         if f.endpoints.as_ref().is_some_and(|p| !p.is_absolute()) {
             return Err(field(
                 "identity.files.endpoints",
+                "must be an absolute path",
+            ));
+        }
+        if f.stage_spool.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(field(
+                "identity.files.stage_spool",
                 "must be an absolute path",
             ));
         }
