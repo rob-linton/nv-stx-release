@@ -69,6 +69,10 @@ pub(crate) struct Store {
     pub(crate) conflict_on: BTreeSet<usize>,
     /// Commit numbers answered `MD_AMBIGUOUS_COMMIT`, with nothing applied.
     pub(crate) ambiguous_on: BTreeSet<usize>,
+    /// Commit numbers applied in full and then answered `MD_AMBIGUOUS_COMMIT` (the ack lost after the write).
+    pub(crate) applied_ambiguous_on: BTreeSet<usize>,
+    /// The next this many `begin` calls fail with `MD_QUORUM_UNAVAILABLE` (the store restarting).
+    pub(crate) unavailable_begins: usize,
     /// Runs at the start of commit `n`: a concurrent writer acting between this attempt's reads and its commit.
     pub(crate) before_commit: Option<Hook>,
 }
@@ -150,7 +154,13 @@ impl MetadataAuthority for Mem {
     }
     async fn begin(&self, scope: &MetadataScope, o: TxnOptions) -> Result<MemTxn, NvStxError> {
         o.check()?;
-        self.0.lock().unwrap().begins += 1;
+        let mut s = self.0.lock().unwrap();
+        s.begins += 1;
+        if s.unavailable_begins > 0 {
+            s.unavailable_begins -= 1;
+            return Err(refuse(md::MD_QUORUM_UNAVAILABLE));
+        }
+        drop(s);
         Ok(MemTxn {
             store: self.0.clone(),
             scope: scope.clone(),
@@ -325,8 +335,13 @@ impl GuardedTxn for MemTxn {
             s.rows.insert(op.key, (op.body, rev));
         }
         if let (Some((k, b)), Some(m)) = (marker_row, marker) {
+            let commit = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
             s.rows.insert(k, (b, 1));
             s.markers.push(m);
+            if s.applied_ambiguous_on.contains(&n) {
+                // a store timeout after the write and before the ack: applied, outcome reported unknown
+                return Err(nv_stx_metadata::authority::ambiguous_commit(&commit));
+            }
         }
         Ok(CommitOutcome::Committed { commit_ts: 42 })
     }

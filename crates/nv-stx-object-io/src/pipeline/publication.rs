@@ -931,7 +931,7 @@ pub(crate) trait Pacer: Sync {
 }
 
 /// The product pacer: the monotonic clock and a tokio timer.
-struct TokioPacer;
+pub(crate) struct TokioPacer;
 
 impl Pacer for TokioPacer {
     fn now(&self) -> Instant {

@@ -180,6 +180,8 @@ enum Mark {
     /// A committed version at the generation whose `commit_id` is another stream's.
     OtherCommit,
     Abandoned,
+    /// D9 S1.13: the reconcile found no marker and wrote `Abandoned` itself.
+    Withdrawn,
     Absent,
     ReadFails,
 }
@@ -328,6 +330,7 @@ impl Publish for Pub {
             Mark::Committed | Mark::Absent => Ok(Reconciled::Absent),
             Mark::OtherCommit => Ok(committed(other_commit())),
             Mark::Abandoned => Ok(Reconciled::Abandoned),
+            Mark::Withdrawn => Ok(Reconciled::Withdrawn),
             Mark::ReadFails => Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()),
         }
     }
@@ -692,6 +695,27 @@ fn deny_ambiguous_with_an_abandoned_marker() {
         io::IO_CANDIDATE_ABANDONED,
     );
     assert_eq!(r.error.effect(), Effect::None);
+    assert_eq!(publisher.count(), 1);
+    assert_eq!((outcome, state), (Outcome::Resolved, PutState::Abandoned));
+}
+
+/// D9 S1.13: an ambiguous commit the reconcile withdrew (no marker, `Abandoned` written by CAS) is the definite,
+/// retryable answer of an unavailable store: AUTHORITY_UNAVAILABLE + `MD_QUORUM_UNAVAILABLE` (S3 503, never the 500 of
+/// an unknown outcome), effect `none`, the candidate abandoned and publish never replayed.
+#[test]
+fn ambiguous_withdrawn_by_the_reconcile_is_a_retryable_503() {
+    let (_fx, publisher, a, outcome, state, _) = published_after(Then::Ambiguous(Mark::Withdrawn));
+    let r = refused(
+        a,
+        PutCheck::Reconcile,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_QUORUM_UNAVAILABLE,
+    );
+    assert_eq!(r.error.effect(), Effect::None);
+    assert_eq!(
+        nv_stx_errors::map::s3::to_s3(&r.error, nv_stx_errors::map::s3::S3Resource::Object).http,
+        503
+    );
     assert_eq!(publisher.count(), 1);
     assert_eq!((outcome, state), (Outcome::Resolved, PutState::Abandoned));
 }

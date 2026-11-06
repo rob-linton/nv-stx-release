@@ -1,0 +1,228 @@
+//! D9 S1.13: the in-request reconcile of an undetermined commit by its `CommitId` (SEAM-05 §3.7 "Ambiguity
+//! reconciliation" steps 2-7), shared by the PUT publication and the pilot key DELETE.
+//!
+//! The executor that lost the outcome is the candidate's only publisher and will never commit it again, so it settles
+//! the outcome itself, through the candidate's exclusion key (the `PublicationMarker` under its `CommitId`):
+//! - a `Committed` marker: the mutation committed (the client gets success, never a duplicate);
+//! - an `Abandoned` marker: it never will;
+//! - no marker: this reconcile writes `Abandoned` by compare-and-swap on absence (SEAM-03 INV-MD-60). The commit
+//!   transaction writes the same key, so exactly one of the two can ever succeed (INV-IO-44); a conflict means the
+//!   commit landed first, and the marker is read again.
+//!
+//! An unavailable store, a conflict or an undetermined abandonment is retried with a bounded pause until the request
+//! deadline; past it the outcome stays `IO_COMMIT_AMBIGUOUS` with its `ReconcileRef` (absence never proves a failure).
+
+use std::time::Duration;
+
+use nv_stx_errors::{ErrorKind, NvStxError, io, md};
+use nv_stx_metadata::authority::{
+    GuardedTxn, MetadataAuthority, MetadataScope, ObjectVersionKey, PublicationMarkerKey,
+    ScopePurpose, TxnOptions,
+};
+use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId};
+use nv_stx_types::name::ObjectKey;
+
+use super::publication::{Pacer, TokioPacer, commit_ambiguous};
+
+/// The static origin of this module's errors (operator audience only).
+const ORIGIN: &str = "nv-stx-object-io/pipeline.reconcile";
+/// The pause before reconcile attempt `n + 1`: 50 ms doubling, at most [`PAUSE_CAP`] (a PD/TiKV restart takes seconds).
+const PAUSE_FIRST: Duration = Duration::from_millis(50);
+const PAUSE_CAP: Duration = Duration::from_secs(1);
+/// At most this many marker reads, whatever the deadline leaves.
+pub const RECONCILE_ATTEMPTS: u32 = 64;
+
+/// The candidate whose commit is undetermined: what its marker names.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitTarget<'a> {
+    /// The bucket the commit wrote.
+    pub bucket: BucketId,
+    /// The object key.
+    pub key: &'a ObjectKey,
+    /// The generation the commit published or removed.
+    pub generation: InternalGenerationId,
+}
+
+/// The settled outcome of one `CommitId`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// The commit happened. `version` is the version at the target's generation when it still exists:
+    /// (`commit_id`, `version_seq`). A DELETE's version is gone by design.
+    Committed {
+        /// The version's own `commit_id` and `version_seq`, read in the same snapshot as the marker.
+        version: Option<(CommitId, u64)>,
+    },
+    /// An `Abandoned` marker was already there: the commit never happened and never will.
+    Abandoned,
+    /// This reconcile wrote the `Abandoned` marker: the commit never happened and never will, because the store
+    /// failed it before it applied.
+    Withdrawn,
+}
+
+/// One attempt's result.
+enum Step {
+    Done(Resolution),
+    Again,
+}
+
+/// Settles `commit_id` within `ctx`'s deadline (module docs). Never re-executes the mutation (INV-IO-21).
+///
+/// # Errors
+/// - `IO_COMMIT_AMBIGUOUS` (effect unknown, `ReconcileRef::Commit`): the deadline or [`RECONCILE_ATTEMPTS`] ran out
+///   with the outcome still open.
+/// - `IO_INTEGRITY_FAILURE`: the marker under `commit_id` names another bucket, key or generation.
+/// - Any other store error that a retry cannot clear (a malformed record, a scope violation), unchanged.
+pub async fn reconcile_commit<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+) -> Result<Resolution, NvStxError> {
+    reconcile_paced(md, ctx, commit_id, target, &TokioPacer).await
+}
+
+pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
+    md: &Md,
+    ctx: &RequestContext,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+    pacer: &P,
+) -> Result<Resolution, NvStxError> {
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let deadline = ctx.deadline();
+    let mut pause = PAUSE_FIRST;
+    for n in 1..=RECONCILE_ATTEMPTS {
+        match attempt(md, &scope, ctx, commit_id, target).await {
+            Ok(Step::Done(r)) => {
+                tracing::info!(attempt = n, resolution = ?r, "reconcile: an ambiguous commit is settled");
+                return Ok(r);
+            }
+            Ok(Step::Again) => {}
+            Err(e) if retryable(&e) => {
+                tracing::warn!(attempt = n, code = %e.code(), "reconcile: the marker read or write failed; retrying");
+            }
+            Err(e) => return Err(e),
+        }
+        // SEAM-20 INV-ERR-19: a retry never outlives the request; SEAM-05 INV-IO-05: no wait inside a transaction
+        match deadline.remaining(pacer.now()) {
+            Some(left) if left > pause => {}
+            _ => break,
+        }
+        pacer.pause(pause).await;
+        pause = pause.saturating_mul(2).min(PAUSE_CAP);
+    }
+    // SEAM-03 INV-MD-60: an outcome still open is never read as a failure
+    tracing::warn!("reconcile: the commit outcome is still unknown at the deadline");
+    Err(commit_ambiguous(commit_id))
+}
+
+/// A failure the next attempt may clear: the store unavailable, a lock or write conflict, an undetermined
+/// abandonment (its own marker read settles it), or a store deadline.
+fn retryable(e: &NvStxError) -> bool {
+    e.code() == md::MD_CONFLICT
+        || e.code() == md::MD_AMBIGUOUS_COMMIT
+        || matches!(
+            e.kind(),
+            ErrorKind::QuorumUnavailable
+                | ErrorKind::AuthorityUnavailable
+                | ErrorKind::DeadlineExceeded
+                | ErrorKind::TransportFailure
+        )
+}
+
+async fn attempt<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    ctx: &RequestContext,
+    commit_id: CommitId,
+    target: &CommitTarget<'_>,
+) -> Result<Step, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let marker = match txn
+        .get::<PublicationMarker>(&PublicationMarkerKey { commit: commit_id })
+        .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    match marker {
+        Some(m) => {
+            let named = m.record.bucket_id.as_slice() == target.bucket.as_bytes()
+                && m.record.key.as_slice() == target.key.as_bytes()
+                && m.record.generation.as_slice() == target.generation.as_bytes();
+            if !named {
+                let _ = txn.rollback().await;
+                // SEAM-05 INV-IO-44: one CommitId names one candidate; another candidate's marker is corruption
+                return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE)
+                    .origin(ORIGIN)
+                    .build());
+            }
+            if m.record.outcome == MarkerOutcome::Abandoned as i32 {
+                let _ = txn.rollback().await;
+                return Ok(Step::Done(Resolution::Abandoned));
+            }
+            // SEAM-05 INV-IO-22: success only from a Committed marker (the body check admits only the two outcomes)
+            let version = txn
+                .get::<ObjectVersion>(&ObjectVersionKey {
+                    bucket: target.bucket,
+                    key: target.key.clone(),
+                    generation: target.generation,
+                })
+                .await;
+            let _ = txn.rollback().await;
+            let version = match version? {
+                None => None,
+                Some(v) => {
+                    let id: [u8; 16] = v
+                        .record
+                        .commit_id
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| integrity())?;
+                    Some((
+                        CommitId::from_bytes(id).map_err(|_| integrity())?,
+                        v.record.version_seq,
+                    ))
+                }
+            };
+            Ok(Step::Done(Resolution::Committed { version }))
+        }
+        None => {
+            // SEAM-05 INV-IO-44: abandonment writes the exclusion key by CAS on absence (CP-019 queues every
+            // marker expected absent), so a commit that lands first makes this a conflict, never a second outcome
+            let abandon = PublicationMarker {
+                commit_id: commit_id.as_bytes().to_vec(),
+                outcome: MarkerOutcome::Abandoned as i32,
+                bucket_id: target.bucket.as_bytes().to_vec(),
+                key: target.key.as_bytes().to_vec(),
+                generation: target.generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            };
+            match txn.commit(Some(abandon)).await {
+                Ok(_) => Ok(Step::Done(Resolution::Withdrawn)),
+                Err(e) if e.code() == md::MD_CONFLICT || e.code() == md::MD_AMBIGUOUS_COMMIT => {
+                    Ok(Step::Again)
+                }
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
+fn integrity() -> NvStxError {
+    NvStxError::builder(io::IO_INTEGRITY_FAILURE)
+        .origin(ORIGIN)
+        .build()
+}
+
+#[cfg(test)]
+#[path = "reconcile_tests.rs"]
+mod tests;
