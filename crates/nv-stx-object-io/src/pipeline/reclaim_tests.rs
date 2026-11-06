@@ -729,3 +729,176 @@ fn an_orphan_that_commits_between_the_plan_and_the_apply_keeps_its_segment() {
     );
     assert!(store.reclaimed.lock().unwrap().is_empty());
 }
+
+// ---- the handoffs a lost commit answer or an Abort would otherwise skip (R1, abort) ----------------------------
+
+/// R1 PUT: an overwrite whose answer was lost never read the head it replaced. The version-order index finds the version
+/// before it, which then retires; the current version's record stays `Protected`. The first version has none before it.
+#[test]
+fn a_reconciled_overwrite_finds_and_retires_the_version_before_it() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let first = put(&md, &ctx, 0x41);
+    let second = put(&md, &ctx, 0x42);
+    let scope = maintenance(&ctx);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let b = bucket_ctx().bucket;
+    assert_eq!(
+        block_on(previous_version(&md, &scope, b, &key, first.version_seq)).unwrap(),
+        None,
+        "the first version has no version before it"
+    );
+    let previous = block_on(previous_version(&md, &scope, b, &key, second.version_seq))
+        .unwrap()
+        .expect("the version before the overwrite");
+    assert_eq!(previous, generation(0x41));
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x41, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(state(&md, &ctx, record_of(0x41)), ProtectionState::Retiring);
+    assert_eq!(
+        state(&md, &ctx, record_of(0x42)),
+        ProtectionState::Protected
+    );
+}
+
+/// R1 DELETE: the root read before the DELETE retires the removed version's record once the DELETE has committed.
+/// Handed while the version is still current (the DELETE not yet applied, or never applied), it retires nothing.
+#[test]
+fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x44);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let b = bucket_ctx().bucket;
+    let root = block_on(version_root(
+        &md,
+        &object_io(&ctx),
+        b,
+        &key,
+        generation(0x44),
+    ))
+    .unwrap()
+    .expect("the current version's root");
+    let scope = maintenance(&ctx);
+    // deny: the version is still live between the read and the DELETE
+    assert_eq!(
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(0x44, Some(root.clone())),
+            RETIRED_AT,
+            mint()
+        ))
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        state(&md, &ctx, record_of(0x44)),
+        ProtectionState::Protected
+    );
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: b,
+            key: &key,
+            generation: generation(0x44),
+            commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(0x44, Some(root)),
+            RETIRED_AT,
+            mint()
+        ))
+        .unwrap(),
+        1
+    );
+    assert_eq!(state(&md, &ctx, record_of(0x44)), ProtectionState::Retiring);
+    assert_eq!(
+        block_on(version_root(
+            &md,
+            &object_io(&ctx),
+            b,
+            &key,
+            generation(0x44)
+        ))
+        .unwrap(),
+        None,
+        "the removed version has no root to read"
+    );
+}
+
+fn aborted_upload(abort_commit: u8) -> AbortedUpload {
+    AbortedUpload {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        upload: crate::pipeline::multipart::tests::upload_id(),
+        generation: InternalGenerationId::from_bytes([abort_commit ^ 0x0F; 16]).unwrap(),
+    }
+}
+
+/// Abort: once the upload is `Aborted`, every committed part's records retire (parts 1 and 3 of a sparse upload). While
+/// it is still `Initiated` (a live upload that a Complete may still reference) nothing is touched.
+#[test]
+fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
+    use crate::pipeline::multipart::tests::{abort, create, part};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    part(&md, &ctx, 1, 0x21, 0x31).unwrap();
+    part(&md, &ctx, 3, 0x23, 0x33).unwrap();
+    let scope = maintenance(&ctx);
+    let u = aborted_upload(0xA1);
+    // deny: a live upload
+    assert_eq!(
+        block_on(retire_aborted_upload(&md, &scope, &u, RETIRED_AT, mint())).unwrap(),
+        0
+    );
+    for g in [0x21, 0x23] {
+        assert_eq!(state(&md, &ctx, record_of(g)), ProtectionState::Protected);
+    }
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    assert_eq!(
+        block_on(retire_aborted_upload(&md, &scope, &u, RETIRED_AT, mint())).unwrap(),
+        2
+    );
+    for g in [0x21, 0x23] {
+        assert_eq!(state(&md, &ctx, record_of(g)), ProtectionState::Retiring);
+    }
+    assert_eq!(
+        block_on(retire_aborted_upload(&md, &scope, &u, 9_999, mint())).unwrap(),
+        0,
+        "idempotent: nothing left to flip"
+    );
+    // another key's upload under the same ID is not this one
+    let other = AbortedUpload {
+        key: ObjectKey::from_wire_bytes(b"photos/other.jpg").unwrap(),
+        ..u
+    };
+    assert_eq!(
+        block_on(retire_aborted_upload(
+            &md,
+            &scope,
+            &other,
+            RETIRED_AT,
+            mint()
+        ))
+        .unwrap(),
+        0
+    );
+}

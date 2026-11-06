@@ -29,7 +29,7 @@ use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
-use nv_stx_metadata::authority::MetadataScope;
+use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
@@ -38,7 +38,7 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
     create_upload,
 };
-use nv_stx_object_io::pipeline::reclaim::Superseded;
+use nv_stx_object_io::pipeline::reclaim::{AbortedUpload, Superseded, version_root};
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
@@ -927,6 +927,17 @@ impl SessionExec {
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);
         let done = self.host.rt.block_on(async {
+            // WP-D0-13 task 6: the version's root, read before the DELETE, so that a DELETE whose answer is lost and is
+            // reconciled as committed still hands it to CP-017 (a generation's version row never changes)
+            let root_before = match MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo) {
+                Ok(scope) => version_root(meta, &scope, bucket, &key, generation)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(code = %e.code(), "exec: DELETE could not read the version's root first");
+                        None
+                    }),
+                Err(_) => None,
+            };
             let deleted = match fp {
                 Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
                 Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, &req)
@@ -943,10 +954,10 @@ impl SessionExec {
                         generation,
                     };
                     match reconcile_commit(meta, &a.ctx, commit_id, &target).await {
-                        // the removed version's root was read in the lost transaction: no CP-017 handoff (residual)
+                        // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
                         Ok(Resolution::Committed { .. }) => {
                             tracing::info!("exec: DELETE reconciled committed");
-                            Ok((generation, None))
+                            Ok((generation, root_before))
                         }
                         // the store failed it before it applied; definite and retryable, never a 500
                         Ok(Resolution::Withdrawn) => {
@@ -1045,7 +1056,24 @@ impl SessionExec {
         let md = self.host.meta.authority();
         let done = match op {
             UploadOp::Create => self.host.rt.block_on(create_upload(md, &req)),
-            UploadOp::Abort => self.host.rt.block_on(abort_upload(md, &req)),
+            UploadOp::Abort => {
+                let done = self.host.rt.block_on(abort_upload(md, &req));
+                // WP-D0-13 task 6: after the Abort commits, its committed parts go to CP-017 (SEAM-05 INV-IO-23)
+                if done.is_ok() {
+                    let cap = *a.capability.header().capability_id.as_bytes();
+                    self.host.reclaim.aborted(
+                        &a.ctx,
+                        cap,
+                        AbortedUpload {
+                            bucket,
+                            key: key.clone(),
+                            upload: upload_id,
+                            generation,
+                        },
+                    );
+                }
+                done
+            }
         };
         upload_answer(op, upload_id, done)
     }
