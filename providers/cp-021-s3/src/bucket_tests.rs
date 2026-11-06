@@ -343,6 +343,29 @@ fn render_success_frames_the_bucket_outcomes() {
     assert_eq!(r.status, 204);
     assert!(r.body.is_empty());
     assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+
+    // GetBucketLocation: us-east-1 is the empty constraint, as S3 answers it; another region is named, escaped
+    let xmlns = "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">";
+    let r = a.render_success(
+        SuccessOutcome::GetBucketLocation { region: &region() },
+        &rid(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/xml"));
+    assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+    assert_eq!(
+        core::str::from_utf8(&r.body).expect("utf-8"),
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{xmlns}</LocationConstraint>")
+    );
+    for (raw, want) in [("eu-west-1", "eu-west-1"), ("a<b&c", "a&lt;b&amp;c")] {
+        let other = SigningRegion::new(raw.as_bytes()).expect("region");
+        let r = a.render_success(SuccessOutcome::GetBucketLocation { region: &other }, &rid());
+        let body = String::from_utf8(r.body).expect("utf-8");
+        assert!(
+            body.ends_with(&format!("{xmlns}{want}</LocationConstraint>")),
+            "{raw}: {body}"
+        );
+    }
 }
 
 #[test]

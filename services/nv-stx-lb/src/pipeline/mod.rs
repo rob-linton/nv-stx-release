@@ -7,8 +7,8 @@
 //! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
-//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, ListBuckets, CreateBucket and
-//!    DeleteBucket go further, every other operation is 501 before any lookup (D3); a ListObjectsV2 query and the
+//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, GetBucketLocation, ListBuckets,
+//!    CreateBucket and DeleteBucket go further, every other operation is 501 before any lookup (D3); a ListObjectsV2 query and the
 //!    bucket operations' checks are parsed here, before any lookup (SEAM-07 §3.13, §3.8 rows 1-4);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
@@ -84,14 +84,16 @@ pub(crate) use endpoint::EndpointDirectory;
 /// CP-021's `head_bucket_args`. ListBuckets is served too (bucket ops PR2a): its oracle is CP-021's
 /// `list_buckets_args`, and it is answered by C2 `ListBuckets`, never relayed. CreateBucket likewise (bucket ops PR2b):
 /// its oracle is CP-021's `create_bucket_args`, and it is dispatched as a `Bucket` target, never as a normalized
-/// operation. DeleteBucket likewise (bucket ops PR2c): its oracle is CP-021's `delete_bucket_args`.
-pub(crate) const SERVED: [S3OperationId; 9] = [
+/// operation. DeleteBucket likewise (bucket ops PR2c): its oracle is CP-021's `delete_bucket_args`. GetBucketLocation
+/// (mc and the SDKs call it before a listing) is answered like HeadBucket, with HeadBucket's checks as its oracle.
+pub(crate) const SERVED: [S3OperationId; 10] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
     S3OperationId::HeadBucket,
+    S3OperationId::GetBucketLocation,
     S3OperationId::ListBuckets,
     S3OperationId::CreateBucket,
     S3OperationId::DeleteBucket,
@@ -416,9 +418,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
-        // SEAM-07 INV-S3-22: a HeadBucket with a body or a header this version cannot honour is refused, never ignored
-        if p.op() == S3OperationId::HeadBucket
-            && let Err(e) = nv_stx_cp_021_s3::adapter::head_bucket_args(&p)
+        // SEAM-07 INV-S3-22: a HeadBucket or GetBucketLocation with a body or a header this version cannot honour is
+        // refused, never ignored
+        if matches!(
+            p.op(),
+            S3OperationId::HeadBucket | S3OperationId::GetBucketLocation
+        ) && let Err(e) = nv_stx_cp_021_s3::adapter::head_bucket_args(&p)
         {
             return fail(e, Stage::Parse);
         }
@@ -642,11 +647,18 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
                 // 8b. HeadBucket: authorization found the bucket in this namespace and the caller may list it; no
                 // capability and no storage call
-                if p.op() == S3OperationId::HeadBucket {
-                    let response = self.adapter.render_success(
-                        SuccessOutcome::HeadBucket { region: &ep.region },
-                        &request_id,
-                    );
+                // GetBucketLocation likewise, with the endpoint's region as its LocationConstraint (OD-S3-06 (a))
+                let located = match p.op() {
+                    S3OperationId::HeadBucket => {
+                        Some(SuccessOutcome::HeadBucket { region: &ep.region })
+                    }
+                    S3OperationId::GetBucketLocation => {
+                        Some(SuccessOutcome::GetBucketLocation { region: &ep.region })
+                    }
+                    _ => None,
+                };
+                if let Some(outcome) = located {
+                    let response = self.adapter.render_success(outcome, &request_id);
                     return Answer {
                         response,
                         head_only: target.head_only,

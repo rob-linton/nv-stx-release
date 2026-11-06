@@ -1055,6 +1055,85 @@ fn delete_bucket_is_allowed_to_the_bucket_owner_only_and_never_reaches_another_n
     );
 }
 
+/// GetBucketLocation (`GET /<bucket>?location`, SEAM-07 §3.8 row 5; mc and the SDKs call it before a listing) is
+/// authorized as HeadBucket is: `s3:ListBucket` on the bucket target, the bucket's owner only (SEAM-14 §3.11.1).
+/// PRESERVE: the owner's `?location` and `?location=` of `own` are 200 with the endpoint's region as the
+/// `LocationConstraint` (empty for `us-east-1`), with no further call after the decision.
+/// DENY: another principal of the namespace and the owner's restricted key are refused 403 `AUZ_DENIED` at
+/// authorization; namespace B's bucket `theirs-b` (owned by the caller there) is 404 `NoSuchBucket` here, byte for byte as a
+/// bucket that exists nowhere, so another namespace's bucket and its region can be neither read nor learned.
+#[test]
+fn get_bucket_location_is_the_owners_region_and_never_reaches_another_namespace() {
+    let loc = |akid, secret, bucket: &str, query| {
+        signed_query_at(
+            "GET",
+            NAME,
+            &format!("/{bucket}"),
+            query,
+            &[],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let mut w = world();
+    // a validly named bucket that exists only in namespace B, owned by the caller's principal there
+    w.buckets.push((B, b"theirs-b".to_vec(), OWNER));
+    let (a, d) = answers(
+        "p-loc",
+        w,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, loc(OWNER_KEY, SECRET, "own", "location")),
+            (NAME, loc(OWNER_KEY, SECRET, "own", "location=")),
+            (NAME, loc(OTHER_KEY, OTHER_SECRET, "own", "location=")),
+            (NAME, loc(GET_ONLY_KEY, SECRET, "own", "location=")),
+            (NAME, loc(OWNER_KEY, SECRET, "theirs-b", "location=")),
+            (NAME, loc(OWNER_KEY, SECRET, "nowhere", "location=")),
+        ],
+    );
+    for x in &a[..2] {
+        assert_eq!(x.op, Some(S3OperationId::GetBucketLocation));
+        assert_eq!(
+            (x.response.status, x.stage),
+            (200, Stage::Served),
+            "the owner"
+        );
+        let body = String::from_utf8(x.response.body.clone()).expect("utf-8");
+        assert!(
+            body.ends_with(
+                "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LocationConstraint>"
+            ),
+            "us-east-1 is the empty constraint: {body}"
+        );
+    }
+    for (x, what) in a[2..4].iter().zip([
+        "a member who does not own the bucket",
+        "the owner's restricted key",
+    ]) {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    assert_refused(&a[4], 404, "NoSuchBucket", "namespace B's bucket");
+    assert_refused(&a[5], 404, "NoSuchBucket", "a bucket of no namespace");
+    assert_eq!(
+        masked(&a[4]),
+        masked(&a[5]),
+        "another namespace's bucket renders as one that exists nowhere"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        0,
+        "GetBucketLocation never reads an object"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+}
+
 /// Storage's refusal of a non-empty bucket's delete renders 409 `BucketNotEmpty` (SEAM-07 §3.23).
 #[test]
 fn delete_bucket_not_empty_renders_409() {
@@ -2300,11 +2379,12 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     type Headers = &'static [(&'static str, &'static str)];
     const CL: Headers = &[("content-length", "0")];
     const COPY: Headers = &[("content-length", "0"), ("x-amz-copy-source", "/own/src")];
-    let cases: [Case; 14] = [
+    let cases: [Case; 15] = [
         (O::ListBuckets, "GET", "/", "", &[]),
         (O::CreateBucket, "PUT", "/newb", "", CL),
         (O::DeleteBucket, "DELETE", "/own", "", &[]),
         (O::HeadBucket, "HEAD", "/own", "", &[]),
+        (O::GetBucketLocation, "GET", "/own", "location=", &[]),
         (O::ListObjectsV2, "GET", "/own", "list-type=2", &[]),
         (O::PutObject, "PUT", "/own/k", "", CL),
         (O::CopyObject, "PUT", "/own/k", "", COPY),
@@ -2345,7 +2425,8 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             // CP-021's query parser, HeadBucket checks and ListBuckets checks
             let served = if p.op() == O::ListObjectsV2 {
                 nv_stx_cp_021_s3::list::list_v2_args(p).map(|_| ())
-            } else if p.op() == O::HeadBucket {
+            } else if matches!(p.op(), O::HeadBucket | O::GetBucketLocation) {
+                // GetBucketLocation is answered like HeadBucket, under HeadBucket's checks
                 nv_stx_cp_021_s3::adapter::head_bucket_args(p)
             } else if p.op() == O::ListBuckets {
                 nv_stx_cp_021_s3::bucket::list_buckets_args(p)
@@ -2394,6 +2475,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     );
     assert_eq!(
         authz::action_of(S3OperationId::HeadBucket),
+        Some("s3:ListBucket")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::GetBucketLocation),
         Some("s3:ListBucket")
     );
     assert_eq!(

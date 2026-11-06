@@ -271,6 +271,12 @@ pub enum SuccessOutcome<'a> {
         /// The endpoint's `signing_region` (OD-S3-06).
         region: &'a crate::sigv4::SigningRegion,
     },
+    /// `GetBucketLocation` (§3.8 row 5): `200` with a `LocationConstraint` document naming the endpoint's signing
+    /// region (OD-S3-06 (a)), empty for `us-east-1`.
+    GetBucketLocation {
+        /// The endpoint's `signing_region` (OD-S3-06).
+        region: &'a crate::sigv4::SigningRegion,
+    },
     /// `DeleteObject` of an unversioned bucket's key (XO ruling R2): `204` with no body and no version header, also
     /// for a key that did not exist (S3 semantics).
     DeleteObject,
