@@ -2356,6 +2356,124 @@ mod policy_state {
         );
     }
 
+    /// (S1.14 task 3) The OD-MD-24 (a) mirror row of `who` naming principal `named`, stamped as owned by `owner` and
+    /// stored under `at`'s key. The value is `owner`'s own correctly stamped bytes (the encoder builds a value only at
+    /// its owner's key), planted at `at`'s key, so a foreign-owned or misnamed row can be planted.
+    fn plant_mirror(
+        m: &mut Mem,
+        at: NamespaceScope,
+        owner: NamespaceScope,
+        who: u8,
+        named: u8,
+        generation: u64,
+    ) -> Vec<u8> {
+        use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
+        let key = |s: &NamespaceScope, p: u8| {
+            PrincipalMirrorKey {
+                principal: PrincipalId::from_bytes([p; 16]).unwrap(),
+            }
+            .encode_in(s)
+            .unwrap()
+        };
+        let row = PrincipalMirror::new(
+            &PrincipalId::from_bytes([named; 16]).unwrap(),
+            generation,
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(owner.tenant),
+            true,
+        );
+        // encoded at the key its body and stamp name (the writer refuses any other), then planted at `at`'s key of `who`
+        let v = crate::record_value::encode_owned(&owner, &key(&owner, named), &row).unwrap();
+        let k = key(&at, who);
+        m.map.insert(k.clone(), v);
+        k
+    }
+
+    fn mirror_req(who: u8) -> ReadPolicyState {
+        req(
+            0x45,
+            7,
+            vec![PolicyGuardKey::PrincipalMirror {
+                principal: PrincipalId::from_bytes([who; 16]).unwrap(),
+            }],
+            None,
+        )
+    }
+
+    /// ALLOW: a stored Active mirror row answers its principal's `PrincipalMirror` guard. It wins over the stand-in
+    /// (0x0F: stored 5, stand-in 9), it admits a principal the stand-in has never heard of (0x61, generation 1, what
+    /// CreatePrincipal writes), and its key is primed in the first batch round. PRESERVE pair: with no stored row the
+    /// stand-in still answers 9.
+    #[test]
+    fn preserve_a_stored_mirror_row_answers_the_principal_mirror_guard() {
+        let stand = Stand { tenant: true };
+        let no_row = call(&adapter_both(), &seeded(), &stand, &lb(), &mirror_req(0x0F)).unwrap();
+        assert_eq!(no_row.guards[0].1, present(9), "the stand-in, with no row");
+        let mut m = seeded();
+        plant_mirror(&mut m, ns(NS_A), ns(NS_A), 0x0F, 0x0F, 5);
+        plant_mirror(&mut m, ns(NS_A), ns(NS_A), 0x61, 0x61, 1);
+        let a = call(&adapter_both(), &m, &stand, &lb(), &mirror_req(0x0F)).unwrap();
+        assert_eq!(a.guards[0].1, present(5), "the stored row wins");
+        assert_eq!(m.trips.load(Ordering::SeqCst), 1, "primed with stripe 0");
+        let created = call(&adapter_both(), &m, &stand, &lb(), &mirror_req(0x61)).unwrap();
+        assert_eq!(created.guards[0].1, present(1));
+    }
+
+    /// DENY: a stored row naming another principal, a row stamped by another tenant, and a malformed row are each
+    /// refused, and none falls through to the stand-in (0x0F's stand-in is 9). A row of another namespace or tenant
+    /// is never read through namespace A's endpoint: a principal stored only there is A's concealed unknown guard.
+    #[test]
+    fn deny_a_foreign_misnamed_or_malformed_mirror_row_is_refused_never_the_stand_in() {
+        let _g = callsite_lock();
+        let stand = Stand { tenant: true };
+        let refused = |m: &Mem, who: u8| call(&adapter_both(), m, &stand, &lb(), &mirror_req(who));
+        // the body names principal 0x62, stored under 0x0F's key
+        let mut misnamed = seeded();
+        plant_mirror(&mut misnamed, ns(NS_A), ns(NS_A), 0x0F, 0x62, 5);
+        assert_eq!(
+            refused(&misnamed, 0x0F),
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+        );
+        // A's key, stamped as owned by tenant 0x12's namespace
+        let mut foreign = seeded();
+        plant_mirror(&mut foreign, ns(NS_A), scope(0x12, 0x24), 0x0F, 0x0F, 5);
+        assert_eq!(
+            refused(&foreign, 0x0F),
+            Err(nv_stx_errors::md::MD_OWNERSHIP_MISMATCH)
+        );
+        // bytes that are not a value
+        let mut malformed = seeded();
+        let k = PrincipalMirrorKey {
+            principal: PrincipalId::from_bytes([0x0F; 16]).unwrap(),
+        }
+        .encode_in(&ns(NS_A))
+        .unwrap();
+        malformed.map.insert(k, vec![0x4D, 0x44, 0x00]);
+        assert_eq!(
+            refused(&malformed, 0x0F),
+            Err(nv_stx_errors::md::MD_VALUE_MALFORMED)
+        );
+        // principal 0x61 is stored only in namespace B and in tenant 0x12: through A it is unknown, as an invented ID
+        let mut elsewhere = seeded();
+        plant_mirror(&mut elsewhere, ns(NS_B), ns(NS_B), 0x61, 0x61, 1);
+        plant_mirror(
+            &mut elsewhere,
+            scope(0x12, 0x24),
+            scope(0x12, 0x24),
+            0x61,
+            0x61,
+            1,
+        );
+        assert_eq!(
+            refused(&elsewhere, 0x61),
+            Err(nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN)
+        );
+        assert_eq!(
+            refused(&elsewhere, 0x6E),
+            Err(nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN)
+        );
+    }
+
     #[test]
     fn preserve_a_bucket_without_a_policy_and_no_bucket_named() {
         let m = seeded();

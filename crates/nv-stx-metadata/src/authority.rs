@@ -257,9 +257,10 @@ pub enum ScopePurpose {
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx administrative operation CreatePrincipal: a principal of the context's
-/// tenant, its mirror in the context's namespace and its first S3 credential. Outside SEAM-07 §3.9's S3 ordinals
-/// (1..=54), so no S3 operation can ever carry it; the seam text is owed with the daily docs PR.
-pub const OP_CREATE_PRINCIPAL: OperationCode = OperationCode(0x0100);
+/// tenant, its mirror in the context's namespace and its first S3 credential. A management operation, so it lies in
+/// SEAM-17's `0x8000`-`0xFFFF` range (SEAM-07 INV-S3-43 keeps `0x0001`-`0x7FFF` for S3 codes) and no S3 operation can
+/// ever carry it; its SEAM-17 registry row is owed with the daily docs PR.
+pub const OP_CREATE_PRINCIPAL: OperationCode = OperationCode(0x8001);
 
 /// SEAM-07 §3.9 `CreateBucket`, the operation a `BucketAdmin` scope may carry for a create.
 pub const OP_CREATE_BUCKET: OperationCode = OperationCode(2);
