@@ -577,7 +577,9 @@ REQ3 = bytes.fromhex("7271000000000000000000000000000e")
 EXEC_DISPATCH = 0x0103  # SEAM-08 0.13 §3.26: service 1 EXEC x 0x100 + method 3 Dispatch
 PRE_DISPATCH = 0xFF00  # SEAM-08 0.13 §3.26: the reserved code of a rejection before a method is decoded
 K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable's J1 record (no details)
-# WP-D0-11 residual (1): an upload session's terminal J1 records (no details); action 1 = package.upload
+# WP-D0-11 residual (1): an upload session's terminal J1 records (no details); action 4 = package.upload (SEAM-17 MGT
+# audit_code, XO ruling (a))
+PACKAGE_UPLOAD = 4
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
@@ -702,7 +704,7 @@ def goldens():
                                     {"failed": {"error_code": "DEP_SIGNATURE_REQUIRED"}}),
                                    (27, K_PKG_UPLOAD_ABORTED, "kind-ext-package-upload-aborted", {"succeeded": {}})):
         ev = base(n, kind)
-        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}}, action=1,
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}}, action=PACKAGE_UPLOAD,
                   outcome=outcome, request_id=b"", claim_class=3,
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "package_upload", "resource_id": UPLOAD})
         g[name] = ev

@@ -6,7 +6,7 @@
 //!
 //! - Stream and target: `Node(<this node>)`, J1; the target names the session (`package_upload`, its upload ID).
 //! - Actor: the session's owner as a `local` principal (the only realm the agent's sessions have); claim class
-//!   RuntimeObserved; action 1 = `package.upload` (SEAM-17 §3.14.2).
+//!   RuntimeObserved; action 4 = `package.upload` (SEAM-17's MGT audit_code, the next free row; XO ruling (a)).
 //! - Outcome: verified and aborted succeed; rejected fails with the session's failure code.
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 
@@ -25,8 +25,8 @@ use crate::journal::store::AUDIT_RECORD;
 use crate::mgmt::core_audit::CoreAuditError;
 use crate::mgmt::listener::OsEntropy;
 
-/// `action` of every package upload event: `package.upload`.
-pub(crate) const ACTION_PACKAGE_UPLOAD: u32 = 1;
+/// `action` of every package upload event: SEAM-17's MGT audit_code 4, `package.upload`.
+pub(crate) const ACTION_PACKAGE_UPLOAD: u32 = 4;
 /// The target's `resource_kind`.
 const RESOURCE_KIND: &str = "package_upload";
 /// The actor's realm: the agent's local accounts.
@@ -43,6 +43,20 @@ pub(crate) enum Terminal<'a> {
     Rejected(&'a str),
     /// Deleted by its owner: an open session, or a verified one it forgets.
     Aborted,
+}
+
+/// The failure code a rejected event carries when the session's own is not a code name (an `ErrorCode` the registry
+/// does not name renders as `""`): the record still builds, so the session's `Failed` terminal still commits with it.
+pub(crate) const FALLBACK_CODE: &str = "ERR_INTERNAL";
+
+/// `code` when it is a SEAM-20 code name (`[A-Z][A-Z0-9_]{0,63}`, the codec's rule), else [`FALLBACK_CODE`].
+fn error_code(code: &str) -> &str {
+    let b = code.as_bytes();
+    let named = b.first().is_some_and(u8::is_ascii_uppercase)
+        && b.len() <= 64
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_');
+    if named { code } else { FALLBACK_CODE }
 }
 
 /// The event of session `upload_id`, owned by `principal`, reaching `t` on `node` at `occurred_unix_ns`, unencoded.
@@ -67,7 +81,7 @@ pub(crate) fn event(
         Terminal::Rejected(code) => (
             EXT_PACKAGE_REJECTED,
             Outcome::Failed(proto::Failed {
-                error_code: code.into(),
+                error_code: error_code(code).into(),
             }),
         ),
         Terminal::Aborted => (
@@ -206,6 +220,34 @@ mod tests {
             let ev = event(eid, node, T0 + i64::from(n), principal, upload, t);
             let bytes = encode(&ev).expect("the codec admits the event");
             assert_eq!(bytes, vector(case), "{case}");
+        }
+    }
+
+    /// An unregistered failure code (rendered `""`) or any other non-name still gives a record, carrying the fallback, so
+    /// the `Failed` terminal it rides with is never lost (XO ruling on #1007 L1); a code name is kept as is.
+    #[test]
+    fn a_failure_without_a_code_name_still_gives_a_record() {
+        for (code, want) in [
+            ("", FALLBACK_CODE),
+            ("dep signature", FALLBACK_CODE),
+            (&"A".repeat(65)[..], FALLBACK_CODE),
+            ("DEP_SIGNATURE_REQUIRED", "DEP_SIGNATURE_REQUIRED"),
+        ] {
+            let r = record(
+                id(*b"nd", 1),
+                5,
+                id(*b"pr", 7),
+                id(*b"pu", 1),
+                Terminal::Rejected(code),
+            )
+            .expect("the record builds");
+            let ev = decode(&r.2).expect("decode");
+            let Some(proto::audit_outcome::Outcome::Failed(f)) =
+                &ev.event().outcome.as_ref().expect("outcome").outcome
+            else {
+                panic!("a failed outcome");
+            };
+            assert_eq!(f.error_code, want, "{code:?}");
         }
     }
 
