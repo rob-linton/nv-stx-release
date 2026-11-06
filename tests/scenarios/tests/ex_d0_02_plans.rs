@@ -15,11 +15,11 @@ use nv_stx_testkit::runner::{
 };
 use std::path::PathBuf;
 
-const STEPS: [&str; 8] = [
+/// The r2 set (#1008 ships the presets and BOMs, so the harness `stage-preset` step, the first run's 04, is gone).
+const STEPS: [&str; 7] = [
     "inventory",
     "install",
     "dormant",
-    "stage-preset",
     "enable",
     "enabled-empty",
     "disable",
@@ -91,6 +91,12 @@ fn ex_d0_02_steps_run_in_order_and_window_values_are_placeholders() {
     for (i, (name, p)) in plans().into_iter().enumerate() {
         let w = &p.guard.workload;
         assert_eq!(w[1], STEPS[i], "{name}: step order");
+        // new run ids: the first run's dev0-ex-d0-02-NN-* records exist and are immutable
+        assert!(
+            p.run_id.starts_with("dev0-ex-d0-02-r2-") && p.run_id.ends_with(&format!("-{}", w[1])),
+            "{name}: run id {}",
+            p.run_id
+        );
         match w[1].as_str() {
             "install" => assert_eq!(w[2], "SOURCE-REVISION-AT-WINDOW", "{name}"),
             "dormant" => {
@@ -111,10 +117,6 @@ fn ex_d0_02_steps_run_in_order_and_window_values_are_placeholders() {
                 assert_eq!(p.guard.stop_units, own, "{name}");
                 assert_eq!(p.guard.ip_accounting_units, ["nvstx.slice"], "{name}");
             }
-            "stage-preset" => assert!(
-                p.artifacts.iter().any(|a| a.name == "bom-r2.json"),
-                "{name}: ships the r2 BOM"
-            ),
             "enabled-empty" => assert_eq!(w[2], "1800", "{name}: 30 minutes"),
             // the restore deletes accounts and trees: never runnable without the operator's go
             "restore" => assert_eq!(w[2..], ["--go", "GO-AT-WINDOW"], "{name}"),
@@ -138,6 +140,17 @@ fn ex_d0_02_plans_name_steps_and_markers_the_script_prints() {
     assert!(
         s.contains("printf 'EX02 HARNESS UNHEALTHY %s\\n'"),
         "the unhealthy marker changed"
+    );
+    // enable names the shipped preset bound to the r3 BOM (the default empty-core@1/r2 refuses fsp01 on
+    // card.part_number) and stages nothing
+    assert!(s.contains("\nPRESET=empty-core@2\n"), "the preset changed");
+    assert!(
+        s.contains("'[resources]' \"preset = \\\"$PRESET\\\"\""),
+        "enable's node.toml no longer names the preset"
+    );
+    assert!(
+        !s.contains("stage-preset") && !s.contains("staged-preset"),
+        "the harness preset step is back"
     );
     for (name, p) in plans() {
         let w = &p.guard.workload;
@@ -163,12 +176,11 @@ fn ex_d0_02_plans_name_steps_and_markers_the_script_prints() {
     }
 }
 
-/// gen.py's card-ready mode, end to end with stand-in artifacts: it finds the committed r2 BOM from its own directory
-/// (it looked under `tests/` until 7 November 2026, so every window run would have stopped with FileNotFoundError),
-/// writes the eight plans with the window values, and binds the BOM by the committed file's digest. A record naming
+/// gen.py's card-ready mode, end to end with stand-in artifacts: it writes one plan per step with the window values
+/// and binds every artifact by digest (no BOM ships with the kit since #1008: the package carries it). A record naming
 /// another revision is still refused.
 #[test]
-fn ex_d0_02_gen_writes_card_ready_plans_bound_to_the_committed_bom() {
+fn ex_d0_02_gen_writes_card_ready_plans() {
     let hex = nv_stx_testkit::runner::sha256_hex;
     let tmp = std::env::temp_dir().join(format!("ex02-gen-{}", std::process::id()));
     let (cg, core, out) = (tmp.join("cg"), tmp.join("core"), tmp.join("out"));
@@ -224,11 +236,6 @@ fn ex_d0_02_gen_writes_card_ready_plans_bound_to_the_committed_bom() {
         "gen.py card-ready failed: {}",
         String::from_utf8_lossy(&o.stderr)
     );
-    let bom = std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw"),
-    )
-    .unwrap();
     let mut n = 0;
     for e in std::fs::read_dir(&out).unwrap() {
         let p = e.unwrap().path();
@@ -242,10 +249,16 @@ fn ex_d0_02_gen_writes_card_ready_plans_bound_to_the_committed_bom() {
             "{}: a placeholder is left: {w}",
             p.display()
         );
-        for b in plan["provenance"]["binaries"].as_array().unwrap() {
-            if b["name"] == "bom-r2.json" {
-                assert_eq!(b["sha256"], hex(&bom), "{}", p.display());
-            }
+        let bins = plan["provenance"]["binaries"].as_array().unwrap();
+        assert_eq!(
+            bins.len(),
+            plan["artifacts"].as_array().unwrap().len(),
+            "{}: every artifact has a digest",
+            p.display()
+        );
+        for b in bins {
+            assert_ne!(b["name"], "bom-r2.json", "{}", p.display());
+            assert!(b["sha256"].as_str().unwrap().len() == 64, "{}", p.display());
         }
     }
     assert_eq!(n, STEPS.len(), "one card-ready plan per step");
