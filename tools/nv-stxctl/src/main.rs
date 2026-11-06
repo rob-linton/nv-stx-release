@@ -2,11 +2,14 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! WP-D0-05 PR-1 adds the remote `--endpoint <https-url> --ca-file <path> health show` (SEAM-17 §3.24.1), pinned by
-//! the node's `MK` certificate (SEAM-13 `mgmt-tls-v1`); every other command is a usage error until the generated
-//! client arrives with WP-D0-06.
+//! the node's `MK` certificate (SEAM-13 `mgmt-tls-v1`). WP-D0-04 task 4 adds the local, offline `core enable|disable`
+//! (SEAM-19 §3.16, SEAM-17 §3.24.2). Every other command is a usage error until the generated client and the global
+//! grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
+mod core;
 mod remote;
+mod sys;
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -17,6 +20,20 @@ fn main() -> ExitCode {
     let argv: Option<Vec<&str>> = args.iter().map(|a| a.to_str()).collect();
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
+    // WP-D0-04 task 4: exactly `core enable|disable` is the local path; everything else is the remote grammar
+    if let Some(verb) = argv.as_deref().and_then(crate::core::parse_argv) {
+        let root = sys::Root::system();
+        let proc_ = sys::HostProc::new(&root);
+        let mut systemd = sys::HostSystemd;
+        return ExitCode::from(crate::core::run(
+            verb,
+            &root,
+            &mut systemd,
+            &proc_,
+            &mut stdout,
+            &mut stderr,
+        ));
+    }
     let parsed = argv
         .as_deref()
         .ok_or_else(|| "an argument is not UTF-8".to_owned())
@@ -24,8 +41,13 @@ fn main() -> ExitCode {
     match parsed {
         Ok(cmd) => ExitCode::from(remote::run(&cmd, &mut stdout, &mut stderr)),
         Err(e) => {
-            let _ = writeln!(stderr, "nv-stxctl: {e}\n{}", remote::USAGE);
-            ExitCode::from(remote::EXIT_USAGE)
+            let _ = writeln!(
+                stderr,
+                "nv-stxctl: {e}\n{}\n       nv-stxctl core enable|disable",
+                remote::USAGE
+            );
+            // SEAM-20 §3.26 invalid_argument (2), the same exit for either grammar
+            ExitCode::from(crate::core::usage_exit())
         }
     }
 }
