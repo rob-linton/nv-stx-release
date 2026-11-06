@@ -190,6 +190,60 @@ fn ct_md_65_subscription_start_reads_or_resets_to_the_heads() {
     );
 }
 
+/// D36 (P = 256, `OUTBOX_PARTITIONS`): a frontier at the Frontier v1 maximum streams like any other, across its first
+/// and last partitions; a position stored under the old P = 16 is refused against P = 256 heads and resets to them,
+/// never reads as complete; one partition more than the maximum is no frontier.
+#[test]
+fn ct_md_65_a_256_partition_frontier_streams_and_a_16_partition_position_resets() {
+    let p = usize::from(nv_stx_metadata::authority::OUTBOX_PARTITIONS);
+    assert_eq!(p, 256, "the stand-in under test");
+    let at = |pairs: &[(usize, u64)]| {
+        let mut o = vec![0u64; p];
+        for &(i, v) in pairs {
+            o[i] = v;
+        }
+        f(&o)
+    };
+    let floor = Frontier::new(256).unwrap();
+    let heads = at(&[(0, 5), (255, 7)]);
+    // PRESERVE: from the floor, a batch over partitions 0 and 255 is consistent
+    assert_eq!(start(&floor, &floor, &heads, false), Start::Read);
+    let reached = at(&[(0, 2), (255, 1)]);
+    let events = [
+        ev(0, 1, EventClass::RoutingInvalidate),
+        ev(255, 1, EventClass::LimitsChanged),
+        ev(0, 2, EventClass::RoutingInvalidate),
+    ];
+    assert_eq!(
+        check_batch(&floor, &floor, &events, &reached),
+        Ok(reached.clone())
+    );
+    // DENY: an event in the last partition beyond its `reached` is a gap, never applied
+    assert!(
+        check_batch(
+            &floor,
+            &floor,
+            &[ev(255, 2, EventClass::LimitsChanged)],
+            &at(&[(255, 1)])
+        )
+        .is_err()
+    );
+    // RESET: a P = 16 position (an old LB subscription) against P = 256 heads, whatever its orders
+    assert_eq!(
+        start(&f(&[0; 16]), &floor, &heads, false),
+        Start::Reset(heads.clone())
+    );
+    assert_eq!(
+        start(&f(&[5; 16]), &floor, &heads, false),
+        Start::Reset(heads.clone())
+    );
+    // a batch whose positions carry another P is a gap, never applied
+    assert!(check_batch(&f(&[0; 16]), &f(&[0; 16]), &[], &reached).is_err());
+    // the Frontier v1 bound
+    assert!(Frontier::new(257).is_none());
+    assert!(Frontier::from_orders(vec![0; 257]).is_none());
+}
+
 /// The consumer's action (owner ruling on #220). A consistent batch advances and keeps hints and limit terms. A gap
 /// and a `ResetRequired` both drop hints and limit terms, so no limit term is enforced until `LookupLimits` is re-read.
 /// The reset resubscribes from `resume_from`, the gap from the last good position.

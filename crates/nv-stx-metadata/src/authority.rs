@@ -1154,10 +1154,14 @@ multipart_record!(
 pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;
 pub const FAMILY_OUTBOX_PARTITION_HEAD: u8 = 0x71;
 
-/// §3.12: a namespace's outbox partition count `P`, a stand-in at the §3.12 default (16) for every namespace until the
-/// NamespaceDescriptor carries `P` (OD-MD-36's stand-ins; XO ruling Q3, 7 November 2026). With `P` = 16 an object
-/// event's partition equals its §3.8 policy stripe: both are the first two bytes of SHA-256(bucket_id ‖ esc(key)) mod 16.
-pub const OUTBOX_PARTITIONS: u16 = 16;
+/// §3.12: a namespace's outbox partition count `P`, a stand-in for every namespace until the NamespaceDescriptor
+/// carries `P` (OD-MD-36's stand-ins; XO ruling Q3, 7 November 2026). 256, the Frontier v1 maximum, not the §3.12
+/// default 16 (D36, XO ruling of 7 November 2026): every PUT locks its partition's `OutboxPartitionHead` `0x71`, so with
+/// 16 heads 32 concurrent PUTs of distinct keys retried about 1.4 locks each. An object event's partition is the first
+/// two bytes of SHA-256(bucket_id ‖ esc(key)) mod 256, so its §3.8 policy stripe is still that partition mod 16.
+pub const OUTBOX_PARTITIONS: u16 = 256;
+// Frontier v1 holds 1..=MAX_PARTITIONS partitions (§3.12); a larger stand-in does not build
+const _: () = assert!(OUTBOX_PARTITIONS >= 1 && OUTBOX_PARTITIONS <= crate::outbox::MAX_PARTITIONS);
 
 /// §3.12: an object event's partition from the caller's SHA-256 of [`stripe_hash_input`] (the crate stays crypto-free,
 /// INV-MD-59); namespace-level events use partition 0.
