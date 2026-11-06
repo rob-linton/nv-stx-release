@@ -1167,6 +1167,44 @@ async fn preserve_the_digest_thread_hashes_the_next_record_while_the_consumer_ho
     assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
 }
 
+/// PRESERVE: `next` is cancel-safe with the digest thread. Every call is polled once and dropped if not ready (a zero
+/// timeout), so calls are dropped while they wait for the thread to hand a record back; the next call takes that record
+/// back. Each GET still reads back whole, in order and with its digest verified, never short and never with a record
+/// skipped (review HIGH on #853: a dropped wait used to lose the record at the thread).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_record() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 5);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let mut dropped = 0usize;
+    for _ in 0..50 {
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let mut got = Vec::new();
+        let mut chunks = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "the GET never ended");
+            match tokio::time::timeout(Duration::ZERO, s.next()).await {
+                Ok(Some(Ok(v))) => {
+                    got.extend_from_slice(v.view());
+                    chunks += 1;
+                }
+                Ok(Some(Err(e))) => panic!("{e:?}"),
+                Ok(None) => break,
+                Err(_) => {
+                    dropped += 1;
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        assert_eq!(chunks, 3);
+        assert_eq!(got, bytes, "whole and in order, nothing skipped");
+        assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    }
+    assert!(dropped > 0, "some calls were dropped part-way");
+}
+
 /// PRESERVE: a whole GET dropped part-way, with a record at its digest thread, returns that record's lease to the
 /// pool: the thread ends with the session and drops what it holds (SEAM-05 INV-IO-39). The read path itself may keep
 /// one window it already emitted, held in the dropped stream's slot until the slot is reused (measured before the

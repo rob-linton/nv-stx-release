@@ -1219,7 +1219,8 @@ impl Hasher {
                     }
                     {
                         let mut g = slot.lock();
-                        if g.closed {
+                        // an unclaimed record still in `outbox` is never overwritten: the slot closes (ThreadEnd)
+                        if g.closed || g.outbox.is_some() {
                             return;
                         }
                         g.outbox = Some((v, digest));
@@ -1232,10 +1233,16 @@ impl Hasher {
     }
 
     /// Hands a record to the thread; `false` when the thread has gone (the record is dropped, its lease returned).
+    /// One record is in flight at a time: a record still in either slot means the session lost track of one, so the
+    /// slot closes and the GET fails rather than overwrite it.
     fn give(&self, v: VerifiedLease, last: bool) -> bool {
         {
             let mut g = self.slot.lock();
-            if g.closed {
+            if g.closed || g.inbox.is_some() || g.outbox.is_some() {
+                g.closed = true;
+                drop(g);
+                self.slot.to_thread.notify_one();
+                self.slot.back.notify_one();
                 return false;
             }
             g.inbox = Some((v, last));
@@ -1392,11 +1399,14 @@ impl GetSession {
                 }
             }
         }
-        let last = self.hashing.take().unwrap_or(false);
+        // cancel safety: `hashing` stays set across the await, so a `next` dropped while it waits leaves the record
+        // where the next call takes it back; never a record lost or skipped (SEAM-05 INV-IO-12, INV-IO-28)
+        let last = self.hashing.unwrap_or(false);
         let back = match self.hasher.as_ref() {
             Some(h) => h.back().await,
             None => None,
         };
+        self.hashing = None;
         let Some((v, digest)) = back else {
             self.ended = true;
             return Some(Err(GetError::Internal));
