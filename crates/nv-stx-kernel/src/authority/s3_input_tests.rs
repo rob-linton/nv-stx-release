@@ -103,7 +103,8 @@ pub(super) fn bind_with(
     S3AuthorityInput::bind(evidence, credential, policy, endpoint(NS))
 }
 
-/// The bound input of the fixture's request, through the product path.
+/// The bound input of the fixture's request, through the product path (its users are the `capabilities` tests).
+#[cfg(feature = "capabilities")]
 pub(super) fn input() -> S3AuthorityInput {
     bind_with(evidence(), credential(), checked(NS)).unwrap()
 }
