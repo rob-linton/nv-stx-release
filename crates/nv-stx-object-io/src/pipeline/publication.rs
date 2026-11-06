@@ -41,11 +41,13 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, LEAF_RECORD_KIND_DATA, LeafEntry, MAX_PAGE_ENTRIES, ManifestPageV1,
     PartEntry, encode_manifest_page,
 };
+use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectVersionKey, ObjectVersionOrderKey, RecordDirectoryKey, ScopePurpose, TxnOptions,
-    VersionReleaseRowKey, Versioned,
+    BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
+    ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, RecordDirectoryKey, ScopePurpose,
+    TxnOptions, VersionReleaseRowKey, Versioned,
 };
+use nv_stx_metadata::records::policy_state::BucketRecord;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
     ObjectVersionOrder, PublicVersionKind, PublicationMarker, ReleaseStateCode, Representation,
@@ -898,7 +900,8 @@ async fn attempt<T: GuardedTxn>(
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
     manifest: &StagedManifest,
-) -> Result<PublicationSet, NvStxError> {
+    metering: Metering,
+) -> Result<(PublicationSet, Option<LifecycleDelta>), NvStxError> {
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
@@ -919,7 +922,48 @@ async fn attempt<T: GuardedTxn>(
     for (k, v) in &set.directory {
         txn.put_if_revision(k, v, None)?;
     }
-    Ok(set)
+    let evidence = capture(txn, req, current.as_ref(), metering).await?;
+    Ok((set, evidence))
+}
+
+/// SEAM-25 §3.8: the metering capture point of this publication transaction. Disabled (the default), it reads and
+/// captures nothing. Enabled, it reads the bucket owner in this transaction (a missing bucket record refuses the
+/// publication, so usage is never published unattributed) and copies only values the transaction holds.
+async fn capture<T: GuardedTxn>(
+    txn: &mut T,
+    req: &PublishRequest<'_>,
+    current: Option<&Versioned<ObjectHead>>,
+    metering: Metering,
+) -> Result<Option<LifecycleDelta>, NvStxError> {
+    if metering == Metering::Disabled {
+        return Ok(None);
+    }
+    let owner = txn
+        .get::<BucketRecord>(&BucketRecordKey {
+            bucket: req.put.bucket,
+        })
+        .await?
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+        .record
+        .owner_principal;
+    let replaced_length = current.map(|h| {
+        if h.record.current_kind == EntryKind::Object as i32 {
+            h.record.summary.as_ref().map_or(0, |s| s.logical_length)
+        } else {
+            0
+        }
+    });
+    let facts = PutFacts {
+        bucket: req.put.bucket,
+        owner_principal: &owner,
+        actor: req.ctx.principal().principal,
+        logical_length: req.put.len,
+        replaced_length,
+        commit_id: req.commit_id,
+    };
+    metering::capture_put(metering, &facts)
+        .map(Some)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))
 }
 
 /// How the retry loop tells time and waits; injected so that tests run on a virtual clock.
@@ -1018,11 +1062,36 @@ pub async fn publish<Md: MetadataAuthority>(
     publish_paced(md, req, &TokioPacer).await
 }
 
+/// [`publish`] with the metering capture point set (SEAM-25 §3.8, §3.22.4): the outcome, and with
+/// [`Metering::Enabled`] the version's `LifecycleDelta`, captured inside the publication transaction that committed
+/// (`None` when disabled). The evidence is not yet written to the outbox.
+///
+/// # Errors
+/// [`publish`]'s, and with metering enabled `ERR_INTERNAL` when the bucket record is absent.
+pub async fn publish_metered<Md: MetadataAuthority>(
+    md: &Md,
+    req: &PublishRequest<'_>,
+    metering: Metering,
+) -> Result<(PublishOutcome, Option<LifecycleDelta>), NvStxError> {
+    publish_metered_paced(md, req, &TokioPacer, metering).await
+}
+
 pub(crate) async fn publish_paced<Md: MetadataAuthority, P: Pacer>(
     md: &Md,
     req: &PublishRequest<'_>,
     pacer: &P,
 ) -> Result<PublishOutcome, NvStxError> {
+    publish_metered_paced(md, req, pacer, Metering::Disabled)
+        .await
+        .map(|(outcome, _none)| outcome)
+}
+
+async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
+    md: &Md,
+    req: &PublishRequest<'_>,
+    pacer: &P,
+    metering: Metering,
+) -> Result<(PublishOutcome, Option<LifecycleDelta>), NvStxError> {
     let bucket = precheck(req)?.bucket;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
@@ -1046,16 +1115,17 @@ pub(crate) async fn publish_paced<Md: MetadataAuthority, P: Pacer>(
     let mut retries = 0u32;
     loop {
         let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
-        match attempt(&mut txn, req, &head_key, &version_key, &manifest).await {
-            Ok(set) => match txn.commit(Some(set.marker.clone())).await {
+        match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
+            Ok((set, evidence)) => match txn.commit(Some(set.marker.clone())).await {
                 // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
                 Ok(CommitOutcome::Committed { commit_ts }) => {
-                    return Ok(PublishOutcome {
+                    let outcome = PublishOutcome {
                         generation: req.put.generation,
                         version_seq: set.version.version_seq,
                         commit_id: req.commit_id,
                         commit_ts,
-                    });
+                    };
+                    return Ok((outcome, evidence));
                 }
                 Err(e) if e.code() == md::MD_CONFLICT => {}
                 // SEAM-05 INV-IO-21: an undetermined commit is reconciled by CommitId, never retried or replayed; the

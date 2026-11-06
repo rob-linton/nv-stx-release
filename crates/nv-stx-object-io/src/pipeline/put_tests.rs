@@ -461,6 +461,80 @@ fn preserve_end_to_end_put_publishes() {
     assert_eq!(ver.record.commit_id, vec![0x61; 16]);
 }
 
+/// A real PUT (session, permit verdict, publish) through the metered publication: the committed version's evidence.
+fn metered_put(
+    metering: nv_stx_kernel::resources::metering::Metering,
+    seed: bool,
+) -> Result<
+    (
+        crate::pipeline::publication::PublishOutcome,
+        Option<nv_stx_kernel::resources::metering::LifecycleDelta>,
+    ),
+    NvStxError,
+> {
+    use crate::pipeline::multipart::tests::seed_bucket;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let ctx = context();
+    let st = MemStore::default();
+    let md = Mem::default();
+    if seed {
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+    }
+    let put = put_req(5000);
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(&body(5000), &mut ids)).unwrap();
+    let ready = s.finish().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], 5000, &unhex(SHA256_BODY_5000))
+        .unwrap();
+    let req = publish_req(&ctx, &put, &ready, &v);
+    block_on(crate::pipeline::publication::publish_metered(
+        &md, &req, metering,
+    ))
+}
+
+/// SEAM-25 §3.8 (WP-D0-13 task 8), enabled: one PUT's publication captures exactly one `LifecycleDelta`, with the
+/// bucket owner read in the transaction, the actor, `+5000` logical bytes, `+1` version and the commit identity.
+#[test]
+fn preserve_metering_enabled_captures_one_lifecycle_delta_for_a_put() {
+    use nv_stx_kernel::resources::metering::{
+        LevelDelta, LifecycleTransition, Metering, STORAGE_LOGICAL_RETAINED, STORAGE_VERSIONS,
+    };
+    let (out, evidence) = metered_put(Metering::Enabled, true).unwrap();
+    let d = evidence.expect("one record");
+    assert_eq!(d.bucket, put_req(5000).bucket);
+    assert_eq!(d.owner_principal, vec![6; 16]);
+    assert_eq!(d.actor_principal, context().principal().principal);
+    assert_eq!(d.transition, LifecycleTransition::VersionPublished);
+    assert_eq!(
+        d.deltas,
+        vec![
+            LevelDelta {
+                meter_ordinal: STORAGE_LOGICAL_RETAINED,
+                delta: 5000
+            },
+            LevelDelta {
+                meter_ordinal: STORAGE_VERSIONS,
+                delta: 1
+            },
+        ]
+    );
+    assert_eq!(d.commit_ref, out.commit_id);
+}
+
+/// SEAM-25 §3.22.4 (the DEV-0 state), disabled: the same PUT publishes and captures nothing, and does not even read
+/// the bucket record (none is seeded here, which the enabled capture would refuse).
+#[test]
+fn preserve_metering_disabled_captures_nothing_for_a_put() {
+    use nv_stx_kernel::resources::metering::Metering;
+    let (out, evidence) = metered_put(Metering::default(), false).unwrap();
+    assert_eq!(evidence, None);
+    assert_eq!(out.version_seq, 1);
+    let e = metered_put(Metering::Enabled, false).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+}
+
 /// DENY end to end (M-ack): the records are durable, but an undetermined commit yields no outcome and no head.
 #[test]
 fn deny_end_to_end_failed_commit_yields_no_outcome() {
