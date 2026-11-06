@@ -25,7 +25,7 @@
 
 use std::io::IoSlice;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -508,7 +508,23 @@ pub(crate) trait MetaServe: Send + Sync {
         body: &[u8],
         budget: Duration,
     ) -> Result<Zeroizing<Vec<u8>>, MetaFailure>;
+
+    /// Serves like [`MetaServe::serve_meta`] without holding the session thread: `done` gets the outcome on whichever
+    /// thread finishes the call, so one session's calls run concurrently. The default serves in place.
+    fn spawn_meta(
+        self: Arc<Self>,
+        peer: ServiceInstanceRef,
+        method: u16,
+        body: Zeroizing<Vec<u8>>,
+        budget: Duration,
+        done: MetaDone,
+    ) {
+        done(self.serve_meta(&peer, method, &body, budget));
+    }
 }
+
+/// Where a [`MetaServe::spawn_meta`] call's outcome goes.
+pub(crate) type MetaDone = Box<dyn FnOnce(Result<Zeroizing<Vec<u8>>, MetaFailure>) + Send>;
 
 /// What every session of this process shares.
 pub(crate) struct ProcessCtx {
@@ -651,6 +667,33 @@ fn poll_in(fd: impl AsFd, ms: i64) -> Result<bool, rustix::io::Errno> {
         Ok(0) => Ok(false),
         Ok(_) => Ok(true),
         Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`poll_in`] over `sock` and, when given, `wake`: which of the two is readable within `ms`.
+fn poll_either(
+    sock: BorrowedFd<'_>,
+    wake: Option<BorrowedFd<'_>>,
+    ms: i64,
+) -> Result<(bool, bool), rustix::io::Errno> {
+    let Some(wake) = wake else {
+        return poll_in(sock, ms).map(|s| (s, false));
+    };
+    let t = Timespec {
+        tv_sec: ms / 1000,
+        tv_nsec: (ms % 1000) * 1_000_000,
+    };
+    let mut fds = [
+        PollFd::new(&sock, PollFlags::IN),
+        PollFd::new(&wake, PollFlags::IN),
+    ];
+    match rustix::event::poll(&mut fds, Some(&t)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Ok((false, false)),
+        Ok(_) => {
+            let [s, w] = &fds;
+            Ok((!s.revents().is_empty(), !w.revents().is_empty()))
+        }
         Err(e) => Err(e),
     }
 }
@@ -915,6 +958,8 @@ enum Recv {
     Stop,
     /// The session ended (the peer closed, a refusal or timeout was sent, or a send failed).
     Closed,
+    /// A META call the host served concurrently finished ([`MetaInflight`]).
+    Wake,
 }
 
 /// Sends one packet: `try_send` first; on a full socket, blocking sends in `SO_SNDTIMEO` slices ([`SEND_TIMEOUT`]) until
@@ -1137,6 +1182,11 @@ impl Conn {
     /// Waits for one frame, running the session timer (hello deadline, liveness) every slice. In Ready, a set stop
     /// flag is reported; before Ready it closes the session with no frame (plan §3 step 8).
     fn recv(&mut self, stop: &AtomicBool) -> Recv {
+        self.recv_or_wake(stop, None)
+    }
+
+    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call).
+    fn recv_or_wake(&mut self, stop: &AtomicBool, wake: Option<BorrowedFd<'_>>) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
                 return if self.session.phase() == Phase::Ready {
@@ -1144,6 +1194,9 @@ impl Conn {
                 } else {
                     Recv::Closed
                 };
+            }
+            if wake.is_some_and(|w| matches!(poll_in(w, 0), Ok(true))) {
+                return Recv::Wake;
             }
             // packets that queued while this thread was blocked in a send (up to SEND_IDLE) are read before the timer
             // judges the peer silent: a PONG among them answers the outstanding PING (SEAM-08 §3.6 rule 10)
@@ -1157,9 +1210,10 @@ impl Conn {
                 if self.exec(timer) {
                     return Recv::Closed;
                 }
-                match poll_in(self.sock.as_fd(), POLL_SLICE_MS) {
-                    Ok(false) => continue,
-                    Ok(true) => {}
+                match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
+                    Ok((_, true)) => return Recv::Wake,
+                    Ok((false, false)) => continue,
+                    Ok((true, false)) => {}
                     Err(_) => return Recv::Closed,
                 }
             }
@@ -1647,52 +1701,94 @@ pub(crate) fn meta_response(
     negotiated: FeatureSet,
     lb_node: NodeId,
 ) -> Zeroizing<Vec<u8>> {
+    let outcome = meta_call(env, negotiated, lb_node).and_then(|c| {
+        meta_outcome(
+            c.wire_method,
+            host.serve_meta(&c.peer, c.method, &c.body, c.budget),
+        )
+    });
+    meta_encode(outcome)
+}
+
+/// A validated META request, owned, ready for the host (steps 1-2 of [`meta_response`] passed).
+struct MetaCall {
+    wire_method: u32,
+    method: u16,
+    peer: ServiceInstanceRef,
+    body: Zeroizing<Vec<u8>>,
+    budget: Duration,
+}
+
+/// A refusal before or by the host: the response's status and its `ErrorStatus`.
+type MetaRefusal = (RpcStatus, NvStxError);
+
+/// Steps 1 and 2 of [`meta_response`]: the envelope decoded and validated, the peer taken from the verified admission.
+fn meta_call(
+    env: Result<proto::Envelope, prost::DecodeError>,
+    negotiated: FeatureSet,
+    lb_node: NodeId,
+) -> Result<MetaCall, MetaRefusal> {
+    let env = env.map_err(|_| {
+        (
+            RpcStatus::ProtocolViolation,
+            envelope_error(RpcStatus::ProtocolViolation),
+        )
+    })?;
+    // SEAM-08 INV-RPC-05: every envelope rule runs before the adapter is called (§3.28)
+    let req = meta::validate_meta_envelope(&env, negotiated).map_err(|e: ExecError| {
+        let st = e.status();
+        (st, envelope_error(st))
+    })?;
+    let body = match req {
+        MetaRequest::ResolveRead(b)
+        | MetaRequest::LookupCredential(b)
+        | MetaRequest::ReadPolicyState(b)
+        | MetaRequest::ListObjects(b)
+        | MetaRequest::ListBuckets(b)
+        | MetaRequest::ListUploads(b)
+        | MetaRequest::ListParts(b) => b,
+    };
+    // only 1, 4, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
+    // (L1)
+    let method = u16::try_from(env.method).map_err(|_| {
+        (
+            RpcStatus::MethodUnsupported,
+            envelope_error(RpcStatus::MethodUnsupported),
+        )
+    })?;
+    // SEAM-13 INV-ID-57: the peer is the lb node its verified admission decision names, never a HELLO field
+    let peer = ServiceInstanceRef {
+        node: lb_node,
+        role: ServiceRole::Lb,
+    };
+    Ok(MetaCall {
+        wire_method: env.method,
+        method,
+        peer,
+        body: Zeroizing::new(body.to_vec()),
+        budget: Duration::from_millis(u64::from(env.budget_ms)),
+    })
+}
+
+/// Step 3's result as the response's outcome.
+fn meta_outcome(
+    wire_method: u32,
+    served: Result<Zeroizing<Vec<u8>>, MetaFailure>,
+) -> Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal> {
+    match served {
+        Ok(answer) => Ok((wire_method, answer)),
+        Err(MetaFailure::MethodUnsupported) => Err((
+            RpcStatus::MethodUnsupported,
+            envelope_error(RpcStatus::MethodUnsupported),
+        )),
+        // SEAM-08 INV-RPC-32: the status follows the failure's kind (12, 3, 13 or 23), never OK or INTERNAL
+        Err(MetaFailure::Failed(e)) => Err((meta::meta_status_for(wire_method, e.kind()), e)),
+    }
+}
+
+/// Step 4 of [`meta_response`]: the encoded `ResponseEnvelope`, in a zeroizing buffer.
+fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroizing<Vec<u8>> {
     use proto::response_envelope::Body;
-    let outcome = (|| {
-        let env = env.map_err(|_| {
-            (
-                RpcStatus::ProtocolViolation,
-                envelope_error(RpcStatus::ProtocolViolation),
-            )
-        })?;
-        // SEAM-08 INV-RPC-05: every envelope rule runs before the adapter is called (§3.28)
-        let req = meta::validate_meta_envelope(&env, negotiated).map_err(|e: ExecError| {
-            let st = e.status();
-            (st, envelope_error(st))
-        })?;
-        let body = match req {
-            MetaRequest::ResolveRead(b)
-            | MetaRequest::LookupCredential(b)
-            | MetaRequest::ReadPolicyState(b)
-            | MetaRequest::ListObjects(b)
-            | MetaRequest::ListBuckets(b)
-            | MetaRequest::ListUploads(b)
-            | MetaRequest::ListParts(b) => b,
-        };
-        // only 1, 4, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as`
-        // cast (L1)
-        let method = u16::try_from(env.method).map_err(|_| {
-            (
-                RpcStatus::MethodUnsupported,
-                envelope_error(RpcStatus::MethodUnsupported),
-            )
-        })?;
-        // SEAM-13 INV-ID-57: the peer is the lb node its verified admission decision names, never a HELLO field
-        let peer = ServiceInstanceRef {
-            node: lb_node,
-            role: ServiceRole::Lb,
-        };
-        let budget = Duration::from_millis(u64::from(env.budget_ms));
-        match host.serve_meta(&peer, method, body, budget) {
-            Ok(answer) => Ok((env.method, answer)),
-            Err(MetaFailure::MethodUnsupported) => Err((
-                RpcStatus::MethodUnsupported,
-                envelope_error(RpcStatus::MethodUnsupported),
-            )),
-            // SEAM-08 INV-RPC-32: the status follows the failure's kind (12, 3, 13 or 23), never OK or INTERNAL
-            Err(MetaFailure::Failed(e)) => Err((meta::meta_status_for(env.method, e.kind()), e)),
-        }
-    })();
     let mut resp = match outcome {
         Ok((method, mut answer)) => {
             // the answer's allocation moves into the body (no copy); `Body` wipes a CredentialAnswer on drop
@@ -1745,6 +1841,12 @@ fn answer_meta(
     keys: &ReadyKeys,
 ) -> bool {
     let body = meta_response(host, env, keys.negotiated, keys.lb_node);
+    send_meta(conn, stream_id, &body)
+}
+
+/// Sends one encoded META response on `stream_id` with `END_STREAM` and closes our half; `false` when the session
+/// ended.
+fn send_meta(conn: &mut Conn, stream_id: u64, body: &[u8]) -> bool {
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
     };
@@ -1757,11 +1859,112 @@ fn answer_meta(
     ) else {
         return false;
     };
-    // send_frame copies into a zeroizing packet; `body` is wiped when it drops here
-    if !conn.send_frame(&h, &body) {
+    // send_frame copies into a zeroizing packet; the caller's `body` is a zeroizing buffer, wiped when it drops
+    if !conn.send_frame(&h, body) {
         return false;
     }
     conn.session.local_end(stream_id).is_ok()
+}
+
+/// What a finished META call hands back to its session: the stream and the encoded response.
+type MetaDoneItem = (u64, Zeroizing<Vec<u8>>);
+
+/// The META calls one session has handed to its host and not yet answered: the host serves them concurrently (on the
+/// process runtime), and each finished one is queued here and wakes the session thread through `wake`, which
+/// [`Conn::recv`] polls beside the socket. Responses go out in the order the calls finish, each on its own stream.
+struct MetaInflight {
+    tx: std::sync::mpsc::Sender<MetaDoneItem>,
+    done: std::sync::mpsc::Receiver<MetaDoneItem>,
+    wake: std::os::unix::net::UnixStream,
+    waker: Arc<std::os::unix::net::UnixStream>,
+    pending: usize,
+}
+
+/// How long a stopping session waits for its unanswered META calls (the host's own per-call bound).
+const META_DRAIN: Duration = Duration::from_secs(5);
+
+impl MetaInflight {
+    fn new() -> std::io::Result<Self> {
+        let (wake, waker) = std::os::unix::net::UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        waker.set_nonblocking(true)?;
+        let (tx, done) = std::sync::mpsc::channel();
+        Ok(Self {
+            tx,
+            done,
+            wake,
+            waker: Arc::new(waker),
+            pending: 0,
+        })
+    }
+
+    /// Validates one META request and hands it to `host` (steps 1-3 of [`meta_response`]); a refusal before the host
+    /// is answered at once. `false` when the session ended.
+    fn start(
+        &mut self,
+        conn: &mut Conn,
+        stream_id: u64,
+        env: Result<proto::Envelope, prost::DecodeError>,
+        host: &Arc<dyn MetaServe>,
+        keys: &ReadyKeys,
+    ) -> bool {
+        let call = match meta_call(env, keys.negotiated, keys.lb_node) {
+            Ok(c) => c,
+            Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
+        };
+        let tx = self.tx.clone();
+        let waker = Arc::clone(&self.waker);
+        let wire = call.wire_method;
+        self.pending = self.pending.saturating_add(1);
+        Arc::clone(host).spawn_meta(
+            call.peer,
+            call.method,
+            call.body,
+            call.budget,
+            Box::new(move |served| {
+                let encoded = meta_encode(meta_outcome(wire, served));
+                // a session that ended dropped its receiver: the response is wiped with the failed send
+                if tx.send((stream_id, encoded)).is_ok() {
+                    // one pending byte is enough to wake the session; a full pipe already will
+                    let _ = std::io::Write::write(&mut &*waker, &[1]);
+                }
+            }),
+        );
+        true
+    }
+
+    /// Sends every finished response (after draining the wake bytes, so a call finishing meanwhile wakes again).
+    /// `false` when the session ended.
+    fn flush(&mut self, conn: &mut Conn) -> bool {
+        let mut sink = [0u8; 64];
+        while matches!(std::io::Read::read(&mut &self.wake, &mut sink), Ok(n) if n > 0) {}
+        while let Ok((id, body)) = self.done.try_recv() {
+            self.pending = self.pending.saturating_sub(1);
+            if !send_meta(conn, id, &body) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Answers the calls still running when the session stops, waiting at most [`META_DRAIN`] in all.
+    fn drain(&mut self, conn: &mut Conn) {
+        let until = Instant::now() + META_DRAIN;
+        while self.pending > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok((id, body)) = self.done.recv_timeout(left) else {
+                tracing::warn!(
+                    pending = self.pending,
+                    "storage: a stopping session left META calls unanswered"
+                );
+                return;
+            };
+            self.pending = self.pending.saturating_sub(1);
+            if !send_meta(conn, id, &body) {
+                return;
+            }
+        }
+    }
 }
 
 /// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
@@ -1866,9 +2069,13 @@ impl ConnStream<'_> {
     ) -> Result<Option<nv_stx_rpc::proto::exec::StreamEvent>, crate::exec::route_put::StreamClosed>
     {
         use crate::exec::route_put::StreamClosed;
-        let (h, n) = match self.conn.recv(self.stop) {
-            Recv::Frame(h, n) => (h, n),
-            Recv::Closed | Recv::Stop => return Err(StreamClosed),
+        let (h, n) = loop {
+            match self.conn.recv(self.stop) {
+                Recv::Frame(h, n) => break (h, n),
+                // never without a wake descriptor
+                Recv::Wake => continue,
+                Recv::Closed | Recv::Stop => return Err(StreamClosed),
+            }
         };
         if self.conn.feed(h, n) {
             self.conn.wipe(n);
@@ -2173,11 +2380,29 @@ fn serve(
     mut exec: ExecArm<'_>,
     stop: &AtomicBool,
 ) {
+    // D37: with a META host, this session's META calls are served concurrently; without the wake pair (a refused
+    // socketpair) they are answered one at a time on this thread, as before
+    let mut inflight = ctx.meta.as_ref().and_then(|_| {
+        MetaInflight::new()
+            .map_err(|e| {
+                tracing::warn!(error = %e, "storage: META calls of this session are served one at a time");
+            })
+            .ok()
+    });
     loop {
-        match conn.recv(stop) {
+        let wake = inflight.as_ref().map(|q| q.wake.as_fd());
+        match conn.recv_or_wake(stop, wake) {
             Recv::Closed => return,
+            Recv::Wake => {
+                if inflight.as_mut().is_some_and(|q| !q.flush(conn)) {
+                    return;
+                }
+            }
             Recv::Stop => {
-                // GOAWAY, then close: no stream carries work before D9-1, so there is nothing to drain
+                // the META calls still running are answered first; then GOAWAY, and close
+                if let Some(q) = inflight.as_mut() {
+                    q.drain(conn);
+                }
                 let now = conn.now();
                 let goaway = conn.session.start_drain(GoAwayReason::Drain, now);
                 let _ = conn.exec(goaway);
@@ -2205,7 +2430,10 @@ fn serve(
                     (Some(env), Some(host))
                         if env.as_ref().map_or(true, |e| e.service == service::META) =>
                     {
-                        answer_meta(conn, id, env, host, keys)
+                        match (inflight.as_mut(), ctx.meta.as_ref()) {
+                            (Some(q), Some(shared)) => q.start(conn, id, env, shared, keys),
+                            _ => answer_meta(conn, id, env, host, keys),
+                        }
                     }
                     // D9-4 PILOT: EXEC, when this process has an exec server
                     #[cfg(feature = "bed-config-source")]
@@ -3070,6 +3298,105 @@ mod tests {
         let blocked = slow_operation("live-blocked", false);
         assert!(blocked.closed, "{blocked:?}");
         assert!(!blocked.answered, "{blocked:?}");
+    }
+
+    /// D37 storage META concurrency. A session hands each META call to its host and goes on reading. The host here
+    /// answers neither of two calls until both are running (each waits up to 2 s for the other; a call that waited
+    /// in vain answers `ERR_DEADLINE_EXCEEDED`). PRESERVE: both are answered OK, each on its own stream with its own
+    /// body. Serving them one at a time on the session thread would time out the first call.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_sessions_meta_calls_run_concurrently_and_each_is_answered_on_its_stream() {
+        use proto::response_envelope::Body;
+        #[derive(Default)]
+        struct Gate {
+            arrived: std::sync::Mutex<u32>,
+            all: std::sync::Condvar,
+        }
+        impl MetaServe for Gate {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                _: u16,
+                body: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                let mut n = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+                *n += 1;
+                self.all.notify_all();
+                let (n, waited) = self
+                    .all
+                    .wait_timeout_while(n, Duration::from_secs(2), |n| *n < 2)
+                    .unwrap_or_else(|e| e.into_inner());
+                if waited.timed_out() && *n < 2 {
+                    return Err(MetaFailure::Failed(
+                        NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+                    ));
+                }
+                Ok(Zeroizing::new(body.to_vec()))
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let (me, peer) = pair("meta-concurrent");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let mut want = std::collections::HashMap::new();
+        for body in [b"first".to_vec(), b"second".to_vec()] {
+            let id = lb.open_stream().expect("open");
+            let env = envelope(meta::method::RESOLVE_READ, body.clone()).encode_to_vec();
+            let len = u32::try_from(env.len()).expect("len");
+            let req =
+                FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&req.encode()[..], &env[..]].concat())
+                .expect("request");
+            want.insert(id, body);
+        }
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let keys = ready_keys();
+        let host: Arc<dyn MetaServe> = Arc::new(Gate::default());
+        let mut q = MetaInflight::new().expect("the wake pair");
+        for _ in 0..2 {
+            let Recv::Frame(h, n) = conn.recv(&stop) else {
+                panic!("the lb's REQUEST");
+            };
+            assert!(!conn.feed(h, n));
+            let env = proto::Envelope::decode(conn.body(n));
+            conn.wipe(n);
+            assert!(q.start(&mut conn, h.stream_id(), env, &host, &keys));
+        }
+        assert_eq!(q.pending, 2, "both calls handed to the host");
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        for _ in 0..2 {
+            let packet = recv_packet(&peer);
+            let (h, body) = frame::decode_datagram(&packet, lb.decode_limits()).expect("frame");
+            assert_eq!(h.frame_type(), FrameType::Response);
+            let r = decode(body);
+            assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{}", code_of(&r));
+            let expected = want.remove(&h.stream_id()).expect("one answer per stream");
+            assert_eq!(r.body, Some(Body::LbReadPlan(expected)));
+        }
     }
 
     /// A Ready-free connection for the send-path tests (no session state is read by a send).
