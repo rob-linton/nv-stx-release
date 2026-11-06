@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-20
-// x-nv-stx-seam-version: 0.28
+// x-nv-stx-seam-version: 1.0
 //
 // ErrorStatus, the error carried on every authenticated internal wire (SEAM-20 §3.22): every non-OK nvrpc/1 response
 // and SESSION_ERROR (SEAM-08), the nvwk/1 worker RPC (SEAM-16), the nvcc/1 console channel (SEAM-23) and the nvkms/1

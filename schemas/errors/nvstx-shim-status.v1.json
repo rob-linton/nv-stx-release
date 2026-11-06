@@ -1,6 +1,6 @@
 {
   "x-nv-stx-seam": "SEAM-10",
-  "x-nv-stx-seam-version": "0.7",
+  "x-nv-stx-seam-version": "1.0",
   "schema": "nv-stx.ffi.shim-status.v1",
   "description": "SEAM-10 §3.5 in machine-readable form. `statuses` is the status table of native/include/nvstx_common.h (0 is the only success; a value outside the table is ShimStatus::Unknown, an error, INV-FFI-04); `kind` and `retry` repeat the SEAM-20 §3.23 mapping, which wins on any difference. `messages` are the stable nvstx_error_detail_t.message_id values of native/nvidia-shim/src/messages.hpp, append-only, never renumbered. CT-FFI-02 holds this file equal to the header, to crates/nv-stx-nvidia ShimStatus and to messages.hpp.",
   "statuses": [

@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-23"
-x-nv-stx-seam-version = "0.6"
+x-nv-stx-seam-version = "1.0"
 
 # SEAM-23 console-distribution codes, domain 0x17 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # Names, meanings, kinds and retry classes: SEAM-23 §6.1, which classifies all 33 ordinals; SEAM-20 §3.6 approves them

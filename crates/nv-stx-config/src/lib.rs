@@ -11,7 +11,7 @@
 )]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-19-deployment-runtime.md`).
-pub const SEAM_VERSION: &str = "0.46";
+pub const SEAM_VERSION: &str = "1.0";
 
 pub mod bom;
 pub mod bootstrap;

@@ -27,4 +27,4 @@ pub mod windows;
 pub use error::AuthError;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-14-authn-authz.md`).
-pub const SEAM_VERSION: &str = "0.29";
+pub const SEAM_VERSION: &str = "1.0";

@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
-pub const SEAM_VERSION: &str = "0.13";
+pub const SEAM_VERSION: &str = "1.0";
 
 /// A service's key provider (SEAM-15 §3.9). `Present` arrives with the nv-stx-kms client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

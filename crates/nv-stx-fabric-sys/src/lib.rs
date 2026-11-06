@@ -15,7 +15,7 @@
 )]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-10-native-ffi.md`).
-pub const SEAM_VERSION: &str = "0.7";
+pub const SEAM_VERSION: &str = "1.0";
 
 /// Raw ABI v0.1 types and constants (a mirror of `native/fabric-shim/include/nvstx_fabric_shim.h`).
 #[allow(non_camel_case_types, missing_docs)]

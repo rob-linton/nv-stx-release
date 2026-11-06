@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-13-service-identity.md`).
-pub const SEAM_VERSION: &str = "0.32";
+pub const SEAM_VERSION: &str = "1.0";
 
 // SEAM-16 INV-EXT-82: no hardware attestation format is implemented here (since SEAM-13 0.25); the vendor parsers
 // live in the attestation providers `providers/attest-tpm` and `providers/attest-bf3`, reached through

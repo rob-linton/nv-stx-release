@@ -28,7 +28,7 @@ extern "C" {
 /* SEAM-10 §3.6: ABI version and the seam document version (diagnostic only, §3.2 step 4). */
 #define NVSTX_SHIM_ABI_MAJOR 1u
 #define NVSTX_SHIM_ABI_MINOR 0u
-#define NVSTX_SHIM_SEAM_VERSION "0.7"
+#define NVSTX_SHIM_SEAM_VERSION "1.0"
 
 /* ---- §3.3, §3.5 shared conventions (0.7): the status type and values, vendor component ids, nvstx_hdr_t and
  * nvstx_error_detail_t live in native/include/nvstx_common.h, which the SEAM-16 provider C ABI includes too. The
