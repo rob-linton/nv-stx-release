@@ -38,6 +38,11 @@ use crate::pipeline::publication::{ChunkIds, PublishRequest, chunk_count, publis
 struct Written {
     payloads: Vec<Vec<u8>>,
     fail: bool,
+    /// The record count of every `write_records` call, in order.
+    batches: Vec<usize>,
+    /// Fails (writing nothing, as a failed `fdatasync` leaves no receipt) the call whose batch holds the body's record
+    /// at this index.
+    fail_record: Option<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +58,13 @@ impl EncodedStore for MemStore {
         if w.fail {
             return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
         }
+        let first = w.payloads.len();
+        if w.fail_record
+            .is_some_and(|k| (first..first + batch.records.len()).contains(&k))
+        {
+            return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        w.batches.push(batch.records.len());
         let mut out = Vec::new();
         for r in batch.records {
             let n = w.payloads.len() as u64;
@@ -350,6 +362,106 @@ fn deny_store_error_ends_the_session() {
     let e = block_on(s.write(&body(4096), &mut ids)).unwrap_err();
     assert_eq!(e.code(), err::ERR_DEPENDENCY_UNAVAILABLE);
     assert_eq!(s.finish().unwrap_err().code(), err::ERR_INTERNAL);
+}
+
+/// Writes `b` in windows of `window` through a session on `budget`; the session's `finish`, and the store's batches.
+fn gathered_over(
+    st: &MemStore,
+    b: &[u8],
+    window: usize,
+    budget: &'static GatherBudget,
+) -> (Result<PutReady, NvStxError>, Option<NvStxError>) {
+    let ctx = context();
+    let mut s = PutSession::begin_with(
+        &ctx,
+        st,
+        scope(2),
+        &put_req(b.len() as u64),
+        &LIMITS,
+        lease(),
+        budget,
+    )
+    .unwrap();
+    let mut ids = Counter(0);
+    let mut first_err = None;
+    for w in b.chunks(window) {
+        if let Err(e) = block_on(s.write(w, &mut ids)) {
+            first_err = Some(e);
+            break;
+        }
+    }
+    (s.finish(), first_err)
+}
+
+/// PRESERVE: with gather budget, ten records go to the store as batches of four, four and two (one `fdatasync` each),
+/// the last one written by the window that completes the body; every record has its receipt in order, the bytes stored
+/// equal the body, and the budget is whole again once the session ends.
+#[test]
+fn preserve_records_are_written_in_batches_with_the_last_inside_the_final_write() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    let st = MemStore::default();
+    let b = body(9 * 4096 + 7);
+    let (r, err) = gathered_over(&st, &b, 5000, &BUDGET);
+    assert!(err.is_none());
+    let r = r.unwrap();
+    let w = st.0.lock().unwrap();
+    assert_eq!(w.batches, vec![4, 4, 2]);
+    assert_eq!(w.payloads.concat(), b);
+    assert_eq!(r.receipts().len(), 10);
+    let ids: Vec<u8> = r
+        .receipts()
+        .iter()
+        .map(|x| x.record_id.as_bytes()[0])
+        .collect();
+    assert_eq!(
+        ids,
+        (1..=10).collect::<Vec<u8>>(),
+        "receipts in object order"
+    );
+    assert_eq!(
+        BUDGET.left.load(core::sync::atomic::Ordering::Acquire),
+        1 << 20,
+        "the hold is returned"
+    );
+}
+
+/// PRESERVE: with the gather budget used up, a PUT still completes, writing record by record as before.
+#[test]
+fn preserve_a_put_without_gather_budget_writes_record_by_record() {
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let st = MemStore::default();
+    let b = body(9 * 4096 + 7);
+    let (r, err) = gathered_over(&st, &b, 5000, &EMPTY);
+    assert!(err.is_none());
+    assert_eq!(r.unwrap().receipts().len(), 10);
+    let w = st.0.lock().unwrap();
+    assert_eq!(w.batches, vec![1; 10]);
+    assert_eq!(w.payloads.concat(), b);
+}
+
+/// DENY (SEAM-05 INV-IO-01; SEAM-04 INV-PF-11): a failed batch, here failing on the second record it holds, fails
+/// the PUT: the window's write returns the store's error, and `finish` gives no `PutReady`, so there is no verdict and
+/// nothing to publish. Both the first batch (records 0-3) and the last, written inside the final window (records 8-9).
+#[test]
+fn deny_a_failed_batch_fails_the_put_with_nothing_to_publish() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    for (k, written_before) in [(1usize, 0usize), (9, 8)] {
+        let st = MemStore::default();
+        st.0.lock().unwrap().fail_record = Some(k);
+        let b = body(9 * 4096 + 7);
+        let (r, err) = gathered_over(&st, &b, 5000, &BUDGET);
+        assert_eq!(
+            err.map(|e| e.code()),
+            Some(err::ERR_DEPENDENCY_UNAVAILABLE),
+            "record {k}"
+        );
+        assert_eq!(r.unwrap_err().code(), err::ERR_INTERNAL, "record {k}");
+        assert_eq!(
+            st.0.lock().unwrap().payloads.len(),
+            written_before,
+            "record {k}"
+        );
+    }
 }
 
 fn publish_req<'a>(

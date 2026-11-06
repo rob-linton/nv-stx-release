@@ -2,9 +2,11 @@
 //! and length, which the exec layer matches against nv-stx-lb's permit (SEAM-05 INV-IO-19; SEAM-08 §3.6 rule 14).
 //!
 //! The session admits the request against its kernel-minted context ([`super::engine::admit_put`]) and binds the
-//! store scope ([`super::engine::bind_store_scope`]) before any I/O. Each record the [`RecordCutter`] completes is
-//! written with one `EncodedStore::write_records` call, which returns only after that record's `fdatasync`
-//! (SEAM-04 INV-PF-11). [`PutSession::finish`] hands back a [`PutReady`]: the length, the digest and the receipts.
+//! store scope ([`super::engine::bind_store_scope`]) before any I/O. The records the [`RecordCutter`] completes are
+//! written in batches of up to [`BATCH_RECORDS`], each one `EncodedStore::write_records` call, which returns only after
+//! that batch's `fdatasync` (SEAM-04 INV-PF-11); a PUT that gets no [`GatherBudget`] writes one record per call. The
+//! body's last batch is written inside the `write` that completes its last record, so every record is durable before
+//! the body ends. [`PutSession::finish`] hands back a [`PutReady`]: the length, the digest and the receipts.
 //! [`PutReady::verdict`] compares them with the permit and is the only constructor of a [`PermitVerdict`] (SEAM-05
 //! §3.12, guard G12); publication ([`super::publication::publish`]) takes that verdict. A store error ends the session,
 //! and nothing is ever published from a session that saw one. The session mints nothing: the record IDs come from the
@@ -103,6 +105,60 @@ use nv_stx_types::profile::{Selection, TrustClass};
 use nv_stx_types::repr::ReprTag;
 
 use super::engine::{EngineLimits, PutRequest, RecordCutter, admit_put, bind_store_scope};
+
+/// The records a PUT gathers into one `EncodedStore::write_records` batch, so one `fdatasync`. Each sync pays a fixed
+/// commit latency: on b1's ext4 pool a 64 MiB object took 161 ms synced per 4 MiB and 89 ms per 16 MiB.
+pub const BATCH_RECORDS: usize = 4;
+/// The bytes all PUT sessions of this process may hold gathered beyond the one record a session always holds: a PUT
+/// takes up to `(BATCH_RECORDS - 1) × record_size` of it at `begin`, or writes record by record when none is left.
+pub const GATHER_BUDGET_BYTES: u64 = 384 << 20;
+
+/// A process-wide budget of gathered record bytes. A hold returns its bytes when its session ends.
+#[derive(Debug)]
+pub struct GatherBudget {
+    left: core::sync::atomic::AtomicU64,
+}
+
+impl GatherBudget {
+    /// A budget of `bytes`.
+    pub const fn new(bytes: u64) -> Self {
+        Self {
+            left: core::sync::atomic::AtomicU64::new(bytes),
+        }
+    }
+
+    /// Takes `bytes`, or nothing when fewer are left.
+    fn take(&'static self, bytes: u64) -> Option<GatherHold> {
+        use core::sync::atomic::Ordering::AcqRel;
+        self.left
+            .fetch_update(AcqRel, core::sync::atomic::Ordering::Acquire, |l| {
+                l.checked_sub(bytes)
+            })
+            .ok()
+            .map(|_| GatherHold {
+                budget: self,
+                bytes,
+            })
+    }
+}
+
+/// The process's budget (every [`PutSession::begin`]).
+static GATHER: GatherBudget = GatherBudget::new(GATHER_BUDGET_BYTES);
+
+/// Bytes taken from a [`GatherBudget`], returned on drop.
+#[derive(Debug)]
+struct GatherHold {
+    budget: &'static GatherBudget,
+    bytes: u64,
+}
+
+impl Drop for GatherHold {
+    fn drop(&mut self) {
+        self.budget
+            .left
+            .fetch_add(self.bytes, core::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 /// The skeleton's raw representation (SEAM-04 §3.21a; SEAM-02 §3.11): fixed raw framing, CRC32C-blocked checks,
 /// compression `none`, encryption `none`. A selected transform is refused before any write (X5 plan; INV-IO-09).
@@ -225,6 +281,13 @@ pub struct PutSession<'s, St: EncodedStore> {
     cutter: RecordCutter,
     sha: Context,
     receipts: Vec<DurabilityReceipt>,
+    /// Cut records not yet written: fewer than `batch`, and none once the last planned record is cut.
+    pending: Vec<Vec<u8>>,
+    /// Records per `write_records` call: [`BATCH_RECORDS`] with a gather hold, else 1.
+    batch: usize,
+    /// The plan's record count.
+    planned: usize,
+    _gather: Option<GatherHold>,
     profile_context: Tlv,
     security_domain: SecurityDomainId,
     staging_lease: StagingLeaseId,
@@ -239,6 +302,8 @@ impl<St: EncodedStore> core::fmt::Debug for PutSession<'_, St> {
         f.debug_struct("PutSession")
             .field("received", &self.cutter.received())
             .field("records", &self.receipts.len())
+            .field("pending", &self.pending.len())
+            .field("batch", &self.batch)
             .field("failed", &self.failed)
             .finish_non_exhaustive()
     }
@@ -283,6 +348,19 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         limits: &EngineLimits,
         staging_lease: StagingLeaseId,
     ) -> Result<Self, NvStxError> {
+        Self::begin_with(ctx, store, scope, req, limits, staging_lease, &GATHER)
+    }
+
+    /// [`Self::begin`] against `budget` (tests give a budget of their own).
+    pub(crate) fn begin_with(
+        ctx: &RequestContext,
+        store: &'s St,
+        scope: StoreScope,
+        req: &PutRequest,
+        limits: &EngineLimits,
+        staging_lease: StagingLeaseId,
+        budget: &'static GatherBudget,
+    ) -> Result<Self, NvStxError> {
         let plan = admit_put(ctx, req, limits)?;
         bind_store_scope(ctx, &scope, StoreOps::WRITE)?;
         let bucket = ctx
@@ -297,6 +375,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         }
         // a chunked PUT (more records than one inline page) writes on its own stream (SEAM-04 0.14 §3.7)
         let stream = (plan.count > limits.max_inline_records).then_some(staging_lease);
+        let planned = usize::try_from(plan.count).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // the records a batch holds beyond the one every session holds, for a PUT of more than one record
+        let extra = BATCH_RECORDS.min(planned).saturating_sub(1);
+        let gather = u64::try_from(extra)
+            .ok()
+            .and_then(|n| n.checked_mul(plan.record_size))
+            .filter(|&bytes| bytes > 0)
+            .and_then(|bytes| budget.take(bytes));
+        let batch = if gather.is_some() { extra + 1 } else { 1 };
         Ok(Self {
             store,
             scope,
@@ -304,6 +391,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             cutter: RecordCutter::new(plan),
             sha: Context::new(&SHA256),
             receipts: Vec::new(),
+            pending: Vec::new(),
+            batch,
+            planned,
+            _gather: gather,
             profile_context: profile_context(ctx)?,
             security_domain: bucket.encryption.security_domain,
             staging_lease,
@@ -321,7 +412,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         &self.receipts
     }
 
-    /// Feeds one window; each completed record is written durably before this returns.
+    /// Feeds one window. Completed records are gathered and written durably a batch at a time; the window that
+    /// completes the last planned record writes every record still gathered before this returns.
     ///
     /// # Errors
     /// The cutter's refusals (an over-length body), the minter's error, or the store's error. Any error ends the
@@ -345,7 +437,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return Err(e);
         }
         for payload in done {
-            if let Err(e) = self.write_one(&payload, ids).await {
+            self.pending.push(payload);
+            let cut = self.receipts.len().saturating_add(self.pending.len());
+            // SEAM-05 INV-IO-01: the body's last record is never left gathered (no StreamEnd finds it undurable)
+            if (self.pending.len() >= self.batch || cut >= self.planned)
+                && let Err(e) = self.write_pending(ids).await
+            {
                 self.failed = true;
                 return Err(e);
             }
@@ -353,24 +450,25 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(())
     }
 
-    async fn write_one(
-        &mut self,
-        payload: &[u8],
-        ids: &mut impl RecordIds,
-    ) -> Result<(), NvStxError> {
-        let len = u64::try_from(payload.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    /// Writes every gathered record in one `write_records` call (one `fdatasync`).
+    async fn write_pending(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let payloads = core::mem::take(&mut self.pending);
         let tlvs = [self.profile_context.clone()];
-        let records = [RecordWrite {
-            record_id: ids.record_id()?,
-            kind: RecordKind::DataChunk,
-            security_domain: self.security_domain,
-            representation: RAW,
-            logical_length: len,
-            payload,
-            tlvs: &tlvs,
-            staging_lease: self.staging_lease,
-        }];
-        let mut receipts = self
+        let mut records = Vec::with_capacity(payloads.len());
+        for payload in &payloads {
+            records.push(RecordWrite {
+                record_id: ids.record_id()?,
+                kind: RecordKind::DataChunk,
+                security_domain: self.security_domain,
+                representation: RAW,
+                logical_length: u64::try_from(payload.len())
+                    .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                payload,
+                tlvs: &tlvs,
+                staging_lease: self.staging_lease,
+            });
+        }
+        let receipts = self
             .store
             .write_records(
                 &self.scope,
@@ -382,14 +480,17 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 },
             )
             .await?;
-        // SEAM-04 INV-PF-11: exactly one receipt per written record, or the write is not durable
-        match (receipts.pop(), receipts.is_empty()) {
-            (Some(r), true) if r.record_id == records[0].record_id => {
-                self.receipts.push(r);
-                Ok(())
-            }
-            _ => Err(refuse(err::ERR_INTERNAL)),
+        // SEAM-04 INV-PF-11: exactly one receipt per written record, in order, or the batch is not durable
+        if receipts.len() != records.len()
+            || receipts
+                .iter()
+                .zip(&records)
+                .any(|(r, w)| r.record_id != w.record_id)
+        {
+            return Err(refuse(err::ERR_INTERNAL));
         }
+        self.receipts.extend(receipts);
+        Ok(())
     }
 
     /// Ends the body: every planned record is durable. Returns the engine's own length and digest for the permit
@@ -402,6 +503,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return Err(refuse(err::ERR_INTERNAL));
         }
         let logical_length = self.cutter.finish()?;
+        // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt
+        if !self.pending.is_empty() || self.receipts.len() != self.planned {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
         let d = self.sha.finish();
         let mut sha256 = [0u8; 32];
         sha256.copy_from_slice(d.as_ref());
