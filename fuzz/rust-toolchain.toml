@@ -1,5 +1,5 @@
-# Pinned nightly for cargo-fuzz (SEAM-01 §3.19). Dated to the stable pin's release day (1.98.1, 2026-09-03), so it
-# also passes the 14-day quarantine. Not checked against the stable pin by check-seams (nightly by design).
+# Pinned nightly for cargo-fuzz (SEAM-01 §3.19). Dated to the stable pin's release day (1.98.1, 2026-09-03). Not
+# checked against the stable pin by check-seams (nightly by design).
 [toolchain]
 channel    = "nightly-2026-09-03"
 profile    = "minimal"

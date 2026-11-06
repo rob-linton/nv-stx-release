@@ -7,7 +7,7 @@
 //!   differs from its pin, credentials wider than 0600 and a drive that is not a mountpoint are NO DATA (3), and
 //!   `minio` never starts. MinIO's SUBNET refusal is NO DATA with its cause. `health` fails while `cluster` is 503,
 //!   even with `live` 200. `fetch` refuses a source build that is not the pinned bytes, a missing `--minio-build`, a
-//!   pin line in the old five-column format, a release younger than 14 days and a published sum that disagrees.
+//!   pin line in the old five-column format and a published sum that disagrees; it has no minimum release age (D30).
 //! - **PRESERVE:** start, health, info (parity read back), perf-object, perf-net, stop and a second stop all succeed,
 //!   with records that carry the source-build provenance. The root password reaches the `minio` and `mc`
 //!   environments, and never an argv, a log, a record or a stdout/stderr file.
@@ -574,7 +574,7 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
         format!("{} {mc_asset}\n", sha256(&b.bin.join("mc"))),
     )
     .unwrap();
-    let fetch = |out: &str, build: Option<&Path>, now: Option<&str>, pins: Option<&Path>| {
+    let fetch = |out: &str, build: Option<&Path>, pins: Option<&Path>| {
         let mut args: Vec<String> = vec![
             "fetch".into(),
             "--arch".into(),
@@ -587,9 +587,6 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
             args.push(p.display().to_string());
         }
         b.run(&args, |c| {
-            if let Some(n) = now {
-                c.env("D37_NOW", n);
-            }
             if let Some(p) = pins {
                 c.env("D37_PINS", p);
             }
@@ -597,7 +594,7 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
     };
     let built = b.bin.join("minio");
     // PRESERVE: the source build equals its pin, mc matches its pin and published sum, both old enough
-    let o = fetch("good", Some(&built), None, None);
+    let o = fetch("good", Some(&built), None);
     assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
     let sums = std::fs::read_to_string(b.root.join("good/SHA256SUMS")).unwrap();
     assert!(sums.contains(&sha256(&built)) && sums.contains(&sha256(&b.bin.join("mc"))));
@@ -609,11 +606,11 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
         "minio is never downloaded"
     );
     // DENY: a source-build pin without --minio-build is a usage error, nothing staged
-    let o = fetch("nobuild", None, None, None);
+    let o = fetch("nobuild", None, None);
     assert_eq!(code(&o), 2, "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!b.root.join("nobuild/minio").exists());
     // DENY: a --minio-build whose bytes are not the pin (here: the mc stub) is NO DATA and not kept
-    let o = fetch("wrongbuild", Some(&b.bin.join("mc")), None, None);
+    let o = fetch("wrongbuild", Some(&b.bin.join("mc")), None);
     assert_eq!(code(&o), 3);
     assert!(String::from_utf8_lossy(&o.stderr).contains("source-build pin"));
     assert!(
@@ -630,11 +627,23 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
         ),
     )
     .unwrap();
-    assert_eq!(code(&fetch("oldpins", Some(&built), None, Some(&old))), 3);
-    // DENY: a release younger than 14 days (clock set to 2025-10-20, four days after the tag's publication)
-    assert_eq!(
-        code(&fetch("young", Some(&built), Some("1760918400"), None)),
-        3
+    assert_eq!(code(&fetch("oldpins", Some(&built), Some(&old))), 3);
+    // PRESERVE: no minimum release age (D30; the 2-week rule removed for good, 6 November 2026). Both pins dated in the
+    // future, which any age gate would refuse, are staged on their bytes and published sum alone
+    let fresh = b.root.join("fresh-pins.tsv");
+    let pins = std::fs::read_to_string(&b.pins).unwrap();
+    std::fs::write(
+        &fresh,
+        pins.replace("2025-10-16T19:33:51Z", "2099-01-01T00:00:00Z")
+            .replace("2025-09-07T04:51:50Z", "2099-01-01T00:00:00Z"),
+    )
+    .unwrap();
+    let o = fetch("fresh", Some(&built), Some(&fresh));
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        std::fs::read_to_string(b.root.join("fresh/RELEASE.tsv"))
+            .unwrap()
+            .contains("2099-01-01T00:00:00Z")
     );
     // DENY: the published .sha256sum disagrees with the pin
     std::fs::write(
@@ -642,7 +651,7 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
         format!("{} mc\n", "0".repeat(64)),
     )
     .unwrap();
-    let o = fetch("badsum", Some(&built), None, None);
+    let o = fetch("badsum", Some(&built), None);
     assert_eq!(code(&o), 3);
     assert!(
         !b.root.join("badsum/mc").exists(),
