@@ -292,7 +292,7 @@ const ONEOF_OF_LEAVES_2: Shape = Shape {
     oneof: true,
     subs: &[(1, &LEAF), (2, &LEAF)],
 };
-/// `MgtClaimRenewed` and `MgtLocalOnlyRefused`: field 1 is `MgtCommon`.
+/// `MgtClaimRenewed`, `MgtLocalOnlyRefused` and `MgtLoginRefused`: field 1 is `MgtCommon`.
 const MGT_MEMBER: Shape = Shape {
     oneof: false,
     subs: &[(1, &LEAF)],
@@ -303,6 +303,8 @@ const DETAILS: Shape = Shape {
         (kinds::IO_OBJECT_PUBLISHED, &LEAF),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
+        (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
+        (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
@@ -360,6 +362,8 @@ fn member_number(d: &Details) -> u32 {
         Details::IoObjectPublished(_) => kinds::IO_OBJECT_PUBLISHED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
+        Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
+        Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
@@ -700,6 +704,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                     Err(_) | Ok(proto::LocalOnlyTransport::Unspecified)
                 ),
                 "details.transport",
+            )
+        }
+        Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                !m.source_key.is_empty() && m.source_key.len() <= 16,
+                "details.source_key",
             )
         }
         Details::TelAuditReserveTierChanged(t) => {

@@ -241,8 +241,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the
 # route's SEAM-17 MGT audit_code (8 `auth.sessions.create`, 9 `auth.sessions.delete_current`); the actor is the
-# session's principal, the target the session; claim class RuntimeObserved. `mgt.session.login_failed` and
-# `login_throttled` stay requested until a fold bounds them (SEAM-18 §3.7).
+# session's principal, the target the session; claim class RuntimeObserved. The claim's restricted session is also a
+# `mgt.session.created`, with `action` 2 `local.node.claim`, written after the consume batch and before the 201.
 [[kind]]
 code           = 0x00070004
 name           = "mgt.session.created"
@@ -300,3 +300,30 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §9.5 L332 (local-only enable and disable); ADMIN §3 L106 (refused administrative mutations are audited); SEAM-18 §3.7 (refusal folding)"
+
+# Refused logins (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
+# code-first): a `POST /v1/auth/sessions` answered `AUZ_LOGIN_FAILED` (`login_failed`) or `AUZ_RATE_LIMITED`
+# (`login_throttled`, the §3.5.1 throttle's refusal), folded per source (SEAM-18 §3.7 "Refusal folding": per throttle
+# `SourceKey` and kind, one record per 60 s window, at most 1,024 sources plus one overflow key), written off the
+# answer path so a refused login's answer and timing never wait on the journal, and a guesser buys at most one
+# `fdatasync` per source per window. The actor is `anonymous` (nothing verified), the target the node, `action` 8
+# `auth.sessions.create`, the outcome `denied` with the code; never the login name, the secret, or whether the account
+# exists. The details member (`MgtLoginRefused`, held in audit-event.v1.proto until SEAM-14 publishes
+# auz-audit-details.v1.proto) carries the source and the window's folded count.
+[[kind]]
+code           = 0x00070006
+name           = "mgt.session.login_failed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtLoginRefused"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.21 (login failed: reason class, never the secret or whether the account exists)"
+
+[[kind]]
+code           = 0x00070007
+name           = "mgt.session.login_throttled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtLoginRefused"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.5.1 (login-attempt throttle), §3.21"

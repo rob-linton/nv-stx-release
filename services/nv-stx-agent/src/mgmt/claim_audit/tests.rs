@@ -81,7 +81,7 @@ fn claim_events_match_the_reference_goldens() {
 /// carries the earlier window's count.
 #[test]
 fn a_uid_writes_one_record_per_window_with_the_earlier_count() {
-    let mut f = RefusalFold::default();
+    let mut f = RefusalFold::<u32>::default();
     assert_eq!(f.note(1000, 5), Some(0));
     assert_eq!(f.note(1000, 6), None);
     assert_eq!(f.note(1000, 7), None);
@@ -96,7 +96,7 @@ fn a_uid_writes_one_record_per_window_with_the_earlier_count() {
 /// frees its key's place.
 #[test]
 fn the_table_is_bounded_and_overflows_into_one_key() {
-    let mut f = RefusalFold::default();
+    let mut f = RefusalFold::<u32>::default();
     for uid in 1..=u32::try_from(FOLD_KEYS).unwrap() {
         assert_eq!(f.note(uid, 0), Some(0));
         assert_eq!(f.note(uid, 1), None, "each held key has a folded refusal");
@@ -110,7 +110,7 @@ fn the_table_is_bounded_and_overflows_into_one_key() {
     assert_eq!(f.note(past + 1, 3), None, "a second new uid folds into it");
     assert_eq!(f.keys.len(), FOLD_KEYS);
     // after the window, a held key with a folded count stays; one with none would be freed
-    let mut g = RefusalFold::default();
+    let mut g = RefusalFold::<u32>::default();
     for uid in 1..=u32::try_from(FOLD_KEYS).unwrap() {
         assert_eq!(g.note(uid, 0), Some(0));
     }
@@ -126,23 +126,23 @@ fn the_table_is_bounded_and_overflows_into_one_key() {
 /// record carries them (none dropped uncounted).
 #[test]
 fn an_unwritten_record_carries_its_count_forward() {
-    let mut f = RefusalFold::default();
+    let mut f = RefusalFold::<u32>::default();
     assert_eq!(f.note(1000, 0), Some(0));
-    f.unwritten(1000, 0);
+    f.unwritten(&1000, 0);
     assert_eq!(f.note(1000, 1), None);
     assert_eq!(
         f.note(1000, FOLD_WINDOW_MS),
         Some(2),
         "the unwritten refusal and the folded one"
     );
-    f.unwritten(1000, 2);
+    f.unwritten(&1000, 2);
     assert_eq!(f.note(1000, 2 * FOLD_WINDOW_MS), Some(3));
 }
 
 /// A clean stop's drain: each key's folded count once (the spill key under the uid that opened it), then nothing.
 #[test]
 fn drain_returns_every_outstanding_count_once() {
-    let mut f = RefusalFold::default();
+    let mut f = RefusalFold::<u32>::default();
     assert_eq!(f.note(1000, 0), Some(0));
     assert_eq!(f.note(1000, 1), None);
     assert_eq!(f.note(1000, 2), None);

@@ -40,8 +40,8 @@ use nv_stx_auth::node::bootstrap::{Bootstrap, BootstrapEvent, BootstrapStore, Cl
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
-    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Restriction, Sessions,
-    VerifiedSession,
+    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Restriction, RevokeReason,
+    Sessions, VerifiedSession,
 };
 use nv_stx_errors::map::problem::{
     CONCEALED_CODES, FieldError, Problem, ProblemRetry, http_status_for,
@@ -106,6 +106,9 @@ pub(crate) struct ClaimHost {
     wall_origin_ms: u64,
     /// The local-only refusals' fold (SEAM-18 §3.7, [`super::claim_audit::RefusalFold`]).
     refusals: Mutex<super::claim_audit::RefusalFold>,
+    /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
+    login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -205,6 +208,8 @@ impl ClaimHost {
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
+                login_failed: Mutex::new(super::claim_audit::RefusalFold::default()),
+                login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
             },
             created,
         ))
@@ -268,7 +273,7 @@ impl ClaimHost {
         {
             // its count is carried into the uid's next record, never dropped uncounted
             if let Ok(mut f) = self.refusals.lock() {
-                f.unwritten(uid, suppressed);
+                f.unwritten(&uid, suppressed);
             }
             tracing::warn!(
                 f.uid = uid,
@@ -326,7 +331,80 @@ impl ClaimHost {
                 ),
             }
         }
+        for r in [
+            super::session_audit::LoginRefusal::Failed,
+            super::session_audit::LoginRefusal::Throttled,
+        ] {
+            let held = self
+                .login_fold(r)
+                .lock()
+                .map(|mut f| f.drain())
+                .unwrap_or_default();
+            for (source, suppressed) in held {
+                match self.write_login_refused(r, &source, suppressed) {
+                    Ok(()) => written = written.saturating_add(1),
+                    Err(e) => tracing::warn!(
+                        f.refusal = ?r,
+                        f.suppressed = suppressed,
+                        error = ?e,
+                        "refused logins at stop: the J1 audit record was not written"
+                    ),
+                }
+            }
+        }
         written
+    }
+
+    fn login_fold(
+        &self,
+        r: super::session_audit::LoginRefusal,
+    ) -> &Mutex<super::claim_audit::RefusalFold<Vec<u8>>> {
+        match r {
+            super::session_audit::LoginRefusal::Failed => &self.login_failed,
+            super::session_audit::LoginRefusal::Throttled => &self.login_throttled,
+        }
+    }
+
+    /// Writes one refused-login record `r` of `source` carrying `suppressed`, through the audit-only door.
+    fn write_login_refused(
+        &self,
+        r: super::session_audit::LoginRefusal,
+        source: &[u8],
+        suppressed: u32,
+    ) -> Result<(), StoreError> {
+        let at = self.store.now_unix_ns().ok_or(StoreError::Unavailable)?;
+        let (_, _, bytes) =
+            super::session_audit::refused_record(*self.node.as_bytes(), at, r, source, suppressed)
+                .map_err(|_| StoreError::Unavailable)?;
+        self.store.append_audit_bytes(&bytes)
+    }
+
+    /// Folds a refused login from `source` and writes its J1 record when it opens the source's window (SEAM-18 §3.7):
+    /// at most one record per source and kind per window, and `FOLD_KEYS + 1` per kind, so a guesser buys at most one
+    /// `fdatasync` per source per window. Called after the answer was written, so a refused login's answer and timing
+    /// never wait on the journal. Blocking: at most one `fdatasync`.
+    pub(crate) fn login_refused(&self, r: super::session_audit::LoginRefusal, source: &[u8]) {
+        let now = self.now_ms();
+        let fold = self.login_fold(r);
+        let Some(suppressed) = fold
+            .lock()
+            .ok()
+            .and_then(|mut f| f.note(source.to_vec(), now))
+        else {
+            return;
+        };
+        if let Err(e) = self.write_login_refused(r, source, suppressed) {
+            // its count is carried into the source's next record, never dropped uncounted
+            if let Ok(mut f) = fold.lock() {
+                f.unwritten(&source.to_vec(), suppressed);
+            }
+            tracing::warn!(
+                f.refusal = ?r,
+                f.suppressed = suppressed,
+                error = ?e,
+                "refused login: the J1 audit record was not written; its count is carried forward"
+            );
+        }
     }
 
     fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
@@ -381,8 +459,12 @@ impl ClaimHost {
             );
         }
         let account_id = first.record.principal_id.to_text();
-        // nv-stx7's P5: a session failure after the durable consume is still 201, with session null
-        let session = self.issue(&first.record.principal_id, admin).ok();
+        // nv-stx7's P5: a session failure after the durable consume is still 201, with session null; so is a session
+        // whose J1 mgt.session.created record is not written (management audit before acknowledgement): it is revoked
+        let session = self
+            .issue(&first.record.principal_id, admin)
+            .ok()
+            .and_then(|s| self.audited_claim_session(&first.record.principal_id, s));
         let warnings = if session.is_none() {
             vec![WarningView {
                 code: WARNING_LOGIN_REQUIRED.to_owned(),
@@ -396,6 +478,31 @@ impl ClaimHost {
             session,
             warnings,
         })
+    }
+
+    /// `s` once its J1 `mgt.session.created` record (action 2) is durable; otherwise `s` is revoked and `None`.
+    fn audited_claim_session(
+        &self,
+        principal: &PrincipalId,
+        s: LoginResponse,
+    ) -> Option<LoginResponse> {
+        let sid = CredentialId::parse_text(&s.session.session_id).ok()?;
+        match self.audit_session(
+            principal,
+            &sid,
+            super::session_audit::SessionEvent::ClaimCreated,
+        ) {
+            Ok(()) => Some(s),
+            Err(e) => {
+                let _ = self.sessions.revoke(sid, RevokeReason::Administrative);
+                tracing::warn!(
+                    f.session_id = %s.session.session_id,
+                    error = ?e,
+                    "node claim: the restricted session's audit record was not written; the session is revoked"
+                );
+                None
+            }
+        }
     }
 
     fn issue(&self, principal: &PrincipalId, admin: &LoginName) -> Result<LoginResponse, ()> {
