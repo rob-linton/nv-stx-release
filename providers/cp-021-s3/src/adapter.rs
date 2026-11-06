@@ -494,6 +494,114 @@ pub fn head_bucket_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// A CopyObject's source (SEAM-07 §3.16): a bucket the lb resolves inside the request's own namespace, and a key, both
+/// from `x-amz-copy-source` decoded once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopySource {
+    /// The source bucket's name, as the header named it.
+    pub bucket: Vec<u8>,
+    /// The source key, byte-exact.
+    pub key: Vec<u8>,
+}
+
+/// CopyObject's checks (§3.16), the lb op gate's oracle for it (CopyObject is never normalized; the lb reads the source
+/// and writes the destination as a GET and a PUT of its own). Before any lookup: a valid destination, no request body,
+/// no header this version cannot honour, and a copy source of the one form §3.16 admits.
+///
+/// Served: the `COPY` directives only (the destination gets the source's bytes; nothing else is stored yet,
+/// OD-MD-33). Refused `501` (`S3_HEADER_UNSUPPORTED`), never ignored (SEAM-07 INV-S3-22): `REPLACE`, any
+/// `x-amz-copy-source-*` condition, range or key, `x-amz-meta-*`, `Content-Type`, `Content-MD5`, a `versionId` source,
+/// and every header a PUT refuses.
+///
+/// # Errors
+/// `DM_INVALID_NAME`, `S3_KEY_INVALID` or `S3_KEY_TOO_LONG` for the destination; `S3_OPERATION_UNSUPPORTED` for a body;
+/// `S3_CUOBJECT_NOT_QUALIFIED`, `S3_HEADER_UNSUPPORTED` or `S3_STORAGE_CLASS_INVALID` for a header; `S3_KEY_INVALID`
+/// (`400 InvalidArgument`) for a copy source that is absent, repeated or of any other form (an ARN, a namespace, an
+/// alias), `S3_KEY_TOO_LONG` for an over-long source key.
+pub fn copy_object_args(req: &ParsedRequest<'_>) -> Result<CopySource, S3Error> {
+    target(req)?;
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    let headers = req.headers();
+    // SEAM-07 INV-S3-33: a cuObject-selecting request is refused before qualification, as on a PUT
+    if headers.iter().any(|&(n, _)| cuobject(n)) {
+        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+    }
+    // SEAM-07 INV-S3-22: what a PUT cannot store, a conditional, or a copy header this version does not serve is an
+    // explicit 501, never dropped
+    if headers.iter().any(|&(n, v)| {
+        od_md_33_refused(n, v)
+            || conditional(n)
+            || put_header_unsupported(n, v)
+            || copy_header_unsupported(n, v)
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    if headers.iter().any(|&(n, v)| storage_class_invalid(n, v)) {
+        return Err(fail(codes::S3_STORAGE_CLASS_INVALID));
+    }
+    let raw = single(headers, b"x-amz-copy-source")
+        .ok()
+        .flatten()
+        .ok_or_else(|| fail(codes::S3_KEY_INVALID))?;
+    let source = copy_source(raw)?;
+    // a copy onto itself changes nothing a COPY directive could (S3 refuses it 400); REPLACE is not served yet
+    if Some(source.bucket.as_slice()) == req.bucket() && Some(source.key.as_slice()) == req.key() {
+        return Err(fail(codes::S3_KEY_INVALID));
+    }
+    Ok(source)
+}
+
+/// The copy headers this version does not serve (§3.16): a directive other than `COPY`, every `x-amz-copy-source-*`
+/// (conditions, range, customer keys), and the metadata a `COPY` directive would not store.
+fn copy_header_unsupported(name: &[u8], value: &[u8]) -> bool {
+    let not_copy = |n: &[u8]| name.eq_ignore_ascii_case(n) && !value.eq_ignore_ascii_case(b"COPY");
+    starts_with_ci(name, b"x-amz-copy-source-")
+        || starts_with_ci(name, b"x-amz-meta-")
+        || name.eq_ignore_ascii_case(b"content-type")
+        || name.eq_ignore_ascii_case(b"content-md5")
+        || not_copy(b"x-amz-metadata-directive")
+        || not_copy(b"x-amz-tagging-directive")
+}
+
+/// `x-amz-copy-source: /{bucket}/{key}` (the leading `/` optional), decoded once (§3.16). A `?versionId=` source is
+/// `501` (no version is read yet, never the current one instead); any other query, a missing key or a name that is not
+/// a bucket's (an ARN, a namespace ID, an alias) is `400 InvalidArgument`.
+fn copy_source(raw: &[u8]) -> Result<CopySource, S3Error> {
+    let bad = || fail(codes::S3_KEY_INVALID);
+    let (path, query) = match raw.iter().position(|&c| c == b'?') {
+        Some(q) => (
+            raw.get(..q).unwrap_or_default(),
+            raw.get(q.saturating_add(1)..),
+        ),
+        None => (raw, None),
+    };
+    if let Some(q) = query {
+        return Err(if starts_with_ci(q, b"versionId=") {
+            fail(codes::S3_HEADER_UNSUPPORTED)
+        } else {
+            bad()
+        });
+    }
+    let path = path.strip_prefix(b"/").unwrap_or(path);
+    let decoded = decode_once(path).map_err(|_| bad())?;
+    let slash = decoded.iter().position(|&c| c == b'/').ok_or_else(bad)?;
+    let bucket = decoded.get(..slash).unwrap_or_default();
+    let key = decoded.get(slash.saturating_add(1)..).unwrap_or_default();
+    if !bucket_name(bucket) {
+        return Err(bad());
+    }
+    ObjectKey::from_wire_bytes(key).map_err(|e| match e {
+        DomainError::KeyTooLong => fail(codes::S3_KEY_TOO_LONG),
+        _ => bad(),
+    })?;
+    Ok(CopySource {
+        bucket: bucket.to_vec(),
+        key: key.to_vec(),
+    })
+}
+
 /// The bucket and key of an object operation.
 fn target(req: &ParsedRequest<'_>) -> Result<(String, ObjectKey), S3Error> {
     let bucket = req
@@ -1517,6 +1625,46 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 headers,
                 body: Vec::new(),
             },
+            // Per SEAM-07 §3.16, the destination's ETag and time; a value that cannot be rendered is a fault, 500 before
+            // any byte, never an empty or altered field
+            SuccessOutcome::CopyObject {
+                etag,
+                last_modified_ms,
+                version_id,
+            } => {
+                let (Some(etag), Some(time)) = (
+                    header_value(etag).filter(|e| !e.is_empty()),
+                    crate::list::iso8601_ms(last_modified_ms),
+                ) else {
+                    let target = ErrorTarget {
+                        head_only: false,
+                        op: Some(S3OperationId::CopyObject),
+                        version_selected: false,
+                    };
+                    return self.render_error(
+                        &S3Error::code(err::ERR_INTERNAL),
+                        target,
+                        request_id,
+                    );
+                };
+                if let Some(v) = version_id.filter(|v| !v.is_empty()) {
+                    push("x-amz-version-id", v);
+                }
+                let mut body = String::from(XML_DECL);
+                body.push_str("<CopyObjectResult xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><LastModified>");
+                body.push_str(&time);
+                body.push_str("</LastModified><ETag>");
+                xml_text(&etag, &mut body);
+                body.push_str("</ETag></CopyObjectResult>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
         }
     }
 }
@@ -1911,6 +2059,10 @@ impl BodyValidator for Chunked {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "copy_tests.rs"]
+mod copy_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
