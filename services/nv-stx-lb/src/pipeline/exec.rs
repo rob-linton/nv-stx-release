@@ -37,6 +37,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use zeroize::Zeroizing;
 
+use super::multipart::CompletePlan;
 use crate::meta::MetaHeader;
 use crate::session::ExecPeer;
 use crate::session::streams::{Client, EventError, EventSent, Inbound, OpenError, Stream};
@@ -188,6 +189,18 @@ fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
 
 fn internal(rule: &'static str) -> ExecFail {
     fail(err::ERR_INTERNAL, rule)
+}
+
+/// Whether `body` is a Dispatch of a continued Complete (SEAM-08 §3.3).
+fn is_continued_complete(body: &proto::envelope::Body) -> bool {
+    matches!(
+        body,
+        proto::envelope::Body::Dispatch(d)
+            if matches!(
+                d.target.as_ref().and_then(|t| t.kind.as_ref()),
+                Some(px::target_identity::Kind::Complete(c)) if c.continued
+            )
+    )
 }
 
 /// A `Dispatch` that could not open. Only a CompleteMultipartUpload grows past 64 KiB, and its list was checked
@@ -562,10 +575,19 @@ impl ExecClient {
         let budget = parent
             .forward(now, &HopReserve::STANDARD)
             .map_err(|_| fail(err::ERR_DEADLINE_EXCEEDED, "no budget left to forward"))?;
+        // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
+        // instead of publishing the first chunk alone
+        let required = if is_continued_complete(&body) {
+            FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::EXEC_COMPLETE_CONTINUATION)
+        } else {
+            FeatureSet::EMPTY.with(Feature::CORE_V1)
+        };
         let e = proto::Envelope {
             service: service::EXEC,
             method: m,
-            required: Some(FeatureSet::EMPTY.with(Feature::CORE_V1).into()),
+            required: Some(required.into()),
             ids: Some(proto::RequestIds {
                 request_id: h.request_id.as_bytes().to_vec(),
                 route_attempt: 1,
@@ -679,12 +701,12 @@ impl ExecClient {
     ) -> Result<Stream, ExecFail> {
         // a GET's plan carries its release token; a PUT's and a DELETE's carry none (SEAM-08 validate_plan)
         let read = matches!(target, px::target_identity::Kind::Read(_));
-        // only a PUT or a part sends after its Dispatch (its body and permit); a GET's and a unary operation's half
-        // closes with it
+        // only a PUT or a part (its body and permit) and a continued Complete (its CompleteParts, SEAM-08 §3.3) send
+        // after their Dispatch; a GET's and a unary operation's half closes with it
         let close = !matches!(
-            target,
+            &target,
             px::target_identity::Kind::Put(_) | px::target_identity::Kind::Part(_)
-        );
+        ) && !matches!(&target, px::target_identity::Kind::Complete(c) if c.continued);
         // a PUT, a part or a GET carries a body; a DELETE and the other upload operations are unary
         let stream = matches!(
             target,
@@ -743,6 +765,13 @@ impl ExecClient {
     /// bound).
     pub(crate) fn request_cap(&self) -> u32 {
         self.session.request_cap()
+    }
+
+    /// Whether the session enabled `exec.complete-continuation` (SEAM-08 §3.3, bit 17).
+    pub(crate) fn complete_continuation(&self) -> bool {
+        self.session
+            .features()
+            .contains(Feature::EXEC_COMPLETE_CONTINUATION)
     }
 
     /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
@@ -901,6 +930,9 @@ impl ExecClient {
                         px::stream_event::Event::FinalValidationPermit(_) => {
                             return Err(internal("storage sent a permit on a GET"));
                         }
+                        px::stream_event::Event::CompleteParts(_) => {
+                            return Err(internal("storage sent a Complete part list on a GET"));
+                        }
                     }
                 }
                 Inbound::Response { body: b, .. } => {
@@ -973,7 +1005,13 @@ impl ExecClient {
         let op = Operation::delete(h.scope.clone(), target.generation.clone());
         // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
         match self
-            .unary(h, parts, op, px::target_identity::Kind::Delete(target))
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Delete(target),
+                Vec::new(),
+            )
             .await?
         {
             px::outcome::Kind::Committed(_) => Ok(()),
@@ -991,7 +1029,13 @@ impl ExecClient {
     ) -> Result<(), ExecFail> {
         let op = Operation::upload(h.scope.clone(), target.upload_id.clone());
         match self
-            .unary(h, parts, op, px::target_identity::Kind::Upload(target))
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Upload(target),
+                Vec::new(),
+            )
             .await?
         {
             px::outcome::Kind::Meta(_) => Ok(()),
@@ -1001,16 +1045,33 @@ impl ExecClient {
 
     /// Pilot multipart: one unary CompleteMultipartUpload publishing `target.generation`. Its only answer is
     /// `Completed` with `Committed` (the multipart ETag). Never replayed: a lost session or `IO_COMMIT_AMBIGUOUS` is an
-    /// unknown outcome, never success.
+    /// unknown outcome, never success. A continued plan sends its `CompleteParts` EVENTs after the Dispatch, the last
+    /// with END_STREAM (SEAM-08 §3.3), before it waits for the answer.
     pub(crate) async fn complete(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
-        target: px::CompleteTarget,
+        plan: CompletePlan,
     ) -> Result<Committed, ExecFail> {
+        let (target, more) = match plan {
+            CompletePlan::One(t) => (t, Vec::new()),
+            CompletePlan::Continued(t, more) => (t, more),
+        };
         let op = Operation::complete(h.scope.clone(), target.generation.clone());
+        let trailer = more
+            .into_iter()
+            .map(|c| px::StreamEvent {
+                event: Some(px::stream_event::Event::CompleteParts(c)),
+            })
+            .collect();
         match self
-            .unary(h, parts, op, px::target_identity::Kind::Complete(target))
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Complete(target),
+                trailer,
+            )
             .await?
         {
             px::outcome::Kind::Committed(o) => Ok(Committed {
@@ -1021,19 +1082,26 @@ impl ExecClient {
         }
     }
 
-    /// Reserve (write), then a unary `Dispatch` whose only answer is `Completed`, checked by `op`.
+    /// Reserve (write), then a unary `Dispatch` whose only answer is `Completed`, checked by `op`. `trailer` (a
+    /// continued Complete's `CompleteParts`; empty otherwise, and the Dispatch half-closes) follows the Dispatch, the
+    /// last event with END_STREAM.
     async fn unary(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
         mut op: Operation,
         target: px::target_identity::Kind,
+        trailer: Vec<px::StreamEvent>,
     ) -> Result<px::outcome::Kind, ExecFail> {
         let held = self.slot(h, SlotWait::Head).await?;
         let h = &held.header;
         let until = until(h.deadline);
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
         let mut stream = Owned(self.dispatch(h, parts, target, grant).await?);
+        let n = trailer.len();
+        for (i, ev) in trailer.into_iter().enumerate() {
+            send(&stream.0, ev, i + 1 == n, until).await?;
+        }
         match recv_until(&mut stream, until).await? {
             Inbound::Response { body, .. } => {
                 let c = completed(&body, "a unary operation")?;

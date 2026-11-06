@@ -705,7 +705,9 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
-        .with(Feature::PERMIT_SHA256);
+        .with(Feature::PERMIT_SHA256)
+        // §3.3: the worker collects a continued Complete part list (exec::serve `collect_parts`)
+        .with(Feature::EXEC_COMPLETE_CONTINUATION);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         supported = supported.with(Feature::META_POLICY_STATE);
@@ -2065,6 +2067,8 @@ mod tests {
         assert!(s.contains(Feature::CORE_V1));
         assert!(s.contains(Feature::TRANSPORT_LOCAL_OWNED));
         assert!(s.contains(Feature::PERMIT_SHA256));
+        // §3.3: the continued Complete part list is supported, never required
+        assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert_eq!(o.role, ServiceRole::Storage);
         // PRESERVE (Q8): with a META host, bit 15 is supported and still never required; nothing else changes

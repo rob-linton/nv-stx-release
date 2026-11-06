@@ -28,6 +28,13 @@ use acceptor::{
     After, Answer, Fault, ROLE_LB, ROLE_STORAGE, Report, Script, StorageId, storage_decision,
 };
 
+thread_local! {
+    /// When set, [`send_cap`] sets the session socket's `SO_SNDBUF` to this (the kernel doubles it) instead of
+    /// raising it: a test's stand-in for a host whose `wmem_max` is lower than this one's. Per thread, so only the
+    /// test that sets it (its session is established on the test's own thread) sees it.
+    pub(crate) static SNDBUF_SET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// The uid view of a mapped process (as `config/tests.rs`): this process's own uid and an overflow uid that can never
 /// equal it, so every rule here is proven in every environment, the aarch64 ci leg's unmapped namespace included.
 pub(crate) fn mapped(key: &'static str) -> Result<ProcessIds, LbConfigError> {
@@ -835,6 +842,7 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::TRANSPORT_LOCAL_OWNED)
             .with(Feature::PERMIT_SHA256)
             .with(Feature::META_POLICY_STATE)
+            .with(Feature::EXEC_COMPLETE_CONTINUATION)
     );
     assert_eq!(o.role, ServiceRole::Lb);
     let _ = fixtures::NOW_MS;
