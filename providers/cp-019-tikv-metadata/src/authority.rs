@@ -700,8 +700,9 @@ pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
 
 /// The batches of a transaction's [`GuardedTxn::get_many`]: the distinct keys of `keys` in ascending byte order, sized by
 /// [`batch_lens`] at the store-wide value bound ([`nv_stx_metadata::value::MAX_VALUE_LEN`], which holds for any record
-/// type, so no per-family bound needs proving). The sort fixes the lock order of a locking read whatever the caller's
-/// order, so two transactions locking overlapping sets never wait on each other in a cycle.
+/// type, so no per-family bound needs proving). The sort makes the request order deterministic whatever the caller's
+/// order. It is not a deadlock guarantee: tikv-client locks one batch's regions concurrently, and TiKV's deadlock
+/// detector answers a lock-wait cycle as a pessimistic-lock error, which `map_client_error` maps to `MD_CONFLICT`.
 fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
     let mut sorted = keys.to_vec();
     sorted.sort_unstable();
@@ -1122,7 +1123,7 @@ impl GuardedTxn for TikvTxn<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut found = std::collections::HashMap::with_capacity(keys.len());
         // one batch per chunk instead of one round trip (and, locked, one for_update_ts) per key; chunks go in
-        // ascending key order, so two transactions locking overlapping sets take them in one global order
+        // ascending key order (read_batches)
         for chunk in read_batches(&keys) {
             let pairs: Vec<tikv_client::KvPair> = if lock {
                 self.txn.batch_get_for_update(chunk).await

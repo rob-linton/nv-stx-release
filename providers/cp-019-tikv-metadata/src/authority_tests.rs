@@ -983,9 +983,8 @@ fn directory_value_max_holds_a_maximal_entry() {
 
 /// A transaction's batched read (CompleteMultipartUpload's C3 part locks): the batches cover every distinct key once,
 /// in ascending byte order, each sized by `batch_lens` at the store-wide value bound, whatever the caller's order.
-/// Ascending part numbers
-/// are ascending keys, so the lock order is the part order the per-key path took, and two Completes (or a Complete and
-/// an abort) locking overlapping parts acquire them in one global order: no lock-wait cycle.
+/// Ascending part numbers are ascending keys, so the request order is the part order the per-key path took. (Two
+/// Completes, or a Complete and an Abort, already serialise on the upload record, which each locks before its parts.)
 #[test]
 fn get_many_batches_lock_distinct_keys_in_ascending_order() {
     let s = scope(1, 2);

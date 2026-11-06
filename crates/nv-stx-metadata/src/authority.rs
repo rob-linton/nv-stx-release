@@ -1865,9 +1865,10 @@ pub trait GuardedTxn: Send {
     /// answered twice). With `lock`, every key is read as [`GuardedTxn::get_for_update`] reads it, else as
     /// [`GuardedTxn::get`]. The answers are those of the per-key reads; only the round trips differ.
     ///
-    /// An implementor that batches locks the keys in ascending encoded-key order whatever the order of `ks`, so two
-    /// transactions locking overlapping sets acquire them in one global order. The default reads one key at a time, in
-    /// `ks` order.
+    /// An implementor that batches sends the distinct keys in ascending encoded-key order whatever the order of `ks`
+    /// (a deterministic request order, not a deadlock guarantee: a store may lock one batch's regions concurrently, and
+    /// its deadlock detector answers a lock-wait cycle as a conflict). The default reads one key at a time, in `ks`
+    /// order.
     ///
     /// # Errors
     /// As the per-key reads; the first failure ends the read.
