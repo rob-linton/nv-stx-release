@@ -55,7 +55,7 @@ use nv_stx_types::context::{ContextClaim, ObjectTarget, RequestContext};
 use nv_stx_types::generation::{ExecutionGeneration, FencingCounter};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    BucketId, CommitId, InternalGenerationId, NamespaceId, ScopedCapabilityId, TenantId,
+    BucketId, CommitId, InternalGenerationId, NamespaceId, ScopedCapabilityId, TenantId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
@@ -427,6 +427,36 @@ pub(crate) enum AdmittedTarget {
         /// The generation the DELETE removes while it is still current.
         generation: InternalGenerationId,
     },
+    /// PILOT multipart: an UploadPart, streamed like a PUT. `generation` is `PartTarget.generation`, the lb-minted one
+    /// the token was checked against; the part's marker names it, and no version is published under it.
+    Part {
+        /// The generation the token binds.
+        generation: InternalGenerationId,
+        /// The decoded length the part declares.
+        declared_len: u64,
+        /// The upload the part belongs to.
+        upload_id: UploadId,
+        /// The part number, 1..=10,000 (`validate_target` checked it).
+        part_number: u16,
+    },
+    /// PILOT multipart: a unary CreateMultipartUpload or AbortMultipartUpload.
+    Upload {
+        /// `UploadTarget.generation`, the lb-minted one the token binds (it names no version).
+        generation: InternalGenerationId,
+        /// The upload created or aborted.
+        upload_id: UploadId,
+        /// Which of the two.
+        op: UploadOp,
+    },
+}
+
+/// PILOT multipart: `UploadTarget.op`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadOp {
+    /// `UPLOAD_OP_CREATE`.
+    Create,
+    /// `UPLOAD_OP_ABORT`.
+    Abort,
 }
 
 /// The outcome of a `Dispatch` that passed every check.
@@ -758,9 +788,36 @@ pub(crate) fn admit(
             (TargetKind::Delete, Some(px::target_identity::Kind::Delete(t))) => {
                 (&t.bucket, &t.key, &t.generation, None, None)
             }
+            // PILOT multipart: a part streams like a PUT, so it names its decoded length exactly as Put0 requires
+            (TargetKind::Part, Some(px::target_identity::Kind::Part(t))) => {
+                let Some(len) = t.declared_len else {
+                    return Err(refused(
+                        AdmitCheck::Put,
+                        RpcStatus::MethodUnsupported,
+                        err::ERR_UNSUPPORTED,
+                        false,
+                    ));
+                };
+                (&t.bucket, &t.key, &t.generation, Some(len), None)
+            }
+            // PILOT multipart: a unary Create or Abort of an upload
+            (TargetKind::Upload, Some(px::target_identity::Kind::Upload(t))) => {
+                (&t.bucket, &t.key, &t.generation, None, None)
+            }
+            // PILOT multipart: CompleteMultipartUpload is slice S2's; until then a request form this release does not
+            // serve (SEAM-08 §6.1 row 8), refused before any live read
+            (TargetKind::Complete, Some(px::target_identity::Kind::Complete(_))) => {
+                return Err(refused(
+                    AdmitCheck::Put,
+                    RpcStatus::MethodUnsupported,
+                    err::ERR_UNSUPPORTED,
+                    false,
+                ));
+            }
             _ => return Err(structure()),
         };
     let delete = kind == TargetKind::Delete;
+    let upload = kind == TargetKind::Upload;
     // SEAM-08 INV-RPC-24: (a) the route names this worker at its current generation
     let chosen = d
         .route
@@ -808,18 +865,23 @@ pub(crate) fn admit(
     // the range the request touches. A GET: the target's, else the claim's authorized range; with neither, nothing to
     // bound. A PUT: [0, declared length), which the token's range must contain
     // A DELETE reads and writes no byte: [0, 0), within any range its token binds from 0
+    // A multipart Create or Abort reads and writes no byte either
     let range = match (declared_len, target_range) {
-        _ if delete => ByteRange::new(0, 0),
+        _ if delete || upload => ByteRange::new(0, 0),
         (Some(len), _) => ByteRange::new(0, len),
         (None, Some(r)) => ByteRange::new(r.start, r.end_exclusive),
         (None, None) => claim.authorized_range,
     }
     .ok_or_else(|| capability_invalid(AdmitCheck::Capability))?;
     // a DELETE token's ops are exactly DELETE (SEAM-14 K2), paid from a Write grant
-    let (ops, class) = match declared_len {
-        _ if delete => (CapOps::DELETE, CreditClass::Write),
-        Some(_) => (CapOps::STAGE, CreditClass::Write),
-        None => (CapOps::READ, CreditClass::Read),
+    // a part (declared length) and a multipart Create or Abort carry an ObjectStage token (the XO's ruling), paid from a
+    // Write grant
+    let (ops, class) = if delete {
+        (CapOps::DELETE, CreditClass::Write)
+    } else if upload || declared_len.is_some() {
+        (CapOps::STAGE, CreditClass::Write)
+    } else {
+        (CapOps::READ, CreditClass::Read)
     };
     // a torn-down session has no key, so every token under it fails step 2 before verify runs (D9-3 plan §21.7 MED-B3)
     let holder = holder_ctx(s.cap_key.as_ref(), &s.local, s.now_ns(received_at))
@@ -930,10 +992,42 @@ pub(crate) fn admit(
     // w: SEAM-05 W1, a PUT's generation names no version yet. After rows 1, d, d2 and d3, so the read only touches the
     // authorized namespace's bucket; after row 2, so a duplicate of an admitted attempt attaches instead (plan §6.2).
     // W6's expected-absent E2 write stays the authoritative refusal
-    let target = match declared_len {
+    let target = match (
+        declared_len,
+        d.target.as_ref().and_then(|t| t.kind.as_ref()),
+    ) {
         // the DELETE's own transaction checks the head still names `generation` (XO ruling R2)
         _ if delete => AdmittedTarget::Delete { generation },
-        Some(declared_len) => {
+        // PILOT multipart: no version is named, so no W1 read; the part's and the upload's own transactions check the
+        // upload record
+        (Some(declared_len), Some(px::target_identity::Kind::Part(t))) => {
+            let upload_id = id16(&t.upload_id)
+                .and_then(|u| UploadId::from_bytes(u).ok())
+                .ok_or_else(structure)?;
+            let part_number = u16::try_from(t.part_number).map_err(|_| structure())?;
+            AdmittedTarget::Part {
+                generation,
+                declared_len,
+                upload_id,
+                part_number,
+            }
+        }
+        (None, Some(px::target_identity::Kind::Upload(t))) => {
+            let upload_id = id16(&t.upload_id)
+                .and_then(|u| UploadId::from_bytes(u).ok())
+                .ok_or_else(structure)?;
+            let op = match t.op {
+                px::UPLOAD_OP_CREATE => UploadOp::Create,
+                px::UPLOAD_OP_ABORT => UploadOp::Abort,
+                _ => return Err(structure()),
+            };
+            AdmittedTarget::Upload {
+                generation,
+                upload_id,
+                op,
+            }
+        }
+        (Some(declared_len), _) => {
             match source.version_at(&scope, bucket, &object.key, generation) {
                 Ok(None) => {}
                 Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
@@ -951,7 +1045,7 @@ pub(crate) fn admit(
                 declared_len,
             }
         }
-        None => AdmittedTarget::Read { generation },
+        (None, _) => AdmittedTarget::Read { generation },
     };
     // e: SEAM-08 INV-RPC-09, the grant is consumed last, so no refusal above spends one
     let grant = match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {

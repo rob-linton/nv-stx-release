@@ -174,7 +174,7 @@ fn precondition_failed() -> NvStxError {
 }
 
 /// `IO_COMMIT_AMBIGUOUS`: the outcome is unknown and carries this publication's `CommitId` (SEAM-20 INV-ERR-13).
-fn commit_ambiguous(commit: CommitId) -> NvStxError {
+pub(crate) fn commit_ambiguous(commit: CommitId) -> NvStxError {
     NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
         .effect(nv_stx_errors::Effect::Unknown)
         .reconcile(nv_stx_errors::ReconcileRef::Commit {
@@ -279,8 +279,9 @@ fn directory_entry(
 }
 
 /// The checks that need no metadata read, run once before the first `begin` (so a refusal here opens no transaction)
-/// and again by [`build`]. Returns the context's bucket.
-fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext, NvStxError> {
+/// and again by [`build`]. Returns the context's bucket. The multipart part commit runs the same checks over its
+/// staged candidate (`super::multipart::commit_part`).
+pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext, NvStxError> {
     let bucket = req
         .ctx
         .bucket()
@@ -359,6 +360,55 @@ pub fn build(
     current: Option<&Versioned<ObjectHead>>,
 ) -> Result<PublicationSet, NvStxError> {
     let bucket = precheck(req)?;
+    let StagedManifest {
+        root: manifest_root,
+        page,
+        directory,
+    } = staged_manifest(req)?;
+
+    // R8: the head revision the commit assigns is the stored revision + 1, or 1 when absent
+    let (version_seq, base_revision, head_revision) = match current {
+        Some(v) => (
+            v.record
+                .last_version_seq
+                .checked_add(1)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            Some(v.revision),
+            v.revision
+                .checked_add(1)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        ),
+        None => (1, None, 1),
+    };
+    build_rows(
+        req,
+        bucket,
+        manifest_root,
+        page,
+        directory,
+        (version_seq, base_revision, head_revision),
+    )
+}
+
+/// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
+/// record. A publication writes it with its version; a multipart part writes it with its part record, and the part's
+/// `staged_manifest_id` names the page's `manifest_id`, so Complete finds the part's records through ManifestPage
+/// (`manifest_id`, page 0).
+#[derive(Debug, Clone)]
+pub(crate) struct StagedManifest {
+    /// The root reference a version (or an assembly) carries.
+    pub(crate) root: ManifestRootRef,
+    /// The SEAM-04 page bytes of ManifestPage `0x20` (manifest `req.manifest_id`, page 0).
+    pub(crate) page: ManifestPageBody,
+    /// RecordDirectory `0x22`, one per record.
+    pub(crate) directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+}
+
+/// Builds the [`StagedManifest`] of `req` (pure). The caller has run [`precheck`] on `req`.
+///
+/// # Errors
+/// `ERR_INTERNAL`: an overflowing length, or a page or locator that cannot be encoded.
+pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest, NvStxError> {
     let scope = req.ctx.scope();
     let len = req.put.len;
     let mut entries = Vec::with_capacity(req.receipts.len());
@@ -402,21 +452,35 @@ pub fn build(
         page_format_version: PAGE_FORMAT_VERSION,
     };
     let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let directory = req
+        .receipts
+        .iter()
+        .map(|r| {
+            Ok((
+                RecordDirectoryKey {
+                    record: r.record_id,
+                },
+                directory_entry(r, req.placement_generation)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, NvStxError>>()?;
+    Ok(StagedManifest {
+        root: manifest_root,
+        page,
+        directory,
+    })
+}
 
-    // R8: the head revision the commit assigns is the stored revision + 1, or 1 when absent
-    let (version_seq, base_revision, head_revision) = match current {
-        Some(v) => (
-            v.record
-                .last_version_seq
-                .checked_add(1)
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-            Some(v.revision),
-            v.revision
-                .checked_add(1)
-                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
-        ),
-        None => (1, None, 1),
-    };
+/// The version, head, order, release and marker rows of [`build`] over its staged manifest.
+fn build_rows(
+    req: &PublishRequest<'_>,
+    bucket: &BucketContext,
+    manifest_root: ManifestRootRef,
+    page: ManifestPageBody,
+    directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    (version_seq, base_revision, head_revision): (u64, Option<u64>, u64),
+) -> Result<PublicationSet, NvStxError> {
+    let len = req.put.len;
     // SEAM-05 INV-IO-54: the generation the PUT token binds is adopted unchanged; object-io never mints or substitutes
     // one
     let generation = req.put.generation.as_bytes().to_vec();
@@ -468,18 +532,6 @@ pub fn build(
         head_revision,
         last_commit_id: commit_id.clone(),
     };
-    let directory = req
-        .receipts
-        .iter()
-        .map(|r| {
-            Ok((
-                RecordDirectoryKey {
-                    record: r.record_id,
-                },
-                directory_entry(r, req.placement_generation)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, NvStxError>>()?;
     let key = &req.put.key;
     Ok(PublicationSet {
         head_key: ObjectHeadKey {

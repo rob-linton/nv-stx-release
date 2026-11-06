@@ -26,6 +26,7 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck};
+use nv_stx_object_io::pipeline::multipart::{UploadRequest, abort_upload, create_upload};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -35,6 +36,7 @@ use nv_stx_types::context::{AdmissionRef, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AllocationId, BucketId, CommitKind, InstanceId, InternalGenerationId, NamespaceId, NodeId,
+    UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -47,7 +49,7 @@ use super::put::engine_status;
 use super::route_put::{MdPublisher, PutArgs, StreamIo, route_put};
 use super::{
     Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
-    LocalExec, SessionParts, WorkerCredits, admit, credits, envelope_scope,
+    LocalExec, SessionParts, UploadOp, WorkerCredits, admit, credits, envelope_scope,
 };
 use crate::acceptor::{ExecConn, ExecServe, LbExecPeer};
 use crate::meta_host::SharedAuthority;
@@ -575,6 +577,90 @@ impl SessionExec {
     }
 }
 
+impl SessionExec {
+    /// PILOT multipart: the unary CreateMultipartUpload or AbortMultipartUpload, one object-io transaction each under a
+    /// fresh storage-minted `CommitId` (the marker's reconcile identity; no reconcile in the pilot).
+    fn upload(
+        &mut self,
+        a: &Admitted,
+        t: &px::UploadTarget,
+        generation: InternalGenerationId,
+        upload_id: UploadId,
+        op: UploadOp,
+    ) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = UploadRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            upload_id,
+            generation,
+            commit_id,
+            now_ns: unix_ns(),
+            placement_generation: a.placement,
+        };
+        let md = self.host.meta.authority();
+        let done = match op {
+            UploadOp::Create => self.host.rt.block_on(create_upload(md, &req)),
+            UploadOp::Abort => self.host.rt.block_on(abort_upload(md, &req)),
+        };
+        upload_answer(op, upload_id, done)
+    }
+}
+
+/// The answer to a multipart Create or Abort: `Completed { Meta { upload_id } }` with no audit required, or the
+/// refusal mapped as the DELETE maps its own (`ERR_UNSUPPORTED` is 8; everything else by its kind, so the concealed
+/// `ERR_CONCEALED_NOT_FOUND` is FAILED 23 carrying its code).
+fn upload_answer(
+    op: UploadOp,
+    upload_id: UploadId,
+    done: Result<(), NvStxError>,
+) -> proto::ResponseEnvelope {
+    match done {
+        Ok(()) => {
+            tracing::info!(op = ?op, "exec: multipart upload op committed (pilot)");
+            ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                outcome: Some(px::Outcome {
+                    kind: Some(px::outcome::Kind::Meta(px::MetaDone {
+                        upload_id: upload_id.as_bytes().to_vec(),
+                    })),
+                }),
+                audit: Some(px::AuditEvidence {
+                    required: false,
+                    persisted: Vec::new(),
+                }),
+            }))
+        }
+        Err(e) => {
+            let status = if e.code() == err::ERR_UNSUPPORTED {
+                RpcStatus::MethodUnsupported
+            } else {
+                engine_status(&e)
+            };
+            tracing::info!(op = ?op, status = status.name(), code = %e.code(), "exec: multipart upload op refused");
+            failure(status, &e)
+        }
+    }
+}
+
+/// `initiated_ns`: informational only (SEAM-06 INV-LK-31), from the bed's system clock (this module exists only in a
+/// bed build).
+fn unix_ns() -> u64 {
+    let (unix_ms, _) = crate::acceptor::bed_system_clock();
+    unix_ms.saturating_mul(1_000_000)
+}
+
 fn event(e: px::stream_event::Event) -> px::StreamEvent {
     px::StreamEvent { event: Some(e) }
 }
@@ -624,15 +710,10 @@ impl ExecConn for SessionExec {
             Some(px::target_identity::Kind::Read(t)) => &t.bucket,
             Some(px::target_identity::Kind::Put(t)) => &t.bucket,
             Some(px::target_identity::Kind::Delete(t)) => &t.bucket,
-            // PILOT: the multipart arms (#754's Part, Complete and Upload) are nv-stx6's S1/S2; until they land these
-            // targets are unsupported here
-            Some(
-                px::target_identity::Kind::Part(_)
-                | px::target_identity::Kind::Complete(_)
-                | px::target_identity::Kind::Upload(_),
-            ) => {
-                return code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED);
-            }
+            Some(px::target_identity::Kind::Part(t)) => &t.bucket,
+            Some(px::target_identity::Kind::Upload(t)) => &t.bucket,
+            // admit refuses a Complete (S2's) before any live read
+            Some(px::target_identity::Kind::Complete(t)) => &t.bucket,
             None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
         };
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
@@ -669,6 +750,18 @@ impl ExecConn for SessionExec {
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
                 self.delete(&admitted, t, generation)
             }
+            // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
+            (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
+                self.put(admitted, scope, io)
+            }
+            (
+                Some(px::target_identity::Kind::Upload(t)),
+                AdmittedTarget::Upload {
+                    generation,
+                    upload_id,
+                    op,
+                },
+            ) => self.upload(&admitted, t, generation, upload_id, op),
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
     }
@@ -752,5 +845,30 @@ mod tests {
         let c = read_done(4096, true);
         assert!(c.audit.is_some());
         nv_stx_rpc::exec::validate_completed(&c, TargetKind::Read, &[]).unwrap();
+    }
+
+    /// PILOT multipart: a committed Create or Abort answers `Meta { upload_id }`, which the lb's `validate_completed`
+    /// accepts for an Upload target; a refusal is mapped as the DELETE's (8 for unsupported, else by kind: the concealed
+    /// miss is FAILED 23 carrying `ERR_CONCEALED_NOT_FOUND`).
+    #[test]
+    fn an_upload_answer_passes_the_lbs_check_and_maps_refusals() {
+        let id = UploadId::from_bytes([0x55; 16]).unwrap();
+        for op in [UploadOp::Create, UploadOp::Abort] {
+            let r = upload_answer(op, id, Ok(()));
+            assert_eq!(r.status, RpcStatus::Ok.to_wire());
+            let Some(proto::response_envelope::Body::Completed(c)) = r.body.as_ref() else {
+                panic!("no Completed");
+            };
+            nv_stx_rpc::exec::validate_completed(c, TargetKind::Upload, &[]).unwrap();
+            assert!(nv_stx_rpc::exec::validate_completed(c, TargetKind::Put, &[]).is_err());
+        }
+        let refused = |c| upload_answer(UploadOp::Abort, id, Err(NvStxError::builder(c).build()));
+        let r = refused(err::ERR_CONCEALED_NOT_FOUND);
+        assert_eq!(r.status, RpcStatus::Failed.to_wire());
+        assert!(r.body.is_none());
+        assert_eq!(
+            refused(err::ERR_UNSUPPORTED).status,
+            RpcStatus::MethodUnsupported.to_wire()
+        );
     }
 }

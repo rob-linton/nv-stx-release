@@ -489,3 +489,37 @@ fn worker_get() {
     assert!(g.poll(60_001));
     assert_eq!(g.state(), GetState::Cancelled);
 }
+
+fn part_staged(commit: &[u8]) -> PartStaged {
+    PartStaged {
+        upload_id: vec![0x55; 16],
+        part_number: 3,
+        part_generation: 1,
+        etag: b"\"e\"".to_vec(),
+        commit_id: commit.to_vec(),
+    }
+}
+
+/// Pilot multipart: a part's terminal `PartStaged` exists only from `ReadyToPublish` (the permit gate, INV-RPC-06),
+/// only under the stream's commit, and passes the lb's `validate_completed` for a part.
+#[test]
+fn part_staged_only_through_the_permit_gate_and_under_the_streams_commit() {
+    // DENY: before the verdict is durable
+    let mut w = body_received();
+    w.manifest_staged().expect("staged");
+    let _ = matched(&mut w);
+    assert!(w.part_staged(part_staged(&COMMIT), audit()).is_err());
+    w.verdict_persisted().expect("durable");
+    // DENY: another commit's part
+    assert!(w.part_staged(part_staged(&[0xC1; 16]), audit()).is_err());
+    // DENY: a part generation of 0 is not a Completed the lb accepts
+    let mut zero = part_staged(&COMMIT);
+    zero.part_generation = 0;
+    assert!(w.part_staged(zero, audit()).is_err());
+    assert!(w.ready_to_publish());
+    // ALLOW
+    let c = w.part_staged(part_staged(&COMMIT), audit()).expect("part");
+    exec::validate_completed(&c, exec::TargetKind::Part, &COMMIT).expect("lb accepts it");
+    assert_eq!(w.state(), PutState::Committed);
+    assert!(w.part_staged(part_staged(&COMMIT), audit()).is_err());
+}
