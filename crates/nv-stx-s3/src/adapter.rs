@@ -124,6 +124,27 @@ pub trait S3ProtocolAdapter: ProtocolAdapter {
     fn render_success(&self, outcome: SuccessOutcome<'_>, request_id: &RequestId) -> S3Response;
 }
 
+/// A satisfied byte range as `Content-Range` carries it (RFC 9110 §14.4): `first..=last` of an object of `total`
+/// bytes, so `first <= last < total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentRange {
+    /// The first byte served.
+    pub first: u64,
+    /// The last byte served (inclusive).
+    pub last: u64,
+    /// The object's length.
+    pub total: u64,
+}
+
+impl ContentRange {
+    /// The number of bytes the range holds, or `None` when it is not `first <= last < total`.
+    pub fn byte_count(&self) -> Option<u64> {
+        (self.first <= self.last && self.last < self.total)
+            .then(|| self.last.checked_sub(self.first)?.checked_add(1))
+            .flatten()
+    }
+}
+
 /// What a served operation answers on the wire (§3.9 `OperationOutcome`, the parts a client sees), one arm per
 /// operation. Exhaustive on purpose: an added arm must be rendered by every adapter in the same change, never by a
 /// fallback.
@@ -137,7 +158,8 @@ pub enum SuccessOutcome<'a> {
         /// The public version ID; `None` for an unversioned bucket.
         version_id: Option<&'a [u8]>,
     },
-    /// `GetObject`: `200` with the version's headers and its bytes.
+    /// `GetObject`: `200` with the version's headers and its bytes, or `206 Partial Content` with `Content-Range` for
+    /// a satisfiable range (§3.11).
     GetObject {
         /// The stored ETag bytes, rendered verbatim.
         etag: &'a [u8],
@@ -147,8 +169,23 @@ pub enum SuccessOutcome<'a> {
         last_modified_ms: u64,
         /// The public version ID; `None` for an unversioned bucket.
         version_id: Option<&'a [u8]>,
-        /// The object's bytes.
+        /// The range served: `None` for the whole object (`200`), `Some` for `206`; the body is then exactly it.
+        range: Option<ContentRange>,
+        /// The object's bytes, or the range's.
         body: Vec<u8>,
+    },
+    /// `HeadObject`: `200` with the version's headers and no body; `Content-Length` is the object's length.
+    HeadObject {
+        /// The stored ETag bytes, rendered verbatim.
+        etag: &'a [u8],
+        /// The stored `Content-Type`; empty: none rendered.
+        content_type: &'a [u8],
+        /// The version's last-modified time, Unix milliseconds.
+        last_modified_ms: u64,
+        /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+        /// The object's logical length in bytes.
+        content_length: u64,
     },
     /// `ListObjectsV2`: `200` with the page's `ListBucketResult` document (§3.13). The adapter built and checked it
     /// before this call (CP-021's `list::list_document`, the step that can refuse a page), so this arm only frames it.

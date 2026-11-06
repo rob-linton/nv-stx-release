@@ -360,6 +360,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     content_type: &plan.content_type,
                     last_modified_ms: plan.last_modified_ms.get(),
                     version_id: version.as_deref().map(str::as_bytes),
+                    // the whole object; a ranged GET is the relay's next step (HEAD/Range, lane nv-stx7)
+                    range: None,
                     body: bytes,
                 },
                 &r.header.request_id,

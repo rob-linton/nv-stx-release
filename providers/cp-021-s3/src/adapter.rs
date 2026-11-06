@@ -1002,21 +1002,66 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 content_type,
                 last_modified_ms,
                 version_id,
+                range,
                 body,
             } => {
-                push("ETag", etag);
-                if !content_type.is_empty() {
-                    push("Content-Type", content_type);
+                let status = match range {
+                    None => 200,
+                    // SEAM-07 INV-S3-19: a Content-Range that does not describe the body is never sent; a range the
+                    // relay got wrong is a 500 before any byte, never a lying 206
+                    Some(r) if r.byte_count() == u64::try_from(body.len()).ok() => {
+                        headers.push((
+                            "Content-Range",
+                            format!("bytes {}-{}/{}", r.first, r.last, r.total),
+                        ));
+                        206
+                    }
+                    Some(_) => {
+                        let target = ErrorTarget {
+                            head_only: false,
+                            op: Some(S3OperationId::GetObject),
+                            version_selected: false,
+                        };
+                        return self.render_error(
+                            &S3Error::code(err::ERR_INTERNAL),
+                            target,
+                            request_id,
+                        );
+                    }
+                };
+                version_headers(
+                    &mut headers,
+                    etag,
+                    content_type,
+                    last_modified_ms,
+                    version_id,
+                );
+                S3Response {
+                    status,
+                    headers,
+                    body,
                 }
-                if let Some(v) = version_id.filter(|v| !v.is_empty()) {
-                    push("x-amz-version-id", v);
-                }
-                headers.push(("Last-Modified", http_date(last_modified_ms)));
-                headers.push(("Accept-Ranges", "bytes".to_owned()));
+            }
+            // HEAD: the lb frames no Content-Length for a head-only answer, so the object's length is rendered here
+            SuccessOutcome::HeadObject {
+                etag,
+                content_type,
+                last_modified_ms,
+                version_id,
+                content_length,
+            } => {
+                headers.push(("Content-Length", content_length.to_string()));
+                version_headers(
+                    &mut headers,
+                    etag,
+                    content_type,
+                    last_modified_ms,
+                    version_id,
+                );
                 S3Response {
                     status: 200,
                     headers,
-                    body,
+                    body: Vec::new(),
                 }
             }
             SuccessOutcome::ListObjectsV2 { document } => {
@@ -1039,6 +1084,32 @@ impl S3ProtocolAdapter for Cp021Adapter {
             }
         }
     }
+}
+
+/// A version's headers, shared by GET (200 and 206) and HEAD: ETag, Content-Type when stored, the version ID when the
+/// bucket is versioned, Last-Modified and `Accept-Ranges: bytes`. A stored value that is not a safe header value is not
+/// rendered (SEAM-07 INV-S3-39).
+fn version_headers(
+    headers: &mut Vec<(&'static str, String)>,
+    etag: &[u8],
+    content_type: &[u8],
+    last_modified_ms: u64,
+    version_id: Option<&[u8]>,
+) {
+    let mut push = |name: &'static str, v: &[u8]| {
+        if let Some(s) = header_value(v) {
+            headers.push((name, s));
+        }
+    };
+    push("ETag", etag);
+    if !content_type.is_empty() {
+        push("Content-Type", content_type);
+    }
+    if let Some(v) = version_id.filter(|v| !v.is_empty()) {
+        push("x-amz-version-id", v);
+    }
+    headers.push(("Last-Modified", http_date(last_modified_ms)));
+    headers.push(("Accept-Ranges", "bytes".to_owned()));
 }
 
 /// A stored value as a header value: visible ASCII and spaces only, else `None` (never a CR, LF or control byte).
