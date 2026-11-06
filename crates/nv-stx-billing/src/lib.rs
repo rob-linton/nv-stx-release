@@ -2,7 +2,8 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-25-billing-metering.md`.
 //! Bodies arrive with the work packages that own this crate. WP-M0-18 task 7 (the §3.27 identity freeze) adds the
-//! money identity ([`money`], `currencies.v1.toml`) and the rating identity ([`rating_id`]).
+//! money identity ([`money`], `currencies.v1.toml`), the rating identity ([`rating_id`]), and the meter identity
+//! ([`meter`], [`quantity`], `meters.v1.toml`).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -17,10 +18,14 @@
     clippy::cast_precision_loss
 )]
 
+pub mod meter;
 pub mod money;
+pub mod quantity;
 pub mod rating_id;
 
+pub use meter::{MeterId, MeterOrdinal};
 pub use money::{BilError, Currency, Money, RoundingMode, UnitPrice};
+pub use quantity::{BaseUnit, Quantity};
 pub use rating_id::{DigestAlgorithm, RatingEngineVersion};
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-25-billing-metering.md`).

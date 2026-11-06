@@ -1,0 +1,179 @@
+# x-nv-stx-seam: SEAM-25
+# x-nv-stx-seam-version: 1.0
+#
+# SEAM-25 §3.6 base meter catalogue v1 (§3.27 "Meter identity" and "Base units and pricing-unit constants").
+# Ordinals and IDs are append-only: a retired meter keeps both forever, and a parameter change is a new meter
+# version (§5). 0x0040-0x00FF are reserved (storage.metadata_bytes, transfer.backup_egress, kms.operations,
+# package-declared units; OD-BIL-09) and are `Unsupported` until a producer exists.
+#
+# Pricing-unit constants: GiB = 2^30 bytes; month = 730 h = 2,628,000,000 ms (OD-BIL-04), so a GiB-month is
+# 2^30 × 2,628,000,000 byte-ms. `base_units_per_pricing_unit` is a decimal string (it exceeds 2^53).
+# Mirrored by nv_stx_billing::meter::CATALOGUE_V1 and checked by crates/nv-stx-billing/tests/ct_bil_meter_catalogue.rs.
+
+[[meter]]
+ordinal = 0x0001
+id = "storage.logical_retained"
+version = 1
+base_unit = "ByteMillisecond"
+aggregation = "TimeIntegralOfLevel"
+sources = ["KernelLifecycle"]
+charge_to = "BucketOwner"
+pricing_unit = "GiB-month"
+base_units_per_pricing_unit = "2821793513472000000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0002
+id = "storage.staged"
+version = 1
+base_unit = "ByteMillisecond"
+aggregation = "TimeIntegralOfLevel"
+sources = ["KernelLifecycle"]
+charge_to = "BucketOwner"
+pricing_unit = "GiB-month"
+base_units_per_pricing_unit = "2821793513472000000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0003
+id = "storage.versions"
+version = 1
+base_unit = "VersionMillisecond"
+aggregation = "TimeIntegralOfLevel"
+sources = ["KernelLifecycle"]
+charge_to = "BucketOwner"
+pricing_unit = "1000-version-months"
+base_units_per_pricing_unit = "2628000000000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0010
+id = "requests.read"
+version = 1
+base_unit = "Request"
+aggregation = "SumOfDeltas"
+sources = ["LbCounter"]
+charge_to = "AuthenticatedActor"
+pricing_unit = "1000-requests"
+base_units_per_pricing_unit = "1000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0011
+id = "requests.write"
+version = 1
+base_unit = "Request"
+aggregation = "SumOfDeltas"
+sources = ["LbCounter"]
+charge_to = "AuthenticatedActor"
+pricing_unit = "1000-requests"
+base_units_per_pricing_unit = "1000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0012
+id = "requests.list"
+version = 1
+base_unit = "Request"
+aggregation = "SumOfDeltas"
+sources = ["LbCounter"]
+charge_to = "AuthenticatedActor"
+pricing_unit = "1000-requests"
+base_units_per_pricing_unit = "1000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0013
+id = "requests.delete"
+version = 1
+base_unit = "Request"
+aggregation = "SumOfDeltas"
+sources = ["LbCounter"]
+charge_to = "AuthenticatedActor"
+pricing_unit = "1000-requests"
+base_units_per_pricing_unit = "1000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0014
+id = "requests.other"
+version = 1
+base_unit = "Request"
+aggregation = "SumOfDeltas"
+sources = ["LbCounter"]
+charge_to = "AuthenticatedActor"
+pricing_unit = "1000-requests"
+base_units_per_pricing_unit = "1000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0020
+id = "transfer.client_egress"
+version = 1
+base_unit = "Byte"
+aggregation = "SumOfDeltas"
+sources = ["LbCounter", "StorageCounter"]
+charge_to = "AuthenticatedActor"
+pricing_unit = "GiB"
+base_units_per_pricing_unit = "1073741824"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0021
+id = "transfer.client_ingress"
+version = 1
+base_unit = "Byte"
+aggregation = "SumOfDeltas"
+sources = ["LbCounter", "StorageCounter"]
+charge_to = "AuthenticatedActor"
+pricing_unit = "GiB"
+base_units_per_pricing_unit = "1073741824"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0030
+id = "plugin.invocations"
+version = 1
+base_unit = "Invocation"
+aggregation = "SumOfDeltas"
+sources = ["BrokerCounter"]
+charge_to = "BindingPrincipal"
+pricing_unit = "1000-invocations"
+base_units_per_pricing_unit = "1000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0031
+id = "plugin.cpu_ms"
+version = 1
+base_unit = "CpuMillisecond"
+aggregation = "SumOfDeltas"
+sources = ["BrokerCounter"]
+charge_to = "BindingPrincipal"
+pricing_unit = "CPU-hour"
+base_units_per_pricing_unit = "3600000"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0032
+id = "plugin.output_bytes"
+version = 1
+base_unit = "Byte"
+aggregation = "SumOfDeltas"
+sources = ["BrokerCounter"]
+charge_to = "BindingPrincipal"
+pricing_unit = "GiB"
+base_units_per_pricing_unit = "1073741824"
+correction = "LinkedAdjustmentNextPeriod"
+
+[[meter]]
+ordinal = 0x0033
+id = "plugin.egress_bytes"
+version = 1
+base_unit = "Byte"
+aggregation = "SumOfDeltas"
+sources = ["BrokerCounter"]
+charge_to = "BindingPrincipal"
+pricing_unit = "GiB"
+base_units_per_pricing_unit = "1073741824"
+correction = "LinkedAdjustmentNextPeriod"

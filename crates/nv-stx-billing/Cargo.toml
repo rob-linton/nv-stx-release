@@ -18,3 +18,8 @@ unsafe-policy  = "forbid"
 unsafe-modules = []
 targets        = ["portable"]
 owner          = "admin-billing"
+
+# Test-only: tests/ct_bil_meter_catalogue.rs reads schemas/records/bil/meters.v1.toml (tool-class crate, dev only,
+# as in nv-stx-metadata's registry test).
+[dev-dependencies]
+toml = { workspace = true }
