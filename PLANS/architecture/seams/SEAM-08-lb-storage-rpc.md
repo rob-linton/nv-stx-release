@@ -428,7 +428,8 @@ Rules:
 1. [ARCH] No application work before the authenticated handshake completes; TLS 0-RTT is disabled on these
    control endpoints (MVP §12 L868; MKT §9 L432; CHECK L86).
 2. [PROPOSED] `hello_timeout_ms` default 5 000. A session that does not reach `Ready` is closed.
-3. [PROPOSED] Liveness: `PING` after 5 000 ms idle; three missed `PONG`s close the session. Stream outcomes on
+3. [PROPOSED] Liveness: `PING` after 5 000 ms idle; three missed `PONG`s close the session, and any frame from the
+   peer restarts the miss count (§3.6 rule 10). Stream outcomes on
    close follow §6.
 4. [ARCH] A peer whose admission, identity or role authorization expires is drained and fenced, including
    outstanding RDMA (MVP §3 L278). [PROPOSED] On an admission refresh failure the acceptor sends `GOAWAY` and
@@ -506,7 +507,11 @@ Rules:
      overflow `u32` is `PROTOCOL_VIOLATION`. A grant for a stream that has just ended is ignored.
 10. [PROPOSED] (0.3) **Liveness.** After `ping_interval_ms` with no frame received, a side sends one `PING` with a nonce
     of its choosing (liveness only, never a security value). While that PING is unanswered no other is sent, and each
-    further `ping_interval_ms` without its `PONG` counts one miss. `ping_miss_limit` misses close the session with
+    further `ping_interval_ms` without its `PONG` and without any frame received from the peer counts one miss: the
+    count runs from the later of the PING and the last frame received, so a peer that is still sending (draining a
+    slow stream, say) is alive even while its PONG waits behind its queued frames, and a silent peer is still closed
+    `ping_miss_limit` intervals after the later of the PING and its last frame (clarified in place, 7 November 2026,
+    to match #879). `ping_miss_limit` misses close the session with
     `DEADLINE_EXCEEDED`. A `PONG` must echo the outstanding nonce, so a late one still matches; an unsolicited or
     wrong one is `PROTOCOL_VIOLATION`. Every `PING` received is answered with a `PONG` carrying the same nonce.
 11. [PROPOSED] (0.3) **GOAWAY.**
