@@ -10,6 +10,9 @@
 //! * Both signatures go through [`ServiceKeyStore::sign`]: no private key leaves the store (INV-ID-14).
 //! * The issue time is the caller's trusted time ([`IssueTime`]); nothing here reads a clock.
 //!
+//! WP-D0-10 slice 1 adds the console's interim self-signed `console.api` leaf ([`issue_console_tls_cert`], §3.13.1
+//! `console-tls-v1`), signed through the same store adapter.
+//!
 //! Since SEAM-13 0.23 it also holds the service-chain check of §3.15 check 1 for the bed's Unix-domain sessions
 //! (§3.15a "Symmetric bed checks"): [`verify_chain_to_bundle`] verifies a peer's HELLO `service_cert_chain` to the
 //! anchors of a trust-bundle PEM ([`trust_anchors`]) through `rustls-webpki`, with no first-party ASN.1 parsing.
@@ -34,7 +37,7 @@ pub use webpki::KeyUsage;
 
 use crate::evidence::IdCode;
 use crate::keystore::{KeyStoreError, ServiceKeyStore};
-use nv_stx_types::id::NodeId;
+use nv_stx_types::id::{ConsoleId, NodeId};
 
 /// The bed's scratch PKI (test tooling; feature `bed-test-pki`, enabled only from `[dev-dependencies]`).
 #[cfg(feature = "bed-test-pki")]
@@ -398,6 +401,81 @@ pub fn issue_mgmt_chain<S: ServiceKeyStore + ?Sized>(
     Ok(MgmtChain {
         chain: vec![leaf.into(), mk_cert.into()],
         mtk_name: mtk_name.to_owned(),
+        not_after,
+    })
+}
+
+/// The `console.api` server certificate of a single-replica console (SEAM-13 §3.13.1 `console-tls-v1`; WP-D0-10
+/// slice 1). Interim: the profile's server certificate is the logical console identity from an enterprise or public CA
+/// (ADMIN §1.3 L68); until that issuance exists, a console without one presents this self-signed leaf, which a client
+/// trusts only as an explicitly pinned anchor (never through an OS store).
+#[derive(Clone)]
+pub struct ConsoleTlsCert {
+    /// The self-signed leaf, the whole chain the server presents.
+    pub cert: CertificateDer<'static>,
+    /// Its `notAfter`, Unix seconds.
+    pub not_after: u64,
+}
+
+impl fmt::Debug for ConsoleTlsCert {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsoleTlsCert")
+            .field("not_after", &self.not_after)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Issues the interim [`ConsoleTlsCert`] for `console_id` over the existing store key `key_name` (the console creates
+/// it once with [`ServiceKeyStore::generate`]): `CN=console.<cs_…>`, not a CA, digitalSignature, serverAuth only,
+/// `sans` as subject alternative names, validity issue − 300 s to issue + 30 days (the `mgmt` leaf's lifetime) on the
+/// caller's clock. The signature is the store's (INV-ID-14).
+///
+/// # Errors
+/// [`CertError`]; nothing is returned on any failure.
+pub fn issue_console_tls_cert<S: ServiceKeyStore + ?Sized>(
+    store: &S,
+    key_name: &str,
+    console_id: &ConsoleId,
+    sans: &[MgmtSan],
+    now: IssueTime,
+) -> Result<ConsoleTlsCert, CertError> {
+    let key = KeyStoreSigner::new(store, key_name)?;
+    let not_before = now.0.checked_sub(SKEW_S).ok_or(CertError::TimeOutOfRange)?;
+    let not_after = now
+        .0
+        .checked_add(MGMT_LEAF_LIFETIME_S)
+        .ok_or(CertError::TimeOutOfRange)?;
+    let mut p = CertificateParams::default();
+    set_validity(&mut p, not_before, not_after)?;
+    p.serial_number = Some(serial()?);
+    let mut dn = DistinguishedName::new();
+    dn.push(
+        DnType::CommonName,
+        format!("console.{}", console_id.to_text()),
+    );
+    p.distinguished_name = dn;
+    p.is_ca = IsCa::ExplicitNoCa;
+    p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    p.key_identifier_method = KeyIdMethod::Sha256;
+    let mut out = Vec::with_capacity(sans.len());
+    for s in sans {
+        out.push(match s {
+            MgmtSan::Dns(d) => SanType::DnsName(
+                d.clone()
+                    .try_into()
+                    .map_err(|e: rcgen::Error| CertError::Encode(e.to_string()))?,
+            ),
+            MgmtSan::Ip(a) => SanType::IpAddress(*a),
+        });
+    }
+    p.subject_alt_names = out;
+    // SEAM-13 INV-ID-14: the store signs; its private key never leaves it.
+    let cert = p
+        .self_signed(&key)
+        .map_err(|e| CertError::Encode(e.to_string()))?;
+    Ok(ConsoleTlsCert {
+        cert: cert.into(),
         not_after,
     })
 }

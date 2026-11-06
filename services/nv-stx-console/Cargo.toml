@@ -1,6 +1,6 @@
 [package]
 name = "nv-stx-console"
-description = "nv-stx-console service binary (skeleton); first-party edges per SEAM-01 §3.6"
+description = "nv-stx-console service binary: WP-D0-10 slice 1, the PDK console's local administrator, console.api login and /v1/me"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,8 +20,25 @@ nv-stx-identity = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-telemetry = { workspace = true }
 nv-stx-config = { workspace = true }
+# `mint-ids` (layers.toml [mint] grant, [mint.kinds] row): ConsoleId 0x00C0 at init, the console realm RealmId 0x00D0,
+# the first administrator's PrincipalId 0x000F, the CredentialId 0x0018 of its password credential and of each
+# session, and the RequestId 0x0016 of each console.api request (WP-D0-10 slice 1)
 nv-stx-types = { workspace = true, features = ["mint-ids"] }
-nv-stx-errors = { workspace = true }
+# `serde` for the SEAM-20 §3.21 problem document console.api renders
+nv-stx-errors = { workspace = true, features = ["serde"] }
+# WP-D0-10 slice 1: the ConsoleStore's NVJ1 frame codec (SEAM-23 §3.24, OD-CON-01 (a); layers.toml [artifacts])
+nv-stx-journal = { workspace = true }
+# WP-D0-10 slice 1, the console.api listener (SEAM-12 0x0050, `tls.console`): tokio `net`, `io-util`, `time` and `sync`
+# (the TCP listener, the bounded head read, the deadlines, the connection semaphore; the runtime is nv-stx-runtime's),
+# tokio-rustls (TLS over nv-stx-net's `server_config(tls.console, ..)`, aws-lc-rs provider), rustls (the
+# `CertifiedKey` type), aws-lc-rs `SystemRandom` (the IDs and the process boot id) and serde_json (the wire records).
+# All [library] and already in the graph through nv-stx-agent and nv-stx-identity
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+aws-lc-rs = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

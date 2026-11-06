@@ -1,6 +1,6 @@
 [package]
 name = "nv-stx-journal"
-description = "the NVJ1 framing codec, recovery scan and the core updater's step journal (SEAM-19 §3.18.3, §3.20); linked only by nv-stx-agent and nv-stx-helper (SEAM-01 INV-WS-61)"
+description = "the NVJ1 framing codec, recovery scan and the core updater's step journal (SEAM-19 §3.18.3, §3.20); linked only by nv-stx-agent, nv-stx-helper and nv-stx-console (SEAM-01 INV-WS-61; the console since WP-D0-10)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

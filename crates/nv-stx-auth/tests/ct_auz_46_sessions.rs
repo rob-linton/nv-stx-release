@@ -1,8 +1,10 @@
 //! CT-AUZ-46 unit part (SEAM-14 §3.7; WP-D0-05 S3c): node-scope sessions and their opaque tokens are bound to one
 //! audience, one host boot and the principal's current standing. Every refusal is paired with the use it must not
 //! break, on the same fixture. Covered here: node token at another node, at a cluster and at a console audience; a
-//! recovery token at a `NodeMgmt` endpoint and a `NodeMgmt` token at a recovery endpoint. Cluster-to-console and
-//! console-to-card arrive with the cluster and console session slices (listed as not covered in the evidence).
+//! recovery token at a `NodeMgmt` endpoint and a `NodeMgmt` token at a recovery endpoint. Since WP-D0-10 slice 1, the
+//! console half (SEAM-23 CT-CON-36 unit part): a console's `Sessions` issues and verifies only its own `ConsoleMgmt`
+//! sessions, a node token is refused at the console and a console token at the node, even over one shared store.
+//! Cluster-to-console arrives with the cluster session slice (listed as not covered in the evidence).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,11 +22,12 @@ use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
     Assurance, EvictReason, MAX_NODE_SESSIONS, MAX_SESSIONS_PER_PRINCIPAL, MemSessionStore,
     NodeLifetimes, PrincipalStanding, RECOVERY_MS, Restriction, RevokeReason, SessionEvent,
-    SessionRecord, SessionState, SessionStore, Sessions,
+    SessionOwner, SessionRecord, SessionState, SessionStore, Sessions,
 };
 use nv_stx_auth::token::TokenHash;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ClusterId, ConsoleId, CredentialId, NodeId, PrincipalId, RealmId};
+use nv_stx_types::principal::AuthorityScope;
 
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
@@ -1402,4 +1405,174 @@ fn ct_auz_46_a_host_maintenance_restriction_is_carried_and_never_dropped() {
         .err(),
         Some(AuthError::InvalidInput)
     );
+}
+
+fn console(n: u32) -> ConsoleId {
+    ConsoleId::from_bytes(id16(50_000 + n)).unwrap()
+}
+
+fn console_sessions(store: &Shared, c: ConsoleId) -> Sessions<Shared> {
+    Sessions::for_console(store.clone(), c, BOOT, NodeLifetimes::DEFAULT)
+}
+
+/// CT-AUZ-46 / SEAM-23 CT-CON-36 (unit part, WP-D0-10 slice 1). ALLOW: a console's `Sessions` issues a
+/// `ConsoleMgmt(<itself>)` session at console authority, which verifies and refreshes at its own endpoint. DENY: it
+/// refuses to issue any node, recovery, cluster or other console audience, and a restricted console session, storing
+/// nothing; its token is refused at a node, another console and a cluster endpoint.
+#[test]
+fn ct_auz_46_a_console_issues_and_verifies_only_its_own_console_sessions() {
+    let st = Shared::default();
+    let s = console_sessions(&st, console(1));
+    assert_eq!(s.owner(), SessionOwner::Console(console(1)));
+    let d = Directory::with(&[1]);
+    let cur = |p| d.read(p);
+    let own = Audience::ConsoleMgmt(console(1));
+    // DENY at issue: every audience but its own, and a restriction (HostMaintenance is NodeMgmt's only)
+    for a in [
+        Audience::NodeMgmt(node(1)),
+        Audience::Recovery(node(1)),
+        Audience::ClusterMgmt(ClusterId::from_bytes(id16(9)).unwrap()),
+        Audience::ConsoleMgmt(console(2)),
+    ] {
+        assert_eq!(
+            s.issue(sid(1), principal(1), realm(), a, aal1(), standing(1, 1), 0)
+                .err(),
+            Some(AuthError::InvalidInput),
+            "{a}"
+        );
+    }
+    assert_eq!(
+        s.issue_restricted(
+            sid(1),
+            principal(1),
+            realm(),
+            own,
+            aal1(),
+            standing(1, 1),
+            0,
+            Restriction::HostMaintenance,
+        )
+        .err(),
+        Some(AuthError::InvalidInput)
+    );
+    assert_eq!(s.count().unwrap(), 0, "nothing was stored");
+    // ALLOW: its own ConsoleMgmt session, recorded at console authority
+    let iss = s
+        .issue(
+            sid(1),
+            principal(1),
+            realm(),
+            own,
+            aal1(),
+            standing(1, 1),
+            0,
+        )
+        .unwrap();
+    let rec = st.record(sid(1));
+    assert_eq!(rec.authority, AuthorityScope::Console(console(1)));
+    assert_eq!(rec.audience, own);
+    let v = s.verify_access(iss.access.text(), &own, &cur, MIN).unwrap();
+    assert_eq!(
+        (v.session_id, v.principal_id, v.audience),
+        (sid(1), principal(1), own)
+    );
+    let r = s
+        .refresh(iss.refresh.as_ref().unwrap().text(), &own, &cur, 2 * MIN)
+        .unwrap();
+    assert!(
+        s.verify_access(r.access.text(), &own, &cur, 3 * MIN)
+            .is_ok()
+    );
+    // DENY at use: the console token at a node, a recovery, another console and a cluster endpoint
+    for other in [
+        Audience::NodeMgmt(node(1)),
+        Audience::Recovery(node(1)),
+        Audience::ConsoleMgmt(console(2)),
+        Audience::ClusterMgmt(ClusterId::from_bytes(id16(9)).unwrap()),
+    ] {
+        assert_eq!(
+            s.verify_access(r.access.text(), &other, &cur, 3 * MIN),
+            Err(AuthError::TokenInvalid),
+            "{other}"
+        );
+    }
+}
+
+/// CT-AUZ-46 / SEAM-23 CT-CON-36 (unit part): node and console tokens are refused by each other's `Sessions`, also when
+/// both write one shared store (so the refusal is the owner's, not a missing record). DENY: a node token at the console
+/// (as `ConsoleMgmt` and as the node's own `NodeMgmt`, which the console does not serve) and a console token at the node
+/// (as `NodeMgmt` and as the console's `ConsoleMgmt`). PRESERVE: each verifies at its own owner and audience.
+#[test]
+fn ct_auz_46_node_and_console_tokens_are_refused_by_each_others_sessions() {
+    let st = Shared::default();
+    let n = boot(&st, BOOT);
+    let c = console_sessions(&st, console(1));
+    let d = Directory::with(&[1, 2]);
+    let cur = |p| d.read(p);
+    let con = Audience::ConsoleMgmt(console(1));
+    let node_tok = n
+        .issue(
+            sid(1),
+            principal(1),
+            realm(),
+            me(),
+            aal1(),
+            standing(1, 1),
+            0,
+        )
+        .unwrap();
+    let con_tok = c
+        .issue(
+            sid(2),
+            principal(2),
+            realm(),
+            con,
+            aal1(),
+            standing(1, 1),
+            0,
+        )
+        .unwrap();
+    // DENY: node token at the console
+    for at in [con, me()] {
+        assert_eq!(
+            c.verify_access(node_tok.access.text(), &at, &cur, MIN),
+            Err(AuthError::TokenInvalid),
+            "{at}"
+        );
+        assert_eq!(
+            c.refresh(node_tok.refresh.as_ref().unwrap().text(), &at, &cur, MIN)
+                .err()
+                .map(|e| e.error),
+            Some(AuthError::TokenInvalid),
+            "{at}"
+        );
+    }
+    // DENY: console token at the node
+    for at in [me(), con] {
+        assert_eq!(
+            n.verify_access(con_tok.access.text(), &at, &cur, MIN),
+            Err(AuthError::TokenInvalid),
+            "{at}"
+        );
+        assert_eq!(
+            n.refresh(con_tok.refresh.as_ref().unwrap().text(), &at, &cur, MIN)
+                .err()
+                .map(|e| e.error),
+            Some(AuthError::TokenInvalid),
+            "{at}"
+        );
+    }
+    // PRESERVE: each at its own owner and audience, after the refusals (nothing was revoked by them)
+    assert!(
+        n.verify_access(node_tok.access.text(), &me(), &cur, 2 * MIN)
+            .is_ok()
+    );
+    assert!(
+        c.verify_access(con_tok.access.text(), &con, &cur, 2 * MIN)
+            .is_ok()
+    );
+    assert_eq!(n.owner().authority(), AuthorityScope::Node(node(1)));
+    assert!(SessionOwner::Console(console(1)).serves(&con));
+    assert!(!SessionOwner::Console(console(1)).serves(&me()));
+    assert!(!SessionOwner::Node(node(1)).serves(&con));
 }
