@@ -50,6 +50,9 @@ use crate::session::ExecPeer;
 /// The largest object a pilot GET gathers before it responds.
 pub(crate) const GET_LIMIT: u64 = 256 * 1024 * 1024;
 
+/// SEAM-07 §3.3's body progress deadline: the longest a PUT body may go without a byte.
+const BODY_PROGRESS: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// SEAM-05 `ValidatedChecks` (SEAM-08 permit `validated`): framing complete, declared length == actual length.
 const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
 /// `STREAM_SIGNATURE`: every aws-chunked chunk signature checked.
@@ -376,9 +379,17 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut window = Vec::with_capacity(INLINE_WINDOW);
         let mut out = vec![0u8; INLINE_WINDOW];
         while left > 0 {
-            let chunk = body
-                .fill_buf()
+            // SEAM-07 INV-S3-07: a stalled body is bounded (review H1): each read waits at most the body progress
+            // deadline, and never past the request's own; the PUT's stream is then cancelled as it drops
+            let wait = r
+                .header
+                .deadline
+                .remaining(std::time::Instant::now())
+                .unwrap_or_default()
+                .min(BODY_PROGRESS);
+            let chunk = tokio::time::timeout(wait, body.fill_buf())
                 .await
+                .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
                 .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
             if chunk.is_empty() {
                 return Err(code(s3_codes::S3_INCOMPLETE_BODY));

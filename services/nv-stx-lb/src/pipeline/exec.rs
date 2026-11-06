@@ -339,7 +339,7 @@ impl ExecClient {
             // SEAM-08 INV-RPC-37: the lb-minted write generation the capability binds
             generation: generation.to_vec(),
         });
-        let stream = self.dispatch(h, parts, target, grant, false).await?;
+        let stream = Owned(self.dispatch(h, parts, target, grant, false).await?);
         let mut put = PutStream {
             stream,
             op,
@@ -368,15 +368,16 @@ impl ExecClient {
         let until = until(h.deadline);
         let mut op = Operation::read(h.scope.clone(), head, expected);
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, expected).await?;
-        let mut stream = self
-            .dispatch(
+        let mut stream = Owned(
+            self.dispatch(
                 h,
                 parts,
                 px::target_identity::Kind::Read(target),
                 grant,
                 true,
             )
-            .await?;
+            .await?,
+        );
         let cap = usize::try_from(expected).map_err(|_| {
             fail(
                 err::ERR_UNSUPPORTED,
@@ -442,9 +443,39 @@ impl ExecClient {
     }
 }
 
+/// An exec stream that is abandoned when dropped (review H2): every exit (a `?`, a refusal, a stalled client, a
+/// dropped future) closes the lb's half with a CANCEL if it is still open and drains storage's frames, so a stream never
+/// keeps a slot of the session (SEAM-08 §3.17). On a completed operation it finds the stream ended and does nothing.
+struct Owned(Stream);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        let cancel = px::Cancel {
+            reason: exec::CANCEL_CLIENT_ABORT,
+            transport_reason: None,
+            fence_seq: 0,
+            detail: String::new(),
+        };
+        self.0.abandon(Zeroizing::new(cancel.encode_to_vec()));
+    }
+}
+
+impl core::ops::Deref for Owned {
+    type Target = Stream;
+    fn deref(&self) -> &Stream {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Owned {
+    fn deref_mut(&mut self) -> &mut Stream {
+        &mut self.0
+    }
+}
+
 /// A PUT between `Accepted` and `Completed`: the lb posts the body window by window, then finishes it.
 pub(crate) struct PutStream {
-    stream: Stream,
+    stream: Owned,
     op: Operation,
     /// The window sequences the lb holds (granted, not yet posted).
     grants: VecDeque<u32>,

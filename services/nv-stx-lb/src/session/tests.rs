@@ -1043,6 +1043,77 @@ fn a_request_over_max_frame_body_is_refused_before_a_stream_opens() {
     assert_eq!(r.meta.len(), 1, "only the second request reached storage");
 }
 
+/// (pilot goal 1, review H2) A stream the lb gives up on is cancelled and frees its slot. The double answers each
+/// REQUEST with a terminal RESPONSE while the lb's half stays open, as storage does to a PUT it refuses before
+/// `Accepted`.
+/// - DENY: with `max_streams` 2, two such streams still held refuse a third open (`TooManyStreams`): an exit that sends
+///   no CANCEL leaks the slot.
+/// - PRESERVE: `abandon` sends one CANCEL with END_STREAM on each held stream (the double records both), and the next
+///   open succeeds and is answered.
+#[test]
+fn an_abandoned_stream_is_cancelled_and_frees_its_slot() {
+    let (c, storage) = case("abandon");
+    let script = Script {
+        max_streams: 2,
+        ..Script::meta(
+            &storage,
+            vec![Answer::Golden("meta-response-credential-answer")],
+        )
+    };
+    let (got, _, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let mut held = Vec::new();
+        for i in 1..=2 {
+            let mut s = client.open(lookup_envelope(i), false).await.expect("open");
+            let answered = matches!(
+                s.recv().await,
+                Ok(streams::Inbound::Response { end: true, .. })
+            );
+            assert!(answered, "harness: stream {i} answered");
+            held.push(s);
+        }
+        let leaked = client.open(lookup_envelope(3), true).await.err();
+        let ids: Vec<u64> = held.iter().map(streams::Stream::id).collect();
+        for s in &mut held {
+            s.abandon(Zeroizing::new(vec![0x08, 0x01]));
+        }
+        // the abandonment runs on its own task: the slots free once the session has sent both CANCELs
+        let mut reopened = None;
+        for _ in 0..400 {
+            match client.open(lookup_envelope(4), true).await {
+                Ok(s) => {
+                    reopened = Some(s);
+                    break;
+                }
+                Err(streams::OpenError::TooManyStreams) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("open after abandon: {e:?}"),
+            }
+        }
+        let answered = match reopened {
+            Some(mut s) => matches!(
+                s.recv().await,
+                Ok(streams::Inbound::Response { end: true, .. })
+            ),
+            None => false,
+        };
+        (leaked, answered, ids)
+    });
+    let (leaked, answered, ids) = got;
+    assert_eq!(leaked, Some(streams::OpenError::TooManyStreams), "DENY");
+    assert!(
+        answered,
+        "PRESERVE: a slot freed and the next stream answered"
+    );
+    let mut cancelled = r.cancels.clone();
+    cancelled.sort_unstable();
+    assert_eq!(
+        cancelled,
+        ids.iter().map(|id| (*id, true)).collect::<Vec<_>>(),
+        "one CANCEL with END_STREAM per abandoned stream"
+    );
+}
+
 /// (SEAM-08 0.14 revision 2, §3.28 "Frame budget") A structurally valid PUT `Dispatch` envelope: SEAM-08's golden
 /// `dispatch-guards-32-max-bytes` case (`tools/fixture-ref/nvrpc_exec.py`, an oracle the lb's code did not write),
 /// decoded and re-encoded with nv-stx-rpc's prost mirror, with `op` at its 16,384-byte SEAM-07 carriage bound (the

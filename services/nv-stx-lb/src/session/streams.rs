@@ -133,6 +133,12 @@ enum Command {
         end: bool,
         reply: oneshot::Sender<Result<(), EventError>>,
     },
+    /// (pilot, goal 1; review H2) The caller gave up on an exec stream: while the lb's half is open, a CANCEL (`body`,
+    /// an encoded `Cancel`) with END_STREAM closes it, so storage ends its half and the stream's slot is freed.
+    Abandon {
+        stream: u64,
+        body: Zeroizing<Vec<u8>>,
+    },
 }
 
 /// Why [`Stream::send_event`] sent nothing.
@@ -324,6 +330,58 @@ impl Stream {
             .map_err(|_| EventError::Lost)?;
         answer.await.map_err(|_| EventError::Lost)?
     }
+
+    /// (pilot, goal 1; review H2) Gives this stream up: the lb's half, if still open, is closed by a CANCEL (`cancel`,
+    /// an encoded `Cancel`) with END_STREAM, and the rest of storage's frames are drained, each EVENT's credit
+    /// returned, until storage ends its half. Either way the session frees the stream (SEAM-08 §3.17), so an abandoned
+    /// operation never holds a slot of the session's `rpc.max_streams_per_session`. A stream already ended is left as
+    /// it is. Never blocks: the work runs on its own task (callable from `Drop`); outside a runtime it sends the CANCEL
+    /// only, best effort.
+    pub(crate) fn abandon(&mut self, cancel: Zeroizing<Vec<u8>>) {
+        let stream = self.id;
+        let commands = self.commands.clone();
+        let owed = core::mem::take(&mut self.owed);
+        // the stream's queue moves to the drainer; this handle keeps a closed one
+        let (_closed, empty) = mpsc::channel(1);
+        let mut frames = core::mem::replace(&mut self.frames, empty);
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            let _ = commands.try_send(Command::Abandon {
+                stream,
+                body: cancel,
+            });
+            return;
+        };
+        rt.spawn(async move {
+            if commands
+                .send(Command::Abandon {
+                    stream,
+                    body: cancel,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let credit = |events| Command::Credit { stream, events };
+            if owed > 0 && commands.send(credit(owed)).await.is_err() {
+                return;
+            }
+            // SEAM-08 INV-RPC-16: the drained events' credits go back, so storage can reach its terminal frame
+            while let Some(Item::Frame(f)) = frames.recv().await {
+                match f {
+                    Inbound::Event { end: false, .. } => {
+                        if commands.send(credit(1)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Inbound::Event { end: true, .. }
+                    | Inbound::Response { end: true, .. }
+                    | Inbound::Cancel { end: true, .. } => return,
+                    Inbound::Response { .. } | Inbound::Cancel { .. } => {}
+                }
+            }
+        });
+    }
 }
 
 /// [`super::serve`].
@@ -500,7 +558,28 @@ async fn command(
             let _ = reply.send(sent);
             Ok(())
         }
+        Command::Abandon { stream, body } => cancel(conn, stream, &body).await,
     }
+}
+
+/// (review H2) The lb's CANCEL with END_STREAM on `stream`, when its half is still open; nothing otherwise (a REQUEST
+/// or EVENT already closed it, or the stream is gone). The error ends the session.
+async fn cancel(conn: &mut Conn, stream: u64, body: &[u8]) -> Result<(), SessionError> {
+    let limits = conn.session.decode_limits();
+    let Some(len) = u32::try_from(body.len())
+        .ok()
+        .filter(|l| *l <= limits.body_bound())
+    else {
+        return Ok(());
+    };
+    // SEAM-08 INV-RPC-16: the lb's half closes with the CANCEL and storage answers CANCELLED, so the stream's slot frees
+    // (§3.17)
+    if conn.session.local_end(stream).is_err() {
+        return Ok(());
+    }
+    let header = FrameHeader::new(FrameType::Cancel, END_STREAM, stream, len, limits)
+        .map_err(|_| SessionError::Local("a CANCEL header the session's limits refuse"))?;
+    conn.send_frame(&header, body).await
 }
 
 /// Sends one EVENT of the lb's. The outer error ends the session; the inner one refuses the call only.
