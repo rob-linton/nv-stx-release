@@ -10,7 +10,10 @@
 //!   another namespace succeeds (SEAM-02 INV-DM-04, names are per namespace);
 //! - delete PRESERVE: an empty bucket becomes `Deleting`, its name entry goes and the name is creatable again; a head
 //!   of another bucket does not block it;
-//! - delete DENY: one object head or one multipart upload (`MD_BUCKET_NOT_EMPTY`, nothing changed), another
+//! - delete probe (PR2c bed finding): an emptied head (what the pilot DELETE leaves) does not block, a live one does,
+//!   also behind a full page of emptied heads; past the 10,000-head bound and on an undecodable head it fails closed;
+//!   a resume point outside the bucket's range is `MD_KEY_MALFORMED`;
+//! - delete DENY: one live object head or one multipart upload (`MD_BUCKET_NOT_EMPTY`, nothing changed), another
 //!   namespace's bucket of the same ID (`ERR_CONCEALED_NOT_FOUND`, the owner's bucket untouched), a bucket already
 //!   `Deleting`;
 //! - scope DENY: an `ObjectIo` scope, a `BucketAdmin` scope of PutObject, and each operation's scope on the other
@@ -28,6 +31,7 @@ use nv_stx_metadata::authority::{
     TestScopeParts, VersionRecordView, Versioned, bucket_content_ranges,
 };
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::records::publication::{EntryKind, HeadSummary, ManifestRootRef};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
 use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{ClusterId, CredentialId, NamespaceId, TenantId, UploadId};
@@ -76,6 +80,7 @@ impl PolicySnapshot for NoSnap {
 struct Mem {
     rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
     begins: AtomicUsize,
+    pages: AtomicUsize,
 }
 
 impl Mem {
@@ -87,9 +92,59 @@ impl Mem {
         let bytes = self.rows.lock().unwrap().get(&key).cloned()?;
         Some(crate::authority::decode_record::<R>(&key, &bytes).unwrap())
     }
-    /// A raw row the probe sees (its value is never decoded by the bucket-admin paths).
+    /// A raw row the probe sees (an upload row's value is never decoded by the bucket-admin paths).
     fn insert_raw(&self, key: Vec<u8>) {
         self.rows.lock().unwrap().insert(key, vec![1]);
+    }
+    /// An ObjectHead of `name` in `bucket`, stored as CP-019 writes it: live (a current version) or emptied (no
+    /// current and no null version, what the pilot DELETE leaves behind).
+    fn insert_head(&self, scope: &MetadataScope, bucket: BucketId, name: &[u8], live: bool) {
+        let key = ObjectHeadKey {
+            bucket,
+            key: ObjectKey::from_wire_bytes(name).unwrap(),
+        }
+        .encode(scope)
+        .unwrap();
+        let head = ObjectHead {
+            current: if live { vec![0x71; 16] } else { Vec::new() },
+            current_kind: if live { EntryKind::Object as i32 } else { 0 },
+            last_version_seq: 1,
+            manifest_root: live.then(|| ManifestRootRef {
+                manifest_id: vec![0x34; 16],
+                page_count: 1,
+                root_digest: vec![0x35; 32],
+                page_format_version: 1,
+            }),
+            summary: live.then(|| HeadSummary {
+                logical_length: 5,
+                etag: vec![],
+                last_modified_ns: 1,
+                storage_class: 0,
+            }),
+            head_revision: 1,
+            last_commit_id: vec![0x72; 16],
+            ..Default::default()
+        };
+        let mut body = Vec::new();
+        head.encode_body(&mut body).unwrap();
+        let header = ValueHeader {
+            domain: <ObjectHead as Record>::DOMAIN,
+            family: <ObjectHead as Record>::FAMILY,
+            protection: ValueProtection::None,
+            schema_id: <ObjectHead as Record>::SCHEMA_ID,
+            schema_version: <ObjectHead as Record>::SCHEMA_VERSION,
+            flags: 0,
+            owner_tenant: *scope.tenant_id().unwrap().as_bytes(),
+            owner_namespace: *scope.namespace_id().unwrap().as_bytes(),
+            record_revision: 1,
+            required_caps: Vec::new(),
+            ext: Vec::new(),
+        };
+        let (kh, _) = validate_key(&key).unwrap();
+        let bytes = encode_value(&kh, &header, &body).unwrap();
+        // the stored row reads back through CP-019's own decoder
+        crate::authority::decode_record::<ObjectHead>(&key, &bytes).unwrap();
+        self.rows.lock().unwrap().insert(key, bytes);
     }
 }
 
@@ -233,14 +288,21 @@ impl GuardedTxn for MemTxn<'_> {
 impl sealed::Sealed for MemTxn<'_> {}
 
 impl BucketAdminTxn for MemTxn<'_> {
-    async fn bucket_has_content(&mut self, bucket: &BucketId) -> Result<bool, MdError> {
+    async fn content_page(
+        &mut self,
+        bucket: &BucketId,
+        which: ContentRange,
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<ScanPairs, MdError> {
+        let r = content_bounds(&self.scope, bucket, which, after)?;
+        self.mem.pages.fetch_add(1, Ordering::SeqCst);
         let rows = self.mem.rows.lock().unwrap();
-        for r in bucket_content_ranges(&self.scope, bucket)? {
-            if rows.range(r.start..r.end).next().is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(rows
+            .range(r.start..r.end)
+            .take(limit as usize)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
 }
 
@@ -565,21 +627,142 @@ fn delete_bucket_refuses_a_bucket_with_an_object_head() {
     let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
     let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
     block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
-    mem.insert_raw(
-        ObjectHeadKey {
-            bucket: bucket(0x30),
-            key: ObjectKey::from_wire_bytes(b"cat.jpg").unwrap(),
-        }
-        .encode(&d)
-        .unwrap(),
-    );
+    mem.insert_head(&d, bucket(0x30), b"cat.jpg", true);
     let before = mem.snapshot();
-    // DENY: one head is enough; nothing changes
+    // DENY: one live head is enough; nothing changes
     assert_eq!(
         code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60)))),
         md::MD_BUCKET_NOT_EMPTY
     );
     assert_eq!(mem.snapshot(), before);
+}
+
+#[test]
+fn delete_bucket_frees_a_bucket_whose_objects_were_all_deleted() {
+    // the bed finding of PR2c: the pilot DELETE leaves an emptied head (no current, no null version); such a key holds
+    // no object, so it never blocks DeleteBucket
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    mem.insert_head(&d, bucket(0x30), b"k1", false);
+    // PRESERVE: deletable
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))).unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
+    // DENY pair on the same shape: the same key live blocks it
+    let mem = Mem::default();
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    mem.insert_head(&d, bucket(0x30), b"k1", true);
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60)))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+}
+
+#[test]
+fn delete_bucket_finds_a_live_head_behind_a_page_of_emptied_ones() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    // 300 emptied heads (more than one 256-row page) sort before the live "z"
+    for i in 0..300u32 {
+        mem.insert_head(&d, bucket(0x30), format!("a{i:04}").as_bytes(), false);
+    }
+    mem.insert_head(&d, bucket(0x30), b"z", true);
+    let before = mem.snapshot();
+    // DENY: the live head on the second page is found
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60)))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    assert_eq!(mem.snapshot(), before);
+    // PRESERVE: without it, the 300 emptied heads (two pages) do not block
+    let mem = Mem::default();
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    for i in 0..300u32 {
+        mem.insert_head(&d, bucket(0x30), format!("a{i:04}").as_bytes(), false);
+    }
+    mem.pages.store(0, Ordering::SeqCst);
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))).unwrap();
+    // one upload page, then two head pages
+    assert_eq!(mem.pages.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn delete_bucket_probe_fails_closed_past_its_bound_and_on_a_malformed_head() {
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    // DENY (fail closed): more emptied heads than the 10,000-row bound reports content, never "empty"
+    let mem = Mem::default();
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    for i in 0..10_001u32 {
+        mem.insert_head(&d, bucket(0x30), format!("e{i:05}").as_bytes(), false);
+    }
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60)))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    // PRESERVE: exactly at the bound (10,000 emptied heads) the bucket is still deletable
+    let mem = Mem::default();
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    for i in 0..10_000u32 {
+        mem.insert_head(&d, bucket(0x30), format!("e{i:05}").as_bytes(), false);
+    }
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))).unwrap();
+    // DENY: a head row CP-019's decoder refuses is an error, never "empty"
+    let mem = Mem::default();
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    mem.insert_raw(
+        ObjectHeadKey {
+            bucket: bucket(0x30),
+            key: ObjectKey::from_wire_bytes(b"bad").unwrap(),
+        }
+        .encode(&d)
+        .unwrap(),
+    );
+    let got = code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))));
+    assert_ne!(got, md::MD_BUCKET_NOT_EMPTY);
+    assert!(
+        mem.get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30)
+            }
+        )
+        .unwrap()
+        .record
+        .state
+            == BucketState::Active as i32
+    );
+}
+
+#[test]
+fn content_bounds_refuses_a_resume_point_outside_the_bucket_range() {
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    let [heads, _] = bucket_content_ranges(&d, &bucket(0x30)).unwrap();
+    // PRESERVE: a point inside resumes just after it
+    let inside =
+        content_bounds(&d, &bucket(0x30), ContentRange::Heads, Some(&heads.start)).unwrap();
+    assert!(inside.start > heads.start && inside.end == heads.end);
+    // DENY: another bucket's range and the range end itself
+    let [other, _] = bucket_content_ranges(&d, &bucket(0x31)).unwrap();
+    for bad in [other.start.as_slice(), heads.end.as_slice()] {
+        assert_eq!(
+            content_bounds(&d, &bucket(0x30), ContentRange::Heads, Some(bad))
+                .unwrap_err()
+                .code(),
+            md::MD_KEY_MALFORMED
+        );
+    }
 }
 
 #[test]

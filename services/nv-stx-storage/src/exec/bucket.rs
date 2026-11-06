@@ -1,17 +1,18 @@
-//! Bucket ops (PR2b, CreateBucket): admission of a `Dispatch` whose target is SEAM-08 `TargetIdentity::Bucket`
+//! Bucket ops (PR2b CreateBucket, PR2c DeleteBucket): admission of a `Dispatch` whose target is SEAM-08 `TargetIdentity::Bucket`
 //! (EXEC tag 9), carrying a SEAM-14 kind 13 `BucketAdmin` token. The rows run in [`super::admit`]'s order, with the
 //! object rows replaced by their bucket forms:
 //!
 //! 0 an authority; 1 the namespace is the peer's (SEAM-08 INV-RPC-01); a, c the route names this worker at its current
 //! generation and the pinned namespace epoch is current (INV-RPC-24); b0 the claim decodes; b1 the claim's operation is
-//! the target's (`CreateBucket` 2); b `verify_bucket_admin` (SEAM-14 §3.15 steps 1-7, INV-AUZ-32) against the target the
+//! the target's (`CreateBucket` 2, `DeleteBucket` 3); b `verify_bucket_admin` (SEAM-14 §3.15 steps 1-7, INV-AUZ-32) against the target the
 //! envelope names; d `revalidate` mints a fresh context (SEAM-02 INV-DM-09); d2 the context is the envelope's (scope,
-//! request, no bucket and no object for a create; profile, policy, format and epoch current); d3 the token's binding
+//! request, no object, no bucket for a create and the target's bucket for a delete; profile, policy, format and epoch current); d3 the token's binding
 //! names this context (worker, operation, policy, principal; INV-AUZ-31); e the Write grant is consumed last
 //! (INV-RPC-09).
 //!
 //! No dedupe entry is recorded: a repeated route attempt reaches CP-019's own name check, which answers
-//! `MD_BUCKET_OWNED` for the bucket the first attempt created, never a second bucket.
+//! `MD_BUCKET_OWNED` for the bucket the first attempt created, never a second bucket; a repeated delete finds the bucket
+//! no longer `Active` and is refused, never a second deletion.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,7 +29,7 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{ContextClaim, RequestContext};
-use nv_stx_types::id::ScopedCapabilityId;
+use nv_stx_types::id::{BucketId, ScopedCapabilityId};
 
 use super::credits::{CreditClass, GrantFor, GrantSlot};
 use super::{
@@ -92,19 +93,19 @@ impl BucketCurrencyCheck for BucketCurrency<'_> {
     }
 }
 
-/// The target the envelope names, in the token's terms. PR2b serves `CREATE` only; `DELETE` (PR2c) is refused as a
-/// request form this release does not serve, before any live read.
-fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refused> {
+/// The target the envelope names, in the token's terms: a create's name, or a delete's `BucketId` (`validate_target`
+/// already required 16 bytes).
+pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refused> {
     match t.op {
         px::BUCKET_OP_CREATE => Ok(BucketAdminTarget::Create {
             name: t.name.clone(),
         }),
-        px::BUCKET_OP_DELETE => Err(refused(
-            AdmitCheck::Structure,
-            RpcStatus::MethodUnsupported,
-            nv_stx_errors::err::ERR_UNSUPPORTED,
-            false,
-        )),
+        px::BUCKET_OP_DELETE => {
+            let bucket = id16(&t.bucket)
+                .and_then(|b| BucketId::from_bytes(b).ok())
+                .ok_or_else(structure)?;
+            Ok(BucketAdminTarget::Delete { bucket })
+        }
         _ => Err(structure()),
     }
 }

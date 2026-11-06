@@ -188,6 +188,10 @@ def render():
                                                        ops=OPS["READ"]).hex(),
         "token-kcap-bucket-create=" + bucket_token(bucket_admin_binding(2, name=b"new-bucket"),
                                                    guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex(),
+        # Bucket ops PR2c: DeleteBucket (op 3) of bucket 3 in namespace 2, issued from a context naming that bucket,
+        # over the two-key guard set (the bucket decision's NsPolicy and BucketPolicy pairs)
+        "token-kcap-bucket-delete=" + bucket_token(bucket_admin_binding(3, bucket=ident(3)),
+                                                   guard=guard_digest(guard_set(pairs))).hex(),
     ]
     return "\n".join(lines) + "\n"
 

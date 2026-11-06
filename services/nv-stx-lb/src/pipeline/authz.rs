@@ -58,13 +58,18 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
         // SEAM-14 OD-AUZ-30: on the namespace target, allowed only for the namespace owner (§3.11.1)
         S3OperationId::CreateBucket => Some("s3:CreateBucket"),
+        // SEAM-14 INV-AUZ-62: on the bucket target, allowed only for the bucket's owner (§3.11.1 closed list)
+        S3OperationId::DeleteBucket => Some("s3:DeleteBucket"),
         _ => None,
     }
 }
 
 /// A served operation on the bucket itself (no key, `AuthzTarget::Bucket`), as against one on an object.
 pub(crate) fn bucket_op(op: S3OperationId) -> bool {
-    matches!(op, S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket)
+    matches!(
+        op,
+        S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket | S3OperationId::DeleteBucket
+    )
 }
 
 /// Read #1's keys: the three of read #2's that need no bucket ID.

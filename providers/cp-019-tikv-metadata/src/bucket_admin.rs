@@ -13,16 +13,17 @@
 //!   stand-in of SEAM-07 OD-S3-28 (a), as the bed source's `default_bucket_profile` holds it.
 //! - [`delete_bucket`] reads the bucket's `0x03` for update in the scope's namespace. A missing record or one that is
 //!   not `Active` is `ERR_CONCEALED_NOT_FOUND`: keys derive from the scope, so another namespace's bucket of the same
-//!   ID is simply absent (the tenancy property). Then a bounded emptiness probe (at most one key per range) over the
-//!   bucket's ObjectHead `0x10` and MultipartUpload `0x30` ranges; any row is `MD_BUCKET_NOT_EMPTY` with nothing
-//!   written. Otherwise the record is rewritten `Deleting` and the name entry deleted (freeing the name), in one commit,
+//!   ID is simply absent (the tenancy property). Then a bounded emptiness probe ([`bucket_has_content`]) over the
+//!   bucket's MultipartUpload `0x30` range (any row blocks) and ObjectHead `0x10` range (a head with a current or null
+//!   version blocks; an emptied head, which the pilot DELETE leaves behind, does not); content is
+//!   `MD_BUCKET_NOT_EMPTY` with nothing written. Past 10,000 heads the probe fails closed and reports content. Otherwise the record is rewritten `Deleting` and the name entry deleted (freeing the name), in one commit,
 //!   which CP-019's §3.6.1 coupling check requires anyway.
 //!
 //! **Out of scope:** the BucketIdTombstone `0x04`, the `Deleting` → `Tombstoned` step and the reclaim of the bucket's
 //! stripes and policy document (SEAM-03 §3.20) come later; a `Deleting` bucket keeps those records.
 //!
 //! **The probe's snapshot (a known residual).** The probe reads at the transaction's start timestamp
-//! ([`BucketAdminTxn::bucket_has_content`]); `GuardedTxn` has no scan (§3.7a). A PUT that commits a head after that
+//! ([`BucketAdminTxn::content_page`]); `GuardedTxn` has no scan (§3.7a). A PUT that commits a head after that
 //! timestamp writes no key this transaction writes or locks, so the commit does not conflict with it: a PUT racing
 //! DeleteBucket can publish into a `Deleting` bucket. The fix is a RecordLive guard on the bucket record in
 //! publication (SEAM-05); accepted by the XO, not fixed here.
@@ -37,12 +38,15 @@ use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, GuardedTxn, MdError,
     MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET, PolicyStripeKey, STRIPES,
-    ScopePurpose, StripeScope, TxnOptions,
+    ScopePurpose, StripeScope, TxnOptions, bucket_content_ranges,
 };
+use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
 };
-use nv_stx_metadata::records::publication::{MarkerOutcome, PolicyStripe, PublicationMarker};
+use nv_stx_metadata::records::publication::{
+    MarkerOutcome, ObjectHead, PolicyStripe, PublicationMarker,
+};
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
 use nv_stx_types::id::{
@@ -164,19 +168,117 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// Which of a bucket's two content ranges a probe page reads (`bucket_content_ranges`, SEAM-03 §3.6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentRange {
+    /// The bucket's ObjectHead `0x10` rows.
+    Heads,
+    /// The bucket's MultipartUpload `0x30` rows.
+    Uploads,
+}
+
 /// A `GuardedTxn` that can run DeleteBucket's emptiness probe: CP-019's `TikvTxn` (and, in this crate's tests, an
-/// in-memory double). Sealed; it names no raw range, only the bucket, whose ranges come from the transaction's own
-/// scope (`nv_stx_metadata::authority::bucket_content_ranges`, SEAM-03 INV-MD-07).
+/// in-memory double). Sealed; it names no raw range, only the bucket and which of its two ranges, whose bounds come
+/// from the transaction's own scope ([`content_bounds`], SEAM-03 INV-MD-07). The probe's logic is
+/// [`bucket_has_content`], shared by every implementation.
 pub trait BucketAdminTxn: GuardedTxn + Send + sealed::Sealed {
-    /// Whether `bucket` has any ObjectHead `0x10` or MultipartUpload `0x30` row in the transaction's namespace, read
-    /// at the transaction's start timestamp, at most one key per range.
+    /// Up to `limit` stored rows (key, value bytes) of `bucket`'s `which` range in the transaction's namespace, in key
+    /// order, strictly after `after` when it is given, read at the transaction's start timestamp.
     ///
     /// # Errors
-    /// The store's failure class (never `false` in place of a failure, INV-MD-19).
-    fn bucket_has_content(
+    /// `MD_KEY_MALFORMED` for an `after` outside the range; the store's failure class otherwise (never a short page in
+    /// place of a failure, INV-MD-19).
+    fn content_page(
         &mut self,
         bucket: &BucketId,
-    ) -> impl Future<Output = Result<bool, MdError>> + Send;
+        which: ContentRange,
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> impl Future<Output = Result<crate::lb_adapter::ScanPairs, MdError>> + Send;
+}
+
+/// The bounds of one [`content_page`](BucketAdminTxn::content_page): `bucket`'s `which` range under `scope`, starting
+/// strictly after `after` when it is given.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` when `after` lies outside the range; the codec's error for a scope with no namespace.
+pub(crate) fn content_bounds(
+    scope: &MetadataScope,
+    bucket: &BucketId,
+    which: ContentRange,
+    after: Option<&[u8]>,
+) -> Result<KeyRange, MdError> {
+    let [heads, uploads] = bucket_content_ranges(scope, bucket)?;
+    let mut r = match which {
+        ContentRange::Heads => heads,
+        ContentRange::Uploads => uploads,
+    };
+    if let Some(a) = after {
+        // SEAM-03 INV-MD-07: a resume point stays inside the bucket's own range, so a page never leaves it
+        if a < r.start.as_slice() || a >= r.end.as_slice() {
+            return Err(
+                MdCodecError::KeyMalformed("probe resume point outside the bucket range").into(),
+            );
+        }
+        let mut start = a.to_vec();
+        start.push(0); // the least key after `a`
+        r.start = start;
+    }
+    Ok(r)
+}
+
+/// Rows read per probe page.
+const PROBE_PAGE: u32 = 256;
+/// The most ObjectHead rows one probe examines (the INV-MD-08 page bound).
+const PROBE_MAX_HEADS: usize = 10_000;
+
+/// Whether `bucket` holds content that blocks DeleteBucket, read at `txn`'s start timestamp: any MultipartUpload row,
+/// or an ObjectHead with a current or null version. A head with neither is what the pilot DELETE (object-io
+/// `delete_current`) leaves after removing a key's last version (it keeps `last_version_seq`): that key holds no object,
+/// so it does not block. Every head is read through CP-019's decoder (owner stamp included), so a malformed row is an
+/// error, never "empty".
+///
+/// # Errors
+/// The store's failure class or the decoder's (never `false` in place of a failure, INV-MD-19).
+pub(crate) async fn bucket_has_content<T: BucketAdminTxn>(
+    txn: &mut T,
+    bucket: &BucketId,
+) -> Result<bool, MdError> {
+    // SEAM-03 INV-MD-08: an upload of the bucket blocks it; one row is enough
+    if !txn
+        .content_page(bucket, ContentRange::Uploads, None, 1)
+        .await?
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    let mut after: Option<Vec<u8>> = None;
+    let mut examined = 0usize;
+    loop {
+        // SEAM-03 INV-MD-08: at most one row past the bound is read in all, so the probe can tell "exactly at the
+        // bound" from "past it"
+        let budget = (PROBE_MAX_HEADS + 1).saturating_sub(examined);
+        let limit = PROBE_PAGE.min(u32::try_from(budget).unwrap_or(PROBE_PAGE));
+        let page = txn
+            .content_page(bucket, ContentRange::Heads, after.as_deref(), limit)
+            .await?;
+        for (key, value) in &page {
+            let head = crate::authority::decode_record::<ObjectHead>(key, value)?.record;
+            if !head.current.is_empty() || !head.null_version.is_empty() {
+                return Ok(true);
+            }
+        }
+        examined = examined.saturating_add(page.len());
+        if page.len() < limit as usize {
+            return Ok(false);
+        }
+        // SEAM-03 INV-MD-08: past the bound the probe fails closed (reports content), so a bucket with more emptied
+        // heads than the bound stays until reclamation removes them (CP-017, not yet built)
+        if examined > PROBE_MAX_HEADS {
+            return Ok(true);
+        }
+        after = page.last().map(|(k, _)| k.clone());
+    }
 }
 
 impl sealed::Sealed for crate::authority::TikvTxn<'_> {}
@@ -330,8 +432,8 @@ pub(crate) async fn stage_delete<T: BucketAdminTxn>(
     if current.record.state != BucketState::Active as i32 {
         return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
     }
-    // SEAM-03 INV-MD-08: the emptiness probe is bounded to one key per range
-    if txn.bucket_has_content(&req.bucket).await? {
+    // SEAM-03 INV-MD-08: the emptiness probe is bounded (bucket_has_content)
+    if bucket_has_content(txn, &req.bucket).await? {
         return Err(refuse(md::MD_BUCKET_NOT_EMPTY));
     }
     let name_key = BucketNameKey {

@@ -44,7 +44,7 @@ use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
     CommitOutcome, Guard, GuardedTxn, HeadCondition, MdError, MetadataAuthority, MetadataScope,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record, RecordKey,
-    TxnOptions, VersionRecordView, Versioned, ambiguous_commit, bucket_content_ranges, conflict,
+    TxnOptions, VersionRecordView, Versioned, ambiguous_commit, conflict,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -1050,21 +1050,28 @@ impl GuardedTxn for TikvTxn<'_> {
 }
 
 impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
-    async fn bucket_has_content(&mut self, bucket: &BucketId) -> Result<bool, MdError> {
-        // SEAM-03 INV-MD-07: both bounds come from the codec under this transaction's own scope, one bucket's
-        // 0x10 and 0x30 ranges; at most one key each (INV-MD-08). A tikv-client transactional scan reads at the
-        // transaction's start timestamp (bucket_admin's module docs state the residual this leaves)
-        for r in bucket_content_ranges(&self.scope, bucket)? {
-            let mut keys = self
-                .txn
-                .scan_keys(r.start..r.end, 1)
-                .await
-                .map_err(|e| map_client_error(&e, None))?;
-            if keys.next().is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    async fn content_page(
+        &mut self,
+        bucket: &BucketId,
+        which: crate::bucket_admin::ContentRange,
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<crate::lb_adapter::ScanPairs, MdError> {
+        // SEAM-03 INV-MD-07: both bounds come from the codec under this transaction's own scope, one bucket's 0x10 or
+        // 0x30 range, never open-ended; the page is bounded by `limit` (INV-MD-08). A tikv-client transactional scan
+        // reads at the transaction's start timestamp (bucket_admin's module docs state the residual this leaves)
+        let r = crate::bucket_admin::content_bounds(&self.scope, bucket, which, after)?;
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(pairs
+            .map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            })
+            .collect())
     }
 }
 

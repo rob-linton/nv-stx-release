@@ -16,11 +16,11 @@
 use nv_stx_errors::{err, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::op as cap_op;
 use nv_stx_kernel::authority::{
-    AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, RequestParts,
+    AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts,
     mint_request_context,
 };
 use nv_stx_locks::time::MonotonicClock;
-use nv_stx_rpc::exec::BUCKET_OPERATION_CREATE;
+use nv_stx_rpc::exec::{BUCKET_OPERATION_CREATE, BUCKET_OPERATION_DELETE};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
     Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
@@ -29,13 +29,16 @@ use nv_stx_s3::op::VerifiedRequestEvidence;
 use nv_stx_s3::sigv4::SigningRegion;
 use nv_stx_types::Cbe as _;
 use nv_stx_types::context::AccessClass;
+use nv_stx_types::scope::BucketScope;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 use zeroize::Zeroizing;
 
 use super::Pipeline;
-use super::authz::{self, NamespaceDecided};
+use super::authz::{self, Decided, NamespaceDecided};
 use super::exec::{DispatchParts, ExecClient};
-use super::relay::{BODY_PROGRESS, domain, envelope_scope, evidence, exec_err, issue_create};
+use super::relay::{
+    BODY_PROGRESS, domain, envelope_scope, evidence, exec_err, issue_bucket, pins as decided_pins,
+};
 use crate::meta::MetaHeader;
 
 /// What one CreateBucket carries past its namespace decision.
@@ -182,7 +185,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
         )
         .map_err(domain)?;
-        let (capability_id, token) = issue_create(&ctx, accepted, &authority, name, peer)?;
+        let (capability_id, token) = issue_bucket(&ctx, accepted, &authority, name, peer)?;
         let parts = DispatchParts {
             // a Bucket target's op is its S3OperationId, big-endian (SEAM-08 0.15)
             op: BUCKET_OPERATION_CREATE.to_be_bytes().to_vec(),
@@ -205,4 +208,89 @@ impl<C: MonotonicClock> Pipeline<C> {
             &c.header.request_id,
         ))
     }
+
+    /// One DeleteBucket answer (bucket ops PR2c), after the bucket decision (`s3:DeleteBucket` on the `Bucket` target,
+    /// the bucket's owner only) and `from_s3`. The kernel mints the context naming the decided bucket and issues one
+    /// kind 13 `Delete` token; storage re-verifies it and runs CP-019's delete (`Active` → `Deleting`, name freed).
+    /// Objects or uploads in the bucket are storage's `MD_BUCKET_NOT_EMPTY` (409 BucketNotEmpty).
+    ///
+    /// # Errors
+    /// [`S3Error`]: the kernel's refusal or storage's (409 for a non-empty bucket, 404 for one no longer there).
+    pub(super) async fn delete_bucket(
+        &self,
+        exec: &ExecClient,
+        d: Delete<'_, '_>,
+    ) -> Result<S3Response, S3Error> {
+        let peer = exec.peer();
+        let scope = *d.authority.scope();
+        let bucket = d.decided.bucket.clone();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &d.decided.view),
+            ..d.header.clone()
+        };
+        let local = LocalService {
+            issuer: peer.own_admission.service,
+            admission: peer.own_admission,
+        };
+        // SEAM-02 INV-DM-09: the context comes from the authority alone; its bucket is the decision's, read with it
+        let ctx = mint_request_context(
+            d.authority,
+            &local,
+            RequestParts {
+                request_id: d.header.request_id,
+                target_scope: scope,
+                operation: cap_op::DELETE_BUCKET,
+                access: AccessClass::Admin,
+                bucket: Some(OwnedBucket {
+                    scope: BucketScope {
+                        ns: scope,
+                        bucket: bucket.bucket,
+                    },
+                    context: bucket.clone(),
+                }),
+                object: None,
+                authorized_range: None,
+                writer: None,
+                placement: None,
+                deadline: d.header.deadline,
+            },
+        )
+        .map_err(domain)?;
+        let (capability_id, token) =
+            issue_bucket(&ctx, &d.decided.accepted, d.authority, b"", peer)?;
+        let parts = DispatchParts {
+            // a Bucket target's op is its S3OperationId, big-endian (SEAM-08 0.15)
+            op: BUCKET_OPERATION_DELETE.to_be_bytes().to_vec(),
+            context: ctx.to_claim().to_cbe_vec(),
+            capability: Zeroizing::new(token),
+            capability_id: *capability_id.as_bytes(),
+            evidence: evidence(d.p, d.ev),
+            pins: decided_pins(d.decided, d.header.config_generation.get()),
+            // SEAM-14 INV-AUZ-68: the accepted decision's guard set, exactly as accepted
+            policy_guards: d.decided.accepted.guard_bytes().to_vec(),
+        };
+        let target = px::BucketTarget {
+            op: px::BUCKET_OP_DELETE,
+            name: Vec::new(),
+            bucket: bucket.bucket.as_bytes().to_vec(),
+        };
+        exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
+        Ok(self
+            .adapter
+            .render_success(SuccessOutcome::DeleteBucket, &d.header.request_id))
+    }
+}
+
+/// What one DeleteBucket carries past its bucket decision and `from_s3`.
+pub(super) struct Delete<'r, 'p> {
+    /// The parsed request.
+    pub(super) p: &'r ParsedRequest<'p>,
+    /// The verified request.
+    pub(super) ev: &'r VerifiedRequestEvidence,
+    /// The bucket decision (action `s3:DeleteBucket`), its accepted guards and the bucket's context.
+    pub(super) decided: &'r Decided,
+    /// The authority `from_s3` built from that decision.
+    pub(super) authority: &'r AuthenticatedNamespaceAuthority,
+    /// The request's META header.
+    pub(super) header: &'r MetaHeader,
 }

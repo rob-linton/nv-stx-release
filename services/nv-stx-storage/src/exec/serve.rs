@@ -19,7 +19,9 @@ use std::time::Instant;
 use nv_stx_auth::capability::BucketAdminTarget;
 use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
-use nv_stx_cp_019_tikv_metadata::bucket_admin::{CreateBucketRequest, create_bucket};
+use nv_stx_cp_019_tikv_metadata::bucket_admin::{
+    CreateBucketRequest, DeleteBucketRequest, create_bucket, delete_bucket,
+};
 use nv_stx_encoded_store::store::{StoreOps, StoreScope};
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
@@ -536,7 +538,14 @@ impl SessionExec {
         scope: NamespaceScope,
         received_at: Instant,
     ) -> proto::ResponseEnvelope {
-        let view = self.view(scope, None);
+        // a create names no bucket yet, so its view is the namespace's alone; a delete's view answers its bucket (the
+        // currency check reads it, and an absent bucket refuses)
+        let bucket = match super::bucket::target_of(t) {
+            Ok(BucketAdminTarget::Delete { bucket }) => Some(bucket),
+            Ok(BucketAdminTarget::Create { .. }) => None,
+            Err(r) => return r.to_response(),
+        };
+        let view = self.view(scope, bucket);
         let carried = carried_guard_digest(&d.policy_guards);
         let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
         let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
@@ -555,9 +564,13 @@ impl SessionExec {
                 return r.to_response();
             }
         };
-        let BucketAdminTarget::Create { name } = &admitted.capability.body().binding.target else {
-            // admit_bucket serves CREATE only (DELETE is PR2c's)
-            return code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED);
+        let md_scope = match MetadataScope::for_bucket_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let name = match &admitted.capability.body().binding.target {
+            BucketAdminTarget::Create { name } => name,
+            BucketAdminTarget::Delete { bucket } => return self.delete_bucket(&md_scope, *bucket),
         };
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         // SEAM-02 INV-DM-13: the bucket's explicit-`none` encryption profile and its security domain are fixed here,
@@ -569,10 +582,6 @@ impl SessionExec {
             ids::mint::<Storage, SecurityDomainKind>(&mut OsEntropy::new()),
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
-        };
-        let md_scope = match MetadataScope::for_bucket_admin(&admitted.ctx) {
-            Ok(s) => s,
-            Err(e) => return failure(engine_status(&e), &e),
         };
         // the record's creation time is informational (S3 CreationDate); no decision reads it
         let created_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
@@ -608,6 +617,47 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: CreateBucket refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// Bucket ops PR2c: the unary DeleteBucket of the admitted bucket. CP-019's one guarded transaction moves it from
+    /// `Active` to `Deleting` and frees its name, under a fresh storage-minted `CommitId`. Refusals: objects or uploads
+    /// in it `MD_BUCKET_NOT_EMPTY` (409 BucketNotEmpty); no `Active` bucket of this ID in the namespace
+    /// `ERR_CONCEALED_NOT_FOUND` (404).
+    fn delete_bucket(&self, md_scope: &MetadataScope, bucket: BucketId) -> proto::ResponseEnvelope {
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = DeleteBucketRequest {
+            scope: md_scope,
+            bucket,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(delete_bucket(self.host.meta.authority(), &req))
+        {
+            Ok(_) => {
+                tracing::info!("exec: DeleteBucket committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                            bucket: bucket.as_bytes().to_vec(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: DeleteBucket refused");
                 failure(status, &e)
             }
         }

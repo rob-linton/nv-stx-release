@@ -121,13 +121,16 @@ def token(kind="ObjectRead", ops=OPS["READ"], ns=NS_A, cap_id=CAP_ID, generation
 
 
 OP_CREATE_BUCKET = 2                                             # SEAM-07 §3.9 CreateBucket
+OP_DELETE_BUCKET = 3                                             # SEAM-07 §3.9 DeleteBucket (PR2c)
+BUCKET_OTHER = ident(0x15)
 BUCKET_ADMIN_OPS = 1 << 8                                        # CapOps bit 8 (bucket ops PR2b)
 BUCKET_NAME = b"new-bucket"
 
 
-def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY):
+def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY, bucket=None):
     # Bucket ops PR2b: a kind 13 BucketAdmin token; its body binds BucketAdminBinding v1 (SEAM-14 block 0x1403):
-    # NamespaceScope, target Create { name } (tag 1, bytes16), operation, worker, policy
+    # NamespaceScope, target Create { name } (tag 1, bytes16) or, with `bucket` (PR2c), Delete { bucket } (tag 2,
+    # BucketId), operation, worker, policy
     header = u16(0x1401) + u16(1)
     header += u8(1) + u8(13) + u16(0)                            # version, kind 13, flags
     header += CAP_ID + u8(0)                                     # capability_id, parent: None
@@ -135,7 +138,10 @@ def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINC
     header += instance_ref(0x28, 3) + DEVICE                     # holder: instance, device context digest
     header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
     binding = u16(0x1403) + u16(1) + TENANT + ns
-    binding += u8(1) + u16(len(name)) + name
+    if bucket is None:
+        binding += u8(1) + u16(len(name)) + name
+    else:
+        binding += u8(2) + bucket
     binding += u16(op) + service_instance_ref(WORKER_NODE, ROLE_STORAGE) + u64(policy)
     body = u16(0x1402) + u16(1) + binding
     body += principal
@@ -185,6 +191,12 @@ def render():
         "token-bucket-create-a=" + bucket_token().hex(),
         "token-bucket-create-b=" + bucket_token(ns=NS_B).hex(),
         "token-bucket-create-a-principal-other=" + bucket_token(principal=PRINCIPAL_OTHER).hex(),
+        # Bucket ops PR2c: A's (and B's) DeleteBucket token for bucket 0x14; A's for bucket 0x15 and A's CreateBucket
+        # token for another name (each presented against a target naming 0x14 / "new-bucket": the binding mismatch)
+        "token-bucket-delete-a=" + bucket_token(op=OP_DELETE_BUCKET, bucket=BUCKET).hex(),
+        "token-bucket-delete-b=" + bucket_token(ns=NS_B, op=OP_DELETE_BUCKET, bucket=BUCKET).hex(),
+        "token-bucket-delete-a-other-bucket=" + bucket_token(op=OP_DELETE_BUCKET, bucket=BUCKET_OTHER).hex(),
+        "token-bucket-create-a-other-name=" + bucket_token(name=b"other-bucket").hex(),
     ]
     return "\n".join(lines) + "\n"
 

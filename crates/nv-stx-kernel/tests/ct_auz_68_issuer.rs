@@ -1877,3 +1877,80 @@ fn ct_auz_68_bucket_admin_refuses_what_is_not_a_namespace_create() {
     // the paired PRESERVE on the same fixture
     assert!(issue_create(&ctx, &acc, &authority(NS), holder()).is_ok());
 }
+
+// ---- bucket ops PR2c: kind 13 BucketAdmin (DeleteBucket) ----------------------------------------------------------
+
+fn issue_delete(
+    ctx: &RequestContext,
+    acc: &AcceptedDecision,
+    name: &[u8],
+) -> Result<IssuedCapability, AuthError> {
+    issue_bucket_admin(
+        &BucketIssueRequest {
+            ctx,
+            accepted: acc,
+            authority: &authority(NS),
+            name,
+            holder: holder(),
+            issuer: InstanceRef {
+                id: tid(41),
+                generation: InstanceGeneration::new(1).unwrap(),
+            },
+            issued_at_ms: 0,
+            ttl_ms: None,
+        },
+        tid(99),
+        &session_key(),
+    )
+}
+
+/// PRESERVE: the DeleteBucket token issued from a kernel-minted context naming bucket 3 equals the independent reference
+/// (`token-kcap-bucket-delete`): its target is the context's bucket, never a caller's value.
+#[test]
+fn ct_auz_68_bucket_admin_delete_token_equals_the_independent_reference() {
+    let ctx = create_ctx(NS, op::DELETE_BUCKET, AccessClass::Admin, true);
+    let acc = accepted_for(&ctx, &guards());
+    let t = issue_delete(&ctx, &acc, b"").unwrap();
+    assert_eq!(t.token(), vector("token-kcap-bucket-delete"));
+}
+
+/// DENY, each against the PRESERVE above: a delete context naming no bucket, a delete request carrying a name, another
+/// access class, and an acceptance for the namespace target instead of the bucket.
+#[test]
+fn ct_auz_68_bucket_admin_refuses_what_is_not_a_bucket_delete() {
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    let unbucketed = create_ctx(NS, op::DELETE_BUCKET, AccessClass::Admin, false);
+    refuse(
+        issue_delete(&unbucketed, &accepted_for(&unbucketed, &ns_guards()), b""),
+        "a delete context naming no bucket",
+    );
+    let ctx = create_ctx(NS, op::DELETE_BUCKET, AccessClass::Admin, true);
+    let acc = accepted_for(&ctx, &guards());
+    refuse(
+        issue_delete(&ctx, &acc, b"new-bucket"),
+        "a delete request carrying a name",
+    );
+    let delete_access = create_ctx(NS, op::DELETE_BUCKET, AccessClass::Delete, true);
+    refuse(
+        issue_delete(
+            &delete_access,
+            &accepted_for(&delete_access, &guards()),
+            b"",
+        ),
+        "Delete access instead of Admin",
+    );
+    let for_namespace = AcceptedDecision::for_test(
+        guards(),
+        ctx.principal().principal,
+        ns(NS),
+        target_digest(&ns(NS), &AuthzTarget::Namespace),
+    );
+    refuse(
+        issue_delete(&ctx, &for_namespace, b""),
+        "an acceptance for the namespace target",
+    );
+    // the paired PRESERVE on the same fixture
+    assert!(issue_delete(&ctx, &acc, b"").is_ok());
+}

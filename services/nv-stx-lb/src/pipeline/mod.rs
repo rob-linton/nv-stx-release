@@ -7,9 +7,9 @@
 //! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
-//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, ListBuckets and CreateBucket go
-//!    further, every other operation is 501 before any lookup (D3); a ListObjectsV2 query and HeadBucket's,
-//!    ListBuckets' and CreateBucket's checks are parsed here, before any lookup (SEAM-07 §3.13, §3.8 rows 1, 2 and 4);
+//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, ListBuckets, CreateBucket and
+//!    DeleteBucket go further, every other operation is 501 before any lookup (D3); a ListObjectsV2 query and the
+//!    bucket operations' checks are parsed here, before any lookup (SEAM-07 §3.13, §3.8 rows 1-4);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
@@ -84,8 +84,8 @@ pub(crate) use endpoint::EndpointDirectory;
 /// CP-021's `head_bucket_args`. ListBuckets is served too (bucket ops PR2a): its oracle is CP-021's
 /// `list_buckets_args`, and it is answered by C2 `ListBuckets`, never relayed. CreateBucket likewise (bucket ops PR2b):
 /// its oracle is CP-021's `create_bucket_args`, and it is dispatched as a `Bucket` target, never as a normalized
-/// operation.
-pub(crate) const SERVED: [S3OperationId; 8] = [
+/// operation. DeleteBucket likewise (bucket ops PR2c): its oracle is CP-021's `delete_bucket_args`.
+pub(crate) const SERVED: [S3OperationId; 9] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -94,6 +94,7 @@ pub(crate) const SERVED: [S3OperationId; 8] = [
     S3OperationId::HeadBucket,
     S3OperationId::ListBuckets,
     S3OperationId::CreateBucket,
+    S3OperationId::DeleteBucket,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -427,6 +428,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // per SEAM-07 §3.8 row 3, DeleteBucket has a valid name, no body and no refused header, before any lookup
+        if p.op() == S3OperationId::DeleteBucket
+            && let Err(e) = nv_stx_cp_021_s3::bucket::delete_bucket_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
         // per SEAM-07 §3.8 row 2, CreateBucket's name, refused headers, Object Lock and body bound, before any lookup
         if p.op() == S3OperationId::CreateBucket
             && let Err(e) = nv_stx_cp_021_s3::bucket::create_bucket_args(&p)
@@ -547,7 +554,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::Authz,
             );
         };
-        // a bucket operation (LIST, HeadBucket) carries no key; an object operation exactly one
+        // a bucket operation (LIST, HeadBucket, DeleteBucket) carries no key; an object operation exactly one
         let key = p.key();
         if key.is_some() == authz::bucket_op(p.op()) {
             tracing::error!("a served operation's key does not match its kind after parse_head");
@@ -661,6 +668,34 @@ impl<C: MonotonicClock> Pipeline<C> {
                 } else {
                     None
                 };
+                // 8c. DeleteBucket (bucket ops PR2c): authorization found the bucket and its owner allowed; one unary
+                // `Bucket` dispatch, never relayed as an object operation
+                if p.op() == S3OperationId::DeleteBucket {
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    let del = create_bucket::Delete {
+                        p: &p,
+                        ev,
+                        decided: &decided,
+                        authority: &authority,
+                        header: &header,
+                    };
+                    return match self.delete_bucket(&exec, del).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                            streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::Relay),
+                    };
+                }
                 let r = relay::Relay {
                     p: &p,
                     ev,

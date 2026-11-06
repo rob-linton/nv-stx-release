@@ -464,7 +464,8 @@ fn check_ttl(ttl_ms: Option<u32>) -> Result<u32, Refused> {
 /// provider profile or plugin binding (a bucket has none). The scope, operation, principal and policy come from `ctx`.
 #[derive(Debug)]
 pub struct BucketIssueRequest<'a> {
-    /// The kernel-minted context the decision allowed (`CreateBucket`: no bucket and no object).
+    /// The kernel-minted context the decision allowed (`CreateBucket`: no bucket and no object; `DeleteBucket`: the
+    /// bucket and no object).
     pub ctx: &'a RequestContext,
     /// The kernel's acceptance of that decision: the only source of the guard set and its digest.
     pub accepted: &'a AcceptedDecision,
@@ -472,7 +473,8 @@ pub struct BucketIssueRequest<'a> {
     pub authority: &'a AuthenticatedNamespaceAuthority,
     /// `CreateBucket`'s name from the request path, exactly as signed: the one field a context cannot hold (the
     /// bucket does not exist yet). The decision is on the namespace target, so the name confers nothing; the holder
-    /// compares it with its own target and CP-019 checks the S3 name rule before any write.
+    /// compares it with its own target and CP-019 checks the S3 name rule before any write. Empty for `DeleteBucket`,
+    /// whose bucket comes from the context.
     pub name: &'a [u8],
     /// The holder (K3).
     pub holder: HolderFacts,
@@ -484,34 +486,56 @@ pub struct BucketIssueRequest<'a> {
     pub ttl_ms: Option<u32>,
 }
 
-/// The checks of [`issue_bucket_admin`], in order; the first failure refuses. Returns the lifetime.
-fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<u32, Refused> {
+/// The checks of [`issue_bucket_admin`], in order; the first failure refuses. Returns the lifetime and the binding's
+/// target, derived from the context (a delete's bucket) or the request (a create's name).
+fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget), Refused> {
     let ctx = req.ctx;
     accepted_for(ctx, req.accepted, req.authority)?;
-    if ctx.operation() != op::CREATE_BUCKET {
-        return Err(refused("K2", "the context's operation is not CreateBucket"));
-    }
+    let delete = match ctx.operation() {
+        op::CREATE_BUCKET => false,
+        op::DELETE_BUCKET => true,
+        _ => {
+            return Err(refused(
+                "K2",
+                "the context's operation is neither CreateBucket nor DeleteBucket",
+            ));
+        }
+    };
     if ctx.access() != AccessClass::Admin {
         return Err(refused("K8", "the context's access class is not Admin"));
     }
-    // SEAM-14 INV-AUZ-68: a create's context names neither a bucket nor an object (the target is the namespace)
-    if ctx.bucket().is_some() || ctx.object().is_some() {
-        return Err(refused(
-            "K1",
-            "a CreateBucket context names a bucket or an object",
-        ));
+    if ctx.object().is_some() {
+        return Err(refused("K1", "a bucket context names an object"));
     }
+    let target = match (delete, ctx.bucket()) {
+        // SEAM-14 INV-AUZ-68: a create's context names no bucket (the target is the namespace); the name is the request's
+        (false, None) => BucketAdminTarget::Create {
+            name: req.name.to_vec(),
+        },
+        // SEAM-14 INV-AUZ-68: a delete's bucket comes only from the context (the decision's Bucket target); no name
+        (true, Some(b)) if req.name.is_empty() => BucketAdminTarget::Delete { bucket: b.bucket },
+        (false, Some(_)) => {
+            return Err(refused("K1", "a CreateBucket context names a bucket"));
+        }
+        (true, None) => {
+            return Err(refused("K1", "a DeleteBucket context names no bucket"));
+        }
+        (true, Some(_)) => {
+            return Err(refused("K1", "a DeleteBucket request carries a name"));
+        }
+    };
     if ctx.issuer().role != ServiceRole::Lb {
         return Err(refused("K8", "the context was not minted by an lb kernel"));
     }
     check_holder(&req.holder)?;
-    check_ttl(req.ttl_ms)
+    Ok((check_ttl(req.ttl_ms)?, target))
 }
 
-/// Issues one `BucketAdmin` token for `CreateBucket` (kind 13, ops exactly `BUCKET_ADMIN`). The rules, in order: the
-/// acceptance is this request's (its target the namespace, recomputed from the context); K2 the context's operation is
-/// `CreateBucket`; K8 its access class is `Admin`; K1 it names no bucket and no object; K8 it was minted by an lb
-/// kernel; K3 the holder; K4 the lifetime. `DeleteBucket` (PR2c) has no row yet and is refused.
+/// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`). The
+/// rules, in order: the acceptance is this request's (its target recomputed from the context: the namespace for a
+/// create, the bucket for a delete); K2 the context's operation is one of the two; K8 its access class is `Admin`; K1
+/// it names no object, a create no bucket, a delete its bucket and no name; K8 it was minted by an lb kernel; K3 the
+/// holder; K4 the lifetime.
 ///
 /// # Errors
 /// `AUZ_CAPABILITY_INVALID`, with nothing minted, when a rule refuses or a field is outside `mint_bucket_admin`'s
@@ -522,7 +546,7 @@ pub fn issue_bucket_admin(
     capability_id: ScopedCapabilityId,
     key: &SessionCapKey,
 ) -> Result<IssuedCapability, AuthError> {
-    let ttl_ms = match check_bucket(req) {
+    let (ttl_ms, target) = match check_bucket(req) {
         Ok(t) => t,
         Err(r) => {
             tracing::warn!(
@@ -535,12 +559,10 @@ pub fn issue_bucket_admin(
         }
     };
     let ctx = req.ctx;
-    // K6: every scope field from the context, the worker from the holder, the name from the request
+    // K6: every scope field from the context, the worker from the holder, a create's name from the request
     let binding = BucketAdminBinding {
         scope: *ctx.scope(),
-        target: BucketAdminTarget::Create {
-            name: req.name.to_vec(),
-        },
+        target,
         operation: ctx.operation(),
         worker: req.holder.service,
         policy: ctx.policy_generation(),

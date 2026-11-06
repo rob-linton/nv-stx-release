@@ -1004,6 +1004,66 @@ fn create_bucket_is_allowed_to_the_namespace_owner_only() {
 
 /// CreateBucket's own checks run before any lookup (SEAM-07 §3.8 row 2, CP-021's `create_bucket_args`): a name
 /// outside the S3 rule is 400, an Object Lock create is 501 (never a bucket created unlocked).
+/// A signed DeleteBucket of `/<bucket>`.
+fn delete_bucket(akid: &str, secret: &str, bucket: &str) -> Vec<u8> {
+    signed_at("DELETE", NAME, &format!("/{bucket}"), &[], akid, secret, 0)
+}
+
+/// DeleteBucket (bucket ops PR2c; SEAM-14 §3.11.1): `s3:DeleteBucket` on the bucket target, the bucket's owner only.
+/// PRESERVE: the owner's delete of `own` passes the decision and the kernel's acceptance (with no EXEC client, the
+/// authorized 503).
+/// DENY: another principal of the namespace and the owner's restricted key are refused 403 `AUZ_DENIED` at
+/// authorization; namespace B's bucket `theirs-b` is answered as absent here (404 `NoSuchBucket`), byte for byte as a bucket
+/// that exists nowhere, so another namespace's bucket can be neither deleted nor learned.
+#[test]
+fn delete_bucket_is_allowed_to_the_bucket_owner_only_and_never_reaches_another_namespace() {
+    let mut w = world();
+    // a validly named bucket that exists only in namespace B, owned by the caller's principal there
+    w.buckets.push((B, b"theirs-b".to_vec(), OWNER));
+    let (a, d) = answers(
+        "p-rb",
+        w,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, delete_bucket(OWNER_KEY, SECRET, "own")),
+            (NAME, delete_bucket(OTHER_KEY, OTHER_SECRET, "own")),
+            (NAME, delete_bucket(GET_ONLY_KEY, SECRET, "own")),
+            (NAME, delete_bucket(OWNER_KEY, SECRET, "theirs-b")),
+            (NAME, delete_bucket(OWNER_KEY, SECRET, "nowhere")),
+        ],
+    );
+    assert_authorized(&a[0], "the bucket owner's delete");
+    assert_eq!(a[0].op, Some(S3OperationId::DeleteBucket));
+    for (x, what) in a[1..3].iter().zip([
+        "a member who does not own the bucket",
+        "the owner's restricted key",
+    ]) {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    assert_refused(&a[3], 404, "NoSuchBucket", "namespace B's bucket");
+    assert_refused(&a[4], 404, "NoSuchBucket", "a bucket of no namespace");
+    assert_eq!(
+        a[3].code, a[4].code,
+        "another namespace's bucket renders as one that exists nowhere"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+}
+
+/// Storage's refusal of a non-empty bucket's delete renders 409 `BucketNotEmpty` (SEAM-07 §3.23).
+#[test]
+fn delete_bucket_not_empty_renders_409() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    let e = S3Error::code(nv_stx_errors::md::MD_BUCKET_NOT_EMPTY);
+    let m = to_s3(e.error(), S3Resource::Bucket);
+    assert_eq!((m.code, m.http), ("BucketNotEmpty", 409));
+}
+
 #[test]
 fn create_bucket_checks_are_refused_before_any_lookup() {
     let bad_name = signed_at(
@@ -2292,6 +2352,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::CreateBucket {
                 // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
                 nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())
+            } else if p.op() == O::DeleteBucket {
+                // dispatched as a Bucket target too: CP-021's DeleteBucket checks
+                nv_stx_cp_021_s3::bucket::delete_bucket_args(p)
             } else {
                 adapter.normalize(p, &ev).map(|_| ())
             };
@@ -2344,6 +2407,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     assert_eq!(
         authz::action_of(S3OperationId::HeadObject),
         Some("s3:GetObject")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::DeleteBucket),
+        Some("s3:DeleteBucket")
     );
 }
 

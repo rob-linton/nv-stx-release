@@ -1,4 +1,4 @@
-//! Bucket ops PR2b: admission of a `Bucket` (CreateBucket) `Dispatch`, both halves. A child of `exec::tests`, so it
+//! Bucket ops PR2b and PR2c: admission of a `Bucket` (CreateBucket, DeleteBucket) `Dispatch`, both halves. A child of `exec::tests`, so it
 //! shares that file's fixture (the d91 oracle's values); the tokens come from the same independent reference
 //! (`tools/fixture-ref/d91_dispatch_admission_ref.py`, `token-bucket-*`).
 
@@ -228,20 +228,150 @@ fn bucket_create_deny_an_unauthorized_namespace_a_missing_guard_set_or_an_object
         RpcStatus::CapabilityInvalid,
         auz::AUZ_CAPABILITY_INVALID,
     );
-    // DeleteBucket is PR2c's: refused before any live read
+    // a create token for another name than the target's (SEAM-14 INV-AUZ-31: step 5 compares the envelope's target)
     let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
     let env = create_env(
         A,
         &create_claim(A),
+        "token-bucket-create-a-other-name",
+        g,
+        px::BUCKET_OP_CREATE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::Capability,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+}
+
+// ---- bucket ops PR2c: DeleteBucket ----------------------------------------------------------------------------------
+
+/// The lb's DeleteBucket claim in namespace `n`: the fixture's bucket, no object.
+fn delete_claim(n: u8) -> ContextClaim {
+    let parts = RequestParts {
+        request_id: tid(REQUEST),
+        target_scope: ns(n),
+        operation: op::DELETE_BUCKET,
+        access: AccessClass::Admin,
+        bucket: Some(OwnedBucket {
+            scope: BucketScope {
+                ns: ns(n),
+                bucket: tid(BUCKET),
+            },
+            context: bucket_ctx(BUCKET),
+        }),
+        object: None,
+        authorized_range: None,
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    };
+    let ctx = mint_request_context(&lb_authority(n), &lb_service(), parts).unwrap();
+    ContextClaim::from_cbe_slice(&ctx.to_claim().to_cbe_vec()).unwrap()
+}
+
+#[test]
+fn bucket_delete_preserve_the_owner_token_admits_for_its_bucket() {
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &delete_claim(A),
+        "token-bucket-delete-a",
+        g,
+        px::BUCKET_OP_DELETE,
+    );
+    let a = fx.admit_bucket(&env, CARRIED, fx.t0).expect("admitted");
+    assert_eq!(a.ctx.operation(), op::DELETE_BUCKET);
+    assert_eq!(a.ctx.bucket().map(|b| b.bucket), Some(tid(BUCKET)));
+    assert_eq!(
+        a.capability.body().binding.target,
+        BucketAdminTarget::Delete {
+            bucket: tid(BUCKET)
+        }
+    );
+    assert_eq!(a.grant.id(), g);
+}
+
+#[test]
+fn bucket_delete_deny_another_namespace_another_bucket_or_another_operation() {
+    // the paired PRESERVE is bucket_delete_preserve_the_owner_token_admits_for_its_bucket (same fixture)
+    let deny_cap = |fx: &mut Fx, env: &proto::Envelope| {
+        bucket_deny(
+            fx.admit_bucket(env, CARRIED, fx.t0),
+            AdmitCheck::Capability,
+            RpcStatus::CapabilityInvalid,
+            auz::AUZ_CAPABILITY_INVALID,
+        );
+    };
+    // SEAM-14 INV-AUZ-31: namespace B's delete token presented for A's bucket
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &delete_claim(A),
+        "token-bucket-delete-b",
+        g,
+        px::BUCKET_OP_DELETE,
+    );
+    deny_cap(&mut fx, &env);
+    // a token for bucket 0x15 presented against a target naming 0x14 (step 5: the target is the envelope's)
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &delete_claim(A),
+        "token-bucket-delete-a-other-bucket",
+        g,
+        px::BUCKET_OP_DELETE,
+    );
+    deny_cap(&mut fx, &env);
+    // a create token on a delete target
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &delete_claim(A),
         "token-bucket-create-a",
+        g,
+        px::BUCKET_OP_DELETE,
+    );
+    deny_cap(&mut fx, &env);
+    // b1: a CreateBucket claim carried with a delete target and token
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-bucket-delete-a",
+        g,
+        px::BUCKET_OP_DELETE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::TokenBinding,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    // a namespace the peer is not authorized for is concealed before anything is read
+    let mut fx = Fx::from(Spec {
+        peer: vec![B],
+        ..spec()
+    });
+    let env = create_env(
+        A,
+        &delete_claim(A),
+        "token-bucket-delete-a",
         1,
         px::BUCKET_OP_DELETE,
     );
     bucket_deny(
         fx.admit_bucket(&env, CARRIED, fx.t0),
-        AdmitCheck::Structure,
-        RpcStatus::MethodUnsupported,
-        err::ERR_UNSUPPORTED,
+        AdmitCheck::Namespace,
+        RpcStatus::NamespaceMismatch,
+        dm::DM_OWNERSHIP,
     );
     assert_eq!(fx.reads(), 0);
 }

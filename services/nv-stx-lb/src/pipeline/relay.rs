@@ -176,7 +176,7 @@ pub(super) fn evidence(
 
 /// The generations the dispatch pins (SEAM-08 §3.8): the decision's view and the bucket's pipeline; the bed has no
 /// placement, topology or binding counters (generation 1, as the session's HELLO).
-fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
+pub(super) fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
     px::PinnedGenerations {
         bucket_pipeline: d.bucket.pipeline_generation.get(),
         provider_profile: d.view.storage_provider_profile_generation.get(),
@@ -191,12 +191,13 @@ fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
     }
 }
 
-/// CreateBucket's kind 13 `BucketAdmin` token for the session's storage worker (bucket ops PR2b). Issued here, the lb's
-/// one issuance site, and only after `from_s3` built `authority` from the accepted namespace-target decision.
+/// CreateBucket's or DeleteBucket's kind 13 `BucketAdmin` token for the session's storage worker (bucket ops PR2b,
+/// PR2c). Issued here, the lb's one issuance site, and only after `from_s3` built `authority` from the accepted decision
+/// (the namespace target for a create, the bucket for a delete). `name` is the create's, empty for a delete.
 ///
 /// # Errors
 /// `AUZ_CAPABILITY_INVALID` when the kernel refuses (its rule is logged), `ERR_INTERNAL` for an entropy failure.
-pub(super) fn issue_create(
+pub(super) fn issue_bucket(
     ctx: &nv_stx_types::context::RequestContext,
     accepted: &nv_stx_kernel::authority::AcceptedDecision,
     authority: &AuthenticatedNamespaceAuthority,
