@@ -5,7 +5,7 @@ written from the seam text with Python's fractions module, no float.
 Usage: python3 -I tools/fixture-ref/bil_rating_rate.py > schemas/records/bil/fixtures/rating/v1-rate.txt
 
 The algorithm, step by step (§3.16.2): segments cover the period; q_i = usage + corrections per (meter, interval), a
-negative net counted as 0; an interval in a segment whose version has no component for the meter is not charged and
+negative net interval refuses the run (`refused BIL_UNRESOLVED_GAP`, owner ruling, INV-BIL-39); an interval in a segment whose version has no component for the meter is not charged and
 consumes neither the allowance nor tier position; the allowance (sum of entitlements) is consumed in interval order on
 priced intervals; PerUnit prices
 at one price; Graduated splits each interval across tiers (tier k covers cumulative (prev bound, bound] in base
@@ -27,6 +27,7 @@ Line forms (space-separated):
   adj <id byte> <amount>
   line <kind 1|2|4> <meter or -> <segment start or -> <tier or -> <quantity or -> <amount>
   sums <subtotal> <adjustments total> <total>
+  refused <code>   (instead of the line and sums lines: the run is refused)
   end
 """
 import random
@@ -49,6 +50,8 @@ def rate(case):
         q[(m, t)] = q.get((m, t), 0) + n
     for m, t, d, _ in corr:
         q[(m, t)] = q.get((m, t), 0) + d
+    if any(n < 0 for n in q.values()):
+        return "BIL_UNRESOLVED_GAP"  # owner ruling: a negative net interval refuses the run (INV-BIL-39)
     allow = {}
     for m, n, _ in ents:
         allow[m] = allow.get(m, 0) + n
@@ -65,7 +68,7 @@ def rate(case):
         kinds = [comps.get((s[2], m)) for s in segs]
         volume = any(k and k[0] == "vol" for k in kinds)
         for t in sorted(t for (mm, t) in q if mm == m):
-            qi = max(q[(m, t)], 0)
+            qi = q[(m, t)]
             seg = seg_of(t)
             comp = kinds[seg]
             if comp is None:
@@ -165,7 +168,7 @@ def main():
     for k in range(120):
         c = rand_case(rng, f"rate-{k}")
         exp = EXP[c["cur"]]
-        lines, sub, adj, tot = rate(c)
+        r = rate(c)
         print(f"rcase {c['name']} {c['cur']}")
         print(f"period {c['p'][0]} {c['p'][1]}")
         for s in c["segs"]:
@@ -187,6 +190,11 @@ def main():
             print(f"ent {m} {n} {i}")
         for i, a in c["adjs"]:
             print(f"adj {i} {fmt(a, exp)}")
+        if isinstance(r, str):
+            print(f"refused {r}")
+            print("end")
+            continue
+        lines, sub, adj, tot = r
         for kind, m, s, t, n, a in lines:
             d = lambda v: "-" if v is None else str(v)
             print(f"line {kind} {d(m)} {d(s)} {d(t)} {d(n)} {fmt(a, exp)}")

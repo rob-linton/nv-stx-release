@@ -77,6 +77,9 @@ pub enum RatingError {
     /// A `ClosedWithGaps` row: step 1 needs every gap covered by an `Estimate` or `AcceptGap` adjustment, and the
     /// inputs cannot carry that coverage yet (`BIL_UNRESOLVED_GAP`; SEAM-25 owner ruling, nv-stx3, 7 November 2026).
     UnresolvedGap,
+    /// An interval whose usage plus corrections is negative: a reconciliation discrepancy, never a negative charge or
+    /// a silent zero (INV-BIL-39; `BIL_UNRESOLVED_GAP`, the registry having no discrepancy code; owner ruling).
+    NegativeNet(MeterOrdinal),
 }
 
 impl RatingError {
@@ -90,7 +93,7 @@ impl RatingError {
             | Self::DuplicatePrice(_)
             | Self::InvalidInputs(_) => "BIL_RATE_VERSION_INVALID",
             Self::IntervalNotClosed => "BIL_INTERVAL_NOT_CLOSED",
-            Self::UnresolvedGap => "BIL_UNRESOLVED_GAP",
+            Self::UnresolvedGap | Self::NegativeNet(_) => "BIL_UNRESOLVED_GAP",
         }
     }
 }
@@ -190,6 +193,9 @@ fn components(
     for comp in &v.components {
         let row =
             by_id(comp.meter.0.as_str()).ok_or(invalid("component meter not in the catalogue"))?;
+        if row.version != comp.meter.1 {
+            return Err(invalid("the pinned meter version is not in the catalogue"));
+        }
         let tiers: &[Tier] = match &comp.pricing {
             Pricing::PerUnit(p) => {
                 if p.currency() != c {
@@ -326,6 +332,39 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
             .or_insert(Quantity(0));
         *e = e.checked_add(x.delta)?;
     }
+    if let Some(((m, _), _)) = q.iter().find(|(_, n)| n.0 < 0) {
+        return Err(RatingError::NegativeNet(*m));
+    }
+    let unique = |n: usize, set: usize, what| {
+        if n == set { Ok(()) } else { Err(invalid(what)) }
+    };
+    unique(
+        i.corrections.len(),
+        i.corrections
+            .iter()
+            .map(|x| x.id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        "a correction ID appears twice",
+    )?;
+    unique(
+        i.entitlements.len(),
+        i.entitlements
+            .iter()
+            .map(|x| x.id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        "an entitlement ID appears twice",
+    )?;
+    unique(
+        i.adjustments.len(),
+        i.adjustments
+            .iter()
+            .map(|x| x.id)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        "an adjustment ID appears twice",
+    )?;
     let mut allowance: BTreeMap<MeterOrdinal, i128> = BTreeMap::new();
     for e in &i.entitlements {
         by_ordinal(e.meter).ok_or(RatingError::UnknownMeter(e.meter))?;
@@ -359,8 +398,8 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
         let mut position: i128 = 0; // cumulative priced base units of the period (step 4)
         let mut acc: BTreeMap<(usize, usize), i128> = BTreeMap::new(); // (segment, tier) -> base units
         for (&(_, t), &qi) in q.range((m, i64::MIN)..=(m, i64::MAX)) {
-            // a negative net interval is a reconciliation discrepancy, never a negative charge (INV-BIL-39)
-            let qi = qi.0.max(0);
+            // a negative net interval was refused above (INV-BIL-39)
+            let qi = qi.0;
             let Some(seg) = segment_of(t) else {
                 return Err(invalid("an interval outside every segment"));
             };

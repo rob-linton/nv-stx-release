@@ -74,7 +74,8 @@ fn inputs(c: Currency, p0: i64, p1: i64) -> RatingInputs {
     }
 }
 
-type Expected = (Vec<String>, [String; 3]);
+/// The lines and sums, or the refusal's code.
+type Expected = Result<(Vec<String>, [String; 3]), String>;
 
 fn cases() -> Vec<(String, RatingInputs, Expected)> {
     let mut out = Vec::new();
@@ -172,7 +173,7 @@ fn cases() -> Vec<(String, RatingInputs, Expected)> {
                 amount: Money::parse_amount(c.unwrap(), f[2]).unwrap(),
             }),
             "line" => cur.as_mut().unwrap().2.push(f[1..].join(" ")),
-            "sums" => {
+            "sums" | "refused" => {
                 let (name, mut i, lines) = cur.take().unwrap();
                 for (tag, (s, e, mode)) in &modes {
                     let mut v = version(*tag, i.currency, *s, *e, *mode);
@@ -190,7 +191,11 @@ fn cases() -> Vec<(String, RatingInputs, Expected)> {
                 out.push((
                     name,
                     i,
-                    (lines, [f[1].to_owned(), f[2].to_owned(), f[3].to_owned()]),
+                    if f[0] == "refused" {
+                        Err(f[1].to_owned())
+                    } else {
+                        Ok((lines, [f[1].to_owned(), f[2].to_owned(), f[3].to_owned()]))
+                    },
                 ));
             }
             "end" => {}
@@ -204,7 +209,19 @@ fn cases() -> Vec<(String, RatingInputs, Expected)> {
 fn ct_bil_12_13_rate_matches_the_reference() {
     let all = cases();
     assert!(all.len() >= 120, "{} cases", all.len());
-    for (name, i, (lines, sums)) in &all {
+    let refused = all.iter().filter(|c| c.2.is_err()).count();
+    assert!(
+        refused > 0 && all.len() - refused >= 80,
+        "{refused} refused"
+    );
+    for (name, i, want) in &all {
+        let (lines, sums) = match want {
+            Err(code) => {
+                assert_eq!(rate(i).unwrap_err().code(), code, "{name}");
+                continue;
+            }
+            Ok(x) => x,
+        };
         let r = rate(i).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_owned());
         let got: Vec<String> = r
@@ -365,11 +382,64 @@ fn step_1_and_pricing_refusals() {
         with(&|i| i.usage[0].state = IntervalState::Closing).code(),
         "BIL_INTERVAL_NOT_CLOSED"
     );
-    // Per the SEAM-25 owner ruling (nv-stx3, 7 November 2026), a gap the inputs cannot cover refuses the run
+    // Per the SEAM-25 owner rulings on #969 (nv-stx3, 7 November 2026), a gap the inputs cannot cover, and a negative net
+    // interval, refuse the run; the same run with a Closed row and a net of zero rates (above, and below)
     assert_eq!(
-        with(&|i| i.usage[0].state = IntervalState::ClosedWithGaps).code(),
-        "BIL_UNRESOLVED_GAP"
+        with(&|i| i.usage[0].state = IntervalState::ClosedWithGaps),
+        RatingError::UnresolvedGap
     );
+    let correction = |delta: i128, id: u8| UsageCorrectionInput {
+        id: UsageCorrectionId::from_bytes([id; 16]).unwrap(),
+        meter: MeterOrdinal(0x0010),
+        interval_start_ms: p0,
+        delta: Quantity(delta),
+    };
+    let net = with(&|i| i.corrections.push(correction(-5001, 1)));
+    assert_eq!(net, RatingError::NegativeNet(MeterOrdinal(0x0010)));
+    assert_eq!(net.code(), "BIL_UNRESOLVED_GAP");
+    let mut zero = base.clone();
+    zero.corrections.push(correction(-5000, 1));
+    assert!(rate(&zero).is_ok());
+    let entitlement = EntitlementInput {
+        id: EntitlementId::from_bytes([1; 16]).unwrap(),
+        meter: MeterOrdinal(0x0010),
+        included: Quantity(1),
+    };
+    let adjustment = AdjustmentInput {
+        id: AdjustmentId::from_bytes([1; 16]).unwrap(),
+        amount: Money::zero(usd),
+    };
+    for (what, f) in [
+        (
+            "duplicate correction",
+            Box::new(move |i: &mut RatingInputs| {
+                i.corrections = vec![correction(1, 1), correction(2, 1)];
+            }) as Box<dyn Fn(&mut RatingInputs)>,
+        ),
+        (
+            "duplicate entitlement",
+            Box::new(move |i: &mut RatingInputs| {
+                i.entitlements = vec![entitlement, entitlement];
+            }),
+        ),
+        (
+            "duplicate adjustment",
+            Box::new(move |i: &mut RatingInputs| {
+                i.adjustments = vec![adjustment, adjustment];
+            }),
+        ),
+        (
+            "pinned meter version not in the catalogue",
+            Box::new(|i: &mut RatingInputs| {
+                i.segments[0].rate_version.components[0].meter.1 += 1;
+            }),
+        ),
+    ] {
+        assert_eq!(with(&*f).code(), "BIL_RATE_VERSION_INVALID", "{what}");
+    }
+    let mut distinct = base.clone();
+    distinct.corrections = vec![correction(1, 1), correction(2, 2)];
+    assert!(rate(&distinct).is_ok());
     for (what, f) in [
         (
             "gap between segments",
