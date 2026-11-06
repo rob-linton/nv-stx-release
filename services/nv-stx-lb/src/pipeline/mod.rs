@@ -714,10 +714,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                         streamed: None,
                     };
                 }
-                // SEAM-07 INV-S3-02: (§3.9 "Body") a PUT's grant is fetched again after the decision for the body
-                // validator, on the asynchronous front and pinned, never through the grant cache's synchronous path (a
-                // 500 once the entry has aged past 5 s since verify)
-                let body_key = if p.op() == S3OperationId::PutObject {
+                // SEAM-07 INV-S3-02: (§3.9 "Body") the grant of a request with a body (PUT, UploadPart, Complete) is
+                // fetched again after the decision for the body validator, on the asynchronous front and pinned, never
+                // through the grant cache's synchronous path (a 500 once the entry has aged past 5 s since verify)
+                let body_key = if relay::takes_body(p.op()) {
                     match authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await {
                         Ok(k) => Some(k),
                         Err(e) => return fail(e, Stage::Relay),

@@ -151,8 +151,8 @@ pub(crate) struct Relay<'r, 'p> {
     pub(crate) authority: &'r AuthenticatedNamespaceAuthority,
     /// The request's META header (its id, deadline, trace).
     pub(crate) header: &'r MetaHeader,
-    /// A PUT's grant, fetched again after the decision and pinned to the request's key (`authn::body_grant`): the body
-    /// validator's key. `None` for an operation with no body.
+    /// The grant of a request with a body ([`takes_body`]), fetched again after the decision and pinned to the
+    /// request's key (`authn::body_grant`): the body validator's key. `None` for an operation with no body.
     pub(crate) key: Option<&'r dyn SigningKeyProvider>,
     /// The connection ends after this response: a head the relay writes itself says `Connection: close`.
     pub(crate) close: bool,
@@ -171,6 +171,29 @@ pub(crate) enum Relayed {
         /// `Some`: the body stopped short of its `Content-Length`.
         aborted: Option<ErrorCode>,
     },
+}
+
+/// The operations whose body CP-021's validator reads (a PUT, an UploadPart and a Complete's part list): the pipeline
+/// fetches their grant again after the decision (`authn::body_grant`) and pins it in [`Relay::key`].
+pub(crate) fn takes_body(op: S3OperationId) -> bool {
+    matches!(
+        op,
+        S3OperationId::PutObject
+            | S3OperationId::UploadPart
+            | S3OperationId::CompleteMultipartUpload
+    )
+}
+
+/// The body validator's key: the grant fetched again after the decision and pinned (SEAM-07 §3.9 "Body"), never the
+/// grant cache, whose synchronous path is a 500 once the entry aged past 5 s.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the pipeline handed no re-fetched grant ([`takes_body`] and the dispatch disagree).
+pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvider, S3Error> {
+    r.key.ok_or_else(|| {
+        tracing::error!(op = ?r.p.op(), "a request with a body reached the relay without its re-fetched grant");
+        code(err::ERR_INTERNAL)
+    })
 }
 
 pub(super) fn code(c: ErrorCode) -> S3Error {
@@ -694,14 +717,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         let token = issue_with(Some(generation), None, range, CapKind::ObjectStage)?;
         parts.capability = Zeroizing::new(token.into_token());
-        // SEAM-07 INV-S3-02: (§3.9 "Body") the validator compares the grant fetched again after the decision (pinned)
-        // with the evidence; never the grant cache, whose synchronous path is a 500 once the entry aged past 5 s
-        let Some(key) = r.key else {
-            tracing::error!("a PUT reached the relay without its re-fetched grant");
-            return Err(code(err::ERR_INTERNAL));
-        };
-        let validator = self.adapter.body_validator(r.p, r.ev, key)?;
-        let left = body_left(r)?;
+        let validator = self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?;
+        let left = body_left(&r)?;
         let mut put = exec
             .begin_put(
                 &eh,
@@ -713,20 +730,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .await
             .map_err(exec_err)?;
-        // SEAM-07 INV-S3-09: a client that waits for `100 Continue` (botocore, every SDK PUT) gets it, or it never
-        // sends the body and the PUT ends in a timeout. Sent only now (§3.2 step 7): after authentication, authorization
-        // and storage's `Accepted`. Every refusal before this point is the final response with no 100, and a request
-        // whose body was not read to its end never keeps its connection (`Pipeline::answer`), so the unsent body is
-        // never read as the next head
-        if r.p.expect_continue() {
-            tokio::time::timeout(BODY_PROGRESS, async {
-                body.write_all(CONTINUE).await?;
-                body.flush().await
-            })
-            .await
-            .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
-            .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
-        }
+        Self::send_continue(&r, body).await?;
         let (md5, sha256, validated) = self
             .pump(&r, body, validator, left, declared, Sink::Put(&mut put))
             .await?;
@@ -741,6 +745,31 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             &r.header.request_id,
         )))
+    }
+
+    /// Answers `Expect: 100-continue` with the interim `100 Continue` (RFC 9110 §15.2.1) when the request sent it.
+    /// Per SEAM-07 INV-S3-09 a client that waits for it (botocore: every SDK PUT and UploadPart) otherwise never sends
+    /// the body and the request ends in a timeout. Call it only after authentication, authorization and storage's
+    /// `Accepted` (SEAM-07 §3.2 step 7): every refusal before that is the final response with no 100, and a request whose
+    /// body was not read to its end never keeps its connection (`Pipeline::answer`), so the unsent body is never read as
+    /// the next head.
+    ///
+    /// # Errors
+    /// `S3_BODY_PROGRESS_TIMEOUT` or `S3_INCOMPLETE_BODY` when the connection does not take the write.
+    pub(super) async fn send_continue<R: AsyncWrite + Unpin>(
+        r: &Relay<'_, '_>,
+        body: &mut R,
+    ) -> Result<(), S3Error> {
+        if r.p.expect_continue() {
+            tokio::time::timeout(BODY_PROGRESS, async {
+                body.write_all(CONTINUE).await?;
+                body.flush().await
+            })
+            .await
+            .map_err(|_| code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
+            .map_err(|_| code(s3_codes::S3_INCOMPLETE_BODY))?;
+        }
+        Ok(())
     }
 
     /// Reads a body through `validator` (SigV4 payload hash, aws-chunked, its checksum trailer, MD5) into `sink`, one

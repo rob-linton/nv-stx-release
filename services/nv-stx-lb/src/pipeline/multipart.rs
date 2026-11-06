@@ -30,12 +30,12 @@ use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{BucketId, InternalGenerationId, InternalGenerationKind, UploadKind};
 use nv_stx_types::name::ObjectKey;
 use prost::Message as _;
-use tokio::io::AsyncBufRead;
+use tokio::io::{AsyncBufRead, AsyncWrite};
 use zeroize::Zeroizing;
 
 use super::Pipeline;
 use super::exec::{DispatchParts, ExecClient};
-use super::relay::{Relay, Sink, code, declared_len, exec_err};
+use super::relay::{Relay, Sink, body_key, code, declared_len, exec_err};
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 
@@ -81,7 +81,7 @@ impl<C: MonotonicClock> Pipeline<C> {
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
-    pub(super) async fn multipart<R: AsyncBufRead + Unpin>(
+    pub(super) async fn multipart<R: AsyncBufRead + AsyncWrite + Unpin>(
         &self,
         m: Step<'_, '_, '_>,
         mut parts: DispatchParts,
@@ -149,7 +149,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
                 let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
                 token(range, CapKind::ObjectStage)?;
-                let validator = self.adapter.body_validator(r.p, r.ev, &self.keys)?;
+                // SEAM-07 §3.9 "Body": the re-fetched, pinned grant, never the grant cache
+                let validator = self.adapter.body_validator(r.p, r.ev, body_key(r)?)?;
                 let Framing::Length(left) = r.p.framing() else {
                     // pilot: a Content-Length body only
                     return Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH));
@@ -193,8 +194,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 if usize::try_from(declared).map_or(true, |d| d > BODY_MAX) {
                     return Err(code(s3_codes::S3_CONTROL_TOO_LARGE));
                 }
-                let validator = self.adapter.body_validator(r.p, r.ev, &self.keys)?;
+                let validator = self.adapter.body_validator(r.p, r.ev, body_key(r)?)?;
                 let mut doc = Vec::new();
+                // the lb reads this body itself, after authorization: a client waiting on Expect gets its 100 here
+                Self::send_continue(r, body).await?;
                 self.pump(
                     r,
                     body,
