@@ -3,10 +3,15 @@
 //! injection bit), and the snapshot's all-missing-named refusal (fail closed, never a default, never an empty fact).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test module; SEAM-01 §3.11
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use nv_stx_config::bom::{BomExpectation, Dimension, Mismatch};
+use nv_stx_config::bootstrap::PresetRef;
 use nv_stx_package::DeploymentProfile;
+
+use super::{EX_UNAVAILABLE, StartupError};
 
 use super::facts::ProbeSnapshot;
 use super::probe::{
@@ -46,7 +51,7 @@ fn injected(r: &Path) -> PlatformProber {
     PlatformProber::bed_probe_root(r)
 }
 
-/// The fsp01 card's OS-level files (values from the r2 BOM; layout of Ubuntu 24.04).
+/// The fsp01 card's OS-level files (values from the r2 and r3 BOMs, which agree on them; layout of Ubuntu 24.04).
 fn fsp01_like(root: &Path) {
     put(root, "proc/sys/kernel/osrelease", b"6.8.0-1030-bluefield\n");
     put(
@@ -86,7 +91,7 @@ fn fsp01_like(root: &Path) {
     );
 }
 
-/// The r2 BOM's card facts in the test-only card-facts grammar (values from the BOM, read by [`oracle`]).
+/// The r3 BOM's card facts in the test-only card-facts grammar (values from the BOM, read by [`oracle`]).
 fn card_facts_text(b: &oracle::Bom) -> String {
     format!(
         "part_number={}\npsid={}\ngeneration={}\nexecution_mode={}\nfirmware={}\nbsp={}\ndoca={}\n",
@@ -94,7 +99,8 @@ fn card_facts_text(b: &oracle::Bom) -> String {
     )
 }
 
-/// The BOM strings the probes must reproduce, read from the committed r2 record by plain text search (independent of
+/// The BOM strings the probes must reproduce, read from the committed r3 record (r2 with the part number in the DMI
+/// form the probe reads; every other string is r2's) by plain text search (independent of
 /// both the probes and nv-stx-config's parser).
 mod oracle {
     pub(super) struct Bom {
@@ -114,9 +120,9 @@ mod oracle {
     pub(super) fn read() -> Bom {
         let text = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw"),
+                .join("../../evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw"),
         )
-        .unwrap_or_else(|e| panic!("harness: the fsp01 r2 BOM is not readable (NO DATA): {e}"));
+        .unwrap_or_else(|e| panic!("harness: the fsp01 r3 BOM is not readable (NO DATA): {e}"));
         let field = |key: &str| -> String {
             let needle = format!("\"{key}\": \"");
             let at = text
@@ -148,10 +154,10 @@ fn each_probe_reads_the_fsp01_bom_form_under_the_injected_root() {
     let r = root("ok");
     fsp01_like(&r);
     let p = injected(&r);
-    // the oracle is the r2 BOM's recorded strings (bom.json.raw), never the probe code
+    // the oracle is the r3 BOM's recorded strings (bom.json.raw), never the probe code
     let bom = oracle::read();
     assert_eq!(p.kernel().unwrap(), bom.kernel);
-    assert_eq!(bom.kernel, "6.8.0-1030-bluefield", "harness: r2 BOM kernel");
+    assert_eq!(bom.kernel, "6.8.0-1030-bluefield", "harness: r3 BOM kernel");
     assert_eq!(p.glibc().unwrap(), bom.glibc);
     assert_eq!(p.systemd().unwrap(), bom.systemd);
     assert_eq!(p.cgroup_mode().unwrap(), bom.cgroup_mode);
@@ -691,10 +697,10 @@ mod capture {
     }
 }
 
-/// EX-D0-02: on fsp01's captured files all seven card facts come out: the five sysfs ones in exactly the r2 BOM's form
-/// (oracle: the committed BOM), the part number as DMI `product_sku` and DOCA as the install's `VERSION` (oracle: the
-/// capture's own lines, since r2 records the VPD part-number form, which is never compared, XO ruling (b) of
-/// 7 November 2026). The snapshot then completes.
+/// EX-D0-02: on fsp01's captured files all seven card facts come out: the five sysfs ones in exactly the BOM's form
+/// (oracle: the committed r3 BOM, whose five are r2's), the part number as DMI `product_sku` and DOCA as the install's
+/// `VERSION` (oracle: the capture's own lines; r3 records the same DMI form, XO ruling (b) of 7 November 2026). The
+/// snapshot then completes.
 #[test]
 fn ex_d0_02_fsp01s_files_give_all_seven_card_facts() {
     let r = fsp01_card_root("cf-fsp01");
@@ -714,7 +720,7 @@ fn ex_d0_02_fsp01s_files_give_all_seven_card_facts() {
             bom.bsp.as_str()
         ),
         ("MT_0000000884", "32.50.1002", "bf3", "dpu", "4.16.0.14075"),
-        "harness: r2 BOM card facts"
+        "harness: r3 BOM card facts"
     );
     let cap = capture::read();
     assert_eq!(
@@ -724,9 +730,12 @@ fn ex_d0_02_fsp01s_files_give_all_seven_card_facts() {
     );
     assert_eq!(p.card("part_number").unwrap(), cap.product_sku);
     assert_eq!(p.card("doca").unwrap(), cap.doca_version);
-    // the capture's DOCA is the BOM's `doca.release`; its SKU is not the r2 BOM's VPD form, and is not mapped to it
+    // the capture's DOCA is the BOM's `doca.release` and its SKU the r3 BOM's `card.part_number`
     assert_eq!(cap.doca_version, bom.doca, "harness: capture DOCA = BOM");
-    assert_ne!(p.card("part_number").unwrap(), bom.part_number);
+    assert_eq!(
+        cap.product_sku, bom.part_number,
+        "harness: capture SKU = r3"
+    );
     let s = snapshot(&p).unwrap();
     assert_eq!(s.card_part_number, cap.product_sku);
     assert_eq!(s.doca.as_deref(), Some(cap.doca_version.as_str()));
@@ -828,6 +837,57 @@ fn ex_d0_02_without_a_product_sku_the_part_number_is_absent() {
     assert_eq!(e.facts, [("card.part_number", ProbeError::Absent)], "{e}");
     // the other DMI facts do not depend on it
     assert_eq!(p.card("bsp").unwrap(), "4.16.0.14075");
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02 end to end through the presets the core package ships (`packaging/core/share`; the XO's ruling (a) of
+/// 7 November 2026). ALLOW: the production card prober's snapshot of fsp01's captured files passes the preflight
+/// against r3, which `empty-core@2` binds. DENY on the real record: `empty-core@1` still resolves, still binds r2, and
+/// r2 refuses the same snapshot with exit 69 on `card.part_number` alone (VPD form expected, DMI form found). The
+/// resolved BOMs are checked against the committed evidence records, never the shipped copies alone.
+#[test]
+fn ex_d0_02_r3_admits_the_fsp01_snapshot_and_r2_refuses_it_on_the_part_number() {
+    let r = fsp01_card_root("cf-preflight");
+    let s = snapshot(&card_prober(&r)).unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let share = repo.join("packaging/core/share");
+    let evidence = |rev: &str| {
+        BomExpectation::from_json(
+            &std::fs::read_to_string(repo.join(format!(
+                "evidence/bom/bf3-b3220-fsp01-dev-{rev}/bom.json.raw"
+            )))
+            .unwrap_or_else(|e| panic!("harness: BOM {rev} unreadable (NO DATA): {e}")),
+        )
+        .unwrap()
+    };
+    let preset = |revision: u32| PresetRef {
+        name: "empty-core".into(),
+        revision: NonZeroU32::new(revision).unwrap(),
+    };
+
+    let r3 = super::preset::resolve(&share, &preset(2)).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    assert_eq!(r3, evidence("r3"));
+    let (node, platform) = super::facts::admit(&r3, &s).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(node.part_number, "900-9D3B6-00CV-AA0");
+    assert_eq!(node.doca.as_deref(), Some("3.5.0098"));
+    assert_eq!(platform.card, "bf3-b3220");
+
+    let r2 = super::preset::resolve(&share, &preset(1)).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    assert_eq!(r2, evidence("r2"));
+    let e = super::facts::admit(&r2, &s).unwrap_err();
+    assert_eq!(e.exit_code(), EX_UNAVAILABLE, "{e}");
+    match &e {
+        StartupError::Platform(p) => assert_eq!(
+            p.mismatches,
+            [Mismatch {
+                dimension: Dimension::CardPart,
+                expected: Some("900-9D3B6-00CV-A_Ax".into()),
+                found: Some("900-9D3B6-00CV-AA0".into()),
+            }],
+            "{e}"
+        ),
+        other => panic!("expected Platform, got {other:?}"),
+    }
     let _ = std::fs::remove_dir_all(r);
 }
 

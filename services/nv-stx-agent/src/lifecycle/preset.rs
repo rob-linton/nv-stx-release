@@ -6,8 +6,9 @@
 //! `bom`), the record's own `bom_digest`, the digest recomputed over the record (`nv_stx_config::bom::digest_of`,
 //! never the file's SHA-256), and the preset's `bom`. Lookup is by digest, never by a card slug or an unbound file.
 //! Every gap fails closed with exit 78 naming what is absent (XO, 4 November 2026: no invented default). The core
-//! package ships one preset, `empty-core@1` (the `node.toml` default), bound to the fsp01 r2 BOM
-//! (`packaging/core/share/`); every other selection, and every host that BOM does not admit, is refused.
+//! package ships two presets (`packaging/core/share/`): `empty-core@1` (the `node.toml` default), bound to the fsp01
+//! r2 BOM, and `empty-core@2`, bound to r3 (the DMI part-number form; a revision is immutable, SEAM-19 §5). Every other
+//! selection, and every host the selected preset's BOM does not admit, is refused.
 
 use std::fmt;
 use std::fs::File;
