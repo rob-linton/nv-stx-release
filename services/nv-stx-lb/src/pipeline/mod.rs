@@ -16,9 +16,10 @@
 //!    (SEAM-14 §3.8 binding check 6), the kernel's `S3AuthorityInput::bind`, the evaluator, the kernel's
 //!    `accept_decision` (P5-3d-3a);
 //! 7. `AuthenticatedNamespaceAuthority::from_s3(input, accepted)` (the kernel feature `capabilities`; the acceptance
-//!    must be for the input's principal and namespace): until SEAM-03's `CredentialAnswer` carries the principal's kind
-//!    and home it refuses `PrincipalFactsMissing`, and the request gets the not-ready 503 (`DEP_NOT_READY`) with no
-//!    authority and no request context minted;
+//!    must be for the input's principal and namespace), with the principal kind and home SEAM-03 0.32's
+//!    `CredentialAnswer` serves (fields 7 and 8, carried from the verified grant). Authentication has already refused
+//!    an `Inactive` membership (field 9; SEAM-14 §3.8 check 4, after the signature) and authorization binds the
+//!    `PrincipalMirror(p)` pair at exactly the grant's generation (field 10);
 //! 8. (pilot goal 1) with an authority, [`relay`] mints the request context, issues the capability for the session's
 //!    storage worker and relays the GET or PUT over [`exec`]; with no EXEC client the request is the not-ready 503.
 //!
@@ -403,7 +404,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .collect(),
             );
         // 7. The authority (P5-3d-3a): from the bound input and the kernel's acceptance of the same request's decision
-        // (SEAM-14 INV-AUZ-21); refused until SEAM-03 serves the principal's kind and home
+        // (SEAM-14 INV-AUZ-21), with the principal's kind and home from the verified grant (SEAM-03 0.32)
         match AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted) {
             Err(refusal) => {
                 #[cfg(test)]

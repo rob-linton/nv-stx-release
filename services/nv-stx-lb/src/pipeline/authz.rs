@@ -408,6 +408,20 @@ pub(crate) fn decide(
         }
         _ => return Err(internal("credential guard")),
     }
+    // SEAM-03 0.32 fence: the decision binds exactly the PrincipalMirror(p) generation the grant's facts were read at
+    // (CredentialAnswer field 10); a mirror that moved since (kind, home or membership changed) is the credential
+    // generation's case, AUZ_POLICY_CHANGED, so facts cached as Active are never bound after a deactivation
+    let mirror_key = PolicyGuardKey::PrincipalMirror {
+        principal: ev.principal,
+    };
+    match answer.guards.iter().find(|(k, _)| *k == mirror_key) {
+        Some((_, GuardRead::Present(g))) if *g == parts.grant.facts.mirror_generation => {}
+        Some((_, GuardRead::Present(_))) => {
+            tracing::debug!("the principal's mirror moved since the grant's facts were read");
+            return Err(auz::AUZ_POLICY_CHANGED);
+        }
+        _ => return Err(internal("principal mirror guard")),
+    }
     let action_text = action_of(parts.op).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
@@ -456,10 +470,10 @@ pub(crate) fn decide(
             generation: parts.grant.credential.generation,
             principal: parts.grant.principal,
             namespace: parts.grant.namespace_id,
-            // CredentialAnswer (SEAM-03 §3.16) carries no principal kind or home yet (owed to SEAM-03), so none is
-            // filled here and the kernel's from_s3 refuses; never a default
-            principal_kind: None,
-            principal_home: None,
+            // SEAM-03 0.32: the verified grant's own facts (CredentialAnswer fields 7 and 8), never a default; check 4's
+            // membership half ran in `authenticate`, and the kernel refuses a home outside the endpoint's tenant
+            principal_kind: Some(parts.grant.facts.kind),
+            principal_home: Some(parts.grant.facts.home),
         },
         policy,
         endpoint,

@@ -827,7 +827,11 @@ fn ct_auz_26_lb_credential_read_ahead_or_behind_is_policy_changed() {
     let (a, d, p) = one_probed("p-c26-equal", d, get_own());
     assert_authorized(&a, "Credential(c) at the evidence's generation");
     assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
-    assert_eq!(p.facts_missing, 1, "reached from_s3");
+    assert_eq!(
+        (p.facts_missing, p.authorities),
+        (0, 1),
+        "from_s3 built the authority"
+    );
     // The lb's own check, not only the kernel acceptance after it: a request outside the credential's restriction is
     // AUZ_POLICY_CHANGED while the generation is moved (the check precedes binding check 6, so the acceptance is never
     // reached) and the restriction's AUZ_DENIED at the evidence's generation (PRESERVE of the order)
@@ -930,9 +934,10 @@ fn ct_auz_26_lb_the_accepted_set_is_exactly_the_five_pairs_at_the_oracle_stripe(
 }
 
 /// nv-stx7's condition (SEAM-14 0.26): an owner GET that reaches `from_s3` answers the 503 `DEP_NOT_READY` document
-/// (SEAM-20's registered message) with no authority built, so `mint_request_context` (which needs one) is never
-/// reached and no context is minted; the decision was accepted first. DENY pair on the same fixture: a non-owner is
-/// 403 and never reaches `from_s3` at all.
+/// (SEAM-20's registered message) and no request context is minted; the decision was accepted first. Since SEAM-03
+/// 0.32 serves the principal's kind and home, `from_s3` builds the authority, and with no EXEC client in this build
+/// the authorized request is still that 503 (the relay is lane nv-stx8's). DENY pair on the same fixture: a non-owner
+/// is 403 and never reaches `from_s3` at all.
 #[test]
 fn ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minted() {
     let (a, _, p) = one_probed("p-nomint", world(), get_own());
@@ -942,8 +947,11 @@ fn ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minte
         .message();
     assert_eq!(message(&a), want);
     assert_eq!(p.accepted.len(), 1, "accepted before from_s3");
-    assert_eq!(p.facts_missing, 1, "from_s3 refused PrincipalFactsMissing");
-    assert_eq!(p.authorities, 0, "no authority, so no request context");
+    assert_eq!(
+        p.facts_missing, 0,
+        "the principal's kind and home are served"
+    );
+    assert_eq!(p.authorities, 1, "from_s3 built the authority");
     let other = signed_at("GET", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
     let (a, _, p) = one_probed("p-nomint-deny", world(), other);
     assert_refused(&a, 403, "AccessDenied", "a non-owner");
@@ -983,13 +991,13 @@ fn signature_mismatch_reference(head: &[u8]) -> Answer {
     }
 }
 
-/// SEAM-14 INV-AUZ-41 (the SEAM-01/03 owner's constraint on P5-3d-3a): the `PrincipalFactsMissing` 503 is answered
-/// only after `verify` accepts the signature, never when `LookupCredential` answers.
+/// SEAM-14 INV-AUZ-41 (the SEAM-01/03 owner's constraint on P5-3d-3a): the not-ready 503 is answered only after
+/// `verify` accepts the signature, never when `LookupCredential` answers.
 /// - DENY: a known key with a bad signature gets exactly #701's answer: `SignatureDoesNotMatch` 403 after its one
 ///   refetch (2 lookups), byte for byte CP-021's own rendering of `S3_SIGNATURE_MISMATCH` for the same request (but
 ///   for the request id), at the authentication stage; no policy read, nothing accepted, `from_s3` never reached.
-/// - PRESERVE: the same key with a good signature and no principal kind or home served (every request in 3a) gets the
-///   503 `DEP_NOT_READY`, with no authority built and so no context minted.
+/// - PRESERVE: the same key with a good signature gets the 503 `DEP_NOT_READY` after `from_s3` built the authority
+///   from the served principal facts (SEAM-03 0.32), with no context minted (no EXEC client in this build).
 #[test]
 fn inv_auz_41_the_not_ready_503_comes_only_after_verify_accepts_the_signature() {
     let bad = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, "not-the-secret", 0);
@@ -1005,11 +1013,96 @@ fn inv_auz_41_the_not_ready_503_comes_only_after_verify_accepts_the_signature() 
         (0, 0, 0)
     );
     let (a, d, p) = one_probed("p-order-good", world(), get_own());
-    assert_authorized(&a, "a good signature without kind/home facts");
+    assert_authorized(&a, "a good signature");
     assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 1);
     assert_eq!(
         (p.accepted.len(), p.facts_missing, p.authorities),
-        (1, 1, 0)
+        (1, 0, 1)
+    );
+}
+
+/// SEAM-14 §3.8 binding check 4, the membership half (SEAM-03 0.32 field 9), answered only after `verify` accepts the
+/// signature (INV-AUZ-41), so only a holder of the secret learns the membership state.
+/// - DENY: an `Inactive` member with a good signature is 403 `AccessDenied` (`AUZ_PRINCIPAL_INACTIVE`) at the
+///   authentication stage: one lookup, no policy read, nothing accepted, no authority.
+/// - DENY (order): the same member with a bad signature gets #701's `SignatureDoesNotMatch` after its one refetch,
+///   byte for byte, never the inactive answer.
+/// - PRESERVE: the same request with an `Active` membership is authorized and builds the authority.
+#[test]
+fn seam14_check4_an_inactive_member_is_403_after_the_signature_and_an_active_one_is_authorized() {
+    use nv_stx_metadata::lb_adapter::MembershipFact;
+    let inactive = || {
+        let mut d = world();
+        d.membership = MembershipFact::Inactive;
+        d
+    };
+    let (a, d, p) = one_probed("p-inactive", inactive(), get_own());
+    assert_refused(&a, 403, "AccessDenied", "an inactive member");
+    assert_eq!(a.code, auz::AUZ_PRINCIPAL_INACTIVE);
+    assert_eq!(a.stage, Stage::Authn);
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 1, "no refetch");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 0, "no policy read");
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (0, 0, 0)
+    );
+    let bad = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, "not-the-secret", 0);
+    let (a, d, p) = one_probed("p-inactive-bad", inactive(), bad.clone());
+    assert_refused(
+        &a,
+        403,
+        "SignatureDoesNotMatch",
+        "an inactive member, bad signature",
+    );
+    assert_eq!(a.code, nv_stx_errors::s3::S3_SIGNATURE_MISMATCH);
+    assert_eq!(masked(&a), masked(&signature_mismatch_reference(&bad)));
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 2, "one refetch");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 0);
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (0, 0, 0)
+    );
+    let mut d = world();
+    d.membership = MembershipFact::Active;
+    let (a, d, p) = one_probed("p-active", d, get_own());
+    assert_authorized(&a, "an active member");
+    assert_eq!(d.calls(double::LOOKUP_CREDENTIAL), 1);
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (1, 0, 1)
+    );
+}
+
+/// SEAM-03 0.32 field 10, the fence: the decision binds the `PrincipalMirror(p)` pair at exactly the generation the
+/// grant's principal facts were read at (the double serves them at 1), so facts cached as `Active` are never bound
+/// after the mirror moved.
+/// - DENY: read #2 answers the mirror at 2: `AUZ_POLICY_CHANGED` 503 at the authorization stage, the two reads only
+///   (no retry), nothing accepted, no authority.
+/// - PRESERVE: the mirror at the grant's generation: authorized, with the authority built.
+#[test]
+fn seam03_032_a_moved_principal_mirror_is_policy_changed_and_the_read_generation_is_authorized() {
+    let mut d = world();
+    d.mirror_generation = 2;
+    let (a, d, p) = one_probed("p-mirror-moved", d, get_own());
+    assert_eq!(a.code, auz::AUZ_POLICY_CHANGED, "DENY a moved mirror");
+    assert_eq!(
+        (a.response.status, s3_code(&a).as_str()),
+        (503, "ServiceUnavailable")
+    );
+    assert_eq!(a.stage, Stage::Authz);
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "no retry");
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (0, 0, 0)
+    );
+    let mut d = world();
+    d.mirror_generation = 1;
+    let (a, d, p) = one_probed("p-mirror-equal", d, get_own());
+    assert_authorized(&a, "the mirror at the grant's generation");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
+    assert_eq!(
+        (p.accepted.len(), p.facts_missing, p.authorities),
+        (1, 0, 1)
     );
 }
 
