@@ -186,25 +186,25 @@ macro_rules! kernel_issued {
 kernel_issued!(
     BucketKind,                  // 0x0003 kernel in namespace domain (MD)
     InternalGenerationKind,      // 0x0004 lb kernel for a PUT, else storage kernel (SEAM-02 0.28)
-    UploadKind,                  // 0x0005 storage kernel
-    CommitKind,                  // 0x0006 storage kernel
-    ManifestKind,                // 0x0007 storage kernel
-    RecordKind,                  // 0x0008 CP-014 via kernel allocation
-    SegmentKind,                 // 0x0009 CP-014, drawn through the storage kernel (0.20)
-    AllocationKind,              // 0x000A kernel / CP-013
-    SecurityDomainKind,          // 0x000C kernel at namespace or bucket creation
-    NamespaceProfileKind,        // 0x000D kernel at namespace creation
+    UploadKind,     // 0x0005 lb kernel for a CreateMultipartUpload, else storage kernel
+    CommitKind,     // 0x0006 storage kernel
+    ManifestKind,   // 0x0007 storage kernel
+    RecordKind,     // 0x0008 CP-014 via kernel allocation
+    SegmentKind,    // 0x0009 CP-014, drawn through the storage kernel (0.20)
+    AllocationKind, // 0x000A kernel / CP-013
+    SecurityDomainKind, // 0x000C kernel at namespace or bucket creation
+    NamespaceProfileKind, // 0x000D kernel at namespace creation
     BucketEncryptionProfileKind, // 0x000E kernel at bucket creation
-    RequestKind,                 // 0x0016 receiving service, kernel-linked
-    StagingLeaseKind,            // 0x0020 storage kernel
-    MvccLeaseKind,               // 0x0021 kernel, inserted by CP-019
-    OutboxEventKind,             // 0x0022 kernel, inserted by CP-019
-    LockSessionKind,             // 0x0023 nv-stx-storage kernel (LK)
-    ProtectionReceiptKind,       // 0x0024 storage kernel
-    PinKind,                     // 0x0025 storage kernel
-    ProposalKind,                // 0x0026 storage kernel
-    MetadataDeploymentKind,      // 0x002C kernel at metadata-deployment bootstrap
-    AuditEventKind,              // 0x00A3 storage kernel's audit admission (SEAM-02 0.36)
+    RequestKind,    // 0x0016 receiving service, kernel-linked
+    StagingLeaseKind, // 0x0020 storage kernel
+    MvccLeaseKind,  // 0x0021 kernel, inserted by CP-019
+    OutboxEventKind, // 0x0022 kernel, inserted by CP-019
+    LockSessionKind, // 0x0023 nv-stx-storage kernel (LK)
+    ProtectionReceiptKind, // 0x0024 storage kernel
+    PinKind,        // 0x0025 storage kernel
+    ProposalKind,   // 0x0026 storage kernel
+    MetadataDeploymentKind, // 0x002C kernel at metadata-deployment bootstrap
+    AuditEventKind, // 0x00A3 storage kernel's audit admission (SEAM-02 0.36)
     ScopedCapabilityKind, // 0x00D6 lb kernel at authorization, storage kernel per PEER hop (SEAM-02 0.23)
 );
 
@@ -214,8 +214,9 @@ pub trait Issuer: sealed::Issuer {
     const PACKAGE: &'static str;
 }
 
-/// The nv-stx-lb kernel: 0x0004 `InternalGenerationId` (a PUT's, when it authorizes it; SEAM-02 0.28), 0x0016
-/// `RequestId` and 0x00D6 `ScopedCapabilityId` (SEAM-14 §3.15).
+/// The nv-stx-lb kernel: 0x0004 `InternalGenerationId` (a PUT's, when it authorizes it; SEAM-02 0.28), 0x0005
+/// `UploadId` (a CreateMultipartUpload's, pilot multipart), 0x0016 `RequestId` and 0x00D6 `ScopedCapabilityId`
+/// (SEAM-14 §3.15).
 pub enum Lb {}
 /// The nv-stx-agent kernel: 0x0016 `RequestId`, for the management requests it receives.
 pub enum Agent {}
@@ -259,7 +260,8 @@ macro_rules! issued_by {
 // SEAM-02 INV-DM-32: each kernel-linked service draws exactly the kinds its §3.2 cell names (SEAM-01 0.53)
 issued_by!(
     // 0x0004 since SEAM-02 0.28 (X7): a PUT's generation, drawn when the lb kernel authorizes it (SEAM-14 §3.15)
-    Lb => [InternalGenerationKind, RequestKind, ScopedCapabilityKind],
+    // 0x0005 (pilot multipart, XO ruling of 6 November 2026): a CreateMultipartUpload's UploadId
+    Lb => [InternalGenerationKind, UploadKind, RequestKind, ScopedCapabilityKind],
     Agent => [RequestKind],
     Kms => [RequestKind],
 );

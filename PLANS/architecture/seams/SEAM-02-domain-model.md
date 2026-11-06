@@ -232,7 +232,7 @@ names the seam that defines what the entity is; DM owns only the type and encodi
 | 0x0002 | `ns` | `NamespaceId` | Namespace | CP-023 via infrastructure catalog (MD) | DM |
 | 0x0003 | `bk` | `BucketId` | Bucket | Kernel in namespace domain (MD) | DM |
 | 0x0004 | `gn` | `InternalGenerationId` | One object publication candidate | Kernel: the nv-stx-lb kernel when it authorizes a PUT (SEAM-14 §3.15); the storage kernel at candidate creation for every other publication | DM / IO |
-| 0x0005 | `up` | `UploadId` | Multipart upload | Storage kernel | DM / IO |
+| 0x0005 | `up` | `UploadId` | Multipart upload | Kernel: the nv-stx-lb kernel when it authorizes a CreateMultipartUpload (pilot multipart, XO ruling of 6 November 2026); the storage kernel otherwise | DM / IO |
 | 0x0006 | `cm` | `CommitId` | Publication attempt identity for idempotent reconciliation | Storage kernel | IO |
 | 0x0007 | `mf` | `ManifestId` | Immutable manifest (root and pages) | Storage kernel | PF / MD |
 | 0x0008 | `rc` | `RecordId` | Immutable record/chunk | CP-014 via kernel allocation | PF |

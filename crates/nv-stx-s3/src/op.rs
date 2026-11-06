@@ -329,6 +329,28 @@ pub enum OperationArgs {
     /// HeadObject (§3.9 `HeadObject(GetArgs)`): answered by nv-stx-lb from the resolved version, never relayed, so it
     /// has no wire form (§3.9.1).
     HeadObject(GetArgs),
+    /// CreateMultipartUpload (pilot multipart): no arguments, no body; the lb kernel draws the upload's ID and it travels
+    /// in the SEAM-08 `UploadTarget`.
+    CreateMultipartUpload,
+    /// UploadPart (pilot multipart): the part number and the part's body; the upload's ID travels in the SEAM-08
+    /// `PartTarget`.
+    UploadPart(PartArgs),
+    /// CompleteMultipartUpload (pilot multipart): no arguments and no relayed body; the lb reads the part list from the
+    /// request body and it travels in the SEAM-08 `CompleteTarget`.
+    CompleteMultipartUpload,
+    /// AbortMultipartUpload (pilot multipart): no arguments, no body.
+    AbortMultipartUpload,
+}
+
+/// UploadPart's arguments (pilot multipart).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartArgs {
+    /// `partNumber`, 1..=10,000.
+    pub part_number: u16,
+    /// The part's declared logical length.
+    pub content_length: u64,
+    /// `Content-MD5`.
+    pub content_md5: Option<[u8; 16]>,
 }
 
 impl OperationArgs {
@@ -339,6 +361,10 @@ impl OperationArgs {
             OperationArgs::GetObject(_) => S3OperationId::GetObject,
             OperationArgs::DeleteObject => S3OperationId::DeleteObject,
             OperationArgs::HeadObject(_) => S3OperationId::HeadObject,
+            OperationArgs::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
+            OperationArgs::UploadPart(_) => S3OperationId::UploadPart,
+            OperationArgs::CompleteMultipartUpload => S3OperationId::CompleteMultipartUpload,
+            OperationArgs::AbortMultipartUpload => S3OperationId::AbortMultipartUpload,
         }
     }
 }

@@ -644,6 +644,125 @@ fn a_lost_delete_reselects_the_same_generation_once() {
     assert_eq!(op.session_lost(), Ok(Step::Overloaded));
 }
 
+const UPLOAD: [u8; 16] = [0x55; 16];
+
+fn dispatched(mut op: Operation) -> Operation {
+    op.reserve().expect("reserve");
+    assert_eq!(op.credit_granted(&grant()), Ok(Step::Dispatch));
+    op
+}
+
+fn part_permit(upload: &[u8], part_number: u32) -> FinalValidationPermit {
+    FinalValidationPermit {
+        target: Some(PermitTarget {
+            kind: Some(permit_target::Kind::Part(PermitPart {
+                commit_id: COMMIT.to_vec(),
+                upload_id: upload.to_vec(),
+                part_number,
+                generation: GEN.to_vec(),
+            })),
+        }),
+        ..permit(10)
+    }
+}
+
+fn staged(upload: &[u8], part_number: u32) -> Completed {
+    completed(outcome::Kind::PartStaged(PartStaged {
+        upload_id: upload.to_vec(),
+        part_number,
+        part_generation: 1,
+        etag: b"\"5d\"".to_vec(),
+        commit_id: COMMIT.to_vec(),
+    }))
+}
+
+fn streaming_part() -> Operation {
+    let mut op = dispatched(Operation::part(scope(), UPLOAD.to_vec(), 2));
+    assert_eq!(op.on_accepted(&accepted_put()), Ok(Step::Continue));
+    op.window_posted(0, 10).expect("w0");
+    op
+}
+
+/// Pilot multipart. PRESERVE: an UploadPart streams as a PUT does, its permit is a `PermitPart` for its own upload and
+/// part, and its outcome is `PartStaged` naming them. DENY: a `PermitPut`, a permit for another part or upload, and a
+/// `PartStaged` naming another part or upload.
+#[test]
+fn a_part_streams_as_a_put_and_completes_only_for_its_part() {
+    let mut op = streaming_part();
+    assert!(matches!(
+        op.finish_body(part_permit(&UPLOAD, 2), &key()),
+        Ok(Step::Send(_))
+    ));
+    assert!(matches!(
+        op.on_completed(&staged(&UPLOAD, 2)),
+        Ok(Step::Done(outcome::Kind::PartStaged(_)))
+    ));
+    for (p, why) in [
+        (permit(10), "a PUT's permit"),
+        (part_permit(&UPLOAD, 3), "another part"),
+        (part_permit(&[0x56; 16], 2), "another upload"),
+    ] {
+        assert!(streaming_part().finish_body(p, &key()).is_err(), "{why}");
+    }
+    for (c, why) in [
+        (staged(&UPLOAD, 3), "another part"),
+        (staged(&[0x56; 16], 2), "another upload"),
+    ] {
+        let mut op = streaming_part();
+        op.finish_body(part_permit(&UPLOAD, 2), &key())
+            .expect("permit");
+        assert!(op.on_completed(&c).is_err(), "{why}");
+    }
+}
+
+/// Pilot multipart. PRESERVE: a unary Create or Abort completes with `Meta` naming its upload; a unary Complete with
+/// `Committed` naming its generation and no public version. DENY: another upload or generation, a public version, an
+/// `Accepted`, and a lost session after the Dispatch, which is an unknown outcome, never a replay.
+#[test]
+fn unary_multipart_steps_complete_only_for_what_they_name_and_are_never_replayed() {
+    let meta = |u: &[u8]| {
+        completed(outcome::Kind::Meta(MetaDone {
+            upload_id: u.to_vec(),
+        }))
+    };
+    let upload = || dispatched(Operation::upload(scope(), UPLOAD.to_vec()));
+    assert!(matches!(
+        upload().on_completed(&meta(&UPLOAD)),
+        Ok(Step::Done(outcome::Kind::Meta(_)))
+    ));
+    assert!(upload().on_completed(&meta(&[0x56; 16])).is_err());
+    assert!(upload().on_accepted(&accepted_put()).is_err());
+    let mut lost = upload();
+    assert_eq!(lost.session_lost(), Ok(Step::Fail(Failure::OutcomeUnknown)));
+    assert_eq!(lost.state(), State::Failed);
+
+    let complete = || dispatched(Operation::complete(scope(), GEN.to_vec()));
+    let mut c = committed(b"\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1\xC1");
+    c.public_version_id = Vec::new();
+    assert!(matches!(
+        complete().on_completed(&completed(outcome::Kind::Committed(c.clone()))),
+        Ok(Step::Done(outcome::Kind::Committed(_)))
+    ));
+    let mut other = c.clone();
+    other.internal_generation = vec![0x78; 16];
+    assert!(
+        complete()
+            .on_completed(&completed(outcome::Kind::Committed(other)))
+            .is_err()
+    );
+    let mut versioned = c;
+    versioned.public_version_id = b"null".to_vec();
+    assert!(
+        complete()
+            .on_completed(&completed(outcome::Kind::Committed(versioned)))
+            .is_err()
+    );
+    assert_eq!(
+        complete().session_lost(),
+        Ok(Step::Fail(Failure::OutcomeUnknown))
+    );
+}
+
 #[test]
 fn terminal_states_refuse_everything() {
     let mut op = permit_sent_put();

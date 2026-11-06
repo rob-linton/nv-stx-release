@@ -603,24 +603,83 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 }
 
 #[test]
-fn ct_s3_50_an_unserved_delete_is_501_before_any_lookup() {
-    // AbortMultipartUpload (a DELETE with `uploadId`) is not DeleteObject and is not served
-    let abort = signed_query_at(
-        "DELETE",
+fn ct_s3_50_an_unserved_operation_is_501_before_any_lookup() {
+    // CopyObject (a PUT with `x-amz-copy-source`) is not PutObject and is not served
+    let copy = signed_at(
+        "PUT",
         NAME,
         "/own/k",
-        "uploadId=u1",
-        &[],
+        &[("content-length", "0"), ("x-amz-copy-source", "/own/src")],
         OWNER_KEY,
         SECRET,
         0,
     );
-    let (a, d) = one("p-del", world(), abort);
-    assert_refused(&a, 501, "NotImplemented", "AbortMultipartUpload");
+    let (a, d) = one("p-del", world(), copy);
+    assert_refused(&a, 501, "NotImplemented", "CopyObject");
     assert_eq!(a.stage, Stage::OpGate);
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
     let (a, _) = one("p-del-ok", world(), get_own());
     assert_authorized(&a, "GetObject");
+}
+
+/// Pilot multipart (row L): each step is authorized on the object, Create, UploadPart and Complete as `s3:PutObject`
+/// and Abort as `s3:AbortMultipartUpload`. DENY: a non-owner is refused 403 `AUZ_DENIED`. PRESERVE: the bucket owner is
+/// authorized.
+#[test]
+fn ct_s3_50_multipart_a_non_owner_is_denied_and_the_owner_is_authorized() {
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    type Headers<'a> = &'a [(&'a str, &'a str)];
+    let cl: Headers<'_> = &[("content-length", "0")];
+    let steps: [(S3OperationId, &str, String, Headers<'_>); 4] = [
+        (
+            S3OperationId::CreateMultipartUpload,
+            "POST",
+            "uploads".to_owned(),
+            &[],
+        ),
+        (
+            S3OperationId::UploadPart,
+            "PUT",
+            format!("partNumber=1&{UP}"),
+            cl,
+        ),
+        (
+            S3OperationId::CompleteMultipartUpload,
+            "POST",
+            UP.to_owned(),
+            cl,
+        ),
+        (
+            S3OperationId::AbortMultipartUpload,
+            "DELETE",
+            UP.to_owned(),
+            &[],
+        ),
+    ];
+    for (op, method, query, extra) in steps {
+        let other = signed_query_at(
+            method,
+            NAME,
+            "/own/k",
+            &query,
+            extra,
+            OTHER_KEY,
+            OTHER_SECRET,
+            0,
+        );
+        let own = signed_query_at(method, NAME, "/own/k", &query, extra, OWNER_KEY, SECRET, 0);
+        let (a, _) = answers(
+            "p-mpu-owner",
+            world(),
+            directory(NAME),
+            true,
+            vec![(NAME, other), (NAME, own)],
+        );
+        assert_refused(&a[0], 403, "AccessDenied", &format!("a non-owner {op:?}"));
+        assert_eq!(a[0].code, auz::AUZ_DENIED);
+        assert_authorized(&a[1], &format!("the bucket owner's {op:?}"));
+        assert_eq!(a[1].op, Some(op));
+    }
 }
 
 /// XO ruling R2: a key DELETE is authorized as `s3:DeleteObject` on the object. DENY: a non-owner is refused 403
@@ -2401,21 +2460,21 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             O::UploadPart,
             "PUT",
             "/own/k",
-            "partNumber=1&uploadId=u1",
+            "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
             CL,
         ),
         (
             O::CompleteMultipartUpload,
             "POST",
             "/own/k",
-            "uploadId=u1",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
             CL,
         ),
         (
             O::AbortMultipartUpload,
             "DELETE",
             "/own/k",
-            "uploadId=u1",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
             &[],
         ),
     ];
@@ -2504,6 +2563,17 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     assert_eq!(
         authz::action_of(S3OperationId::DeleteBucket),
         Some("s3:DeleteBucket")
+    );
+    for op in [
+        S3OperationId::CreateMultipartUpload,
+        S3OperationId::UploadPart,
+        S3OperationId::CompleteMultipartUpload,
+    ] {
+        assert_eq!(authz::action_of(op), Some("s3:PutObject"), "{op:?}");
+    }
+    assert_eq!(
+        authz::action_of(S3OperationId::AbortMultipartUpload),
+        Some("s3:AbortMultipartUpload")
     );
 }
 
