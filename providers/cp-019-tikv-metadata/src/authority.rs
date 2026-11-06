@@ -652,6 +652,17 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     })
 }
 
+/// Keys per TiKV batch read in [`PolicySnapshot::get_many`] (the client splits a batch by region; this bounds one
+/// request's size).
+const GET_MANY_CHUNK: usize = 1024;
+
+/// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a
+/// key the store did not return. A key asked twice gets its value twice.
+fn in_key_order(keys: &[Vec<u8>], pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Option<Vec<u8>>> {
+    let found: std::collections::HashMap<Vec<u8>, Vec<u8>> = pairs.into_iter().collect();
+    keys.iter().map(|k| found.get(k).cloned()).collect()
+}
+
 /// A read-only TiKV snapshot for the LB adapter (SEAM-03 §3.16 skeleton item (d)): reads only, at one timestamp.
 pub struct TikvPolicySnapshot {
     snap: tikv_client::Snapshot,
@@ -664,6 +675,22 @@ impl PolicySnapshot for TikvPolicySnapshot {
             .get(key)
             .await
             .map_err(|e| map_client_error(&e, None))
+    }
+
+    async fn get_many(&mut self, keys: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(GET_MANY_CHUNK) {
+            // SEAM-03 INV-MD-19: one batch read per chunk at the snapshot's timestamp; a store failure is its class
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = self
+                .snap
+                .batch_get(chunk.to_vec())
+                .await
+                .map_err(|e| map_client_error(&e, None))?
+                .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                .collect();
+            out.extend(in_key_order(chunk, pairs));
+        }
+        Ok(out)
     }
 
     async fn scan(

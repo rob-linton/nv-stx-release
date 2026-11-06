@@ -847,3 +847,29 @@ fn the_fence_and_lock_keys_are_scoped() {
     };
     assert_ne!(lock.encode(&a).unwrap(), lock.encode(&b).unwrap());
 }
+
+/// D37: a batch read's pairs come back in any order and only for present keys; `get_many` answers one value per key,
+/// in key order, `None` for an absent key and the same value for a key asked twice (never shifted or dropped).
+#[test]
+fn get_many_answers_in_key_order_with_absences_and_repeats() {
+    let keys = vec![
+        b"k3".to_vec(),
+        b"k1".to_vec(),
+        b"k9".to_vec(),
+        b"k1".to_vec(),
+    ];
+    let pairs = vec![
+        (b"k1".to_vec(), b"v1".to_vec()),
+        (b"k3".to_vec(), b"v3".to_vec()),
+    ];
+    assert_eq!(
+        in_key_order(&keys, pairs),
+        vec![
+            Some(b"v3".to_vec()),
+            Some(b"v1".to_vec()),
+            None,
+            Some(b"v1".to_vec())
+        ]
+    );
+    assert!(in_key_order(&[], Vec::new()).is_empty());
+}
