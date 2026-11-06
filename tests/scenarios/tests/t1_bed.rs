@@ -206,6 +206,7 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
         "D11",
         "D12",
         "warp",
+        "stages-be-kit",
         "nvstx-launcher",
         "A3.1",
         "A3.1-storage",
@@ -3179,4 +3180,65 @@ print(json.dumps(out))
     assert_eq!(r["late"], 0, "{r}");
     // the body returns (None) to closing with every arm stopped
     assert_eq!(r["body"], json!([null, ["minio", "nvstx"], true]));
+}
+
+/// A6.3: stages B and E run on the storage host with T0's tools and flags (t0.sh L139-141), each tool's raw output kept
+/// in the outbox and its exit status recorded, reporting only; precheck refuses a bindir without the tools, a tool
+/// that is not executable, or one that SHA256SUMS does not list (preflight's `sha256sum -c` checks only what it lists).
+#[test]
+fn stages_b_and_e_run_t0s_tools_from_a_checked_bindir() {
+    let d = scratch("stagesbe");
+    let r = py(&format!(
+        r#"
+import t1_bed_run as m, t1_bed, os
+b = {d:?}
+out = {{'empty': t1_bed.stages_be_kit_missing(b), 'none': t1_bed.stages_be_kit_missing(None)}}
+for n in ('membw', 'crypto-bench'):
+    open(os.path.join(b, n), 'w').write('x'); os.chmod(os.path.join(b, n), 0o755)
+open(os.path.join(b, 'SHA256SUMS'), 'w').write('0' * 64 + '  membw\n' + '0' * 64 + '  crypto-bench\n')
+out['full'] = t1_bed.stages_be_kit_missing(b)
+open(os.path.join(b, 'SHA256SUMS'), 'w').write('0' * 64 + '  membw\n')
+out['unlisted'] = t1_bed.stages_be_kit_missing(b)
+open(os.path.join(b, 'SHA256SUMS'), 'w').write('0' * 64 + '  membw\n' + '0' * 64 + ' *crypto-bench\n')
+os.chmod(os.path.join(b, 'membw'), 0o644)
+out['noexec'] = t1_bed.stages_be_kit_missing(b)
+# the stage step: the storage host is scripted; the tools exit 0, 0 and 3
+calls, rcs = [], iter([0, 0, 3])
+R = m.Run.__new__(m.Run)
+R.cfg, R.st, R.bin, R.rem = {{'arch': 'x86_64'}}, 'st', '/b', '/r'
+R.run = lambda h, a, timeout=None: (calls.append([h, a, timeout]) or (next(rcs), '', ''))
+out['be'] = R.stages_be()
+out['calls'] = calls
+print(json.dumps(out))
+"#
+    ));
+    assert_eq!(r["empty"], json!(["membw", "crypto-bench"]), "{r}");
+    assert_eq!(r["none"], json!(["membw", "crypto-bench"]));
+    assert_eq!(r["full"], json!([]));
+    assert_eq!(r["unlisted"], json!(["crypto-bench"]), "an unlisted tool is unchecked");
+    assert_eq!(r["noexec"], json!(["membw"]), "a `*` (binary mode) listing counts");
+    // T0's flags, on the storage host, each redirected into the outbox, with T0's per-step budgets
+    let calls = r["calls"].as_array().unwrap();
+    let cmd = |i: usize| calls[i][1][2].as_str().unwrap().to_owned();
+    assert!(calls.iter().all(|c| c[0] == "st" && c[1][0] == "sh"));
+    assert_eq!(
+        cmd(0),
+        "/b/membw --mib 8192 --threads 1 --reps 5 > /r/out/stage-b-membw-1.txt 2>&1"
+    );
+    assert_eq!(
+        cmd(1),
+        "/b/membw --mib 8192 --threads all --reps 5 > /r/out/stage-b-membw-all.txt 2>&1"
+    );
+    assert_eq!(
+        cmd(2),
+        "/b/crypto-bench --reps 3 --label d36-t1-x86-64 > /r/out/stage-e-crypto-bench.txt 2>&1"
+    );
+    assert_eq!(
+        calls.iter().map(|c| c[2].clone()).collect::<Vec<_>>(),
+        [json!(300), json!(300), json!(1800)]
+    );
+    // a failing tool is recorded, never a reason to stop: all three ran
+    assert_eq!(r["be"]["e-crypto-bench"]["rc"], 3);
+    assert_eq!(r["be"]["b-membw-1"]["raw"], "stage-b-membw-1.txt");
+    std::fs::remove_dir_all(d).unwrap();
 }
