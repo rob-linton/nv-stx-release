@@ -37,7 +37,7 @@ use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
-use nv_stx_object_io::pipeline::reclaim::{LiveLeases, Superseded};
+use nv_stx_object_io::pipeline::reclaim::LiveLeases;
 use nv_stx_object_io::pipeline::reconcile::{self, CommitTarget, Resolution};
 use nv_stx_rpc::exec::server::Timeouts;
 use nv_stx_rpc::proto;
@@ -166,17 +166,10 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         if let (Some(sealer), Some(at)) = (self.3, out.audit) {
             sealer.committed(req.ctx, req.put.bucket, at.partition);
         }
-        if let (Some((reclaimer, cap)), Some(generation)) = (self.1, out.superseded) {
-            reclaimer.superseded(
-                req.ctx,
-                cap,
-                Superseded {
-                    bucket: req.put.bucket,
-                    key: req.put.key.clone(),
-                    generation,
-                    root: None,
-                },
-            );
+        // WP-D0-13 task 6: an overwrite's handoff committed with it (its gc.handoff event); the namespace is noted so
+        // CP-017's consumer reads it
+        if let Some((reclaimer, cap)) = self.1 {
+            reclaimer.note(req.ctx, cap);
         }
         Ok(out)
     }
@@ -209,16 +202,10 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                     if let Some(sealer) = self.3 {
                         sealer.committed_somewhere(ctx, put.bucket);
                     }
-                    // WP-D0-13 task 6: the lost answer named no superseded version; CP-017 finds the one before this
-                    // stream's own version through the version-order index (its recheck keeps a reachable one)
-                    if let (Some((reclaimer, cap)), true) = (self.1, version_commit == commit_id) {
-                        reclaimer.reconciled_overwrite(
-                            ctx,
-                            cap,
-                            put.bucket,
-                            put.key.clone(),
-                            version_seq,
-                        );
+                    // WP-D0-13 task 6: a lost answer loses no handoff (it committed with the overwrite); the namespace
+                    // is noted so CP-017's consumer reads it
+                    if let Some((reclaimer, cap)) = self.1 {
+                        reclaimer.note(ctx, cap);
                     }
                     Reconciled::Committed {
                         version_commit,

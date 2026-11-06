@@ -43,7 +43,7 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
     create_upload,
 };
-use nv_stx_object_io::pipeline::reclaim::{AbortedUpload, Superseded, version_root};
+use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
@@ -1146,22 +1146,12 @@ impl SessionExec {
             }
         });
         match done {
-            Ok((deleted, root)) => {
+            Ok((deleted, _root)) => {
                 tracing::info!("exec: DELETE committed (pilot)");
-                // WP-D0-13 task 6: after the commit, the removed version goes to CP-017 with the root its transaction read
-                if let Some(root) = root {
-                    let cap = *a.capability.header().capability_id.as_bytes();
-                    self.host.reclaim.superseded(
-                        &a.ctx,
-                        cap,
-                        Superseded {
-                            bucket,
-                            key: key.clone(),
-                            generation: deleted,
-                            root: Some(root),
-                        },
-                    );
-                }
+                // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
+                // namespace is noted so CP-017's consumer reads it
+                let cap = *a.capability.header().capability_id.as_bytes();
+                self.host.reclaim.note(&a.ctx, cap);
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
@@ -1236,19 +1226,11 @@ impl SessionExec {
             UploadOp::Create => self.host.rt.block_on(create_upload(md, &req)),
             UploadOp::Abort => {
                 let done = self.host.rt.block_on(abort_upload(md, &req));
-                // WP-D0-13 task 6: after the Abort commits, its committed parts go to CP-017 (SEAM-05 INV-IO-23)
+                // WP-D0-13 task 6: the parts' handoff committed with the Abort (its gc.handoff event; SEAM-05
+                // INV-IO-23); the namespace is noted so CP-017's consumer reads it
                 if done.is_ok() {
                     let cap = *a.capability.header().capability_id.as_bytes();
-                    self.host.reclaim.aborted(
-                        &a.ctx,
-                        cap,
-                        AbortedUpload {
-                            bucket,
-                            key: key.clone(),
-                            upload: upload_id,
-                            generation,
-                        },
-                    );
+                    self.host.reclaim.note(&a.ctx, cap);
                 }
                 done
             }

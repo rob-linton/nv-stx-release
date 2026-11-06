@@ -1777,3 +1777,114 @@ fn preserve_profile_context_carries_the_policy_generation() {
         assert!(a[26..32].iter().all(|x| *x == 0), "reserved bytes zero");
     }
 }
+
+/// WP-D0-13 task 6 PR-2 (the XO's condition 3): a chunked PUT that fails between its chunk staging and its version
+/// commit (the second chunk's commit undetermined) leaves its first chunk's rows `Protected` and its StagedChunks
+/// handoff. CP-017's outbox consumer waits while a request still holds the PUT's lease; once none does, it retires
+/// exactly those rows, and its persisted cursor makes a second pass a no-op. PRESERVE: a chunked PUT that published
+/// hands the same event over, and the consumer retires nothing of it (its version references the chunks).
+#[test]
+fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_consumer() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::authority::RecordDirectoryKey;
+    use nv_stx_metadata::records::record_directory::{ProtectionState, RecordDirectoryEntry};
+
+    let b = body(4096 * 20);
+    let ctx = context();
+    let st = MemStore::default();
+    let put = put_req(b.len() as u64);
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(&b, &mut ids)).unwrap();
+    let ready = s.finish().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256())
+        .unwrap();
+    let chunks = chunk_ids(chunk_count(ready.receipts().len()));
+    let req = || PublishRequest {
+        ctx: &ctx,
+        put: &put,
+        verdict: &v,
+        commit_id: commit(),
+        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+        receipts: ready.receipts(),
+        etag: b"\"e\"".to_vec(),
+        committed_at_ns: 1,
+        placement_generation: 1,
+        chunks: &chunks,
+        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+        staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+    };
+    let state = |md: &Mem, i: usize| {
+        read::<RecordDirectoryEntry>(
+            md,
+            &ctx,
+            &RecordDirectoryKey {
+                record: ready.receipts()[i].record_id,
+            },
+        )
+        .map(|r| r.record.protection_state)
+    };
+    let next = std::cell::Cell::new(0u8);
+    let mint = || {
+        next.set(next.get() + 1);
+        Ok(
+            CommitId::from_bytes([0xE7, next.get(), 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+                .unwrap(),
+        )
+    };
+    let maint = nv_stx_metadata::authority::MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+        ),
+    );
+    let p = partition(put.bucket, &put.key);
+    let live = LiveLeases::default();
+    let consume = |md: &Mem| {
+        block_on(consume_handoffs(
+            md, &maint, p, put.bucket, &live, 7_000, mint,
+        ))
+        .unwrap()
+    };
+
+    // the failed PUT: the first chunk is staged, the second chunk's commit is undetermined
+    let md = Mem::default();
+    md.0.lock().unwrap().ambiguous_on.insert(2);
+    assert_eq!(
+        block_on(publish(&md, &req())).unwrap_err().code(),
+        io::IO_CANDIDATE_ABANDONED
+    );
+    let protected = Some(ProtectionState::Protected as i32);
+    assert!((0..16).all(|i| state(&md, i) == protected));
+    // a request still holds the lease (the PUT could still publish): the consumer waits, its cursor unmoved
+    let hold = live.hold(lease());
+    let c = consume(&md);
+    assert!(c.stopped && c.events == 0 && c.retired_rows == 0);
+    assert!((0..16).all(|i| state(&md, i) == protected));
+    drop(hold);
+    // no holder: exactly the staged rows retire, and the cursor moves past the handoff
+    let c = consume(&md);
+    assert_eq!((c.events, c.retired_rows, c.stopped), (1, 16, false));
+    let retiring = Some(ProtectionState::Retiring as i32);
+    assert!((0..16).all(|i| state(&md, i) == retiring));
+    assert!((16..20).all(|i| state(&md, i).is_none()), "never staged");
+    // the persisted cursor: a second pass reads nothing new
+    assert_eq!(consume(&md), Default::default());
+
+    // PRESERVE: the PUT that published hands the same event over; nothing of it retires
+    let md = Mem::default();
+    block_on(publish(&md, &req())).unwrap();
+    let c = consume(&md);
+    assert_eq!(
+        (c.events, c.retired_rows, c.stopped),
+        (2, 0, false),
+        "the handoff and the audit event"
+    );
+    assert!((0..20).all(|i| state(&md, i) == protected));
+}

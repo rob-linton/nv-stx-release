@@ -371,6 +371,33 @@ impl GuardedTxn for MemTxn {
         self.fence_check(expected)?;
         self.read(k)
     }
+    // WP-D0-13 task 6 PR-2: the committed rows of the partition after `after`, as CP-019 reads them (SEAM-03's own key
+    // range and decoders), for CP-017's outbox consumer
+    async fn outbox_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> Result<
+        Vec<(
+            nv_stx_metadata::authority::OutboxEventKey,
+            nv_stx_metadata::records::outbox::OutboxEvent,
+        )>,
+        NvStxError,
+    > {
+        use nv_stx_metadata::authority::{OutboxEventKey, outbox_after_range};
+        use nv_stx_metadata::records::outbox::OutboxEvent;
+        let r = outbox_after_range(&self.scope, partition, after)?;
+        let s = self.store.lock().unwrap();
+        let mut out = Vec::new();
+        for (k, (b, _)) in s.rows.range(r.start..r.end).take(limit as usize) {
+            out.push((
+                OutboxEventKey::decode_under(&self.scope, k)?,
+                OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION)?,
+            ));
+        }
+        Ok(out)
+    }
     async fn commit(self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, NvStxError> {
         let mut s = self.store.lock().unwrap();
         s.commits += 1;

@@ -24,6 +24,7 @@
 //! crashed). Residuals: an aborted multipart upload's committed parts keep `Protected` rows and are not reclaimed; a
 //! commit left ambiguous at its request's end that applies later than the grace would find its records gone (TiKV
 //! resolves a commit within its lock TTL, far below the 1 hour default grace).
+use super::gc_handoff::Handoff;
 use super::manifest_walk::{Descent, Next};
 use aws_lc_rs::digest::SHA256;
 use nv_stx_encoded_store::store::{EncodedStore, ScannedSegment, StoreScope};
@@ -32,11 +33,13 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
-    MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey,
-    RecordDirectoryKey, TxnOptions,
+    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MetadataAuthority,
+    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
+    ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, TxnOptions,
 };
+use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
+use nv_stx_metadata::records::outbox::{OutboxConsumer, class_of};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -416,6 +419,9 @@ enum Recheck<'a> {
     Version(&'a Superseded),
     /// The upload is still `Aborted` (terminal: no Complete can reference its parts).
     Upload(&'a AbortedUpload),
+    /// (PR-2) No version of the chunked PUT's generation exists, read locked, so a version commit of that generation
+    /// conflicts with the flip instead of publishing over `Retiring` rows.
+    Staged(&'a StagedChunks),
 }
 
 impl Recheck<'_> {
@@ -423,6 +429,14 @@ impl Recheck<'_> {
         match self {
             Self::Version(s) => Ok(unreachable_root(txn, s).await?.is_some()),
             Self::Upload(u) => aborted(txn, u).await,
+            Self::Staged(c) => Ok(txn
+                .get_for_update::<ObjectVersion>(&ObjectVersionKey {
+                    bucket: c.bucket,
+                    key: c.key.clone(),
+                    generation: c.generation,
+                })
+                .await?
+                .is_none()),
         }
     }
 
@@ -435,6 +449,14 @@ impl Recheck<'_> {
                 bucket_id: u.bucket.as_bytes().to_vec(),
                 key: u.key.as_bytes().to_vec(),
                 generation: u.generation.as_bytes().to_vec(),
+                expires_after_ns: 0,
+            },
+            Self::Staged(c) => PublicationMarker {
+                commit_id: commit_id.as_bytes().to_vec(),
+                outcome: MarkerOutcome::Committed as i32,
+                bucket_id: c.bucket.as_bytes().to_vec(),
+                key: c.key.as_bytes().to_vec(),
+                generation: c.generation.as_bytes().to_vec(),
                 expires_after_ns: 0,
             },
         }
@@ -625,6 +647,19 @@ async fn part_records<T: GuardedTxn>(
         .try_into()
         .map_err(|_| bad())?;
     let manifest = ManifestId::from_bytes(id).map_err(|_| bad())?;
+    staged_page_records(txn, scope, manifest).await
+}
+
+/// The records of a staged manifest's page 0 (a committed part, or a chunk a chunked PUT staged), checked as Complete
+/// checks a part: a root leaf page of this manifest and this namespace (SEAM-04 INV-PF-33). No page: none. A page
+/// that is not is `ERR_INTERNAL`.
+async fn staged_page_records<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    manifest: ManifestId,
+) -> Result<Vec<RecordId>, NvStxError> {
+    let bad = || refuse(err::ERR_INTERNAL);
+    let id = *manifest.as_bytes();
     let Some(page) = txn
         .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
         .await?
@@ -888,6 +923,277 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
             Ok(false)
         }
     }
+}
+
+/// (PR-2) The chunks a chunked PUT staged under `lease`, as its [`Handoff::StagedChunks`] names them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedChunks {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    /// The PUT's generation: its version, if it ever committed, is `(bucket, key, generation)`.
+    pub generation: InternalGenerationId,
+    /// The PUT's staging lease, held in [`LiveLeases`] while the PUT runs.
+    pub lease: StagingLeaseId,
+    pub chunks: Vec<ManifestId>,
+}
+
+/// (PR-2) Marks the records of the chunks `c` names `Retiring` at `now_ms` when the chunked PUT that staged them never
+/// published: no request of this process holds its lease (it returned, failed or died with a restart), and no version
+/// of its generation exists, rechecked locked in each flip transaction (a version committing meanwhile conflicts).
+/// `None` while the lease is live (the PUT may still publish: the caller waits); otherwise the rows flipped. A PUT that
+/// published retires nothing here: its version references the chunks, and an overwrite or DELETE hands that version
+/// over in its own event.
+///
+/// # Errors
+/// Store errors, an undetermined commit (a flip is idempotent), and a damaged chunk page (`ERR_INTERNAL`).
+pub async fn retire_staged_chunks<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    c: &StagedChunks,
+    live: &LiveLeases,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    if live.is_live(c.lease) {
+        return Ok(None);
+    }
+    let records = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let found = async {
+            if !Recheck::Staged(c).holds(&mut txn).await? {
+                return Ok(None);
+            }
+            let mut out = Vec::new();
+            for m in &c.chunks {
+                out.extend(staged_page_records(&mut txn, scope, *m).await?);
+            }
+            Ok::<_, NvStxError>(Some(out))
+        }
+        .await;
+        let _ = txn.rollback().await;
+        match found? {
+            Some(mut r) => {
+                r.sort_unstable();
+                r.dedup();
+                r
+            }
+            None => return Ok(Some(0)),
+        }
+    };
+    let flipped = flip(md, scope, &records, now_ms, &mut mint, Recheck::Staged(c)).await?;
+    if flipped > 0 {
+        tracing::info!(
+            rows = flipped,
+            origin = ORIGIN,
+            "io.reclaim: an unpublished chunked PUT's staged records are retiring"
+        );
+    }
+    Ok(Some(flipped))
+}
+
+/// (PR-2) The consumer ID of CP-017's persisted outbox cursor rows (OutboxConsumer `0x72`, one per partition).
+pub const RECLAIM_CONSUMER: &str = "cp017.reclaim";
+/// The key part of the publication marker a cursor advance commits under (SEAM-20 INV-ERR-13).
+const CURSOR_MARKER_KEY: &[u8] = b"cp017-cursor";
+
+/// What one [`consume_handoffs`] did in its partition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Consumed {
+    /// The events the cursor moved past (every class; only `gc.handoff` is acted on).
+    pub events: usize,
+    /// The rows the handoffs retired.
+    pub retired_rows: usize,
+    /// The cursor stopped at a handoff that is not due yet (a chunked PUT still holding its lease) or that failed.
+    pub stopped: bool,
+}
+
+/// (PR-2) CP-017's durable consumer of `partition` (WP-D0-13 task 6; the XO's ruling of 7 November 2026): reads the
+/// events after its persisted cursor (at most `MAX_OUTBOX_READ`), acts on each `gc.handoff` in order through the
+/// rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), skips every other class,
+/// and stops at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
+/// transaction at the revision it was read at (a concurrent consumer's advance wins and this one's work, idempotent,
+/// is simply repeated by nobody). A crash between a retire and the advance repeats the retire, which finds the rows
+/// already `Retiring`. Every retire rechecks the object's current state, so nothing here depends on the order of one
+/// object's events across partitions (a change of the partition count moves an object's later events to another
+/// partition). `marker_bucket` is a bucket of the namespace, named by the advance's publication marker.
+///
+/// # Errors
+/// Store errors reading the cursor or the events, or advancing the cursor; a retire's error only stops the run.
+pub async fn consume_handoffs<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    partition: u16,
+    marker_bucket: BucketId,
+    live: &LiveLeases,
+    now_ms: u64,
+    mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Consumed, NvStxError> {
+    let ck = OutboxConsumerKey {
+        consumer_id: RECLAIM_CONSUMER.into(),
+        partition,
+    };
+    let (cursor, page) = {
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let read = async {
+            let cursor = txn.get::<OutboxConsumer>(&ck).await?;
+            let acked = cursor.as_ref().map_or(0, |c| c.record.acked_order);
+            let page = txn.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+            Ok::<_, NvStxError>((cursor, page))
+        }
+        .await;
+        let _ = txn.rollback().await;
+        read?
+    };
+    let acked = cursor.as_ref().map_or(0, |c| c.record.acked_order);
+    let mut done = Consumed::default();
+    let mut reached = acked;
+    for (k, ev) in &page {
+        if class_of(&ev.r#type) == Some(EventClass::GcHandoff) {
+            let Some(h) = Handoff::decode(&ev.data) else {
+                // CP-019 checked the envelope; a payload this build cannot read is left behind, never guessed at
+                tracing::warn!(
+                    partition,
+                    order = k.commit_order,
+                    origin = ORIGIN,
+                    "io.reclaim: a gc.handoff payload does not decode; skipped"
+                );
+                reached = k.commit_order;
+                done.events += 1;
+                continue;
+            };
+            let r = match h {
+                Handoff::Superseded {
+                    bucket,
+                    key,
+                    generation,
+                } => {
+                    let s = Superseded {
+                        bucket,
+                        key,
+                        generation,
+                        root: None,
+                    };
+                    retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
+                }
+                Handoff::Deleted {
+                    bucket,
+                    key,
+                    generation,
+                    root,
+                } => {
+                    let s = Superseded {
+                        bucket,
+                        key,
+                        generation,
+                        root: Some(root),
+                    };
+                    retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
+                }
+                Handoff::Aborted {
+                    bucket,
+                    key,
+                    upload,
+                    generation,
+                } => {
+                    let u = AbortedUpload {
+                        bucket,
+                        key,
+                        upload,
+                        generation,
+                    };
+                    retire_aborted_upload(md, scope, &u, now_ms, &mut mint)
+                        .await
+                        .map(Some)
+                }
+                Handoff::StagedChunks {
+                    bucket,
+                    key,
+                    generation,
+                    lease,
+                    chunks,
+                } => {
+                    let c = StagedChunks {
+                        bucket,
+                        key,
+                        generation,
+                        lease,
+                        chunks,
+                    };
+                    retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
+                }
+            };
+            match r {
+                Ok(Some(n)) => done.retired_rows += n,
+                Ok(None) => {
+                    done.stopped = true;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(partition, order = k.commit_order, code = %e.code(), origin = ORIGIN,
+                        "io.reclaim: a handoff was not retired; the cursor waits before it");
+                    done.stopped = true;
+                    break;
+                }
+            }
+        }
+        reached = k.commit_order;
+        done.events += 1;
+    }
+    if reached == acked {
+        return Ok(done);
+    }
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let advance = async {
+        let now = txn.get_for_update::<OutboxConsumer>(&ck).await?;
+        if now.as_ref().map(|c| c.revision) != cursor.as_ref().map(|c| c.revision) {
+            return Ok(false);
+        }
+        let fence = cursor.as_ref().map_or(1, |c| c.record.consumer_fence);
+        txn.put_if_revision(
+            &ck,
+            &OutboxConsumer {
+                consumer_id: RECLAIM_CONSUMER.into(),
+                mandatory: false,
+                class_filter: vec![EventClass::GcHandoff.as_str().into()],
+                max_evidence_version: 0,
+                acked_order: reached,
+                consumer_fence: fence,
+                updated_ns: i64::try_from(now_ms)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1_000_000),
+            },
+            cursor.as_ref().map(|c| c.revision),
+        )?;
+        Ok::<_, NvStxError>(true)
+    }
+    .await;
+    match advance {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = txn.rollback().await;
+            return Ok(Consumed { events: 0, ..done });
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    }
+    let marker = PublicationMarker {
+        commit_id: mint()?.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: marker_bucket.as_bytes().to_vec(),
+        key: CURSOR_MARKER_KEY.to_vec(),
+        generation: mint()?.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
+    txn.commit(Some(marker)).await?;
+    Ok(done)
 }
 
 #[cfg(test)]
