@@ -27,7 +27,8 @@
 //! --defined-only` of each built binary. It fails on any `<T as …AuthorizationEvaluator>` symbol whose `T` is not one of
 //! [`ALLOWED_ARTIFACT_EVALUATORS`]. `T` is read back to its matching `<`, and a type that cannot be read is a failure.
 //! It also fails on an allow-all name among a symbol's identifiers, and on a listing with no symbols, because a
-//! stripped binary proves nothing. Its oracles are a planted listing (`planted.nm.in`) and a verbatim excerpt of the
+//! stripped binary proves nothing. A name `nm -C` leaves mangled (binutils 2.38 keeps a v0 name with a `.llvm.<n>`
+//! suffix mangled) is demangled through `c++filt`; one still mangled after that fails, because the scan cannot see it. Its oracles are a planted listing (`planted.nm.in`) and a verbatim excerpt of the
 //! pilot nv-stx-lb's listing (`lb-pilot.nm.in`).
 //!
 //! Not covered here: the runtime readiness refusal of the plan. The lb's runtime half is SEAM-14
@@ -88,12 +89,17 @@ const FEATURE: &str =
 /// The trait half of an `<T as …AuthorizationEvaluator>` in a demangled symbol.
 const SYMBOL_IMPL: &str = r"\s+as\s+[A-Za-z0-9_:]*\bAuthorizationEvaluator>";
 
+/// A symbol name nm did not demangle: Rust legacy (`_ZN…`) or v0 (`_R` and a tag) mangling. None is left in the pilot
+/// lb's `nm -C` listing; 5,505 of its 11,562 names are mangled without `-C`.
+const MANGLED: &str = r"(?:^|\s)(?:_ZN|_R[0-9A-Z])";
+
 /// The compiled patterns.
 pub struct Patterns {
     imp: Regex,
     ident: Regex,
     feature: Regex,
     symbol_impl: Regex,
+    mangled: Regex,
 }
 
 impl Patterns {
@@ -107,6 +113,7 @@ impl Patterns {
             ident: Regex::new(IDENT)?,
             feature: Regex::new(FEATURE)?,
             symbol_impl: Regex::new(SYMBOL_IMPL)?,
+            mangled: Regex::new(MANGLED)?,
         })
     }
 }
@@ -338,7 +345,8 @@ fn short(symbol: &str) -> &str {
 }
 
 /// Scans one `nm -C --defined-only` listing of the artefact `name`: a foreign evaluator, an evaluator type that cannot
-/// be read, an allow-all name, or no symbol at all is an error. Each type or name is reported once.
+/// be read, an allow-all name, a symbol nm left mangled (`_ZN…`, `_R…`: the rules above would not see it), or no symbol
+/// at all is an error. Each type or name is reported once.
 #[allow(clippy::print_stdout)] // CLI report
 pub fn scan_listing(p: &Patterns, name: &str, listing: &str, f: &mut Findings) {
     let mut symbols = 0usize;
@@ -364,6 +372,12 @@ pub fn scan_listing(p: &Patterns, name: &str, listing: &str, f: &mut Findings) {
                 short(symbol)
             )),
         }
+        if p.mangled.is_match(symbol) && reported.insert("mangled".to_string()) {
+            f.err(format!(
+                "{name}: a symbol is still mangled (`{}`): nm did not demangle it (binutils before 2.36?), so the scan would be blind",
+                short(symbol)
+            ));
+        }
         for m in p.ident.find_iter(symbol) {
             if allow_all_name(m.as_str()) && reported.insert(format!("name {}", m.as_str())) {
                 f.err(format!(
@@ -385,21 +399,94 @@ pub fn scan_listing(p: &Patterns, name: &str, listing: &str, f: &mut Findings) {
     }
 }
 
-/// Scans one built artefact through `nm -C --defined-only` (binutils).
+/// The symbol name of an `nm` line when it is still mangled (`_ZN…` or `_R` and a tag; a mangled name has no space).
+fn mangled_name(line: &str) -> Option<&str> {
+    let name = line.rsplit(' ').next()?;
+    let b = name.as_bytes();
+    (name.starts_with("_ZN")
+        || (b.len() > 2
+            && b[0] == b'_'
+            && b[1] == b'R'
+            && (b[2].is_ascii_digit() || b[2].is_ascii_uppercase())))
+    .then_some(name)
+}
+
+/// Demangles the names `nm -C` left mangled. binutils 2.38 (the builder's) does not demangle a Rust v0 name that
+/// carries a compiler suffix (`.llvm.<n>`, `.0`): 387 of the pilot lb's 11,562 names. Each such name loses its suffix
+/// (compiler-added, never an identifier) and goes through `c++filt` (the same binutils) in one batch. A name still
+/// mangled after that is left for [`scan_listing`] to refuse.
 ///
 /// # Errors
-/// `nm` cannot be run.
+/// `c++filt` cannot be run, fails, or answers a different number of lines.
+fn demangle_rest(listing: &str) -> Result<String> {
+    let names: Vec<&str> = listing.lines().filter_map(mangled_name).collect();
+    if names.is_empty() {
+        return Ok(listing.to_string());
+    }
+    let input: String = names
+        .iter()
+        .map(|n| format!("{}\n", n.split('.').next().unwrap_or(n)))
+        .collect();
+    let mut child = Command::new("c++filt")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("check-allow-all: running c++filt (binutils)")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("check-allow-all: c++filt stdin"))?;
+    let writer =
+        std::thread::spawn(move || std::io::Write::write_all(&mut stdin, input.as_bytes()));
+    let out = child.wait_with_output()?;
+    writer
+        .join()
+        .map_err(|_| anyhow!("check-allow-all: c++filt writer panicked"))??;
+    if !out.status.success() {
+        bail!("check-allow-all: c++filt failed ({})", out.status);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let demangled: Vec<&str> = text.lines().collect();
+    if demangled.len() != names.len() {
+        bail!(
+            "check-allow-all: c++filt answered {} line(s) for {} name(s)",
+            demangled.len(),
+            names.len()
+        );
+    }
+    // c++filt prints a v0 crate's disambiguator (`nv_stx_auth[c891009ccd4a3511]::…`), nm -C does not: drop it, so the
+    // paths compare with ALLOWED_ARTIFACT_EVALUATORS (a foreign type still differs; an allowed one is not a false red)
+    let hash = Regex::new(r"\[[0-9a-f]{8,16}\]")?;
+    let mut next = demangled.into_iter();
+    Ok(listing
+        .lines()
+        .map(|l| match mangled_name(l) {
+            Some(n) => format!(
+                "{}{}\n",
+                &l[..l.len() - n.len()],
+                hash.replace_all(next.next().unwrap_or(n), "")
+            ),
+            None => format!("{l}\n"),
+        })
+        .collect())
+}
+
+/// Scans one built artefact through `nm -C --defined-only` (binutils), with [`demangle_rest`] for what nm left mangled.
+///
+/// # Errors
+/// `nm` or `c++filt` cannot be run.
 pub fn scan_artifact(path: &Path) -> Result<Findings> {
     let p = Patterns::new()?;
     let mut f = Findings::default();
     let name = path.display().to_string();
     let out = Command::new("nm")
-        .args(["-C", "--defined-only"])
+        .args(["-C", "--defined-only", "--"])
         .arg(path)
         .output()
         .context("check-allow-all: running nm (binutils)")?;
     if out.status.success() {
-        scan_listing(&p, &name, &String::from_utf8_lossy(&out.stdout), &mut f);
+        let listing = demangle_rest(&String::from_utf8_lossy(&out.stdout))?;
+        scan_listing(&p, &name, &listing, &mut f);
     } else {
         f.err(format!(
             "{name}: nm failed ({}): {}",
@@ -640,9 +727,49 @@ mod tests {
                 .has("cannot be read")
         );
         assert!(symbols("").has("no symbols"));
+        // nm that did not demangle (v0 names as the real pilot lb has them without -C, the evaluator renamed to a
+        // foreign `Trusting`; and a legacy name): the impl rule cannot see them, so the listing fails as mangled
+        let v0 = "000000000022f2d0 T _RNvXs0_NtCshdBQ5hoyKfB_11nv_stx_auth8decisionNtB5_8TrustingNtB5_22AuthorizationEvaluator8evaluate\n";
+        let f = symbols(v0);
+        assert!(f.has("still mangled"), "{f:?}");
+        assert!(
+            !f.has("implements"),
+            "the mangled impl is invisible to the impl rule itself"
+        );
+        assert!(
+            symbols("0000000000041000 t _ZN6nv_stx2lb4main17h0123456789abcdefE\n")
+                .has("still mangled")
+        );
         assert!(symbols("\n  \n").has("no symbols"));
         let missing = scan_artifact(Path::new("/nonexistent/nv-stx-lb"));
         assert!(missing.is_err() || !missing.unwrap().ok());
+    }
+
+    /// What binutils 2.38's `nm -C` leaves mangled (a v0 name with a `.llvm.<n>` or `.0` suffix, as on the builder) is
+    /// demangled through `c++filt`, so a foreign evaluator hidden in such a name is found and nothing stays blind.
+    #[test]
+    fn suffixed_names_nm_left_mangled_are_demangled_and_scanned() {
+        let raw = "0000000000735578 d _RNvNtCs9bwUez1EWZB_12tracing_core8callsite11DISPATCHERS.0\n\
+                   000000000022f2d0 T _RNvXs0_NtCshdBQ5hoyKfB_11nv_stx_auth8decisionNtB5_8TrustingNtB5_22AuthorizationEvaluator8evaluate.llvm.123\n\
+                   0000000000230180 T _RNvXs0_NtCshdBQ5hoyKfB_11nv_stx_auth8decisionNtB5_18OwnerOnlyEvaluatorNtB5_22AuthorizationEvaluator8identity.llvm.9\n\
+                   0000000000001000 T <nv_stx_auth::decision::OwnerOnlyEvaluator as nv_stx_auth::decision::AuthorizationEvaluator>::evaluate\n";
+        let listing = demangle_rest(raw).expect("c++filt (binutils) runs where nm does");
+        assert!(
+            listing.contains("tracing_core::callsite::DISPATCHERS"),
+            "{listing}"
+        );
+        let f = symbols(&listing);
+        assert!(
+            f.has("`nv_stx_auth::decision::Trusting` implements AuthorizationEvaluator"),
+            "{f:?}"
+        );
+        assert!(!f.has("still mangled"), "{f:?}");
+        // the allowed evaluator in a suffixed name reads as its plain path (crate hash dropped): not a false red
+        assert!(!f.has("OwnerOnlyEvaluator` implements"), "{f:?}");
+        assert!(
+            listing.contains("<nv_stx_auth::decision::OwnerOnlyEvaluator as "),
+            "{listing}"
+        );
     }
 
     #[test]
