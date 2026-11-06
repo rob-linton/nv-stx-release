@@ -3497,7 +3497,10 @@ print(json.dumps(out))
         r["real"][0].as_u64().unwrap(),
         r["real"][1].as_u64().unwrap(),
     );
-    assert!(own <= 2 && tree >= 5, "the wrapper's own ticks miss its child's CPU: {r}");
+    assert!(
+        own <= 2 && tree >= 5,
+        "the wrapper's own ticks miss its child's CPU: {r}"
+    );
     assert_eq!(
         r["all"]["bg_pids"],
         json!([{"lb": "101", "storage": "102", "pd": "103", "tikv": "104"}, []])
@@ -3601,7 +3604,11 @@ for key, gbs in (('above', 4.64), ('at', 2.897), ('below', 2.5)):
     out[key] = [a.get('media_measure'), a['status'], a.get('comparison')]
 print(json.dumps(out))
 "#);
-    assert_eq!(r["above"][0], json!({"nvstx": false, "minio": false}), "{r}");
+    assert_eq!(
+        r["above"][0],
+        json!({"nvstx": false, "minio": false}),
+        "{r}"
+    );
     assert!(
         r["above"][1]
             .as_str()
