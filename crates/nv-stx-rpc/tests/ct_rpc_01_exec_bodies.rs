@@ -386,6 +386,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CompleteTarget", "parts", 5),
     ("exec", "CompletedPart", "part_number", 1),
     ("exec", "CompletedPart", "etag", 2),
+    ("exec", "CompletedPart", "checksum_alg", 3),
+    ("exec", "CompletedPart", "checksum", 4),
     ("exec", "UploadTarget", "bucket", 1),
     ("exec", "UploadTarget", "key", 2),
     ("exec", "UploadTarget", "upload_id", 3),

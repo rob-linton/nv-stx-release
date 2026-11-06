@@ -813,6 +813,7 @@ impl ExecClient {
             in_flight: None,
             part,
             held,
+            checksum: None,
         };
         put.accepted().await?;
         Ok(put)
@@ -1096,6 +1097,9 @@ pub(crate) struct PutStream {
     part: Option<PartPermit>,
     /// The session's exec slot; each window queued and each frame received is a step of it.
     held: Box<Held>,
+    /// The trailer checksum CP-021's validator matched over the body (set by the relay at the body's end); it goes
+    /// into the permit's `checksums`, so storage keeps it with a part (SEAM-07 INV-S3-22).
+    pub(crate) checksum: Option<nv_stx_s3::adapter::VerifiedChecksum>,
 }
 
 impl core::fmt::Debug for PutStream {
@@ -1318,7 +1322,15 @@ impl PutStream {
                 value: sha256.to_vec(),
             }),
             content_md5: md5.to_vec(),
-            checksums: Vec::new(),
+            // the trailer checksum the validator matched (MAC-covered, §3.28): storage keeps it with a part
+            checksums: self
+                .checksum
+                .iter()
+                .map(|c| px::ChecksumValue {
+                    algorithm: c.algorithm.as_bytes().to_vec(),
+                    value: c.value().to_vec(),
+                })
+                .collect(),
             validated,
             // SEAM-08 INV-RPC-06: the issuer is the lb, the session peer storage verified at HELLO
             issuer: Some(proto::InstanceRef {

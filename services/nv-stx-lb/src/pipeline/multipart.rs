@@ -191,13 +191,18 @@ impl<C: MonotonicClock> Pipeline<C> {
                 let (md5, sha256, validated) = self
                     .pump(r, body, validator, left, declared, Sink::Put(&mut put))
                     .await?;
+                let checksum = put.checksum;
                 let etag = put
                     .finish_part(m.exec.peer(), md5, sha256, validated)
                     .await
                     .map_err(exec_err)?;
-                Ok(self
-                    .adapter
-                    .render_success(SuccessOutcome::UploadPart { etag: &etag }, request_id))
+                Ok(self.adapter.render_success(
+                    SuccessOutcome::UploadPart {
+                        etag: &etag,
+                        checksum: checksum.as_ref(),
+                    },
+                    request_id,
+                ))
             }
             OperationArgs::CompleteMultipartUpload => {
                 let upload = upload_id(r.p)?;
@@ -232,9 +237,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                     generation: gen_bytes,
                     parts: list
                         .into_iter()
-                        .map(|p| px::CompletedPart {
-                            part_number: u32::from(p.part_number),
-                            etag: p.etag.into_bytes(),
+                        .map(|p| {
+                            // the part's Checksum<ALG>, for storage to compare with the part's stored checksum
+                            let (alg, value) =
+                                p.checksum.map_or((None, Vec::new()), |(a, v)| (Some(a), v));
+                            px::CompletedPart {
+                                part_number: u32::from(p.part_number),
+                                etag: p.etag.into_bytes(),
+                                checksum_alg: checksum_alg(alg),
+                                checksum: value,
+                            }
                         })
                         .collect(),
                 };
@@ -303,6 +315,7 @@ mod tests {
                     part_number: n,
                     // an MD5 part ETag as the client echoes it, quotes removed: 32 hex digits
                     etag: b"0123456789abcdef0123456789abcdef".to_vec(),
+                    ..Default::default()
                 })
                 .collect(),
         }
@@ -313,6 +326,13 @@ mod tests {
     #[test]
     fn a_complete_list_too_large_for_one_frame_is_400() {
         assert!(fits_one_frame(&target(1_000)).is_ok());
+        // the CRT client lists a CRC64NVME per part (12 more bytes each): 900 parts still fit one frame
+        let mut crt = target(900);
+        for p in &mut crt.parts {
+            p.checksum_alg = px::CHECKSUM_ALG_CRC64NVME;
+            p.checksum = vec![0x69; 8];
+        }
+        assert!(fits_one_frame(&crt).is_ok());
         let e = fits_one_frame(&target(1_700)).unwrap_err();
         assert_eq!(e.error().code(), s3_codes::S3_CONTROL_TOO_LARGE);
         let m = nv_stx_errors::registry::lookup(s3_codes::S3_CONTROL_TOO_LARGE)

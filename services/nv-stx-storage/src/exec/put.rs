@@ -208,6 +208,9 @@ pub(crate) enum Outcome {
 pub(crate) struct Prepared {
     verdict: PermitVerdict,
     etag: Vec<u8>,
+    /// A part's checksum: the permit's (MAC-covered) `checksums` entry of the part's `checksum_alg`, the trailer value
+    /// the lb matched over the bytes; kept with the part for the completion to compare (SEAM-07 INV-S3-22).
+    part_checksum: Option<Vec<u8>>,
 }
 
 fn refusal(
@@ -838,9 +841,21 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         }
+        let part_checksum = self.part.as_ref().and_then(|part| {
+            let alg = part.wire.checksum_alg;
+            (alg != px::CHECKSUM_ALG_NONE)
+                .then(|| {
+                    p.checksums
+                        .iter()
+                        .find(|c| px::checksum_alg_code(&c.algorithm) == Some(alg))
+                        .map(|c| c.value.clone())
+                })
+                .flatten()
+        });
         Ok(Some(Prepared {
             verdict,
             etag: etag_of(&p.content_md5),
+            part_checksum,
         }))
     }
 
@@ -993,6 +1008,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 upload_id: part.upload_id,
                 part_number: part.part_number,
                 checksum_alg: part.wire.checksum_alg,
+                checksum: prepared.part_checksum.as_deref(),
             };
             // §21.3 F2: from here until the outcome is known, only part_staged() or fenced() reaches WorkerPut
             self.outcome = Outcome::Publishing;

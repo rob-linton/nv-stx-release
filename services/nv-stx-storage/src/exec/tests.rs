@@ -2398,6 +2398,7 @@ fn complete_target() -> px::target_identity::Kind {
         parts: vec![px::CompletedPart {
             part_number: 1,
             etag: b"\"e\"".to_vec(),
+            ..Default::default()
         }],
     })
 }

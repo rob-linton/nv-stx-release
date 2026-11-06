@@ -11,6 +11,7 @@
 use nv_stx_errors::{ErrorCode, s3 as codes};
 
 use super::{BODY_MAX, CompletedPart, ETAG_MAX, PARTS_MAX, parse_complete};
+use crate::checksum::Algorithm;
 
 fn code(body: &[u8]) -> ErrorCode {
     parse_complete(body).expect_err("refused").error().code()
@@ -20,6 +21,7 @@ fn p(n: u16, e: &str) -> CompletedPart {
     CompletedPart {
         part_number: n,
         etag: e.to_owned(),
+        checksum: None,
     }
 }
 
@@ -138,11 +140,48 @@ fn wrong_shapes_are_malformed() {
     );
 }
 
+/// A part checksum of a served algorithm is read and decoded for the storage completion to verify (never ignored);
+/// the CRT transfer client's form, with the value a real 5 MiB part had on the bed ("adN4Cmm6LcM=", aws-cli 2.39.5).
+/// One of an algorithm not served stays 501; a malformed value or a second checksum is InvalidDigest.
 #[test]
-fn a_part_checksum_is_501_not_ignored() {
-    let b = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>x</ETag>\
-<ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part></CompleteMultipartUpload>";
-    assert_eq!(code(b.as_bytes()), codes::S3_HEADER_UNSUPPORTED);
+fn a_part_checksum_is_read_for_verification_or_refused() {
+    let crt = "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Part><ETag>\"x\"</ETag>\
+<ChecksumCRC64NVME>adN4Cmm6LcM=</ChecksumCRC64NVME><PartNumber>1</PartNumber></Part>\
+<Part><PartNumber>2</PartNumber><ETag>y</ETag><ChecksumCRC32>AAAAAA==</ChecksumCRC32></Part></CompleteMultipartUpload>";
+    let got = parse_complete(crt.as_bytes()).unwrap();
+    assert_eq!(
+        got[0].checksum,
+        Some((
+            Algorithm::Crc64Nvme,
+            vec![0x69, 0xd3, 0x78, 0x0a, 0x69, 0xba, 0x2d, 0xc3]
+        ))
+    );
+    assert_eq!(got[1].checksum, Some((Algorithm::Crc32, vec![0; 4])));
+    let one = |inner: &str| {
+        format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>x</ETag>{inner}</Part></CompleteMultipartUpload>"
+        )
+    };
+    assert_eq!(
+        code(one("<ChecksumSHA1>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</ChecksumSHA1>").as_bytes()),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    assert_eq!(
+        code(one("<ChecksumCRC64NVME>AAAAAA==</ChecksumCRC64NVME>").as_bytes()),
+        codes::S3_DIGEST_MALFORMED,
+        "4 bytes for an 8-byte algorithm"
+    );
+    assert_eq!(
+        code(one("<ChecksumCRC32>A!AA</ChecksumCRC32>").as_bytes()),
+        codes::S3_DIGEST_MALFORMED
+    );
+    assert_eq!(
+        code(
+            one("<ChecksumCRC32>AAAAAA==</ChecksumCRC32><ChecksumCRC32C>AAAAAA==</ChecksumCRC32C>")
+                .as_bytes()
+        ),
+        codes::S3_DIGEST_MALFORMED
+    );
 }
 
 #[test]

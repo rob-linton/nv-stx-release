@@ -68,12 +68,50 @@ fn upload_part_renders_its_etag_header_and_no_body() {
     let r = adapter().render_success(
         SuccessOutcome::UploadPart {
             etag: b"\"5d41402abc4b2a76b9719d911017c592\"",
+            checksum: None,
         },
         &rid(),
     );
     assert_eq!(r.status, 200);
     assert_eq!(header(&r, "ETag"), ["\"5d41402abc4b2a76b9719d911017c592\""]);
+    assert!(header(&r, "x-amz-checksum-crc64nvme").is_empty());
     assert!(r.body.is_empty());
+}
+
+/// UploadPart echoes the part's verified checksum as S3 does (`x-amz-checksum-<alg>`, base64): the value a real 5 MiB
+/// part had on the bed ("adN4Cmm6LcM=", aws-cli 2.39.5, an independent Python CRC-64/NVME), and a CRC32's.
+#[test]
+fn upload_part_echoes_its_verified_checksum() {
+    let mut value = [0u8; 32];
+    value[..8].copy_from_slice(&[0x69, 0xd3, 0x78, 0x0a, 0x69, 0xba, 0x2d, 0xc3]);
+    let c = nv_stx_s3::adapter::VerifiedChecksum {
+        algorithm: "CRC64NVME",
+        value,
+        len: 8,
+    };
+    let r = adapter().render_success(
+        SuccessOutcome::UploadPart {
+            etag: b"\"e\"",
+            checksum: Some(&c),
+        },
+        &rid(),
+    );
+    assert_eq!(header(&r, "x-amz-checksum-crc64nvme"), ["adN4Cmm6LcM="]);
+    let mut value = [0u8; 32];
+    value[..4].copy_from_slice(&[0x84, 0xdf, 0x1c, 0x36]);
+    let c = nv_stx_s3::adapter::VerifiedChecksum {
+        algorithm: "CRC32",
+        value,
+        len: 4,
+    };
+    let r = adapter().render_success(
+        SuccessOutcome::UploadPart {
+            etag: b"\"e\"",
+            checksum: Some(&c),
+        },
+        &rid(),
+    );
+    assert_eq!(header(&r, "x-amz-checksum-crc32"), ["hN8cNg=="]);
 }
 
 #[test]

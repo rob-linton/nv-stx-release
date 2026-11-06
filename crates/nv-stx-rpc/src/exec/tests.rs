@@ -680,6 +680,7 @@ fn complete_target_both_halves() {
     let cp = |n: u32, etag: &[u8]| CompletedPart {
         part_number: n,
         etag: etag.to_vec(),
+        ..Default::default()
     };
     let complete = |parts: Vec<CompletedPart>, generation: Vec<u8>| {
         with_target(target_identity::Kind::Complete(CompleteTarget {
@@ -693,6 +694,20 @@ fn complete_target_both_halves() {
     let ok = vec![cp(1, b"\"a\""), cp(2, b"\"b\""), cp(10_000, b"\"c\"")];
     assert_eq!(
         dispatched(&complete(ok.clone(), vec![0x5B; 16])),
+        Ok(TargetKind::Complete)
+    );
+    // a part checksum (the CRT client's Checksum<ALG>): a served algorithm with its value
+    let ck = |n: u32, alg: u32, v: &[u8]| CompletedPart {
+        part_number: n,
+        etag: b"\"a\"".to_vec(),
+        checksum_alg: alg,
+        checksum: v.to_vec(),
+    };
+    assert_eq!(
+        dispatched(&complete(
+            vec![ck(1, 4, &[7; 8]), ck(2, 3, &[7; 32])],
+            vec![0x5B; 16]
+        )),
         Ok(TargetKind::Complete)
     );
     for (what, parts, generation, name) in [
@@ -718,6 +733,30 @@ fn complete_target_both_halves() {
             "Length",
         ),
         ("zero generation", ok.clone(), vec![0; 16], "BadId"),
+        (
+            "part checksum alg 5",
+            vec![ck(1, 5, &[0; 8])],
+            vec![0x5B; 16],
+            "BadCode",
+        ),
+        (
+            "part checksum value without alg",
+            vec![ck(1, 0, &[0; 8])],
+            vec![0x5B; 16],
+            "Inconsistent",
+        ),
+        (
+            "part checksum alg without value",
+            vec![ck(1, 4, &[])],
+            vec![0x5B; 16],
+            "Length",
+        ),
+        (
+            "part checksum over 32 bytes",
+            vec![ck(1, 3, &[0; 33])],
+            vec![0x5B; 16],
+            "Length",
+        ),
     ] {
         assert_eq!(
             dispatched(&complete(parts, generation)),

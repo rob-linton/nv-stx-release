@@ -2,7 +2,8 @@
 //! CRC32C, CRC64NVME and SHA256). CRC64NVME is what current AWS SDKs send by default (aws-cli 2.31.35 sends
 //! `x-amz-checksum-crc64nvme` on PutBucketPolicy, captured 6 November 2026). The aws-chunked trailer (`x-amz-checksum-<alg>`) names one, and nv-stx-lb compares the value the
 //! client sent with the one computed over the decoded bytes before the final-validation permit (INV-S3-20). Nothing
-//! is stored (SEAM-03 OD-MD-33 (a): validated, not stored, so not returned on GET).
+//! is stored with an object (SEAM-03 OD-MD-33 (a): validated, not stored, so not returned on GET). A multipart part
+//! keeps its verified value (MultipartPart `checksum`), so UploadPart echoes it and Complete can verify a listed one.
 
 use aws_lc_rs::digest::{Context, SHA256};
 use crc_fast::{CrcAlgorithm, Digest};
@@ -45,6 +46,26 @@ impl Algorithm {
             Some(Self::Sha256)
         } else {
             None
+        }
+    }
+
+    /// The SDK name, upper case (`x-amz-sdk-checksum-algorithm`, the `Checksum<ALG>` element suffix).
+    pub fn sdk_name(self) -> &'static str {
+        match self {
+            Self::Crc32 => "CRC32",
+            Self::Crc32c => "CRC32C",
+            Self::Crc64Nvme => "CRC64NVME",
+            Self::Sha256 => "SHA256",
+        }
+    }
+
+    /// The lowercase header name as text (a response header's name).
+    pub fn header_str(self) -> &'static str {
+        match self {
+            Self::Crc32 => "x-amz-checksum-crc32",
+            Self::Crc32c => "x-amz-checksum-crc32c",
+            Self::Crc64Nvme => "x-amz-checksum-crc64nvme",
+            Self::Sha256 => "x-amz-checksum-sha256",
         }
     }
 
@@ -116,6 +137,29 @@ impl Running {
             Inner::Sha(c) => (*c).finish().as_ref().to_vec(),
         }
     }
+}
+
+/// Standard base64 with padding (RFC 4648 §4), encoded.
+pub fn encode_base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let sym = |v: u8| char::from(A.get(usize::from(v & 63)).copied().unwrap_or(b'='));
+    let mut out = String::with_capacity(b.len().div_ceil(3).saturating_mul(4));
+    for chunk in b.chunks(3) {
+        let (x, y, z) = (
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        );
+        out.push(sym(x >> 2));
+        out.push(sym(((x & 3) << 4) | (y >> 4)));
+        out.push(if chunk.len() > 1 {
+            sym(((y & 15) << 2) | (z >> 6))
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 { sym(z & 63) } else { '=' });
+    }
+    out
 }
 
 /// Standard base64 with padding (RFC 4648 §4), decoded; `None` for a non-canonical or malformed encoding (bad length,

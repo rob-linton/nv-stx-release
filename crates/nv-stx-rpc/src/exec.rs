@@ -765,6 +765,18 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                 }
                 last = p.part_number;
                 bounded(&p.etag, 1, MAX_ETAG, "target.parts.etag")?;
+                // a part checksum names a served algorithm and carries its value; none carries no value
+                if checksum_alg(p.checksum_alg, "target.parts.checksum_alg")?
+                    == px::CHECKSUM_ALG_NONE
+                {
+                    if !p.checksum.is_empty() {
+                        return Err(ExecError::Inconsistent {
+                            rule: "target.parts.checksum without checksum_alg",
+                        });
+                    }
+                } else {
+                    bounded(&p.checksum, 4, 32, "target.parts.checksum")?;
+                }
             }
             Ok(TargetKind::Complete)
         }
