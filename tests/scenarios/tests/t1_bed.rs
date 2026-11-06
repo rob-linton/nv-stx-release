@@ -3270,3 +3270,175 @@ print(json.dumps(out))
     assert_eq!(r["be"]["b-membw-1"]["raw"], "stage-b-membw-1.txt");
     std::fs::remove_dir_all(d).unwrap();
 }
+
+/// One cold rule for both arms, and each arm's own server figures (XO, 7 November 2026: on b1 the nv-stx and MinIO
+/// cold GET scripts started their evictors at different points, and MinIO's CPU was sampled from its `timeout`
+/// wrapper through a stale pid file). The oracles are independent of the glue: `fincore` reads the page cache, the
+/// test hashes the binaries itself, and the pair outputs are worked by hand.
+/// - **PRESERVE:** `--evict DIR` drops DIR's files from the page cache during the run (resident before, none after)
+///   and names its rule on a `warp_glue: cold` line; `--server-pid/--server-exe` adds the server's sha256, disk read
+///   bytes and CPU ticks; every report names warp's sha256. A cold pair with one rule and both disk lines pairs, with
+///   each arm's disk read and its share of the bytes served; the glue's own reports pair.
+/// - **DENY:** a cold pair whose evictor lines differ (cold against warm, or two rules), or a cold arm with no disk
+///   line or a lost server, is NO DATA (exit 3); a wrapper pid, `--server-pid` alone and a symlinked `--evict` are
+///   refused before warp runs.
+#[test]
+fn cold_pairs_share_one_evictor_rule_and_carry_each_servers_disk_bytes() {
+    let d = scratch("cold");
+    // on the target's own disk: tmpfs pages cannot be evicted, so a tmpfs scratch would hide the evictor
+    let pool = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("nvstx-t1bed-{}-pool", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pool);
+    std::fs::create_dir_all(&pool).unwrap();
+    let r = py(&format!(
+        r##"
+import hashlib, os, shutil, subprocess, time
+D = {d:?}
+POOL = {pool:?}
+fake = os.path.join(D, 'warp')
+with open(fake, 'w') as f:
+    f.write('#!/bin/sh\nsleep 2.5\necho "Report: GET. Concurrency: 1. Ran: 2s"\necho " * Average: 100.00 MiB/s, 1.56 obj/s"\n')
+os.chmod(fake, 0o755)
+ca = os.path.join(D, 'ca.crt'); open(ca, 'w').write('not a real CA\n')
+creds = os.path.join(D, 'creds')
+fd = os.open(creds, os.O_WRONLY | os.O_CREAT, 0o600); os.write(fd, b'access_key_id=AK1\nsecret_access_key=SK1\n'); os.close(fd)
+glue = os.path.join(sys.path[0], 'warp_glue.py')
+seg = os.path.join(POOL, 'a.seg')
+with open(seg, 'wb') as f:
+    f.write(os.urandom(4 << 20)); f.flush(); os.fsync(f.fileno())
+open(seg, 'rb').read()
+def resident():
+    p = subprocess.run(['fincore', '--bytes', '--noheadings', '--output', 'RES', seg], capture_output=True, text=True)
+    return int(p.stdout.split()[0]) if p.returncode == 0 and p.stdout.split() else -1
+def sha(p):
+    return hashlib.sha256(open(p, 'rb').read()).hexdigest()
+sleep_exe = os.path.realpath(shutil.which('sleep'))
+# own process groups and no inherited pipes: the wrapper's child sleep is killed with it and never holds our stdout
+quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+srv = subprocess.Popen(['sleep', '60'], **quiet)
+wrap = subprocess.Popen(['timeout', '60', 'sleep', '60'], **quiet)
+time.sleep(0.3)
+def run(tag, *opt):
+    o = os.path.join(D, tag, 'w'); os.makedirs(os.path.dirname(o))
+    p = subprocess.run([sys.executable, '-I', glue, '--warp', fake, '--creds', creds, '--ca', ca, '--out', o, *opt,
+                        '--', 'get', '--host', 'h.example:1', '--tls'], capture_output=True, text=True)
+    txt = open(o + '.stdout').read() if os.path.exists(o + '.stdout') else None
+    return {{'rc': p.returncode, 'lines': txt.splitlines() if txt is not None else None, 'err': p.stderr.strip()[-200:]}}
+res = {{'cached_before': resident()}}
+srvopt = ('--server-pid', str(srv.pid), '--server-exe', sleep_exe)
+res['cold'] = run('cold', '--evict', POOL, *srvopt)
+res['cached_after'] = resident()
+res['warm'] = run('warm', *srvopt)
+res['wrapper'] = run('wrap', '--server-pid', str(wrap.pid), '--server-exe', sleep_exe)
+os.symlink(POOL, os.path.join(D, 'poollink'))
+res['evict_link'] = run('link', '--evict', os.path.join(D, 'poollink'))
+res['pid_alone'] = run('alone', '--server-pid', str(srv.pid))
+for p in (srv, wrap):
+    os.killpg(p.pid, 9); p.wait()
+res['warp_sha'] = sha(fake); res['sleep_sha'] = sha(sleep_exe)
+pair = os.path.join(sys.path[0], 'warp_pair.py')
+PATH = 'warp_glue: path=direct resolver=system'
+RULE = 'warp_glue: cold evict=run-start period_s=1 dir=x'
+def disk(n):
+    return 'warp_glue: server exe=s sha256=00 disk_read_bytes=' + str(n) + ' cpu_ticks=5'
+def body(avg):
+    return 'Report: GET. Concurrency: 32. Ran: 10s\n * Average: ' + avg + ' MiB/s, 1.56 obj/s'
+def report(name, *lines):
+    p = os.path.join(D, name); open(p, 'w').write('\n'.join(lines) + '\n'); return p
+a = report('a', PATH, RULE, disk(500 << 20), body('100.00'))
+b = report('b', PATH, RULE, disk(1000 << 20), body('200.00'))
+warm = report('wm', PATH, disk(1000 << 20), body('200.00'))
+late = report('late', PATH, 'warp_glue: cold evict=after-prepare period_s=1 dir=x', disk(1000 << 20), body('200.00'))
+nodisk = report('nodisk', PATH, RULE, body('200.00'))
+lost = report('lost', PATH, RULE, 'warp_glue: server exe=s sha256=00 server lost', body('200.00'))
+# warp prints a run of a minute or more in Go's duration text (the bed's GET runs 120 s)
+long = report('long', PATH, RULE, disk(5000 << 20), 'Report: GET. Concurrency: 32. Ran: 1m40s',
+              ' * Average: 100.00 MiB/s, 1.56 obj/s')
+def pr(x, y):
+    p = subprocess.run([sys.executable, '-I', pair, x, y], capture_output=True, text=True)
+    return {{'rc': p.returncode, 'out': p.stdout.strip()}}
+c1 = os.path.join(D, 'cold', 'w.stdout'); w1 = os.path.join(D, 'warm', 'w.stdout')
+res['pair'] = {{'like': pr(a, b), 'cold_warm': pr(a, warm), 'two_rules': pr(a, late), 'nodisk': pr(a, nodisk),
+               'lost': pr(lost, b), 'glue': pr(c1, c1), 'glue_cold_warm': pr(c1, w1), 'long': pr(long, long)}}
+print(json.dumps(res))
+"##
+    ));
+    let cold = &r["cold"];
+    assert_eq!(cold["rc"], 0, "{r}");
+    let line = |i: usize| cold["lines"][i].as_str().unwrap_or("").to_string();
+    assert_eq!(line(0), "warp_glue: path=direct resolver=system", "{r}");
+    assert_eq!(
+        line(1),
+        format!("warp_glue: warp sha256={}", r["warp_sha"].as_str().unwrap()),
+        "{r}"
+    );
+    assert_eq!(
+        line(2),
+        "warp_glue: cold evict=run-start period_s=1 dir=".to_string()
+            + pool.file_name().unwrap().to_str().unwrap(),
+        "{r}"
+    );
+    let srv = line(3);
+    let want = format!(
+        "warp_glue: server exe=sleep sha256={} disk_read_bytes=",
+        r["sleep_sha"].as_str().unwrap()
+    );
+    assert!(
+        srv.starts_with(&want) && srv.contains(" cpu_ticks="),
+        "the server line names the real server's binary and its disk and CPU figures: {r}"
+    );
+    // the evictor's effect, read from the page cache by fincore: resident before, gone after
+    assert_eq!(r["cached_before"], json!(4 << 20), "{r}");
+    assert_eq!(
+        r["cached_after"], 0,
+        "the evictor dropped the pool file: {r}"
+    );
+    assert_eq!(r["warm"]["rc"], 0, "{r}");
+    assert!(
+        !r["warm"]["lines"].to_string().contains("warp_glue: cold"),
+        "a warm run carries no evictor line: {r}"
+    );
+    for (k, why) in [
+        ("wrapper", "a wrapper is not the server"),
+        ("evict_link", "not a symlink"),
+        ("pid_alone", "go together"),
+    ] {
+        assert!(
+            r[k]["rc"] == 2
+                && r[k]["lines"].is_null()
+                && r[k]["err"].as_str().unwrap_or("").contains(why),
+            "{k}: refused before warp runs: {r}"
+        );
+    }
+    let p = &r["pair"];
+    assert_eq!(p["like"]["rc"], 0, "{r}");
+    assert_eq!(
+        p["like"]["out"],
+        "nv-stx vs MinIO (path=direct): 100.00 vs 200.00 MiB/s, ratio 0.500; cold evict=run-start period_s=1; \
+         disk read nv-stx 500 MiB (0.50 of served), MinIO 1000 MiB (0.50 of served)",
+        "{r}"
+    );
+    assert_eq!(p["glue"]["rc"], 0, "the glue's own cold report pairs: {r}");
+    assert_eq!(
+        p["long"]["out"],
+        "nv-stx vs MinIO (path=direct): 100.00 vs 100.00 MiB/s, ratio 1.000; cold evict=run-start period_s=1; \
+         disk read nv-stx 5000 MiB (0.50 of served), MinIO 5000 MiB (0.50 of served)",
+        "a 1m40s run is read as 100 s: {r}"
+    );
+    for (k, why) in [
+        ("cold_warm", "evictor start differs"),
+        ("two_rules", "evictor start differs"),
+        ("glue_cold_warm", "evictor start differs"),
+        ("nodisk", "no server disk_read_bytes"),
+        ("lost", "no server disk_read_bytes"),
+    ] {
+        assert!(
+            p[k]["rc"] == 3
+                && p[k]["out"].as_str().unwrap_or("").contains("NO DATA")
+                && p[k]["out"].as_str().unwrap_or("").contains(why),
+            "{k}: {r}"
+        );
+    }
+    std::fs::remove_dir_all(d).unwrap();
+    std::fs::remove_dir_all(pool).unwrap();
+}
