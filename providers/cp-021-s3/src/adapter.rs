@@ -426,6 +426,30 @@ fn conditional(name: &[u8]) -> bool {
     names.iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
+/// HeadBucket's checks (§3.8 row 4), the lb op gate's oracle for it (HeadBucket is never normalized: nothing is
+/// relayed). A valid bucket name; no request body; and no §3.10 header this version cannot honour (the any-operation
+/// refusals, a conditional), each an explicit refusal, never ignored (SEAM-07 INV-S3-22).
+///
+/// # Errors
+/// `DM_INVALID_NAME` for a bucket name outside the rules; `S3_OPERATION_UNSUPPORTED` for a body;
+/// `S3_HEADER_UNSUPPORTED` for a refused header.
+pub fn head_bucket_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    if !req.bucket().is_some_and(bucket_name) {
+        return Err(fail(dm::DM_INVALID_NAME));
+    }
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    if req
+        .headers()
+        .iter()
+        .any(|&(n, _)| conditional(n) || refused_on_any_op(n))
+    {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    Ok(())
+}
+
 /// The bucket and key of an object operation.
 fn target(req: &ParsedRequest<'_>) -> Result<(String, ObjectKey), S3Error> {
     let bucket = req
@@ -1001,6 +1025,15 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     status: 200,
                     headers,
                     body: document,
+                }
+            }
+            // SEAM-07 §3.8 row 4: the bucket exists and the caller may list it; the region is the endpoint's
+            SuccessOutcome::HeadBucket { region } => {
+                headers.push(("x-amz-bucket-region", region.as_str().to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: Vec::new(),
                 }
             }
         }

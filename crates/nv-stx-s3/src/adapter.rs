@@ -156,6 +156,11 @@ pub enum SuccessOutcome<'a> {
         /// The XML document.
         document: Vec<u8>,
     },
+    /// `HeadBucket` (§3.8 row 4): `200` with no body and `x-amz-bucket-region`, the endpoint's signing region.
+    HeadBucket {
+        /// The endpoint's `signing_region` (OD-S3-06).
+        region: &'a crate::sigv4::SigningRegion,
+    },
 }
 
 /// The endpoint's lifecycle state as the lb read it (SEAM-12 §3.8.1 `EndpointState`, copied value for value; this

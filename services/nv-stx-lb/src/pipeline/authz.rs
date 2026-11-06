@@ -50,9 +50,15 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     match op {
         S3OperationId::GetObject => Some("s3:GetObject"),
         S3OperationId::PutObject => Some("s3:PutObject"),
-        S3OperationId::ListObjectsV2 => Some("s3:ListBucket"),
+        // SEAM-14 §3.10: HeadBucket is authorized as s3:ListBucket on the bucket
+        S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket => Some("s3:ListBucket"),
         _ => None,
     }
+}
+
+/// A served operation on the bucket itself (no key, `AuthzTarget::Bucket`), as against one on an object.
+pub(crate) fn bucket_op(op: S3OperationId) -> bool {
+    matches!(op, S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket)
 }
 
 /// Read #1's keys: the three of read #2's that need no bucket ID.
@@ -485,8 +491,9 @@ pub(crate) fn decide(
     .map_err(authority_code)?;
     let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
-    // Per SEAM-14 §3.10, ListObjectsV2 is a bucket-row action on the bucket; every other served operation is an object's
-    let target = if parts.op == S3OperationId::ListObjectsV2 {
+    // ListObjectsV2 and HeadBucket are bucket-row actions on the bucket (SEAM-14 §3.10); every other served
+    // operation is an object's
+    let target = if bucket_op(parts.op) {
         if parts.key.is_some() {
             return Err(internal("a bucket operation with a key"));
         }

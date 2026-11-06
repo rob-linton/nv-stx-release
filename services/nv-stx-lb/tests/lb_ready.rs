@@ -735,6 +735,12 @@ fn amz_date() -> String {
 /// (`nv_stx_scenarios::sigv4`), never by CP-021.
 #[cfg(feature = "provider-cp-021")]
 fn signed_get(secret: &str) -> Vec<u8> {
+    signed_request("GET", "/own/k", secret)
+}
+
+/// `method path` with `Connection: close`, signed for [`OWNER_KEY`] with `secret` by the independent client signer.
+#[cfg(feature = "provider-cp-021")]
+fn signed_request(method: &str, path: &str, secret: &str) -> Vec<u8> {
     use nv_stx_scenarios::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
     let headers: Vec<(String, String)> = vec![
         ("host".into(), NAME.into()),
@@ -743,8 +749,8 @@ fn signed_get(secret: &str) -> Vec<u8> {
     let date = amz_date();
     let s = sign(
         &Request {
-            method: "GET",
-            path: "/own/k",
+            method,
+            path,
             query: "",
             headers: &headers,
             payload: Payload::Unsigned,
@@ -760,7 +766,7 @@ fn signed_get(secret: &str) -> Vec<u8> {
         &Credentials::new(OWNER_KEY, secret),
     )
     .expect("signed");
-    let mut b = b"GET /own/k HTTP/1.1\r\n".to_vec();
+    let mut b = format!("{method} {path} HTTP/1.1\r\n").into_bytes();
     for (n, v) in headers.iter().chain(s.added_headers.iter()) {
         b.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
@@ -895,6 +901,81 @@ fn cp021_without_the_endpoint_fixture_every_request_is_421() {
     assert!(h.starts_with("HTTP/1.1 421 "), "DENY: {h}");
     assert!(h.contains("\r\nConnection: close"), "{h}");
     assert!(b.contains(&format!("<RequestId>{id}</RequestId>")), "{b}");
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+}
+
+/// HeadBucket (SEAM-07 §3.8 row 4, warp's `BucketExists`) through the real binary, `s3:ListBucket` on the bucket
+/// (SEAM-14 §3.10), one bed and one double holding `own` (the caller's) and `theirs` (another principal's), both in the
+/// endpoint's namespace:
+/// - ALLOW: `HEAD /own` is `200` with no body, `x-amz-bucket-region` = the endpoint's signing region and the request
+///   id, and never reaches storage's `ResolveRead`;
+/// - DENY: `HEAD /theirs` is `403`, refused by the owner-only evaluator after its policy reads;
+/// - absent: `HEAD /none` is `404` (`ERR_CONCEALED_NOT_FOUND` renders `NoSuchBucket`, head only).
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn cp021_head_bucket_is_200_for_the_owner_403_for_another_404_for_none() {
+    use double::{Cred, CredState, Double, READ_POLICY_STATE, RESOLVE_READ};
+    const OTHER: [u8; 16] = [0x52; 16];
+    let d = Arc::new(Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![
+            (NAMESPACE, b"own".to_vec(), OWNER),
+            (NAMESPACE, b"theirs".to_vec(), OTHER),
+        ],
+    ));
+    let c = case("l16", Storage::Meta(Arc::clone(&d)), free_port());
+    let mut lb = c.spawn();
+    if unmapped_in("l16") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    let head = |path: &str| {
+        let r = exchange(
+            &c,
+            ServerName::try_from(NAME).expect("name"),
+            &signed_request("HEAD", path, SECRET),
+        );
+        let r = r.response.expect("a response then close_notify");
+        let id = request_id(&r);
+        let (h, b) = split(&r);
+        (h, b, id)
+    };
+    // ALLOW
+    let (h, b, id) = head("/own");
+    // render::reason gives 200 an empty phrase, which HTTP/1.1 allows
+    assert!(h.starts_with("HTTP/1.1 200 \r\n"), "ALLOW: {h}");
+    assert!(
+        h.contains(&format!("\r\nx-amz-bucket-region: {REGION}")),
+        "ALLOW: the region: {h}"
+    );
+    assert!(id.starts_with("rq_"), "ALLOW: the request id: {h}");
+    assert!(b.is_empty(), "ALLOW: a HEAD has no body: {b}");
+    let reads = d.calls(READ_POLICY_STATE);
+    assert!(reads >= 2, "ALLOW: authorized over its policy reads");
+    // DENY
+    let (h, b, _) = head("/theirs");
+    assert!(h.starts_with("HTTP/1.1 403 Forbidden\r\n"), "DENY: {h}");
+    assert!(b.is_empty(), "DENY: head only: {b}");
+    assert!(
+        d.calls(READ_POLICY_STATE) >= reads + 2,
+        "DENY: refused by authorization, after the decision's reads"
+    );
+    // absent
+    let (h, b, _) = head("/none");
+    assert!(h.starts_with("HTTP/1.1 404 Not Found\r\n"), "absent: {h}");
+    assert!(b.is_empty(), "absent: head only: {b}");
+    assert_eq!(d.calls(RESOLVE_READ), 0, "HeadBucket never reads an object");
     sigterm(&lb);
     assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
 }
