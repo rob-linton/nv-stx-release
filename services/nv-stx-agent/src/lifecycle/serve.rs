@@ -273,6 +273,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         bed_state,
         platform,
         now.saturating_mul(1000),
+        node.journal.clone(),
     ));
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(

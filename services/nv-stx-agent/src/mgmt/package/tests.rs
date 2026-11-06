@@ -101,6 +101,12 @@ fn node() -> NodeId {
 
 /// A claim host with a packages store under `d`, trusting `policy-fixture.json`, verifying with `facts`.
 fn host(d: &Path, facts: PlatformFacts) -> Arc<ClaimHost> {
+    host_at(d, facts, NOW_MS)
+}
+
+/// [`host`] whose packages store starts at wall clock `wall_ms`. Both share one host journal under `d`, so opening
+/// over a `d` an earlier host used, once every `Arc` of that host is dropped, is a restart of the agent.
+fn host_at(d: &Path, facts: PlatformFacts, wall_ms: u64) -> Arc<ClaimHost> {
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
         Store::open_settled(&d.join("journal"), [9; 16]).unwrap(),
     ));
@@ -109,7 +115,14 @@ fn host(d: &Path, facts: PlatformFacts) -> Arc<ClaimHost> {
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let p = PackageHost::open(&packages, trust.join("policy.json"), facts, NOW_MS).unwrap();
+    let p = PackageHost::open(
+        &packages,
+        trust.join("policy.json"),
+        facts,
+        wall_ms,
+        Arc::clone(&j),
+    )
+    .unwrap();
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     Arc::new(h.with_packages(Some(Arc::new(p))))
 }
@@ -703,4 +716,299 @@ fn step_6_admits_the_binary_abi_and_refuses_another() {
     let r = run(&other, dev).unwrap_err();
     let r = r.rejection().unwrap();
     assert_eq!((r.code.as_str(), r.step()), ("DEP_ABI_INCOMPATIBLE", 6));
+}
+
+/// The administrator's unrestricted login token (after a restart: the account is journalled, sessions are not).
+fn login(h: &Arc<ClaimHost>) -> String {
+    let body = format!(r#"{{"mechanism":"local","username":"admin","password":"{PW}"}}"#);
+    let req = format!(
+        "POST /v1/auth/sessions HTTP/1.1\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, _, b) = ask(h, req.into_bytes());
+    assert_eq!(status, 201, "{b}");
+    json(&b)["access_token"].as_str().unwrap().to_owned()
+}
+
+/// The upload directories on disk.
+fn upload_dirs(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(d.join("packages/uploads"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Reserves `body` under `key` and returns the session's ID.
+fn reserved(h: &Arc<ClaimHost>, token: &str, key: &str, body: &[u8]) -> String {
+    let (s, b) = reserve(h, token, key, body);
+    assert_eq!(s, 201, "{b}");
+    json(&b)["upload_id"].as_str().unwrap().to_owned()
+}
+
+/// S1.7 PR-2a, through the agent API: a restart mid-upload keeps the `pu_` session, its received ranges and its
+/// idempotency key; the rest of the artifact completes it and the verifier runs over every resumed byte. In a
+/// `bed-probe-root` build (fixture trust honoured) it is verified and staged; in a default build the fixture policy is
+/// dropped (INV-DEP-52), so it fails at step 10, past the step-4 digest check of the whole artifact.
+#[test]
+fn an_upload_resumes_after_a_restart() {
+    let d = tmp("resume");
+    let signed = fixture("valid-signed-fixture.nvx");
+    let half = signed.len() / 2;
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, signed.len());
+    let (id, stale) = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let id = reserved(&h, &admin, "ik_resume_0123456789", &body);
+        let (s, b) = put(&h, &admin, &id, 0, &signed[..half], None);
+        assert_eq!(s, 200, "{b}");
+        (id, admin)
+    };
+    // the restart: every Arc of the claim host, the packages store and the journal is gone; both reopen over the
+    // same journal and packages directory
+    let h = host(&d.0, card_facts());
+    // DENY: the earlier process's session token is gone with it (sessions are in memory)
+    assert_eq!(get(&h, &stale, &id).0, 401);
+    let admin = login(&h);
+    let (s, b) = get(&h, &admin, &id);
+    assert_eq!(s, 200, "{b}");
+    let v = json(&b);
+    assert_eq!(
+        (v["upload_id"].as_str(), v["state"].as_str()),
+        (Some(id.as_str()), Some("open")),
+        "{v}"
+    );
+    assert_eq!(
+        v["received"],
+        serde_json::json!([{"start": 0, "end": half}])
+    );
+    assert_eq!(v["reservation"]["expected_digest"], SIGNED_DIGEST);
+    assert_eq!(v["reservation"]["total_size"], signed.len());
+    // the reservation replayed under its key is the same session; another body under it is still a conflict
+    let (s, b) = reserve(&h, &admin, "ik_resume_0123456789", &body);
+    assert_eq!(
+        (s, json(&b)["upload_id"].as_str()),
+        (201, Some(id.as_str()))
+    );
+    let other = reservation("core", "0.3.1", SIGNED_DIGEST, signed.len());
+    assert_eq!(
+        detail(&reserve(&h, &admin, "ik_resume_0123456789", &other).1),
+        "ERR_IDEMPOTENCY_KEY_REUSED"
+    );
+    // the resumed bytes are still checked: different bytes over them are a conflict, the same bytes are not
+    let mut changed = signed[..16].to_vec();
+    changed[0] ^= 1;
+    assert_eq!(
+        detail(&put(&h, &admin, &id, 0, &changed, None).1),
+        "MGT_UPLOAD_RANGE_CONFLICT"
+    );
+    assert_eq!(put(&h, &admin, &id, 0, &signed[..16], None).0, 200);
+    let (s, b) = put(&h, &admin, &id, half, &signed[half..], None);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        json(&b)["received"],
+        serde_json::json!([{"start": 0, "end": signed.len()}])
+    );
+    let (s, b) = complete(&h, &admin, &id);
+    assert_eq!(s, 202, "{b}");
+    let v = settled(&h, &admin, &id);
+    if cfg!(feature = "bed-probe-root") {
+        assert_eq!(v["state"], "verified", "{v}");
+        assert_eq!(v["verification"]["artifact_digest"], SIGNED_DIGEST);
+        assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+    } else {
+        assert_eq!(
+            (
+                v["state"].as_str(),
+                v["failure"]["code"].as_str(),
+                v["failure"]["step"].as_u64()
+            ),
+            (Some("failed"), Some("DEP_SIGNATURE_REQUIRED"), Some(10)),
+            "{v}"
+        );
+        assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    }
+    // a settled session is never resumed: after a second restart it is gone, and so are its bytes
+    drop(h);
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
+    assert!(upload_dirs(&d.0).is_empty(), "{:?}", upload_dirs(&d.0));
+}
+
+/// S1.7 PR-2a fail-closed start: after a restart an expired session, one whose artifact file was removed, one whose
+/// file was truncated below its received bytes, an aborted one (even with its directory put back) and one whose last
+/// record does not decode are all gone (404) with their directories; the valid session in the same journal resumes.
+#[test]
+fn resume_drops_what_it_cannot_prove() {
+    let d = tmp("resume-drop");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let len = artifact.len();
+    let half = len / 2;
+    let body = |version: &str| reservation("core", version, SIGNED_DIGEST, len);
+    let ids = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let start = |key: &str, b: &[u8]| {
+            let id = reserved(&h, &admin, key, b);
+            assert_eq!(put(&h, &admin, &id, 0, &artifact[..half], None).0, 200);
+            id
+        };
+        let valid = start("ik_drop_valid_01234", &body("0.3.0"));
+        let mut short = serde_json::from_slice::<serde_json::Value>(&body("0.3.1")).unwrap();
+        short["expires_in_s"] = serde_json::json!(60);
+        let expired = start("ik_drop_expired_0123", &serde_json::to_vec(&short).unwrap());
+        let removed = start("ik_drop_removed_0123", &body("0.3.2"));
+        let truncated = start("ik_drop_truncated_01", &body("0.3.3"));
+        let aborted = start("ik_drop_aborted_0123", &body("0.3.4"));
+        let undecodable = start("ik_drop_undecodable", &body("0.3.5"));
+        // the aborted session's record is durable before 204, and its directory goes; put a full one back
+        let (s, _, _) = ask(
+            &h,
+            request(
+                "DELETE",
+                &format!("{UPLOADS_PATH}/{aborted}"),
+                Some(&admin),
+                "",
+                b"",
+            ),
+        );
+        assert_eq!(s, 204);
+        let dir = d.0.join("packages/uploads").join(&aborted);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(ARTIFACT_FILE), &artifact).unwrap();
+        // the removed and truncated files
+        fs::remove_file(
+            d.0.join("packages/uploads")
+                .join(&removed)
+                .join(ARTIFACT_FILE),
+        )
+        .unwrap();
+        File::options()
+            .write(true)
+            .open(
+                d.0.join("packages/uploads")
+                    .join(&truncated)
+                    .join(ARTIFACT_FILE),
+            )
+            .unwrap()
+            .set_len(u64::try_from(half).unwrap() - 1)
+            .unwrap();
+        // the undecodable session's last record: its journalled open record with an unknown key 14 added
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        let target = PackageUploadId::parse_text(&undecodable).unwrap();
+        let mut payload = journal
+            .frames()
+            .iter()
+            .rev()
+            .find(|f| {
+                f.record_type == progress::RECORD_TYPE
+                    && progress::decode(&f.payload, f.payload_version)
+                        .is_ok_and(|r| r.upload_id == target)
+            })
+            .unwrap()
+            .payload
+            .clone();
+        assert_eq!(payload[0], 0xad, "a 13-entry map");
+        payload[0] = 0xae;
+        payload.extend_from_slice(&[0x0e, 0x00]);
+        assert_eq!(
+            progress::decode(&payload, 1),
+            Err(progress::RecordError::UnknownKey)
+        );
+        journal
+            .append_batch(&[(progress::RECORD_TYPE, 1, payload)])
+            .unwrap();
+        drop(journal);
+        [valid, expired, removed, truncated, aborted, undecodable]
+    };
+    let [valid, expired, removed, truncated, aborted, undecodable] = ids;
+    // the restart, an hour later on the wall clock: past the 60 s session's expiry, within the others'
+    let h = host_at(&d.0, card_facts(), NOW_MS + 3_600_000);
+    let admin = login(&h);
+    for id in [&expired, &removed, &truncated, &aborted, &undecodable] {
+        let (s, b) = get(&h, &admin, id);
+        assert_eq!((s, detail(&b)), (404, "not_found".to_owned()), "{id}");
+    }
+    // ALLOW: the valid session in the same journal resumes, and its directory is the only one left
+    let (s, b) = get(&h, &admin, &valid);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["state"], "open");
+    assert_eq!(
+        json(&b)["received"],
+        serde_json::json!([{"start": 0, "end": half}])
+    );
+    assert_eq!(upload_dirs(&d.0), vec![valid.clone()]);
+    // a dropped session's idempotency key is free again: it reserves a new session
+    let fresh = reserved(&h, &admin, "ik_drop_expired_0123", &body("0.3.1"));
+    assert_ne!(fresh, expired);
+}
+
+fn progress_frame(seq: u64, payload: Vec<u8>) -> Frame {
+    Frame {
+        flags: 0,
+        seq,
+        record_type: progress::RECORD_TYPE,
+        payload_version: progress::PAYLOAD_VERSION,
+        payload,
+    }
+}
+
+fn progress_record(id: u8, state: ProgressState) -> UploadProgressRecord {
+    UploadProgressRecord {
+        upload_id: PackageUploadId::from_bytes([id; 16]).unwrap(),
+        owner: PrincipalId::from_bytes([1; 16]).unwrap(),
+        artifact_kind: ArtifactKind::Core,
+        package_id: "p".to_owned(),
+        release_id: "r".to_owned(),
+        version: "v".to_owned(),
+        expected_digest: [3; 32],
+        total_size: NonZeroU64::new(10).unwrap(),
+        expires_at_ms: NOW_MS,
+        state,
+        received: Vec::new(),
+        idempotency_key: "ik_fold_0123456789".to_owned(),
+        request_digest: [4; 32],
+    }
+}
+
+/// The fold never resurrects: a record after a settled one, a record that changes the reservation and an undecodable
+/// record drop their upload; a record that names no upload drops every upload. ALLOW: the last live record wins.
+#[test]
+fn the_progress_fold_keeps_only_what_it_can_prove() {
+    let enc = |id, state| progress::encode(&progress_record(id, state)).unwrap();
+    let mut grown = progress_record(1, ProgressState::Open);
+    grown.received = vec![(0, 5)];
+    let mut other_owner = progress_record(3, ProgressState::Open);
+    other_owner.owner = PrincipalId::from_bytes([2; 16]).unwrap();
+    let mut bad = enc(4, ProgressState::Open);
+    bad[0] = 0xae;
+    bad.extend_from_slice(&[0x0e, 0x00]);
+    let frames = vec![
+        progress_frame(1, enc(1, ProgressState::Open)),
+        progress_frame(2, progress::encode(&grown).unwrap()),
+        progress_frame(3, enc(2, ProgressState::Open)),
+        progress_frame(4, enc(2, ProgressState::Aborted)),
+        progress_frame(5, enc(2, ProgressState::Open)),
+        progress_frame(6, enc(3, ProgressState::Open)),
+        progress_frame(7, progress::encode(&other_owner).unwrap()),
+        progress_frame(8, enc(4, ProgressState::Open)),
+        progress_frame(9, bad),
+        progress_frame(10, enc(5, ProgressState::Completing)),
+    ];
+    let folded = fold_progress(&frames);
+    assert_eq!(
+        folded,
+        vec![grown, progress_record(5, ProgressState::Completing)]
+    );
+    // DENY: a record that names no upload (not CBOR) drops every upload, those before it included
+    let mut poisoned = frames;
+    poisoned.push(progress_frame(11, b"\xff\x00".to_vec()));
+    assert!(fold_progress(&poisoned).is_empty());
+    // and so does an unknown payload_version, whose bytes this agent cannot attribute
+    let mut future = progress_frame(1, enc(6, ProgressState::Open));
+    future.payload_version = 2;
+    assert!(fold_progress(&[progress_frame(0, enc(7, ProgressState::Open)), future]).is_empty());
 }
