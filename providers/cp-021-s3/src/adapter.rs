@@ -225,6 +225,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::AbortMultipartUpload => S3OperationId::AbortMultipartUpload,
         Op::ListMultipartUploads => S3OperationId::ListMultipartUploads,
         Op::ListParts => S3OperationId::ListParts,
+        Op::CreateTenantPrincipal => S3OperationId::CreateTenantPrincipal,
     }
 }
 
@@ -1412,6 +1413,46 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     status: 200,
                     headers,
                     body: Vec::new(),
+                }
+            }
+            SuccessOutcome::CreateTenantPrincipal { created } => {
+                // SEAM-07 INV-S3-39: pilot exception (XO ruling (a), 7 Nov 2026): the new secret appears exactly once, in this owner-authorised 2xx body only, with Cache-Control: no-store; never in a header, error, log, audit row or trace; SEAM-07 text owed (nv-stx docs PR)
+                headers.push(("Cache-Control", "no-store".to_owned()));
+                // only values of their own closed alphabets are rendered (none needs XML escaping); anything else
+                // is a 500 with no body, never a partial document
+                let safe = |s: &str, extra: &[u8]| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+                };
+                if !(created.principal().starts_with("pr_")
+                    && safe(created.principal(), b"_")
+                    && created.access_key_id().len() == 20
+                    && created.access_key_id().starts_with("NX")
+                    && safe(created.access_key_id(), b"")
+                    && safe(created.secret(), b"+/="))
+                {
+                    return S3Response {
+                        status: 500,
+                        headers,
+                        body: Vec::new(),
+                    };
+                }
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                let mut body = String::with_capacity(256);
+                body.push_str(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateTenantPrincipalResult><Principal>",
+                );
+                body.push_str(created.principal());
+                body.push_str("</Principal><AccessKeyId>");
+                body.push_str(created.access_key_id());
+                body.push_str("</AccessKeyId><SecretAccessKey>");
+                body.push_str(created.secret());
+                body.push_str("</SecretAccessKey></CreateTenantPrincipalResult>");
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
                 }
             }
             SuccessOutcome::DeleteBucket

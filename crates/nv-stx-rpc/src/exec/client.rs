@@ -151,6 +151,10 @@ enum Kind {
     /// Bucket ops: a unary CreateBucket or DeleteBucket (`TargetIdentity::Bucket`): no `Accepted`, no stream event,
     /// then `Completed` with `BucketDone`.
     Bucket,
+    /// (S1.14 task 3, pilot) A unary CreateTenantPrincipal (`TargetIdentity::Principal`): no `Accepted`, no stream
+    /// event, then `Completed` with `PrincipalDone`. Never re-sent once dispatched: storage mints new IDs each time, so
+    /// a re-sent create could make a second principal.
+    Principal,
     /// Pilot multipart: a unary Create or Abort of `upload_id`; its `Completed` is `Meta` naming it.
     Upload { upload_id: Vec<u8> },
     /// Pilot multipart: a unary CompleteMultipartUpload publishing `generation`; its `Completed` is `Committed`.
@@ -250,6 +254,11 @@ impl Operation {
         Self::new(scope, Kind::Bucket)
     }
 
+    /// (S1.14 task 3) A unary CreateTenantPrincipal.
+    pub fn principal(scope: proto::EnvelopeScope) -> Self {
+        Self::new(scope, Kind::Principal)
+    }
+
     fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
         Self {
             kind,
@@ -283,6 +292,7 @@ impl Operation {
             Kind::Put { part: Some(_), .. } => TargetKind::Part,
             Kind::Delete { .. } => TargetKind::Delete,
             Kind::Bucket => TargetKind::Bucket,
+            Kind::Principal => TargetKind::Principal,
             Kind::Upload { .. } => TargetKind::Upload,
             Kind::Complete { .. } => TargetKind::Complete,
         }
@@ -292,7 +302,11 @@ impl Operation {
     fn unary(&self) -> bool {
         matches!(
             self.kind,
-            Kind::Delete { .. } | Kind::Bucket | Kind::Upload { .. } | Kind::Complete { .. }
+            Kind::Delete { .. }
+                | Kind::Bucket
+                | Kind::Principal
+                | Kind::Upload { .. }
+                | Kind::Complete { .. }
         )
     }
 
@@ -399,9 +413,11 @@ impl Operation {
             }
             Kind::Put { .. } => Ok(self.finish(State::Streaming, Step::Continue)),
             // validate_accepted refuses every Accepted of a unary operation; never reached
-            Kind::Delete { .. } | Kind::Bucket | Kind::Upload { .. } | Kind::Complete { .. } => {
-                Err(OrderError::Invalid(ExecError::BodyMismatch))
-            }
+            Kind::Delete { .. }
+            | Kind::Bucket
+            | Kind::Principal
+            | Kind::Upload { .. }
+            | Kind::Complete { .. } => Err(OrderError::Invalid(ExecError::BodyMismatch)),
         }
     }
 
@@ -612,9 +628,11 @@ impl Operation {
             Kind::Read { .. } => State::StreamEnded,
             Kind::Put { .. } => State::PermitSent,
             // unary: the terminal answer to the Dispatch itself
-            Kind::Delete { .. } | Kind::Bucket | Kind::Upload { .. } | Kind::Complete { .. } => {
-                State::Dispatched
-            }
+            Kind::Delete { .. }
+            | Kind::Bucket
+            | Kind::Principal
+            | Kind::Upload { .. }
+            | Kind::Complete { .. } => State::Dispatched,
         };
         self.expect("on_completed", &[ready])?;
         let commit_id = self.commit_id().unwrap_or_default().to_vec();
@@ -735,6 +753,11 @@ impl Operation {
             (Kind::Upload { .. } | Kind::Complete { .. }, State::Dispatched) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
             }
+            // S1.14 task 3: a dispatched CreateTenantPrincipal may have committed, and a re-sent one would mint a second
+            // principal, so it is never re-sent; the outcome is unknown
+            (Kind::Principal, State::Dispatched) => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::OutcomeUnknown)))
+            }
             // Before execution: reselect, using the alternate (rows 1, 4). A DELETE's Dispatch may have committed: the
             // alternate re-sends the same generation-bound target, which storage commits only while that generation is
             // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
@@ -750,10 +773,12 @@ impl Operation {
                 state: s,
             }),
             // A multipart unary operation likewise
-            (Kind::Upload { .. } | Kind::Complete { .. }, s) => Err(OrderError::NotNow {
-                input: "session_lost (unary)",
-                state: s,
-            }),
+            (Kind::Upload { .. } | Kind::Complete { .. } | Kind::Principal, s) => {
+                Err(OrderError::NotNow {
+                    input: "session_lost (unary)",
+                    state: s,
+                })
+            }
             // Row 6: payload windows sent and no permit: the lb never buffers the body to replay it.
             (Kind::Put { .. }, _) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::SessionLostBeforePermit)))

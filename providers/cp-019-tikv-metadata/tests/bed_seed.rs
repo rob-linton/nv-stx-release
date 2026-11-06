@@ -979,6 +979,12 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
         f["s3_credential_seal"][0]["key_file"],
         i.seal.display().to_string()
     );
+    // S1.14 task 3: the seal ring's Active member is the one member the tool wrote
+    assert_eq!(
+        f["s3_credential_seal_active"],
+        f["s3_credential_seal"][0]["key_id"]
+    );
+    assert!(f["s3_credential_seal_active"].is_u64(), "{f}");
     assert_eq!(
         f["token_root"][0]["key_file"],
         i.token.display().to_string()

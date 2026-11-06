@@ -16,12 +16,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::BucketAdminTarget;
+use nv_stx_auth::s3cred::SECRET_LEN;
 use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
     create_bucket, delete_bucket, put_bucket_policy,
+};
+use nv_stx_cp_019_tikv_metadata::principal_admin::{
+    CreatePrincipalRequest, CreatedPrincipal, create_principal,
 };
 use nv_stx_encoded_store::store::{StoreOps, StoreScope};
 use nv_stx_errors::{Effect, NvStxError, err, io, md};
@@ -524,6 +529,82 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
     failure(status, &NvStxError::builder(c).build())
 }
 
+/// `NX` and 18 RFC 4648 base32 characters from the OS CSPRNG (the bed seed tool's form; `s3cred::is_record_access_key_id`
+/// is the shape CP-019 checks).
+fn mint_access_key_id(rng: &SystemRandom) -> Option<String> {
+    const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut b = [0u8; 18];
+    rng.fill(&mut b).ok()?;
+    let mut s = String::with_capacity(20);
+    s.push_str("NX");
+    s.extend(b.iter().map(|x| char::from(B32[usize::from(*x) % 32])));
+    Some(s)
+}
+
+/// S1.14 task 3, after admission: mints the principal, its credential, the access key ID, the 30-byte secret and the
+/// `CommitId`, runs `create` (CP-019's `create_principal` in the product) and answers `PrincipalDone`.
+///
+/// SEAM-02 INV-DM-03: every identifier is storage-minted (L4: `ids::mint::<Storage, …>`, the pilot kinds of
+/// `STORAGE_PILOT_ISSUED` for the principal and credential), never taken from the request, which names none.
+pub(crate) fn create_principal_with(
+    md_scope: &MetadataScope,
+    create: impl FnOnce(&CreatePrincipalRequest<'_>) -> Result<CreatedPrincipal, NvStxError>,
+) -> proto::ResponseEnvelope {
+    // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+    // SEAM-02 INV-DM-32: the one call site of the `STORAGE_PILOT_ISSUED` kinds (PrincipalId, CredentialId), for
+    // CreateTenantPrincipal only (S1.14 task 3 pilot; XO ruling and SEAM-02 owner OK, 7 November 2026)
+    let (Ok(principal), Ok(credential), Ok(commit_id)) = (
+        ids::mint::<Storage, nv_stx_types::id::PrincipalKind>(&mut OsEntropy::new()),
+        ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new()),
+        ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
+    ) else {
+        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+    };
+    let rng = SystemRandom::new();
+    // SEAM-14 INV-AUZ-42: the secret comes from the OS CSPRNG alone, held wiped-on-drop; an RNG failure creates nothing
+    let mut secret = zeroize::Zeroizing::new([0u8; SECRET_LEN]);
+    let Some(access_key_id) = mint_access_key_id(&rng).filter(|_| rng.fill(&mut *secret).is_ok())
+    else {
+        return code(RpcStatus::Internal, err::ERR_INTERNAL);
+    };
+    let req = CreatePrincipalRequest {
+        scope: md_scope,
+        principal,
+        credential,
+        access_key_id: &access_key_id,
+        secret: &secret,
+        // the record's creation time is informational; no decision reads it
+        created_at_ms: unix_ns() / 1_000_000,
+        commit_id,
+    };
+    match create(&req) {
+        Ok(created) => {
+            // SEAM-07 INV-S3-39: the secret and the access key ID are never logged; the principal is not a secret
+            tracing::info!("exec: CreateTenantPrincipal committed");
+            ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                outcome: Some(px::Outcome {
+                    kind: Some(px::outcome::Kind::Principal(px::PrincipalDone {
+                        principal_id: created.principal.as_bytes().to_vec(),
+                        access_key_id: access_key_id.into_bytes(),
+                        secret: secret.to_vec(),
+                        commit_id: commit_id.as_bytes().to_vec(),
+                    })),
+                }),
+                audit: Some(px::AuditEvidence {
+                    required: false,
+                    persisted: Vec::new(),
+                }),
+            }))
+        }
+        Err(e) => {
+            let status = engine_status(&e);
+            // the code only: the error never carries the request's secret or access key ID
+            tracing::info!(status = status.name(), code = %e.code(), "exec: CreateTenantPrincipal refused");
+            failure(status, &e)
+        }
+    }
+}
+
 /// The decline of a GET or PUT while no pool is open (`pools_not_open`): a dependency or startup condition, so SEAM-20's
 /// retryable `ERR_DEPENDENCY_UNAVAILABLE` (503), never `ERR_NOT_AVAILABLE` (a feature not installed: a 501 the client
 /// never retries). The lb passes this code through (#917).
@@ -751,7 +832,7 @@ impl SessionExec {
         // currency check reads it, and an absent bucket refuses)
         let bucket = match super::bucket::target_of(t) {
             Ok(BucketAdminTarget::Delete { bucket }) => Some(bucket),
-            Ok(BucketAdminTarget::Create { .. }) => None,
+            Ok(BucketAdminTarget::Create { .. } | BucketAdminTarget::CreatePrincipal) => None,
             Err(r) => return r.to_response(),
         };
         let view = self.view(scope, bucket);
@@ -780,6 +861,10 @@ impl SessionExec {
         let binding = &admitted.capability.body().binding;
         let name = match &binding.target {
             BucketAdminTarget::Create { name } => name,
+            // a Bucket target never verifies as a principal create (`target_of` never names one, and step 5 compares)
+            BucketAdminTarget::CreatePrincipal => {
+                return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+            }
             // WP-D0-17 PR-2: the verified token's operation picks the write; the target's op matched it at admission
             BucketAdminTarget::Delete { bucket } => {
                 return match binding.operation {
@@ -842,6 +927,48 @@ impl SessionExec {
                 failure(status, &e)
             }
         }
+    }
+
+    /// S1.14 task 3: the unary CreateTenantPrincipal. Admission ([`super::bucket::admit_principal`]) verifies the kind
+    /// 13 token (target `CreatePrincipal`, operation 55) and re-mints the context, as for a CreateBucket; then
+    /// [`create_principal_with`] mints every identifier and the secret and CP-019's one guarded transaction writes the
+    /// principal's mirror row and its sealed credential under the bed's `s3_credential_seal_active` member.
+    fn principal(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::PrincipalTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        let view = self.view(scope, None);
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::bucket::admit_principal(
+            &mut self.session,
+            authority,
+            carried,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: principal Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let md_scope = match MetadataScope::for_principal_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        let host = &self.host;
+        create_principal_with(&md_scope, |req| {
+            host.rt
+                .block_on(create_principal(host.meta.authority(), &host.source, req))
+        })
     }
 
     /// Bucket ops PR2c: the unary DeleteBucket of the admitted bucket. CP-019's one guarded transaction moves it from
@@ -1304,7 +1431,6 @@ fn event(e: px::stream_event::Event) -> px::StreamEvent {
 
 /// A fresh 32-byte payload-channel token (nobody redeems it in the pilot; validate_accepted requires one).
 fn payload_token() -> Option<Vec<u8>> {
-    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     let mut t = vec![0u8; 32];
     SystemRandom::new().fill(&mut t).ok()?;
     Some(t)
@@ -1379,6 +1505,10 @@ impl SessionExec {
         if let Some(px::target_identity::Kind::Bucket(t)) = target {
             return self.bucket(env, d, t, scope, received_at);
         }
+        // S1.14 task 3: a CreateTenantPrincipal names no bucket either
+        if let Some(px::target_identity::Kind::Principal(t)) = target {
+            return self.principal(env, d, t, scope, received_at);
+        }
         let bucket_wire = match target {
             Some(px::target_identity::Kind::Read(t)) => &t.bucket,
             Some(px::target_identity::Kind::Put(t)) => &t.bucket,
@@ -1387,7 +1517,10 @@ impl SessionExec {
             Some(px::target_identity::Kind::Upload(t)) => &t.bucket,
             Some(px::target_identity::Kind::Complete(t)) => &t.bucket,
             // answered above
-            Some(px::target_identity::Kind::Bucket(_)) | None => {
+            Some(
+                px::target_identity::Kind::Bucket(_) | px::target_identity::Kind::Principal(_),
+            )
+            | None => {
                 return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
             }
         };

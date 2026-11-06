@@ -60,6 +60,9 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
         // SEAM-14 OD-AUZ-30: on the namespace target, allowed only for the namespace owner (§3.11.1)
         S3OperationId::CreateBucket => Some("s3:CreateBucket"),
+        // S1.14 task 3 (pilot, SEAM-14 OD-AUZ-30): an nv-stx action, on the namespace target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_NAMESPACE_ACTIONS`); its SEAM-14 §3.10 row is owed in nv-stx's docs PR
+        S3OperationId::CreateTenantPrincipal => Some("nvstx:CreateTenantPrincipal"),
         // SEAM-14 INV-AUZ-62: on the bucket target, allowed only for the bucket's owner (§3.11.1 closed list)
         S3OperationId::DeleteBucket => Some("s3:DeleteBucket"),
         // pilot multipart (AWS): the upload, its parts and its completion are s3:PutObject; an abort its own action
@@ -747,7 +750,12 @@ pub(crate) fn decide_namespace(
     }
     check_fences(parts, answer)?;
     let action_text = action_of(parts.op)
-        .filter(|a| matches!(*a, "s3:ListBuckets" | "s3:CreateBucket"))
+        .filter(|a| {
+            matches!(
+                *a,
+                "s3:ListBuckets" | "s3:CreateBucket" | "nvstx:CreateTenantPrincipal"
+            )
+        })
         .ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: check 6 with no answered bucket: every restricted credential is denied, rendered as the
     // evaluator's deny (SEAM-14 0.27: a per-candidate filter by r.buckets would be a later widening)
@@ -832,8 +840,24 @@ impl NamespaceDecided {
     /// `AUZ_DENIED` (the evaluator's deny: not the namespace owner, or no owner read), `AUZ_EVALUATOR_UNAVAILABLE`,
     /// `AUZ_POLICY_CHANGED` (a decision not bound to the read) or `ERR_INTERNAL` (another action).
     pub(crate) fn accept_create(&self) -> Result<AcceptedDecision, ErrorCode> {
-        if self.action.as_str() != "s3:CreateBucket" {
-            tracing::error!("a namespace decision for another action reached CreateBucket");
+        self.accept_namespace_action("s3:CreateBucket")
+    }
+
+    /// (S1.14 task 3) CreateTenantPrincipal's decision: `nvstx:CreateTenantPrincipal` on the `Namespace` target, decided
+    /// and accepted exactly as [`Self::accept_create`] (the owner-only evaluator allows it to the namespace owner alone).
+    ///
+    /// # Errors
+    /// As [`Self::accept_create`].
+    pub(crate) fn accept_create_principal(&self) -> Result<AcceptedDecision, ErrorCode> {
+        self.accept_namespace_action("nvstx:CreateTenantPrincipal")
+    }
+
+    fn accept_namespace_action(&self, expected: &str) -> Result<AcceptedDecision, ErrorCode> {
+        if self.action.as_str() != expected {
+            tracing::error!(
+                expected,
+                "a namespace decision for another action reached a namespace create"
+            );
             return Err(err::ERR_INTERNAL);
         }
         let scope = *self.input.scope();

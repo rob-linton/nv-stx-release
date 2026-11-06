@@ -41,6 +41,10 @@ pub enum Op {
     AbortMultipartUpload,
     ListMultipartUploads,
     ListParts,
+    /// (S1.14 task 3, pilot) `POST /?x-nv-stx-principals`: the namespace owner creates a tenant principal with one
+    /// S3 credential. An nv-stx extension of the S3 surface (`S3OperationId::CreateTenantPrincipal`, 55); its
+    /// SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
+    CreateTenantPrincipal,
 }
 
 /// The query parameters ListMultipartUploads accepts besides `uploads` (`mpl_list::uploads_args` refuses the ones the
@@ -137,6 +141,7 @@ pub fn classify<'a>(
         // The service.
         (true, true) => match method {
             b"GET" if ps.is_empty() => Op::ListBuckets,
+            b"POST" if only_flag(&ps, b"x-nv-stx-principals") => Op::CreateTenantPrincipal,
             _ => return Classified::NotImplemented,
         },
         (true, false) => return Classified::NotImplemented,
@@ -351,6 +356,43 @@ mod tests {
             op("DELETE", "/b/k", Some("uploadId=u"), false),
             Some(Op::AbortMultipartUpload)
         );
+    }
+
+    /// S1.14 task 3: the service-root POST with exactly the `x-nv-stx-principals` flag is CreateTenantPrincipal, with
+    /// no bucket and no key; any other method, a bucket or object path, a value or an extra parameter is not.
+    #[test]
+    fn create_tenant_principal_classifies_only_as_the_service_root_post_flag() {
+        for q in ["x-nv-stx-principals", "x-nv-stx-principals="] {
+            assert_eq!(
+                classify(b"POST", b"/", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: Op::CreateTenantPrincipal,
+                    bucket: None,
+                    key: None
+                },
+                "{q}"
+            );
+        }
+        for (m, p, q, copy) in [
+            ("GET", "/", Some("x-nv-stx-principals"), false), // another method
+            ("PUT", "/", Some("x-nv-stx-principals"), false),
+            ("DELETE", "/", Some("x-nv-stx-principals"), false),
+            ("POST", "/b", Some("x-nv-stx-principals"), false), // a bucket path
+            ("POST", "/b/k", Some("x-nv-stx-principals"), false), // an object path
+            ("POST", "/", Some("x-nv-stx-principals&acl"), false), // an extra parameter
+            (
+                "POST",
+                "/",
+                Some("x-nv-stx-principals&x-nv-stx-principals"),
+                false,
+            ),
+            ("POST", "/", Some("x-nv-stx-principals=1"), false), // a value
+            ("POST", "/", Some("x-nv-stx-principal"), false),    // another name
+            ("POST", "/", Some("X-NV-STX-PRINCIPALS"), false),   // names are case-sensitive
+            ("POST", "/", None, false),                          // a bare service POST
+        ] {
+            assert_eq!(op(m, p, q, copy), None, "{m} {p} {q:?}");
+        }
     }
 
     #[test]

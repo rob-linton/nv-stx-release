@@ -60,6 +60,7 @@ pub(crate) mod connection;
 mod copy;
 mod counted;
 mod create_bucket;
+mod create_principal;
 mod delete_objects;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
@@ -102,7 +103,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// The three bucket-policy operations are served too (WP-D0-17 PR-2): their oracles are CP-021's
 /// `put_bucket_policy_args` and `bucket_policy_args`; GetBucketPolicy is answered from the decision's read, the two
 /// writes are dispatched as `Bucket` targets, and a namespace with no authorization provider answers them 501.
-pub(crate) const SERVED: [S3OperationId; 21] = [
+/// CreateTenantPrincipal likewise (S1.14 task 3, pilot): its oracle is CP-021's `create_principal_args`, and it is
+/// dispatched as a `Principal` target, the namespace owner's alone.
+pub(crate) const SERVED: [S3OperationId; 22] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -124,6 +127,7 @@ pub(crate) const SERVED: [S3OperationId; 21] = [
     S3OperationId::PutBucketPolicy,
     S3OperationId::GetBucketPolicy,
     S3OperationId::DeleteBucketPolicy,
+    S3OperationId::CreateTenantPrincipal,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -497,6 +501,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // S1.14 task 3: CreateTenantPrincipal has ListBuckets' head (the service path, no body, no refused header)
+        if p.op() == S3OperationId::CreateTenantPrincipal
+            && let Err(e) = nv_stx_cp_021_s3::bucket::create_principal_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
         // per SEAM-07 §3.8 row 3, DeleteBucket has a valid name, no body and no refused header, before any lookup
         if p.op() == S3OperationId::DeleteBucket
             && let Err(e) = nv_stx_cp_021_s3::bucket::delete_bucket_args(&p)
@@ -602,7 +612,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         // CreateBucket: the same namespace read, then the namespace-target decision and one `Bucket` dispatch
         if matches!(
             p.op(),
-            S3OperationId::ListBuckets | S3OperationId::CreateBucket
+            S3OperationId::ListBuckets
+                | S3OperationId::CreateBucket
+                | S3OperationId::CreateTenantPrincipal
         ) {
             let parts = authz::DecideParts {
                 endpoint: &ep.binding,
@@ -621,6 +633,38 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Ok(d) => d,
                 Err(code) => return fail(S3Error::code(code), Stage::Authz),
             };
+            if p.op() == S3OperationId::CreateTenantPrincipal {
+                // SEAM-14 OD-AUZ-30: only the namespace owner may create a principal, decided and accepted before any
+                // dispatch, so a refusal mints and writes nothing
+                let accepted = match decided.accept_create_principal() {
+                    Ok(a) => a,
+                    Err(code) => return fail(S3Error::code(code), Stage::Authz),
+                };
+                let Some(pool) = self.exec.as_ref() else {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                };
+                let exec = pool.pick();
+                let c = create_principal::CreatePrincipal {
+                    p: &p,
+                    ev,
+                    decided: &decided,
+                    accepted: &accepted,
+                    header: &header,
+                };
+                return match self.create_principal(&exec, c).await {
+                    Ok(response) => Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                        streamed: None,
+                    },
+                    Err(e) => fail(e, Stage::Relay),
+                };
+            }
             if p.op() == S3OperationId::CreateBucket {
                 // SEAM-14 OD-AUZ-30: only the namespace owner may create, decided and accepted before any dispatch
                 let accepted = match decided.accept_create() {

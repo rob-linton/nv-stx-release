@@ -86,8 +86,8 @@ use crate::record_value::Row;
 use crate::token_seal::{RingKey, RingKeyState, TokenRootRing};
 use core::num::{NonZeroU16, NonZeroU64};
 use nv_stx_auth::AuthError;
-use nv_stx_auth::s3cred::seal::RingSecretOpener;
-use nv_stx_auth::s3cred::{Clock, SECRET_LEN, SealedSecret, SecretOpener};
+use nv_stx_auth::s3cred::seal::{RingSecretOpener, RingSecretSealer};
+use nv_stx_auth::s3cred::{Clock, SECRET_LEN, SealedSecret, SecretOpener, SecretSealer};
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::names::{VerifiedLeaf, require_dev};
 use nv_stx_metadata::MdCodecError;
@@ -233,6 +233,10 @@ struct File {
     token_root_active: Option<u32>,
     #[serde(default)]
     s3_credential_seal: Vec<SealRow>,
+    /// (S1.14 task 3) The `s3_credential_seal` member new secrets are sealed under, as `token_root_active` names the
+    /// token ring's; absent means the bed seals nothing (a create is refused `AUZ_DEPENDENCY_UNAVAILABLE`).
+    #[serde(default)]
+    s3_credential_seal_active: Option<u32>,
     #[serde(default)]
     holders: Vec<HolderRow>,
     #[serde(default)]
@@ -467,6 +471,8 @@ pub struct BedConfigSource {
     token_root_active: Option<u32>,
     seal: RingSecretOpener,
     seal_key_ids: Vec<u32>,
+    sealer: RingSecretSealer,
+    seal_active: Option<u32>,
     holders: Vec<(NodeId, InstanceRef)>,
     pools: Vec<BedPoolRow>,
     pool_node: Option<NodeId>,
@@ -489,6 +495,7 @@ impl fmt::Debug for BedConfigSource {
                     .collect::<Vec<_>>(),
             )
             .field("s3_credential_seal", &self.seal_key_ids)
+            .field("s3_credential_seal_active", &self.seal_active)
             .field("pools", &self.pools.len())
             .finish_non_exhaustive()
     }
@@ -1536,11 +1543,30 @@ impl BedConfigSource {
         if duplicate(&seal_key_ids) {
             return Err(field("s3_credential_seal[].key_id", "is listed twice"));
         }
+        if file
+            .s3_credential_seal_active
+            .is_some_and(|a| !seal_key_ids.contains(&a))
+        {
+            return Err(field(
+                "s3_credential_seal_active",
+                "names no s3_credential_seal member",
+            ));
+        }
         let members = file
             .s3_credential_seal
             .iter()
             .map(|r| Ok((r.key_id, read_key_file_with(&r.key_file, uids)?)))
             .collect::<Result<Vec<_>, BedSourceError>>()?;
+        // SEAM-14 INV-AUZ-42: (S1.14 task 3) new secrets are sealed by the named Active member alone; none named holds
+        // no sealer key, so a create is refused, never sealed under another member
+        let active = file.s3_credential_seal_active.and_then(|a| {
+            members
+                .iter()
+                .find(|(id, _)| *id == a)
+                .map(|(id, k)| (*id, k.clone()))
+        });
+        let sealer = RingSecretSealer::new(active)
+            .map_err(|_| field("s3_credential_seal_active", "is not a usable key"))?;
         let seal = RingSecretOpener::new(members)
             .map_err(|_| field("s3_credential_seal", "is not a usable ring"))?;
         // (0.22) the ResolveRead holder map: node -> storage instance; optional (none gives zero candidates and the
@@ -1580,6 +1606,8 @@ impl BedConfigSource {
             token_root_active: file.token_root_active,
             seal,
             seal_key_ids,
+            sealer,
+            seal_active: file.s3_credential_seal_active,
             holders,
             pools,
             pool_node,
@@ -1743,6 +1771,18 @@ impl SecretOpener for BedConfigSource {
     }
 }
 
+impl SecretSealer for BedConfigSource {
+    fn seal_active(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        secret: &[u8; SECRET_LEN],
+    ) -> Result<SealedSecret, AuthError> {
+        // SEAM-14 INV-AUZ-42: (S1.14 task 3) the `s3_credential_seal_active` member, or a refusal when none is named
+        self.sealer.seal_active(scope, credential_id, secret)
+    }
+}
+
 /// One loaded [`BedConfigSource`], shared (Q8 Task 0). nv-stx-storage loads the bed source once and fills all six ports
 /// of one `LbAdapter` with clones of the same `SharedBedSource` (SEAM-03 OD-MD-36 rule (3): D9's dispatch validation
 /// later reads this same instance through [`SharedBedSource::source`], never a second load of the file).
@@ -1844,6 +1884,18 @@ impl SecretOpener for SharedBedSource {
         sealed: &SealedSecret,
     ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
         self.0.open(scope, credential_id, sealed)
+    }
+}
+
+impl SecretSealer for SharedBedSource {
+    fn seal_active(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        secret: &[u8; SECRET_LEN],
+    ) -> Result<SealedSecret, AuthError> {
+        // SEAM-14 INV-AUZ-42: forwarded to the one loaded source, never a default
+        self.0.seal_active(scope, credential_id, secret)
     }
 }
 

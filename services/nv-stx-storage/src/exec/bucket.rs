@@ -76,7 +76,8 @@ impl BucketCurrencyCheck for BucketCurrency<'_> {
             return Ok(false);
         }
         let digest = match &body.binding.target {
-            BucketAdminTarget::Create { .. } => self
+            // S1.14 task 3: a principal create names no bucket either, so it binds the carried set as a create does
+            BucketAdminTarget::Create { .. } | BucketAdminTarget::CreatePrincipal => self
                 .carried_guards
                 .ok_or(AuthError::DependencyUnavailable)?,
             BucketAdminTarget::Delete { bucket } => self
@@ -124,6 +125,35 @@ pub(crate) fn operation_of(
     }
 }
 
+/// The kind 13 target a `Dispatch` names: a bucket op (EXEC tag 9) or, S1.14 task 3, a CreateTenantPrincipal (tag 10).
+#[derive(Clone, Copy)]
+pub(crate) enum AdminTarget<'a> {
+    Bucket(&'a px::BucketTarget),
+    Principal(&'a px::PrincipalTarget),
+}
+
+impl AdminTarget<'_> {
+    fn target(self) -> Result<BucketAdminTarget, Refused> {
+        match self {
+            Self::Bucket(t) => target_of(t),
+            Self::Principal(p) if p.op == px::PRINCIPAL_OP_CREATE => {
+                Ok(BucketAdminTarget::CreatePrincipal)
+            }
+            Self::Principal(_) => Err(structure()),
+        }
+    }
+
+    fn operation(self) -> Result<nv_stx_types::context::OperationCode, Refused> {
+        match self {
+            Self::Bucket(t) => operation_of(t),
+            Self::Principal(p) if p.op == px::PRINCIPAL_OP_CREATE => {
+                Ok(authority::op::CREATE_PRINCIPAL)
+            }
+            Self::Principal(_) => Err(structure()),
+        }
+    }
+}
+
 /// Admits a `Bucket` `Dispatch` (rows in the module doc's order); the first refusal ends it with nothing executed.
 pub(crate) fn admit_bucket(
     s: &mut ExecSession,
@@ -132,6 +162,48 @@ pub(crate) fn admit_bucket(
     env: &proto::Envelope,
     d: &px::Dispatch,
     t: &px::BucketTarget,
+    received_at: Instant,
+) -> Result<BucketAdmitted, Refused> {
+    admit_admin(
+        s,
+        authority,
+        carried_guards,
+        env,
+        d,
+        AdminTarget::Bucket(t),
+        received_at,
+    )
+}
+
+/// (S1.14 task 3) Admits a `Principal` `Dispatch` by the same rows as [`admit_bucket`]: the kind 13 token's target is
+/// `CreatePrincipal`, its operation `CREATE_PRINCIPAL` (55), and the context names no bucket and no object.
+pub(crate) fn admit_principal(
+    s: &mut ExecSession,
+    authority: AuthoritySource<'_>,
+    carried_guards: Option<[u8; 16]>,
+    env: &proto::Envelope,
+    d: &px::Dispatch,
+    t: &px::PrincipalTarget,
+    received_at: Instant,
+) -> Result<BucketAdmitted, Refused> {
+    admit_admin(
+        s,
+        authority,
+        carried_guards,
+        env,
+        d,
+        AdminTarget::Principal(t),
+        received_at,
+    )
+}
+
+fn admit_admin(
+    s: &mut ExecSession,
+    authority: AuthoritySource<'_>,
+    carried_guards: Option<[u8; 16]>,
+    env: &proto::Envelope,
+    d: &px::Dispatch,
+    t: AdminTarget<'_>,
     received_at: Instant,
 ) -> Result<BucketAdmitted, Refused> {
     // 0: SEAM-14 INV-AUZ-48: nothing stands in for a missing authority
@@ -151,7 +223,7 @@ pub(crate) fn admit_bucket(
     if !s.peer.authorizes(&scope.namespace) {
         return Err(concealed(AdmitCheck::Namespace));
     }
-    let target = target_of(t)?;
+    let target = t.target()?;
     // a: SEAM-08 INV-RPC-24, the route names this worker at its current generation
     let chosen = d
         .route
@@ -183,7 +255,7 @@ pub(crate) fn admit_bucket(
         )
     })?;
     // b1: SEAM-14 INV-AUZ-31, the claim's operation is the one the target names
-    let operation = operation_of(t)?;
+    let operation = t.operation()?;
     if claim.operation != operation {
         return Err(capability_invalid(AdmitCheck::TokenBinding));
     }
@@ -220,7 +292,9 @@ pub(crate) fn admit_bucket(
     .map_err(revalidate_refusal)?;
     // d2: SEAM-08 INV-RPC-01, the context is the envelope's; a create names no bucket and no object
     let bucket_ok = match target {
-        BucketAdminTarget::Create { .. } => ctx.bucket().is_none(),
+        BucketAdminTarget::Create { .. } | BucketAdminTarget::CreatePrincipal => {
+            ctx.bucket().is_none()
+        }
         BucketAdminTarget::Delete { bucket } => ctx.bucket().map(|b| b.bucket) == Some(bucket),
     };
     if *ctx.scope() != scope
