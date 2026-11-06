@@ -588,7 +588,7 @@ fn deny_read_policy_state_without_bit_15_is_never_sent() {
         |s| Script::meta(s, vec![Answer::Golden("meta-response-credential-answer")]),
         async move |m| {
             assert!(
-                !m.session.features().contains(Feature::META_POLICY_STATE),
+                !m.session().features().contains(Feature::META_POLICY_STATE),
                 "harness: bit 15 offered"
             );
             let deny = m.read_policy_state(&header(NS, 1), &rps).await;
@@ -1555,4 +1555,25 @@ fn a_malformed_own_namespace_meta_answer_stays_a_503_with_no_alarm() {
     assert_eq!(provider.alarm_occurrences(AlarmPath::Cache), 0);
     assert!(healthy, "PRESERVE: a healthy answer is granted");
     assert_eq!(r.meta.len(), 3, "one C2 read per request");
+}
+
+/// The META client takes its sessions in turn: storage answers META one call at a time per session, so one session
+/// for every call queued each request's lookups behind every other's (1 MiB PUT c32 on b1: 215 ms of authorization).
+/// No session is none.
+#[test]
+fn meta_calls_take_the_sessions_in_turn() {
+    let features = nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1);
+    let (a, _ga) = Client::stalled(features);
+    let (b, _gb) = Client::stalled(features);
+    let (c, _gc) = Client::stalled(features);
+    let m = MetaClient::over(vec![a, b, c]).expect("three sessions");
+    let picked: Vec<*const Client> = (0..7).map(|_| core::ptr::from_ref(m.session())).collect();
+    for (i, p) in picked.iter().enumerate() {
+        let want = m.sessions.get(i % 3).expect("in range");
+        assert!(core::ptr::eq(*p, want), "call {i} on session {}", i % 3);
+    }
+    assert!(
+        MetaClient::over(Vec::new()).is_none(),
+        "no session, no client"
+    );
 }
