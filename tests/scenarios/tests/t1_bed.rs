@@ -3184,22 +3184,31 @@ print(json.dumps(out))
 
 /// A6.3: stages B and E run on the storage host with T0's tools and flags (t0.sh L139-141), each tool's raw output kept
 /// in the outbox and its exit status recorded, reporting only; precheck refuses a bindir without the tools, a tool
-/// that is not executable, or one that SHA256SUMS does not list (preflight's `sha256sum -c` checks only what it lists).
+/// that is not executable, or one that a well-formed SHA256SUMS line does not list (preflight's `sha256sum --strict -c`
+/// checks only what it lists, and refuses a malformed line; the real tool is run here as the oracle).
 #[test]
 fn stages_b_and_e_run_t0s_tools_from_a_checked_bindir() {
     let d = scratch("stagesbe");
     let r = py(&format!(
         r#"
-import t1_bed_run as m, t1_bed, os
+import t1_bed_run as m, t1_bed, os, hashlib, subprocess
 b = {d:?}
 out = {{'empty': t1_bed.stages_be_kit_missing(b), 'none': t1_bed.stages_be_kit_missing(None)}}
 for n in ('membw', 'crypto-bench'):
-    open(os.path.join(b, n), 'w').write('x'); os.chmod(os.path.join(b, n), 0o755)
-open(os.path.join(b, 'SHA256SUMS'), 'w').write('0' * 64 + '  membw\n' + '0' * 64 + '  crypto-bench\n')
-out['full'] = t1_bed.stages_be_kit_missing(b)
-open(os.path.join(b, 'SHA256SUMS'), 'w').write('0' * 64 + '  membw\n')
-out['unlisted'] = t1_bed.stages_be_kit_missing(b)
-open(os.path.join(b, 'SHA256SUMS'), 'w').write('0' * 64 + '  membw\n' + '0' * 64 + ' *crypto-bench\n')
+    open(os.path.join(b, n), 'w').write('x' + n); os.chmod(os.path.join(b, n), 0o755)
+h = {{n: hashlib.sha256(open(os.path.join(b, n), 'rb').read()).hexdigest() for n in ('membw', 'crypto-bench')}}
+def case(key, text):
+    open(os.path.join(b, 'SHA256SUMS'), 'w').write(text)
+    # the independent oracle: what preflight runs on the host, against the same bindir
+    rc = subprocess.run(['sha256sum', '--strict', '-c', 'SHA256SUMS'], cwd=b, capture_output=True).returncode
+    out[key] = [t1_bed.stages_be_kit_missing(b), rc]
+case('full', h['membw'] + '  membw\n' + h['crypto-bench'] + '  crypto-bench\n')
+case('unlisted', h['membw'] + '  membw\n')
+# a malformed line: plain `sha256sum -c` skips it and passes, --strict refuses the file, and so does precheck
+case('malformed', h['membw'] + '  membw\n' + h['crypto-bench'] + '\tcrypto-bench\n')
+case('malformed_other', h['membw'] + '  membw\n' + h['crypto-bench'] + '  crypto-bench\nnot a sum line\n')
+out['plain_c_passes_malformed'] = subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=b, capture_output=True).returncode
+case('star', h['membw'] + '  membw\n' + h['crypto-bench'] + ' *crypto-bench\n')
 os.chmod(os.path.join(b, 'membw'), 0o644)
 out['noexec'] = t1_bed.stages_be_kit_missing(b)
 # the stage step: the storage host is scripted; the tools exit 0, 0 and 3
@@ -3214,17 +3223,28 @@ print(json.dumps(out))
     ));
     assert_eq!(r["empty"], json!(["membw", "crypto-bench"]), "{r}");
     assert_eq!(r["none"], json!(["membw", "crypto-bench"]));
-    assert_eq!(r["full"], json!([]));
+    // each case: [precheck's missing list, the real `sha256sum --strict -c` exit status]
+    assert_eq!(r["full"], json!([[], 0]));
     assert_eq!(
         r["unlisted"],
-        json!(["crypto-bench"]),
-        "an unlisted tool is unchecked"
+        json!([["crypto-bench"], 0]),
+        "an unlisted tool is unchecked: the oracle passes, so precheck must refuse"
     );
     assert_eq!(
-        r["noexec"],
-        json!(["membw"]),
+        r["plain_c_passes_malformed"],
+        json!(0),
+        "the hazard is real: plain -c skips a malformed line"
+    );
+    for k in ["malformed", "malformed_other"] {
+        assert_eq!(r[k][0], json!(["membw", "crypto-bench"]), "{k}: {r}");
+        assert_ne!(r[k][1], json!(0), "{k}: --strict refuses it too");
+    }
+    assert_eq!(
+        r["star"],
+        json!([[], 0]),
         "a `*` (binary mode) listing counts"
     );
+    assert_eq!(r["noexec"], json!(["membw"]));
     // T0's flags, on the storage host, each redirected into the outbox, with T0's per-step budgets
     let calls = r["calls"].as_array().unwrap();
     let cmd = |i: usize| calls[i][1][2].as_str().unwrap().to_owned();
