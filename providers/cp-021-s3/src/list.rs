@@ -391,7 +391,7 @@ fn name_text(name: &[u8], url: bool, out: &mut String) -> Result<(), S3Error> {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` of `ms` since the Unix epoch (H. Hinnant's `civil_from_days`).
-fn iso8601_ms(ms: u64) -> Option<String> {
+pub(crate) fn iso8601_ms(ms: u64) -> Option<String> {
     let secs = ms.checked_div(1_000)?;
     let millis = ms.checked_rem(1_000)?;
     let days = i64::try_from(secs.checked_div(86_400)?).ok()?;

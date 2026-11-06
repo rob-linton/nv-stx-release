@@ -484,9 +484,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),
                 "S3_",
                 0x07,
-                // ordinals 1-30 and 32-39 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
-                // completion codes, pilot)
-                38,
+                // ordinals 1-30 and 32-40 (36, S3_CHUNK_FRAMING_INVALID, since SEAM-07 0.6 / C2; 37-39, the multipart
+                // completion codes, pilot; 40, S3_LOCATION_CONSTRAINT_INVALID, bucket ops)
+                39,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/id/codes.v1.json"),

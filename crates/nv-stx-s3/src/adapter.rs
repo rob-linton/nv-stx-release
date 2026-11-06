@@ -150,6 +150,19 @@ impl ContentRange {
 /// fallback.
 #[derive(Debug)]
 pub enum SuccessOutcome<'a> {
+    /// `ListBuckets` (§3.8 row 1): `200` with the `ListAllMyBucketsResult` document CP-021 built and checked before
+    /// this call (`bucket::list_buckets_document`), so this arm only frames it.
+    ListBuckets {
+        /// The XML document.
+        document: Vec<u8>,
+    },
+    /// `CreateBucket` (§3.8 row 2): `200` with `Location: /{bucket}`.
+    CreateBucket {
+        /// The created bucket's name, as the request named it.
+        bucket: &'a [u8],
+    },
+    /// `DeleteBucket` (§3.8 row 3): `204` with no body.
+    DeleteBucket,
     /// `PutObject`: `200` with the ETag as storage stored it (already quoted) and, for a versioned bucket, the version
     /// ID.
     PutObject {

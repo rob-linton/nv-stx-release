@@ -1,0 +1,368 @@
+//! The bucket operations' checks and documents (SEAM-07 §3.8 rows 1-3, §3.23 ordinal 40). Oracles: the AWS
+//! `CreateBucketConfiguration` and `ListAllMyBucketsResult` shapes written as literals, Python's `datetime` for the
+//! creation times, and this seam's §3.23 codes read by name. Every DENY is paired with a PRESERVE on the same request.
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "tests"
+)]
+
+use nv_stx_errors::{ErrorCode, dm, err, s3 as codes};
+use nv_stx_s3::adapter::{ParsedParts, S3ProtocolAdapter as _, SuccessOutcome};
+use nv_stx_s3::op::{Addressing, S3OperationId};
+use nv_stx_s3::sigv4::{AccessKeyId, SigV4Date};
+use nv_stx_types::id::{RequestId, TypedId};
+
+use super::*;
+
+fn rid() -> RequestId {
+    TypedId::from_bytes([0x44; 16]).expect("id")
+}
+
+fn region() -> SigningRegion {
+    SigningRegion::new(b"us-east-1").expect("region")
+}
+
+fn req<'a>(
+    op: S3OperationId,
+    bucket: Option<&[u8]>,
+    framing: Framing,
+    headers: Vec<(&'a [u8], &'a [u8])>,
+) -> ParsedRequest<'a> {
+    ParsedRequest::new(ParsedParts {
+        head_len: 0,
+        method: b"PUT",
+        raw_path: b"/",
+        raw_query: b"",
+        headers,
+        authority: b"s3.example",
+        framing,
+        expect_continue: false,
+        keep_alive: true,
+        op,
+        bucket: bucket.map(<[u8]>::to_vec),
+        key: None,
+        addressing: Addressing::Path,
+        access_key_id: AccessKeyId::new(b"AKIDEXAMPLE").expect("akid"),
+        date: SigV4Date::new(*b"20261106").expect("date"),
+        region: region(),
+        request_id: rid(),
+    })
+}
+
+fn code<T: core::fmt::Debug>(r: Result<T, S3Error>) -> ErrorCode {
+    r.expect_err("refused").error().code()
+}
+
+fn create(framing: Framing, headers: Vec<(&[u8], &[u8])>) -> Result<CreateBucketArgs, S3Error> {
+    create_bucket_args(&req(
+        S3OperationId::CreateBucket,
+        Some(b"photos"),
+        framing,
+        headers,
+    ))
+}
+
+#[test]
+fn create_bucket_head_preserve_and_deny() {
+    // PRESERVE: no body, an empty one, a configuration-sized one, lock disabled, a private ACL, the served ownership
+    assert_eq!(create(Framing::None, vec![]).expect("plain").body_len, 0);
+    assert_eq!(
+        create(Framing::Length(0), vec![]).expect("empty").body_len,
+        0
+    );
+    assert_eq!(
+        create(Framing::Length(153), vec![])
+            .expect("config")
+            .body_len,
+        153
+    );
+    assert_eq!(
+        create(Framing::Length(1_024), vec![])
+            .expect("at the bound")
+            .body_len,
+        1_024
+    );
+    for h in [
+        (&b"x-amz-bucket-object-lock-enabled"[..], &b"false"[..]),
+        (b"x-amz-acl", b"private"),
+        (b"x-amz-object-ownership", b"BucketOwnerEnforced"),
+        (b"content-type", b"application/xml"),
+    ] {
+        assert!(create(Framing::None, vec![h]).is_ok(), "{h:?}");
+    }
+    // DENY: a lock-enabled bucket is 501 not installed, before authorization; never created unlocked
+    assert_eq!(
+        code(create(
+            Framing::None,
+            vec![(b"x-amz-bucket-object-lock-enabled", b"TRUE")]
+        )),
+        err::ERR_FEATURE_NOT_INSTALLED
+    );
+    // DENY: headers this version cannot honour
+    for h in [
+        (&b"x-amz-bucket-object-lock-enabled"[..], &b"maybe"[..]),
+        (b"x-amz-acl", b"public-read"),
+        (b"x-amz-object-ownership", b"ObjectWriter"),
+        (b"x-amz-grant-read", b"id=x"),
+        (b"x-amz-server-side-encryption", b"AES256"),
+        (b"if-match", b"\"x\""),
+        (b"x-amz-checksum-crc32", b"AAAAAA=="),
+        (b"content-encoding", b"aws-chunked"),
+        (b"x-amz-expected-bucket-owner", b"1"),
+    ] {
+        assert_eq!(
+            code(create(Framing::None, vec![h])),
+            codes::S3_HEADER_UNSUPPORTED,
+            "{h:?}"
+        );
+    }
+    // DENY: a chunked body, a body over the bound, a bad name
+    assert_eq!(
+        code(create(Framing::Chunked, vec![])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(create(Framing::Length(1_025), vec![])),
+        codes::S3_XML_MALFORMED
+    );
+    assert_eq!(
+        code(create_bucket_args(&req(
+            S3OperationId::CreateBucket,
+            Some(b"Photos"),
+            Framing::None,
+            vec![]
+        ))),
+        dm::DM_INVALID_NAME
+    );
+}
+
+const BOTO_US_EAST_1: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CreateBucketConfiguration \
+xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>us-east-1</LocationConstraint>\
+</CreateBucketConfiguration>";
+
+fn config(body: &str) -> Result<(), S3Error> {
+    create_bucket_config(body.as_bytes(), &region())
+}
+
+#[test]
+fn create_bucket_config_preserve() {
+    for body in [
+        "",
+        "  \r\n",
+        BOTO_US_EAST_1,
+        "<CreateBucketConfiguration><LocationConstraint>us-east-1</LocationConstraint></CreateBucketConfiguration>",
+        "<CreateBucketConfiguration xmlns='http://s3.amazonaws.com/doc/2006-03-01/'>\n  \
+         <LocationConstraint></LocationConstraint>\n</CreateBucketConfiguration>\n",
+        "<CreateBucketConfiguration><LocationConstraint/></CreateBucketConfiguration>",
+        "<CreateBucketConfiguration></CreateBucketConfiguration>",
+        "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>",
+    ] {
+        assert!(config(body).is_ok(), "{body}");
+    }
+}
+
+#[test]
+fn create_bucket_config_deny() {
+    // another region: ordinal 40, 400 InvalidLocationConstraint (the PRESERVE is the same body naming us-east-1)
+    assert_eq!(
+        code(config(&BOTO_US_EAST_1.replace("us-east-1", "eu-west-1"))),
+        codes::S3_LOCATION_CONSTRAINT_INVALID
+    );
+    assert_eq!(
+        code(config(&BOTO_US_EAST_1.replace("us-east-1", "EU"))),
+        codes::S3_LOCATION_CONSTRAINT_INVALID
+    );
+    // a configuration element this version does not serve: 501, never ignored
+    assert_eq!(
+        code(config(
+            "<CreateBucketConfiguration><Location><Name>x</Name></Location></CreateBucketConfiguration>"
+        )),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    // anything the recognizer does not accept is MalformedXML, including every expandable construct
+    for body in [
+        "<!DOCTYPE x [<!ENTITY e \"us-east-1\">]><CreateBucketConfiguration><LocationConstraint>&e;</LocationConstraint></CreateBucketConfiguration>",
+        "<CreateBucketConfiguration><LocationConstraint>us-east-&#49;</LocationConstraint></CreateBucketConfiguration>",
+        "<CreateBucketConfiguration><!-- c --></CreateBucketConfiguration>",
+        "<CreateBucketConfiguration><LocationConstraint><![CDATA[us-east-1]]></LocationConstraint></CreateBucketConfiguration>",
+        "<?xml-stylesheet href=\"x\"?><CreateBucketConfiguration/>",
+        "<CreateBucketConfiguration><LocationConstraint>us-east-1</LocationConstraint><LocationConstraint>us-east-1</LocationConstraint></CreateBucketConfiguration>",
+        "<CreateBucketConfiguration></CreateBucketConfiguration><x/>",
+        "<CreateBucketConfiguration></CreateBucketConfiguration>junk",
+        "<CreateBucketConfiguration foo=\"bar\"></CreateBucketConfiguration>",
+        "<CreateBucketConfigurationX></CreateBucketConfigurationX>",
+        "<CreateBucketConfiguration><LocationConstraint>us-east-1</CreateBucketConfiguration>",
+        "<CreateBucketConfiguration>",
+        "<Other/>",
+        "us-east-1",
+    ] {
+        assert_eq!(code(config(body)), codes::S3_XML_MALFORMED, "{body}");
+    }
+    assert_eq!(
+        code(create_bucket_config(b"\xff\xfe", &region())),
+        codes::S3_XML_MALFORMED
+    );
+    let mut big = BOTO_US_EAST_1.to_owned();
+    big.push_str(&" ".repeat(1_025 - big.len()));
+    assert_eq!(code(config(&big)), codes::S3_XML_MALFORMED);
+    big.pop();
+    assert!(config(&big).is_ok(), "1,024 bytes is within the bound");
+}
+
+#[test]
+fn delete_and_list_bucket_args_preserve_and_deny() {
+    let del = |framing, headers| {
+        delete_bucket_args(&req(
+            S3OperationId::DeleteBucket,
+            Some(b"photos"),
+            framing,
+            headers,
+        ))
+    };
+    let list = |framing, headers| {
+        list_buckets_args(&req(S3OperationId::ListBuckets, None, framing, headers))
+    };
+    assert!(del(Framing::None, vec![]).is_ok());
+    assert!(del(Framing::Length(0), vec![]).is_ok());
+    assert!(list(Framing::None, vec![]).is_ok());
+    assert_eq!(
+        code(del(Framing::Length(1), vec![])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(list(Framing::Chunked, vec![])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(del(Framing::None, vec![(b"if-match", b"\"x\"")])),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    assert_eq!(
+        code(list(
+            Framing::None,
+            vec![(b"x-amz-expected-bucket-owner", b"1")]
+        )),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+    assert_eq!(
+        code(delete_bucket_args(&req(
+            S3OperationId::DeleteBucket,
+            Some(b"a"),
+            Framing::None,
+            vec![]
+        ))),
+        dm::DM_INVALID_NAME
+    );
+    assert_eq!(
+        code(list_buckets_args(&req(
+            S3OperationId::ListBuckets,
+            Some(b"photos"),
+            Framing::None,
+            vec![]
+        ))),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+}
+
+#[test]
+fn list_buckets_document_is_the_aws_shape() {
+    let buckets = [
+        BucketEntry {
+            name: b"alpha",
+            created_ms: 1_762_400_000_000,
+        },
+        BucketEntry {
+            name: b"beta.2",
+            created_ms: 1_700_000_000_123,
+        },
+    ];
+    let d = list_buckets_document(&buckets, Some("pr_owner&1"), &region()).expect("rendered");
+    assert_eq!(
+        core::str::from_utf8(&d).expect("utf-8"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListAllMyBucketsResult \
+xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Owner><ID>pr_owner&amp;1</ID></Owner><Buckets>\
+<Bucket><Name>alpha</Name><CreationDate>2025-11-06T03:33:20.000Z</CreationDate><BucketRegion>us-east-1</BucketRegion></Bucket>\
+<Bucket><Name>beta.2</Name><CreationDate>2023-11-14T22:13:20.123Z</CreationDate><BucketRegion>us-east-1</BucketRegion></Bucket>\
+</Buckets></ListAllMyBucketsResult>"
+    );
+    // an empty answer is an empty list, rendered as such
+    let e = list_buckets_document(&[], None, &region()).expect("empty");
+    assert!(
+        core::str::from_utf8(&e)
+            .expect("utf-8")
+            .ends_with("<Buckets></Buckets></ListAllMyBucketsResult>")
+    );
+    // a corrupt entry is never rendered as a partial list
+    let bad = [
+        buckets[0],
+        BucketEntry {
+            name: b"Bad<Name>",
+            created_ms: 1,
+        },
+    ];
+    assert_eq!(
+        code(list_buckets_document(&bad, None, &region())),
+        err::ERR_INTERNAL
+    );
+}
+
+#[test]
+fn render_success_frames_the_bucket_outcomes() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let doc = b"<ListAllMyBucketsResult/>".to_vec();
+    let r = a.render_success(
+        SuccessOutcome::ListBuckets {
+            document: doc.clone(),
+        },
+        &rid(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/xml"));
+    assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+    assert_eq!(r.body, doc);
+
+    let r = a.render_success(SuccessOutcome::CreateBucket { bucket: b"photos" }, &rid());
+    assert_eq!((r.status, r.header("location")), (200, Some("/photos")));
+    assert!(r.body.is_empty());
+    // a name outside the rules is never put in a header
+    let r = a.render_success(
+        SuccessOutcome::CreateBucket {
+            bucket: b"x\r\nSet-Cookie: a",
+        },
+        &rid(),
+    );
+    assert_eq!((r.status, r.header("location")), (200, None));
+
+    let r = a.render_success(SuccessOutcome::DeleteBucket, &rid());
+    assert_eq!(r.status, 204);
+    assert!(r.body.is_empty());
+    assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+}
+
+#[test]
+fn location_constraint_invalid_renders_400_invalid_location_constraint() {
+    // SEAM-07 §3.23 ordinal 40 through SEAM-20's mapping
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let e = config(&BOTO_US_EAST_1.replace("us-east-1", "eu-west-1")).expect_err("refused");
+    let target = nv_stx_s3::adapter::ErrorTarget {
+        head_only: false,
+        op: Some(S3OperationId::CreateBucket),
+        version_selected: false,
+    };
+    let r = a.render_error(&e, target, &rid());
+    assert_eq!(r.status, 400);
+    assert!(
+        core::str::from_utf8(&r.body)
+            .expect("utf-8")
+            .contains("<Code>InvalidLocationConstraint</Code>")
+    );
+}
