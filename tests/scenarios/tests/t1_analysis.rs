@@ -1052,12 +1052,13 @@ fn a4_5_the_get_read_path_is_measured_not_assumed() {
         "{g}"
     );
     assert_eq!(g["media_measure"], false, "{g}");
-    assert!(
-        g["line_nodata"]
-            .as_array()
+    let above = |x: &Value| {
+        x.as_str()
             .unwrap()
-            .iter()
-            .any(|x| x.as_str().unwrap().contains("above the stage-A read ceiling")),
+            .contains("above the stage-A read ceiling")
+    };
+    assert!(
+        g["line_nodata"].as_array().unwrap().iter().any(above),
         "{g}"
     );
     assert_ne!(
