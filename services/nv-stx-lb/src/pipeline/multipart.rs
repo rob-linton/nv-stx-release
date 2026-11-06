@@ -149,7 +149,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
                 let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
                 token(range, CapKind::ObjectStage)?;
-                // SEAM-07 §3.9 "Body": the re-fetched, pinned grant, never the grant cache
+                // Per SEAM-07 §3.9 "Body", the re-fetched, pinned grant, never the grant cache
                 let validator = self.adapter.body_validator(r.p, r.ev, body_key(r)?)?;
                 // #819: a Content-Length part, or an HTTP-chunked aws-chunked one with its checksum trailer (botocore's
                 // default upload-part), read until the validator reports its framed end

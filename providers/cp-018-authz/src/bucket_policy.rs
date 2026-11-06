@@ -151,7 +151,7 @@ fn parse_action(a: &str) -> Result<Action, PolicyError> {
         "nvstx:*" => return Ok(Action::Plane("nvstx:")),
         _ => {}
     }
-    // SEAM-14 §3.13: only data actions; a management action (or any other plane) rejects the document
+    // Per SEAM-14 §3.13, only data actions; a management action (or any other plane) rejects the document
     let syntax = a.parse::<nv_stx_types::ActionId>().is_ok();
     if syntax && (known_s3_action(a) || a.starts_with("nvstx:")) {
         Ok(Action::Exact(a.to_owned()))

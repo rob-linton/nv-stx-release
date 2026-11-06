@@ -303,7 +303,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // the relay writes no response head for a copy
             close: false,
         };
-        // SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"): a released object version,
+        // Per SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"), a released object version,
         // else NoSuchKey or 403, before a read capability exists
         let plan = self.resolve_current(&r, &eh, scope, &c.source.key).await?;
         if plan.logical_length > COPY_LIMIT {
@@ -326,7 +326,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         if total == 0 {
             return Ok(Vec::new());
         }
-        // SEAM-08 §3.9: ReserveCredits and Dispatch are idempotent on (request_id, route_attempt), so the source read
+        // Per SEAM-08 §3.9, ReserveCredits and Dispatch are idempotent on (request_id, route_attempt), so the source read
         // is a delegated request of its own: a request id the lb mints for it, never the client's, which the
         // destination write carries (the bed showed the write's reservation declined when both shared it). The
         // trace stays the client request's
