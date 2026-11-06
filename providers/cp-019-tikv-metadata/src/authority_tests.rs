@@ -873,3 +873,17 @@ fn get_many_answers_in_key_order_with_absences_and_repeats() {
     );
     assert!(in_key_order(&[], Vec::new()).is_empty());
 }
+
+/// D37 review M1: one `get_many` batch's largest possible answer stays under the response cap of the client CP-019
+/// actually builds (`client_config` starts from `tikv_client::Config::default()` and never raises the cap), so a large
+/// assembly's part pages never trip tikv-client's decoding limit. The cap is read from the client, not restated.
+#[test]
+fn get_many_chunk_answer_fits_the_client_response_cap() {
+    let cap = tikv_client::Config::default().grpc_max_decoding_message_size;
+    assert!(
+        GET_MANY_CHUNK_MAX_ANSWER < cap,
+        "{GET_MANY_CHUNK} keys can answer {GET_MANY_CHUNK_MAX_ANSWER} B, over tikv-client's {cap} B response cap"
+    );
+    // a 448-part assembly (the D37 object) still reads its part pages in 10 batches, not 448 round trips
+    assert_eq!(448usize.div_ceil(GET_MANY_CHUNK), 10);
+}
