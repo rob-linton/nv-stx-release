@@ -54,8 +54,9 @@ commit  = "69afae2f56713b4a6efef2a08d1cd864ce6264cb"
 source  = "https://github.com/ceph/ceph/commits/main/src/test/rgw/s3-tests"
 
 # The Cloudian HyperStore reference release for S3 Object Lock (MVP §23 L1680; SEAM-07 §1 "Cloudian HyperStore
-# reference release"). Only what Cloudian's public documents state; `unresolved` lists what MVP §23 L1680 needs and
-# they do not (operator input, through the XO).
+# reference release"). Only what Cloudian's public documents state, cited by URL and section; no text is copied from
+# the API Reference, which carries a confidentiality notice. A field MVP §23 L1680 needs and the public documents do
+# not give is "UNKNOWN", with the source that would answer it (the operator is asking Cloudian, through the XO).
 [cloudian]
 release       = "8.2.6"
 release_src   = "https://cloudian.com/press/cloudian-hyperstore-achieves-nvidia-certified-storage-designation/"
@@ -72,18 +73,27 @@ lock_operations = [
 ]
 lock_modes       = ["GOVERNANCE", "COMPLIANCE"]
 lock_on_existing_bucket = false
-# API Reference §1.1.1 ("If it's not listed ... the HyperStore system does not currently support it"): If-Match and
-# If-None-Match are listed for GetObject and HeadObject only, never for PutObject or CompleteMultipartUpload.
+# API Reference §1.1.1 treats an unlisted header as unsupported, and lists If-Match and If-None-Match for GetObject and
+# HeadObject only, not for PutObject or CompleteMultipartUpload.
 conditional_put  = false
-# Admin Guide §5.7 / API Reference: lock headers and PutObjectLockConfiguration need Content-MD5 or x-amz-checksum-*;
-# Object Lock needs a "Certified" or "Compatible" licence; no replication or auto-tiering from a locked bucket; no
-# notifications for lock events; ObjectLockConfigurationNotFoundError is absent from the error list (§1.1.6).
+# Admin Guide §5.7 and API Reference §1.2: lock headers and PutObjectLockConfiguration need Content-MD5 or an
+# x-amz-checksum-* header; Object Lock needs one of Cloudian's two Object Lock licence types; a locked bucket cannot be
+# a replication or auto-tiering source; lock events send no notifications; API Reference §1.1.6's error list has no
+# ObjectLockConfigurationNotFoundError.
 lock_needs_checksum = true
-unresolved = [
-  "8.2.6 release notes and release date on cloudian.com (only the 16 March 2026 press release names 8.2.6)",
-  "whether 8.2.6 changes the 8.2(.1) API Reference or Admin Guide",
-  "a tested S3 client/SDK matrix (§1.1.2.2 points to Cloudian Sales Engineering or Support)",
-  "the documented whole-object concurrent-writer behaviour (no S3 last-writer-wins statement; conditional PUT absent)",
-  "the exact S3 error codes of Object Lock refusals (OD-S3-21)",
-  "per-operation first-supported versions (Object Lock first shipped in 7.2, Cloudian blog, 19 February 2020)",
-]
+# Fields MVP §23 L1680 needs that the public documents do not give.
+# Needs Cloudian's 8.2.6 release notes (only the 16 March 2026 press release above names 8.2.6).
+release_date      = "UNKNOWN"
+# Needs the 8.2.6 release notes or an 8.2.6 API Reference / Admin Guide (the public ones are 8.2).
+docs_delta_8_2_6  = "UNKNOWN"
+# Needs Cloudian's tested S3 client/SDK list (API Reference §1.1.2.2 refers client questions to Cloudian Sales
+# Engineering or Support).
+client_matrix     = "UNKNOWN"
+# Needs Cloudian's statement of whole-object behaviour under concurrent writers to one key (the public documents make
+# none, and list no conditional PUT).
+concurrent_writer = "UNKNOWN"
+# Needs Cloudian's S3 error codes for Object Lock refusals (SEAM-07 OD-S3-21).
+lock_error_codes  = "UNKNOWN"
+# Needs Cloudian's per-operation version history (Object Lock first shipped in 7.2:
+# https://cloudian.com/blog/s3-object-lock-protecting-data-for-ransomware-threats-and-compliance/).
+first_versions    = "UNKNOWN"

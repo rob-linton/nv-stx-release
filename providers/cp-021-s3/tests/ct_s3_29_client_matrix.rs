@@ -20,7 +20,7 @@ const LOCK: &str = include_str!("../../../Cargo.lock");
 type Tables = BTreeMap<String, BTreeMap<String, String>>;
 
 /// `[[client]]` blocks by client name, and the `[suite]`/`[cloudian]` tables, from the file's `key = "v"` lines
-/// (string values only; the `unresolved` array is read directly).
+/// (string values only).
 fn tables() -> (Tables, Tables) {
     let (mut clients, mut named) = (BTreeMap::new(), BTreeMap::new());
     let mut cur: Option<(bool, String)> = None;
@@ -135,15 +135,26 @@ fn the_suite_and_the_cloudian_release_are_pinned() {
         assert!(cloudian[k].starts_with("https://cloudian.com/"), "{k}");
     }
     // what MVP §23 L1680 needs and the public documents do not answer stays listed for the operator
-    let unresolved = MATRIX
-        .split("unresolved = [")
-        .nth(1)
-        .unwrap()
-        .split(']')
-        .next()
-        .unwrap();
-    assert!(
-        unresolved.matches('"').count() >= 2,
-        "unresolved questions recorded"
-    );
+    // what MVP §23 L1680 needs and the public documents do not give is UNKNOWN, each with its needed source above it
+    let lines: Vec<&str> = MATRIX.lines().collect();
+    for k in [
+        "release_date",
+        "docs_delta_8_2_6",
+        "client_matrix",
+        "concurrent_writer",
+        "lock_error_codes",
+        "first_versions",
+    ] {
+        assert_eq!(cloudian[k], "UNKNOWN", "{k}");
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with(&format!("{k} ")))
+            .unwrap();
+        assert!(
+            lines[at - 1].starts_with('#'),
+            "{k}: the source it needs is named"
+        );
+    }
+    // no text is copied from the confidential API Reference: its facts are cited by section only
+    assert!(!MATRIX.contains("does not currently support"));
 }
