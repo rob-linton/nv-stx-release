@@ -123,7 +123,7 @@ pub struct OutboxPartitionHead {
 impl Body for OutboxPartitionHead {
     const SCHEMA_ID: u16 = OUTBOX_HEAD_SCHEMA_ID;
     fn check(&self) -> Result<(), MdCodecError> {
-        // SEAM-03 INV-MD-38, INV-MD-31: a head names the event before next_order, or none while next_order is 1
+        // SEAM-03 INV-MD-31: a head names the event before next_order, or none while next_order is 1
         match self.next_order {
             0 => Err(bad("outbox head next_order is 0")),
             1 if self.last_event_id.is_empty() => Ok(()),

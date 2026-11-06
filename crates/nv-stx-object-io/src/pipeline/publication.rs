@@ -1003,7 +1003,7 @@ async fn attempt<T: GuardedTxn + Send>(
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
-    // SEAM-05 E11 (WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
+    // E11 (SEAM-05, WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
     // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited
     let audit = txn
         .emit(super::published_audit::draft(req, set.version.version_seq)?)
