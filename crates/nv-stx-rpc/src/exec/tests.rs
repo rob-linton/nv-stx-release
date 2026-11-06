@@ -460,6 +460,82 @@ fn put_target_generation() {
     }
 }
 
+/// PILOT (XO ruling R2, 6 November 2026): the unary key DELETE is `TargetIdentity` field 3. PRESERVE: a resolved
+/// generation validates as `TargetKind::Delete`, and its `Completed` (the removed generation, the DELETE's own commit,
+/// no ETag) passes with no `Accepted` commit to compare. DENY: a zero generation, a release token, any `Accepted`, an
+/// ETag, a `ReadDone`.
+#[test]
+fn delete_target_both_halves() {
+    fn delete_with(generation: Vec<u8>) -> Envelope {
+        let mut e = put();
+        dmut(&mut e).target = Some(TargetIdentity {
+            kind: Some(target_identity::Kind::Delete(DeleteTarget {
+                bucket: vec![0x66; 16],
+                key: b"photos/a b.jpg".to_vec(),
+                generation,
+            })),
+        });
+        e
+    }
+    assert!(matches!(
+        validate_envelope(&delete_with(vec![0x77; 16]), negotiated()),
+        Ok(ExecRequest::Dispatch(_, TargetKind::Delete))
+    ));
+    let r =
+        validate_envelope(&delete_with(vec![0; 16]), negotiated()).expect_err("zero generation");
+    assert_eq!(r.status(), RpcStatus::ProtocolViolation);
+    assert_eq!(
+        r,
+        ExecError::BadId {
+            field: "target.generation"
+        }
+    );
+    let mut p = plan(false);
+    p.release_token = vec![1; 8];
+    assert_eq!(
+        validate_plan(&p, TargetKind::Delete).map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Delete, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let done = |etag: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(CommittedOutcome {
+                internal_generation: vec![0x77; 16],
+                public_version_id: Vec::new(),
+                etag,
+                commit_id: vec![0xD1; 16],
+            })),
+        }),
+        audit: Some(AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    };
+    assert!(validate_completed(&done(Vec::new()), TargetKind::Delete, &[]).is_ok());
+    assert_eq!(
+        validate_completed(&done(b"\"e\"".to_vec()), TargetKind::Delete, &[])
+            .map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    let read_done = Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::ReadDone(ReadDone {
+                bytes_sent: 0,
+                checksum_verified: false,
+            })),
+        }),
+        audit: done(Vec::new()).audit,
+    };
+    assert_eq!(
+        validate_completed(&read_done, TargetKind::Delete, &[]).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
 /// `Dispatch.policy_guards` (0.14, §3.28 "The policy guard set"). The bounds are the contract's literals (32 pairs,
 /// 33,668 bytes), never the constants under test.
 #[test]
