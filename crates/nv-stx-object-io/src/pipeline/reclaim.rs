@@ -352,7 +352,8 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                 .as_ref()
                 .is_some_and(|row| dead(&row.record, floor, now_ms, delay_ms))
             {
-                tracing::warn!(
+                // normal for a segment holding a live record (the pin residual): debug, never a WARN per tick
+                tracing::debug!(
                     present = row.is_some(),
                     state = row.as_ref().map(|r| r.record.protection_state),
                     retiring_since = row.as_ref().and_then(|r| r.record.retiring_since_ts),
@@ -373,7 +374,7 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
         }
     }
     let _ = txn.rollback().await;
-    tracing::warn!(
+    tracing::debug!(
         scanned,
         proposed = out.len(),
         origin = ORIGIN,
