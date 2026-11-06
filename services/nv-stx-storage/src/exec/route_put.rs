@@ -170,8 +170,8 @@ where
         Instant::now(),
     )?;
     let mut accepted = put.accepted();
-    // SEAM-09 §3.13's payload-channel token, which `validate_accepted` requires of every Accepted: the pilot carries the
-    // bytes inline, so the token is a fresh random value that nothing ever presents
+    // The payload-channel token (SEAM-09 §3.13) that `validate_accepted` requires of every Accepted: the pilot carries
+    // the bytes inline, so the token is a fresh random value that nothing ever presents
     let mut token = [0u8; 32];
     if SystemRandom::new().fill(&mut token).is_err() {
         put.session_lost();
