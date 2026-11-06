@@ -28,7 +28,7 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
 // the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
 use nv_stx_format::crc32c::crc32c;
-use nv_stx_kms_client::{KeyError, KeyProviderHandle};
+use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
@@ -205,7 +205,8 @@ where
         .ctx
         .bucket()
         .is_some_and(|b| !matches!(b.encryption.mode, EncryptionSummary::None));
-    if let Err(KeyError::NotConfigured) = a.keys.admit(selected) {
+    // fail closed: any refusal of the key path, whatever its variant, refuses the PUT
+    if a.keys.admit(selected).is_err() {
         return Err(failure(RpcStatus::Failed, err::ERR_FEATURE_NOT_INSTALLED));
     }
     let write_scope = a.scope.clone();
