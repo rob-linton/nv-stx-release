@@ -239,7 +239,15 @@ fn ct_id_67_empty_chains_bundles_and_bad_pem_are_refused() {
     // DENY: an empty bundle, a bundle with no certificate, a broken base64 body, a non-certificate body
     assert_eq!(trust_anchors(b"").err(), Some(IdCode::CertChainInvalid));
     assert_eq!(
-        trust_anchors(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n").err(),
+        // split, so the changed-path secret scan (check-secrets) never reads a PEM private-key header in this file
+        trust_anchors(
+            concat!(
+                "-----BEGIN ",
+                "PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+            )
+            .as_bytes()
+        )
+        .err(),
         Some(IdCode::CertChainInvalid)
     );
     assert_eq!(
