@@ -2067,6 +2067,9 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-billing"
 version = "0.1.0"
+dependencies = [
+ "toml",
+]
 
 [[package]]
 name = "nv-stx-buffer-seal"
