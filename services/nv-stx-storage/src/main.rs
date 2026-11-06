@@ -17,6 +17,8 @@ mod engines;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
+// pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
+mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting; opened in a bed-config-source build (the one registration
 // source), unit-tested in every build that links CP-014
 #[cfg(all(feature = "provider-cp-014", any(test, feature = "bed-config-source")))]
