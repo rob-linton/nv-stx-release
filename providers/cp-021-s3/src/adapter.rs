@@ -52,6 +52,10 @@ const META_NAME_MAX: usize = 128;
 const META_TOTAL_MAX: usize = 2_048;
 /// The longest `Retry-After` CP-021 sends, in seconds (SEAM-20 §3.14).
 const RETRY_AFTER_MAX_S: u32 = 3_600;
+/// The codes an error response names in `x-nv-stx-error-code` (SEAM-07 §3.22 "nv-stx detail"), the first entries of
+/// OD-S3-02's exposed list, which no manifest carries yet. `IO_PUBLISH_CONFLICT`: a `503 SlowDown` that the client
+/// cannot otherwise tell from load shedding (XO, 7 November 2026).
+const EXPOSED_CODES: [ErrorCode; 1] = [nv_stx_errors::io::IO_PUBLISH_CONFLICT];
 
 /// CP-021, the S3 protocol adapter. Built by nv-stx-lb with the digest of its own build record and its instance
 /// generation (SEAM-16).
@@ -1354,11 +1358,18 @@ impl S3ProtocolAdapter for Cp021Adapter {
             (RetryAfterRule::Always, None) => Some(1),
         };
         // SEAM-07 INV-S3-40: every response carries x-amz-request-id, the canonical rq_ text, equal to <RequestId>;
-        // no x-amz-id-2 and an empty <HostId/> until the SEAM-13 member secret exists (§3.22); no x-nv-stx-error-code
-        // (OD-S3-02: no manifest lists a code yet)
+        // no x-amz-id-2 and an empty <HostId/> until the SEAM-13 member secret exists (§3.22)
         let mut headers = vec![("x-amz-request-id", rid.clone())];
         if let Some(s) = retry_after {
             headers.push(("Retry-After", s.to_string()));
+        }
+        // SEAM-07 INV-S3-14: x-nv-stx-error-code (§3.22) names a registered code only when the exposed list holds it,
+        // never on an InternalError, and never a code `check_exposable` refuses (credential, binding, concealed)
+        if !internal
+            && EXPOSED_CODES.contains(&e.code())
+            && nv_stx_s3::exposure::check_exposable(error.code_name()).is_ok()
+        {
+            headers.push(("x-nv-stx-error-code", error.code_name().to_owned()));
         }
         // SEAM-20 INV-ERR-01: an error never renders below 400; a HEAD error is the status alone
         if target.head_only {

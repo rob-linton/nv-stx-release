@@ -2001,6 +2001,38 @@ fn ct_s3_49_retry_after_follows_the_mapping_rule() {
     assert_eq!(r.header("Retry-After"), None);
 }
 
+/// `x-nv-stx-error-code` (SEAM-07 §3.22), both halves. PRESERVE: a commit that still conflicts after its bounded
+/// retries renders `503 SlowDown` with `Retry-After` and names `IO_PUBLISH_CONFLICT`, on a HEAD too (the status and
+/// headers alone). DENY: a code outside the exposed list names nothing, whether it is another `SlowDown`, a
+/// credential refusal or an `InternalError`.
+#[test]
+fn ct_s3_49_error_code_header_names_only_exposed_codes() {
+    let a = adapter();
+    let at = |head_only| ErrorTarget {
+        head_only,
+        op: Some(S3OperationId::PutObject),
+        version_selected: false,
+    };
+    let render =
+        |e: ErrorCode, head| a.render_error(&S3Error::new(raise(e)), at(head), &request_id());
+    let r = render(nv_stx_errors::io::IO_PUBLISH_CONFLICT, false);
+    assert_eq!((r.status, element(&r, "Code")), (503, "SlowDown".into()));
+    assert_eq!(r.header("x-nv-stx-error-code"), Some("IO_PUBLISH_CONFLICT"));
+    assert_eq!(r.header("Retry-After"), Some("1"));
+    let r = render(nv_stx_errors::io::IO_PUBLISH_CONFLICT, true);
+    assert_eq!(r.status, 503);
+    assert_eq!(r.header("x-nv-stx-error-code"), Some("IO_PUBLISH_CONFLICT"));
+    for other in [
+        adm::ADM_RATE_LIMITED,
+        auz::AUZ_CREDENTIAL_UNKNOWN,
+        md::MD_AMBIGUOUS_COMMIT,
+        err::ERR_INTERNAL,
+    ] {
+        let r = render(other, false);
+        assert_eq!(r.header("x-nv-stx-error-code"), None, "{other:?}");
+    }
+}
+
 /// DENY: a `500` reveals nothing: `MD_KEY_MALFORMED` and `MD_AMBIGUOUS_COMMIT` (templates other than "Internal
 /// error.") render exactly `InternalError`, "Internal error." and the request ID, with no code name. PRESERVE: a
 /// `Bucket`-scoped `not_found` renders `NoSuchBucket`.

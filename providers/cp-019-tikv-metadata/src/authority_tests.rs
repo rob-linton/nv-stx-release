@@ -172,6 +172,19 @@ fn client_errors_map_to_their_seam_03_class() {
     );
 }
 
+/// A retaken lock is counted, and the counts go out on the first retake and then at most once per report interval,
+/// each line carrying the counts since the previous one.
+#[test]
+fn retaken_locks_are_counted_and_reported_at_most_once_per_interval() {
+    let r = Retaken::new();
+    assert_eq!(r.note(Duration::from_micros(1_500)), Some((1, 1_500)));
+    assert_eq!(r.note(Duration::from_micros(500)), None);
+    assert_eq!(r.note(Duration::from_micros(250)), None);
+    // the interval has not passed (a test runs in far less than REPORT_EVERY_S), so both stay counted, unreported
+    assert_eq!(r.count.load(Ordering::Relaxed), 2);
+    assert_eq!(r.waited_us.load(Ordering::Relaxed), 750);
+}
+
 // tikv-client keeps its proto module private, so the nested WriteConflict can only be reached through Default
 #[allow(clippy::field_reassign_with_default)]
 fn write_conflict(reason: i32) -> tikv_client::Error {
