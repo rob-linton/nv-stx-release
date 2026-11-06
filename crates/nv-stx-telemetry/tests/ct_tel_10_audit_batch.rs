@@ -237,6 +237,10 @@ fn sealed_batches_round_trip_and_chain_and_count_as_unsigned() {
     let resumed = verify_chain(std::slice::from_ref(&b2), ok_after(&b1), Some(&src), sha).unwrap();
     assert_eq!(resumed.batches, 1);
     assert!(verify_chain(std::slice::from_ref(&b2), ChainStart::GENESIS, None, sha).is_err());
+    // with a source the completeness check ran; without one it did not, and says so (never a silent pass)
+    assert!(ok.completeness_checked);
+    let blind = verify_chain(&[b1.clone(), b2.clone()], ChainStart::GENESIS, None, sha).unwrap();
+    assert!(!blind.completeness_checked);
     let input = seal_input(&b1);
     assert!(input.starts_with(b"nv-stx audit-seal v1"));
     assert_eq!(&input[20..52], b1.batch_digest.as_slice());

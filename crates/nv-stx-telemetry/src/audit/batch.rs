@@ -493,6 +493,8 @@ pub struct Verified {
     pub unsigned: u64,
     /// Signed batches whose signature this crate did not check (the caller's identity facade does).
     pub signed_unchecked: u64,
+    /// Whether the T1 completeness check ran (a source was given); `false` is never reported as complete.
+    pub completeness_checked: bool,
     /// Where the next batch must continue.
     pub next: ChainStart,
 }
@@ -588,6 +590,7 @@ pub fn verify_chain(
         events: 0,
         unsigned: 0,
         signed_unchecked: 0,
+        completeness_checked: source.is_some(),
         next,
     };
     let first_stream = batches.first().and_then(|b| b.stream.clone());
