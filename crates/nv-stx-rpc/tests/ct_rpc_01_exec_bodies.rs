@@ -394,6 +394,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketTarget", "op", 1),
     ("exec", "BucketTarget", "name", 2),
     ("exec", "BucketTarget", "bucket", 3),
+    ("exec", "BucketTarget", "document", 4),
     ("exec", "DeleteTarget", "bucket", 1),
     ("exec", "DeleteTarget", "key", 2),
     ("exec", "DeleteTarget", "generation", 3),

@@ -97,8 +97,7 @@ pub fn delete_objects_args(req: &ParsedRequest<'_>) -> Result<DeleteArgs, S3Erro
     if body_len > BODY_MAX {
         return Err(fail(codes::S3_CONTROL_TOO_LARGE));
     }
-    let mut digest: Option<BodyDigest> = None;
-    for &(name, value) in req.headers() {
+    for &(name, _) in req.headers() {
         // SEAM-07 INV-S3-22: a header this version cannot honour is refused, never ignored
         if conditional(name)
             || refused_on_any_op(name)
@@ -107,6 +106,22 @@ pub fn delete_objects_args(req: &ParsedRequest<'_>) -> Result<DeleteArgs, S3Erro
         {
             return Err(fail(codes::S3_HEADER_UNSUPPORTED));
         }
+    }
+    // SEAM-07 INV-S3-20: (§3.14) Content-MD5 or an x-amz-checksum-* header is required on the body
+    let digest = named_digest(req)?.ok_or_else(|| fail(codes::S3_DIGEST_MALFORMED))?;
+    Ok(DeleteArgs { body_len, digest })
+}
+
+/// The one body digest a request names, `Content-MD5` or one `x-amz-checksum-{crc32,crc32c,sha256}`, decoded; `None`
+/// when it names none. Shared by DeleteObjects and PutBucketPolicy, each of which compares it with the whole body
+/// through [`check_digest`].
+///
+/// # Errors
+/// `S3_DIGEST_MALFORMED` (`400 InvalidDigest`) for a malformed value or more than one digest; `S3_HEADER_UNSUPPORTED`
+/// (`501`) for a checksum algorithm not served (SHA1, CRC64NVME).
+pub fn named_digest(req: &ParsedRequest<'_>) -> Result<Option<BodyDigest>, S3Error> {
+    let mut digest: Option<BodyDigest> = None;
+    for &(name, value) in req.headers() {
         let this = if name.eq_ignore_ascii_case(b"content-md5") {
             let raw = decode_base64(value).ok_or_else(|| fail(codes::S3_DIGEST_MALFORMED))?;
             let md5: [u8; 16] = raw
@@ -128,9 +143,7 @@ pub fn delete_objects_args(req: &ParsedRequest<'_>) -> Result<DeleteArgs, S3Erro
             return Err(fail(codes::S3_DIGEST_MALFORMED));
         }
     }
-    // SEAM-07 INV-S3-20: (§3.14) Content-MD5 or an x-amz-checksum-* header is required on the body
-    let digest = digest.ok_or_else(|| fail(codes::S3_DIGEST_MALFORMED))?;
-    Ok(DeleteArgs { body_len, digest })
+    Ok(digest)
 }
 
 /// Compare the whole body with the digest the request named.

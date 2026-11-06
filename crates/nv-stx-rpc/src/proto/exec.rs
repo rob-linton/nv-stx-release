@@ -194,15 +194,22 @@ pub struct BucketTarget {
     /// CREATE: the bucket name bytes, exactly as signed; empty for DELETE.
     #[prost(bytes = "vec", tag = "2")]
     pub name: Vec<u8>,
-    /// DELETE: 16-byte `BucketId`; empty for CREATE.
+    /// DELETE, PUT_POLICY and DELETE_POLICY: 16-byte `BucketId`; empty for CREATE.
     #[prost(bytes = "vec", tag = "3")]
     pub bucket: Vec<u8>,
+    /// PUT_POLICY (WP-D0-17 PR-2): the SEAM-14 §3.13 bucket policy document, 1..=20,480 bytes; empty otherwise.
+    #[prost(bytes = "vec", tag = "4")]
+    pub document: Vec<u8>,
 }
 
 /// `BucketTarget.op`: CreateBucket.
 pub const BUCKET_OP_CREATE: u32 = 1;
 /// `BucketTarget.op`: DeleteBucket.
 pub const BUCKET_OP_DELETE: u32 = 2;
+/// `BucketTarget.op`: PutBucketPolicy (WP-D0-17 PR-2).
+pub const BUCKET_OP_PUT_POLICY: u32 = 3;
+/// `BucketTarget.op`: DeleteBucketPolicy (WP-D0-17 PR-2): the bucket's document becomes the owner-only one.
+pub const BUCKET_OP_DELETE_POLICY: u32 = 4;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]

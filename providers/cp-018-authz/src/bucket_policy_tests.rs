@@ -412,3 +412,47 @@ fn the_parser_rejects_the_whole_document_on_any_departure() {
         PolicyError::TooLarge
     );
 }
+
+/// WP-D0-17 PR-2: the three policy actions are the bucket owner's alone. ALLOW: the owner, with no document, under a
+/// deny-everything document, and beside a grant to another member. DENY: a member, even with `s3:*` on every key, and
+/// under a snapshot read for another principal.
+#[test]
+fn policy_actions_are_decided_by_ownership_alone() {
+    let bucket_t = || AuthzTarget::Bucket(bucket());
+    let grant_all = doc(&grant(
+        "allow",
+        &pr(READER),
+        r#""s3:*""#,
+        r#"{"prefix":""}"#,
+    ));
+    let deny_all = doc(&grant("deny", &pr(OWNER), r#""s3:*""#, r#"{"prefix":""}"#));
+    for a in super::POLICY_ACTIONS {
+        assert_eq!(
+            effect(OWNER, a, bucket_t(), None),
+            DecisionEffect::Allow,
+            "{a}"
+        );
+        assert_eq!(
+            effect(OWNER, a, bucket_t(), Some(&deny_all)),
+            DecisionEffect::Allow,
+            "{a}"
+        );
+        assert_eq!(
+            effect(OWNER, a, bucket_t(), Some(&grant_all)),
+            DecisionEffect::Allow,
+            "{a}"
+        );
+        assert_eq!(
+            effect(READER, a, bucket_t(), Some(&grant_all)),
+            DecisionEffect::Deny(DenyReason::NotOwner),
+            "{a}"
+        );
+        let mut s = snap(OWNER, None);
+        s.namespace_member = Some(principal(STRANGER));
+        let e = ProductPolicyEvaluator
+            .evaluate(&req(OWNER, a, bucket_t()), &s)
+            .unwrap()
+            .effect;
+        assert_eq!(e, DecisionEffect::Deny(DenyReason::NotMember), "{a}");
+    }
+}

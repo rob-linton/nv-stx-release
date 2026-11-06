@@ -251,6 +251,10 @@ pub enum ScopePurpose {
 pub const OP_CREATE_BUCKET: OperationCode = OperationCode(2);
 /// SEAM-07 §3.9 `DeleteBucket`, the operation a `BucketAdmin` scope may carry for a delete.
 pub const OP_DELETE_BUCKET: OperationCode = OperationCode(3);
+/// SEAM-07 §3.9 `PutBucketPolicy` (WP-D0-17 PR-2), the operation a `BucketAdmin` scope may carry for a policy write.
+pub const OP_PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
+/// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
+pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -342,9 +346,16 @@ impl MetadataScope {
     /// `DeleteBucket` ([`OP_DELETE_BUCKET`], 3).
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
-        // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the two bucket-admin operations of a kernel-minted
-        // context; any other operation's context never opens a bucket-admin transaction
-        if op != OP_CREATE_BUCKET && op != OP_DELETE_BUCKET {
+        // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
+        // context (create, delete, and the two policy writes); any other operation's context never opens one
+        if ![
+            OP_CREATE_BUCKET,
+            OP_DELETE_BUCKET,
+            OP_PUT_BUCKET_POLICY,
+            OP_DELETE_BUCKET_POLICY,
+        ]
+        .contains(&op)
+        {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         Ok(Self::build(

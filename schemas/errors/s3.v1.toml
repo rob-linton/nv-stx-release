@@ -553,3 +553,17 @@ message        = "The LocationConstraint is not this endpoint's region."
 status         = "active"
 since          = "0.8"
 source         = "[PROPOSED] SEAM-07 §3.23 ordinal 40 (bucket ops, lane nv-stx3; ordinals 37-39 are #758's): a CreateBucket LocationConstraint present and different from the endpoint's signing_region (§3.8 row 2; OD-S3-06)"
+
+[[code]]
+name           = "S3_POLICY_MALFORMED"
+ordinal        = 41
+kind           = "invalid_argument"
+s3             = "MalformedPolicy"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.policy_malformed"
+message        = "The bucket policy document is malformed or exceeds its bound."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 41 (WP-D0-17 PR-2, lane nv-stx7): a PutBucketPolicy document outside the SEAM-14 §3.13 grammar, or empty or over 20 KiB"

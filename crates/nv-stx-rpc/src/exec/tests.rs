@@ -792,6 +792,74 @@ fn upload_target_both_halves() {
     );
 }
 
+/// WP-D0-17 PR-2: a PUT_POLICY names its bucket and carries a 1..=20,480-byte document; a DELETE_POLICY names its
+/// bucket only; each Dispatch's `op` is its S3OperationId (8, 13). DENY: a PUT_POLICY with no document, an oversized
+/// one, a name, or DeleteBucket's code; a document on any other op.
+#[test]
+fn bucket_policy_targets_both_halves() {
+    let target = |op: u32, code: u16, name: &[u8], doc: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name: name.to_vec(),
+            bucket: vec![0x66; 16],
+            document: doc,
+        }));
+        dmut(&mut e).op = code.to_be_bytes().to_vec();
+        e
+    };
+    let put = BUCKET_OPERATION_PUT_POLICY;
+    let del = BUCKET_OPERATION_DELETE_POLICY;
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OP_PUT_POLICY,
+            put,
+            b"",
+            vec![b'{'; MAX_POLICY_DOCUMENT]
+        )),
+        Ok(TargetKind::Bucket)
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_DELETE_POLICY, del, b"", vec![])),
+        Ok(TargetKind::Bucket)
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_PUT_POLICY, put, b"", vec![])),
+        Err("Length")
+    );
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OP_PUT_POLICY,
+            put,
+            b"",
+            vec![b'{'; MAX_POLICY_DOCUMENT + 1]
+        )),
+        Err("Length")
+    );
+    assert_eq!(
+        dispatched(&target(BUCKET_OP_PUT_POLICY, put, b"abc", vec![b'{'])),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        dispatched(&target(
+            BUCKET_OP_PUT_POLICY,
+            BUCKET_OPERATION_DELETE,
+            b"",
+            vec![b'{']
+        )),
+        Err("Inconsistent")
+    );
+    for (op, code) in [
+        (BUCKET_OP_DELETE_POLICY, del),
+        (BUCKET_OP_DELETE, BUCKET_OPERATION_DELETE),
+    ] {
+        assert_eq!(
+            dispatched(&target(op, code, b"", vec![b'{'])),
+            Err("Unexpected"),
+            "op {op}"
+        );
+    }
+}
+
 /// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
 /// 63-byte name and a DELETE naming a bucket dispatch as `TargetKind::Bucket`, and `Bucket` answers it. DENY: op 0 and
 /// 3, a 2- or 64-byte name, a CREATE that also names a bucket, a DELETE with a zero bucket or a name, any `Accepted`, a
@@ -803,6 +871,7 @@ fn bucket_target_both_halves() {
             op,
             name: name.to_vec(),
             bucket: id,
+            document: Vec::new(),
         }));
         // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
         dmut(&mut e).op = if op == BUCKET_OP_DELETE {
@@ -822,7 +891,7 @@ fn bucket_target_both_halves() {
         dispatched(&bucket(BUCKET_OP_DELETE, b"", vec![0x66; 16])),
         Ok(TargetKind::Bucket)
     );
-    for op in [0, 3] {
+    for op in [0, 5] {
         assert_eq!(
             dispatched(&bucket(op, b"new-bucket", vec![])),
             Err("BadCode"),

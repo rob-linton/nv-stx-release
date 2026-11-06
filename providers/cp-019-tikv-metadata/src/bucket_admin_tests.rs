@@ -850,3 +850,136 @@ fn bucket_admin_refuses_a_scope_of_another_purpose_or_operation() {
     block_on(delete_bucket(&mem, &delete(&delete_scope, 0x30, 0x60))).unwrap();
     assert_eq!(mem.begins.load(Ordering::SeqCst), 2);
 }
+
+fn policy<'a>(s: &'a MetadataScope, b: u8, doc: &'a [u8], c: u8) -> PutBucketPolicyRequest<'a> {
+    PutBucketPolicyRequest {
+        scope: s,
+        bucket: bucket(b),
+        document: doc,
+        commit_id: commit(c),
+    }
+}
+
+/// WP-D0-17 PR-2: a policy write replaces the document and advances the record's generation and every stripe together
+/// (the BucketPolicy guard moves, so decisions bound to the old document are refused); DeleteBucketPolicy writes the
+/// owner-only document.
+#[test]
+fn put_bucket_policy_replaces_the_document_and_advances_the_generation() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let put = scope(A, OWNER, Some(OP_PUT_BUCKET_POLICY));
+    let doc = br#"{"version":"nv-stx-bucket-policy/1","statements":[]} "#;
+    block_on(put_bucket_policy(&mem, &policy(&put, 0x30, doc, 0x60))).unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &put,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.bucket_policy_generation, 2);
+    assert_eq!(rec.record.state, BucketState::Active as i32);
+    for stripe in 0..STRIPES {
+        let s = mem
+            .get::<PolicyStripe>(
+                &put,
+                &PolicyStripeKey {
+                    scope: StripeScope::Bucket(bucket(0x30)),
+                    stripe,
+                },
+            )
+            .unwrap();
+        assert_eq!(s.record.policy_generation, 2, "stripe {stripe}");
+    }
+    let stored = mem
+        .get::<PolicyDocument>(
+            &put,
+            &BucketPolicyDocumentKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(stored.record.document, doc.to_vec());
+    // DeleteBucketPolicy: the owner-only document, generation 3
+    let del = scope(A, OWNER, Some(OP_DELETE_BUCKET_POLICY));
+    block_on(put_bucket_policy(
+        &mem,
+        &policy(&del, 0x30, OWNER_ONLY_POLICY, 0x61),
+    ))
+    .unwrap();
+    let stored = mem
+        .get::<PolicyDocument>(
+            &del,
+            &BucketPolicyDocumentKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(stored.record.document, OWNER_ONLY_POLICY.to_vec());
+    let rec = mem
+        .get::<BucketRecord>(
+            &del,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.bucket_policy_generation, 3);
+}
+
+/// DENY: another namespace's scope never reaches the bucket (concealed as absent, nothing written); a scope of another
+/// operation, an empty or oversized document, and a bucket no longer Active are refused. PRESERVE: the owner's scope.
+#[test]
+fn put_bucket_policy_never_reaches_another_namespace_or_scope() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let before = mem.snapshot();
+    let doc = OWNER_ONLY_POLICY;
+    let foreign = scope(B, OWNER, Some(OP_PUT_BUCKET_POLICY));
+    assert_eq!(
+        code(block_on(put_bucket_policy(
+            &mem,
+            &policy(&foreign, 0x30, doc, 0x60)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    for s in [
+        scope(A, OWNER, None),
+        scope(A, OWNER, Some(OP_DELETE_BUCKET)),
+        scope(A, OWNER, Some(OP_CREATE_BUCKET)),
+    ] {
+        assert_eq!(
+            code(block_on(put_bucket_policy(
+                &mem,
+                &policy(&s, 0x30, doc, 0x61)
+            ))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    let put = scope(A, OWNER, Some(OP_PUT_BUCKET_POLICY));
+    let big = vec![b' '; MAX_POLICY_DOCUMENT + 1];
+    for d in [&b""[..], big.as_slice()] {
+        assert_eq!(
+            code(block_on(put_bucket_policy(
+                &mem,
+                &policy(&put, 0x30, d, 0x62)
+            ))),
+            md::MD_BOUND_EXCEEDED
+        );
+    }
+    assert_eq!(mem.snapshot(), before, "a refused write touched the store");
+    block_on(put_bucket_policy(&mem, &policy(&put, 0x30, doc, 0x63))).unwrap();
+    // a Deleting bucket's policy is not found
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x64))).unwrap();
+    assert_eq!(
+        code(block_on(put_bucket_policy(
+            &mem,
+            &policy(&put, 0x30, doc, 0x65)
+        ))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+}

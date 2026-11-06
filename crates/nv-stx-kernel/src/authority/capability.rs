@@ -530,13 +530,15 @@ pub struct BucketIssueRequest<'a> {
 fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget), Refused> {
     let ctx = req.ctx;
     accepted_for(ctx, req.accepted, req.authority)?;
+    // `delete`: the operation acts on an existing bucket, named by the context alone (WP-D0-17 PR-2: the bucket-policy
+    // writes too; the binding's operation tells storage which)
     let delete = match ctx.operation() {
         op::CREATE_BUCKET => false,
-        op::DELETE_BUCKET => true,
+        op::DELETE_BUCKET | op::PUT_BUCKET_POLICY | op::DELETE_BUCKET_POLICY => true,
         _ => {
             return Err(refused(
                 "K2",
-                "the context's operation is neither CreateBucket nor DeleteBucket",
+                "the context's operation is not a bucket-admin operation",
             ));
         }
     };

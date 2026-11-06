@@ -178,6 +178,15 @@ pub enum SuccessOutcome<'a> {
     },
     /// `DeleteBucket` (§3.8 row 3): `204` with no body.
     DeleteBucket,
+    /// `PutBucketPolicy` (WP-D0-17 PR-2): `204` with no body.
+    PutBucketPolicy,
+    /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
+    GetBucketPolicy {
+        /// The stored document, rendered verbatim.
+        document: Vec<u8>,
+    },
+    /// `DeleteBucketPolicy` (WP-D0-17 PR-2): `204` with no body.
+    DeleteBucketPolicy,
     /// `DeleteObjects` (§3.14): `200` with the `DeleteResult` document CP-021 built from the per-key outcomes
     /// (`delete::delete_result_document`), so this arm only frames it.
     DeleteObjects {
@@ -567,6 +576,9 @@ impl ErrorTarget {
             | S3OperationId::GetBucketLocation
             | S3OperationId::GetBucketVersioning
             | S3OperationId::PutBucketVersioning
+            | S3OperationId::PutBucketPolicy
+            | S3OperationId::GetBucketPolicy
+            | S3OperationId::DeleteBucketPolicy
             | S3OperationId::ListObjectsV2
             | S3OperationId::ListObjects
             | S3OperationId::ListObjectVersions

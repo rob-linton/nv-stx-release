@@ -100,12 +100,26 @@ pub(crate) fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refus
         px::BUCKET_OP_CREATE => Ok(BucketAdminTarget::Create {
             name: t.name.clone(),
         }),
-        px::BUCKET_OP_DELETE => {
+        // WP-D0-17 PR-2: a policy write names an existing bucket, as a delete does (the token's operation says which)
+        px::BUCKET_OP_DELETE | px::BUCKET_OP_PUT_POLICY | px::BUCKET_OP_DELETE_POLICY => {
             let bucket = id16(&t.bucket)
                 .and_then(|b| BucketId::from_bytes(b).ok())
                 .ok_or_else(structure)?;
             Ok(BucketAdminTarget::Delete { bucket })
         }
+        _ => Err(structure()),
+    }
+}
+
+/// The SEAM-07 §3.9 operation a target's op names (`validate_target` refused every other op).
+pub(crate) fn operation_of(
+    t: &px::BucketTarget,
+) -> Result<nv_stx_types::context::OperationCode, Refused> {
+    match t.op {
+        px::BUCKET_OP_CREATE => Ok(authority::op::CREATE_BUCKET),
+        px::BUCKET_OP_DELETE => Ok(authority::op::DELETE_BUCKET),
+        px::BUCKET_OP_PUT_POLICY => Ok(authority::op::PUT_BUCKET_POLICY),
+        px::BUCKET_OP_DELETE_POLICY => Ok(authority::op::DELETE_BUCKET_POLICY),
         _ => Err(structure()),
     }
 }
@@ -169,10 +183,7 @@ pub(crate) fn admit_bucket(
         )
     })?;
     // b1: SEAM-14 INV-AUZ-31, the claim's operation is the one the target names
-    let operation = match target {
-        BucketAdminTarget::Create { .. } => authority::op::CREATE_BUCKET,
-        BucketAdminTarget::Delete { .. } => authority::op::DELETE_BUCKET,
-    };
+    let operation = operation_of(t)?;
     if claim.operation != operation {
         return Err(capability_invalid(AdmitCheck::TokenBinding));
     }

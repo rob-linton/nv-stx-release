@@ -111,9 +111,10 @@ message TargetIdentity {
 // Bucket ops (XO-approved plan, 6 November 2026). Carries a SEAM-14 kind 13 BucketAdmin token whose binding names the
 // same target; storage mints the BucketId of a created bucket (SEAM-02 §3.2 BucketKind is storage-issued).
 message BucketTarget {
-  uint32 op = 1;                              // BucketOp: 1 CREATE, 2 DELETE; 0 and others are refused
-  bytes name = 2;                             // CREATE: the bucket name, 3..=63 bytes exactly as signed; empty for DELETE
-  bytes bucket = 3;                           // DELETE: 16-byte BucketId; empty for CREATE
+  uint32 op = 1;                              // BucketOp: 1 CREATE, 2 DELETE, 3 PUT_POLICY, 4 DELETE_POLICY; others refused
+  bytes name = 2;                             // CREATE: the bucket name, 3..=63 bytes exactly as signed; empty otherwise
+  bytes bucket = 3;                           // DELETE, PUT_POLICY, DELETE_POLICY: 16-byte BucketId; empty for CREATE
+  bytes document = 4;                         // PUT_POLICY: the SEAM-14 §3.13 document, 1..=20,480 bytes; empty otherwise
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot

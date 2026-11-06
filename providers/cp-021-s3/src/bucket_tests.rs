@@ -267,6 +267,106 @@ fn delete_and_list_bucket_args_preserve_and_deny() {
     );
 }
 
+/// PutBucketPolicy's head (WP-D0-17 PR-2). PRESERVE: what a current AWS SDK sends, a CRC32 checksum header with its
+/// matching `x-amz-sdk-checksum-algorithm`; CRC32C; SHA256; `Content-MD5`; no digest; the 20 KiB bound itself. DENY: a
+/// checksum algorithm not served (CRC64NVME, SHA1) and an SDK algorithm naming another or no checksum header (501, never
+/// ignored); a malformed or second digest (400 InvalidDigest); an empty, chunked or over-bound body.
+#[test]
+fn put_bucket_policy_args_take_a_named_digest_and_refuse_what_they_cannot_check() {
+    let put = |framing, headers| {
+        put_bucket_policy_args(&req(
+            S3OperationId::PutBucketPolicy,
+            Some(b"photos"),
+            framing,
+            headers,
+        ))
+    };
+    let n = Framing::Length(52);
+    let a = put(
+        n,
+        vec![
+            (b"x-amz-checksum-crc32", b"hN8cNg=="),
+            (b"x-amz-sdk-checksum-algorithm", b"CRC32"),
+        ],
+    )
+    .expect("the SDK's CRC32");
+    assert_eq!(a.body_len, 52);
+    assert_eq!(
+        a.digest,
+        Some(BodyDigest::Checksum(
+            Algorithm::Crc32,
+            vec![0x84, 0xdf, 0x1c, 0x36]
+        ))
+    );
+    assert!(put(n, vec![(b"x-amz-checksum-crc32c", b"B6fTbA==")]).is_ok());
+    assert!(
+        put(
+            n,
+            vec![(
+                b"x-amz-checksum-sha256",
+                b"LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ="
+            )]
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        put(n, vec![(b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg==")]).map(|a| a.digest),
+        Ok(Some(BodyDigest::Md5(_)))
+    ));
+    assert_eq!(put(n, vec![]).expect("no digest").digest, None);
+    assert!(put(Framing::Length(POLICY_BODY_MAX), vec![]).is_ok());
+    for (headers, want) in [
+        (
+            vec![(&b"x-amz-checksum-crc64nvme"[..], &b"AAAAAAAAAAA="[..])],
+            codes::S3_HEADER_UNSUPPORTED,
+        ),
+        (
+            vec![(
+                &b"x-amz-checksum-sha1"[..],
+                &b"AAAAAAAAAAAAAAAAAAAAAAAAAAA="[..],
+            )],
+            codes::S3_HEADER_UNSUPPORTED,
+        ),
+        (
+            vec![
+                (&b"x-amz-checksum-crc32"[..], &b"hN8cNg=="[..]),
+                (b"x-amz-sdk-checksum-algorithm", b"CRC32C"),
+            ],
+            codes::S3_HEADER_UNSUPPORTED,
+        ),
+        (
+            vec![(&b"x-amz-sdk-checksum-algorithm"[..], &b"CRC32"[..])],
+            codes::S3_HEADER_UNSUPPORTED,
+        ),
+        (
+            vec![(&b"x-amz-checksum-crc32"[..], &b"hN8c"[..])],
+            codes::S3_DIGEST_MALFORMED,
+        ),
+        (
+            vec![
+                (&b"x-amz-checksum-crc32"[..], &b"hN8cNg=="[..]),
+                (b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg=="),
+            ],
+            codes::S3_DIGEST_MALFORMED,
+        ),
+    ] {
+        assert_eq!(code(put(n, headers.clone())), want, "{headers:?}");
+    }
+    assert_eq!(
+        code(put(Framing::Length(0), vec![])),
+        codes::S3_MISSING_BODY
+    );
+    assert_eq!(code(put(Framing::None, vec![])), codes::S3_MISSING_BODY);
+    assert_eq!(
+        code(put(Framing::Chunked, vec![])),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(put(Framing::Length(POLICY_BODY_MAX + 1), vec![])),
+        codes::S3_POLICY_MALFORMED
+    );
+}
+
 #[test]
 fn list_buckets_document_is_the_aws_shape() {
     let buckets = [

@@ -25,6 +25,9 @@ pub enum Op {
     DeleteBucket,
     HeadBucket,
     GetBucketLocation,
+    PutBucketPolicy,
+    GetBucketPolicy,
+    DeleteBucketPolicy,
     ListObjectsV2,
     DeleteObjects,
     PutObject,
@@ -105,6 +108,11 @@ fn has(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
     ps.iter().any(|(n, _)| *n == name)
 }
 
+/// Exactly one parameter, `name`, with no value or an empty one.
+fn only_flag(ps: &[(&[u8], Option<&[u8]>)], name: &[u8]) -> bool {
+    matches!(ps, [(n, v)] if *n == name && v.is_none_or(<[u8]>::is_empty))
+}
+
 /// Classify a request from its method, its **once-decoded** path, its raw query and whether `x-amz-copy-source` is
 /// present.
 pub fn classify<'a>(
@@ -137,6 +145,12 @@ pub fn classify<'a>(
             b"PUT" if ps.is_empty() => Op::CreateBucket,
             b"DELETE" if ps.is_empty() => Op::DeleteBucket,
             b"HEAD" if ps.is_empty() => Op::HeadBucket,
+            // WP-D0-17 PR-2: exactly `policy`, with no value or an empty one (botocore sends `?policy`)
+            b"PUT" | b"GET" | b"DELETE" if only_flag(&ps, b"policy") => match method {
+                b"PUT" => Op::PutBucketPolicy,
+                b"GET" => Op::GetBucketPolicy,
+                _ => Op::DeleteBucketPolicy,
+            },
             // exactly `location`, with no value or an empty one (mc and the SDKs send `?location` or `?location=`)
             b"GET"
                 if matches!(ps.as_slice(), [(n, v)]
@@ -220,6 +234,15 @@ mod tests {
             ("HEAD", "/b", None, false, Op::HeadBucket),
             ("GET", "/b", Some("location"), false, Op::GetBucketLocation),
             ("GET", "/b", Some("location="), false, Op::GetBucketLocation),
+            ("PUT", "/b", Some("policy"), false, Op::PutBucketPolicy),
+            ("GET", "/b", Some("policy="), false, Op::GetBucketPolicy),
+            (
+                "DELETE",
+                "/b/",
+                Some("policy"),
+                false,
+                Op::DeleteBucketPolicy,
+            ),
             ("POST", "/b", Some("delete"), false, Op::DeleteObjects),
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
             (
@@ -342,6 +365,11 @@ mod tests {
             ("GET", "/b", Some("acl"), false),                  // bucket subresources
             ("GET", "/b", Some("location=x"), false),           // GetBucketLocation takes no value
             ("GET", "/b", Some("location&acl"), false),         // nor a second parameter
+            ("PUT", "/b", Some("policy=x"), false),             // a bucket policy takes no value
+            ("GET", "/b", Some("policy&acl"), false),           // nor a second parameter
+            ("POST", "/b", Some("policy"), false),              // nor another method
+            ("GET", "/b/k", Some("policy"), false),             // nor a key
+            ("GET", "/b", Some("policyStatus"), false),         // policy status is not served
             ("HEAD", "/b", Some("location"), false),
             ("GET", "/b/k", Some("location"), false),
             ("PUT", "/b", Some("versioning"), false),
