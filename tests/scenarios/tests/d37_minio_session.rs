@@ -2293,3 +2293,35 @@ fn deny_a_forwarding_waiver_whose_evidence_fails() {
         );
     }
 }
+
+/// A management address fsp01 has no link to (its connect times out, as the card's tmfifo address does from fsp01)
+/// is probed from the card, where MinIO's port must refuse; the session runs and records both vantages.
+#[test]
+fn preserve_a_management_address_fsp01_cannot_reach_is_refused_on_the_card() {
+    let b = Bed::new(
+        "mgmt-unreach",
+        json!({"modes": {"unreachable_from_host": ["10.99.100.2"]}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let s = steps(&l, "listener.open:10.99.100.2");
+    assert_eq!(s.len(), 1, "{l}");
+    assert_eq!(s[0]["vantage"], "card");
+    assert_eq!(s[0]["fsp01"], "timeout");
+    assert_eq!(steps(&l, "listener.open:10.99.1.2")[0]["vantage"], "fsp01");
+}
+
+/// The card-side probe is a real negative: MinIO reachable on that management address from the card stops the
+/// session at `listener.open`, even though fsp01 could not connect.
+#[test]
+fn deny_a_management_address_open_on_the_card() {
+    let b = Bed::new(
+        "mgmt-unreach-open",
+        json!({"modes": {"unreachable_from_host": ["10.99.100.2"], "open": ["10.99.100.2"]}}),
+    );
+    let o = b.run();
+    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
+    assert_eq!(b.stop().as_deref(), Some("listener.open:10.99.100.2"));
+    assert_eq!(b.stop_detail(), "open");
+}
