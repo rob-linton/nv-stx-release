@@ -1976,7 +1976,7 @@ with open(stub, 'w') as f:                # gate stops at the credential step (c
     f.write('raise SystemExit(1)\n')
 for case, GETENT in (('bed_ok', '192.0.2.10'), ('bed_other', '198.51.100.7'), ('bed_none', None),
                      ('bed_stale', ['192.0.2.10', '198.51.100.7'])):
-    c = cfg(case, ssm_tool=stub, minio_creds_ssm_name='t1-test-not-used')
+    c = cfg(case, ssm_tool=stub, minio_creds_ssm_name='/nottracked/t1-test/not-used/minio-session')
     s = t1_bed.Session('bed', c, transport=T()); r = t1_bed_run.Run(s)
     ok = r.preflight()
     pre = [e for e in s.ledger if e['step'] == 'preflight'][0]
@@ -1995,10 +1995,13 @@ out['v6addr'] = {{'ok': ok, 'rc': pre.get('rc'), 'note': pre.get('note'),
 # (SSM stubbed to accept) puts a sink leaf on the client only; stage C starts the sink with it and s3-load verifies
 # 127.0.0.1 against it; server.crt (the S3 endpoint and the storage address) would be refused for 127.0.0.1
 ok_stub = os.path.join(D, 'ssm_accepts.py')
-with open(ok_stub, 'w') as f:
-    f.write('raise SystemExit(0)\n')
+with open(ok_stub, 'w') as f:  # accepts, and records how it was called and what file it was given (A2.2)
+    f.write('import json, os, sys\na = sys.argv[1:]\nd = a[a.index("--dir") + 1]\np = os.path.join(d, a[1])\n'
+            'json.dump({{"argv": a, "mode": oct(os.stat(p).st_mode & 0o777), '
+            '"body": open(p).read().startswith("MINIO_ROOT_USER=")}}, '
+            'open(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "push.json"), "w"))\n')
 GETENT = '192.0.2.10'
-c = cfg('sink', ssm_tool=ok_stub, minio_creds_ssm_name='t1-test-not-used')
+c = cfg('sink', ssm_tool=ok_stub, minio_creds_ssm_name='/nottracked/t1-test/sink/minio-session')
 c['hosts'] = {{'storage': {{'alias': 's', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'c'}}}}
 t = T(); t.puts = []; s = t1_bed.Session('bed', c, transport=t); r = t1_bed_run.Run(s)
 ok = r.preflight()
@@ -2014,6 +2017,22 @@ out['sink'] = {{'ok': ok, 'puts': sorted({{tuple(p) for p in t.puts if p[1].spli
                 'san': subprocess.run(['openssl', 'x509', '-in', os.path.join(pki, 'sink.crt'), '-noout', '-ext',
                                        'subjectAltName'], capture_output=True, text=True).stdout.split('\n')[1].strip(),
                 'hs_sink': handshake(pki, '127.0.0.1', 'sink'), 'hs_server': handshake(pki, '127.0.0.1')}}
+pj = os.path.join(D, 'push.json')
+out['sink']['push'] = json.load(open(pj)) if os.path.exists(pj) else None
+out['sink']['push_left'] = os.path.exists(os.path.join(c['run_dir'], 'ssm-push'))
+# A2.2 DENY (T1-37 r1, 6 November 2026): a name that is not a full /nottracked/<path>/<name> parameter stops preflight
+# at rc 3 before the SSM tool is called (the accepting stub would otherwise record a push)
+if os.path.exists(pj):
+    os.remove(pj)
+c = cfg('badname', ssm_tool=ok_stub, minio_creds_ssm_name='minio.creds')
+c['hosts'] = {{'storage': {{'alias': 's', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'c'}}}}
+s = t1_bed.Session('bed', c, transport=T()); r = t1_bed_run.Run(s)
+ok = r.preflight()
+pre = [e for e in s.ledger if e['step'] == 'preflight'][0]
+out['badname'] = {{'ok': ok, 'rc': pre.get('rc'), 'note': pre.get('note'), 'pushed': os.path.exists(pj)}}
+out['ssm_param'] = {{n: t1_bed.ssm_param(n) for n in (
+    '/nottracked/nv-stx/bed/t1-37-x86_64-20261106-r2/minio.creds', '/nottracked/a/b', 'minio.creds', '/nottracked/b',
+    '/nottracked//b', '/nottracked/a/../b', '/nottracked/a/', '/other/a/b', '/nottracked/a/b c', '/nottracked/a/.b')}}
 GETENT = None
 bad = {{}}
 for i, (n, rule) in enumerate((('*.t1.internal', 'wildcard'), ('t1_s3.internal', "label 't1_s3'"),
@@ -2182,6 +2201,47 @@ print(json.dumps(out))
     assert_eq!(
         sink["hs_server"], "refused 64",
         "server.crt for 127.0.0.1 (the old pairing) must be refused: {r}"
+    );
+    // A2.2 PRESERVE: `minio_creds_ssm_name` is the full parameter path (README); preflight pushes a 0600 copy of the
+    // credential named by its last segment, under its prefix, and removes the copy afterwards
+    let push = &sink["push"];
+    let argv: Vec<&str> = push["argv"]
+        .as_array()
+        .expect("the SSM tool was called")
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    assert_eq!(&argv[..2], ["push", "minio-session"], "{r}");
+    let at = |k: &str| argv[argv.iter().position(|a| *a == k).unwrap() + 1];
+    assert_eq!(at("--prefix"), "/nottracked/t1-test/sink", "{r}");
+    assert_eq!(push["mode"], "0o600", "{r}");
+    assert_eq!(
+        push["body"], true,
+        "the pushed file is the MinIO credential: {r}"
+    );
+    assert_eq!(sink["push_left"], false, "the pushed copy is removed: {r}");
+    // A2.2 DENY: a bare name (T1-37 r1's failure in reverse) never reaches the SSM tool
+    let bad = &r["badname"];
+    assert!(
+        bad["ok"] == false
+            && bad["rc"] == 3
+            && bad["pushed"] == false
+            && bad["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not a full /nottracked/"),
+        "{r}"
+    );
+    assert_eq!(
+        r["ssm_param"],
+        json!({
+            "/nottracked/nv-stx/bed/t1-37-x86_64-20261106-r2/minio.creds":
+                ["/nottracked/nv-stx/bed/t1-37-x86_64-20261106-r2", "minio.creds"],
+            "/nottracked/a/b": ["/nottracked/a", "b"],
+            "minio.creds": null, "/nottracked/b": null, "/nottracked//b": null, "/nottracked/a/../b": null,
+            "/nottracked/a/": null, "/other/a/b": null, "/nottracked/a/b c": null, "/nottracked/a/.b": null
+        }),
+        "{r}"
     );
     let v6 = &r["v6addr"];
     assert!(
