@@ -10,6 +10,12 @@ publish.workspace = true
 # SEAM-14 §3.14 (0.23): the descriptor types and codec live in nv_stx_auth::windows; this crate holds the evaluation
 # (L5 -> L2, a downward edge)
 nv-stx-auth = { workspace = true }
+# WP-D0-17 task 1 (SEAM-14 §3.13): the bucket-policy evaluator reads principal IDs, object keys and guard keys, parses
+# the `nv-stx-bucket-policy/1` JSON document, and logs a stored document that does not parse
+nv-stx-types = { workspace = true }
+serde        = { workspace = true }
+serde_json   = { workspace = true }
+tracing      = { workspace = true }
 
 [lints]
 workspace = true

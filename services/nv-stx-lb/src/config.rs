@@ -48,6 +48,21 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-file-identity")]
     #[serde(default)]
     exec_sessions: Option<u32>,
+    /// WP-D0-17 task 1 (bed only, with CP-018 linked): which namespace authorization selection this lb's linked CP-018
+    /// answers to. Absent: no provider is admitted, and a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    #[serde(default)]
+    authz: Option<Authz>,
+}
+
+/// WP-D0-17 task 1: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits,
+/// as the bed source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide. A
+/// stand-in for SEAM-16 package admission, which replaces it.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Authz {
+    cp018_provider: String,
 }
 
 /// D9-4c PILOT: the most storage sessions the lb's exec path opens, and its default (T1-37's 32 concurrent requests;
@@ -146,6 +161,9 @@ pub(crate) struct LbConfig {
     /// D9-4c PILOT: the exec path's storage sessions (`exec_sessions`, 1..=32, default 32).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) exec_sessions: u32,
+    /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -399,6 +417,14 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
         Some(_) => return Err(field("exec_sessions", "must be 1-32")),
     };
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    let cp018_provider = match v.authz {
+        None => None,
+        Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
+            "authz.cp018_provider",
+            "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
+        ))?),
+    };
     Ok(LbConfig {
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
@@ -421,6 +447,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         topology,
         #[cfg(feature = "bed-file-identity")]
         exec_sessions,
+        #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+        cp018_provider,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
@@ -442,6 +470,20 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
         *o = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
     }
     Some(out)
+}
+
+/// 128 lowercase hex digits as a DM-CBE `ProviderRef` (two 16-byte IDs, never all-zero, then a 32-byte digest).
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
+    use nv_stx_types::canon::{Cbe as _, Reader};
+    let (a, b) = (s.get(..64)?, s.get(64..)?);
+    let mut bytes = Vec::with_capacity(64);
+    bytes.extend_from_slice(&hex32(a)?);
+    bytes.extend_from_slice(&hex32(b)?);
+    let mut r = Reader::new(&bytes);
+    let p = nv_stx_types::profile::ProviderRef::decode(&mut r).ok()?;
+    r.finish().ok()?;
+    Some(p)
 }
 
 /// Reads the file at `path`, bounded (SEAM-19 §3.10), then [`parse`].

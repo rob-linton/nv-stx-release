@@ -584,6 +584,16 @@ fn front_end_inputs(
     );
     let config_generation =
         core::num::NonZeroU64::new(cfg.generation).ok_or(config::field("generation", "is 0"))?;
+    // WP-D0-17 task 1: the linked CP-018 decides only for namespaces that select this exact release
+    #[cfg(feature = "provider-cp-018")]
+    if let Some(release) = cfg.cp018_provider
+        && !pipeline::authz::admit_cp018(release)
+    {
+        return Err(config::field(
+            "authz.cp018_provider",
+            "another CP-018 release is admitted already",
+        ));
+    }
     // SEAM-14 INV-AUZ-13: an S3 principal acts under the cluster the lb was admitted to (the admission signers', whose
     // decoder already refuses an all-zero id), never a node's
     let cluster =

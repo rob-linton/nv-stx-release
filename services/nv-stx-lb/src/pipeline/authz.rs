@@ -301,8 +301,33 @@ pub(crate) fn evaluator_for(
         }
     };
     let choice = choice.map_err(refused)?;
-    // no provider instance is admitted on the lb in this slice (CP-018 is out of scope): a selected provider denies
-    resolve_evaluator(&choice, |_| None).map_err(refused)
+    // SEAM-14 INV-AUZ-62: only the exact provider release this lb admitted decides; any other selection denies
+    resolve_evaluator(&choice, admitted).map_err(refused)
+}
+
+/// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), set once at start
+/// before any request is served. Unset: no provider is admitted. A stand-in for SEAM-16 package admission.
+#[cfg(feature = "provider-cp-018")]
+static CP018: std::sync::OnceLock<nv_stx_types::profile::ProviderRef> = std::sync::OnceLock::new();
+
+/// Admits the linked CP-018 under `release`. False when another release was admitted already (never replaced).
+#[cfg(feature = "provider-cp-018")]
+pub(crate) fn admit_cp018(release: nv_stx_types::profile::ProviderRef) -> bool {
+    *CP018.get_or_init(|| release) == release
+}
+
+/// The admitted evaluator a selection names, if this lb has one: CP-018's product evaluator, for its exact release.
+fn admitted(
+    selected: &nv_stx_types::profile::ProviderRef,
+) -> Option<Arc<dyn AuthorizationEvaluator>> {
+    #[cfg(feature = "provider-cp-018")]
+    if CP018.get() == Some(selected) {
+        return Some(Arc::new(
+            nv_stx_cp_018_authz::bucket_policy::ProductPolicyEvaluator,
+        ));
+    }
+    let _ = selected;
+    None
 }
 
 /// The snapshot's guard pairs: exactly the answer's `Present` pairs. Any other answer is an error, never a default

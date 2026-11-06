@@ -2461,6 +2461,55 @@ fn ct_s3_50_a_selected_or_missing_evaluator_is_never_owner_only() {
     assert_authorized(&a, "explicit none, the owner");
 }
 
+/// WP-D0-17 task 1 (SEAM-14 §3.13 over §3.11.1): a namespace that selects the admitted CP-018 release is decided by
+/// its bucket policy. ALLOW: the owner, and a member the policy grants `s3:GetObject`. DENY: that member's DELETE, a
+/// GET once a deny statement names the member, and a stored document that does not parse (503, never owner-only).
+/// The golden provider view's release stays unadmitted (the test above: 503).
+#[test]
+fn wp_d0_17_cp018_bucket_policy_grants_and_denies_a_member() {
+    assert!(authz::admit_cp018(double::cp018_release()));
+    let other = nv_stx_types::id::PrincipalId::from_bytes(OTHER)
+        .unwrap()
+        .to_text();
+    let doc = |effect: &str| {
+        format!(
+            r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"{effect}","principals":[{{"principal":"{other}"}}],"actions":["s3:GetObject"],"resources":[{{"prefix":""}}]}}]}}"#
+        )
+        .into_bytes()
+    };
+    let w = |d: Vec<u8>| {
+        let mut w = world();
+        w.selection = Sel::Cp018;
+        w.policy_document = Some(d);
+        w
+    };
+    let as_other = |m: &'static str| signed_at(m, NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (a, _) = one("cp018-owner", w(doc("allow")), get_own());
+    assert_authorized(&a, "the owner, beside a policy");
+    let (a, _) = one("cp018-granted", w(doc("allow")), as_other("GET"));
+    assert_authorized(&a, "a member the policy grants s3:GetObject");
+    let (a, _) = one("cp018-not-granted", w(doc("allow")), as_other("DELETE"));
+    assert_refused(
+        &a,
+        403,
+        "AccessDenied",
+        "an action the policy does not grant",
+    );
+    assert_eq!(a.code, auz::AUZ_DENIED);
+    let (a, _) = one("cp018-denied", w(doc("deny")), as_other("GET"));
+    assert_refused(&a, 403, "AccessDenied", "a member a deny statement names");
+    let (a, _) = one(
+        "cp018-malformed",
+        w(b"{\"version\":\"v0\"}".to_vec()),
+        get_own(),
+    );
+    assert_eq!(
+        (a.response.status, a.code.error()),
+        (503, Some(auz::AUZ_EVALUATOR_UNAVAILABLE)),
+        "a stored document that does not parse: no decision, not even for the owner"
+    );
+}
+
 #[test]
 fn the_evaluator_mapping_never_falls_back_to_owner_only() {
     let code = |r: Result<_, _>| authz::evaluator_for(r).err();
