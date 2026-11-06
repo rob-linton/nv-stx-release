@@ -995,6 +995,14 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body,
                 }
             }
+            SuccessOutcome::ListObjectsV2 { document } => {
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: document,
+                }
+            }
         }
     }
 }

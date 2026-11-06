@@ -631,6 +631,55 @@ fn ct_s3_50_a_non_owner_is_denied_and_the_owner_is_authorized() {
     assert_authorized(&a[1], "the bucket owner");
 }
 
+/// LIST (XO ruling R1) is authorized as `s3:ListBucket` on the bucket. DENY: a non-owner is refused 403 `AUZ_DENIED`.
+/// PRESERVE: the owner is authorized, and the accepted set binds `NsPolicy` stripe 0 (SEAM-14 §3.12: a bucket operation
+/// has no key's stripe, and CP-019 reads stripe 0) with the bucket, credential, principal and tenant guards.
+#[test]
+fn ct_s3_50_list_a_non_owner_is_denied_and_the_owner_is_authorized() {
+    use nv_stx_types::PolicyGuardKey as K;
+    let list =
+        |akid, secret| signed_query_at("GET", NAME, "/own", "list-type=2", &[], akid, secret, 0);
+    let (a, _) = answers(
+        "p-list",
+        world(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, list(OTHER_KEY, OTHER_SECRET)),
+            (NAME, list(OWNER_KEY, SECRET)),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner LIST");
+    assert_eq!(a[0].code, auz::AUZ_DENIED);
+    assert_authorized(&a[1], "the bucket owner's LIST");
+    assert_eq!(a[1].op, Some(S3OperationId::ListObjectsV2));
+    let (a, _, p) = one_probed("p-list-set", world(), list(OWNER_KEY, SECRET));
+    assert_authorized(&a, "the owner");
+    let keys: Vec<K> = p.accepted[0].iter().map(|(k, _)| k.clone()).collect();
+    assert_eq!(keys.len(), 5, "{keys:?}");
+    assert!(keys.contains(&K::NsPolicy { stripe: 0 }), "{keys:?}");
+}
+
+/// SEAM-07 §3.13: a continuation token that cannot be one is refused 400 before any metadata call.
+#[test]
+fn ct_s3_50_a_bad_list_token_is_refused_before_any_lookup() {
+    let bad = signed_query_at(
+        "GET",
+        NAME,
+        "/own",
+        "continuation-token=Zm9v.&list-type=2",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-list-tok", world(), bad);
+    assert_eq!(a.code, nv_stx_errors::md::MD_TOKEN_INVALID);
+    assert_eq!(a.response.status, 400);
+    assert_eq!(a.stage, Stage::Parse);
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+}
+
 #[test]
 fn ct_s3_50_another_namespaces_bucket_is_an_absent_bucket() {
     // `b` exists only in B (owned by the caller there); the lb is bound to A by SNI, so `b` is absent here, byte for byte
@@ -1647,13 +1696,13 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         let (op, answer) = authenticate_head(BoottimeClock, &fetch, &head, |adapter, p, ev| {
             let ev =
                 ev.unwrap_or_else(|e| panic!("{want:?}: authenticated: {:?}", e.error().code()));
-            (
-                p.op(),
-                adapter
-                    .normalize(p, &ev)
-                    .map(|_| ())
-                    .map_err(|e| e.error().code()),
-            )
+            // ListObjectsV2 is never normalized (it is not relayed): its oracle is CP-021's query parser
+            let served = if p.op() == O::ListObjectsV2 {
+                nv_stx_cp_021_s3::list::list_v2_args(p).map(|_| ())
+            } else {
+                adapter.normalize(p, &ev).map(|_| ())
+            };
+            (p.op(), served.map_err(|e| e.error().code()))
         });
         assert_eq!(op, want, "parse_head classifies {method} {path}?{query}");
         match answer {
@@ -1682,6 +1731,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     assert_eq!(
         authz::action_of(S3OperationId::PutObject),
         Some("s3:PutObject")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::ListObjectsV2),
+        Some("s3:ListBucket")
     );
     assert_eq!(authz::action_of(S3OperationId::DeleteObject), None);
 }

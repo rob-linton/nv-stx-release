@@ -11,8 +11,7 @@
 //! and one that is not UTF-8 `S3_KEY_INVALID`.
 
 use nv_stx_errors::{err, md, s3 as s3_codes};
-use nv_stx_s3::adapter::{ParsedRequest, S3Error, S3Response};
-use nv_stx_types::id::RequestId;
+use nv_stx_s3::adapter::{ParsedRequest, S3Error};
 
 use crate::http::pct::decode_once;
 
@@ -263,18 +262,18 @@ pub struct ListV2Page {
     pub next_continuation: Option<Vec<u8>>,
 }
 
-/// The `200` `ListBucketResult` of `page` for the request whose bucket and query values are `bucket` and `args`.
+/// The `ListBucketResult` document of `page` for the request whose bucket and query values are `bucket` and `args`;
+/// `render_success` frames it (`SuccessOutcome::ListObjectsV2`: `200`, `x-amz-request-id`, `Content-Type`).
 ///
 /// # Errors
 /// `S3_KEY_INVALID` when the page is not encoded and a name holds a character XML 1.0 cannot carry (OD-S3-14's
 /// default: the client asks again with `encoding-type=url`); `ERR_INTERNAL` for a page outside its shape (more items
 /// than `max-keys`, a token without truncation, a bucket name, ETag or time that cannot be rendered).
-pub fn render_list_v2(
+pub fn list_document(
     bucket: &[u8],
     args: &ListV2Args,
     page: &ListV2Page,
-    request_id: &RequestId,
-) -> Result<S3Response, S3Error> {
+) -> Result<Vec<u8>, S3Error> {
     let internal = |what: &'static str| {
         tracing::error!(
             what,
@@ -354,15 +353,7 @@ pub fn render_list_v2(
         b.push_str("</Prefix></CommonPrefixes>");
     }
     b.push_str("</ListBucketResult>");
-    // SEAM-07 INV-S3-40: x-amz-request-id is the canonical rq_ text
-    Ok(S3Response {
-        status: 200,
-        headers: vec![
-            ("x-amz-request-id", request_id.to_text()),
-            ("Content-Type", "application/xml".to_owned()),
-        ],
-        body: b.into_bytes(),
-    })
+    Ok(b.into_bytes())
 }
 
 /// A key, prefix, delimiter or start-after in the document: percent-encoded under `encoding-type=url` (every byte but

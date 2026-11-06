@@ -97,7 +97,10 @@ fn domain(e: DomainError) -> S3Error {
 
 /// The SEAM-08 envelope scope of the EXEC and resolution calls: the namespace and the authority view the decision was
 /// read with, so the claim and the envelope agree (storage's d2).
-fn envelope_scope(s: &NamespaceScope, v: &NamespaceAuthorityView) -> proto::EnvelopeScope {
+pub(super) fn envelope_scope(
+    s: &NamespaceScope,
+    v: &NamespaceAuthorityView,
+) -> proto::EnvelopeScope {
     proto::EnvelopeScope {
         tenant: s.tenant.as_bytes().to_vec(),
         namespace: s.namespace.as_bytes().to_vec(),
@@ -178,6 +181,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         r: Relay<'_, '_>,
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
+        // SEAM-07 INV-S3-22 (#735 review MED-3): only a GET or a PUT is relayed. Every other operation is refused here,
+        // by name, never taken for a PUT (a DELETE would relay as a zero-byte PUT, a LIST would reach the PUT path)
+        let get = match r.p.op() {
+            S3OperationId::GetObject => true,
+            S3OperationId::PutObject => false,
+            other => {
+                tracing::error!(op = ?other, "an operation that is not relayed reached the relay");
+                return Err(code(err::ERR_INTERNAL));
+            }
+        };
         let peer = exec.peer();
         let normalized = self.adapter.normalize(r.p, r.ev)?;
         let op =
@@ -191,7 +204,6 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err(code(err::ERR_INTERNAL));
         };
         let key = ObjectKey::from_wire_bytes(key_bytes).map_err(|_| code(err::ERR_INTERNAL))?;
-        let get = r.p.op() == S3OperationId::GetObject;
         let bucket = r.decided.bucket.clone();
         // SEAM-02 INV-DM-09: the context comes from the authority alone; the request only narrows it
         let local = LocalService {

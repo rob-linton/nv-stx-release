@@ -150,6 +150,12 @@ pub enum SuccessOutcome<'a> {
         /// The object's bytes.
         body: Vec<u8>,
     },
+    /// `ListObjectsV2`: `200` with the page's `ListBucketResult` document (§3.13). The adapter built and checked it
+    /// before this call (CP-021's `list::list_document`, the step that can refuse a page), so this arm only frames it.
+    ListObjectsV2 {
+        /// The XML document.
+        document: Vec<u8>,
+    },
 }
 
 /// The endpoint's lifecycle state as the lb read it (SEAM-12 §3.8.1 `EndpointState`, copied value for value; this

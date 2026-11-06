@@ -145,7 +145,26 @@ impl MetaError {
             other => other.credential_code(),
         }
     }
+
+    /// The SEAM-20 code of a C2 `ListObjects` that failed this way: the codes only `ListObjects` answers
+    /// ([`LIST_PEER_CODES`]: a token that does not open, a guard that moved since the decision, no trusted time) pass
+    /// through; the rest as [`MetaError::policy_code`] (the acceptance, folder and availability codes it shares).
+    pub(crate) fn list_code(&self) -> ErrorCode {
+        match self {
+            MetaError::Peer { error, .. } if LIST_PEER_CODES.contains(&error.code) => error.code,
+            other => other.policy_code(),
+        }
+    }
 }
+
+/// The codes a `ListObjects` answers non-`OK` with beyond [`POLICY_PEER_CODES`] (CP-019 `lb_adapter_list`): every
+/// continuation-token failure (SEAM-07 §3.13, rendered 400 `InvalidArgument`), a policy guard that no longer matches the
+/// decision, and a store without trusted time.
+pub(crate) const LIST_PEER_CODES: [ErrorCode; 3] = [
+    md::MD_TOKEN_INVALID,
+    auz::AUZ_POLICY_CHANGED,
+    auz::AUZ_TIME_UNTRUSTED,
+];
 
 /// (P5-3d-2) The codes a `ReadPolicyState` may answer non-`OK` with (SEAM-03 §3.16 skeleton item (d), §6): the
 /// assignment refusal (the lb rereads its endpoint view and retries once), the concealed unknown-key refusal (refresh
@@ -357,13 +376,6 @@ impl MetaClient {
     ///
     /// # Errors
     /// [`MetaError`].
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the ListObjectsV2 front end calls it; unit-tested here"
-        )
-    )]
     pub(crate) async fn list_objects(
         &self,
         h: &MetaHeader,

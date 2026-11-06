@@ -10,7 +10,7 @@
 )]
 
 use nv_stx_errors::ErrorCode;
-use nv_stx_types::id::TypedId;
+use nv_stx_types::id::{RequestId, TypedId};
 
 use super::*;
 
@@ -147,8 +147,28 @@ fn args(q: &str) -> ListV2Args {
     parse_query(q.as_bytes()).expect("args")
 }
 
-fn body(r: &S3Response) -> &str {
-    core::str::from_utf8(&r.body).expect("utf-8")
+fn body(d: &[u8]) -> &str {
+    core::str::from_utf8(d).expect("utf-8")
+}
+
+#[test]
+fn render_success_frames_the_document_as_xml() {
+    use nv_stx_s3::adapter::{S3ProtocolAdapter as _, SuccessOutcome};
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let document = b"<ListBucketResult/>".to_vec();
+    let r = a.render_success(
+        SuccessOutcome::ListObjectsV2 {
+            document: document.clone(),
+        },
+        &rid(),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+    assert_eq!(r.header("content-type"), Some("application/xml"));
+    assert_eq!(r.body, document);
 }
 
 #[test]
@@ -162,10 +182,7 @@ fn a_truncated_page_renders_every_element_once() {
     let a = args(
         "list-type=2&prefix=photos%2F&delimiter=%2F&max-keys=2&continuation-token=Zm9v&start-after=p",
     );
-    let r = render_list_v2(b"own", &a, &page, &rid()).expect("rendered");
-    assert_eq!(r.status, 200);
-    assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
-    assert_eq!(r.header("content-type"), Some("application/xml"));
+    let r = list_document(b"own", &a, &page).expect("rendered");
     assert_eq!(
         body(&r),
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -188,8 +205,7 @@ fn an_empty_page_is_not_truncated_and_names_no_token() {
         is_truncated: false,
         next_continuation: None,
     };
-    let r =
-        render_list_v2(b"own", &args("list-type=2&max-keys=0"), &page, &rid()).expect("rendered");
+    let r = list_document(b"own", &args("list-type=2&max-keys=0"), &page).expect("rendered");
     let b = body(&r);
     assert!(b.contains("<Prefix></Prefix><MaxKeys>0</MaxKeys><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>"), "{b}");
     assert!(!b.contains("Token"), "{b}");
@@ -204,11 +220,10 @@ fn url_encoding_and_od_s3_14() {
         next_continuation: None,
     };
     // encoding-type=url: every byte but the unreserved set and '/' is %XX, so unquote and unquote_plus agree
-    let r = render_list_v2(
+    let r = list_document(
         b"own",
         &args("list-type=2&encoding-type=url&prefix=a%20"),
         &page("a b+c/é".as_bytes()),
-        &rid(),
     )
     .expect("encoded");
     let b = body(&r);
@@ -216,19 +231,17 @@ fn url_encoding_and_od_s3_14() {
     assert!(b.contains("<EncodingType>url</EncodingType>"), "{b}");
     assert!(b.contains("<Key>a%20b%2Bc/%C3%A9</Key>"), "{b}");
     // DENY (OD-S3-14): an unencoded page holding a character XML 1.0 cannot carry is refused, never altered
-    let e = render_list_v2(b"own", &args("list-type=2"), &page(b"a\x01b"), &rid())
-        .expect_err("refused");
+    let e = list_document(b"own", &args("list-type=2"), &page(b"a\x01b")).expect_err("refused");
     assert_eq!(e.error().code(), nv_stx_errors::s3::S3_KEY_INVALID);
     // PRESERVE: the same key under encoding-type=url, and a carriage return as a character reference
-    let r = render_list_v2(
+    let r = list_document(
         b"own",
         &args("list-type=2&encoding-type=url"),
         &page(b"a\x01b"),
-        &rid(),
     )
     .expect("encoded");
     assert!(body(&r).contains("<Key>a%01b</Key>"));
-    let r = render_list_v2(b"own", &args("list-type=2"), &page(b"a\rb\tc"), &rid()).expect("cr");
+    let r = list_document(b"own", &args("list-type=2"), &page(b"a\rb\tc")).expect("cr");
     assert!(body(&r).contains("<Key>a&#13;b\tc</Key>"));
 }
 
@@ -242,16 +255,16 @@ fn a_page_outside_its_shape_is_never_rendered() {
     };
     let internal = nv_stx_errors::err::ERR_INTERNAL;
     // DENY: more items than max-keys; a token without truncation; truncation without a token
-    let e = render_list_v2(b"own", &args("max-keys=1"), &ok, &rid()).expect_err("count");
+    let e = list_document(b"own", &args("max-keys=1"), &ok).expect_err("count");
     assert_eq!(e.error().code(), internal);
     let mut t = ok.clone();
     t.next_continuation = Some(b"x".to_vec());
-    let e = render_list_v2(b"own", &args("max-keys=2"), &t, &rid()).expect_err("token");
+    let e = list_document(b"own", &args("max-keys=2"), &t).expect_err("token");
     assert_eq!(e.error().code(), internal);
     let mut t = ok.clone();
     t.is_truncated = true;
-    let e = render_list_v2(b"own", &args("max-keys=2"), &t, &rid()).expect_err("truncated");
+    let e = list_document(b"own", &args("max-keys=2"), &t).expect_err("truncated");
     assert_eq!(e.error().code(), internal);
     // PRESERVE: the same page at max-keys 2
-    assert!(render_list_v2(b"own", &args("max-keys=2"), &ok, &rid()).is_ok());
+    assert!(list_document(b"own", &args("max-keys=2"), &ok).is_ok());
 }

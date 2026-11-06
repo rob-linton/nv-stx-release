@@ -50,6 +50,7 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     match op {
         S3OperationId::GetObject => Some("s3:GetObject"),
         S3OperationId::PutObject => Some("s3:PutObject"),
+        S3OperationId::ListObjectsV2 => Some("s3:ListBucket"),
         _ => None,
     }
 }
@@ -146,7 +147,7 @@ async fn attempt(
     header: &MetaHeader,
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
-    key: &[u8],
+    key: Option<&[u8]>,
 ) -> Result<Option<PolicyStateAnswer>, Failed> {
     let request = |guard_keys| ReadPolicyState {
         endpoint: ev.endpoint,
@@ -163,7 +164,10 @@ async fn attempt(
     let Some(found) = first.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
     };
-    let req2 = request(decision_keys(ev, found, stripe_of(&found, key)));
+    // SEAM-14 §3.12: every NsPolicy stripe carries the one generation; only a publication needs its key's stripe (its
+    // write set conflicts there), so a bucket operation (LIST, no key, no write set) binds stripe 0, the one CP-019 reads
+    let stripe = key.map_or(0, |k| stripe_of(&found, k));
+    let req2 = request(decision_keys(ev, found, stripe));
     let second = read(meta, header, &req2, 2).await?;
     let Some(answered) = second.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
@@ -188,7 +192,7 @@ pub(crate) async fn read_policy_state(
     header: &MetaHeader,
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
-    key: &[u8],
+    key: Option<&[u8]>,
 ) -> Result<PolicyStateAnswer, ErrorCode> {
     let mut last = err::ERR_INTERNAL;
     for _ in 0..ATTEMPTS {
@@ -467,11 +471,19 @@ pub(crate) fn decide(
     .map_err(authority_code)?;
     let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
-    let key = parts
-        .key
-        .and_then(|k| ObjectKey::from_wire_bytes(k).ok())
-        .ok_or_else(|| internal("object key"))?;
-    let target = AuthzTarget::Object(bucket.bucket, key);
+    // SEAM-14 §3.10: ListObjectsV2 is a bucket-row action on the bucket; every other served operation is an object's
+    let target = if parts.op == S3OperationId::ListObjectsV2 {
+        if parts.key.is_some() {
+            return Err(internal("a bucket operation with a key"));
+        }
+        AuthzTarget::Bucket(bucket.bucket)
+    } else {
+        let key = parts
+            .key
+            .and_then(|k| ObjectKey::from_wire_bytes(k).ok())
+            .ok_or_else(|| internal("object key"))?;
+        AuthzTarget::Object(bucket.bucket, key)
+    };
     let guards = present_pairs(&answer.guards)?;
     let req = AuthzRequest {
         scope,
