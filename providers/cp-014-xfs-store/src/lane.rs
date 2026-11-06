@@ -32,6 +32,7 @@
 
 use std::io::IoSlice;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use nv_stx_encoded_store::store::{MAX_READ_WINDOW, StoredRange, VerifiedBlocks};
 use nv_stx_errors::{NvStxError, pf};
@@ -261,14 +262,133 @@ struct Pending {
     receipt: LaneReceipt,
 }
 
-/// One open, writable segment of one allocation (single writer: `&mut self`).
+/// A lane's group commit (§3.15 step 5). Writers append under the lane's lock ([`Lane::write`]) and then wait here,
+/// without it, for an `fdatasync` that covers their records ([`LaneSync::wait_durable`]): one writer runs the sync
+/// and every writer whose spans were written before that sync started shares it. The window closes as soon as the
+/// previous sync returns (no added wait at one writer; OD-PF-15's ≤ 2 ms bound holds at once), and the records
+/// written during a sync go out together in the next.
+pub struct LaneSync {
+    state: Mutex<SyncState>,
+    done: Condvar,
+}
+
+struct SyncState {
+    /// A descriptor of the segment (a duplicate of the lane's), so a sync runs while other writers append.
+    fd: Arc<OwnedFd>,
+    /// `completed_len`: the end of the contiguous run of written spans (writes run one at a time under the lane's
+    /// lock, so every byte below it has been written).
+    written: u64,
+    synced: u64,
+    seq: u64,
+    syncing: bool,
+    failed: bool,
+}
+
+impl LaneSync {
+    fn new(fd: OwnedFd, first: u64) -> Self {
+        LaneSync {
+            state: Mutex::new(SyncState {
+                fd: Arc::new(fd),
+                written: first,
+                synced: first,
+                seq: 0,
+                syncing: false,
+                failed: false,
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, SyncState>, NvStxError> {
+        // a panic while the state was held: fail closed, never issue a receipt from unknown state
+        self.state
+            .lock()
+            .map_err(|_| NvStxError::builder(pf::PF_FLUSH_FAILED).build())
+    }
+
+    /// Bytes from the segment start that a successful `fdatasync` covers.
+    fn synced(&self) -> u64 {
+        self.state.lock().map_or(0, |s| s.synced)
+    }
+
+    /// Whether a write or sync of the lane failed (a poisoned lane, fail closed on an unreadable state).
+    fn failed(&self) -> bool {
+        self.state.lock().map_or(true, |s| s.failed)
+    }
+
+    /// Records the end of a span run whose writes returned.
+    fn wrote(&self, end: u64) -> Result<(), NvStxError> {
+        let mut s = self.lock()?;
+        s.written = s.written.max(end);
+        Ok(())
+    }
+
+    /// The lane failed: no later sync and no later receipt (§3.15 step 8). Every waiter is woken and refused.
+    fn fail(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.failed = true;
+        }
+        self.done.notify_all();
+    }
+
+    /// Waits until a successful `fdatasync` covers every byte from the segment start to `end`, running the sync itself
+    /// when none is in flight, and returns that sync's `sync_seq`.
+    ///
+    /// # Errors
+    /// `PF_FLUSH_FAILED` once any write or sync of the lane failed, including a sync that would have covered `end`:
+    /// every writer it covered is refused, and `fdatasync` is never retried to manufacture success.
+    pub fn wait_durable(&self, end: u64) -> Result<u64, NvStxError> {
+        let flush_failed = || NvStxError::builder(pf::PF_FLUSH_FAILED).build();
+        let mut s = self.lock()?;
+        loop {
+            // SEAM-04 INV-PF-12: after a failure the lane issues no receipt, for the records written before it too
+            if s.failed {
+                return Err(flush_failed());
+            }
+            // SEAM-04 INV-PF-11: durable only below a synced length sampled before its sync started
+            // SEAM-04 INV-PF-43: that sync covers every byte from the segment start to the record's end
+            if s.synced >= end {
+                return Ok(s.seq);
+            }
+            if s.syncing {
+                s = self.done.wait(s).map_err(|_| flush_failed())?;
+                continue;
+            }
+            s.syncing = true;
+            let target = s.written;
+            let fd = Arc::clone(&s.fd);
+            drop(s);
+            let r = fdatasync(&*fd);
+            s = self.lock()?;
+            s.syncing = false;
+            match r {
+                Ok(()) => {
+                    s.synced = s.synced.max(target);
+                    s.seq = s.seq.saturating_add(1);
+                }
+                Err(_) => s.failed = true,
+            }
+            self.done.notify_all();
+        }
+    }
+
+    /// Test hook: the next `fdatasync` fails (`EINVAL`: `/dev/null` has no sync), as a device failure would.
+    #[cfg(test)]
+    fn break_sync(&self) {
+        let null = std::fs::File::open("/dev/null").expect("/dev/null");
+        if let Ok(mut s) = self.state.lock() {
+            s.fd = Arc::new(OwnedFd::from(null));
+        }
+    }
+}
+
+/// One open, writable segment of one allocation (single writer: `&mut self`; the sync is shared, [`LaneSync`]).
 pub struct Lane {
     seg: OwnedFd,
     header: SegmentHeaderV1,
-    /// End of the last written span; equals `synced_len` between batches.
+    /// End of the last written span (`LaneSync::written`); a sync brings the synced length up to it.
     end: u64,
-    synced_len: u64,
-    sync_seq: u64,
+    sync: Arc<LaneSync>,
     next_sequence: u64,
     poisoned: bool,
     one_prefix: Vec<u8>,
@@ -313,12 +433,16 @@ impl Lane {
         if s_created {
             fsync(&alloc).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
         }
+        let sync_fd = seg.try_clone().map_err(|e| {
+            NvStxError::builder(pf::PF_IO)
+                .source(Errno::from_io_error(&e).unwrap_or(Errno::IO))
+                .build()
+        })?;
         Ok(Self {
             seg,
             header,
             end: first,
-            synced_len: first,
-            sync_seq: 0,
+            sync: Arc::new(LaneSync::new(sync_fd, first)),
             next_sequence: 1,
             poisoned: false,
             one_prefix: Vec::with_capacity(MAX_PREFIX_LEN),
@@ -335,56 +459,80 @@ impl Lane {
 
     /// Bytes from the segment start that a successful `fdatasync` covers.
     pub fn synced_len(&self) -> u64 {
-        self.synced_len
+        self.sync.synced()
     }
 
-    /// Writes `batch` and makes it durable with one `fdatasync`, then appends one receipt per record to `out` (cleared
-    /// first). On error `out` holds no receipt of this batch.
+    /// The lane's group commit, for a writer that waits for its sync after releasing the lane ([`Lane::write`]).
+    pub fn sync(&self) -> Arc<LaneSync> {
+        Arc::clone(&self.sync)
+    }
+
+    /// Writes `batch` and makes it durable with an `fdatasync` covering it, then appends one receipt per record to
+    /// `out` (cleared first). On error `out` holds no receipt of this batch. [`Lane::write`], then
+    /// [`LaneSync::wait_durable`].
     ///
     /// # Errors
-    /// Before any I/O (the lane stays usable): `PF_OWNERSHIP_MISMATCH` for a record of another owner,
-    /// `PF_NO_CAPACITY` when the batch would pass the segment's `target_size_bytes`, codec errors for a header that
-    /// breaks a §3.8-§3.10 rule. After I/O began: `PF_FLUSH_FAILED`, and the lane is poisoned.
+    /// As [`Lane::write`]; and `PF_FLUSH_FAILED` when the sync fails, which poisons the lane.
     pub fn append(
         &mut self,
         batch: &mut [RecordWrite<'_>],
         reg: &dyn ReprRegistry,
         out: &mut Vec<LaneReceipt>,
     ) -> Result<(), NvStxError> {
+        let end = self.write(batch, reg, out)?;
+        match self.sync.wait_durable(end) {
+            Ok(seq) => {
+                durable(out, seq);
+                Ok(())
+            }
+            Err(e) => {
+                out.clear();
+                self.poisoned = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes `batch` (no sync) and appends one not-yet-durable receipt per record to `out` (cleared first). Returns the
+    /// end offset its records are durable at: the caller waits for `self.sync().wait_durable(end)` (after releasing the
+    /// lane, so other writers append meanwhile) and only then stamps the receipts with that sync ([`durable`]).
+    ///
+    /// # Errors
+    /// Before any I/O (the lane stays usable): `PF_OWNERSHIP_MISMATCH` for a record of another owner,
+    /// `PF_NO_CAPACITY` when the batch would pass the segment's `target_size_bytes`, codec errors for a header that
+    /// breaks a §3.8-§3.10 rule. After I/O began: `PF_FLUSH_FAILED`, and the lane is poisoned. A poisoned lane refuses.
+    pub fn write(
+        &mut self,
+        batch: &mut [RecordWrite<'_>],
+        reg: &dyn ReprRegistry,
+        out: &mut Vec<LaneReceipt>,
+    ) -> Result<u64, NvStxError> {
         out.clear();
-        if self.poisoned {
+        // SEAM-04 INV-PF-12: a lane whose write or sync failed is sealed, never resumed
+        if self.poisoned || self.sync.failed() {
             return Err(NvStxError::builder(pf::PF_FLUSH_FAILED).build());
         }
         if batch.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         self.prepare(batch, reg)?;
         // I/O: from here a failure poisons the lane (§3.15 step 8)
         if let Err(e) = self.write_pending(batch) {
             self.poisoned = true;
-            return Err(err(pf::PF_FLUSH_FAILED, e));
-        }
-        // SEAM-04 INV-PF-11: one fdatasync covers every span of the batch; it is never retried to manufacture success
-        if let Err(e) = fdatasync(&self.seg) {
-            self.poisoned = true;
+            // SEAM-04 INV-PF-12: a write failure also refuses the writers waiting on this lane's next sync
+            self.sync.fail();
             return Err(err(pf::PF_FLUSH_FAILED, e));
         }
         let end = self
             .pending
             .last()
             .map_or(self.end, |p| p.offset.saturating_add(p.span));
-        self.sync_seq = self.sync_seq.saturating_add(1);
-        self.synced_len = end;
         self.end = end;
         let count = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
         self.next_sequence = self.next_sequence.saturating_add(count);
-        // SEAM-04 INV-PF-43: receipts only for records wholly below the synced length, after the sync returned
-        let seq = self.sync_seq;
-        out.extend(self.pending.iter().map(|p| LaneReceipt {
-            sync_seq: seq,
-            ..p.receipt
-        }));
-        Ok(())
+        self.sync.wrote(end)?;
+        out.extend(self.pending.iter().map(|p| p.receipt));
+        Ok(end)
     }
 
     /// Pass 1, no I/O: owner checks, physical fields, block table, prefix and trailer for every record.
@@ -484,6 +632,14 @@ impl Lane {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Stamps receipts written by [`Lane::write`] with the `sync_seq` that [`LaneSync::wait_durable`] returned for them.
+/// SEAM-04 INV-PF-43: called only after that sync covered every record of `out`.
+pub fn durable(out: &mut [LaneReceipt], seq: u64) {
+    for r in out {
+        r.sync_seq = seq;
     }
 }
 
@@ -925,6 +1081,202 @@ mod tests {
         assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
         assert!(out.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lane in a fresh temp pool directory, and a raw 1 MiB record header for it (`record_id` = `[b; 16]`).
+    struct GroupFixture {
+        dir: std::path::PathBuf,
+        lane: Lane,
+        header: RecordHeaderV1,
+    }
+
+    struct RawCodes;
+    impl ReprRegistry for RawCodes {
+        fn accepts(&self, f: nv_stx_format::record::ReprField, c: u16, v: u16) -> bool {
+            use nv_stx_format::record::{COMPRESSION_NONE, ENCRYPTION_NONE, ReprField};
+            v == 1
+                && match f {
+                    ReprField::Compression => c == COMPRESSION_NONE,
+                    ReprField::Encryption => c == ENCRYPTION_NONE,
+                    ReprField::Chunking => c == 0x0301,
+                }
+        }
+    }
+
+    fn group_fixture(tag: &str) -> GroupFixture {
+        use nv_stx_format::desc::MediaClass;
+        use nv_stx_format::record::{
+            CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, ENCRYPTION_NONE, RecordKind, TLV_CRITICAL,
+            TLV_IN_AAD, TLV_PROFILE_CONTEXT, Tlv,
+        };
+        use nv_stx_format::segment::LaneClass;
+        let mut pc = vec![0u8; 40];
+        pc.get_mut(..16).unwrap().copy_from_slice(&[0x77; 16]);
+        pc.get_mut(16..24)
+            .unwrap()
+            .copy_from_slice(&1u64.to_le_bytes());
+        pc.get_mut(24..26)
+            .unwrap()
+            .copy_from_slice(&1u16.to_le_bytes());
+        let tlv = Tlv {
+            typ: TLV_PROFILE_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: pc,
+        };
+        let id = |b: u8| [b; 16];
+        let dir = std::env::temp_dir().join(format!("cp014-{tag}-{}", std::process::id()));
+        let alloc = id(0x82);
+        std::fs::create_dir_all(dir.join(allocation_dir(&alloc))).unwrap();
+        let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
+        let sh = SegmentHeaderV1 {
+            optional_features: 0,
+            record_alignment: 4096,
+            check_block_size: 4096,
+            segment_id: id(0x80),
+            pool_id: id(0x81),
+            allocation_id: alloc,
+            tenant_id: id(0x83),
+            namespace_id: id(0x84),
+            security_domain_id: id(0x85),
+            segment_generation: 1,
+            allocation_generation: 1,
+            target_size_bytes: 1 << 30,
+            media_class: MediaClass::Nvme,
+            lane_class: LaneClass::LargeSequential,
+            created_by_node_id: id(0x86),
+            writer_epoch: 1,
+            tlvs: vec![tlv.clone()],
+        };
+        let lane = Lane::create(root.as_fd(), sh).unwrap();
+        let header = RecordHeaderV1 {
+            required_features: 0,
+            optional_features: 0,
+            kind: RecordKind::DataChunk,
+            representation_version: 1,
+            chunking_code: 0x0301,
+            chunking_version: 1,
+            checksum_code: CHECKSUM_CRC32C_BLOCKED,
+            compression_code: COMPRESSION_NONE,
+            compression_version: 1,
+            encryption_code: ENCRYPTION_NONE,
+            encryption_version: 1,
+            tenant: id(0x83),
+            namespace: id(0x84),
+            security_domain: id(0x85),
+            record_id: id(0x90),
+            allocation_id: alloc,
+            allocation_generation: 1,
+            segment_generation: 0,
+            logical_length: 1 << 20,
+            stored_length: 0,
+            check_block_size: 0,
+            record_sequence: 0,
+            staging_lease_id: id(0x89),
+            tlvs: vec![tlv],
+        };
+        GroupFixture { dir, lane, header }
+    }
+
+    /// One PUT's 1 MiB record, written on the lane without its sync (as `XfsStore::write_blocking` does under the
+    /// lane's lock): its end offset and its not-yet-durable receipt.
+    fn put_record(f: &mut GroupFixture, id: u8, payload: &[u8]) -> (u64, Vec<LaneReceipt>) {
+        let mut out = Vec::new();
+        let mut w = [RecordWrite {
+            header: RecordHeaderV1 {
+                record_id: [id; 16],
+                ..f.header.clone()
+            },
+            payload,
+        }];
+        let end = f.lane.write(&mut w, &RawCodes, &mut out).unwrap();
+        (end, out)
+    }
+
+    /// §3.15 step 5 group commit (XO, 6 November 2026: 1 MiB PUT c32): two PUTs written before a sync share it. The
+    /// first waiter runs one `fdatasync` covering both records, the second finds them covered and runs none (same
+    /// `sync_seq`); a PUT written after that sync needs the next one.
+    #[test]
+    fn preserve_records_written_before_a_sync_share_it() {
+        let mut f = group_fixture("gc-share");
+        let payload = vec![0x3Cu8; 1 << 20];
+        let (end_a, mut a) = put_record(&mut f, 0x91, &payload);
+        let (end_b, mut b) = put_record(&mut f, 0x92, &payload);
+        assert!(end_b > end_a);
+        let sync = f.lane.sync();
+        assert!(f.lane.synced_len() < end_a, "nothing durable before a sync");
+        let seq_a = sync.wait_durable(end_a).unwrap();
+        assert_eq!(
+            f.lane.synced_len(),
+            end_b,
+            "the sync covered every record written before it"
+        );
+        let seq_b = sync.wait_durable(end_b).unwrap();
+        assert_eq!(
+            (seq_a, seq_b),
+            (1, 1),
+            "one fdatasync for both PUTs of the group"
+        );
+        durable(&mut a, seq_a);
+        durable(&mut b, seq_b);
+        assert_eq!(
+            a.iter().chain(&b).map(|r| r.sync_seq).collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        let (end_c, _) = put_record(&mut f, 0x93, &payload);
+        assert_eq!(
+            sync.wait_durable(end_c).unwrap(),
+            2,
+            "a record written after a sync needs the next one"
+        );
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// §3.15 step 8 for a group (XO's durability rules): two PUTs in one group, and the group's `fdatasync` fails.
+    /// Both PUTs are refused with `PF_FLUSH_FAILED` (no receipt for either, nothing durable past the last good sync),
+    /// the sync is not retried, and the lane refuses every later write.
+    #[test]
+    fn deny_a_failed_group_sync_fails_every_put_in_the_group() {
+        let mut f = group_fixture("gc-fail");
+        let payload = vec![0x4Du8; 1 << 20];
+        let (end_a, _) = put_record(&mut f, 0x94, &payload);
+        let (end_b, _) = put_record(&mut f, 0x95, &payload);
+        let synced = f.lane.synced_len();
+        let sync = f.lane.sync();
+        sync.break_sync();
+        // the two PUTs wait at once, as two ingest workers would; one runs the sync and both see it fail
+        let waiters: Vec<_> = [end_a, end_b]
+            .into_iter()
+            .map(|end| {
+                let s = Arc::clone(&sync);
+                std::thread::spawn(move || s.wait_durable(end))
+            })
+            .collect();
+        for w in waiters {
+            let e = w.join().unwrap().unwrap_err();
+            assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
+        }
+        assert_eq!(
+            f.lane.synced_len(),
+            synced,
+            "nothing became durable in the failed group"
+        );
+        // never retried: a later waiter for the same records is refused without another sync
+        assert_eq!(
+            sync.wait_durable(end_a).unwrap_err().code(),
+            pf::PF_FLUSH_FAILED
+        );
+        let mut out = Vec::new();
+        let mut later = [RecordWrite {
+            header: RecordHeaderV1 {
+                record_id: [0x96; 16],
+                ..f.header.clone()
+            },
+            payload: &payload,
+        }];
+        let e = f.lane.write(&mut later, &RawCodes, &mut out).unwrap_err();
+        assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
+        assert!(out.is_empty(), "a poisoned lane writes nothing");
+        let _ = std::fs::remove_dir_all(&f.dir);
     }
 
     #[test]
