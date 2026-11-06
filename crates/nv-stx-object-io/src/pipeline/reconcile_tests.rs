@@ -125,6 +125,31 @@ fn put_applied_then_ack_lost_reconciles_committed() {
     );
 }
 
+/// #826 review M1: the reconcile's own Abandoned CAS lands but loses its ack too. The next attempt reads that
+/// Abandoned marker; it is this reconcile's own write, so the answer is `Withdrawn` (the retryable 503), never the
+/// `Abandoned` of another party (a 500).
+#[test]
+fn an_own_abandon_whose_ack_is_lost_is_still_withdrawn() {
+    let ctx = context();
+    let md = Mem::default();
+    {
+        let mut s = md.0.lock().unwrap();
+        s.ambiguous_on.insert(1); // the publication: not applied, outcome unknown
+        s.applied_ambiguous_on.insert(2); // the reconcile's CAS: applied, outcome unknown
+    }
+    let case = Case::new(GEN, PUT_COMMIT, &[10]);
+    let _ = block_on(publish_paced(&md, &case.req(&ctx), &TestPacer::new())).unwrap_err();
+    assert_eq!(
+        reconcile(&md, &ctx, PUT_COMMIT, GEN).unwrap(),
+        Resolution::Withdrawn
+    );
+    assert_eq!(
+        marker(&md, &ctx, PUT_COMMIT),
+        Some(MarkerOutcome::Abandoned)
+    );
+    assert!(current(&md, &ctx).is_empty());
+}
+
 /// DENY (PUT): the store fails the publication before applying it and reports it undetermined. The reconcile writes
 /// `Abandoned` by CAS (`Withdrawn`), and the key has no current version: the answer and the state agree. The
 /// abandoned commit can never land afterwards: its marker key is taken (INV-IO-44).
