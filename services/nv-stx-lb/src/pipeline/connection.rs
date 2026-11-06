@@ -232,6 +232,14 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
             err.code = answer.code.name(),
             "lb.s3 request"
         );
+        // WP-D0-11 PR-4b: the request's span (bed spool only; nothing when no spool is attached)
+        crate::bed_spans::SPANS.record_answer(
+            &request_id,
+            answer.op,
+            started.elapsed(),
+            answer.response.status,
+            answer.code.name(),
+        );
         let closing = !answer.keep_alive || last;
         match answer.streamed {
             // a streamed GET stopped after its head: the client must see the body end short of its Content-Length,
