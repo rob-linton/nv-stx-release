@@ -1261,7 +1261,9 @@ fn policy_code_passes_only_the_closed_set() {
 /// b1 warp at concurrency 2 (lane nv-stx5): storage shed a `ReadPolicyState` with `ERR_RESERVE_EXHAUSTED` and the client
 /// got 500. The overload refusal, and CP-019's TiKV-unavailable codes (pilot review HIGH-1), pass through `policy_code`
 /// and the list path that delegates to it, so they render a retryable 503; an answer outside the contract is still
-/// `ERR_INTERNAL`.
+/// `ERR_INTERNAL`. S1.14 recovery matrix (#951): right after a TiKV or storage kill, a DELETE's ResolveRead got
+/// CP-019's `MD_CONFLICT` (a TiKV `KeyError`, §3.7a) and the client got 500. It passes too, also through
+/// `resolve_code`, the GET and DELETE path, so it renders `SlowDown` 503.
 #[test]
 fn an_overload_refusal_passes_as_itself_not_internal() {
     let rps = wire::decode_read_policy_state(&md_golden("read-policy-state")).expect("golden rps");
@@ -1274,6 +1276,7 @@ fn an_overload_refusal_passes_as_itself_not_internal() {
                     Answer::Code(err::ERR_RESERVE_EXHAUSTED),
                     Answer::Code(md::MD_QUORUM_UNAVAILABLE),
                     Answer::Code(md::MD_AUTHORITY_UNAVAILABLE),
+                    Answer::Code(md::MD_CONFLICT),
                     Answer::Code(auz::AUZ_CREDENTIAL_UNKNOWN),
                 ],
             );
@@ -1282,11 +1285,11 @@ fn an_overload_refusal_passes_as_itself_not_internal() {
         },
         async move |m| {
             let mut passed = Vec::new();
-            for n in 1..=3 {
+            for n in 1..=4 {
                 let e = m.read_policy_state(&header(NS, n), &rps).await.err();
-                passed.push(e.map(|e| (e.policy_code(), e.list_code())));
+                passed.push(e.map(|e| (e.policy_code(), e.list_code(), e.resolve_code())));
             }
-            let outside = m.read_policy_state(&header(NS, 4), &rps).await.err();
+            let outside = m.read_policy_state(&header(NS, 5), &rps).await.err();
             (passed, outside.map(|e| e.policy_code()))
         },
     );
@@ -1294,8 +1297,9 @@ fn an_overload_refusal_passes_as_itself_not_internal() {
         err::ERR_RESERVE_EXHAUSTED,
         md::MD_QUORUM_UNAVAILABLE,
         md::MD_AUTHORITY_UNAVAILABLE,
+        md::MD_CONFLICT,
     ]) {
-        assert_eq!(got, Some((want, want)), "{:?}", want.name());
+        assert_eq!(got, Some((want, want, want)), "{:?}", want.name());
     }
     assert_eq!(got.1, Some(err::ERR_INTERNAL));
 }

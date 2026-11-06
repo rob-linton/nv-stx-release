@@ -255,17 +255,21 @@ pub(crate) const POLICY_PEER_CODES: [ErrorCode; 7] = [
 ];
 
 /// The load and availability codes any C2 call may be refused with, which pass on every C2 call
-/// ([`MetaError::policy_code`] and the codes that delegate to it) as a retryable 503 `ServiceUnavailable`
-/// (`schemas/errors/s3-mapping.v1.toml`), never as the 500 an answer outside the contract gets:
+/// ([`MetaError::policy_code`] and the codes that delegate to it) as a retryable 503, `ServiceUnavailable` or `SlowDown`
+/// by kind (`schemas/errors/s3-mapping.v1.toml`), never as the 500 an answer outside the contract gets:
 /// - storage shedding load (its session admission is full): SEAM-20's `ERR_RESERVE_EXHAUSTED`, kind
 ///   `resource_exhausted`;
 /// - CP-019 mapping a TiKV failure (SEAM-03 §3.16 (d), §3.7a; a `ServerIsBusy` past the client's backoff included):
 ///   `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`) and `MD_AUTHORITY_UNAVAILABLE` (kind `authority_unavailable`),
-///   both `backoff` (SEAM-03 §6).
-pub(crate) const OVERLOAD_PEER_CODES: [ErrorCode; 3] = [
+///   both `backoff` (SEAM-03 §6);
+/// - CP-019 mapping a TiKV `KeyError` (§3.7a: a lock or write conflict, such as a lock a killed transaction left
+///   behind): `MD_CONFLICT`, kind `overloaded` (`SlowDown` 503), `backoff`. The S1.14 recovery matrix (#951) saw a
+///   ResolveRead answer it right after a TiKV or storage kill, and the DELETE got 500.
+pub(crate) const OVERLOAD_PEER_CODES: [ErrorCode; 4] = [
     err::ERR_RESERVE_EXHAUSTED,
     md::MD_QUORUM_UNAVAILABLE,
     md::MD_AUTHORITY_UNAVAILABLE,
+    md::MD_CONFLICT,
 ];
 
 /// (P5-3d-2, #652 review LOW-2) A refusal of the lb's own is mapped by its cause, never to one retryable 503: a full
