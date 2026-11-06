@@ -51,9 +51,10 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
-/// The A2.4 schedule against the pre-registration's own figures. A3.14 says the schedule "becomes about 177 of 180
-/// minutes" without Tier 4, which A3.9 cuts first; A2.4's Tier 3 needs >= 35 min before the closing reserve, so on
-/// the static estimates it runs only with a cap of 186 or more (it runs at 180 when the session is ahead of them).
+/// The A2.4 schedule against the pre-registration's own figures, with A6.4's 32 min stage slot (it replaced A2.4's
+/// 15 in the PR implementing A6.1). Every total below is worked by hand from the estimates: preflight 20, stages 32,
+/// Tier 1 46, profile 4, Tier 2 46 (26 at 5 windows), Tier 3 22, Tier 4 20, probes 4, closing 20 = 214; A2.4's Tier 3
+/// needs >= 35 min before the closing reserve when it would start (148 min in).
 #[test]
 fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
     let p = |cap: f64| {
@@ -61,10 +62,11 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
             "from t1_bed import plan; print(json.dumps(plan({cap})))"
         ))
     };
-    assert_eq!(p(200.0)["total_min"], 197, "everything, Tier 4 included");
-    assert_eq!(p(200.0)["cuts"], json!([]));
-    let a = p(186.0);
-    assert_eq!(a["total_min"], 177, "A3.14's 177 minutes: Tier 4 cut first");
+    assert_eq!(p(220.0)["total_min"], 214, "everything, Tier 4 included");
+    assert_eq!(p(220.0)["cuts"], json!([]));
+    // 203: 214 does not fit; Tier 4 cut first leaves 194, and Tier 3 still has 203 - 148 - 20 = 35 min
+    let a = p(203.0);
+    assert_eq!(a["total_min"], 194, "Tier 4 cut first");
     assert_eq!(a["cuts"], json!(["tier4"]));
     // the cut order as the cap shrinks: Tier 4, the profile window, Tier 3, Tier 2 to 5 windows, then Tier 2
     let cuts = |cap: f64| {
@@ -75,11 +77,10 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
             .map(|c| c.as_str().unwrap().split(' ').next().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    // nv-stx6's review of #430: at the real 180 min cap Tier 3's 35-minute rule frees the time Tier 4 was cut for,
-    // so Tier 4 (the uncached GET, A3.9 "where the cap allows") is restored. Worked by hand from A2.4's estimates:
-    // preflight 20 + stages 15 + Tier 1 46 + profile 4 + Tier 2 46 + Tier 4 20 + probes 4 + closing 20 = 175
+    // A6.4 at the real 180 min cap: Tier 1, Tier 2 at 10 windows and the profile window stay; Tier 4 (A3.9's first
+    // cut) and Tier 3 (its 35 min rule: 180 - 148 - 20 = 12) go. 20 + 32 + 46 + 4 + 46 + 4 + 20 = 172
     let at180 = p(180.0);
-    assert_eq!(at180["total_min"], 175, "{at180}");
+    assert_eq!(at180["total_min"], 172, "{at180}");
     let names: Vec<&str> = at180["steps"]
         .as_array()
         .unwrap()
@@ -87,18 +88,17 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
         .map(|s| s["step"].as_str().unwrap())
         .collect();
     assert!(
-        names.contains(&"tier4") && !names.contains(&"tier3"),
+        names.contains(&"profile") && !names.contains(&"tier4") && !names.contains(&"tier3"),
         "{names:?}"
     );
-    // a cut step comes back, the most important first, whenever a later cut freed its time
-    assert_eq!(
-        cuts(170.0),
-        ["tier4", "tier3"],
-        "the profile window is restored"
-    );
-    assert_eq!(cuts(140.0), ["tier4", "tier2-5w", "tier3"]);
-    assert_eq!(cuts(120.0), ["tier4", "tier2", "tier3"]);
-    let steps: Vec<String> = p(140.0)["steps"]
+    assert_eq!(cuts(180.0), ["tier4", "tier3"]);
+    // 170: Tier 4 cut leaves 172, so the profile window goes too (168); neither comes back
+    assert_eq!(cuts(170.0), ["tier4", "profile", "tier3"]);
+    // a cut step comes back, the most important first, whenever a later cut freed its time: at 150 Tier 2 at 5
+    // windows (148) frees Tier 3's explicit cut, which its own 35 min rule then drops again
+    assert_eq!(cuts(150.0), ["tier4", "profile", "tier2-5w", "tier3"]);
+    assert_eq!(cuts(125.0), ["tier4", "profile", "tier2", "tier3"]);
+    let steps: Vec<String> = p(150.0)["steps"]
         .as_array()
         .unwrap()
         .iter()
@@ -106,7 +106,7 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
         .collect();
     assert!(steps.contains(&"tier1".to_owned()) && steps.contains(&"closing".to_owned()));
     assert_eq!(
-        p(140.0)["steps"]
+        p(150.0)["steps"]
             .as_array()
             .unwrap()
             .iter()
@@ -114,13 +114,28 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
             .unwrap()["windows"],
         5
     );
-    // Tier 1 is never cut: at 105 min it still runs; at 104 the comparison is NoData (exit 3), never one arm alone
-    assert!(p(105.0)["nodata"].is_null());
-    let (rc, out, _) = cli(&["plan", "--cap-min", "104"]);
+    // Tier 1 is never cut: at 122 min (20 + 32 + 46 + 4 + 20) it still runs; at 121 the comparison is NoData (exit 3),
+    // never one arm alone
+    assert!(p(122.0)["nodata"].is_null());
+    let (rc, out, _) = cli(&["plan", "--cap-min", "121"]);
     assert_eq!(rc, 3);
     assert!(out.contains("Tier 1 cannot complete for both arms"));
+    // A6.2's worked fallback examples, with the steps already run counted (A6.6): 20 min spent in preflight cuts
+    // exactly {tier4, tier3}, so the full H2 set runs; 29 min spent also cuts the profile window, so the pair only
+    let pre = |spent: f64| {
+        py(&format!(
+            "from t1_bed import plan; print(json.dumps(plan(180, {spent}, {{'preflight'}})))"
+        ))["cuts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().split(' ').next().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pre(20.0), ["tier4", "tier3"]);
+    assert_eq!(pre(29.0), ["tier4", "profile", "tier3"]);
     // the closing reserve is never spent: every plan that runs ends with the 20 min closing step
-    for cap in [105.0, 140.0, 186.0, 200.0] {
+    for cap in [122.0, 150.0, 203.0, 220.0] {
         let s = p(cap)["steps"].as_array().unwrap().clone();
         assert_eq!(s.last().unwrap()["step"], "closing");
         assert_eq!(s.last().unwrap()["min"], 20);
@@ -2043,11 +2058,6 @@ out['sid'] = {{n: t1_bed.session_id_ok(n) for n in (
 out['sid_row'] = [x[1] for c2 in (cfg('sidrow', session='t1-37-x86_64-20261106-r2'),
                                   cfg('sidok', session='t1-37-x86-64-20261106-r3'))
                   for x in t1_bed.precheck('rehearsal', c2) if x[0] == 'session-id']
-# stage A's t0.sh session name against t0.sh's own rule, read from the script (its L37 regex and L44 arch spelling)
-t0 = open(os.path.join(os.path.dirname(os.path.abspath(t1_bed.__file__)), '..', '..', 't0', 't0.sh')).read()
-rule = re.search(r'\[\[ "\$SESSION" =~ (\S+) \]\]', t0).group(1)
-out['t0s'] = {{a: [t1_bed_run.t0_session(a), bool(re.fullmatch(rule, t1_bed_run.t0_session(a)))]
-              for a in ('x86_64', 'aarch64')}}
 # A2.2 DENY (T1-37 r1, 6 November 2026): a name that is not a full /nottracked/<path>/<name> parameter stops preflight
 # at rc 3 before the SSM tool is called (the accepting stub would otherwise record a push)
 if os.path.exists(pj):
@@ -2293,14 +2303,6 @@ print(json.dumps(out))
         assert_eq!(r["sid"][&sid], want, "{sid:?}: {r}");
     }
     assert_eq!(r["sid_row"], json!([false, true]), "{r}");
-    // stage A's t0.sh session passes t0.sh's own rule, with the storage host's arch spelling (x86_64 / arm64)
-    for (arch, tail) in [("x86_64", "-storage-x86_64"), ("aarch64", "-storage-arm64")] {
-        let t = &r["t0s"][arch];
-        assert!(
-            t[1] == true && t[0].as_str().unwrap().ends_with(tail),
-            "{arch}: {r}"
-        );
-    }
     assert_eq!(
         r["ssm_param"],
         json!({
@@ -2737,4 +2739,147 @@ print(json.dumps(out))
     assert_eq!(r["log"][0]["rule_id"], "sgr-0fedcba9876543210");
     assert_eq!(r["mode"], "0o600");
     std::fs::remove_dir_all(d).unwrap();
+}
+
+/// Stage A is A6.1's procedure (XO ruling, 6 November 2026: the raw-sibling brief was withdrawn): fio as the bed user
+/// on one 8 GiB file per data mount, never t0.sh or a raw device, in A6.1's order, with the all-mounts 1 MiB run as the
+/// A3.4 figure, `disk_util` as the placement check and the files gone afterwards; A6.2's fallback runs the pair only.
+/// The storage host is a scripted runner whose fio answers are written here (the oracle), never the code under test.
+#[test]
+fn stage_a_runs_fio_through_the_data_mounts_as_a6_1_registers() {
+    let r = py(r#"
+import t1_bed_run as m, os, json as J
+def world(mounts, devs, bw, util=None, moved=None, before=(), keep=False, layout_rc=0):
+    st = {'files': set(before), 'argv': [], 'docs': {}}
+    def run(host, argv, timeout=None):
+        st['argv'].append(argv)
+        if argv[0] == 'sh':
+            want = [a.strip("';") for a in argv[2].split() if a.strip("';").endswith(m.STAGE_A_FILE)]
+            return 0, '\n'.join(f for f in want if f in st['files']), ''
+        if argv[0] == 'rm':
+            if not keep:
+                st['files'] -= set(argv[3:])
+            return 0, '', ''
+        if argv[0] == 'cat':
+            return 0, J.dumps(st['docs'][argv[1]]), ''
+        assert argv[0] == 'fio', argv
+        files = [a.split('=', 1)[1] for a in argv if a.startswith('--filename=')]
+        if '--create_only=1' in argv:
+            st['files'] |= set(files)
+            return layout_rc, '', 'layout refused' if layout_rc else ''
+        out = [a.split('=', 1)[1] for a in argv if a.startswith('--output=')][0]
+        tag = os.path.basename(out)[len('stage-a-'):-len('.json')]
+        rw = tag.rsplit('-', 1)[1]
+        names = [os.path.basename(os.path.dirname(f)) for f in files]
+        st['docs'][out] = {'jobs': [{rw: {'bw_bytes': bw(tag),
+                                          'io_bytes': (9 << 30) * len(files) if moved is None else moved}}],
+                           'disk_util': [{'name': devs[mounts.index(n)] if util is None else n, f'{rw}_ios': 5}
+                                         for n in (names if util is None else util)]}
+        return 0, '', ''
+    R = m.Run.__new__(m.Run)
+    R.cfg = {'drives': [f'/mnt/{n}' for n in mounts], 'data_devices': [f'/dev/{d}' for d in devs]}
+    R.st, R.rem, R.run = 'st', '/r', run
+    return R, st
+fast = lambda tag: {'1M-all-write': 1.5e9, '1M-all-read': 2.5e9, '4M-all-write': 9e9}.get(tag, 1e9)
+out = {}
+R, st = world(['t1d0'], ['nvme1n1'], fast)
+res = R.stage_a(True)
+out['one'] = {k: res.get(k) for k in ('write_gb_per_s', 'read_gb_per_s', 'red')}
+out['one_tags'] = list(res['runs'])
+out['one_files_left'] = sorted(st['files'])
+out['one_raw_device'] = any(a.startswith('--filename=/dev/') for c in st['argv'] for a in c)
+out['one_t0'] = any('t0.sh' in a for c in st['argv'] for a in c)
+out['one_bs'] = [a for c in st['argv'] if c[0] == 'fio' and '--create_only=1' not in c for a in c if a.startswith('--bs=')]
+# two mounts, the A6.2 fallback: the all-mounts 1 MiB pair only, as one group
+R, st = world(['t1d0', 't1d1'], ['nvme1n1', 'nvme2n1'], fast)
+res = R.stage_a(False)
+out['pair_tags'] = list(res['runs'])
+grp = [c for c in st['argv'] if c[0] == 'fio' and '--create_only=1' not in c][0]
+out['pair_group'] = '--group_reporting' in grp and [a for a in grp if a.startswith('--filename=')]
+out['pair'] = res['write_gb_per_s']
+# DENY: a leftover file before the run: red, no fio at all, no figure
+R, st = world(['t1d0'], ['nvme1n1'], fast, before=['/mnt/t1d0/.t1-stage-a'])
+res = R.stage_a(True)
+out['before'] = [bool(res.get('red')), res['write_gb_per_s'], sum(c[0] == 'fio' for c in st['argv'])]
+# DENY: disk_util names only one of two drives: the aggregate is no figure (placement unproven)
+R, st = world(['t1d0', 't1d1'], ['nvme1n1', 'nvme2n1'], fast, util=['nvme1n1'])
+res = R.stage_a(False)
+out['util'] = [res['write_gb_per_s'], res['runs']['1M-all-write'].get('nodata', '')]
+# DENY: a write that moved less than its file size
+R, st = world(['t1d0'], ['nvme1n1'], fast, moved=1 << 30)
+res = R.stage_a(False)
+out['moved'] = [res['write_gb_per_s'], res['read_gb_per_s']]
+# DENY: the file is still there after the run: red, no figure even though every run measured
+R, st = world(['t1d0'], ['nvme1n1'], fast, keep=True)
+res = R.stage_a(False)
+out['after'] = [bool(res.get('red')), res['write_gb_per_s'], res['runs']['1M-all-write']['gb_per_s']]
+# DENY: a refused layout, and mounts that do not match the drives
+R, st = world(['t1d0'], ['nvme1n1'], fast, layout_rc=1)
+res = R.stage_a(True)
+out['layout'] = [bool(res.get('red')), res['write_gb_per_s'], sorted(st['files'])]
+R, _ = world(['t1d0', 't1d1'], ['nvme1n1'], fast)
+out['mismatch'] = bool(R.stage_a(True).get('red'))
+# A6.2's fallback decision on the session clock (the pre-registration's worked 20 and 29 min examples)
+class S:
+    cap_s, t_start = 180 * 60, 0.0
+    def __init__(s, spent): s.spent, s.steps = spent, []
+    def clock(s): return s.spent * 60
+    def step(s, name, **kw): s.steps.append(dict(kw, name=name))
+for spent in (20, 29):
+    R.s = S(spent)
+    out[f'full{spent}'] = [R.stage_a_full(), R.s.steps[0].get('h2')]
+print(json.dumps(out))
+"#);
+    // the A3.4 figure is the all-mounts 1 MiB run: never the 4 MiB run (9.0 here) or the larger of the two
+    assert_eq!(
+        r["one"],
+        json!({"write_gb_per_s": 1.5, "read_gb_per_s": 2.5, "red": null})
+    );
+    // A6.1's order: 1 MiB before 4 MiB, per mount then all at once, write then read: 4 x (1 + 1) runs
+    assert_eq!(
+        r["one_tags"],
+        json!([
+            "1M-m0-write",
+            "1M-m0-read",
+            "1M-all-write",
+            "1M-all-read",
+            "4M-m0-write",
+            "4M-m0-read",
+            "4M-all-write",
+            "4M-all-read"
+        ])
+    );
+    let bs: Vec<&str> = r["one_bs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(bs, [["--bs=1M"; 4], ["--bs=4M"; 4]].concat());
+    assert_eq!(r["one_files_left"], json!([]), "the files are removed");
+    assert_eq!(r["one_raw_device"], false, "never a raw device");
+    assert_eq!(r["one_t0"], false, "never t0.sh");
+    assert_eq!(r["pair_tags"], json!(["1M-all-write", "1M-all-read"]));
+    assert_eq!(
+        r["pair_group"],
+        json!([
+            "--filename=/mnt/t1d0/.t1-stage-a",
+            "--filename=/mnt/t1d1/.t1-stage-a"
+        ])
+    );
+    assert_eq!(r["pair"], 1.5);
+    assert_eq!(r["before"], json!([true, null, 0]));
+    assert!(r["util"][0].is_null(), "{r}");
+    assert!(r["util"][1].as_str().unwrap().contains("nvme2n1"), "{r}");
+    assert!(r["moved"][0].is_null(), "{r}");
+    assert_eq!(r["moved"][1], 2.5, "a read is not held to the write's size");
+    assert_eq!(r["after"], json!([true, null, 1.5]));
+    assert_eq!(
+        r["layout"],
+        json!([true, null, []]),
+        "red, and the laid-out file is still removed"
+    );
+    assert_eq!(r["mismatch"], true);
+    assert_eq!(r["full20"], json!([true, null]));
+    assert_eq!(r["full29"], json!([false, "not tested on T1: the cap"]));
 }
