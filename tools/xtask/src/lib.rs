@@ -56,7 +56,9 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
   check-schemas [--verbose]         schema names and headers vs seam-catalogue.toml (§3.18)
   check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/), and the
-                                    identifier scan of the tracked text files under evidence/ (or PATH)
+                                    identifier scan of the tracked text files under evidence/ (or PATH);
+                                    with no PATH also the credential scan of every path changed against
+                                    origin/main (the ci step, which uses ci's --base)
                                     (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
@@ -150,7 +152,10 @@ pub fn run(args: &[String]) -> Result<bool> {
             )
         }
         Some("check-schemas") => schemas::run(&root, has("--verbose")),
-        Some("check-secrets") => secrets::run(&root, args.get(1).map(String::as_str)),
+        Some("check-secrets") => match args.get(1) {
+            Some(path) => secrets::run(&root, Some(path)),
+            None => secrets::run_gate(&root, "origin/main"),
+        },
         Some("codegen") => codegen::run(&root, has("--check")),
         Some("consumers") => match args.get(1) {
             Some(s) => consumers::run(&root, s),

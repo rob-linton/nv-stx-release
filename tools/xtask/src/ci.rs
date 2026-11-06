@@ -384,7 +384,8 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("evidence validate (benchmarks)", || {
         crate::benchmark::run(root, "tests/benchmarks")
     })?;
-    r.step("check-secrets", || crate::secrets::run(root, None))?;
+    // evidence/ in full, plus every path the change touches against `base` (A1 review MED-1)
+    r.step("check-secrets", || crate::secrets::run_gate(root, &base))?;
     r.step("verification manifest", || {
         let changed = changed_files(root, &base);
         // CT-WS-16 since SEAM-01 0.57 (plan-check A4): a pure seam-stamp change, every changed line inside a seam-derived.toml region
