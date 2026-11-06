@@ -59,9 +59,10 @@ impl CredentialLookup for CacheOnly {
     }
 }
 
-/// One request's grant, pinned for CP-021's `verify` (plan D4 "Why a pinned grant, not the cache"): it answers only
-/// the exact (endpoint, access key, date, region) it was fetched for, so an entry aging past 5 s or evicted between the
-/// fetch and `verify` never turns a valid request into a 500.
+/// One request's grant, pinned for CP-021's `verify` and its body validator (plan D4 "Why a pinned grant, not the
+/// cache"): it answers only the exact (endpoint, access key, date, region) it was fetched for, so an entry aging past
+/// 5 s or evicted between the fetch and `verify`, or between `verify` and the body, never turns a valid request into
+/// a 500.
 pub(crate) struct PinnedGrant<'a> {
     endpoint: &'a EndpointBindingRef,
     akid: &'a AccessKeyId,
@@ -171,6 +172,37 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
         Err(e) => return Err(e),
     };
     check_membership(v)
+}
+
+/// SEAM-07 §3.9 "Body": a PUT's grant fetched again after the decision, for CP-021's body validator, which compares it
+/// with the evidence and refuses a changed one fail closed. Fetched on the asynchronous front (a fresh cache entry,
+/// else one awaited C2 read), pinned to the request's key as for `verify`, and never through the grant cache's
+/// synchronous path ([`CacheOnly`]): handed the cache, the validator missed whenever the entry aged past 5 s between
+/// `verify` and the body (an entry served near its age, a slow authorization read under load), and got a 500.
+///
+/// # Errors
+/// The re-fetch's refusal unchanged (a revoked or unknown credential), as the validator passes a refused re-fetch on.
+pub(crate) async fn body_grant<'a, C: MonotonicClock, F: CredentialFetch>(
+    keys: &LbSigningKeyProvider<CacheOnly, C>,
+    fetch: &F,
+    req: &'a ParsedRequest<'_>,
+    ctx: &'a ConnectionContext<'_>,
+    now: &QualifiedNow,
+) -> Result<PinnedGrant<'a>, S3Error> {
+    let (endpoint, akid, date, region) =
+        (&ctx.endpoint, req.access_key_id(), req.date(), req.region());
+    let g = keys
+        .grant_for(fetch, endpoint, akid, date, region, now)
+        .await
+        .map_err(|e| S3Error::new(e.0))?;
+    Ok(PinnedGrant {
+        endpoint,
+        akid,
+        date,
+        region,
+        grant: g.grant,
+        facts: g.facts,
+    })
 }
 
 /// SEAM-14 §3.8 binding check 4's membership half (0.29; SEAM-03 0.32 field 9), run only after `verify` accepted the
