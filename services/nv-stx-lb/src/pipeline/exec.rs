@@ -428,10 +428,11 @@ impl ExecClient {
                     let c = completed(&b, "the GET")?;
                     match op.on_completed(&c) {
                         Ok(Step::Done(px::outcome::Kind::ReadDone(_))) => return Ok(body),
-                        _ => {
-                            return Err(internal(
-                                "a GET Completed that does not close the stream it ended",
-                            ));
+                        other => {
+                            // the refusal names its rule or field (b1, 6 November 2026: a Completed without its
+                            // required `audit`); an `OrderError` or `Step` carries no payload byte and no secret
+                            tracing::warn!(result = ?other, audit = c.audit.is_some(), "the GET's Completed is refused");
+                            return Err(internal("a GET Completed the read operation refuses"));
                         }
                     }
                 }
@@ -665,7 +666,11 @@ impl PutStream {
                             etag: o.etag,
                             public_version_id: o.public_version_id,
                         }),
-                        _ => Err(internal("a PUT Completed that is not its commit")),
+                        other => {
+                            // as the GET's: the refusal names its rule or field, never a payload byte or secret
+                            tracing::warn!(result = ?other, audit = c.audit.is_some(), "the PUT's Completed is refused");
+                            Err(internal("a PUT Completed that is not its commit"))
+                        }
                     };
                 }
                 Inbound::Cancel { .. } => {
