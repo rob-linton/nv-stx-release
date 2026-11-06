@@ -36,23 +36,27 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use nv_stx_auth::capability::{
-    self, CapOps, HolderContext, Refusal, RequestFacts, SeenTable, SessionCapKey,
+    self, CapOps, HolderContext, Refusal, RequestFacts, SeenTable, SessionCapKey, StagePass,
     VerifiedCapability,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, RemainingBudget, auz, dm, err, io, md};
 use nv_stx_kernel::authority::{self, AuthenticatedPeer, LiveAuthority, LocalService};
 use nv_stx_rpc::exec::TargetKind;
+use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{ContextClaim, ObjectTarget, RequestContext};
-use nv_stx_types::generation::FencingCounter;
+use nv_stx_types::generation::{ExecutionGeneration, FencingCounter};
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
+use nv_stx_types::id::{
+    BucketId, CommitId, InternalGenerationId, NamespaceId, ScopedCapabilityId, TenantId,
+};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::InstanceRef;
@@ -63,6 +67,12 @@ use nv_stx_types::{Cbe, DomainError};
 pub(crate) mod bed_authority;
 mod credits;
 mod currency;
+pub(crate) mod entropy;
+// D9-3 plan §21.8 (nv-stx's ruling (b) on the Q5 guard): the PUT executor is test-only, so no product code can name a
+// `put` item and the compiler is the fence; the slice that serves a PUT (E5/S8 or D9-4) flips this cfg
+#[cfg(test)]
+pub(crate) mod put;
+// the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures
 #[cfg(test)]
 mod tests;
 
@@ -72,6 +82,50 @@ pub(crate) use credits::{CreditClass, Decline, GrantFor, SessionId, WorkerCredit
 pub(crate) const DEDUPE_ENTRIES: usize = 2_048;
 /// The SEAM-14 step 4 first-seen table's bound per session (the same as the dedupe table's).
 pub(crate) const SEEN_ENTRIES: usize = 2_048;
+/// The SEAM-14 step 7 revocation list's bound per session (D9-3 plan §21.2 condition 2): the one place it is set.
+// SEAM-14 INV-AUZ-32: step 7's list is bounded; overflow tears the session down (rpc tunable owed to SEAM-08 (frame + rpc.cap_revocation_list_max))
+pub(crate) const REVOCATION_LIST_MAX: usize = 2_048;
+
+/// A revocation that does not fit the session's list (SEAM-14 0.25 §3.15 step 7): the session is torn down. Its key is
+/// gone, every later token under it fails step 2, and D9-4 closes it with `SESSION_ERROR` `RESOURCE_EXHAUSTED`, never
+/// a `GOAWAY` drain (D9-3 plan §22 H3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionTeardown;
+
+/// The worker-wide execution generation counter (SEAM-08 §3.9; D9-2 hand-off item 3): one per worker, shared by every
+/// [`ExecSession`], never one per session. It holds the last generation drawn (0: none yet), and a draw that would wrap
+/// is refused rather than reuse a generation (D9-3 plan §21.7 MED-B5).
+#[derive(Debug, Default)]
+pub(crate) struct Executions(AtomicU64);
+
+impl Executions {
+    /// A counter that has drawn nothing.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The last generation drawn (0 before the first).
+    pub(crate) fn last(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// A counter whose last draw was `last` (tests: the wrap).
+    #[cfg(test)]
+    pub(crate) fn after(last: u64) -> Self {
+        Self(AtomicU64::new(last))
+    }
+
+    /// The next generation, strictly above every one drawn before on this worker; `None` (nothing drawn) when it would
+    /// wrap.
+    fn draw(&self) -> Option<ExecutionGeneration> {
+        // SEAM-08 INV-RPC-24: an execution generation is never reused, so a wrap refuses instead of restarting at 1
+        let prev = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+            .ok()?;
+        ExecutionGeneration::new(prev.checked_add(1)?)
+    }
+}
 
 /// A failed read of current authority (fail closed: it refuses).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +226,8 @@ pub(crate) enum AdmitCheck {
     Dedupe,
     /// e.
     Credit,
+    /// x: the worker's execution generation would wrap (D9-3b).
+    Execution,
 }
 
 /// A refused `Dispatch` (or reservation): the response status and its SEAM-20 error, with no params.
@@ -329,6 +385,15 @@ pub(crate) struct Admitted {
     pub(crate) ctx: Arc<RequestContext>,
     /// The verified token.
     pub(crate) capability: VerifiedCapability,
+    /// The token's bytes, copied only after `verify` and the `capability_id` compare passed: the bytes the `PUBLISH`
+    /// re-run verifies again, so it never reads a token from a later frame (D9-3 plan §21.2).
+    pub(crate) token: Vec<u8>,
+    /// The new execution's generation, drawn from the worker-wide counter after every check and the dedupe.
+    pub(crate) execution: ExecutionGeneration,
+    /// The head's `StagePass` for a PUT (bound to `execution`); `None` for a GET.
+    pub(crate) stage_pass: Option<StagePass>,
+    /// `pins.placement`, the placement generation a PUT's records are published under (D9-3 plan §3 D10).
+    pub(crate) placement: u64,
     /// The consumed grant.
     pub(crate) grant: u64,
     /// The recorded dedupe entry.
@@ -365,63 +430,144 @@ pub(crate) enum Admission {
     Duplicate(DedupeKey),
 }
 
-/// One `nvrpc/1` session's exec state: the D9-1b session key, the authenticated peer, the first-seen and dedupe tables
-/// and the revocation list, plus a handle into the worker's shared credit table.
+/// One `nvrpc/1` session's exec state: the D9-1b session key, the session's permit key, the authenticated peer, the
+/// first-seen and dedupe tables and the revocation list, plus handles into the worker's shared credit table and
+/// execution counter.
 pub(crate) struct ExecSession {
     peer: AuthenticatedPeer,
-    cap_key: SessionCapKey,
+    /// `None` once the session is torn down: no `HolderContext` can be built, so every token fails step 2.
+    cap_key: Option<SessionCapKey>,
+    /// The session's permit key (SEAM-08 §3.6 rule 14), moved in, never cloned; zeroized on drop.
+    permit_key: PermitKey,
     local: LocalExec,
     credits: Arc<WorkerCredits>,
+    executions: Arc<Executions>,
     session: Option<SessionId>,
     seen: SeenTable,
     dedupe: HashMap<DedupeKey, DedupeEntry>,
     dedupe_max: usize,
     revoked: BTreeSet<[u8; 16]>,
+    torn_down: bool,
     epoch: Instant,
 }
 
 impl core::fmt::Debug for ExecSession {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // SEAM-14 INV-AUZ-42: SessionCapKey's own Debug shows no key; nothing else here is secret
+        // SEAM-14 INV-AUZ-42: SessionCapKey's and PermitKey's own Debug show no key; nothing else here is secret
         f.debug_struct("ExecSession")
             .field("peer", &self.peer.instance())
             .field("cap_key", &self.cap_key)
+            .field("permit_key", &self.permit_key)
             .field("session", &self.session)
             .field("dedupe", &self.dedupe.len())
+            .field("revoked", &self.revoked.len())
+            .field("torn_down", &self.torn_down)
             .finish_non_exhaustive()
     }
+}
+
+/// The parts one session's exec state is built from (D9-4 builds them from the handshake).
+pub(crate) struct SessionParts {
+    /// The authenticated peer.
+    pub(crate) peer: AuthenticatedPeer,
+    /// The session's capability MAC key.
+    pub(crate) cap_key: SessionCapKey,
+    /// The session's permit key, moved in.
+    pub(crate) permit_key: PermitKey,
+    /// This worker.
+    pub(crate) local: LocalExec,
+    /// The worker's shared credit table.
+    pub(crate) credits: Arc<WorkerCredits>,
+    /// The worker's shared execution counter.
+    pub(crate) executions: Arc<Executions>,
+    /// The session's start on the monotonic clock.
+    pub(crate) epoch: Instant,
+    /// The table bounds.
+    pub(crate) limits: ExecLimits,
 }
 
 impl ExecSession {
     /// A session's exec state. `epoch` is the session's start on the monotonic clock; `received_at` instants are
     /// measured from it (SEAM-14 step 4 lifetime). A table that cannot open a session leaves it with no session, and
     /// every grant then refuses (fail closed).
-    pub(crate) fn new(
-        peer: AuthenticatedPeer,
-        cap_key: SessionCapKey,
-        local: LocalExec,
-        credits: Arc<WorkerCredits>,
-        epoch: Instant,
-        limits: ExecLimits,
-    ) -> Self {
-        let session = credits.open_session();
+    pub(crate) fn new(p: SessionParts) -> Self {
+        let session = p.credits.open_session();
         Self {
-            peer,
-            cap_key,
-            local,
-            credits,
+            peer: p.peer,
+            cap_key: Some(p.cap_key),
+            permit_key: p.permit_key,
+            local: p.local,
+            credits: p.credits,
+            executions: p.executions,
             session,
-            seen: SeenTable::new(limits.seen_entries),
+            seen: SeenTable::new(p.limits.seen_entries),
             dedupe: HashMap::new(),
-            dedupe_max: limits.dedupe_entries,
+            dedupe_max: p.limits.dedupe_entries,
             revoked: BTreeSet::new(),
-            epoch,
+            torn_down: false,
+            epoch: p.epoch,
         }
     }
 
     /// Live dedupe entries.
     pub(crate) fn dedupe_len(&self) -> usize {
         self.dedupe.len()
+    }
+
+    /// The session's permit key (SEAM-08 §3.6 rule 14).
+    pub(crate) fn permit_key(&self) -> &PermitKey {
+        &self.permit_key
+    }
+
+    /// Whether a revocation overflowed the list and tore the session down.
+    pub(crate) fn torn_down(&self) -> bool {
+        self.torn_down
+    }
+
+    /// Entries on the step 7 list.
+    pub(crate) fn revoked_len(&self) -> usize {
+        self.revoked.len()
+    }
+
+    /// Puts `id` on the session's SEAM-14 step 7 list (storage-local until SEAM-08 names the revoke frame; D9-3 plan
+    /// §21.2 conditions 1-4). An entry is never removed while the session lives; re-inserting a listed id is `Ok` and
+    /// uses no room, even on a full list; an unknown id is inserted all the same.
+    ///
+    /// # Errors
+    /// [`SessionTeardown`] when a new id does not fit: the session is torn down in the same call, before anything else
+    /// runs under its key (its `SessionCapKey` is dropped, so every later admission and re-run fails step 2), and no
+    /// entry is evicted. A torn-down session answers every later `revoke` the same way.
+    pub(crate) fn revoke(&mut self, id: &ScopedCapabilityId) -> Result<(), SessionTeardown> {
+        if self.torn_down {
+            return Err(SessionTeardown);
+        }
+        if self.revoked.contains(id.as_bytes()) {
+            return Ok(());
+        }
+        // SEAM-14 INV-AUZ-32: the list never evicts; a revocation that does not fit tears the session down, atomically
+        // with the refused insert
+        if self.revoked.len() >= REVOCATION_LIST_MAX {
+            self.torn_down = true;
+            self.cap_key = None;
+            return Err(SessionTeardown);
+        }
+        self.revoked.insert(*id.as_bytes());
+        Ok(())
+    }
+
+    /// This worker as the holder at `at`, or `None` once the session is torn down (its key is gone).
+    fn holder(&self, at: Instant) -> Option<HolderContext<'_>> {
+        holder_ctx(self.cap_key.as_ref(), &self.local, self.now_ns(at))
+    }
+
+    /// Step 6 and 7 reads over current authority and this session's live revocation list (never a copy: a `revoke`
+    /// between admission and the re-run is seen by the re-run).
+    fn currency<'a>(&'a self, authority: &'a dyn ExecAuthority) -> currency::Currency<'a> {
+        currency::Currency {
+            authority,
+            local_admission: self.local.service.admission,
+            revoked: &self.revoked,
+        }
     }
 
     /// `ReserveCredits` (SEAM-08 §3.9) on this session, after the same rows 0 and 1 as a `Dispatch`.
@@ -480,6 +626,22 @@ impl ExecSession {
     fn now_ns(&self, at: Instant) -> u64 {
         u64::try_from(at.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX)
     }
+}
+
+/// The holder context over a session's key, or `None` once the session is torn down.
+fn holder_ctx<'a>(
+    key: Option<&'a SessionCapKey>,
+    local: &LocalExec,
+    now_ns: u64,
+) -> Option<HolderContext<'a>> {
+    Some(HolderContext {
+        key: key?,
+        instance: local.instance,
+        device_context_digest: local.device_context_digest,
+        now_ns,
+        // the bed has no SEAM-06 trusted time; step 4 is monotonic only (plan §7)
+        trusted_now_ms: None,
+    })
 }
 
 impl Drop for ExecSession {
@@ -641,14 +803,9 @@ pub(crate) fn admit(
         Some(_) => (CapOps::STAGE, CreditClass::Write),
         None => (CapOps::READ, CreditClass::Read),
     };
-    let holder = HolderContext {
-        key: &s.cap_key,
-        instance: s.local.instance,
-        device_context_digest: s.local.device_context_digest,
-        now_ns: s.now_ns(received_at),
-        // the bed has no SEAM-06 trusted time; step 4 is monotonic only (plan §7)
-        trusted_now_ms: None,
-    };
+    // a torn-down session has no key, so every token under it fails step 2 before verify runs (D9-3 plan §21.7 MED-B3)
+    let holder = holder_ctx(s.cap_key.as_ref(), &s.local, s.now_ns(received_at))
+        .ok_or_else(|| capability_invalid(AdmitCheck::Capability))?;
     // SEAM-14 INV-AUZ-64: step 5 compares PutTarget.generation, never the token's
     let facts = RequestFacts {
         object: &object,
@@ -663,11 +820,13 @@ pub(crate) fn admit(
         revoked: &s.revoked,
     };
     // SEAM-14 INV-AUZ-32: verified at every process boundary, in the fixed step order
-    let cap = capability::verify(&d.capability, &holder, &facts, &currency, &mut s.seen)
+    let mut cap = capability::verify(&d.capability, &holder, &facts, &currency, &mut s.seen)
         .map_err(capability_refusal)?;
     if cap.header().capability_id.as_bytes().as_slice() != d.capability_id.as_slice() {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
+    // the bytes the PUBLISH re-run verifies again, copied only now that they verified (D9-3 plan §21.2)
+    let token = d.capability.clone();
     // SEAM-02 INV-DM-09: (d) a claim is re-validated and a fresh context minted, never converted
     let budget = RemainingBudget::from_millis(env.budget_ms).ok_or_else(structure)?;
     let live_authority: &dyn LiveAuthority = source;
@@ -792,10 +951,28 @@ pub(crate) fn admit(
     if !redeemed {
         return Err(overload(AdmitCheck::Credit));
     }
+    // x: the new execution's generation, drawn from the worker-wide counter only now: after the §3.8 checks and the
+    // §3.9 dedupe (a refused Dispatch and a duplicate draw nothing), with the insert below and before `Accepted`
+    // (nv-stx's ruling, D9-3 plan §21.2). A wrap refuses (the grant is then spent: unreachable in practice, 2^64 draws)
+    let Some(execution) = s.executions.draw() else {
+        return Err(refused(
+            AdmitCheck::Execution,
+            RpcStatus::ResourceExhausted,
+            err::ERR_RESERVE_EXHAUSTED,
+            false,
+        ));
+    };
     s.dedupe.insert(dedupe, DedupeEntry { terms, expires });
+    // SEAM-14 INV-AUZ-32: the head's pass is bound to this execution; a duplicate's own pass was dropped above with its
+    // VerifiedCapability, never attached
+    let stage_pass = cap.take_stage_pass(execution);
     Ok(Admission::New(Box::new(Admitted {
         ctx,
         capability: cap,
+        token,
+        execution,
+        stage_pass,
+        placement: pins.placement,
         grant,
         dedupe,
         target,

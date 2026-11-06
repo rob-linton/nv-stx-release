@@ -201,6 +201,9 @@ struct MapAuthority {
     buckets: HashMap<(NamespaceScope, BucketId), BucketContext>,
     guards: HashMap<(NamespaceScope, BucketId), [u8; 16]>,
     fail_guard: bool,
+    /// D9-3b: set after an admission to answer every later guard read with this (a moved digest, a policy change, or
+    /// a failed read), so a test sees whether the `PUBLISH` re-run reads the guard live.
+    guard_after: Mutex<Option<Result<[u8; 16], ReadFailed>>>,
     /// The versions row w reads: (scope, bucket, key, generation) to the version's kind and commit. Behind a mutex so a
     /// test can commit a version after an admission (plan §6.2).
     versions: Mutex<HashMap<VersionAt, (VersionKind, CommitId)>>,
@@ -238,6 +241,9 @@ impl ExecAuthority for MapAuthority {
         self.read();
         if self.fail_guard {
             return Err(ReadFailed);
+        }
+        if let Some(after) = *self.guard_after.lock().unwrap() {
+            return after;
         }
         self.guards.get(&(*s, b)).copied().ok_or(ReadFailed)
     }
@@ -512,6 +518,7 @@ struct Fx {
     s: ExecSession,
     t0: Instant,
     credits: Arc<WorkerCredits>,
+    executions: Arc<Executions>,
     live: Option<Arc<MapAuthority>>,
 }
 
@@ -522,6 +529,8 @@ struct Spec {
     key: SessionCapKey,
     limits: ExecLimits,
     credits: Option<Arc<WorkerCredits>>,
+    executions: Option<Arc<Executions>>,
+    permit_key: PermitKey,
 }
 
 fn spec() -> Spec {
@@ -532,7 +541,18 @@ fn spec() -> Spec {
         key: session_key(),
         limits: ExecLimits::default(),
         credits: None,
+        executions: None,
+        permit_key: permit_key(),
     }
+}
+
+/// The session's permit key: a published test vector (`d93_put_permit_ref.py`), never a real key.
+fn permit_key() -> PermitKey {
+    PermitKey::new(
+        [0x60; 16],
+        core::num::NonZeroU64::new(7).unwrap(),
+        [0x6B; 32],
+    )
 }
 
 impl Fx {
@@ -541,16 +561,27 @@ impl Fx {
         let credits = sp
             .credits
             .unwrap_or_else(|| Arc::new(WorkerCredits::standard()));
+        let executions = sp.executions.unwrap_or_else(|| Arc::new(Executions::new()));
         let live = sp.live.map(Arc::new);
         let peer = AuthenticatedPeer::for_test(
             lb_service().issuer,
             sp.peer.iter().map(|n| ns(*n)).collect(),
         );
-        let s = ExecSession::new(peer, sp.key, sp.local, credits.clone(), t0, sp.limits);
+        let s = ExecSession::new(SessionParts {
+            peer,
+            cap_key: sp.key,
+            permit_key: sp.permit_key,
+            local: sp.local,
+            credits: credits.clone(),
+            executions: executions.clone(),
+            epoch: t0,
+            limits: sp.limits,
+        });
         Self {
             s,
             t0,
             credits,
+            executions,
             live,
         }
     }
@@ -608,6 +639,11 @@ impl Fx {
         self.live
             .as_ref()
             .map_or(0, |l| l.reads.load(Ordering::Relaxed))
+    }
+
+    /// The authority one call reads (D9 E3: passed per call, never kept on the session); `None` with no live double.
+    fn source(&self) -> AuthoritySource<'_> {
+        self.live.as_deref().map(|l| l as &dyn ExecAuthority)
     }
 }
 
@@ -769,6 +805,11 @@ fn debug_shows_no_key() {
     let shown = format!("{:?}", fx.s);
     assert!(
         !shown.to_lowercase().contains("5a, 5a") && !shown.contains("90, 90"),
+        "{shown}"
+    );
+    // D9-3b: nor the permit key's 32 bytes (6B), whose Debug is redacted
+    assert!(
+        !shown.to_lowercase().contains("6b, 6b") && !shown.contains("107, 107"),
         "{shown}"
     );
 }
@@ -2000,7 +2041,7 @@ mod bed_view {
 
     type Reads<'a> = ExecReads<MemPolicyStore, &'a LbAdapterFixture>;
 
-    fn block<F: Future>(f: F) -> F::Output {
+    pub(super) fn block<F: Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
@@ -2009,7 +2050,7 @@ mod bed_view {
 
     /// Namespace A's stand-in, equal to `profile()` and the claims' epoch and format, and A's endpoint row. Namespace
     /// B has none: the peer is authorized for it, but no authority answers it.
-    fn fixture() -> LbAdapterFixture {
+    pub(super) fn fixture() -> LbAdapterFixture {
         LbAdapterFixture::for_test(FixtureParts {
             endpoints: vec![(endpoint().endpoint, endpoint().generation, ns(A))],
             assignments: vec![],
@@ -2041,7 +2082,7 @@ mod bed_view {
     }
 
     /// A's NsPolicy stripe 0 at generation 4 and A's bucket `BUCKET` in `state`, as real encoded records.
-    fn store(state: BucketState) -> MemPolicyStore {
+    pub(super) fn store(state: BucketState) -> MemPolicyStore {
         let mut m = MemPolicyStore::default();
         let key = PolicyStripeKey {
             scope: StripeScope::Namespace,
@@ -2360,3 +2401,99 @@ mod bed_view {
         assert_eq!(wire(&not_peers), wire(&unanswered));
     }
 }
+
+// =====================================================================================================================
+// D9-3b: the worker-wide execution generation (plan D36-D9-3 §21.2, the draw; §21.7 MED-B5)
+// =====================================================================================================================
+
+/// A session on the worker counter `executions`.
+fn on_counter(executions: &Arc<Executions>) -> Fx {
+    Fx::from(Spec {
+        executions: Some(executions.clone()),
+        ..spec()
+    })
+}
+
+/// PRESERVE (MED-B5): one counter per worker, shared by its sessions: generations drawn on two sessions strictly
+/// increase across both, and a PUT's admission carries its pass bound to its own generation (a GET has none).
+#[test]
+fn execution_generations_increase_across_two_sessions() {
+    let executions = Arc::new(Executions::new());
+    let (mut one, mut two) = (on_counter(&executions), on_counter(&executions));
+    let g = reserve_write(&mut one, A, 1);
+    let first = admitted(one.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), one.at(1)));
+    let g = two.reserve(A, 1, two.t0);
+    let second = admitted(two.admit(&get(A, "token-get-a", g), two.at(1)));
+    let g = one.reserve(A, 2, one.t0);
+    let mut env = get(A, "token-get-a", g);
+    set_attempt(&mut env, 2);
+    let third = admitted(one.admit(&env, one.at(2)));
+    let drawn: Vec<u64> = [&first, &second, &third]
+        .iter()
+        .map(|a| a.execution.get())
+        .collect();
+    assert_eq!(drawn, vec![1, 2, 3]);
+    assert_eq!(executions.last(), 3);
+    assert!(first.stage_pass.is_some(), "a PUT head records its pass");
+    assert!(second.stage_pass.is_none() && third.stage_pass.is_none());
+}
+
+/// DENY: a refused `Dispatch` draws nothing (the counter is unchanged); PRESERVE: the valid one then draws 1.
+#[test]
+fn a_refused_dispatch_draws_no_execution() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut flipped = put(A, "token-put-stage-a", GEN, Some(3), g);
+    flip_tag(&mut flipped);
+    deny_capability(fx.admit(&flipped, fx.at(1)));
+    deny_capability(fx.admit(&put(A, "token-put-stage-a", GEN2, Some(3), g), fx.at(1)));
+    assert_eq!(fx.executions.last(), 0);
+    let a = admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(2)));
+    assert_eq!((a.execution.get(), fx.executions.last()), (1, 1));
+}
+
+/// DENY: a duplicate attaches and draws nothing; it carries only the dedupe key, so no second pass is reachable.
+/// PRESERVE: the first admission keeps generation 1 and its one pass.
+#[test]
+fn a_duplicate_draws_no_execution() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    let first = admitted(fx.admit(&env, fx.at(1)));
+    match fx.admit(&env, fx.at(2)) {
+        Ok(Admission::Duplicate(k)) => assert_eq!(k, first.dedupe),
+        other => panic!("expected Duplicate, got {other:?}"),
+    }
+    assert_eq!(fx.executions.last(), 1);
+    assert_eq!(first.execution.get(), 1);
+    assert!(first.stage_pass.is_some());
+}
+
+/// DENY (MED-B5): a draw that would wrap refuses the admission (20 + `ERR_RESERVE_EXHAUSTED`) and reuses no generation;
+/// PRESERVE: the last generation below the wrap is still drawn.
+#[test]
+fn a_wrapping_execution_generation_refuses() {
+    let mut fx = Fx::from(Spec {
+        executions: Some(Arc::new(Executions::after(u64::MAX))),
+        ..spec()
+    });
+    let g = reserve_write(&mut fx, A, 1);
+    deny(
+        fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)),
+        AdmitCheck::Execution,
+        RpcStatus::ResourceExhausted,
+        err::ERR_RESERVE_EXHAUSTED,
+    );
+    assert_eq!(fx.executions.last(), u64::MAX);
+    assert_eq!(fx.s.dedupe_len(), 0, "a refused draw records no execution");
+    let mut fx = Fx::from(Spec {
+        executions: Some(Arc::new(Executions::after(u64::MAX - 1))),
+        ..spec()
+    });
+    let g = reserve_write(&mut fx, A, 1);
+    let a = admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1)));
+    assert_eq!(a.execution.get(), u64::MAX);
+}
+
+#[path = "put_tests.rs"]
+mod put_tests;

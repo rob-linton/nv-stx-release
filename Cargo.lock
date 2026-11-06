@@ -2756,6 +2756,7 @@ dependencies = [
  "nv-stx-extension",
  "nv-stx-extension-api",
  "nv-stx-fabric-transport",
+ "nv-stx-format",
  "nv-stx-identity",
  "nv-stx-kernel",
  "nv-stx-kms-client",
