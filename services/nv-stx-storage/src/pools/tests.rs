@@ -727,8 +727,11 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     let mount = std::env::temp_dir().join(format!("nvstx-pools-spool-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&mount);
     std::fs::create_dir_all(&mount).unwrap();
-    // PR-2a: the sink's PUT-side meters go to the same spool
-    struct PutSide(crate::exec::route_put::PutMeters);
+    // PR-2a: the sink's PUT-side meters go to the same spool; PR-4a: and its spans are attached to that mount
+    struct PutSide(
+        crate::exec::route_put::PutMeters,
+        Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    );
     impl crate::exec::serve::DataSink for PutSide {
         fn hosted(
             &self,
@@ -739,15 +742,19 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
         fn stage_sources(&self) -> Vec<nv_stx_object_io::pipeline::export::StageSource> {
             self.0.sources().to_vec()
         }
+        fn attach_spans(&self, mount: &std::path::Path) {
+            *self.1.lock().unwrap() = Some(mount.to_path_buf());
+        }
     }
     let put = crate::exec::route_put::PutMeters::default();
+    let spans_at = Arc::new(std::sync::Mutex::new(None));
     put.publish.record(4096, Duration::from_millis(1));
     let mut o = get_opening(
         &[(A, Act::Open)],
         &[A],
         GetHost::new(NoMeta, Handle::current())
             .with_spool(Some(mount.clone()))
-            .with_sink(Some(Arc::new(PutSide(put)))),
+            .with_sink(Some(Arc::new(PutSide(put, Arc::clone(&spans_at))))),
     );
     let r = run_until(&mut o, 1, Duration::from_secs(2)).await;
     assert_eq!(
@@ -758,6 +765,7 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     );
     let keep = r.hosted.expect("hosted");
     assert!(keep.is::<(Arc<GetEngine<NoMeta>>, StageLineExporter)>());
+    assert_eq!(spans_at.lock().unwrap().as_deref(), Some(mount.as_path()));
     let text = std::fs::read_to_string(spool_dir(&mount).join(STAGE_FILE)).unwrap();
     let stages: Vec<Stage> = text.lines().map(|l| parse_line(l).unwrap().stage).collect();
     for s in [

@@ -73,6 +73,9 @@ mod currency;
 pub(crate) mod entropy;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod serve;
+// WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod spans;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;

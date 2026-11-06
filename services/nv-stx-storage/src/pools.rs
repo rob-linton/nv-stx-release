@@ -676,6 +676,10 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
         #[cfg(feature = "bed-config-source")]
         if let Some(sink) = &self.sink {
             sink.hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
+            // WP-D0-11 PR-4a: the sink's Dispatch spans to the same spool as the stage lines
+            if let Some(mount) = self.spool_mount.as_deref() {
+                sink.attach_spans(mount);
+            }
         }
         // WP-D0-11 PR-1: the read path's stage lines to the spool, and (PR-2a) the sink's PUT-side ones with them;
         // instrumentation never stops serving
