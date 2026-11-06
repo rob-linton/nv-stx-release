@@ -2051,6 +2051,11 @@ mod bed_view {
     /// Namespace A's stand-in, equal to `profile()` and the claims' epoch and format, and A's endpoint row. Namespace
     /// B has none: the peer is authorized for it, but no authority answers it.
     pub(super) fn fixture() -> LbAdapterFixture {
+        fixture_with(ReadAudit::NotRequired)
+    }
+
+    /// [`fixture`] with namespace A's read-audit policy `read_audit`.
+    fn fixture_with(read_audit: ReadAudit) -> LbAdapterFixture {
         LbAdapterFixture::for_test(FixtureParts {
             endpoints: vec![(endpoint().endpoint, endpoint().generation, ns(A))],
             assignments: vec![],
@@ -2070,7 +2075,7 @@ mod bed_view {
                     namespace_epoch: NamespaceEpoch::new(1).unwrap(),
                     storage_format_version: NonZeroU16::new(1).unwrap(),
                     authz_selection: Selection::None,
-                    read_audit: ReadAudit::NotRequired,
+                    read_audit,
                     storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
                 },
             )],
@@ -2140,6 +2145,19 @@ mod bed_view {
             storage_format: StorageFormatVersion(1),
             namespace_epoch: NamespaceEpoch::new(1).unwrap(),
         }
+    }
+
+    /// D9-4 pilot (the GET audit fix's review HIGH). PRESERVE: a namespace whose policy is `NotRequired` may be served a
+    /// GET. DENY: one that requires read audit is not, and neither is a namespace with no policy (B: no stand-in).
+    #[test]
+    fn a_get_is_served_only_where_read_audit_is_not_required() {
+        let fx = fixture_with(ReadAudit::NotRequired);
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        assert!(view_of(&reads, &peer(&[A, B]), A).reads_need_no_audit());
+        assert!(!view_of(&reads, &peer(&[A, B]), B).reads_need_no_audit());
+        let fx = fixture_with(ReadAudit::Required);
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        assert!(!view_of(&reads, &peer(&[A]), A).reads_need_no_audit());
     }
 
     /// PRESERVE: the view answers its own scope's real values, from exactly one snapshot. DENY: another namespace of

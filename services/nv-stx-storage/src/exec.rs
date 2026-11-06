@@ -65,9 +65,12 @@ use nv_stx_types::{Cbe, DomainError};
 
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod bed_authority;
+// D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
 mod credits;
 mod currency;
 pub(crate) mod entropy;
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod serve;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
@@ -344,7 +347,7 @@ fn id16(b: &[u8]) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(b).ok()
 }
 
-fn envelope_scope(s: &proto::EnvelopeScope) -> Option<NamespaceScope> {
+pub(crate) fn envelope_scope(s: &proto::EnvelopeScope) -> Option<NamespaceScope> {
     Some(NamespaceScope {
         tenant: TenantId::from_bytes(id16(&s.tenant)?).ok()?,
         namespace: NamespaceId::from_bytes(id16(&s.namespace)?).ok()?,

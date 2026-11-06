@@ -462,6 +462,26 @@ async fn start_and_serve(
     let meta: Option<Arc<dyn crate::acceptor::MetaServe>> = None;
     #[cfg(feature = "bed-file-identity")]
     let serves_meta = meta.is_some();
+    // D9-4 (bed-config-source): storage is the instance the bed's holders[] row names for its node, so ResolveRead's
+    // candidate is this process; a bed without that row refuses before anything is written (78)
+    #[cfg(feature = "bed-config-source")]
+    let bed_instance = match &bed {
+        Some(b) => {
+            use nv_stx_cp_019_tikv_metadata::lb_adapter::HolderDirectory;
+            let row = nv_stx_types::id::NodeId::from_bytes(b.own_node)
+                .ok()
+                .and_then(|n| b.source.source().instance_of(&n));
+            match row {
+                Some(i) => Some(i),
+                None => {
+                    return Err(StartError::Config(
+                        "bed source: no holders[] row names this storage node".into(),
+                    ));
+                }
+            }
+        }
+        None => None,
+    };
     // step 5
     prepare_pools(cfg)?;
     // step 6
@@ -474,11 +494,45 @@ async fn start_and_serve(
             return Err(e);
         }
     };
+    // D9-4 PILOT: the exec server over the bed metadata, when this process has it (the pool open pass gives it the
+    // GET engine and the store once the pool is open)
+    #[cfg(feature = "bed-config-source")]
+    let exec_host: Option<Arc<crate::exec::serve::ExecHost>> = match (&bed, ident.exec_service()) {
+        (Some(b), Some((service, digest))) => Some(Arc::new(crate::exec::serve::ExecHost::new(
+            b.meta.clone(),
+            b.source.clone(),
+            service,
+            digest,
+            tokio::runtime::Handle::current(),
+        ))),
+        (Some(_), None) => {
+            tracing::error!(
+                err.code = "ERR_INTERNAL",
+                "exec: storage's verified decision names an all-zero ID; no exec server"
+            );
+            None
+        }
+        (None, _) => None,
+    };
     // the accept threads run before READY, so a peer that connects at READY is served
     #[cfg(feature = "bed-file-identity")]
+    #[cfg_attr(not(feature = "bed-config-source"), allow(clippy::map_identity))]
     let rpc_acceptor =
         crate::acceptor::ProcessCtx::new(ident, &cfg.rpc_socket(), cfg.topology.clone(), meta)
             .map_err(|e| internal("nvrpc/1 acceptor", e))
+            .map(|ctx| {
+                #[cfg(feature = "bed-config-source")]
+                let ctx = match bed_instance {
+                    Some(i) => ctx.with_instance(i),
+                    None => ctx,
+                };
+                #[cfg(feature = "bed-config-source")]
+                let ctx = match &exec_host {
+                    Some(h) => ctx.with_exec(Arc::clone(h) as Arc<dyn crate::acceptor::ExecServe>),
+                    None => ctx,
+                };
+                ctx
+            })
             .and_then(|ctx| {
                 crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
                     .map_err(|e| internal("nvrpc/1 acceptor", e))
@@ -540,6 +594,9 @@ async fn start_and_serve(
             cfg.bed_plain_pools,
             b,
             h,
+            exec_host
+                .clone()
+                .map(|e| e as Arc<dyn crate::exec::serve::DataSink>),
         )),
         _ => None,
     };

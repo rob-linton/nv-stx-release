@@ -716,6 +716,21 @@ impl AuthenticatedPeer {
         self.namespaces.contains(namespace)
     }
 
+    /// The peer of a session whose HELLO verified it: `instance` and `namespaces` come from the peer's verified SEAM-13
+    /// service decision (key 36 `ServiceScope.namespaces`, a `pool` scope expanded by the receiver's own registration
+    /// source), never from a HELLO field or a request. Only a session-verification path calls it (D9-4 pilot: the
+    /// storage acceptor after `verify_lb`).
+    // SEAM-08 INV-RPC-01: the authorized set is the verified decision's, so row 1 refuses every other namespace
+    pub fn from_verified_session(
+        instance: ServiceInstanceRef,
+        namespaces: impl IntoIterator<Item = NamespaceId>,
+    ) -> Self {
+        Self {
+            instance,
+            namespaces: namespaces.into_iter().collect(),
+        }
+    }
+
     /// A test peer no session verified. Only tests can reach it (the same seal as
     /// [`AuthenticatedNamespaceAuthority::for_test`]); every check of [`revalidate`] still applies to it. It keeps the
     /// namespace ID of each scope, as a verified session would (the decision carries IDs only).

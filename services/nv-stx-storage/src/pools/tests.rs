@@ -701,7 +701,11 @@ async fn an_opened_pool_with_the_get_engine_is_ready() {
         r.statuses
     );
     let keep = r.hosted.expect("hosted");
-    assert!(keep.is::<GetEngine<NoMeta>>(), "the engine is what is kept");
+    // D9-4: the engine is shared with the exec server, so what is kept is its Arc
+    assert!(
+        keep.is::<Arc<GetEngine<NoMeta>>>(),
+        "the engine is what is kept"
+    );
 }
 
 /// Lane nv-stx's Q3 ruling. DENY: with two pools open the GET engine is not hosted and the role reads
@@ -1044,16 +1048,25 @@ fn no_write_path_reaches_an_opened_pool() {
     // The compiler's own list of what the PRODUCT build read is the primary oracle, in the integration test
     // `tests/q5_product_sources.rs` (lane nv-stx's #715 round 3): this scan is the second line, for code a feature this
     // run did not build leaves out.
-    // the opened store: moved once, into the GET engine, and never cloned
+    // the opened store (D9-4 pilot, the slice that serves a PUT): wrapped once, then shared with exactly two holders,
+    // the GET engine and the exec server's data sink (whose PUT arm writes it), and never cloned otherwise
     let pools_rs = crate_dir.join("src/pools.rs");
     let pools = code_lines(&std::fs::read_to_string(&pools_rs).unwrap());
-    let moved = pools
-        .iter()
-        .filter(|(_, l)| l.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")))
-        .count();
+    let count = |needle: &str| pools.iter().filter(|(_, l)| l.contains(needle)).count();
     assert_eq!(
-        moved, 1,
-        "harness: the store's one hand-off to the GET engine"
+        count(concat!("let store = Arc::new(", "store);")),
+        1,
+        "harness: the store is wrapped once"
+    );
+    assert_eq!(
+        count(concat!("GetEngine::start(meta, Arc::clone(&", "store)")),
+        1,
+        "harness: the store's hand-off to the GET engine"
+    );
+    assert_eq!(
+        count(concat!("Arc::clone(&", "store) as _")),
+        1,
+        "harness: the store's hand-off to the exec server"
     );
     for (n, line) in &pools {
         for needle in [
@@ -1063,7 +1076,9 @@ fn no_write_path_reaches_an_opened_pool() {
         ] {
             assert!(
                 !line.contains(needle)
-                    || line.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")),
+                    || line.contains(concat!("let store = Arc::new(", "store);"))
+                    || line.contains(concat!("GetEngine::start(meta, Arc::clone(&", "store)"))
+                    || line.contains(concat!("Arc::clone(&", "store) as _")),
                 "src/pools.rs:{n}: the opened store is cloned or shared again: {line}"
             );
         }

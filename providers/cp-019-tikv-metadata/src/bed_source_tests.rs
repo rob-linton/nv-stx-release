@@ -913,6 +913,44 @@ fn preserve_holders_answer_each_listed_node_its_instance() {
 }
 
 #[test]
+fn assigned_namespaces_answer_only_the_asked_nodes_rows() {
+    // D9-4 pilot: storage widens an lb's `pool` decision scope only through these rows (row 1 of exec::admit)
+    let d = Dir::new("assigned-ns");
+    let (token, seal) = keys(&d);
+    let mut v = doc(&token, &seal);
+    let other = |b: u8| NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([b; 16]).unwrap(),
+    };
+    let row = |node: u8, s: NamespaceScope| {
+        serde_json::json!({
+            "node": NodeId::from_bytes([node; 16]).unwrap().to_text(),
+            "tenant": s.tenant.to_text(),
+            "namespace": s.namespace.to_text(),
+        })
+    };
+    v["assignments"] = serde_json::json!([
+        row(0x4C, scope()),
+        row(0x4D, other(0x33)),
+        row(0x4C, other(0x44)),
+    ]);
+    let src = load(&v).unwrap();
+    let lb = NodeId::from_bytes([0x4C; 16]).unwrap();
+    // PRESERVE: the lb node's own rows, in file order
+    assert_eq!(src.assigned_namespaces(&lb), vec![scope(), other(0x44)]);
+    // DENY: another node's namespace never joins the lb node's set, and an unassigned node gets nothing
+    assert!(!src.assigned_namespaces(&lb).contains(&other(0x33)));
+    assert_eq!(
+        src.assigned_namespaces(&NodeId::from_bytes([0x4D; 16]).unwrap()),
+        vec![other(0x33)]
+    );
+    assert!(
+        src.assigned_namespaces(&NodeId::from_bytes([0x4E; 16]).unwrap())
+            .is_empty()
+    );
+}
+
+#[test]
 fn deny_holders_listing_a_node_twice() {
     let d = Dir::new("holders-node-twice");
     let (token, seal) = keys(&d);

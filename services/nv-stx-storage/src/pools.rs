@@ -559,6 +559,9 @@ pub(crate) struct GetHost<M> {
     meta: Option<M>,
     read: Handle,
     slots: PoolConfig,
+    /// D9-4 PILOT: the exec server, given the engine and the opened store once hosted.
+    #[cfg(feature = "bed-config-source")]
+    sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
 }
 
 impl<M> GetHost<M> {
@@ -567,7 +570,16 @@ impl<M> GetHost<M> {
             meta: Some(meta),
             read,
             slots: GET_POOL,
+            #[cfg(feature = "bed-config-source")]
+            sink: None,
         }
+    }
+
+    /// D9-4 PILOT: hands the hosted engine and store to `sink` (the exec server).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_sink(mut self, sink: Option<Arc<dyn crate::exec::serve::DataSink>>) -> Self {
+        self.sink = sink;
+        self
     }
 
     /// A host whose lease pool is `slots` instead of [`GET_POOL`] (tests: a pool that cannot be allocated).
@@ -577,11 +589,15 @@ impl<M> GetHost<M> {
             meta: Some(meta),
             read,
             slots,
+            #[cfg(feature = "bed-config-source")]
+            sink: None,
         }
     }
 }
 
-impl<M: SnapshotSource, P: EncodedStore + Send + Sync + 'static> Host<P> for GetHost<M> {
+impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 'static> Host<P>
+    for GetHost<M>
+{
     fn host(&mut self, mut pools: Vec<P>) -> Hosted {
         let keep_pools = |pools: Vec<P>| Hosted {
             sources: Sources::none(),
@@ -604,11 +620,17 @@ impl<M: SnapshotSource, P: EncodedStore + Send + Sync + 'static> Host<P> for Get
                 return keep_pools(vec![store]);
             }
         };
+        let store = Arc::new(store);
         // object-io's precondition: the engine starts inside the runtime reserved for the read path
         let engine = {
             let _rt = self.read.enter();
-            GetEngine::start(meta, Arc::new(store), slots, GET_READ)
+            Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, GET_READ))
         };
+        // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store
+        #[cfg(feature = "bed-config-source")]
+        if let Some(sink) = &self.sink {
+            sink.hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
+        }
         Hosted {
             sources: Sources {
                 read: Some(engine.health()),
@@ -644,6 +666,7 @@ pub(crate) fn bed_opening(
     plain_pools: bool,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
+    sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
 ) -> Opening<
     nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
     HostDiscovery,
@@ -682,7 +705,7 @@ pub(crate) fn bed_opening(
             bed.own_node,
             read.clone(),
         ),
-        host: GetHost::new(bed.meta.clone(), read),
+        host: GetHost::new(bed.meta.clone(), read).with_sink(sink),
     }
 }
 

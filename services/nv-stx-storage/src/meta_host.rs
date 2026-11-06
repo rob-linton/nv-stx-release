@@ -146,6 +146,14 @@ where
 #[derive(Clone)]
 pub(crate) struct SharedAuthority(Arc<TikvAuthority>);
 
+impl SharedAuthority {
+    /// The one `TikvAuthority`: D9-4's PUT arm publishes through it (`MdPublisher`), so a PUT's records are the ones
+    /// the GET engine and the lb's `ResolveRead` read.
+    pub(crate) fn authority(&self) -> &TikvAuthority {
+        &self.0
+    }
+}
+
 impl PolicyStateStore for SharedAuthority {
     type Snapshot = <TikvAuthority as PolicyStateStore>::Snapshot;
 

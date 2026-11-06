@@ -176,6 +176,7 @@ allowed-literals = [
                    "nv-stx-locks", "nv-stx-topology", "nv-stx-admission", "nv-stx-kms-client", "nv-stx-backup",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-auth", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-types", "nv-stx-errors",
+                   "nv-stx-format",             # D9-4 pilot: the exec server reads the pool's ALLOC.desc (decode only)
                    "nv-stx-cp-014-xfs-store", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-013-placement",
                    "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
                    "nv-stx-fabric-transport"]   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
