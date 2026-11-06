@@ -96,10 +96,11 @@ const _: () = assert!(
         && GET_POOL_BYTES == 768 << 20
 );
 
-// Every read worker can hold a blocking thread of the read runtime at once (`serve::run` builds it with the default
-// cap), with room left for the runtime's other blocking work.
+// Every read worker and every verify worker can hold a blocking thread of the read runtime at once (each runs its
+// synchronous work under `block_in_place`; `serve::run` builds the runtime with the default cap), with room left for
+// the runtime's other blocking work.
 const _: () = assert!(
-    GET_READ.read_workers
+    GET_READ.read_workers + GET_READ.verify_workers
         < nv_stx_runtime::service::RuntimeSpec::DEFAULT_MAX_BLOCKING_THREADS.get()
 );
 
