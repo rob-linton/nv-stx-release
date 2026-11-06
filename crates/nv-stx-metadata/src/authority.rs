@@ -365,6 +365,17 @@ impl MetadataScope {
         ))
     }
 
+    /// (WP-D0-13 task 6, basic CP-017) The `GcPlanning` scope of the reclamation that follows a committed overwrite or
+    /// DELETE: every field from that request's kernel-minted `ctx`, exactly as [`MetadataScope::from_verified`] takes
+    /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
+    /// never widens the request's namespace, principal or generations, so it reaches only records the request could.
+    pub fn for_maintenance(ctx: &RequestContext, deadline: Deadline) -> Self {
+        // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; only the deadline is the maintainer's
+        let mut parts = Self::parts_of(ctx);
+        parts.deadline = deadline;
+        Self::build(parts, ScopePurpose::GcPlanning, Some(ctx.operation()))
+    }
+
     /// The fields every product scope takes from a kernel-minted context.
     fn parts_of(ctx: &RequestContext) -> ScopeParts {
         let s = ctx.scope();

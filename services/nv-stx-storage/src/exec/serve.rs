@@ -38,6 +38,7 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
     create_upload,
 };
+use nv_stx_object_io::pipeline::reclaim::Superseded;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
@@ -58,6 +59,7 @@ use tokio::runtime::Handle;
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
 use super::entropy::OsEntropy;
 use super::put::engine_status;
+use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
 use super::{
     Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
@@ -108,22 +110,31 @@ impl DataPath {
         capability: [u8; 16],
         ops: StoreOps,
     ) -> Option<StoreScope> {
-        let s = ctx.scope();
-        let a = self
-            .allocations
-            .iter()
-            .find(|a| a.tenant == *s.tenant.as_bytes() && a.namespace == *s.namespace.as_bytes())?;
-        Some(StoreScope {
-            capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability).ok()?,
-            tenant: s.tenant,
-            namespace: s.namespace,
-            allocation: AllocationId::from_bytes(a.id).ok()?,
-            allocation_generation: a.generation,
-            ops,
-            // PILOT: the one writer epoch of the single-node bed
-            writer_epoch: ops.contains(StoreOps::WRITE).then_some(1),
-        })
+        store_scope(&self.allocations, ctx, capability, ops)
     }
+}
+
+/// The kernel store scope of `ctx` over `allocations`: its own namespace's allocation, under `capability`.
+fn store_scope(
+    allocations: &[Allocation],
+    ctx: &RequestContext,
+    capability: [u8; 16],
+    ops: StoreOps,
+) -> Option<StoreScope> {
+    let s = ctx.scope();
+    let a = allocations
+        .iter()
+        .find(|a| a.tenant == *s.tenant.as_bytes() && a.namespace == *s.namespace.as_bytes())?;
+    Some(StoreScope {
+        capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability).ok()?,
+        tenant: s.tenant,
+        namespace: s.namespace,
+        allocation: AllocationId::from_bytes(a.id).ok()?,
+        allocation_generation: a.generation,
+        ops,
+        // PILOT: the one writer epoch of the single-node bed
+        writer_epoch: ops.contains(StoreOps::WRITE).then_some(1),
+    })
 }
 
 /// The process's exec server (bed only).
@@ -143,6 +154,8 @@ pub(crate) struct ExecHost {
     keys: KeyProviderHandle,
     /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
     put_meters: PutMeters,
+    /// WP-D0-13 task 6 (basic CP-017): the PUT and DELETE arms hand superseded versions to it after their commits.
+    reclaim: Arc<Reclaimer>,
 }
 
 impl ExecHost {
@@ -181,6 +194,7 @@ impl ExecHost {
             data: OnceLock::new(),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
+            reclaim: Arc::new(Reclaimer::from_env()),
         }
     }
 }
@@ -205,6 +219,13 @@ impl DataSink for ExecHost {
             allocations = allocations.len(),
             "exec: data path ready (pilot)"
         );
+        spawn_reclaimer(
+            self.reclaim.clone(),
+            self.meta.clone(),
+            pool.clone(),
+            allocations.clone(),
+            self.rt.clone(),
+        );
         let _ = self.data.set(DataPath {
             engine,
             pool,
@@ -214,6 +235,30 @@ impl DataSink for ExecHost {
 
     fn stage_sources(&self) -> Vec<StageSource> {
         self.put_meters.sources().to_vec()
+    }
+}
+
+/// WP-D0-13 task 6: the reclaimer's thread, one pass every [`Reclaimer::tick`] for the life of the process (bed only).
+fn spawn_reclaimer(
+    reclaim: Arc<Reclaimer>,
+    meta: SharedAuthority,
+    pool: Arc<OpenPool>,
+    allocations: Vec<Allocation>,
+    rt: Handle,
+) {
+    let tick = reclaim.tick();
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-reclaim".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(tick);
+                rt.block_on(reclaim.run_once(meta.authority(), &*pool, |ctx, cap, ops| {
+                    store_scope(&allocations, ctx, cap, ops)
+                }));
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!("exec: the reclaimer thread did not start; no pool space is reclaimed");
     }
 }
 
@@ -524,7 +569,7 @@ impl SessionExec {
         // SEAM-04 INV-PF-21: the kernel's RECLAIM scope, same allocation and capability; release_stream names exact
         // segment generations under it, and only for a PUT abandoned before its publication began
         let reclaim = data.store_scope(&a.ctx, cap, StoreOps::RECLAIM);
-        let publisher = MdPublisher(self.host.meta.authority());
+        let publisher = MdPublisher(self.host.meta.authority(), Some((&*self.host.reclaim, cap)));
         let args = PutArgs {
             session: &self.session,
             admitted: a,
@@ -789,9 +834,10 @@ impl SessionExec {
                         generation,
                     };
                     match reconcile_commit(meta, &a.ctx, commit_id, &target).await {
+                        // the removed version's root was read in the lost transaction: no CP-017 handoff (residual)
                         Ok(Resolution::Committed { .. }) => {
                             tracing::info!("exec: DELETE reconciled committed");
-                            Ok(generation)
+                            Ok((generation, None))
                         }
                         // the store failed it before it applied; definite and retryable, never a 500
                         Ok(Resolution::Withdrawn) => {
@@ -804,12 +850,26 @@ impl SessionExec {
                         Err(e) => Err(e),
                     }
                 }
-                done => done.map(|o| o.generation),
+                done => done.map(|o| (o.generation, o.manifest_root)),
             }
         });
         match done {
-            Ok(deleted) => {
+            Ok((deleted, root)) => {
                 tracing::info!("exec: DELETE committed (pilot)");
+                // WP-D0-13 task 6: after the commit, the removed version goes to CP-017 with the root its transaction read
+                if let Some(root) = root {
+                    let cap = *a.capability.header().capability_id.as_bytes();
+                    self.host.reclaim.superseded(
+                        &a.ctx,
+                        cap,
+                        Superseded {
+                            bucket,
+                            key: key.clone(),
+                            generation: deleted,
+                            root: Some(root),
+                        },
+                    );
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {

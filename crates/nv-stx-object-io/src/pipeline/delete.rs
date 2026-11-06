@@ -20,8 +20,8 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_metadata::records::publication::{
-    MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder, PublicationMarker,
-    VersionReleaseRow,
+    ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
+    PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId};
@@ -47,12 +47,15 @@ pub struct DeleteRequest<'a> {
 }
 
 /// A committed DELETE.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeleteOutcome {
     /// The generation removed.
     pub generation: InternalGenerationId,
     /// The commit timestamp.
     pub commit_ts: u64,
+    /// The removed version's manifest root, read in the DELETE's own transaction, for CP-017's reclamation of its
+    /// records after the commit (WP-D0-13 task 6). The ManifestPage and RecordDirectory rows stay until then.
+    pub manifest_root: Option<ManifestRootRef>,
 }
 
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
@@ -66,7 +69,7 @@ async fn attempt<T: GuardedTxn>(
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
     stage: &mut &'static str,
-) -> Result<(), NvStxError> {
+) -> Result<Option<ManifestRootRef>, NvStxError> {
     *stage = "bucket_read";
     // R2: only an unversioned bucket, where a key DELETE removes the null version; never a marker. Unspecified is not
     // unversioned. A key DELETE's token is the same as a version DELETE's for this generation, and the lb cannot see
@@ -136,7 +139,7 @@ async fn attempt<T: GuardedTxn>(
         generation: req.generation,
     })?;
     // the head was read for update, so a concurrent PUT conflicts this commit and the loop re-evaluates both checks
-    Ok(())
+    Ok(version.record.manifest_root)
 }
 
 /// Removes the current version of `req.key` under ruling R2 (module doc).
@@ -183,11 +186,12 @@ pub async fn delete_current<Md: MetadataAuthority>(
         let mut txn = begin(md, &scope, req).await?;
         let mut stage = "begin";
         match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
-            Ok(()) => match txn.commit(Some(marker.clone())).await {
+            Ok(manifest_root) => match txn.commit(Some(marker.clone())).await {
                 Ok(CommitOutcome::Committed { commit_ts }) => {
                     return Ok(DeleteOutcome {
                         generation: req.generation,
                         commit_ts,
+                        manifest_root,
                     });
                 }
                 Err(e) if e.code() == md::MD_CONFLICT => stage = "commit",

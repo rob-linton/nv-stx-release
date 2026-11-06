@@ -743,6 +743,133 @@ fn ct_pf_53_a_kept_stream_keeps_its_segment_and_reads_back() {
     assert_eq!(segments(&pool), 2);
 }
 
+/// The allocated 512-byte blocks of every `.seg` file of `OWNER`'s allocation (`st_blocks`), from the filesystem.
+fn pool_blocks(pool: &Pool) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let s = pool.file(&format!("{}/s", allocation_dir(&OWNER.allocation_id)));
+    let Ok(dirs) = std::fs::read_dir(&s) else {
+        return 0;
+    };
+    dirs.flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "seg"))
+        .map(|p| std::fs::metadata(p).unwrap().blocks())
+        .sum()
+}
+
+fn rid(id: u64) -> RecordId {
+    RecordId::from_bytes(test_id(0xA7, id)).unwrap()
+}
+
+/// WP-D0-13 task 6 (basic CP-017, whole-dead-segment reclaim; SEAM-04 §3.18, INV-PF-21). Two small records share one
+/// segment on the shared lane.
+/// - The scan lists the segment at its generation with both records, read whole.
+/// - DENY, nothing unlinked: a WRITE-only scope; another generation; a dead set that leaves out a record the segment
+///   still holds (a live record keeps its segment, and still reads back).
+/// - PRESERVE: the dead set naming every record unlinks the segment, and the pool's files, bytes and allocated blocks
+///   return to zero (the filesystem is the oracle); the next write opens a fresh segment and succeeds.
+#[test]
+fn a_segment_whose_every_record_is_dead_is_reclaimed_and_its_bytes_return() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let rc = scope(&OWNER, StoreOps::RECLAIM);
+    let tlvs = [profile_context()];
+    let (a, b) = (pattern(41, 70_000), pattern(42, 9_000));
+    let w = [
+        record(1, OWNER.security_domain_id, &a, &tlvs),
+        record(2, OWNER.security_domain_id, &b, &tlvs),
+    ];
+    let receipts = block_on(st.write_records(&sc, batch(&w))).unwrap();
+    assert_eq!(segments(&pool), 1);
+    assert!(pool_blocks(&pool) > 0);
+    let seg = SegmentRef::of(&receipts[0]);
+
+    let scanned = block_on(st.scan_segments(&scope(&OWNER, StoreOps::READ))).unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].segment, seg);
+    assert!(scanned[0].clean);
+    let ids: Vec<RecordId> = scanned[0].records.iter().map(|r| r.record_id).collect();
+    assert_eq!(ids, vec![rid(1), rid(2)]);
+    assert!(
+        scanned[0]
+            .records
+            .iter()
+            .all(|r| r.staging_lease == stream())
+    );
+
+    let refused = |scope: &StoreScope, s: SegmentRef, dead: &[RecordId]| {
+        let e = block_on(st.reclaim_dead_segment(scope, s, dead)).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&pool), 1, "nothing unlinked");
+    };
+    refused(&sc, seg, &[rid(1), rid(2)]);
+    refused(
+        &rc,
+        SegmentRef {
+            segment_generation: seg.segment_generation + 1,
+            ..seg
+        },
+        &[rid(1), rid(2)],
+    );
+    // a live record keeps its segment (the segment holds record 2, which the caller did not find dead)
+    refused(&rc, seg, &[rid(1)]);
+    assert_eq!(read_all(&st, &sc, &receipts[1]), b);
+
+    block_on(st.reclaim_dead_segment(&rc, seg, &[rid(2), rid(1)])).unwrap();
+    assert_eq!(segments(&pool), 0);
+    assert_eq!(pool_bytes(&pool), 0);
+    assert_eq!(pool_blocks(&pool), 0);
+    let again = [record(3, OWNER.security_domain_id, &b, &tlvs)];
+    let r3 = block_on(st.write_records(&sc, batch(&again))).unwrap();
+    assert_ne!(r3[0].locator.segment_id, seg.segment_id);
+    assert_eq!(read_all(&st, &sc, &r3[0]), b);
+}
+
+/// WP-D0-13 task 6, the lane race: a record appended to the segment after the caller's scan (the lane was still
+/// writing it) is seen by the store's re-read, after it ended the lane, so the segment is kept and that record still
+/// reads back; the ended lane takes no further record, and the next write goes to a fresh segment and succeeds.
+#[test]
+fn a_record_written_after_the_scan_keeps_the_segment() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let rc = scope(&OWNER, StoreOps::RECLAIM);
+    let tlvs = [profile_context()];
+    let a = pattern(51, 20_000);
+    let r1 = block_on(st.write_records(
+        &sc,
+        batch(&[record(1, OWNER.security_domain_id, &a, &tlvs)]),
+    ))
+    .unwrap();
+    let seg = SegmentRef::of(&r1[0]);
+    let scanned = block_on(st.scan_segments(&sc)).unwrap();
+    assert_eq!(scanned[0].records.len(), 1);
+    // the lane still writes this segment: a second record lands in it after the scan
+    let r2 = block_on(st.write_records(
+        &sc,
+        batch(&[record(2, OWNER.security_domain_id, &a, &tlvs)]),
+    ))
+    .unwrap();
+    assert_eq!(SegmentRef::of(&r2[0]), seg);
+
+    let e = block_on(st.reclaim_dead_segment(&rc, seg, &[rid(1)])).unwrap_err();
+    assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+    assert_eq!(segments(&pool), 1);
+    assert_eq!(read_all(&st, &sc, &r1[0]), a);
+    assert_eq!(read_all(&st, &sc, &r2[0]), a);
+    // the lane was ended by the attempt: the next record opens a fresh segment, and the old one holds two records
+    let r3 = block_on(st.write_records(
+        &sc,
+        batch(&[record(3, OWNER.security_domain_id, &a, &tlvs)]),
+    ))
+    .unwrap();
+    assert_ne!(SegmentRef::of(&r3[0]).segment_id, seg.segment_id);
+    let after = block_on(st.scan_segments(&sc)).unwrap();
+    let old = after.iter().find(|s| s.segment == seg).unwrap();
+    assert_eq!(old.records.len(), 2);
+}
+
 /// E2b task 5: a failing segment-ID source refuses the write with its own code before any file is created and burns
 /// no segment generation; the next write takes `first_segment_generation`.
 #[test]

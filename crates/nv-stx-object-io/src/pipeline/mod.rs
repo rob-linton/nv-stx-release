@@ -37,6 +37,7 @@ pub mod multipart;
 pub mod publication;
 pub mod put;
 pub mod read;
+pub mod reclaim;
 pub mod reconcile;
 pub mod stage;
 pub mod write;

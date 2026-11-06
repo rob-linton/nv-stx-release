@@ -76,6 +76,9 @@ pub(crate) mod serve;
 // D9 pilot (INTEGRATE FIRST): the PUT executor is product code from the slice that serves a PUT (`route_put`); the
 // Q5 guard admits exactly these two files (D9-3 plan §21.8 item 3)
 pub(crate) mod put;
+// WP-D0-13 task 6 (basic CP-017): the bed's reclaimer, fed by the PUT and DELETE arms after their commits
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod reclaim;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod route_put;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
