@@ -1,7 +1,7 @@
 //! PILOT (D9-4, fleet goal 1: one S3 PUT and one GET end to end; the XO's INTEGRATE FIRST order of 6 November 2026):
 //! the exec server the bed acceptor drives. Crude on purpose, and every shortcut is named here:
-//! - one exec request at a time per session, served inline on the session thread (the acceptor answers any other
-//!   REQUEST on the session `DECLINED_OVERLOAD` while a `Dispatch` stream is open);
+//! - one exec request at a time per session, served inline on the session thread (while a `Dispatch` stream is open
+//!   the acceptor answers a C2 META REQUEST through its host at once, D9-4b, and any other REQUEST `DECLINED_OVERLOAD`);
 //! - payload bytes travel inline in `WindowPosted.window` as EVENT frames on the `Dispatch` stream (at most
 //!   [`WINDOW_BYTES`] each), not on the SEAM-09 payload channel;
 //! - step 6 runs over [`PilotView`]: the carried guard set's digest, no writer fence, no W1 point read;

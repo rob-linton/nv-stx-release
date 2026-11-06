@@ -1629,18 +1629,20 @@ fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope
 }
 
 /// D9-4 PILOT: one EXEC request. `validate_envelope` first (a refusal keeps its `ExecError` status, as on the META
-/// arm); `ReserveCredits` answers at once; a `Dispatch` runs to its end over [`ConnStream`], one at a time.
+/// arm); `ReserveCredits` answers at once; a `Dispatch` runs to its end over [`ConnStream`], one at a time. C2 META
+/// requests that arrive meanwhile are answered by `meta` inline (D9-4b).
 #[cfg(feature = "bed-config-source")]
 fn answer_exec(
     conn: &mut Conn,
     stream_id: u64,
     env: &proto::Envelope,
     exec: &mut dyn ExecConn,
-    negotiated: FeatureSet,
+    meta: Option<&dyn MetaServe>,
+    keys: &ReadyKeys,
     stop: &AtomicBool,
 ) -> bool {
     use nv_stx_rpc::exec::{ExecRequest, validate_envelope};
-    let resp = match validate_envelope(env, negotiated) {
+    let resp = match validate_envelope(env, keys.negotiated) {
         Err(e) => {
             let status = e.status();
             tracing::info!(status = status.name(), "exec: envelope refused");
@@ -1657,6 +1659,8 @@ fn answer_exec(
                 conn: &mut *conn,
                 id: stream_id,
                 stop,
+                meta,
+                keys,
                 pending: std::collections::VecDeque::new(),
             };
             exec.dispatch(env, d, kind, &mut io)
@@ -1678,13 +1682,18 @@ fn answer_exec(
 }
 
 /// D9-4 PILOT: one `Dispatch` stream's EVENT frames over the session: each one received returns one event credit to
-/// the lb; each one sent spends one of ours, waiting (and reading frames) until the lb grants more. A REQUEST that
-/// opens another stream meanwhile is answered `DECLINED_OVERLOAD` (one exec request at a time per session).
+/// the lb; each one sent spends one of ours, waiting (and reading frames) until the lb grants more. A C2 META REQUEST
+/// that opens another stream meanwhile is answered inline by the META host, exactly as the Ready loop answers it
+/// (D9-4b: the lb's authentication and authorization of its next request never wait for this one); any other REQUEST
+/// is answered `DECLINED_OVERLOAD` (one exec request at a time per session).
 #[cfg(feature = "bed-config-source")]
 struct ConnStream<'a> {
     conn: &'a mut Conn,
     id: u64,
     stop: &'a AtomicBool,
+    /// The session's META host and keys, for a C2 REQUEST that arrives while this stream is open.
+    meta: Option<&'a dyn MetaServe>,
+    keys: &'a ReadyKeys,
     /// Events of this stream read while waiting for credit, delivered first.
     pending: std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>,
 }
@@ -1718,13 +1727,29 @@ impl ConnStream<'_> {
             }
             return ev.map(Some).map_err(|_| StreamClosed);
         }
-        self.conn.wipe(n);
         if other == self.id && ft == FrameType::Cancel {
+            self.conn.wipe(n);
             return Err(StreamClosed);
         }
-        if ft == FrameType::Request
+        let opened = ft == FrameType::Request
             && other != self.id
-            && self.conn.session.open_streams().contains(&other)
+            && self.conn.session.open_streams().contains(&other);
+        // as in the Ready loop: a META REQUEST's envelope is decoded before the wipe
+        let env =
+            (opened && self.meta.is_some()).then(|| proto::Envelope::decode(self.conn.body(n)));
+        self.conn.wipe(n);
+        if !opened {
+            return Ok(None);
+        }
+        if let (Some(env), Some(host)) = (env, self.meta)
+            && env.as_ref().map_or(true, |e| e.service == service::META)
+        {
+            return if answer_meta(self.conn, other, env, host, self.keys) {
+                Ok(None)
+            } else {
+                Err(StreamClosed)
+            };
+        }
         {
             let busy = proto::ResponseEnvelope {
                 status: RpcStatus::DeclinedOverload.to_wire(),
@@ -1839,7 +1864,9 @@ fn serve(
                     #[cfg(feature = "bed-config-source")]
                     (Some(Ok(env)), _) if env.service == service::EXEC && exec.is_some() => {
                         match exec.as_deref_mut() {
-                            Some(e) => answer_exec(conn, id, &env, e, keys.negotiated, stop),
+                            Some(e) => {
+                                answer_exec(conn, id, &env, e, ctx.meta.as_deref(), keys, stop)
+                            }
                             None => answer_unsupported(conn, id),
                         }
                     }

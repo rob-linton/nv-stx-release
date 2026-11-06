@@ -487,6 +487,15 @@ impl Drop for Session {
 }
 
 fn session(tag: &str, assigned: [u8; 16]) -> Option<Session> {
+    session_with(tag, assigned, None)
+}
+
+/// [`session`], with `exec` as the process's exec server when given.
+fn session_with(
+    tag: &str,
+    assigned: [u8; 16],
+    exec: Option<Arc<dyn crate::acceptor::ExecServe>>,
+) -> Option<Session> {
     let dir = std::path::PathBuf::from(format!("/tmp/nvs-mh-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -513,7 +522,10 @@ fn session(tag: &str, assigned: [u8; 16]) -> Option<Session> {
     let fx = fixture(assigned);
     let meta: Arc<dyn MetaServe> = Arc::new(host(fx, store(fx), &rt));
     let rpc = dir.join("rpc.sock");
-    let ctx = crate::acceptor::ProcessCtx::new(ident, &rpc, topology, Some(meta)).unwrap();
+    let mut ctx = crate::acceptor::ProcessCtx::new(ident, &rpc, topology, Some(meta)).unwrap();
+    if let Some(e) = exec {
+        ctx = ctx.with_exec(e);
+    }
     let listener =
         nv_stx_transport::local_ipc::seqpacket::SeqpacketListener::bind(&rpc, 0o660).unwrap();
     let acceptor = crate::acceptor::Acceptor::spawn(Arc::new(listener), Arc::new(ctx)).unwrap();
@@ -574,6 +586,118 @@ fn a_meta_hosting_session_offers_bit_15_and_serves_the_decisions_lb_node() {
     let f = i.conn.frame(Duration::from_secs(10));
     let r = proto::ResponseEnvelope::decode(f.body.as_slice()).unwrap();
     assert_eq!(r.status, RpcStatus::MethodUnsupported.to_wire());
+}
+
+/// An exec server whose every `Dispatch` stays open until the lb sends one EVENT on its stream (a PUT waiting for its
+/// next window); `entered` records that a Dispatch reached it.
+struct HoldOpen(Arc<std::sync::atomic::AtomicBool>);
+
+struct HeldConn(Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::acceptor::ExecServe for HoldOpen {
+    fn open(
+        self: Arc<Self>,
+        _lb: crate::acceptor::LbExecPeer,
+        _cap_key: nv_stx_auth::capability::SessionCapKey,
+        _permit_key: nv_stx_rpc::permit::PermitKey,
+        _instance: ([u8; 16], u64),
+    ) -> Option<Box<dyn crate::acceptor::ExecConn>> {
+        Some(Box::new(HeldConn(Arc::clone(&self.0))))
+    }
+}
+
+impl crate::acceptor::ExecConn for HeldConn {
+    fn reserve(
+        &mut self,
+        _env: &proto::Envelope,
+        _r: &nv_stx_rpc::proto::exec::ReserveCredits,
+    ) -> proto::ResponseEnvelope {
+        proto::ResponseEnvelope {
+            status: RpcStatus::MethodUnsupported.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        _env: &proto::Envelope,
+        _d: &nv_stx_rpc::proto::exec::Dispatch,
+        _kind: nv_stx_rpc::exec::TargetKind,
+        io: &mut dyn crate::exec::route_put::StreamIo,
+    ) -> proto::ResponseEnvelope {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        let status = if io.recv_event().is_ok() {
+            RpcStatus::Ok
+        } else {
+            RpcStatus::Failed
+        };
+        proto::ResponseEnvelope {
+            status: status.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        }
+    }
+}
+
+/// D9-4b (XO, T1-37 concurrency; warp put at c2 on b1 got authn 503 and authz 500 `ERR_RESERVE_EXHAUSTED`): a C2 META
+/// REQUEST that arrives while a Dispatch stream is open is answered by the META host at once (PRESERVE), while a
+/// second EXEC REQUEST meanwhile is still `DECLINED_OVERLOAD` (DENY: one exec request at a time per session).
+#[test]
+fn a_c2_request_during_an_open_dispatch_stream_is_served() {
+    let lb_node = [0x4E; 16];
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let Some(s) = session_with(
+        "c2-during-exec",
+        lb_node,
+        Some(Arc::new(HoldOpen(Arc::clone(&entered)))),
+    ) else {
+        return;
+    };
+    let mut lb = Lb::with_leaf(&s.bed, s.bed.leaf("lb", BedUsage::Client), ROLE_LB);
+    let (decision, payload) = s
+        .bed
+        .decision(&lb.leaf.cert_der, ROLE_LB, |d| d.common.node_id = lb_node);
+    lb = Lb::from_parts(lb.leaf, decision, payload);
+    lb.storage_offers_bit15 = true;
+    let i = Initiator::ready(&s.rpc, &lb, &s.bed);
+    let dispatch = crate::exec::tests::get(0x02, "token-get-a", 7);
+    // stream 1: a Dispatch the exec server holds open
+    i.request_with(1, &dispatch);
+    // PRESERVE: method 4 on stream 3 is answered while stream 1 is open, by the host, for the decision's node
+    i.request_with(3, &envelope(4, lookup(7)));
+    let f = i.conn.frame(Duration::from_secs(10));
+    assert_eq!(f.header.stream_id(), 3, "the first answer is the C2 one");
+    let mut r = proto::ResponseEnvelope::decode(f.body.as_slice()).unwrap();
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    let bytes = meta::take_response_body(&mut r, 4).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope().namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    assert!(
+        entered.load(std::sync::atomic::Ordering::SeqCst),
+        "the Dispatch was open"
+    );
+    // DENY: a second EXEC request while stream 1 is open is still refused
+    i.request_with(5, &dispatch);
+    let f = i.conn.frame(Duration::from_secs(10));
+    assert_eq!(f.header.stream_id(), 5);
+    let r = proto::ResponseEnvelope::decode(f.body.as_slice()).unwrap();
+    assert_eq!(r.status, RpcStatus::DeclinedOverload.to_wire());
+    // PRESERVE: and a third C2 request on the same open stream is served too (method 8)
+    i.request_with(
+        7,
+        &envelope(8, policy_state(vec![PolicyGuardKey::TenantMirror])),
+    );
+    let f = i.conn.frame(Duration::from_secs(10));
+    assert_eq!(f.header.stream_id(), 7);
+    let r = proto::ResponseEnvelope::decode(f.body.as_slice()).unwrap();
+    assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{:?}", r.error);
+    // stream 1 stays open until the session ends with the test
 }
 
 /// Q8 (plan "The spawned binary", bed half, in process: a spawned bed-config-source binary cannot build its host

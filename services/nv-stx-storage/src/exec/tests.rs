@@ -481,7 +481,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
 }
 
 /// A GET in namespace `n` with its own claim and token `token`, spending `grant`.
-fn get(n: u8, token: &str, grant: u64) -> proto::Envelope {
+pub(crate) fn get(n: u8, token: &str, grant: u64) -> proto::Envelope {
     get_with(n, &lb_claim(n), v(token), grant)
 }
 
