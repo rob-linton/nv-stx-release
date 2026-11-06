@@ -2213,6 +2213,76 @@ fn a_grant_aging_past_5_s_between_the_fetch_and_verify_still_verifies() {
     assert_eq!(ev.principal, PrincipalId::from_bytes(OWNER).unwrap());
 }
 
+/// The c32 500 on the bed (`the S3 front end's grant cache was asked for a synchronous lookup`): a PUT's body validator
+/// asked the grant cache for the key after authentication. An entry served to authn near its 5 s age (or one fetched
+/// before a slow authorization read under load) is stale by then, and the cache's synchronous path is `ERR_INTERNAL`.
+/// The lb now fetches the grant again on the asynchronous front (`authn::body_grant`, SEAM-07 §3.9 "Body") and hands
+/// the validator that grant, pinned.
+#[test]
+fn the_body_validator_gets_a_grant_fetched_again_never_the_stale_cache() {
+    // PRESERVE: the re-fetch answers the same credential, and the body validates under it
+    let (old, new) = body_case(vec![Ok(SECRET), Ok(SECRET)]);
+    assert_eq!(
+        old,
+        Err(err::ERR_INTERNAL),
+        "DENY (the defect): the cache, as the relay passed it, misses and its synchronous path is a 500"
+    );
+    assert_eq!(new, Ok(()), "PRESERVE: the re-fetched grant validates");
+    // DENY: a credential revoked since verify is refused at the body (the re-fetch's code passes through)
+    let (_, revoked) = body_case(vec![Ok(SECRET), Err(auz::AUZ_CREDENTIAL_REVOKED)]);
+    assert_eq!(revoked, Err(auz::AUZ_CREDENTIAL_REVOKED));
+}
+
+/// A PUT authenticated with its grant fetched at 0 ns, then, 5 s + 1 ns later (the cache calls the entry stale): the
+/// body validator handed the cache (the old wiring), and the one handed `authn::body_grant`'s re-fetch (the C2 front
+/// answering `answers` in turn: the first for `verify`, the second for the re-fetch).
+fn body_case(
+    answers: Vec<Result<&'static str, nv_stx_errors::ErrorCode>>,
+) -> (
+    Result<(), nv_stx_errors::ErrorCode>,
+    Result<(), nv_stx_errors::ErrorCode>,
+) {
+    let fetch = Scripted(std::sync::Mutex::new(answers));
+    let head = signed("PUT", "/own/k", &[("content-length", "5")]);
+    let dir = directory(NAME);
+    let ep = dir.lookup(NAME).unwrap().clone();
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let ctx = ConnectionContext {
+        sni_host: NAME.as_bytes(),
+        endpoint_alias: ep.alias.as_bytes(),
+        endpoint: ep.binding,
+        signing_region: &ep.region,
+        state: ep.state,
+        transport: TransportFacts { resumed: false },
+        source: SourceAddr::V4([127, 0, 0, 1], 1),
+        request_id: mint(),
+    };
+    let p: ParsedRequest<'_> = adapter.parse_head(&ctx, &head).expect("parsed");
+    // the grant is fetched at 0 ns; every later reading is 5 s + 1 ns, when the cache calls the entry stale
+    let keys = LbSigningKeyProvider::new(authn::CacheOnly, Stepping(AtomicU64::new(0)));
+    let v = crate::session::tests::rt()
+        .block_on(authn::authenticate(
+            &adapter,
+            &keys,
+            &fetch,
+            &p,
+            &ctx,
+            &host_now(),
+            Duration::from_secs(1),
+        ))
+        .expect("verified");
+    let code = |r: Result<Box<dyn nv_stx_s3::adapter::BodyValidator>, S3Error>| {
+        r.map(|_| ()).map_err(|e| e.error().code())
+    };
+    let old = code(adapter.body_validator(&p, &v.evidence, &keys));
+    let new = crate::session::tests::rt()
+        .block_on(authn::body_grant(&keys, &fetch, &p, &ctx, &host_now()))
+        .map_err(|e| e.error().code())
+        .and_then(|k| code(adapter.body_validator(&p, &v.evidence, &k)));
+    assert!(fetch.0.lock().unwrap().is_empty(), "exactly two C2 reads");
+    (old, new)
+}
+
 #[test]
 fn a_mismatch_refetches_once_and_verifies_with_the_refetched_grant_or_its_refusal() {
     // PRESERVE: the cached grant is an old secret's; the refetch returns the rotated one, which verifies

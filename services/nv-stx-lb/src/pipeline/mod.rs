@@ -555,6 +555,17 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                     return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
                 };
+                // SEAM-07 INV-S3-02: (§3.9 "Body") a PUT's grant is fetched again after the decision for the body
+                // validator, on the asynchronous front and pinned, never through the grant cache's synchronous path (a
+                // 500 once the entry has aged past 5 s since verify)
+                let body_key = if p.op() == S3OperationId::PutObject {
+                    match authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await {
+                        Ok(k) => Some(k),
+                        Err(e) => return fail(e, Stage::Relay),
+                    }
+                } else {
+                    None
+                };
                 // D9-4c: one session for the whole relay; its capability is minted under that session's key
                 let exec = pool.pick();
                 let r = relay::Relay {
@@ -563,6 +574,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     decided: &decided,
                     authority: &authority,
                     header: &header,
+                    key: body_key
+                        .as_ref()
+                        .map(|k| k as &dyn nv_stx_s3::sigv4::SigningKeyProvider),
                 };
                 match self.relay(&exec, r, body).await {
                     Ok(response) => Answer {

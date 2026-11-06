@@ -29,6 +29,7 @@ use nv_stx_s3::adapter::{
     Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
 };
 use nv_stx_s3::op::{PayloadMode, S3OperationId, VerifiedRequestEvidence};
+use nv_stx_s3::sigv4::SigningKeyProvider;
 use nv_stx_types::context::{AccessClass, ObjectTarget};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{InternalGenerationKind, ScopedCapabilityKind};
@@ -72,6 +73,9 @@ pub(crate) struct Relay<'r, 'p> {
     pub(crate) authority: &'r AuthenticatedNamespaceAuthority,
     /// The request's META header (its id, deadline, trace).
     pub(crate) header: &'r MetaHeader,
+    /// A PUT's grant, fetched again after the decision and pinned to the request's key (`authn::body_grant`): the body
+    /// validator's key. `None` for an operation with no body.
+    pub(crate) key: Option<&'r dyn SigningKeyProvider>,
 }
 
 fn code(c: ErrorCode) -> S3Error {
@@ -411,7 +415,13 @@ impl<C: MonotonicClock> Pipeline<C> {
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         let token = issue_with(Some(generation), None, range, CapKind::ObjectStage)?;
         parts.capability = Zeroizing::new(token.into_token());
-        let mut validator = self.adapter.body_validator(r.p, r.ev, &self.keys)?;
+        // SEAM-07 INV-S3-02: (§3.9 "Body") the validator compares the grant fetched again after the decision (pinned)
+        // with the evidence; never the grant cache, whose synchronous path is a 500 once the entry aged past 5 s
+        let Some(key) = r.key else {
+            tracing::error!("a PUT reached the relay without its re-fetched grant");
+            return Err(code(err::ERR_INTERNAL));
+        };
+        let mut validator = self.adapter.body_validator(r.p, r.ev, key)?;
         let Framing::Length(mut left) = r.p.framing() else {
             // pilot: a Content-Length body only
             return Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH));
