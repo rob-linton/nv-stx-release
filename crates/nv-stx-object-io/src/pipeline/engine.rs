@@ -7,7 +7,7 @@
 //! context's bucket, so a request field can never move an operation into another bucket or namespace.
 
 use nv_stx_encoded_store::store::{StoreOps, StoreScope};
-use nv_stx_errors::{ErrorCode, NvStxError, err};
+use nv_stx_errors::{ErrorCode, NvStxError, err, s3};
 use nv_stx_types::ByteRange;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, InternalGenerationId};
@@ -16,17 +16,25 @@ use nv_stx_types::name::ObjectKey;
 /// SEAM-05 OD-IO-03 (a): the skeleton's inline manifest holds at most 16 extents.
 pub const MAX_INLINE_RECORDS: u32 = 16;
 
+/// The largest single PUT: 5 GiB, S3's limit (MVP §8 L578).
+pub const MAX_PUT_SIZE: u64 = 5 << 30;
+
+/// The most records of one chunked PUT: 509 chunk entries in its ASSEMBLY root (SEAM-04 `MAX_PAGE_ENTRIES`), each a
+/// chunk sub-manifest of [`MAX_INLINE_RECORDS`] records.
+pub const MAX_CHUNKED_RECORDS: u64 = 509 * MAX_INLINE_RECORDS as u64;
+
 /// The engine's size limits for the skeleton's single-page manifests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineLimits {
     /// The logical length of every record but the last; never zero.
     pub record_size: u64,
-    /// The most records one object may have (≤ [`MAX_INLINE_RECORDS`]).
+    /// The most records of one inline manifest page (≤ [`MAX_INLINE_RECORDS`]). Below the full width it is also the
+    /// most records one object may have; at the full width a larger PUT is chunked, up to [`MAX_PUT_SIZE`].
     pub max_inline_records: u32,
 }
 
 impl EngineLimits {
-    /// The skeleton's default: 4 MiB records, 16 per object (64 MiB objects).
+    /// The skeleton's default: 4 MiB records, 16 per page (one-page objects up to 64 MiB; chunked above).
     pub const DEFAULT: Self = Self {
         record_size: 4 << 20,
         max_inline_records: MAX_INLINE_RECORDS,
@@ -149,9 +157,16 @@ fn plan_put(
         .record_size
         .checked_mul(u64::from(limits.max_inline_records))
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-    if req.len > max {
-        // SEAM-05 OD-IO-03: one inline manifest page; larger objects wait for staged manifests, never truncated
+    // PILOT (the XO's GO of 6 November 2026): above one inline page, a PUT of the full page width is published as chunk
+    // sub-manifests of MAX_INLINE_RECORDS records under one ASSEMBLY root (`publication::publish`); a narrower
+    // configuration keeps the one-page bound
+    if req.len > max && limits.max_inline_records != MAX_INLINE_RECORDS {
+        // SEAM-05 OD-IO-03: one inline manifest page; never truncated
         return Err(refuse(err::ERR_UNSUPPORTED));
+    }
+    if req.len > MAX_PUT_SIZE {
+        // S3's single-PUT limit (MVP §8 L578); a larger object is a multipart upload
+        return Err(refuse(s3::S3_ENTITY_TOO_LARGE));
     }
     let full = req.len / limits.record_size;
     let rem = req.len % limits.record_size;
@@ -160,6 +175,10 @@ fn plan_put(
     } else {
         (full + 1, rem)
     };
+    // one ASSEMBLY root page holds at most 509 chunk entries (SEAM-04 OD-PF-07); a record size that small is refused
+    if count > MAX_CHUNKED_RECORDS {
+        return Err(refuse(err::ERR_UNSUPPORTED));
+    }
     let count = u32::try_from(count).map_err(|_| refuse(err::ERR_INTERNAL))?;
     Ok(PutPlan {
         count,
