@@ -66,7 +66,12 @@ impl Failpoints {
 
     fn parse(spec: &str) -> Self {
         let mut arms = Vec::new();
-        for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        // the `audit.t1.*` seal failpoints are the audit sealer's (`audit_sealer::SealFailpoint`)
+        for item in spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("audit.t1."))
+        {
             match item
                 .split_once('=')
                 .and_then(|(n, prefix)| Some((W6::parse(n)?, prefix)))

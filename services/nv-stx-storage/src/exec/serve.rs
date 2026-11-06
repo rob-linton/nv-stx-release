@@ -56,6 +56,7 @@ use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
 use tokio::runtime::Handle;
 
+use super::audit_sealer::{AuditSealer, SEAL_TICK, SealFailpoint, SealSigner};
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
@@ -216,6 +217,8 @@ pub(crate) struct ExecHost {
     reclaim: Arc<Reclaimer>,
     /// D9 S1.13 bed evidence: the W6 failpoints `NVSTX_BED_FAILPOINTS` armed (none when unset).
     failpoints: Failpoints,
+    /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer the PUT arm queues committed partitions on.
+    sealer: Arc<AuditSealer>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
     spans: super::spans::ExecSpans,
 }
@@ -228,6 +231,7 @@ impl ExecHost {
         service: LocalService,
         device_context_digest: [u8; 16],
         rt: Handle,
+        seal_key: Option<SealSigner>,
     ) -> Self {
         // PILOT: the bed's one pool row for this node (`<mount>/nv-stx` is CP-014's pool root)
         let row = source
@@ -242,6 +246,12 @@ impl ExecHost {
             data_kms = KeyProviderHandle::Absent.status().as_str(),
             "exec: no key consumer configured"
         );
+        let sealer = Arc::new(AuditSealer::new(
+            *service.issuer.node.as_bytes(),
+            seal_key,
+            SealFailpoint::from_env(),
+        ));
+        spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
             meta,
@@ -261,6 +271,7 @@ impl ExecHost {
             put_meters: PutMeters::default(),
             reclaim: Arc::new(Reclaimer::from_env()),
             failpoints: Failpoints::from_env(),
+            sealer,
             spans: super::spans::ExecSpans::default(),
         }
     }
@@ -315,6 +326,21 @@ impl DataSink for ExecHost {
 
     fn attach_spans(&self, mount: &Path) {
         self.spans.attach(mount);
+    }
+}
+
+/// WP-D0-11 (e) slice 2c-2: the sealer's thread, one pass every [`SEAL_TICK`] for the life of the process (bed only).
+fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-audit-seal".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(SEAL_TICK);
+                rt.block_on(sealer.run_once(meta.authority()));
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!("exec: the audit sealer thread did not start; no T1 batch is sealed");
     }
 }
 
@@ -669,6 +695,7 @@ impl SessionExec {
             self.host.meta.authority(),
             Some((&*self.host.reclaim, cap)),
             Some(&self.host.failpoints),
+            Some(&*self.host.sealer),
         );
         let args = PutArgs {
             session: &self.session,

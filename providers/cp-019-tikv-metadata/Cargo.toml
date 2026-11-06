@@ -77,6 +77,8 @@ serde_json = { workspace = true }
 # D36 WP-D0-14 S2-min-a: `MetadataScope::for_test` for the isolation unit tests and the `tikv-pd-fit authority`
 # scenarios. SEAM-01 INV-WS-40: sealed by layers.toml [mint.dev-only] to this [dev-dependencies] edge only.
 nv-stx-metadata = { workspace = true, features = ["test-doubles"] }
+# the bed-audit-read example decodes and verifies SEAM-18 AuditBatch chains (test tooling; WP-D0-11 (e) slice 2c-2)
+nv-stx-telemetry = { workspace = true }
 # the `authority` scenarios drive the async TiKV client on a runtime of their own (tikv-client enables rt-multi-thread)
 tokio      = { workspace = true, features = ["rt-multi-thread", "time"] }
 
@@ -107,6 +109,13 @@ required-features = ["bed-config-source"]
 [[example]]
 name = "bed-meta-probe"
 path = "examples/bed-meta-probe/main.rs"
+required-features = ["bed-config-source"]
+
+# the bed's T1 audit read and verification (WP-D0-11 (e) slice 2c-2; tools/bed/bed-remote.py `audit`), test tooling
+# never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-audit-read"
+path = "examples/bed-audit-read/main.rs"
 required-features = ["bed-config-source"]
 
 [[test]]
