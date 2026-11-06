@@ -1,5 +1,6 @@
 //! SEAM-25 §3.7 request classes v1: [`REQUEST_CLASSES_V1`] equals `request-classes.v1.toml` and the seam document's
-//! §3.7 table (41 operations, the bucket-policy codes 8, 9 and 13 in `requests.other`), each parsed independently. The
+//! §3.7 table (40 operations, the bucket-policy codes 8, 9 and 13 in `requests.other`; the pilot code 55 is pending
+//! in the document, see `PILOT_PENDING_DOC`), each parsed independently. The
 //! "every S3 operation has exactly one class" half of CT-BIL-05 runs in nv-stx-lb, which sees SEAM-07's enum.
 #![allow(
     clippy::unwrap_used,
@@ -61,11 +62,10 @@ fn the_classes_equal_the_seam_table() {
             );
         }
     }
-    // §3.7 classifies all 41 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977), and
-    // CreateTenantPrincipal 55 (S1.14 task 3 pilot allocation)
+    // §3.7 classifies all 40 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977)
     assert_eq!(
         seam.len(),
-        41,
+        40,
         "SEAM-25 §3.7 lists {} operations",
         seam.len()
     );
@@ -76,7 +76,20 @@ fn the_classes_equal_the_seam_table() {
             "code {code}"
         );
     }
-    assert_eq!(seam, ours());
+    // (S1.14 task 3, pilot; XO ruling of 7 November 2026) CreateTenantPrincipal 55 is classified in code and in
+    // `request-classes.v1.toml` (`requests.other`), and its §3.7 cell rides lane nv-stx's daily docs PR (pilot rule 3:
+    // no seam-doc edit in a code PR). Every other code is compared exactly; 55 must be the only difference, and once
+    // the docs PR lists it this fails, so PILOT_PENDING_DOC is then emptied and the full equality holds again.
+    const PILOT_PENDING_DOC: &[(u16, &str)] = &[(55, "requests.other")];
+    let mut ours = ours();
+    for &(code, meter) in PILOT_PENDING_DOC {
+        assert!(
+            !seam.contains_key(&code),
+            "SEAM-25 §3.7 lists {code} now: drop it from PILOT_PENDING_DOC"
+        );
+        assert_eq!(ours.remove(&code).as_deref(), Some(meter), "code {code}");
+    }
+    assert_eq!(seam, ours);
 }
 
 #[test]

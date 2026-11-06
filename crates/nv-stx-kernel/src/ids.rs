@@ -226,6 +226,76 @@ pub enum Agent {}
 pub enum Kms {}
 /// The nv-stx-storage kernel: every [`KernelIssued`] kind. Only under the kernel feature `object`, so a lone lb, agent
 /// or kms build cannot name it (SEAM-01 INV-WS-09).
+///
+/// (S1.14 task 3, pilot allocation, XO ruling of 7 November 2026) Beyond [`KernelIssued`], exactly the two
+/// [`STORAGE_PILOT_ISSUED`] kinds, and nothing else. These examples sit on this `object`-only item, so they run only
+/// where `Storage` exists and a refusal cannot come from a missing marker.
+///
+/// DENY: a non-kernel kind outside the pilot pair is refused by the type, here the tenant's 0x0001:
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, TenantKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Storage, TenantKind>(&mut E);
+/// ```
+///
+/// the namespace's 0x0002:
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, NamespaceKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Storage, NamespaceKind>(&mut E);
+/// ```
+///
+/// and the agent's `NodeId` 0x0010 (the kind beside the pilot's 0x000F):
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, NodeKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Storage, NodeKind>(&mut E);
+/// ```
+///
+/// ALLOW, the twin that differs only in the kind: the pilot pair compiles and mints:
+///
+/// ```
+/// use nv_stx_kernel::ids::{self, Storage};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{CredentialKind, IdEntropy, PrincipalKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// assert!(ids::mint::<Storage, PrincipalKind>(&mut E).is_ok());
+/// assert!(ids::mint::<Storage, CredentialKind>(&mut E).is_ok());
+/// ```
+///
+/// No always-compiled marker gains the pilot pair: the lb is refused a `PrincipalId`:
+///
+/// ```compile_fail,E0277
+/// use nv_stx_kernel::ids::{self, Lb};
+/// use nv_stx_types::DomainError;
+/// use nv_stx_types::id::{IdEntropy, PrincipalKind};
+/// struct E;
+/// impl IdEntropy for E {
+///     fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> { *o = [7; 16]; Ok(()) }
+/// }
+/// let _ = ids::mint::<Lb, PrincipalKind>(&mut E);
+/// ```
 #[cfg(feature = "object")]
 pub enum Storage {}
 
@@ -581,6 +651,30 @@ mod tests {
                 assert!(!kinds.contains(c), "{pkg} admits pilot kind 0x{c:04X}");
             }
         }
+    }
+
+    /// ALLOW (S1.14 task 3, pilot; XO ruling of 7 November 2026): the storage marker mints the pilot pair, a
+    /// `PrincipalId` and a `CredentialId`, non-zero, with their `pr`/`cr` prefixes, and two draws differ; a zero
+    /// source still ends in `InvalidId`. The DENY half (any other non-kernel kind) is the `compile_fail` examples on
+    /// [`Storage`].
+    #[cfg(feature = "object")]
+    #[test]
+    fn the_storage_marker_mints_exactly_the_pilot_pair() {
+        use nv_stx_types::id::{CredentialKind, PrincipalKind};
+        let mut e = Counter(0);
+        let p = mint::<Storage, PrincipalKind>(&mut e).unwrap();
+        let p2 = mint::<Storage, PrincipalKind>(&mut e).unwrap();
+        assert_ne!(p.as_bytes(), &[0u8; 16]);
+        assert_ne!(p.as_bytes(), p2.as_bytes());
+        assert!(p.to_text().starts_with("pr_"), "{}", p.to_text());
+        let c = mint::<Storage, CredentialKind>(&mut e).unwrap();
+        assert_ne!(c.as_bytes(), &[0u8; 16]);
+        assert!(c.to_text().starts_with("cr_"), "{}", c.to_text());
+        assert_eq!(
+            mint::<Storage, PrincipalKind>(&mut Zeros).unwrap_err(),
+            DomainError::InvalidId
+        );
+        assert_eq!(STORAGE_PILOT_ISSUED, &[0x000F, 0x0018]);
     }
 
     /// DENY: the entropy's error comes back unchanged; a source of zeros ends in `InvalidId`, never an all-zero ID.
