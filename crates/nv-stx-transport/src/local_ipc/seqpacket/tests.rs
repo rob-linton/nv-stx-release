@@ -79,6 +79,42 @@ fn an_oversized_packet_is_refused_not_cut_and_a_close_is_reported() {
 }
 
 #[test]
+fn try_send_never_blocks_and_a_full_socket_sends_nothing() {
+    let d = scratch("try");
+    let path = d.join("rpc.sock");
+    let l = SeqpacketListener::bind(&path, 0o600).expect("bind");
+    let c = connect(&path).expect("connect");
+    let s = l.accept().expect("accept");
+    // PRESERVE: with room, the packet goes out whole and arrives as one packet.
+    assert!(c.try_send(&[1u8; 1000]).expect("try_send"));
+    let mut buf = vec![0u8; 65_536];
+    assert_eq!(s.recv(&mut buf).expect("recv"), 1000);
+    // Fill the socket with 60 KiB packets (the lb's window frames) while nobody reads: a full socket answers
+    // `false` at once instead of blocking this thread (the test would hang here otherwise).
+    let packet = vec![0xC3u8; 61_440];
+    let mut queued = 0usize;
+    while c.try_send(&packet).expect("try_send") {
+        queued += 1;
+        assert!(queued < 10_000, "the socket never filled");
+    }
+    assert!(queued > 0, "not even one packet fitted");
+    // DENY: the refused packet was not sent in part: exactly `queued` whole packets are waiting.
+    for _ in 0..queued {
+        assert_eq!(s.recv(&mut buf).expect("recv"), packet.len());
+    }
+    // PRESERVE: once the peer has read, the same call sends again.
+    assert!(c.try_send(b"after").expect("try_send"));
+    let n = s.recv(&mut buf).expect("recv");
+    assert_eq!(&buf[..n], b"after");
+    // DENY: an empty packet is refused as by `send`.
+    assert!(matches!(
+        c.try_send(&[]),
+        Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    std::fs::remove_dir_all(&d).expect("cleanup");
+}
+
+#[test]
 fn bind_never_replaces_an_existing_file_and_connect_to_nothing_fails() {
     let d = scratch("exists");
     let path = d.join("rpc.sock");

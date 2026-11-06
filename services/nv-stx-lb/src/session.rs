@@ -337,7 +337,8 @@ enum Rx {
 /// The connected socket and its reader thread (plan P5-3c-2 "Async integration", option (ii)): the helper's socket is
 /// blocking, and tokio 1.53's `AsyncFd` registration is `unsafe` (this crate is `forbid(unsafe_code)`), so one thread
 /// per session does the blocking `recv` and hands each packet to the runtime over a bounded channel; no runtime thread
-/// ever blocks in `recv`. Sends run on tokio's blocking pool, bounded by `SO_SNDTIMEO`.
+/// ever blocks in `recv`. A send is tried first without blocking, on the session's own task; only when the socket is
+/// full does it move to tokio's blocking pool, bounded by `SO_SNDTIMEO`.
 struct Sock {
     sock: Arc<SeqpacketSocket>,
     rx: tokio::sync::mpsc::Receiver<Rx>,
@@ -383,7 +384,13 @@ impl Sock {
         self.rx.recv().await.unwrap_or(Rx::Failed)
     }
 
+    /// Sends one packet. Storage normally has room, so the send is a non-blocking syscall on the session's task. A
+    /// round trip through the blocking pool for every frame (two cross-thread wake-ups each) paced a single-stream
+    /// PUT at about 45 MiB/s. Only a full socket waits on a pool thread, so no runtime thread ever blocks in `send`.
     async fn send(&self, packet: Zeroizing<Vec<u8>>) -> Result<(), SeqpacketError> {
+        if self.sock.try_send(&packet)? {
+            return Ok(());
+        }
         let s = Arc::clone(&self.sock);
         tokio::task::spawn_blocking(move || s.send(&packet))
             .await
