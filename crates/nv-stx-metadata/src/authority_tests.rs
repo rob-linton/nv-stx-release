@@ -1656,3 +1656,263 @@ fn t5_emit_orders_each_partition_gap_free_and_aborts_consume_no_number() {
         stripe_from_digest(&digest)
     );
 }
+
+/// WP-D0-11 (e) slice 2c: the OutboxConsumer `0x72` and AuditBatch `0x90` keys validate against the generated
+/// registry (the independent oracle: `families_table.rs` from `key-layout.v1.toml`), spelled byte for byte from §3.4.4;
+/// a scanned key parses back only under its own scope (DENY: another namespace's key, another family); zero components
+/// and a bad consumer ID are refused.
+#[test]
+fn t6_consumer_and_audit_batch_keys_match_the_registry() {
+    let a = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let b = scope(0x2B, ScopePurpose::ObjectIo).unwrap();
+    let ck = OutboxConsumerKey {
+        consumer_id: "audit-sealer".into(),
+        partition: 9,
+    }
+    .encode(&a)
+    .unwrap();
+    assert_eq!(validate_key(&ck).unwrap().1.name, "OutboxConsumer");
+    let head = |family: u8| {
+        let mut k = vec![0x01, 0x30];
+        k.extend_from_slice(&[1; 16]);
+        k.extend_from_slice(&[0x2A; 16]);
+        k.push(family);
+        k
+    };
+    let mut want = head(0x72);
+    want.extend_from_slice(b"audit-sealer\x00\x01\x00\x09");
+    assert_eq!(ck, want);
+    let bk = AuditBatchKey {
+        stream_kind: 1,
+        partition: 9,
+        batch_seq: 0x0102,
+    };
+    let enc = bk.encode(&a).unwrap();
+    assert_eq!(validate_key(&enc).unwrap().1.name, "AuditBatch");
+    let mut want = head(0x90);
+    want.extend_from_slice(&[1, 0, 9, 0, 0, 0, 0, 0, 0, 1, 2]);
+    assert_eq!(enc, want);
+    assert_eq!(AuditBatchKey::decode_under(&a, &enc).unwrap(), bk);
+    // DENY: the same bytes are not B's, and an outbox event key is not a batch key
+    assert_eq!(
+        code(&AuditBatchKey::decode_under(&b, &enc).unwrap_err()),
+        md::MD_KEY_MALFORMED
+    );
+    let ek = OutboxEventKey {
+        partition: 9,
+        commit_order: 4,
+        event: id(0x61),
+    };
+    let ek_bytes = ek.encode(&a).unwrap();
+    assert_eq!(OutboxEventKey::decode_under(&a, &ek_bytes).unwrap(), ek);
+    assert!(AuditBatchKey::decode_under(&a, &ek_bytes).is_err());
+    assert!(OutboxEventKey::decode_under(&b, &ek_bytes).is_err());
+    for bad in [
+        AuditBatchKey {
+            stream_kind: 0,
+            ..bk
+        },
+        AuditBatchKey { batch_seq: 0, ..bk },
+    ] {
+        assert_eq!(code(&bad.encode(&a).unwrap_err()), md::MD_KEY_MALFORMED);
+    }
+    for (id_, p) in [("", 1), ("has space", 1), (&*"x".repeat(65), 1), ("ok", 16)] {
+        let k = OutboxConsumerKey {
+            consumer_id: id_.into(),
+            partition: p,
+        };
+        assert_eq!(code(&k.encode(&a).unwrap_err()), md::MD_KEY_MALFORMED);
+    }
+}
+
+/// Slice 2c: the read ranges lie inside one partition of the scope's own family header (INV-MD-07): order `after`
+/// and the neighbouring partitions fall outside, `after + 1` and the partition's last order inside; the batch range
+/// holds every `batch_seq` of its `(stream_kind, partition)` and none of the next partition's.
+#[test]
+fn t7_read_ranges_stay_in_one_partition_of_the_scope() {
+    let a = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let ek = |p: u16, o: u64| {
+        OutboxEventKey {
+            partition: p,
+            commit_order: o,
+            event: id(0x61),
+        }
+        .encode(&a)
+        .unwrap()
+    };
+    let r = outbox_after_range(&a, 5, 7).unwrap();
+    let inside = |k: &[u8]| r.start.as_slice() <= k && k < r.end.as_slice();
+    assert!(inside(&ek(5, 8)) && inside(&ek(5, u64::MAX)));
+    assert!(!inside(&ek(5, 7)) && !inside(&ek(4, u64::MAX)) && !inside(&ek(6, 1)));
+    let other = scope(0x2B, ScopePurpose::ObjectIo).unwrap();
+    assert!(!inside(
+        &OutboxEventKey {
+            partition: 5,
+            commit_order: 8,
+            event: id(0x61),
+        }
+        .encode(&other)
+        .unwrap()
+    ));
+    assert!(outbox_after_range(&a, OUTBOX_PARTITIONS, 0).is_err());
+    assert!(outbox_after_range(&a, 5, u64::MAX).is_err());
+    let br = audit_batch_range(&a, 1, 5).unwrap();
+    let bk = |p: u16, s: u64| {
+        AuditBatchKey {
+            stream_kind: 1,
+            partition: p,
+            batch_seq: s,
+        }
+        .encode(&a)
+        .unwrap()
+    };
+    let inb = |k: &[u8]| br.start.as_slice() <= k && k < br.end.as_slice();
+    assert!(inb(&bk(5, 1)) && inb(&bk(5, u64::MAX)));
+    assert!(!inb(&bk(4, u64::MAX)) && !inb(&bk(6, 1)));
+    assert!(audit_batch_range(&a, 0, 5).is_err());
+}
+
+/// Slice 2c: `check_outbox_run` accepts a gap-free run after `after` whose bodies repeat their keys, and refuses a gap,
+/// a run that does not start at `after + 1`, a body naming another order or event, and a run past its limit.
+#[test]
+fn t8_outbox_runs_are_gap_free_and_bodies_repeat_their_keys() {
+    let row = |o: u64, ev: u8| {
+        (
+            OutboxEventKey {
+                partition: 3,
+                commit_order: o,
+                event: id(ev),
+            },
+            outbox::OutboxEvent {
+                id: id::<OutboxEventId>(ev).as_bytes().to_vec(),
+                r#type: outbox::event_type(EventClass::AuditRequired),
+                time_ns: 1,
+                partition: 3,
+                commit_order: o,
+                commit_id: Vec::new(),
+                policy_generation: 1,
+                trace_id: Vec::new(),
+                data: vec![1],
+            },
+        )
+    };
+    let ok = [row(5, 0x61), row(6, 0x62), row(7, 0x63)];
+    assert!(check_outbox_run(3, 4, 3, &ok).is_ok());
+    assert!(check_outbox_run(3, 4, 3, &[]).is_ok());
+    let malformed = |run: &[(OutboxEventKey, outbox::OutboxEvent)], after: u64, limit: u32| {
+        code(&check_outbox_run(3, after, limit, run).unwrap_err())
+    };
+    assert_eq!(malformed(&ok, 4, 2), md::MD_VALUE_MALFORMED);
+    assert_eq!(malformed(&ok, 3, 3), md::MD_VALUE_MALFORMED);
+    assert_eq!(
+        malformed(&[row(5, 0x61), row(7, 0x63)], 4, 3),
+        md::MD_VALUE_MALFORMED
+    );
+    let mut wrong_order = row(5, 0x61);
+    wrong_order.1.commit_order = 6;
+    assert_eq!(malformed(&[wrong_order], 4, 3), md::MD_VALUE_MALFORMED);
+    let mut wrong_event = row(5, 0x61);
+    wrong_event.1.id = id::<OutboxEventId>(0x62).as_bytes().to_vec();
+    assert_eq!(malformed(&[wrong_event], 4, 3), md::MD_VALUE_MALFORMED);
+    assert_eq!(
+        code(&check_outbox_run(4, 4, 3, &ok).unwrap_err()),
+        md::MD_VALUE_MALFORMED
+    );
+}
+
+/// Slice 2c: the OutboxConsumer body round-trips through `Record` and refuses each `outbox.v1.proto` rule break; the
+/// AuditBatch body is stored verbatim within 1..=`MAX_AUDIT_BATCH_BODY`, and the largest one still fits one §3.5 value.
+#[test]
+fn t9_consumer_and_audit_batch_bodies() {
+    let c = outbox::OutboxConsumer {
+        consumer_id: "audit-sealer".into(),
+        mandatory: true,
+        class_filter: vec!["audit.required".into()],
+        max_evidence_version: 0,
+        acked_order: 12,
+        consumer_fence: 1,
+        updated_ns: 5,
+    };
+    let mut out = Vec::new();
+    c.encode_body(&mut out).unwrap();
+    assert_eq!(
+        <outbox::OutboxConsumer as Record>::decode_body(&out, 1).unwrap(),
+        c
+    );
+    let breaks: [fn(&mut outbox::OutboxConsumer); 5] = [
+        |c| c.consumer_id = "has space".into(),
+        |c| c.class_filter = vec!["no.such-class".into()],
+        |c| c.class_filter = vec!["upload.initiated".into(), "audit.required".into()],
+        |c| c.max_evidence_version = 0x1_0000,
+        |c| c.consumer_fence = 0,
+    ];
+    for f in breaks {
+        let mut bad = c.clone();
+        f(&mut bad);
+        assert_eq!(
+            code(&bad.encode_body(&mut Vec::new()).unwrap_err()),
+            md::MD_VALUE_MALFORMED
+        );
+    }
+    use crate::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
+    assert!(AuditBatchBody::new(Vec::new()).is_err());
+    assert!(AuditBatchBody::new(vec![0; MAX_AUDIT_BATCH_BODY + 1]).is_err());
+    let max = AuditBatchBody::new(vec![0xA5; MAX_AUDIT_BATCH_BODY]).unwrap();
+    let mut body = Vec::new();
+    max.encode_body(&mut body).unwrap();
+    assert_eq!(
+        <AuditBatchBody as Record>::decode_body(&body, 1).unwrap(),
+        max
+    );
+    let a = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let key = AuditBatchKey {
+        stream_kind: 1,
+        partition: 0,
+        batch_seq: 1,
+    }
+    .encode(&a)
+    .unwrap();
+    let (kh, _) = validate_key(&key).unwrap();
+    let header = crate::value::ValueHeader {
+        domain: DomainClass::Namespace,
+        family: FAMILY_AUDIT_BATCH,
+        protection: crate::value::ValueProtection::None,
+        schema_id: AUDIT_BATCH_SCHEMA_ID,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant: [1; 16],
+        owner_namespace: [0x2A; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let v = crate::value::encode_value(&kh, &header, &body).unwrap();
+    assert!(v.len() <= crate::value::MAX_VALUE_LEN);
+    assert!(
+        !format!("{max:?}").contains("165"),
+        "the batch bytes stay out of Debug"
+    );
+}
+
+/// Slice 2c: a `GuardedTxn` without a range read (this test double) refuses both reads with `ERR_FEATURE_DISABLED`,
+/// never an empty answer (INV-MD-19).
+#[test]
+fn t10_range_reads_default_to_feature_disabled() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    block_on(async {
+        let mut t = mem
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .unwrap();
+        assert_eq!(
+            code(&t.outbox_after(0, 0, 1).await.unwrap_err()),
+            nv_stx_errors::err::ERR_FEATURE_DISABLED
+        );
+        assert_eq!(
+            code(&t.last_audit_batch(1, 0).await.unwrap_err()),
+            nv_stx_errors::err::ERR_FEATURE_DISABLED
+        );
+        t.rollback().await.unwrap();
+    });
+}

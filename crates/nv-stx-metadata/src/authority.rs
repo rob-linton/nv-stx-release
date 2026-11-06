@@ -28,6 +28,9 @@ use nv_stx_types::{NamespaceScope, PolicyGuardSet, PublicVersionSelector, Versio
 use crate::error::MdCodecError;
 use crate::key::{DomainClass, KeyBuf, esc_into};
 use crate::outbox::EventClass;
+use crate::records::audit_batch::{
+    AUDIT_BATCH_SCHEMA_ID, AUDIT_BATCH_SCHEMA_VERSION, AuditBatchBody,
+};
 use crate::records::credential;
 use crate::records::multipart;
 use crate::records::namespace_fence;
@@ -1193,6 +1196,229 @@ outbox_record!(
     FAMILY_OUTBOX_PARTITION_HEAD
 );
 
+/// The OutboxConsumer and AuditBatch family tags (§3.4.4; WP-D0-11 (e) slice 2c).
+pub const FAMILY_OUTBOX_CONSUMER: u8 = 0x72;
+pub const FAMILY_AUDIT_BATCH: u8 = 0x90;
+/// The most events one [`GuardedTxn::outbox_after`] returns (the §3.23 deletion-batch size, 256).
+pub const MAX_OUTBOX_READ: u32 = 256;
+
+/// OutboxConsumer `0x72` key (§3.4.4): `(consumer_id:esc, partition:u16)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxConsumerKey {
+    pub consumer_id: String,
+    pub partition: u16,
+}
+
+impl ReadSetKey for OutboxConsumerKey {
+    const FAMILY: u8 = FAMILY_OUTBOX_CONSUMER;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if !outbox::consumer_id_ok(&self.consumer_id) {
+            return Err(MdCodecError::KeyMalformed(
+                "outbox consumer_id is not 1..=64 printable ASCII bytes",
+            )
+            .into());
+        }
+        if self.partition >= OUTBOX_PARTITIONS {
+            return Err(MdCodecError::KeyMalformed("outbox partition outside 0..P").into());
+        }
+        k.esc(self.consumer_id.as_bytes()).u16(self.partition);
+        Ok(())
+    }
+}
+
+/// AuditBatch `0x90` key (§3.4.4): `(stream_kind:u8, partition:u16, batch_seq:u64)`; SEAM-18 §3.8 numbers batches from
+/// 1, and `stream_kind` 0 is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditBatchKey {
+    pub stream_kind: u8,
+    pub partition: u16,
+    pub batch_seq: u64,
+}
+
+impl ReadSetKey for AuditBatchKey {
+    const FAMILY: u8 = FAMILY_AUDIT_BATCH;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        if self.stream_kind == 0 || self.batch_seq == 0 {
+            return Err(
+                MdCodecError::KeyMalformed("audit batch stream_kind or batch_seq is 0").into(),
+            );
+        }
+        k.u8(self.stream_kind)
+            .u16(self.partition)
+            .u64(self.batch_seq);
+        Ok(())
+    }
+}
+
+read_set_key!(OutboxConsumerKey, AuditBatchKey);
+outbox_record!(
+    outbox::OutboxConsumer,
+    OutboxConsumerKey,
+    FAMILY_OUTBOX_CONSUMER
+);
+
+impl Record for AuditBatchBody {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_AUDIT_BATCH;
+    const SCHEMA_ID: u16 = AUDIT_BATCH_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = AUDIT_BATCH_SCHEMA_VERSION;
+    type Key = AuditBatchKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-59: SEAM-18's bytes verbatim; MD never decodes or re-encodes them
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, AUDIT_BATCH_SCHEMA_VERSION)?;
+        Ok(AuditBatchBody::new(body.to_vec())?)
+    }
+}
+
+/// The tuple reader of `key` after checking that it is a namespace key of `family` under `scope`'s own header
+/// (INV-MD-02): a scanned key is parsed only after its header is proven to be the scope's.
+fn tail_under<'a>(
+    scope: &MetadataScope,
+    family: u8,
+    key: &'a [u8],
+) -> Result<crate::key::KeyReader<'a>, MdError> {
+    let (h, r) = crate::key::read_header(key)?;
+    if h.domain != DomainClass::Namespace
+        || h.family != family
+        || h.tenant.as_ref() != Some(scope.tenant.as_bytes())
+        || h.namespace.as_ref() != Some(scope.namespace.as_bytes())
+    {
+        return Err(
+            MdCodecError::KeyMalformed("scanned key outside the scope's family header").into(),
+        );
+    }
+    Ok(r)
+}
+
+impl OutboxEventKey {
+    /// Parses an OutboxEvent `0x70` key read back under `scope` (a scan's row).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x70` header or of another shape.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_OUTBOX_EVENT, key)?;
+        let partition = r.u16()?;
+        let commit_order = r.u64()?;
+        let event = OutboxEventId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("outbox event_id is not an OutboxEventId"))?;
+        r.finish()?;
+        Ok(Self {
+            partition,
+            commit_order,
+            event,
+        })
+    }
+}
+
+impl AuditBatchKey {
+    /// Parses an AuditBatch `0x90` key read back under `scope` (a scan's row).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x90` header, of another shape, or with a zero component.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_AUDIT_BATCH, key)?;
+        let k = Self {
+            stream_kind: r.byte()?,
+            partition: r.u16()?,
+            batch_seq: r.u64()?,
+        };
+        r.finish()?;
+        if k.stream_kind == 0 || k.batch_seq == 0 {
+            return Err(
+                MdCodecError::KeyMalformed("audit batch stream_kind or batch_seq is 0").into(),
+            );
+        }
+        Ok(k)
+    }
+}
+
+/// The scan range of [`GuardedTxn::outbox_after`]: OutboxEvent `0x70` keys of `partition` with `commit_order > after`,
+/// `[H ‖ u16(partition) ‖ u64(after + 1), strinc(H ‖ u16(partition)))` under `scope`'s header (INV-MD-07).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for a partition outside `0..OUTBOX_PARTITIONS` or `after` = `u64::MAX` (nothing can follow).
+pub fn outbox_after_range(
+    scope: &MetadataScope,
+    partition: u16,
+    after: u64,
+) -> Result<crate::key::KeyRange, MdError> {
+    // SEAM-03 INV-MD-07: both bounds lie inside one partition of the scope's 0x70 range, never open-ended
+    if partition >= OUTBOX_PARTITIONS {
+        return Err(MdCodecError::KeyMalformed("outbox partition outside 0..P").into());
+    }
+    let first = after
+        .checked_add(1)
+        .ok_or(MdCodecError::KeyMalformed("outbox order exhausted"))?;
+    let mut p = scope.key(FAMILY_OUTBOX_EVENT)?;
+    p.u16(partition);
+    let end = crate::key::strinc(p.as_bytes())?;
+    p.u64(first);
+    Ok(crate::key::KeyRange {
+        start: p.finish()?,
+        end,
+    })
+}
+
+/// The scan range of [`GuardedTxn::last_audit_batch`]: every AuditBatch `0x90` key of `(stream_kind, partition)`,
+/// `[H ‖ u8 ‖ u16, strinc(H ‖ u8 ‖ u16))` under `scope`'s header (INV-MD-07); its last key is the highest `batch_seq`.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for `stream_kind` 0.
+pub fn audit_batch_range(
+    scope: &MetadataScope,
+    stream_kind: u8,
+    partition: u16,
+) -> Result<crate::key::KeyRange, MdError> {
+    if stream_kind == 0 {
+        return Err(MdCodecError::KeyMalformed("audit batch stream_kind is 0").into());
+    }
+    let mut p = scope.key(FAMILY_AUDIT_BATCH)?;
+    p.u8(stream_kind).u16(partition);
+    let start = p.finish()?;
+    let end = crate::key::strinc(&start)?;
+    Ok(crate::key::KeyRange { start, end })
+}
+
+/// Checks an [`GuardedTxn::outbox_after`] answer: at most `limit` events of `partition`, each body equal to its key,
+/// with orders `after + 1, after + 2, ...` and no gap. The sequence is gap-free (INV-MD-31), and a transaction sees a
+/// prefix of it, so a gap or a body that disagrees with its key is corruption (`MD_VALUE_MALFORMED`), never a skip.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` as above.
+pub fn check_outbox_run(
+    partition: u16,
+    after: u64,
+    limit: u32,
+    run: &[(OutboxEventKey, outbox::OutboxEvent)],
+) -> Result<(), MdError> {
+    if run.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
+        return Err(MdCodecError::ValueMalformed("outbox read past its limit").into());
+    }
+    let mut want = after;
+    for (k, e) in run {
+        want = want
+            .checked_add(1)
+            .ok_or(MdCodecError::ValueMalformed("outbox order exhausted"))?;
+        // SEAM-03 INV-MD-31: gap-free, in order, and the body repeats its key (§3.6.6)
+        if k.partition != partition
+            || k.commit_order != want
+            || e.partition != u32::from(partition)
+            || e.commit_order != want
+            || e.id.as_slice() != k.event.as_bytes()
+        {
+            return Err(MdCodecError::ValueMalformed(
+                "outbox read has a gap or a body that disagrees with its key",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// One event a mutation writes into its namespace's outbox, in its own transaction ([`GuardedTxn::emit`], §3.12). The
 /// event ID is kernel-minted (SEAM-02 0x0022: "Kernel, inserted by CP-019"): MD inserts it and draws none (INV-MD-59).
 #[derive(Clone)]
@@ -1558,6 +1784,41 @@ pub trait GuardedTxn {
                 commit_order: order,
             })
         }
+    }
+    /// §3.12 `read_outbox`, the bounded subset for the audit sealer (WP-D0-11 (e) slice 2c): at most `limit` (≤
+    /// [`MAX_OUTBOX_READ`]) events of this namespace's `partition` with `commit_order > after`, in order, read (not
+    /// locked) at the transaction's read timestamp, over [`outbox_after_range`] only. Every row passes the §3.5 owner
+    /// check and [`check_outbox_run`]. No class filter: the caller sees every class, and the caller is storage's own
+    /// sealer, never a facade (INV-MD-07). Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a partition outside `0..P` or a `limit` of 0 or
+    /// above [`MAX_OUTBOX_READ`]; the store's failure class (never a short answer, INV-MD-19); `MD_VALUE_MALFORMED` or
+    /// `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn outbox_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(OutboxEventKey, outbox::OutboxEvent)>, MdError>> + Send
+    {
+        let _ = (partition, after, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// The newest AuditBatch `0x90` of `(stream_kind, partition)` in this namespace (WP-D0-11 (e) slice 2c): one
+    /// reverse read of limit 1 over [`audit_batch_range`], at the transaction's read timestamp, so the sealer learns the
+    /// previous `batch_seq` and digest. `None`: no batch yet (the genesis). Implementors without a range read refuse.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for `stream_kind` 0; the store's failure class;
+    /// `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn last_audit_batch(
+        &mut self,
+        stream_kind: u8,
+        partition: u16,
+    ) -> impl Future<Output = Result<Option<(AuditBatchKey, AuditBatchBody)>, MdError>> + Send {
+        let _ = (stream_kind, partition);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// Commits, writing `marker` in the same transaction for a publication (INV-MD-60).
     fn commit(

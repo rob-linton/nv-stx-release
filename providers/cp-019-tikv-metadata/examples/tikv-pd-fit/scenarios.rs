@@ -32,6 +32,8 @@
 //!   at stripe 0 and D's endpoint row (PRESERVE); the same bucket ID asked under E is absent while E's own view answers,
 //!   D's Deleting bucket is not answered, E's correctly stamped record planted at D's key is `MD_OWNERSHIP_MISMATCH`,
 //!   F (a stand-in but no stripe 0) is `MD_VALUE_MALFORMED`, and G (no stand-in) has no namespace (DENY).
+//! - S15 (WP-D0-11 (e) slice 2c): the audit sealer's range reads `outbox_after` and `last_audit_batch`, the consumer
+//!   cursor `0x72` and batches `0x90`; B sees none of A's, and B's batch planted at A's key is `MD_OWNERSHIP_MISMATCH`.
 
 use std::time::{Duration, Instant};
 
@@ -236,6 +238,196 @@ fn marker(
         generation: g.as_bytes().to_vec(),
         expires_after_ns: 1,
     }
+}
+
+/// S15 (WP-D0-11 (e) slice 2c): the audit sealer's two range reads over real TiKV, and its cursor and batch records.
+/// A's partition 7 gets three committed events. `outbox_after` answers them in order after `acked_order` (bounded by
+/// `limit`, empty past the head), `last_audit_batch` is `None` before the genesis, and one transaction that writes the
+/// consumer row and batches 1 and 2 makes it answer batch 2 with its exact bytes. DENY: B sees neither A's events nor
+/// A's batches, and B's correctly stamped batch planted at A's next key is `MD_OWNERSHIP_MISMATCH` to A, never a batch.
+async fn s15_audit_sealer_reads(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    a: &MetadataScope,
+    b: &MetadataScope,
+    bucket: BucketId,
+    g: &InternalGenerationId,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{
+        AuditBatchKey, OutboxConsumerKey, OutboxEventDraft, OutboxEventKey,
+    };
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_metadata::records::audit_batch::AuditBatchBody;
+    use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent};
+    const P: u16 = 7;
+    const T1: u8 = 1;
+    let begin = |s: &MetadataScope| {
+        let s = s.clone();
+        async move {
+            auth.begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .map_err(|e| format!("begin: {:?}", e.code()))
+        }
+    };
+    for tag in [0x91u8, 0x92, 0x93] {
+        let mut t = begin(a).await?;
+        let ev = OutboxEventDraft {
+            event_id: ids(
+                nv_stx_types::id::OutboxEventId::from_bytes(run_bytes(tag)?),
+                "outbox event",
+            )?,
+            class: EventClass::AuditRequired,
+            partition: P,
+            time_ns: 1,
+            commit_id: None,
+            policy_generation: 4,
+            trace_id: None,
+            data: vec![tag; 8],
+        };
+        if let Err(e) = t.emit(ev).await {
+            let _ = t.rollback().await;
+            return Err(format!("emit {tag:#x}: {:?}", e.code()));
+        }
+        t.commit(Some(marker(&run_bytes(tag)?, bucket, "s15-outbox", g)))
+            .await
+            .map_err(|e| format!("commit {tag:#x}: {:?}", e.code()))?;
+    }
+    let orders = |run: &[(OutboxEventKey, OutboxEvent)]| -> Vec<(u64, u8)> {
+        run.iter()
+            .map(|(k, e)| (k.commit_order, e.data.first().copied().unwrap_or(0)))
+            .collect()
+    };
+    let mut t = begin(a).await?;
+    let all = t
+        .outbox_after(P, 0, 256)
+        .await
+        .map_err(|e| format!("outbox_after: {:?}", e.code()))?;
+    if orders(&all) != vec![(1, 0x91), (2, 0x92), (3, 0x93)] {
+        return Err(format!("A's partition read back as {:?}", orders(&all)));
+    }
+    let one = t
+        .outbox_after(P, 1, 1)
+        .await
+        .map_err(|e| format!("outbox_after limit 1: {:?}", e.code()))?;
+    let past = t
+        .outbox_after(P, 3, 256)
+        .await
+        .map_err(|e| format!("outbox_after past the head: {:?}", e.code()))?;
+    if orders(&one) != vec![(2, 0x92)] || !past.is_empty() {
+        return Err(format!(
+            "after 1 limit 1: {:?}; after 3: {:?}",
+            orders(&one),
+            orders(&past)
+        ));
+    }
+    expect_code(t.outbox_after(P, 0, 257).await, md::MD_KEY_MALFORMED)?;
+    let none = t
+        .last_audit_batch(T1, P)
+        .await
+        .map_err(|e| format!("last_audit_batch: {:?}", e.code()))?;
+    if none.is_some() {
+        return Err("a batch before the genesis".into());
+    }
+    // one sealer transaction: the cursor and two batches
+    let body = |n: u8| AuditBatchBody::new(vec![n; 40 + usize::from(n)]);
+    let ck = OutboxConsumerKey {
+        consumer_id: "audit-sealer".into(),
+        partition: P,
+    };
+    let consumer = OutboxConsumer {
+        consumer_id: ck.consumer_id.clone(),
+        mandatory: true,
+        class_filter: vec!["audit.required".into()],
+        max_evidence_version: 0,
+        acked_order: 3,
+        consumer_fence: 1,
+        updated_ns: 1,
+    };
+    let bk = |n: u64| AuditBatchKey {
+        stream_kind: T1,
+        partition: P,
+        batch_seq: n,
+    };
+    let wrote = (|| {
+        t.put_if_revision(&ck, &consumer, None)?;
+        for n in [1u8, 2] {
+            let v = body(n).map_err(MdError::from)?;
+            t.put_if_revision(&bk(u64::from(n)), &v, None)?;
+        }
+        Ok::<_, MdError>(())
+    })();
+    if let Err(e) = wrote {
+        let _ = t.rollback().await;
+        return Err(format!("queue: {:?}", e.code()));
+    }
+    t.commit(Some(marker(&run_bytes(0x94)?, bucket, "s15-seal", g)))
+        .await
+        .map_err(|e| format!("seal commit: {:?}", e.code()))?;
+    let mut t = begin(a).await?;
+    let last = t
+        .last_audit_batch(T1, P)
+        .await
+        .map_err(|e| format!("last_audit_batch after seal: {:?}", e.code()))?;
+    let cursor: Option<Versioned<OutboxConsumer>> = t
+        .get(&ck)
+        .await
+        .map_err(|e| format!("consumer get: {:?}", e.code()))?;
+    let _ = t.rollback().await;
+    let want = body(2).map_err(|e| format!("body: {e}"))?;
+    match last {
+        Some((k, v)) if k == bk(2) && v == want => {}
+        other => return Err(format!("last batch read back as {other:?}")),
+    }
+    if cursor.map(|c| c.record.acked_order) != Some(3) {
+        return Err("the cursor did not commit at acked_order 3".into());
+    }
+    // DENY: B sees nothing of A's
+    let mut t = begin(b).await?;
+    let b_events = t
+        .outbox_after(P, 0, 256)
+        .await
+        .map_err(|e| format!("B outbox_after: {:?}", e.code()))?;
+    let b_batch = t
+        .last_audit_batch(T1, P)
+        .await
+        .map_err(|e| format!("B last_audit_batch: {:?}", e.code()))?;
+    let _ = t.rollback().await;
+    if !b_events.is_empty() || b_batch.is_some() {
+        return Err("B read A's outbox events or audit batches".into());
+    }
+    // DENY: B's correctly stamped batch planted at A's batch 3 key is refused to A
+    let planted_key = bk(3)
+        .encode(a)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+    let (bt, bn) = (
+        b.tenant_id().ok_or("scope without tenant")?,
+        b.namespace_id().ok_or("scope without namespace")?,
+    );
+    let header = ValueHeader {
+        domain: <AuditBatchBody as Record>::DOMAIN,
+        family: <AuditBatchBody as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <AuditBatchBody as Record>::SCHEMA_ID,
+        schema_version: <AuditBatchBody as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: *bt.as_bytes(),
+        owner_namespace: *bn.as_bytes(),
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    // stamped and encoded as B's own record (under B's key, as S6 does), then planted at A's key
+    let b_key = bk(3)
+        .encode(b)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+    let (kh, _) = validate_key(&b_key).map_err(|e| format!("key: {e}"))?;
+    let planted =
+        encode_value(&kh, &header, want.as_bytes()).map_err(|e| format!("encode value: {e}"))?;
+    raw_write(raw, planted_key, Some(planted)).await?;
+    let mut t = begin(a).await?;
+    let got = t.last_audit_batch(T1, P).await;
+    let _ = t.rollback().await;
+    expect_code(got, md::MD_OWNERSHIP_MISMATCH)
 }
 
 fn expect_code(r: Result<impl std::fmt::Debug, MdError>, want: ErrorCode) -> Result<(), String> {
@@ -796,6 +988,10 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
     }
     .await;
     out.push(("s14_outbox_emit", s14));
+    out.push((
+        "s15_audit_sealer_reads",
+        s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1).await,
+    ));
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
     #[cfg(feature = "test-doubles")]
     out.push((

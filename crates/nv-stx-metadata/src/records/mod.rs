@@ -16,3 +16,5 @@ pub mod multipart;
 pub mod namespace_fence;
 // The outbox bodies: OutboxEvent 0x70 and OutboxPartitionHead 0x71 (SEAM-03 §3.6.6, §3.6.11; WP-D0-11 (e)).
 pub mod outbox;
+// The AuditBatch 0x90 body, SEAM-18's batch stored verbatim (WP-D0-11 (e) slice 2c).
+pub mod audit_batch;

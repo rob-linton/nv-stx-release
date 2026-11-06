@@ -45,16 +45,19 @@ use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
-    CommitOutcome, Guard, GuardedTxn, HeadCondition, MdError, MetadataAuthority, MetadataScope,
-    NamespaceFenceKey, ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey,
-    Record, RecordKey, TxnOptions, VersionRecordView, Versioned, WriterLockKey, ambiguous_commit,
-    conflict,
+    AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, MAX_OUTBOX_READ, MdError,
+    MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
+    ObjectVersionKey, OutboxEventKey, PublicationMarkerKey, Record, RecordKey, TxnOptions,
+    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
+    check_outbox_run, conflict, outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
+use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
+use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
 };
@@ -1092,6 +1095,60 @@ impl GuardedTxn for TikvTxn<'_> {
         got.get(&key)
             .map(|bytes| decode::<R>(&self.scope, &key, bytes))
             .transpose()
+    }
+
+    async fn outbox_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError> {
+        if limit == 0 || limit > MAX_OUTBOX_READ {
+            return Err(MdCodecError::KeyMalformed("outbox read limit outside 1..=256").into());
+        }
+        // SEAM-03 INV-MD-07: one partition of this transaction's own 0x70 range, built by the codec under its scope,
+        // bounded by `limit` (INV-MD-08); read at the start timestamp, so it sees a gap-free prefix (INV-MD-31)
+        let r = outbox_after_range(&self.scope, partition, after)?;
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut run = Vec::new();
+        for p in pairs {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            let k = Vec::<u8>::from(k);
+            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check before it is released
+            let event = decode::<OutboxEvent>(&self.scope, &k, &v)?.record;
+            run.push((OutboxEventKey::decode_under(&self.scope, &k)?, event));
+        }
+        check_outbox_run(partition, after, limit, &run)?;
+        Ok(run)
+    }
+
+    async fn last_audit_batch(
+        &mut self,
+        stream_kind: u8,
+        partition: u16,
+    ) -> Result<Option<(AuditBatchKey, AuditBatchBody)>, MdError> {
+        // SEAM-03 INV-MD-07: one (stream_kind, partition) of this transaction's own 0x90 range, newest first, one row
+        let r = audit_batch_range(&self.scope, stream_kind, partition)?;
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let Some(p) = pairs.next() else {
+            return Ok(None);
+        };
+        let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+        let k = Vec::<u8>::from(k);
+        let body = decode::<AuditBatchBody>(&self.scope, &k, &v)?.record;
+        let key = AuditBatchKey::decode_under(&self.scope, &k)?;
+        if key.stream_kind != stream_kind || key.partition != partition {
+            return Err(MdCodecError::ValueMalformed("audit batch row outside its range").into());
+        }
+        Ok(Some((key, body)))
     }
 
     async fn commit(mut self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError> {
