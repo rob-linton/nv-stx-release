@@ -45,9 +45,66 @@ use nv_stx_types::{
 };
 
 use super::{
-    EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicySnapshot, PolicyStateStore,
-    ServiceAssignments, error, malformed, not_assigned, read_guard, read_record, read_records,
+    EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, MIXED_VALUE_MAX, PolicySnapshot,
+    PolicyStateStore, Prefetch, ServiceAssignments, error, guard_first_keys, guard_second_keys,
+    malformed, not_assigned, read_guard, read_record, read_records,
 };
+
+/// D37: primes `snap` with what [`LbAdapter::build_plan`] reads before the manifest, in two batch rounds: round 1 the
+/// keys known up front (NsPolicy stripe 0, each context guard's first record, the object head), round 2 the records
+/// round 1 names (credential bodies, the head's current version and its release row). A key that cannot be derived is
+/// left out, and `build_plan` then reads and refuses exactly as it would; nothing here decides an answer.
+async fn prime_resolve<P: PolicySnapshot>(
+    snap: &mut Prefetch<'_, P>,
+    scope: &NamespaceScope,
+    req: &nv_stx_metadata::lb_adapter::ResolveRead,
+    key: &ObjectKey,
+) -> Result<(), MdError> {
+    let head_key = ObjectHeadKey {
+        bucket: req.bucket,
+        key: key.clone(),
+    }
+    .encode_in(scope)?;
+    let mut first = vec![
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(scope)?,
+        head_key.clone(),
+    ];
+    first.extend(guard_first_keys(
+        scope,
+        req.ctx.guards.pairs().map(|(k, _)| k),
+    ));
+    snap.prime(first, MIXED_VALUE_MAX).await?;
+    let mut second = guard_second_keys(snap, scope, req.ctx.guards.pairs().map(|(k, _)| k)).await;
+    if let Ok(Some(head)) = read_record::<ObjectHead, _>(snap, head_key).await
+        && let Some(generation) = <[u8; 16]>::try_from(head.current.as_slice())
+            .ok()
+            .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+    {
+        second.extend(
+            [
+                ObjectVersionKey {
+                    bucket: req.bucket,
+                    key: key.clone(),
+                    generation,
+                }
+                .encode_in(scope),
+                VersionReleaseRowKey {
+                    bucket: req.bucket,
+                    key: key.clone(),
+                    generation,
+                }
+                .encode_in(scope),
+            ]
+            .into_iter()
+            .filter_map(Result::ok),
+        );
+    }
+    snap.prime(second, MIXED_VALUE_MAX).await
+}
 use crate::token_seal::TokenRootRing;
 use nv_stx_auth::s3cred::Clock;
 use nv_stx_metadata::lb_adapter::GuardRead;
@@ -167,8 +224,14 @@ where
             .ok_or_else(|| error(auz::AUZ_TIME_UNTRUSTED))?;
         let key =
             ObjectKey::from_wire_bytes(&req.key).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
-        let mut snap = self.ports.store.snapshot().await?;
-        let built = self.build_plan(&mut snap, &scope, &req, &key, now).await;
+        let mut raw = self.ports.store.snapshot().await?;
+        // D37: this request's read-through cache over its one snapshot; the context, head, version and release row
+        // arrive in two batch rounds instead of one serial read each
+        let mut snap = Prefetch::new(&mut raw);
+        let built = match prime_resolve(&mut snap, &scope, &req, &key).await {
+            Ok(()) => self.build_plan(&mut snap, &scope, &req, &key, now).await,
+            Err(e) => Err(e),
+        };
         let plan = match built {
             Ok(p) => p,
             Err(e) => {

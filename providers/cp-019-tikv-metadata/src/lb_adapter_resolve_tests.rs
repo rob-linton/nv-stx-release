@@ -1385,6 +1385,55 @@ fn preserve_an_assembled_object_resolves_through_its_parts() {
     }
 }
 
+/// D37: an assembled object's read plan takes 5 store round trips: the context, head, version and release row in two
+/// batch rounds, then the root page, the part pages and the directory rows (one batch each). Its 10 records were 10
+/// serial reads before #962 and 8 after; a 448-part object's pages add only their batches (4 at `PAGE_VALUE_MAX`). A
+/// deny is unchanged with the prefetch on: a context whose guard generation moved is still `AUZ_POLICY_CHANGED`, and a
+/// head that names no version is still the concealed miss.
+#[test]
+fn d37_an_assembled_get_takes_five_round_trips_and_a_deny_is_unchanged() {
+    let fx = fixture();
+    let p1 = part_page(&a(), [0x41; 16], RECORD_1, 2_500);
+    let p2 = part_page(&a(), [0x42; 16], RECORD_2, 1_500);
+    let store = || {
+        let (o, parts) = assembled(
+            &[p1.clone(), p2.clone()],
+            &[Some(p1.clone()), Some(p2.clone())],
+        );
+        store_with_parts(o, parts)
+    };
+    let ad = adapter(&fx, store());
+    ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(ad.ports().store.trips(), 5, "round trips per read plan");
+
+    // DENY unchanged: the context's guard generation moved
+    let moved = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 5)]),
+        KEY,
+        PublicVersionSelector::Current,
+    );
+    let ad = adapter(&fx, store());
+    assert_eq!(
+        ask(&ad, &lb(), &moved),
+        Err(nv_stx_errors::auz::AUZ_POLICY_CHANGED)
+    );
+    // DENY unchanged: a head whose current version has no record is the concealed miss, never a prefetched plan
+    let mut m = store();
+    m.remove(
+        &ObjectVersionKey {
+            bucket: bucket(),
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            generation: gen_(0x77),
+        }
+        .encode_in(&a())
+        .unwrap(),
+    );
+    assert_eq!(
+        ask(&adapter(&fx, m), &lb(), &req()),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
+    );
+}
+
 /// M4: candidates are ordered by stored bytes descending, ties by node ID ascending, and capped at 4. Instance IDs run
 /// opposite to node IDs and records list nodes in descending order, so a tie broken by instance ID or by insertion
 /// order would show.

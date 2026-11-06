@@ -1826,17 +1826,34 @@ mod policy_state {
         down: bool,
         /// Every key any snapshot read, in order (0.25: proves NsPolicy stripe 0 is read once per call).
         reads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        /// D37: store round trips, as TiKV makes them: one per `get`, one per `get_many` batch (`batch_lens`).
+        trips: Arc<AtomicUsize>,
     }
 
     struct MemSnap(
         BTreeMap<Vec<u8>, Vec<u8>>,
         Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        Arc<AtomicUsize>,
     );
 
     impl PolicySnapshot for MemSnap {
         async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
             self.1.lock().unwrap().push(key.clone());
+            self.2.fetch_add(1, Ordering::SeqCst);
             Ok(self.0.get(&key).cloned())
+        }
+
+        async fn get_many(
+            &mut self,
+            keys: Vec<Vec<u8>>,
+            max_value_len: usize,
+        ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+            self.2.fetch_add(
+                crate::authority::batch_lens(&keys, max_value_len).len(),
+                Ordering::SeqCst,
+            );
+            self.1.lock().unwrap().extend(keys.iter().cloned());
+            Ok(keys.iter().map(|k| self.0.get(k).cloned()).collect())
         }
 
         async fn scan(
@@ -1856,7 +1873,11 @@ mod policy_state {
             if self.down {
                 return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
             }
-            Ok(MemSnap(self.map.clone(), self.reads.clone()))
+            Ok(MemSnap(
+                self.map.clone(),
+                self.reads.clone(),
+                self.trips.clone(),
+            ))
         }
     }
 
@@ -2207,6 +2228,74 @@ mod policy_state {
             m.snapshots.load(Ordering::SeqCst),
             1,
             "one snapshot for the whole answer"
+        );
+    }
+
+    /// D37: every guard kind and the owned bucket are answered in 2 store round trips (round 1 the keys known up
+    /// front, round 2 the records they name), where the serial reads took one round trip per key. The prefetch lives
+    /// for one call on one snapshot: a policy change between two calls is read, never served from an earlier call, and
+    /// a deny is unchanged with it on (a credential guard whose index is gone is still the concealed
+    /// `MD_GUARD_KEY_UNKNOWN`, and a bucket whose catalog entry is gone is still no bucket).
+    #[test]
+    fn d37_policy_state_takes_two_round_trips_and_a_deny_is_unchanged() {
+        let mut m = seeded();
+        let r = req(0x45, 7, all_kinds(), Some(b"photos"));
+        let first = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        let serial_reads = m.reads.lock().unwrap().len();
+        assert_eq!(
+            m.trips.load(Ordering::SeqCst),
+            2,
+            "two batch rounds, not {serial_reads} serial reads"
+        );
+        assert!(
+            serial_reads >= 8,
+            "the answer reads {serial_reads} distinct records"
+        );
+        assert_eq!(first.guards[1], (all_kinds()[1].clone(), present(7)));
+
+        // a policy change between two calls is read by the second (no prefetch outlives its call)
+        seed_bucket(&mut m, NS_A, b"photos", PHOTOS, 8, Some(POLICY));
+        let second = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(second.guards[1], (all_kinds()[1].clone(), present(8)));
+        assert_eq!(second.bucket_policy.unwrap().generation.get(), 8);
+
+        // DENY unchanged: the credential's index gone is the concealed unknown-guard refusal
+        let index = S3CredentialByIdKey {
+            credential: CredentialId::from_bytes([0x43; 16]).unwrap(),
+        }
+        .encode_in(&ns(NS_A))
+        .unwrap();
+        let mut gone = seeded();
+        gone.map.remove(&index);
+        assert_eq!(
+            call(&adapter_both(), &gone, &Stand { tenant: true }, &lb(), &r),
+            Err(nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN)
+        );
+        // and a bucket whose catalog entry is gone answers no bucket, never a prefetched one
+        let name = BucketNameKey {
+            name: b"photos".to_vec(),
+        }
+        .encode_in(&ns(NS_A))
+        .unwrap();
+        let mut unnamed = seeded();
+        unnamed.map.remove(&name);
+        let no_bucket = req(
+            0x45,
+            7,
+            vec![PolicyGuardKey::NsPolicy { stripe: 3 }],
+            Some(b"photos"),
+        );
+        let a = call(
+            &adapter_both(),
+            &unnamed,
+            &Stand { tenant: true },
+            &lb(),
+            &no_bucket,
+        )
+        .unwrap();
+        assert_eq!(
+            (a.bucket, a.bucket_policy, a.bucket_owner),
+            (None, None, None)
         );
     }
 
