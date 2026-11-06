@@ -1534,6 +1534,12 @@ def cases():
     a = generic_art(X86_TRIPLE, x86_ep)
     add("generic-x86-64-valid", "a generic-host x86_64 artifact: installs on a generic-x86_64-nvme node only",
         assemble(a[0]), [dict(gok, platform=GX86), dict(TM), dict(TM, platform=GARM)], a[1])
+    # S1.7's bed proof (XO, 7 November 2026): the same generic-host x86_64 artifact under the production envelopes of
+    # valid-signed-fixture (release by the fixture publisher, provenance by the fixture builder)
+    a = generic_art(X86_TRIPLE, x86_ep, sign=True, provenance=True)
+    add("generic-x86-64-signed-fixture", "a generic-host x86_64 artifact with the fixture publisher's release and provenance envelopes",
+        assemble(a[0]), [dict(prod, platform=GX86, expect="ok", signature_status="verified", provenance_status="verified"),
+                         dict(prod, expect="DEP_TARGET_MISMATCH", step=5)], a[1])
     a = generic_art("aarch64-unknown-linux-gnu", elf_stub())
     add("generic-aarch64-valid", "a generic-host aarch64 artifact: installs on a generic-aarch64-nvme node only",
         assemble(a[0]), [dict(gok, platform=GARM), dict(TM), dict(TM, platform=GX86)], a[1])
