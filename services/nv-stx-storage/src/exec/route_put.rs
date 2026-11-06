@@ -28,6 +28,7 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
 // the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
 use nv_stx_format::crc32c::crc32c;
+use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
@@ -38,7 +39,7 @@ use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::proto::exec::stream_event::Event;
 use nv_stx_rpc::status::RpcStatus;
-use nv_stx_types::context::{AdmissionRef, RequestContext};
+use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
 use nv_stx_types::id::{CommitId, IdEntropy};
 
 use super::bed_authority::ExecReads;
@@ -157,6 +158,8 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) publisher: &'a Pb,
     /// The runtime the async engine and metadata calls run on.
     pub(crate) rt: &'a tokio::runtime::Handle,
+    /// The service's key provider: `Absent` while no key consumer is configured (SEAM-15 §3.9, WP-D0-13 task 7).
+    pub(crate) keys: &'a KeyProviderHandle,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -195,6 +198,17 @@ where
     // the ingest thread draws record IDs (D9-4h)
     E: IdEntropy + Send,
 {
+    // SEAM-15 INV-KEY-01: a raw bucket makes no key call; a bucket whose profile selects encryption is refused here,
+    // before any byte, when no key provider is present: an explicit failure, never a raw write
+    let selected = a
+        .admitted
+        .ctx
+        .bucket()
+        .is_some_and(|b| !matches!(b.encryption.mode, EncryptionSummary::None));
+    // fail closed: any refusal of the key path, whatever its variant, refuses the PUT
+    if a.keys.admit(selected).is_err() {
+        return Err(failure(RpcStatus::Failed, err::ERR_FEATURE_NOT_INSTALLED));
+    }
     let write_scope = a.scope.clone();
     let mut put = PutExec::accept(
         a.session,

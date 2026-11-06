@@ -27,6 +27,7 @@ use nv_stx_errors::{Effect, NvStxError, err, io, md};
 use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::MetadataScope;
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
@@ -130,6 +131,8 @@ pub(crate) struct ExecHost {
     device_context_digest: [u8; 16],
     pool_root: Option<PathBuf>,
     data: OnceLock<DataPath>,
+    /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
+    keys: KeyProviderHandle,
 }
 
 impl ExecHost {
@@ -148,6 +151,10 @@ impl ExecHost {
             .iter()
             .find(|r| r.node.as_bytes() == service.issuer.node.as_bytes())
             .map(|r| r.mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
+        tracing::info!(
+            data_kms = KeyProviderHandle::Absent.status().as_str(),
+            "exec: no key consumer configured"
+        );
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
             meta,
@@ -162,6 +169,7 @@ impl ExecHost {
             device_context_digest,
             pool_root,
             data: OnceLock::new(),
+            keys: KeyProviderHandle::Absent,
         }
     }
 }
@@ -513,6 +521,7 @@ impl SessionExec {
             reclaim,
             publisher: &publisher,
             rt: &self.host.rt,
+            keys: &self.host.keys,
         };
         match route_put(args, io) {
             Ok(c) => {
