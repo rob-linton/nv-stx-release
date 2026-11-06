@@ -40,8 +40,11 @@ use crate::args::{AllocSpec, Args};
 /// §3.5 defaults for a new pool (`record_alignment`, `check_block_size`; plan §7 Q5).
 pub(crate) const RECORD_ALIGNMENT: u32 = 4096;
 pub(crate) const CHECK_BLOCK_SIZE: u32 = 65536;
-/// One reservation block of segment generations (§3.6).
-pub(crate) const RESERVED_TO: u64 = 1024;
+/// The segment generations reserved up front: 64 reservation blocks of 1024 (§3.6). One block capped a bed pool at
+/// about 1 TiB of 1 GiB segments, less (each cancelled PUT burns segments; nothing reclaims yet), which one T1-37 Tier 1
+/// PUT tier can exceed (XO GO, 6 November 2026). With 64 blocks the drive is the bound. Bed tooling only (INV-WS-50):
+/// no product path reserves generations this way.
+pub(crate) const RESERVED_TO: u64 = 64 * 1024;
 /// The temporary-file directory under the pool root (§3.4).
 const TMP_DIR: &str = "t";
 const LOCK: &str = "LOCK";
