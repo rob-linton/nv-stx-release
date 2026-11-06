@@ -735,18 +735,25 @@ fn complete_target_both_halves() {
 }
 
 /// PILOT multipart: Create and Abort are `TargetIdentity` field 8, unary. PRESERVE: op 1 and op 2 dispatch as
-/// `TargetKind::Upload`, and `Meta` answers it. DENY: op 0 and 3, a zero upload ID, any `Accepted`, a `Committed`
+/// `TargetKind::Upload`, and `Meta` answers it. DENY: op 0 and 3, a zero upload ID or generation, any `Accepted`, a `Committed`
 /// answer.
 #[test]
 fn upload_target_both_halves() {
-    let upload = |op: u32, id: Vec<u8>| {
+    let upload_at = |op: u32, id: Vec<u8>, generation: Vec<u8>| {
         with_target(target_identity::Kind::Upload(UploadTarget {
             bucket: vec![0x66; 16],
             key: b"photos/a b.jpg".to_vec(),
             upload_id: id,
             op,
+            generation,
         }))
     };
+    let upload = |op: u32, id: Vec<u8>| upload_at(op, id, vec![0x5C; 16]);
+    // the token's binding names a generation, so the target carries one: a zero one is malformed
+    assert_eq!(
+        dispatched(&upload_at(1, vec![0xAB; 16], vec![0; 16])),
+        Err("BadId")
+    );
     for op in [UPLOAD_OP_CREATE, UPLOAD_OP_ABORT] {
         assert_eq!(
             dispatched(&upload(op, vec![0xAB; 16])),

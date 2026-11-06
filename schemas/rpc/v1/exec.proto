@@ -138,6 +138,9 @@ message UploadTarget {
   bytes key = 2;                              // ObjectKey, 1..=1024 bytes
   bytes upload_id = 3;                        // 16-byte UploadId (minted by the lb at Create)
   uint32 op = 4;                              // UploadOp: 1 CREATE, 2 ABORT; 0 and others are refused
+  bytes generation = 5;                       // 16-byte InternalGenerationId the lb kernel minted with the ObjectStage
+                                              // token: every SEAM-02 CapabilityBinding names one, and §3.8 check 5
+                                              // compares it; it names no version
 }
 
 message DeleteTarget {
@@ -360,12 +363,21 @@ message FinalValidationPermit {
 message PermitTarget {
   oneof kind {
     PermitPut put = 1;
+    PermitPart part = 2;                      // pilot multipart: an UploadPart's permit (§3.28; INV-RPC-06)
   }
-  reserved 2;                                 // part
 }
 
 message PermitPut {
   bytes commit_id = 1;                        // 16-byte CommitId; equals Accepted.commit_id
+}
+
+// Pilot multipart. The worker matches every field to its own PartTarget and Accepted (INV-RPC-06: the permit binds
+// upload, part and commit); the part's replacement generation is storage's and is not known when the lb signs.
+message PermitPart {
+  bytes commit_id = 1;                        // 16-byte CommitId; equals Accepted.commit_id
+  bytes upload_id = 2;                        // 16-byte UploadId; equals PartTarget.upload_id
+  uint32 part_number = 3;                     // equals PartTarget.part_number, 1..=10,000
+  bytes generation = 4;                       // 16-byte InternalGenerationId; equals PartTarget.generation
 }
 
 message Digest {

@@ -733,6 +733,8 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     code: u.op,
                 });
             }
+            // the token's binding names a generation (SEAM-02 CapabilityBinding), so check 5 has one to compare
+            id(&u.generation, "target.generation")?;
             Ok(TargetKind::Upload)
         }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
@@ -955,6 +957,33 @@ pub struct PermitContext<'a> {
     pub issuer: &'a proto::InstanceRef,
 }
 
+/// Pilot multipart: the permit names exactly this worker's part (SEAM-08 INV-RPC-06: upload, part and commit). The
+/// part worker calls it with its own `PartTarget` after [`validate_permit_binding`] and before part success; a `Put`
+/// permit never stands for a part.
+///
+/// # Errors
+/// [`ExecError::PermitBinding`] naming the first field that differs, or the target when the permit is not a part's.
+pub fn validate_permit_part(p: &px::FinalValidationPermit, part: &px::PartTarget) -> Result<()> {
+    let Some(px::permit_target::Kind::Part(t)) = p.target.as_ref().and_then(|t| t.kind.as_ref())
+    else {
+        return Err(ExecError::PermitBinding { field: "target" });
+    };
+    if t.upload_id != part.upload_id {
+        return Err(ExecError::PermitBinding { field: "upload_id" });
+    }
+    if t.part_number != part.part_number {
+        return Err(ExecError::PermitBinding {
+            field: "part_number",
+        });
+    }
+    if t.generation != part.generation {
+        return Err(ExecError::PermitBinding {
+            field: "generation",
+        });
+    }
+    Ok(())
+}
+
 /// Checks a `FinalValidationPermit`'s structure and its binding to the stream (§3.14), everything but `auth`.
 ///
 /// This is not the SEAM-09 §3.10 match: the worker still compares `actual_len` and `digest` with its own stream
@@ -975,6 +1004,16 @@ pub fn validate_permit_binding(
             if id(&t.commit_id, "target.commit_id")?.as_slice() != cx.commit_id {
                 return Err(ExecError::PermitBinding { field: "commit_id" });
             }
+        }
+        // pilot multipart: the commit binds here; the part's upload, number and generation bind to the worker's own
+        // target in validate_permit_part, which the part worker calls before part success
+        Some(px::permit_target::Kind::Part(t)) => {
+            if id(&t.commit_id, "target.commit_id")?.as_slice() != cx.commit_id {
+                return Err(ExecError::PermitBinding { field: "commit_id" });
+            }
+            id(&t.upload_id, "target.upload_id")?;
+            part_number(t.part_number, "target.part_number")?;
+            id(&t.generation, "target.generation")?;
         }
         None => return Err(ExecError::UnknownVariant { field: "target" }),
     }

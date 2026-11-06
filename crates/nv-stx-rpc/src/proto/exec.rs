@@ -251,6 +251,10 @@ pub struct UploadTarget {
     /// [`UPLOAD_OP_CREATE`] or [`UPLOAD_OP_ABORT`].
     #[prost(uint32, tag = "4")]
     pub op: u32,
+    /// 16-byte `InternalGenerationId` the lb kernel minted with the `ObjectStage` token (every binding names one); it
+    /// names no version.
+    #[prost(bytes = "vec", tag = "5")]
+    pub generation: Vec<u8>,
 }
 
 /// `UploadTarget.op`: CreateMultipartUpload.
@@ -741,7 +745,7 @@ pub struct FinalValidationPermit {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct PermitTarget {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "permit_target::Kind", tags = "1")]
+    #[prost(oneof = "permit_target::Kind", tags = "1, 2")]
     pub kind: Option<permit_target::Kind>,
 }
 
@@ -753,6 +757,9 @@ pub mod permit_target {
         /// A PUT.
         #[prost(message, tag = "1")]
         Put(super::PermitPut),
+        /// A multipart part (pilot).
+        #[prost(message, tag = "2")]
+        Part(super::PermitPart),
     }
 }
 
@@ -762,6 +769,23 @@ pub struct PermitPut {
     /// 16-byte `CommitId`.
     #[prost(bytes = "vec", tag = "1")]
     pub commit_id: Vec<u8>,
+}
+
+/// A multipart part's permit target (pilot); every field equals the worker's own `PartTarget` and `Accepted`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PermitPart {
+    /// 16-byte `CommitId`, equal to `Accepted.commit_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub commit_id: Vec<u8>,
+    /// 16-byte `UploadId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub upload_id: Vec<u8>,
+    /// 1..=10,000.
+    #[prost(uint32, tag = "3")]
+    pub part_number: u32,
+    /// 16-byte `InternalGenerationId`, the target's.
+    #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
 }
 
 /// A digest.
