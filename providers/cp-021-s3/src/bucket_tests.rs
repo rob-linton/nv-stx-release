@@ -347,7 +347,7 @@ fn render_success_frames_the_bucket_outcomes() {
 
 #[test]
 fn location_constraint_invalid_renders_400_invalid_location_constraint() {
-    // SEAM-07 §3.23 ordinal 40 through SEAM-20's mapping
+    // §3.23 ordinal 40 rendered through the SEAM-20 §3.20 mapping
     let a = crate::adapter::Cp021Adapter::new(
         nv_stx_types::ArtifactDigest([7u8; 32]),
         core::num::NonZeroU64::new(3).expect("non-zero"),
