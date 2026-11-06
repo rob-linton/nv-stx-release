@@ -464,6 +464,10 @@ pub struct VerifiedSession {
     pub access_expires_at_ms: u64,
     /// The session's restriction (§3.7), for the `NodeAdminEvaluator` and the `SessionView`.
     pub restriction: Restriction,
+    /// When the principal authenticated (the session's start), on the same clock as the deadlines.
+    pub auth_time_ms: u64,
+    /// The session's absolute deadline.
+    pub absolute_expires_at_ms: u64,
 }
 
 /// A refused refresh: the code, and the `RefreshReuse` audit event when this very call detected a reused refresh token
@@ -766,6 +770,8 @@ impl<S: SessionStore> Sessions<S> {
             policy_generation: rec.policy_generation,
             access_expires_at_ms: rec.access_expires_at_ms,
             restriction: rec.restriction,
+            auth_time_ms: rec.auth_time_ms,
+            absolute_expires_at_ms: rec.absolute_expires_at_ms,
         }
     }
 

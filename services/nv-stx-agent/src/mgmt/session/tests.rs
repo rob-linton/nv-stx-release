@@ -1,0 +1,373 @@
+//! The node realm's session routes (SEAM-17 §3.10.1; SEAM-14 §3.4, §3.7): login, `GET /v1/me`, logout, and the
+//! listener-authority hook. Every DENY is paired with an ALLOW on the same fixture.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)] // test module; SEAM-01 §3.11
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use nv_stx_types::id::NodeId;
+
+use super::*;
+use crate::bootstrap_store::Journal;
+use crate::journal::store::Store;
+use crate::mgmt::local;
+
+const PW: &str = "correct horse battery staple";
+const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
+
+struct TmpDir(PathBuf);
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn tmp(tag: &str) -> TmpDir {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let p = std::env::temp_dir().join(format!(
+        "nvstx-node-session-{}-{}-{tag}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&p);
+    TmpDir(p)
+}
+
+fn node(last: u8) -> NodeId {
+    let mut b = [0u8; 16];
+    b[0] = 0x40;
+    b[15] = last;
+    NodeId::from_bytes(b).unwrap()
+}
+
+/// A host for node `last` over a fresh journal under `d`.
+fn host(d: &Path, last: u8) -> Arc<ClaimHost> {
+    let j: Arc<Mutex<dyn Journal>> =
+        Arc::new(Mutex::new(Store::open_settled(d, [last; 16]).unwrap()));
+    Arc::new(ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0)
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// The status, the head and the body of one answer from `serve` on a duplex.
+async fn exchange<F, Fut>(request: &[u8], serve: F) -> (u16, String, String)
+where
+    F: FnOnce(tokio::io::DuplexStream) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (mut client, server) = tokio::io::duplex(256 * 1024);
+    let task = tokio::spawn(serve(server));
+    client.write_all(request).await.unwrap();
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).await.unwrap();
+    task.await.unwrap();
+    let text = String::from_utf8(out).unwrap();
+    if text.is_empty() {
+        return (0, String::new(), String::new());
+    }
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (
+        text[9..12].parse().unwrap(),
+        head.to_owned(),
+        body.to_owned(),
+    )
+}
+
+/// One `agent.mgmt` request.
+fn ask(h: &Arc<ClaimHost>, request: &[u8]) -> (u16, String, String) {
+    let h = Arc::clone(h);
+    rt().block_on(exchange(request, move |mut s| async move {
+        respond(&mut s, SOURCE.to_vec(), &h).await;
+    }))
+}
+
+/// The local claim by uid 0 (PR-2's route): the restricted session's access token.
+fn claim(h: &Arc<ClaimHost>, admin: &str) -> String {
+    let body = format!(r#"{{"admin":"{admin}","password":"{PW}"}}"#);
+    let req = format!(
+        "POST /local/v1/node/claim HTTP/1.1\r\nidempotency-key: ik_0123456789ABCDEFGHJKMNPQRS\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let h = Arc::clone(h);
+    let (status, _, body) = rt().block_on(exchange(req.as_bytes(), move |mut s| async move {
+        local::respond(&mut s, 0, &h).await;
+    }));
+    assert_eq!(status, 201, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    v["session"]["access_token"].as_str().unwrap().to_owned()
+}
+
+fn login_request(mechanism: &str, user: &str, password: &str) -> Vec<u8> {
+    let body =
+        format!(r#"{{"mechanism":"{mechanism}","username":"{user}","password":"{password}"}}"#);
+    format!(
+        "POST /v1/auth/sessions HTTP/1.1\r\nhost: node\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn with_auth(method: &str, target: &str, authorization: Option<&str>) -> Vec<u8> {
+    let auth = authorization.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!("{method} {target} HTTP/1.1\r\nhost: node\r\n{auth}\r\n").into_bytes()
+}
+
+fn json(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap()
+}
+
+/// The problem's `detail_code`, or its kind for a concealed refusal (SEAM-20 INV-ERR-06).
+fn detail(body: &str) -> String {
+    let v = json(body);
+    v["detail_code"]
+        .as_str()
+        .or_else(|| v["code"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+/// A successful login's access token.
+fn login(h: &Arc<ClaimHost>, user: &str) -> String {
+    let (status, _, body) = ask(h, &login_request("local", user, PW));
+    assert_eq!(status, 201, "{body}");
+    json(&body)["access_token"].as_str().unwrap().to_owned()
+}
+
+/// The problem body without its per-request ID.
+fn without_request_id(body: &str) -> serde_json::Value {
+    let mut v = json(body);
+    v.as_object_mut().unwrap().remove("request_id");
+    v
+}
+
+/// CT-AUZ-38 (unit half; SEAM-14 INV-AUZ-41): a wrong password for the real administrator and any password for an
+/// unknown name get the same status and body (apart from the request ID) after exactly one hash computation each.
+/// PRESERVE: the right password logs in with one computation and gets an unrestricted password session.
+#[test]
+fn ct_auz_38_unknown_user_and_wrong_password_are_one_answer_after_one_hash() {
+    let d = tmp("ct38");
+    let h = host(&d.0, 9);
+    claim(&h, "admin");
+
+    let before = h.node_login.computed();
+    let (s_wrong, _, b_wrong) = ask(
+        &h,
+        &login_request("local", "admin", "not the password at all"),
+    );
+    let after_wrong = h.node_login.computed();
+    let (s_unknown, _, b_unknown) = ask(&h, &login_request("local", "nobody", PW));
+    let after_unknown = h.node_login.computed();
+    assert_eq!((s_wrong, s_unknown), (401, 401), "{b_wrong} / {b_unknown}");
+    assert_eq!(detail(&b_wrong), "AUZ_LOGIN_FAILED");
+    assert_eq!(without_request_id(&b_wrong), without_request_id(&b_unknown));
+    assert_eq!(
+        after_wrong - before,
+        1,
+        "one computation for the known account"
+    );
+    assert_eq!(
+        after_unknown - after_wrong,
+        1,
+        "one (dummy) computation for the unknown name"
+    );
+
+    // ALLOW
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(h.node_login.computed() - after_unknown, 1);
+    let v = json(&body);
+    assert!(v["access_token"].as_str().unwrap().starts_with("nvx1a_"));
+    assert!(v["refresh_token"].as_str().unwrap().starts_with("nvx1r_"));
+    assert_eq!(v["session"]["restricted_host_maintenance"], false, "S4-14");
+    assert_eq!(v["session"]["assurance"], serde_json::json!(["password"]));
+    assert!(!body.contains(PW), "the password is never echoed");
+}
+
+/// CT-AUZ-46 (unit half; SEAM-14 INV-AUZ-49): node A's token presented to node B is AUZ_TOKEN_INVALID. PRESERVE: the
+/// same token on node A answers `GET /v1/me`, and so does the claim's restricted session (self-service, OD-AUZ-35 (a)).
+#[test]
+fn ct_auz_46_another_nodes_token_is_refused_by_audience() {
+    let (da, db) = (tmp("ct46a"), tmp("ct46b"));
+    let (a, b) = (host(&da.0, 9), host(&db.0, 10));
+    let restricted = claim(&a, "admin");
+    claim(&b, "admin");
+    let token = login(&a, "admin");
+
+    // DENY: A's token at B
+    let (status, head, body) = ask(
+        &b,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(detail(&body), "AUZ_TOKEN_INVALID");
+    assert!(head.contains("www-authenticate: Bearer"));
+
+    // ALLOW: the same token at A
+    let (status, _, body) = ask(
+        &a,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["login"], "admin");
+    assert_eq!(v["roles"], serde_json::json!(["node.admin"]));
+    assert_eq!(v["audience"], Audience::NodeMgmt(node(9)).text());
+    assert_eq!(v["session"]["restricted_host_maintenance"], false);
+    assert!(!body.contains("nvx1"), "no token in /v1/me");
+
+    // ALLOW: the restricted claim session's self-service
+    let (status, _, body) = ask(
+        &a,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {restricted}"))),
+    );
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["session"]["restricted_host_maintenance"], true);
+    assert_eq!(v["session"]["assurance"], serde_json::json!(["local_peer"]));
+}
+
+/// CT-AUZ-12 (management half; SEAM-14 INV-AUZ-14): an S3 SigV4 `Authorization`, a missing header and a malformed
+/// bearer all get the §3.8 401, and a verified caller on an unknown route the concealed 404. PRESERVE: a management
+/// bearer token is accepted on the same route.
+#[test]
+fn ct_auz_12_an_s3_signature_is_not_a_management_credential() {
+    let d = tmp("ct12");
+    let h = host(&d.0, 9);
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let sigv4 = "AWS4-HMAC-SHA256 Credential=NXAAAAAAAAAAAAAAAAAA/20261106/us-east-1/s3/aws4_request, \
+                 SignedHeaders=host;x-amz-date, Signature=0123456789abcdef";
+    for auth in [
+        Some(sigv4),
+        None,
+        Some("Bearer"),
+        Some("Basic YWRtaW46cHc="),
+        Some("Bearer nvx1a_x"),
+    ] {
+        let (status, head, body) = ask(&h, &with_auth("GET", ME_PATH, auth));
+        assert_eq!(status, 401, "{auth:?}: {body}");
+        assert_eq!(detail(&body), "AUZ_TOKEN_INVALID", "{auth:?}");
+        assert!(head.contains("www-authenticate: Bearer"), "{auth:?}");
+    }
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/health", None));
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned()),
+        "CT-MGT-70"
+    );
+
+    // ALLOW
+    let bearer = format!("Bearer {token}");
+    let (status, _, body) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/nothing-here", Some(&bearer)));
+    assert_eq!(status, 404, "{body}");
+    assert!(json(&body).get("detail_code").is_none(), "concealed");
+}
+
+/// Logout (SEAM-14 §3.7): after `DELETE /v1/auth/sessions/current` the token is AUZ_SESSION_REVOKED. PRESERVE: another
+/// session of the same account keeps working, and a fresh login works.
+#[test]
+fn logout_revokes_only_the_presented_session() {
+    let d = tmp("logout");
+    let h = host(&d.0, 9);
+    claim(&h, "admin");
+    let (one, two) = (login(&h, "admin"), login(&h, "admin"));
+    let (b1, b2) = (format!("Bearer {one}"), format!("Bearer {two}"));
+
+    let (status, _, body) = ask(&h, &with_auth("DELETE", CURRENT_SESSION_PATH, Some(&b1)));
+    assert_eq!(status, 204, "{body}");
+    assert!(body.is_empty());
+
+    // DENY
+    let (status, _, body) = ask(&h, &with_auth("GET", ME_PATH, Some(&b1)));
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(detail(&body), "AUZ_SESSION_REVOKED");
+    let (status, _, body) = ask(&h, &with_auth("DELETE", CURRENT_SESSION_PATH, Some(&b1)));
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_SESSION_REVOKED".to_owned())
+    );
+
+    // ALLOW
+    let (status, _, body) = ask(&h, &with_auth("GET", ME_PATH, Some(&b2)));
+    assert_eq!(status, 200, "{body}");
+    let three = login(&h, "admin");
+    let (status, _, _) = ask(
+        &h,
+        &with_auth("GET", ME_PATH, Some(&format!("Bearer {three}"))),
+    );
+    assert_eq!(status, 200);
+}
+
+/// The listener-authority hook (agreed with S1.17 task 4): `Cluster` is AUZ_DEPENDENCY_UNAVAILABLE with nothing
+/// computed and no fall back to the node realm; `Node` is the node realm's login.
+#[test]
+fn authenticator_for_cluster_is_unavailable_and_never_the_node_realm() {
+    let d = tmp("authority");
+    let h = host(&d.0, 9);
+    claim(&h, "admin");
+    let before = h.node_login.computed();
+    assert!(matches!(
+        authenticator_for(&h, Authority::Cluster),
+        Err(AuthError::DependencyUnavailable)
+    ));
+    assert_eq!(h.node_login.computed(), before, "nothing computed");
+
+    let name = LoginName::new("admin").unwrap();
+    let node_realm = authenticator_for(&h, Authority::Node).unwrap();
+    let v = node_realm
+        .login(&name, &SecretBytes::submitted(PW.as_bytes()), &SOURCE)
+        .unwrap();
+    assert_eq!(h.node_login.computed() - before, 1);
+    assert!(matches!(
+        h.store.active_account_of(v.principal_id),
+        Ok(Some(_))
+    ));
+}
+
+/// Login request refusals: another mechanism is 422 on `mechanism`; the array form and an unknown member are
+/// malformed; none of them hashes. PRESERVE: the well-formed request logs in.
+#[test]
+fn login_refuses_malformed_requests_before_any_hash() {
+    let d = tmp("malformed");
+    let h = host(&d.0, 9);
+    claim(&h, "admin");
+    let before = h.node_login.computed();
+    let (status, _, body) = ask(&h, &login_request("oidc", "admin", PW));
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(detail(&body), "MGT_FIELD_INVALID");
+    assert_eq!(json(&body)["field_errors"][0]["field_id"], "mechanism");
+    for raw in [
+        r#"["local","admin","correct horse battery staple"]"#,
+        r#"{"mechanism":"local","username":"admin","password":"correct horse battery staple","realm":"x"}"#,
+    ] {
+        let req = format!(
+            "POST /v1/auth/sessions HTTP/1.1\r\ncontent-length: {}\r\n\r\n{raw}",
+            raw.len()
+        );
+        let (status, _, body) = ask(&h, req.as_bytes());
+        assert_eq!(
+            (status, detail(&body)),
+            (400, "ERR_MALFORMED_MESSAGE".to_owned()),
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        h.node_login.computed(),
+        before,
+        "no hash for a refused request"
+    );
+    login(&h, "admin");
+}

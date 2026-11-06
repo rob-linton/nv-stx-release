@@ -13,6 +13,45 @@ use crate::meta::Rfc3339Millis;
 /// The local claim route on `agent.mgmt.local` (SEAM-17 §3.10.5).
 pub const LOCAL_CLAIM_PATH: &str = "/local/v1/node/claim";
 
+/// Local-account login (SEAM-17 §3.10.1).
+pub const SESSIONS_PATH: &str = "/v1/auth/sessions";
+/// The caller's session: `GET` inspects (later), `DELETE` logs out (SEAM-17 §3.10.1).
+pub const CURRENT_SESSION_PATH: &str = "/v1/auth/sessions/current";
+/// The caller's identity (SEAM-17 §3.10.1).
+pub const ME_PATH: &str = "/v1/me";
+/// The local-password mechanism.
+pub const MECHANISM_LOCAL: &str = "local";
+
+/// `POST /v1/auth/sessions` request (SEAM-17 §3.10.2 `LoginRequest`). The realm is never in the body: the accepting
+/// listener's authority picks it (SEAM-17 OD-MGT-01; agreed with S1.17 task 4). A server must also refuse the array form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginRequest {
+    /// `local`.
+    pub mechanism: String,
+    /// The login name.
+    pub username: String,
+    /// The password; it travels only in the body.
+    pub password: Secret,
+}
+
+/// `GET /v1/me` body, **interim** (XO ruling Q3, 6 November 2026): the principal, its login, the session's audience,
+/// its node roles and the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeView {
+    /// SEAM-02 `PrincipalId` text form.
+    pub principal_id: String,
+    /// The login name.
+    pub login: String,
+    /// The session's audience text form.
+    pub audience: String,
+    /// The principal's node roles.
+    pub roles: Vec<String>,
+    /// The session presented.
+    pub session: SessionView,
+}
+
 /// The warning of a durable consume whose session issue failed (SEAM-17 §3.10.5, nv-stx7's P5).
 pub const WARNING_LOGIN_REQUIRED: &str = "login_required";
 

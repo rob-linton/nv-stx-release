@@ -5,10 +5,10 @@
 //! - **TLS.** `nv-stx-net`'s `server_config(tls.mgmt, Node)`: TLS 1.3, aws-lc-rs groups, no 0-RTT, no resumption, the
 //!   node's `[MTK leaf, MK certificate]` with or without SNI. ALPN is narrowed to `http/1.1` until an h2 server exists:
 //!   a client offering only `h2` fails the handshake instead of being answered in the wrong protocol.
-//! - **Requests.** No route accepts a request without a session yet, and the only requests SEAM-17 admits without one
-//!   are the §3.10.1 authentication entry points (OD-MGT-27 (b)), which arrive with local accounts. So every request
-//!   gets the §3.8 `authentication_required` problem: 401, kind `unauthenticated`, `AUZ_TOKEN_INVALID`, with no
-//!   pass/fail body (CT-MGT-70), then the connection closes.
+//! - **Requests** go to the node realm's session routes ([`super::session`], S1.5 PR-3). The only request served
+//!   without a session is the §3.10.1 login (OD-MGT-27 (b)). Every other request without a valid bearer token gets the
+//!   §3.8 `authentication_required` problem: 401, kind `unauthenticated`, `AUZ_TOKEN_INVALID`, with no pass/fail body
+//!   (CT-MGT-70). The connection closes after one request.
 //! - **Pre-authentication bound** (interim, agent-local): at most [`MAX_CONNECTIONS`] connections in a handshake or
 //!   request at once; over it a connection is reset with nothing rendered. Each handshake and each request head has
 //!   its own deadline and the head its byte cap. SEAM-21's per-source budgets and `ADM_PREAUTH_BUDGET` are owed.
@@ -19,24 +19,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-use nv_stx_errors::map::problem::{Problem, ProblemRetry, http_status_for};
-use nv_stx_errors::{ErrorCode, auz, net, registry};
+use nv_stx_errors::{ErrorCode, net};
 use nv_stx_kernel::ids::{self, Agent};
 use nv_stx_net::tls::{NodeCertSource, ServerIdentity, TlsConfigError, TlsPolicyId, server_config};
 use nv_stx_types::DomainError;
 use nv_stx_types::id::{IdEntropy, RequestKind};
 use rustls::ServerConfig;
 use rustls::sign::CertifiedKey;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
+
+use super::local::ClaimHost;
+use super::session;
 
 /// Connections in a handshake or request at once (interim pre-authentication bound).
 pub(crate) const MAX_CONNECTIONS: usize = 32;
 /// The TLS handshake deadline.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The request-head deadline, after the handshake.
+/// The request deadline, after the handshake: the whole request and its answer.
 pub(crate) const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// The request-head byte cap.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -96,21 +97,35 @@ pub(crate) fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     sock.listen(ACCEPT_BACKLOG)
 }
 
-/// Serves every listener until the task is dropped.
-pub(crate) async fn serve(listeners: Vec<TcpListener>, tls: Arc<ServerConfig>) {
+/// Serves every listener until the task is dropped; requests go to the node realm's session routes on `host`.
+pub(crate) async fn serve(
+    listeners: Vec<TcpListener>,
+    tls: Arc<ServerConfig>,
+    host: Arc<ClaimHost>,
+) {
     let acceptor = TlsAcceptor::from(tls);
     let gate = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut loops = tokio::task::JoinSet::new();
     for l in listeners {
-        loops.spawn(accept_loop(l, acceptor.clone(), Arc::clone(&gate)));
+        loops.spawn(accept_loop(
+            l,
+            acceptor.clone(),
+            Arc::clone(&gate),
+            Arc::clone(&host),
+        ));
     }
     while loops.join_next().await.is_some() {}
 }
 
-async fn accept_loop(l: TcpListener, acceptor: TlsAcceptor, gate: Arc<Semaphore>) {
+async fn accept_loop(
+    l: TcpListener,
+    acceptor: TlsAcceptor,
+    gate: Arc<Semaphore>,
+    host: Arc<ClaimHost>,
+) {
     loop {
-        let tcp = match l.accept().await {
-            Ok((tcp, _)) => tcp,
+        let (tcp, peer) = match l.accept().await {
+            Ok(accepted) => accepted,
             Err(e) => {
                 tracing::warn!(listener = "agent.mgmt", error = %e, "accept failed");
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -125,50 +140,25 @@ async fn accept_loop(l: TcpListener, acceptor: TlsAcceptor, gate: Arc<Semaphore>
             continue;
         };
         let acceptor = acceptor.clone();
+        let host = Arc::clone(&host);
         tokio::spawn(async move {
             let _permit = permit;
-            handle(tcp, acceptor).await;
+            handle(tcp, peer, acceptor, host).await;
         });
     }
 }
 
-async fn handle(tcp: TcpStream, acceptor: TlsAcceptor) {
+async fn handle(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, host: Arc<ClaimHost>) {
     let Ok(Ok(mut tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
     else {
         return;
     };
-    let Ok(Some(head)) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut tls)).await else {
-        return;
-    };
-    if request_line(&head).is_none() {
-        return;
-    }
-    let reply = match request_id() {
-        Some(rq) => unauthenticated(&rq),
-        None => return,
-    };
-    let _ = tls.write_all(&reply).await;
-    let _ = tls.shutdown().await;
-}
-
-/// The request head up to (not including) the blank line; `None` at EOF, an I/O error or over [`MAX_HEAD_BYTES`].
-pub(crate) async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 2048];
-    loop {
-        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            buf.truncate(end);
-            return Some(buf);
-        }
-        if buf.len() >= MAX_HEAD_BYTES {
-            return None;
-        }
-        let n = s.read(&mut chunk).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        buf.extend_from_slice(chunk.get(..n)?);
-    }
+    // the request deadline covers the whole request and the handler, as the head deadline did before
+    let _ = tokio::time::timeout(
+        HEAD_TIMEOUT,
+        session::respond(&mut tls, session::source_key(peer), &host),
+    )
+    .await;
 }
 
 /// The method and target of an HTTP/1.x request line; `None` for anything else.
@@ -202,45 +192,6 @@ pub(crate) fn request_id() -> Option<String> {
     ids::mint::<Agent, RequestKind>(&mut OsEntropy(SystemRandom::new()))
         .ok()
         .map(|id| id.to_text())
-}
-
-/// The complete 401 response: SEAM-17 §3.8 `authentication_required` (SEAM-20 §3.21 document).
-pub(crate) fn unauthenticated(request_id: &str) -> Vec<u8> {
-    let body = registry::lookup(auz::AUZ_TOKEN_INVALID)
-        .and_then(|entry| {
-            let kind = entry.kind().public_code();
-            let p = Problem {
-                type_uri: format!("urn:nv-stx:problem:{kind}"),
-                title: entry.kind().title().to_owned(),
-                status: http_status_for(entry),
-                code: kind.to_owned(),
-                detail_code: Some(entry.name().to_owned()),
-                detail: entry.message().to_owned(),
-                request_id: request_id.to_owned(),
-                retry: ProblemRetry {
-                    class: entry.retry(),
-                    after_ms: None,
-                },
-                effect: entry.effect(),
-                reconcile: None,
-                operation_id: None,
-                field_errors: Vec::new(),
-                params: None,
-                guard: None,
-                origin: None,
-                vendor: None,
-            };
-            serde_json::to_vec(&p).ok()
-        })
-        .unwrap_or_default();
-    let mut out = format!(
-        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/problem+json\r\ncontent-length: {}\r\n\
-         www-authenticate: Bearer\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
-        body.len()
-    )
-    .into_bytes();
-    out.extend_from_slice(&body);
-    out
 }
 
 #[cfg(test)]

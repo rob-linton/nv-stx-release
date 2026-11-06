@@ -12,6 +12,7 @@ use nv_stx_errors::map::problem::is_request_id;
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use rustls::pki_types::ServerName;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
 use super::*;
@@ -66,8 +67,14 @@ async fn listen(id: &NodeIdentity) -> SocketAddr {
     let l = bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
     let addr = l.local_addr().unwrap();
     let cfg = tls_config(Arc::clone(&id.certified)).unwrap();
-    tokio::spawn(serve(vec![l], cfg));
+    tokio::spawn(serve(vec![l], cfg, host(id)));
     addr
+}
+
+/// The node realm's session host over the identity's own journal.
+fn host(id: &NodeIdentity) -> Arc<ClaimHost> {
+    let j: Arc<std::sync::Mutex<dyn crate::bootstrap_store::Journal>> = id.journal.clone();
+    Arc::new(ClaimHost::open(j, id.node_id, 1_762_400_000_000).unwrap().0)
 }
 
 /// One request over a client built from `pin` with `alpn`; the whole response, or the handshake error.
@@ -173,6 +180,4 @@ fn bind_failures_carry_their_net_codes() {
         bind_code(&io::Error::from(io::ErrorKind::AddrNotAvailable)),
         Some(net::NET_BIND_ADDRESS_ABSENT)
     );
-    let unauth = String::from_utf8(unauthenticated("rq_00000000000000000000000000")).unwrap();
-    assert!(unauth.contains("content-length: "));
 }
