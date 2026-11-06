@@ -5,10 +5,13 @@
 //! the node's `MK` certificate (SEAM-13 `mgmt-tls-v1`). WP-D0-04 task 4 adds the local, offline `core enable|disable`
 //! (SEAM-19 §3.16, SEAM-17 §3.24.2). WP-D0-05 S1.5 PR-2 adds `node claim` over `agent.mgmt.local` (SEAM-17 §3.10.5).
 //! WP-D0-07 S1.7 PR-3 adds the remote `plugins upload` and `plugins uploads show|delete` (SEAM-17 §3.14.2).
+//! S1.8 task 2 adds `development enable|disable` over `agent.admin.local` and `development status` over
+//! `agent.mgmt.local` (SEAM-17 §3.18.2).
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
 mod core;
+mod development;
 mod local;
 mod remote;
 mod sys;
@@ -35,6 +38,16 @@ fn main() -> ExitCode {
             &mut stdout,
             &mut stderr,
         ));
+    }
+    // S1.8 task 2: `development enable|disable|status`, the local sockets only
+    if let Some(argv) = argv.as_deref().filter(|a| development::is_development(a)) {
+        return match development::parse_argv(argv) {
+            Ok(d) => ExitCode::from(development::run(&d, &mut stdout, &mut stderr)),
+            Err(e) => {
+                let _ = writeln!(stderr, "nv-stxctl: {e}\n{}", development::USAGE);
+                ExitCode::from(remote::EXIT_USAGE)
+            }
+        };
     }
     // WP-D0-05 S1.5 PR-2: `node claim` is the agent.mgmt.local path
     if let Some(argv) = argv.as_deref().filter(|a| local::is_local(a)) {

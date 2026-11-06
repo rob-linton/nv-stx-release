@@ -507,3 +507,105 @@ fn a_clean_stop_writes_the_folded_refusals() {
         "the window's record, then the stop's with the folded count"
     );
 }
+
+fn status_request(method: &str, extra: &str) -> Vec<u8> {
+    format!("{method} {DEVELOPMENT_STATUS_PATH} HTTP/1.1\r\nhost: localhost\r\n{extra}\r\n")
+        .into_bytes()
+}
+
+/// A claim host over a development card's journal, with its state machine.
+fn dev_host(d: &std::path::Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
+    let c = crate::devmode::tests::dev_card(d, true);
+    let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
+    let (h, _) = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000).unwrap();
+    (Arc::new(h.with_devmode(Some(Arc::clone(&c.dev)))), c)
+}
+
+/// DENY then ALLOW (SEAM-17 §3.10.4, OD-MGT-13; SEAM-12 INV-NET-36): `GET /local/v1/development` is refused 403
+/// `MGT_LOCAL_ONLY_OPERATION` to uid 1000 and served 200 to uid 0 with the mode, the epoch and the eight checks, in
+/// table order; the read writes nothing. A non-root refusal here is not audited (seam note: no MGT audit_code names the
+/// route).
+#[test]
+fn the_development_status_is_node_root_only() {
+    let d = tmp("dev-status");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, c) = dev_host(&d.0);
+    let before = c.frames().len();
+    let (status, body) = ask(&h, 1000, &status_request("GET", ""));
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(detail(&body), "MGT_LOCAL_ONLY_OPERATION");
+    // PRESERVE
+    let (status, body) = ask(&h, 0, &status_request("GET", ""));
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["mode"], "production");
+    assert_eq!(v["development_epoch"], "1");
+    assert_eq!(v["production_eligible"], true);
+    assert_eq!(v["verification_policy"], "production_signed");
+    let checks: Vec<&str> = v["preconditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["check"].as_str().unwrap())
+        .collect();
+    assert_eq!(checks, crate::devmode::CHECKS);
+    assert_eq!(c.frames().len(), before, "a read writes nothing");
+    // after an enable the view follows the persisted record
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let (status, body) = ask(&h, 0, &status_request("GET", ""));
+    assert_eq!(status, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["mode"], "development");
+    assert_eq!(v["development_epoch"], "2");
+    assert_eq!(v["history"].as_array().unwrap().len(), 1);
+}
+
+/// DENY, uid 0: the status route takes only a bodiless GET (another method is the concealed 404; a body is malformed),
+/// and a host with no state machine answers `ERR_DEPENDENCY_UNAVAILABLE`, never a default view.
+#[test]
+fn the_development_status_refuses_anything_but_a_bodiless_get() {
+    let d = tmp("dev-status-refusals");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, _c) = dev_host(&d.0);
+    let (status, body) = ask(&h, 0, &status_request("POST", "content-length: 0\r\n"));
+    assert_eq!((status, detail(&body).as_str()), (404, "not_found"));
+    let (status, body) = ask(&h, 0, &status_request("GET", "content-length: 2\r\n"));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (400, "ERR_MALFORMED_MESSAGE")
+    );
+    let d2 = tmp("dev-status-none");
+    std::fs::create_dir_all(&d2.0).unwrap();
+    let (bare, _) = host(&d2.0);
+    let (status, body) = ask(&bare, 0, &status_request("GET", ""));
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(detail(&body), "ERR_DEPENDENCY_UNAVAILABLE");
+}
+
+/// DENY (SEAM-12 INV-NET-36): the mode never changes through `agent.mgmt.local`: uid 0 posting the enable route here
+/// gets the concealed 404 and nothing is written.
+#[test]
+fn the_enable_route_does_not_exist_on_the_local_socket() {
+    let d = tmp("dev-enable-local");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, c) = dev_host(&d.0);
+    let before = c.frames().len();
+    let body = r#"{"disposable_data_area":"a","reason":"r"}"#;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nhost: localhost\r\nidempotency-key: {KEY}\r\ncontent-length: {}\r\n\r\n{body}",
+        super::super::admin::ENABLE_PATH,
+        body.len()
+    );
+    let (status, resp) = ask(&h, 0, req.as_bytes());
+    assert_eq!((status, detail(&resp).as_str()), (404, "not_found"));
+    assert_eq!(c.frames().len(), before);
+    assert_eq!(
+        c.dev.state().mode,
+        nv_stx_config::devmode::NodeMode::Production
+    );
+}

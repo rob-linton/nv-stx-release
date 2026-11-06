@@ -323,6 +323,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         Binds {
             node: binds,
             cluster: cluster_binds,
+            dedicated_card,
         },
         platform,
     ) = match preflight(&a) {
@@ -410,6 +411,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             Ok(h) => h,
             Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
         };
+    // the development-mode state machine (S1.8 tasks 2-3) over the same journal and floors: the mode the package
+    // verification policy reads, the status view and the agent.admin.local transitions. The identity start read the
+    // same 0x8050 history first, so a refusal here is unexpected; without it the node verifies under the production
+    // policy and its mode cannot change (fail closed)
+    let devmode = match crate::devmode::DevMode::open(
+        node.floors.clone(),
+        node.journal.clone(),
+        *node.node_id.as_bytes(),
+        dedicated_card,
+        now.saturating_mul(1000),
+    ) {
+        Ok(d) => Some(std::sync::Arc::new(d)),
+        Err(e) => {
+            tracing::warn!(error = %e, "development mode: the mode state is unavailable; production policy only");
+            None
+        }
+    };
     // the packages store behind the upload routes (S1.7 PR-1)
     #[cfg(feature = "bed-probe-root")]
     let bed_state = a.state_root.as_deref();
@@ -433,8 +451,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             platform,
             now.saturating_mul(1000),
             node.journal.clone(),
+            devmode.clone(),
         ))
-        .with_footprint(footprint);
+        .with_footprint(footprint)
+        .with_devmode(devmode.clone());
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),
@@ -550,6 +570,29 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     });
     let at_stop = std::sync::Arc::clone(&claim_host);
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
+    // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
+    // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
+    // change, which is the safe side (the socket's directory must be closed to group writes; a bed's umask may not be)
+    let admin_path = devmode.and_then(|dev| match mgmt::admin::bind(&runtime_dir) {
+        Ok(l) => {
+            let path = l.path().to_path_buf();
+            let spawned = std::thread::Builder::new()
+                .name("nvstx-admin-local".to_owned())
+                .spawn(move || mgmt::admin::serve(&l, &dev));
+            match spawned {
+                Ok(_) => Some(path),
+                Err(e) => {
+                    tracing::warn!(error = %e, "agent.admin.local: the serving thread did not start");
+                    let _ = std::fs::remove_file(&path);
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = ?e, "agent.admin.local cannot bind; development mode cannot change");
+            None
+        }
+    });
     let _node = node;
     let _ownership = ownership;
     loop {
@@ -558,6 +601,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             event => {
                 // only this process's own socket is removed (SEAM-19 §3.9)
                 let _ = std::fs::remove_file(&local_path);
+                if let Some(p) = &admin_path {
+                    let _ = std::fs::remove_file(p);
+                }
                 // a clean stop writes the refusal fold's outstanding counts (SEAM-18 §3.7)
                 if matches!(event, Some(SignalEvent::Stop(_))) {
                     let host = std::sync::Arc::clone(&at_stop);
@@ -646,11 +692,13 @@ pub(crate) fn preflight(
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
     // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
     let (_node, platform) = facts::admit(&bom, &snapshot)?;
+    let dedicated_card = loaded.config.development.dedicated_card;
     let m = loaded.config.management;
     Ok((
         Binds {
             node: m.bind,
             cluster: m.cluster_bind,
+            dedicated_card,
         },
         platform,
     ))
@@ -662,6 +710,8 @@ pub(crate) struct Binds {
     pub(crate) node: Vec<std::net::SocketAddr>,
     /// `agent.mgmt.cluster` (SEAM-12 0x0007); empty binds no cluster listener.
     pub(crate) cluster: Vec<std::net::SocketAddr>,
+    /// `[development] dedicated_card`: the one development-mode precondition with a live source in this build.
+    pub(crate) dedicated_card: bool,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

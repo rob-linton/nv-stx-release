@@ -752,6 +752,158 @@ claim_class=3
 mode={}
 mode.production={}
 
+== kind-dev-mode-enable
+hex: 08011210a02000000000000000000000000000201882802822180a14080212106e640000000000000000000000000001100428b59a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420512031892214a210a14080212106e64000000000000000000000000000112096e6f
+hex: 64655f6d6f646550055a020a00980103aa0106120408021002
+kind=dev.mode.enable
+reencode=identical
+schema_version=1
+event_id=a0200000000000000000000000000020
+kind_code=655362
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456821
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_mode
+action=5
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.development={}
+mode.development.epoch=2
+mode.development.signature_policy=2
+
+== kind-dev-mode-disable
+hex: 08011210a02100000000000000000000000000211883802822180a14080212106e640000000000000000000000000001100428b69a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420512031892214a210a14080212106e64000000000000000000000000000112096e6f
+hex: 64655f6d6f646550065a020a00980103aa01020a00
+kind=dev.mode.disable
+reencode=identical
+schema_version=1
+event_id=a0210000000000000000000000000021
+kind_code=655363
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456822
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_mode
+action=6
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-dev-mode-refused
+hex: 08011210a02200000000000000000000000000221884802822180a14080212106e640000000000000000000000000001100428b79a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420c1a0a08e80710e80718e9f4014a210a14080212106e640000000000000000000000
+hex: 00000112096e6f64655f6d6f646550055a1c121a0a184d47545f4c4f43414c5f4f4e4c595f4f5045524154494f4e980103aa01020a00
+kind=dev.mode.refused
+reencode=identical
+schema_version=1
+event_id=a0220000000000000000000000000022
+kind_code=655364
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456823
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.local_peer={}
+actor.local_peer.uid=1000
+actor.local_peer.gid=1000
+actor.local_peer.pid=31337
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_mode
+action=5
+outcome={}
+outcome.denied={}
+outcome.denied.reason=MGT_LOCAL_ONLY_OPERATION
+claim_class=3
+mode={}
+mode.production={}
+
+== dev-mode-refused-precondition
+hex: 08011210a02300000000000000000000000000231884802822180a14080212106e640000000000000000000000000001100428b89a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420512031892214a210a14080212106e64000000000000000000000000000112096e6f
+hex: 64655f6d6f646550055a1b12190a174d47545f4d4f44455f454e5452595f52454a4543544544980103aa0106120408021002
+kind=dev.mode.refused
+reencode=identical
+schema_version=1
+event_id=a0230000000000000000000000000023
+kind_code=655364
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456824
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_mode
+action=5
+outcome={}
+outcome.denied={}
+outcome.denied.reason=MGT_MODE_ENTRY_REJECTED
+claim_class=3
+mode={}
+mode.development={}
+mode.development.epoch=2
+mode.development.signature_policy=2
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

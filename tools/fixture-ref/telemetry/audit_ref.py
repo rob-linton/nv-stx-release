@@ -585,6 +585,10 @@ K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
 UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
+# development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
+# SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
+K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
+LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 
 
 def eid(n):
@@ -719,6 +723,32 @@ def goldens():
                   actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
         g[name] = ev
+    # development mode: the transitions by node-root (its SO_PEERCRED uid, gid and pid), the node as the target
+    # (`node_mode`), RuntimeObserved, no details member. enable is stamped development at the new epoch, signature
+    # policy bypassed; disable is stamped production (enforced from that record on)
+    for n, kind, name, action, mode in (
+            (32, K_DEV_ENABLE, "kind-dev-mode-enable", LOCAL_DEVELOPMENT_ENABLE,
+             {"development": {"epoch": 2, "signature_policy": 2}}),
+            (33, K_DEV_DISABLE, "kind-dev-mode-disable", LOCAL_DEVELOPMENT_DISABLE, {"production": {}})):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=action, request_id=b"",
+                  claim_class=3, mode=mode, target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+        g[name] = ev
+    # ... a non-root peer refused before its body (the local peer as the actor, the node still in production) ...
+    ev = base(34, K_DEV_REFUSED)
+    ev.update(source=agent, actor={"local_peer": {"uid": 1000, "gid": 1000, "pid": 31337}},
+              action=LOCAL_DEVELOPMENT_ENABLE, request_id=b"", claim_class=3,
+              outcome={"denied": {"reason": "MGT_LOCAL_ONLY_OPERATION"}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+    g["kind-dev-mode-refused"] = ev
+    # ... and an entry refused to node-root, from development at epoch 2 (an enable while already in development,
+    # nothing changed)
+    ev = base(35, K_DEV_REFUSED)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_DEVELOPMENT_ENABLE,
+              request_id=b"", claim_class=3, outcome={"denied": {"reason": "MGT_MODE_ENTRY_REJECTED"}},
+              mode={"development": {"epoch": 2, "signature_policy": 2}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+    g["dev-mode-refused-precondition"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

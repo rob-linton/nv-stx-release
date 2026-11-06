@@ -50,7 +50,7 @@ pub(crate) enum Terminal<'a> {
 pub(crate) const FALLBACK_CODE: &str = "ERR_INTERNAL";
 
 /// `code` when it is a SEAM-20 code name (`[A-Z][A-Z0-9_]{0,63}`, the codec's rule), else [`FALLBACK_CODE`].
-fn error_code(code: &str) -> &str {
+pub(crate) fn error_code(code: &str) -> &str {
     let b = code.as_bytes();
     let named = b.first().is_some_and(u8::is_ascii_uppercase)
         && b.len() <= 64

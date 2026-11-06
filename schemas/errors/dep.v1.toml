@@ -5,7 +5,8 @@ x-nv-stx-seam-version = "1.0"
 # Meanings: SEAM-19 §6 and the §3.15 verification steps. Kind and retry: SEAM-20 §3.6 DEP rows (SEAM-19 §6 gives
 # free-text retry and no kind, so only the codes §3.6 classifies are registered here). Ordinals 1-19 follow SEAM-19 §6
 # table order of the classified codes; a code classified later takes the next free ordinal (SEAM-20 §3.6; 20-25 since
-# SEAM-20 0.20; 26, DEP_HELPER_REFUSED, since 0.25). The
+# SEAM-20 0.20; 26, DEP_HELPER_REFUSED, since 0.25; 27, DEP_MODE_EPOCH_STALE, code first in the development-mode
+# PR, its §3.6 row owed to the docs PR). The
 # retired-before-first-use DEP_JOURNAL_UNAVAILABLE and DEP_STATE_BUDGET_EXHAUSTED are never registered (host-journal
 # persistence failures are SEAM-17's MGT_LOCAL_PERSIST_FAILED). Default effect `none` for every code but one: a
 # verification or readiness refusal happens before any side effect (SEAM-19 INV-DEP-13). The exceptions since 0.20
@@ -361,3 +362,20 @@ message        = "The root helper refused the request or the card's state; an op
 status         = "active"
 since          = "0.25"
 source         = "SEAM-19 §6, §3.6 prepare rules (0.30), INV-DEP-66, CT-DEP-80; SEAM-20 §3.6"
+
+# Pilot, code first (nv-stx3's ruling of 7 November 2026; the SEAM-19 §6 and SEAM-20 §3.6 rows go to the docs PR):
+# kind `fenced` as SEAM-17 §3.8 maps `mode_epoch_stale` and its §3.14.2 epoch-change row, retry `no` because SEAM-19 §6
+# says "not retryable in that epoch" (the same work under the current epoch is a new request), effect `none`: the
+# refusal comes before the stale work is committed (a staged verification under the old epoch is never journalled).
+[[code]]
+name           = "DEP_MODE_EPOCH_STALE"
+ordinal        = 27
+kind           = "fenced"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "dep.mode_epoch_stale"
+message        = "The work was bound to a development epoch that is no longer current; start it again under the current mode."
+status         = "active"
+since          = "1.0"
+source         = "(ADMIN §5.2 L200; DIST §2.1 L55); SEAM-19 §3.21, §6; SEAM-17 §3.8; SEAM-20 §3.6 (row owed to the docs PR)"

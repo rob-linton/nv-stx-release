@@ -878,3 +878,38 @@ fn login_and_logout_write_their_session_audit_records() {
     );
     assert_eq!(session_events(&store).len(), 2);
 }
+
+/// DENY (SEAM-12 INV-NET-36, SEAM-17 INV-MGT-23): the development routes are never served on `agent.mgmt` or
+/// `agent.mgmt.cluster`, even to the node's administrator: on `agent.mgmt` enable, disable and the status answer the
+/// concealed 404; on `agent.mgmt.cluster` the node credential is refused before any route (the cluster realm fails
+/// closed with `AUZ_DEPENDENCY_UNAVAILABLE`).
+#[test]
+fn development_routes_do_not_exist_on_the_tcp_listeners() {
+    let d = tmp("dev-tcp");
+    let a = host(&d.0, 15);
+    claim(&a, "admin");
+    let token = login(&a, "admin");
+    let body = r#"{"disposable_data_area":"a","reason":"r"}"#;
+    for (method, target) in [
+        ("POST", crate::mgmt::admin::ENABLE_PATH),
+        ("POST", crate::mgmt::admin::DISABLE_PATH),
+        ("GET", crate::mgmt::local::DEVELOPMENT_STATUS_PATH),
+    ] {
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {token}\r\n\
+             idempotency-key: ik_0123456789ABCDEFGHJKMNPQRS\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        for (authority, want) in [
+            (Authority::Node, (404, "not_found")),
+            (Authority::Cluster, (503, "AUZ_DEPENDENCY_UNAVAILABLE")),
+        ] {
+            let (status, _, resp) = ask_on(&a, authority, req.as_bytes());
+            assert_eq!(
+                (status, detail(&resp).as_str()),
+                want,
+                "{method} {target} {authority:?}: {resp}"
+            );
+        }
+    }
+}
