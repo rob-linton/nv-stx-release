@@ -412,6 +412,57 @@ pub fn head_condition_holds(head: Option<&Versioned<ObjectHead>>, cond: HeadCond
     }
 }
 
+/// TiKV's `WriteConflict.reason` for a pessimistic lock that lost to a write committed after its `for_update_ts`
+/// (kvrpcpb `WriteConflict.Reason::PessimisticRetry`; the field is a raw `i32` in the client's generated code).
+const REASON_PESSIMISTIC_RETRY: i32 = 2;
+
+/// How many times a locking read is re-acquired after a [`REASON_PESSIMISTIC_RETRY`] conflict before it is
+/// `MD_CONFLICT`. Each try fetches a fresh `for_update_ts` and returns the newest committed value, which the caller
+/// re-checks, so a retry never hides a state change (TiDB retries the same answer the same way).
+const LOCK_RETRIES: u32 = 16;
+
+/// The key errors inside a client failure (a lock request reports them wrapped in `PessimisticLockError`).
+fn key_errors(e: &tikv_client::Error) -> Vec<&tikv_client::ProtoKeyError> {
+    use tikv_client::Error as E;
+    match e {
+        E::KeyError(k) => vec![k.as_ref()],
+        E::PessimisticLockError { inner, .. } => key_errors(inner),
+        E::MultipleKeyErrors(v) | E::ExtractedErrors(v) => v.iter().flat_map(key_errors).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every key error is a write conflict that a fresh locking read resolves (module doc: "Locks").
+fn pessimistic_retry(e: &tikv_client::Error) -> bool {
+    let ks = key_errors(e);
+    !ks.is_empty()
+        && ks.iter().all(|k| {
+            k.conflict
+                .as_ref()
+                .is_some_and(|c| c.reason == REASON_PESSIMISTIC_RETRY)
+        })
+}
+
+/// The kind of a TiKV answer mapped to `MD_CONFLICT`, for the log line (never the key bytes).
+fn conflict_kind(e: &tikv_client::Error) -> &'static str {
+    let ks = key_errors(e);
+    if ks.iter().any(|k| k.deadlock.is_some()) {
+        "deadlock"
+    } else if pessimistic_retry(e) {
+        "write-conflict:pessimistic-retry"
+    } else if ks.iter().any(|k| k.conflict.is_some()) {
+        "write-conflict"
+    } else if ks.iter().any(|k| k.locked.is_some()) {
+        "locked"
+    } else if ks.iter().any(|k| k.already_exist.is_some()) {
+        "already-exists"
+    } else if matches!(e, tikv_client::Error::DuplicateKeyInsertion) {
+        "duplicate-key"
+    } else {
+        "other-key-error"
+    }
+}
+
 /// The SEAM-03 class of a TiKV client failure. Never a success, an empty answer or a fallback (INV-MD-18, -19).
 pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> MdError {
     use tikv_client::Error as E;
@@ -432,7 +483,15 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
         | E::MultipleKeyErrors(_)
         | E::ExtractedErrors(_)
         | E::ResolveLockError(_)
-        | E::DuplicateKeyInsertion => conflict(),
+        | E::DuplicateKeyInsertion => {
+            // which TiKV answer became MD_CONFLICT (the concurrent-UploadPart conflicts of 7 November 2026 could not be
+            // told apart without it); the kind only, never key bytes (they carry object keys, SEAM-18)
+            tracing::warn!(
+                tikv.conflict = conflict_kind(e),
+                "cp-019: MD_CONFLICT from a TiKV key error"
+            );
+            conflict()
+        }
         E::RegionError(_)
         | E::LeaderNotFound { .. }
         | E::NoCurrentRegions
@@ -975,7 +1034,18 @@ impl TikvTxn<'_> {
         // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
         let key = k.encode(&self.scope)?;
         let got = if lock {
-            self.txn.get_for_update(key.clone()).await
+            // A lock that loses to a write committed after its for_update_ts (another transaction held the same key and
+            // committed while this one waited: concurrent part re-uploads all lock their one upload record) is taken
+            // again with a fresh for_update_ts, at most LOCK_RETRIES times. The read returns the newest committed
+            // value, which the caller checks, so this changes no outcome; it only stops a lock wait from failing the
+            // whole transaction (bed, 7 November 2026: IO_PUBLISH_CONFLICT after three whole-transaction retries).
+            let mut tries = 0u32;
+            loop {
+                match self.txn.get_for_update(key.clone()).await {
+                    Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => tries += 1,
+                    r => break r,
+                }
+            }
         } else {
             self.txn.get(key.clone()).await
         }

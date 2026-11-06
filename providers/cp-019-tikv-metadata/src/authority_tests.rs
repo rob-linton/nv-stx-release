@@ -172,6 +172,48 @@ fn client_errors_map_to_their_seam_03_class() {
     );
 }
 
+// tikv-client keeps its proto module private, so the nested WriteConflict can only be reached through Default
+#[allow(clippy::field_reassign_with_default)]
+fn write_conflict(reason: i32) -> tikv_client::Error {
+    let mut k = tikv_client::ProtoKeyError::default();
+    k.conflict = Some(Default::default());
+    k.conflict.as_mut().unwrap().reason = reason;
+    tikv_client::Error::KeyError(Box::new(k))
+}
+
+#[test]
+fn only_a_pessimistic_retry_conflict_is_taken_again_in_place() {
+    use tikv_client::Error as E;
+    let wrap = |inner: E| E::PessimisticLockError {
+        inner: Box::new(inner),
+        success_keys: Vec::new(),
+    };
+    // the lock lost to a write committed after its for_update_ts: lock again with a fresh one
+    let retry = wrap(write_conflict(REASON_PESSIMISTIC_RETRY));
+    assert!(pessimistic_retry(&retry));
+    assert_eq!(conflict_kind(&retry), "write-conflict:pessimistic-retry");
+    assert!(pessimistic_retry(&E::MultipleKeyErrors(vec![
+        write_conflict(REASON_PESSIMISTIC_RETRY),
+        write_conflict(REASON_PESSIMISTIC_RETRY),
+    ])));
+    // every other conflict, a deadlock, a lock and a non-key error stay MD_CONFLICT for the caller's whole-txn retry
+    assert!(!pessimistic_retry(&wrap(write_conflict(0))));
+    assert!(!pessimistic_retry(&E::MultipleKeyErrors(vec![
+        write_conflict(REASON_PESSIMISTIC_RETRY),
+        write_conflict(0),
+    ])));
+    assert!(!pessimistic_retry(&E::MultipleKeyErrors(Vec::new())));
+    let dl = wrap(E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        deadlock: Some(Default::default()),
+        ..Default::default()
+    })));
+    assert!(!pessimistic_retry(&dl));
+    assert_eq!(conflict_kind(&dl), "deadlock");
+    assert!(!pessimistic_retry(&E::KeyError(Box::default())));
+    assert!(!pessimistic_retry(&E::StringError("x".into())));
+    assert_eq!(code(&map_client_error(&retry, None)), md::MD_CONFLICT);
+}
+
 /// The unavailable answer's logged cause names the client error and the region error's field from a fixed vocabulary,
 /// never the error's text (which can carry key bytes, INV-MD-41).
 #[test]
