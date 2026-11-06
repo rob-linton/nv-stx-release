@@ -54,7 +54,8 @@ use nv_stx_types::context::{AdmissionRef, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
-    InternalGenerationId, ManifestKind, NamespaceId, NodeId, SecurityDomainKind, UploadId,
+    InternalGenerationId, ManifestKind, NamespaceId, NodeId, OutboxEventKind, SecurityDomainKind,
+    UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -1081,12 +1082,19 @@ impl SessionExec {
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // WP-D0-13 task 6: the ID of the `gc.handoff` event the DELETE commits with
+        let Ok(handoff_event_id) = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+        else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
             key: &key,
             generation,
             commit_id,
+            handoff_event_id,
+            now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
         };
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);
@@ -1206,6 +1214,11 @@ impl SessionExec {
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // WP-D0-13 task 6: the ID of the `gc.handoff` event an Abort commits with (drawn for Create too, unused)
+        let Ok(handoff_event_id) = ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new())
+        else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
         let req = UploadRequest {
             ctx: &a.ctx,
             bucket,
@@ -1216,6 +1229,7 @@ impl SessionExec {
             now_ns: unix_ns(),
             placement_generation: a.placement,
             checksum_alg: t.checksum_alg,
+            handoff_event_id,
         };
         let md = self.host.meta.authority();
         let done = match op {

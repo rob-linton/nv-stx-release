@@ -73,6 +73,7 @@ fn upload_req<'a>(ctx: &'a RequestContext, k: &'a ObjectKey, commit: u8) -> Uplo
         now_ns: 1_762_000_000_000_000_000,
         placement_generation: 7,
         checksum_alg: 0,
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
     }
 }
 
@@ -1433,4 +1434,42 @@ fn complete_reads_its_parts_in_batches_not_once_per_part() {
         io::IO_PUBLISH_CONFLICT
     );
     assert_eq!(rows(&md), before, "the conflicted Complete wrote nothing");
+}
+
+/// WP-D0-13 task 6 (XO ruling, 7 November 2026): an Abort commits its `gc.handoff` (the upload, for CP-017 to find
+/// its parts) in its own transaction, in the object's partition; Create writes none, and an Abort refused as the
+/// concealed miss writes none.
+#[test]
+fn abort_commits_its_gc_handoff_and_a_refused_abort_writes_none() {
+    use crate::pipeline::gc_handoff::{Handoff, partition};
+    use crate::pipeline::publication::tests::handoffs;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    assert!(
+        handoffs(&md, &ctx).is_empty(),
+        "Create hands nothing to CP-017"
+    );
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let h = handoffs(&md, &ctx);
+    assert_eq!(
+        h,
+        vec![(
+            partition(bucket_ctx().bucket, &key(KEY)),
+            1,
+            Handoff::Aborted {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                upload: upload_id(),
+                generation: InternalGenerationId::from_bytes([0xA1 ^ 0x0F; 16]).unwrap(),
+            }
+        )]
+    );
+    assert!(abort(&md, &ctx, KEY, 0xA2).is_err());
+    assert_eq!(
+        handoffs(&md, &ctx).len(),
+        1,
+        "the refused Abort committed nothing"
+    );
 }

@@ -226,3 +226,28 @@ fn the_seal_failpoints_arm_only_on_their_exact_items() {
     assert_eq!(SealFailpoint::parse("audit.t1.before_commit=yes"), None);
     assert_eq!(SealFailpoint::parse("io.w6.before_commit=fp-"), None);
 }
+
+/// WP-D0-13 task 6: a full page of other classes (a burst of `gc.handoff` events) is read past, never sealed and
+/// never a stall; the batch over the next page still starts at `acked + 1`, so its range spans the skipped events and
+/// the chain verifies with no position unscanned.
+#[test]
+fn a_full_page_without_an_audit_event_is_read_past_and_the_range_still_starts_after_the_cursor() {
+    let n = u64::from(MAX_OUTBOX_READ);
+    let skipped: Vec<_> = (1..=n).map(|o| ev(o, false, data(o % 200))).collect();
+    assert_eq!(skip_past(&skipped), Some(n));
+    // a full page holding one audit event, a short page, and an empty one are planned, never skipped
+    let mut with_audit = skipped.clone();
+    with_audit[7] = ev(8, true, data(8));
+    assert_eq!(skip_past(&with_audit), None);
+    assert_eq!(skip_past(&skipped[..10]), None);
+    assert_eq!(skip_past(&[]), None);
+    // the next page: the audit event that made the partition dirty
+    let next = [ev(n + 1, false, data(1)), ev(n + 2, true, data(2))];
+    let p = plan(None, 0, &next).unwrap().unwrap();
+    assert_eq!((p.first_order, p.last_order), (1, n + 2));
+    assert_eq!(p.events, vec![data(2)]);
+    let b = built(p, None);
+    let all: Vec<_> = skipped.iter().chain(next.iter()).cloned().collect();
+    let v = verify(&[b], &source(&all));
+    assert_eq!(v.events, 1);
+}

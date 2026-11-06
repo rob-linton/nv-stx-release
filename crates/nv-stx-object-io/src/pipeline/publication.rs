@@ -52,7 +52,7 @@ use nv_stx_metadata::authority::{
     MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxPosition,
     RecordDirectoryKey, ScopePurpose, TxnOptions, VersionReleaseRowKey, Versioned,
 };
-use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
+use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
     ObjectVersionOrder, PublicVersionKind, PublicationMarker, ReleaseStateCode, Representation,
@@ -69,6 +69,7 @@ use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutRequest};
+use super::gc_handoff::{self, Handoff};
 use super::put::{PermitVerdict, RAW};
 use super::write::LostAt;
 
@@ -119,6 +120,13 @@ pub struct PublishRequest<'a> {
     pub audit_event_id: AuditEventId,
     /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022), kernel-minted by the caller.
     pub outbox_event_id: OutboxEventId,
+    /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event an unversioned overwrite writes with its version
+    /// (SEAM-02 0x0022), kernel-minted by the caller; unused when nothing is superseded.
+    pub handoff_event_id: OutboxEventId,
+    /// (WP-D0-13 task 6) The ID of the `gc.handoff` event the first chunk-staging transaction of a chunked PUT writes,
+    /// kernel-minted by the caller: required exactly when [`PublishRequest::chunks`] is not empty (`ERR_INTERNAL`
+    /// otherwise, before any transaction).
+    pub staged_event_id: Option<OutboxEventId>,
 }
 
 /// The kernel-minted identities of one chunk sub-manifest of a chunked PUT: its own staging commit (the marker its
@@ -728,6 +736,33 @@ async fn stage_chunks<Md: MetadataAuthority>(
     bucket: nv_stx_types::id::BucketId,
 ) -> Result<StagedManifest, NvStxError> {
     let chunks = chunks_of(req)?;
+    // WP-D0-13 task 6 (XO ruling, 7 November 2026): the first chunk transaction also commits the PUT's durable handoff
+    // of every chunk it will stage, so a PUT that fails or crashes after a chunk committed and before its version
+    // leaves CP-017 the event; a chunk no version of this generation references is unreferenced staging
+    let staged = {
+        let lease = req
+            .receipts
+            .first()
+            .map(|r| r.staging_lease_id)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let h = Handoff::StagedChunks {
+            bucket,
+            key: req.put.key.clone(),
+            generation: req.put.generation,
+            lease,
+            chunks: req.chunks.iter().map(|c| c.manifest_id).collect(),
+        };
+        let event_id = req
+            .staged_event_id
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let first = req
+            .chunks
+            .first()
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        gc_handoff::draft(req.ctx, event_id, first.commit_id, req.committed_at_ns, &h)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+    };
+    let mut staged = Some(staged);
     let mut entries = Vec::with_capacity(chunks.len());
     for (index, c) in chunks.into_iter().enumerate() {
         let marker =
@@ -744,6 +779,10 @@ async fn stage_chunks<Md: MetadataAuthority>(
             if wrote.is_ok() {
                 wrote = txn.put_if_revision(k, v, None);
             }
+        }
+        if let (Ok(()), Some(ev)) = (&wrote, staged.take()) {
+            // the partition head is locked last (SEAM-03 §3.12, OD-MD-06)
+            wrote = txn.emit(ev).await.map(|_| ());
         }
         if let Err(e) = wrote {
             let _ = txn.rollback().await;
@@ -1003,17 +1042,41 @@ async fn attempt<T: GuardedTxn + Send>(
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
-    // E11 (SEAM-05, WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
-    // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited
-    let audit = txn
-        .emit(super::published_audit::draft(req, set.version.version_seq)?)
-        .await?;
     // WP-D0-13 task 6: the generation this commit takes the head from, read above (no extra read), for CP-017
     let superseded = current
         .as_ref()
         .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
         .and_then(|g| InternalGenerationId::from_bytes(g).ok())
         .filter(|g| *g != req.put.generation);
+    // E11 (SEAM-05, WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
+    // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited
+    let mut events = vec![super::published_audit::draft(req, set.version.version_seq)?];
+    // WP-D0-13 task 6 (XO ruling, 7 November 2026): an unversioned overwrite's durable handoff commits with it, in the
+    // same emit as the audit event (one partition, one head read: one extra key, no extra round trip). A versioned
+    // bucket keeps the old version readable, so it hands nothing over.
+    let unversioned = bucket
+        .as_ref()
+        .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
+    if let (Some(generation), true) = (superseded, unversioned) {
+        let h = Handoff::Superseded {
+            bucket: req.put.bucket,
+            key: req.put.key.clone(),
+            generation,
+        };
+        events.push(
+            gc_handoff::draft(
+                req.ctx,
+                req.handoff_event_id,
+                req.commit_id,
+                req.committed_at_ns,
+                &h,
+            )
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        );
+    }
+    let mut at = txn.emit_all(events).await?;
+    at.truncate(1);
+    let audit = at.pop().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     Ok((set, evidence, superseded, audit))
 }
 

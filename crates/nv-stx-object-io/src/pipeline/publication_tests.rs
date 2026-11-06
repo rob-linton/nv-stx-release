@@ -699,6 +699,8 @@ impl Case {
             chunks: &[],
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         }
     }
 }
@@ -737,6 +739,32 @@ pub(crate) fn read<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key) -> Opt
     }
     .read::<R>(k)
     .unwrap()
+}
+
+/// WP-D0-13 task 6: every `gc.handoff` event in the outbox, as (partition, commit order, payload), read back through
+/// SEAM-03's outbox codec and the payload's own decoder; other classes are skipped.
+pub(crate) fn handoffs(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Vec<(u16, u64, super::gc_handoff::Handoff)> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope(ctx), p, 0).unwrap();
+        for (k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            if ev.r#type == "nvstx.gc.handoff.v1" {
+                let order = u64::from_be_bytes(k[k.len() - 24..k.len() - 16].try_into().unwrap());
+                out.push((
+                    p,
+                    order,
+                    super::gc_handoff::Handoff::decode(&ev.data).unwrap(),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Resolves the current version of [`KEY`] as the X5-c3 GET does: one read snapshot, `ReadSnapshot::resolve`.

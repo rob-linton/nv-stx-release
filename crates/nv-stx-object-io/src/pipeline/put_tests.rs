@@ -487,6 +487,8 @@ fn publish_req<'a>(
         chunks: &[],
         audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+        staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
     }
 }
 
@@ -954,6 +956,7 @@ async fn preserve_complete_then_get_round_trip() {
             now_ns,
             placement_generation: 7,
             checksum_alg: 0,
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
         },
     )
     .await
@@ -991,6 +994,8 @@ async fn preserve_complete_then_get_round_trip() {
             chunks: &[],
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         };
         commit_part(
             &md,
@@ -1210,6 +1215,8 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             chunks: &chunks,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         },
     )
     .await
@@ -1368,6 +1375,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         chunks: &chunks,
         audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+        staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
     };
     let page = |md: &Mem, c: &ChunkIds| {
         read::<ManifestPageBody>(
@@ -1421,6 +1430,34 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     }
     assert!(page(&md, &chunks[0]) && (0..16).all(|i| directory(&md, i)));
     assert!(!page(&md, &chunks[1]) && (16..20).all(|i| !directory(&md, i)));
+    // WP-D0-13 task 6 (XO ruling, 7 November 2026): the first chunk's own transaction committed the durable handoff
+    // of every chunk the PUT meant to stage, so CP-017 learns of the staged rows although no version names them
+    let staged = |md: &Mem| {
+        crate::pipeline::publication::tests::handoffs(md, &ctx)
+            .into_iter()
+            .filter(|(_, _, h)| {
+                matches!(h, crate::pipeline::gc_handoff::Handoff::StagedChunks { .. })
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = |cs: &[ChunkIds], lease: StagingLeaseId| {
+        crate::pipeline::gc_handoff::Handoff::StagedChunks {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            generation: put.generation,
+            lease,
+            chunks: cs.iter().map(|c| c.manifest_id).collect(),
+        }
+    };
+    let p = crate::pipeline::gc_handoff::partition(put.bucket, &put.key);
+    assert_eq!(
+        staged(&md),
+        vec![(
+            p,
+            1,
+            expected(&chunks, ready.receipts()[0].staging_lease_id)
+        )]
+    );
 
     // PRESERVE on the same store: the client's restart is a new attempt (new records, commit, manifest and chunks),
     // and the abandoned chunk's staging does not stand in its way
@@ -1448,6 +1485,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             chunks: &restart_chunks,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         },
     ))
     .unwrap();
@@ -1462,6 +1501,15 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
     assert!(version(&md).is_none());
     assert!(chunks.iter().all(|c| page(&md, c)) && (0..20).all(|i| directory(&md, i)));
+    // the handoff committed once, with the first chunk; the later chunks and the failed version wrote none
+    assert_eq!(
+        staged(&md),
+        vec![(
+            p,
+            1,
+            expected(&chunks, ready.receipts()[0].staging_lease_id)
+        )]
+    );
 }
 
 /// PRESERVE (the XO's check while the chunk reclaimer is deferred, 6 November 2026): a chunked PUT that dies after its
@@ -1499,6 +1547,8 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             chunks: &chunks,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             ..publish_req(&ctx, &put, &ready, &v)
         },
     )
@@ -1537,6 +1587,8 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             chunks: &chunks2,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         },
     )
     .await
@@ -1625,6 +1677,10 @@ fn deny_chunk_identities_that_do_not_fit() {
                 chunks: &chunks,
                 audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
                 outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+                handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+                staged_event_id: Some(
+                    nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap(),
+                ),
                 ..publish_req(&ctx, &put, &ready, &v)
             },
         ))
@@ -1640,6 +1696,8 @@ fn deny_chunk_identities_that_do_not_fit() {
             chunks: &two,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             ..publish_req(&ctx, &put, &ready, &v)
         },
     ))
@@ -1658,6 +1716,8 @@ fn deny_chunk_identities_that_do_not_fit() {
             chunks: &two,
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             ..publish_req(&ctx, &small, &r, &v)
         },
     ))

@@ -84,9 +84,12 @@ use nv_stx_metadata::records::publication::{
 };
 use nv_stx_metadata::records::record_directory::ManifestPageBody;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, ManifestId, UploadId};
+use nv_stx_types::id::{
+    BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+};
 use nv_stx_types::name::ObjectKey;
 
+use super::gc_handoff::{self, Handoff};
 use super::publication::{
     PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishRequest, StagedManifest,
     TokioPacer, VersionFacts, backoff, commit_ambiguous, deadline_exceeded, head_sequence,
@@ -114,13 +117,17 @@ pub struct UploadRequest<'a> {
     pub generation: InternalGenerationId,
     /// The operation's own commit identity, storage-minted and fresh.
     pub commit_id: CommitId,
-    /// Create: `initiated_ns` (informational, never a decision; SEAM-06 INV-LK-31). Unused by Abort.
+    /// Create: `initiated_ns`; Abort: its `gc.handoff` event's advisory time (informational, never a decision; SEAM-06
+    /// INV-LK-31).
     pub now_ns: u64,
     /// Create: the placement generation the Dispatch pins; 0 = not pinned. Unused by Abort.
     pub placement_generation: u64,
     /// Create: `UploadTarget.checksum_alg`, the algorithm `x-amz-checksum-algorithm` requested (SEAM-08 codes 1..=4),
     /// stored as the upload's `checksum_alg`; 0 = none requested. Unused by Abort.
     pub checksum_alg: u32,
+    /// (WP-D0-13 task 6) Abort: the ID of the `gc.handoff` outbox event it commits with (SEAM-02 0x0022),
+    /// kernel-minted by the caller. Unused by Create.
+    pub handoff_event_id: OutboxEventId,
 }
 
 /// One part's commit: its staged candidate as a publication would carry it, and the upload and part it belongs to.
@@ -402,6 +409,18 @@ pub async fn abort_upload<Md: MetadataAuthority>(
         // SEAM-05 INV-IO-23: only the upload's state changes; its parts become unreferenced staging, reclaimed by
         // CP-017's rechecked path, never deleted on a hook
         txn.put_if_revision(&upload_key, &aborted, Some(upload.revision))?;
+        // WP-D0-13 task 6 (XO ruling, 7 November 2026): the durable handoff of the parts commits with the Abort, its
+        // partition head locked last (SEAM-03 §3.12, OD-MD-06)
+        let h = Handoff::Aborted {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            upload: req.upload_id,
+            generation: req.generation,
+        };
+        let now_ns = i64::try_from(req.now_ns).unwrap_or(i64::MAX);
+        let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, now_ns, &h)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        txn.emit(ev).await?;
         Ok(())
     })
     .await
