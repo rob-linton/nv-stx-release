@@ -115,6 +115,55 @@ fn try_send_never_blocks_and_a_full_socket_sends_nothing() {
 }
 
 #[test]
+fn a_vectored_send_is_one_packet_of_its_parts_in_order_or_nothing() {
+    use std::io::IoSlice;
+    let d = scratch("vec");
+    let path = d.join("rpc.sock");
+    let l = SeqpacketListener::bind(&path, 0o600).expect("bind");
+    let c = connect(&path).expect("connect");
+    let s = l.accept().expect("accept");
+    let mut buf = vec![0u8; 65_536];
+    // PRESERVE: three parts (an empty one among them) arrive as ONE packet, joined in order; the next send is the next
+    // packet, so the boundary is the call's.
+    let body = vec![0x5Au8; 4096];
+    let parts = [
+        IoSlice::new(b"head"),
+        IoSlice::new(&body),
+        IoSlice::new(&[]),
+        IoSlice::new(b"tail"),
+    ];
+    c.send_vectored(&parts).expect("send_vectored");
+    assert!(c.try_send_vectored(&[IoSlice::new(b"second")]).expect("try_send_vectored"));
+    let n = s.recv(&mut buf).expect("recv");
+    let mut want = b"head".to_vec();
+    want.extend_from_slice(&body);
+    want.extend_from_slice(b"tail");
+    assert_eq!(&buf[..n], &want[..]);
+    let n = s.recv(&mut buf).expect("recv");
+    assert_eq!(&buf[..n], b"second");
+    // DENY: parts that total nothing are refused (they would read as a close), by both calls.
+    for r in [
+        c.send_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])]).map(|()| true),
+        c.try_send_vectored(&[]),
+    ] {
+        assert!(matches!(r, Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+    }
+    // DENY: a full socket answers `false` and sends nothing in part: only whole packets are queued.
+    let half = vec![0xC3u8; 30_720];
+    let packet = [IoSlice::new(&half), IoSlice::new(&half)];
+    let mut queued = 0usize;
+    while c.try_send_vectored(&packet).expect("try_send_vectored") {
+        queued += 1;
+        assert!(queued < 10_000, "the socket never filled");
+    }
+    assert!(queued > 0, "not even one packet fitted");
+    for _ in 0..queued {
+        assert_eq!(s.recv(&mut buf).expect("recv"), 61_440);
+    }
+    std::fs::remove_dir_all(&d).expect("cleanup");
+}
+
+#[test]
 fn bind_never_replaces_an_existing_file_and_connect_to_nothing_fails() {
     let d = scratch("exists");
     let path = d.join("rpc.sock");

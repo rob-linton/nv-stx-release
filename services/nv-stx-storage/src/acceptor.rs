@@ -23,6 +23,7 @@
 //! Every refusal after the uid check sends one SESSION_ERROR and closes. The receive buffer is zeroized after every
 //! frame; the permit key and the capability key are zeroized on drop. Logs carry the reason class only.
 
+use std::io::IoSlice;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
@@ -923,14 +924,16 @@ enum Recv {
 /// is never later than the send's start, and the idle clock starts there (the lb's rule, "fail only after 60 s with no
 /// packet received", never fails sooner). A SEQPACKET send is all or nothing, so a timed-out or interrupted slice sent
 /// nothing and the same packet goes again.
+///
+/// The packet is `parts` joined in order (one `sendmsg`), so a GET window's payload is sent from its own buffer.
 fn send_packet(
     sock: &SeqpacketSocket,
-    packet: &[u8],
+    parts: &[IoSlice<'_>],
     idle: Duration,
 ) -> Result<Duration, (SeqpacketError, Duration)> {
     let start = Instant::now();
     loop {
-        match sock.try_send(packet) {
+        match sock.try_send_vectored(parts) {
             Ok(true) => return Ok(Duration::ZERO),
             Ok(false) => break,
             // a signal interrupted the call: nothing was sent
@@ -940,7 +943,7 @@ fn send_packet(
     }
     let full = Instant::now();
     loop {
-        match sock.send(packet) {
+        match sock.send_vectored(parts) {
             Ok(()) => return Ok(full.elapsed()),
             // a signal (a profiler's ptrace stop) interrupted a send blocked on a full socket (nv-stx6's sampled bed:
             // 148 GETs cut after their head)
@@ -1001,35 +1004,32 @@ impl Conn {
 
     /// Sends `packet`, then wipes it, whatever the send's outcome.
     fn send_wiped(&self, header: &FrameHeader, packet: &mut [u8]) -> bool {
-        let sent = self.send_logged(header, packet);
+        let sent = self.send_logged(header, &[IoSlice::new(packet)]);
         packet.zeroize();
         sent
     }
 
-    /// Sends a GET `WindowPosted` event frame from the connection's one reused packet buffer, sized once to the
-    /// session's largest frame so it never reallocates (a reallocation would free an unwiped copy). The frame holds
-    /// object bytes, a CRC and offsets only, so the buffer is wiped once, when the connection drops, instead of after
-    /// every 60 KiB window (D36 per-window cost: the per-frame packet and its wipe were about 60% of the send loop's
-    /// CPU). The bytes are those [`Conn::send_frame`] would send for the same header and event.
+    /// Sends a GET `WindowPosted` event frame with its payload straight from the caller's buffer: one vectored send of
+    /// the frame header and the event's leading fields (from the connection's reused buffer), the window bytes, then
+    /// the `crc32c` field. Nothing copies the payload in user space (D36: the per-window `to_vec` and the encode into a
+    /// packet buffer were about 5.6% of storage's GET CPU). The reused buffer holds a frame header, offsets and a CRC
+    /// only, so it is wiped once, when the connection drops. The bytes are those [`Conn::send_frame`] would send for the
+    /// same header and event (`a_get_window_frame_is_prosts_encoding`).
     #[cfg(feature = "bed-config-source")]
-    fn send_window(&self, header: &FrameHeader, ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
+    fn send_window(&self, header: &FrameHeader, w: &WindowRef<'_>) -> bool {
         let mut buf = self.send_buf.borrow_mut();
-        let need = HEADER_LEN.saturating_add(ev.encoded_len());
-        if buf.capacity() < need {
-            let frame = usize::try_from(self.session.decode_limits().body_bound()).unwrap_or(0);
-            buf.zeroize();
-            **buf = Vec::with_capacity(need.max(HEADER_LEN.saturating_add(frame)));
-        }
         buf.clear();
         buf.extend_from_slice(&header.encode());
-        if ev.encode(&mut **buf).is_err() {
-            return false;
-        }
-        self.send_logged(header, &buf)
+        let split = w.encode_around(&mut buf);
+        let (head, tail) = buf.split_at(split);
+        self.send_logged(
+            header,
+            &[IoSlice::new(head), IoSlice::new(w.window), IoSlice::new(tail)],
+        )
     }
 
-    fn send_logged(&self, header: &FrameHeader, packet: &[u8]) -> bool {
-        let sent = send_packet(&self.sock, packet, SEND_IDLE);
+    fn send_logged(&self, header: &FrameHeader, parts: &[IoSlice<'_>]) -> bool {
+        let sent = send_packet(&self.sock, parts, SEND_IDLE);
         if !sent.as_ref().is_ok_and(Duration::is_zero) {
             // the send blocked: what the peer sent meanwhile is read before the timer runs (`recv`)
             self.reading_since.set(None);
@@ -1949,6 +1949,80 @@ impl ConnStream<'_> {
 /// Every other event's frame is wiped after its send or decode: `Accepted` carries the payload-channel token.
 /// Classified by event kind, never by size (the rule agreed with lane nv-stx8 for the lb's receive side). Every buffer
 /// is wiped when its connection drops.
+/// A GET `WindowPosted` event whose `window` bytes are borrowed (the read lease's), so its frame is sent without a copy
+/// ([`Conn::send_window`]).
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowRef<'a> {
+    pub(crate) seq: u32,
+    pub(crate) logical_offset: u64,
+    pub(crate) len: u32,
+    pub(crate) window: &'a [u8],
+    pub(crate) crc32c: u32,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl WindowRef<'_> {
+    /// `StreamEvent.window_posted`'s field number (`exec.proto`).
+    const EVENT_FIELD: u32 = 3;
+
+    fn varint_len(v: u64) -> usize {
+        // 7 bits per byte; 0 takes one byte
+        (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+    }
+
+    fn put_varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    /// The `WindowPosted` message's own encoded length, as prost writes it: proto3 omits a field at its default (0 or
+    /// empty); every key here (fields 1-5, field 3 of `StreamEvent`) is one byte.
+    fn message_len(&self) -> usize {
+        let v = |x: u64| if x == 0 { 0 } else { 1 + Self::varint_len(x) };
+        let n = self.window.len();
+        v(u64::from(self.seq))
+            + v(self.logical_offset)
+            + v(u64::from(self.len))
+            + if n == 0 { 0 } else { 1 + Self::varint_len(n as u64) + n }
+            + v(u64::from(self.crc32c))
+    }
+
+    /// The frame body's length: the `StreamEvent` holding this window (the frame header's `body_len`).
+    pub(crate) fn body_len(&self) -> usize {
+        let m = self.message_len();
+        1 + Self::varint_len(m as u64) + m
+    }
+
+    /// Appends the body's bytes except the window's own to `out`: everything before them (the oneof key and length,
+    /// fields 1-3, field 4's key and length), then the `crc32c` field. Returns where the window's bytes go (the length of
+    /// `out` after the head), so `out[..at] ‖ window ‖ out[at..]` is prost's `encode` of the event.
+    fn encode_around(&self, out: &mut Vec<u8>) -> usize {
+        let key = |field: u32, wire: u32| (field << 3 | wire) as u8;
+        out.push(key(Self::EVENT_FIELD, 2));
+        Self::put_varint(self.message_len() as u64, out);
+        for (field, x) in [(1, u64::from(self.seq)), (2, self.logical_offset), (3, u64::from(self.len))] {
+            if x != 0 {
+                out.push(key(field, 0));
+                Self::put_varint(x, out);
+            }
+        }
+        if !self.window.is_empty() {
+            out.push(key(4, 2));
+            Self::put_varint(self.window.len() as u64, out);
+        }
+        let at = out.len();
+        if self.crc32c != 0 {
+            out.push(key(5, 0));
+            Self::put_varint(u64::from(self.crc32c), out);
+        }
+        at
+    }
+}
+
 #[cfg(feature = "bed-config-source")]
 fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
     matches!(
@@ -2005,11 +2079,36 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
-        let window = payload_window(&ev);
-        let body = (!window).then(|| ev.encode_to_vec());
-        let Ok(len) = u32::try_from(body.as_ref().map_or_else(|| ev.encoded_len(), Vec::len))
-        else {
-            return false;
+        if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &ev.event {
+            return self.send_window(w.seq, w.logical_offset, &w.window, w.crc32c);
+        }
+        let body = ev.encode_to_vec();
+        // send_frame logs its own failure
+        self.event_header(body.len())
+            .is_some_and(|h| self.conn.send_frame(&h, &body))
+    }
+
+    fn send_window(&mut self, seq: u32, logical_offset: u64, window: &[u8], crc32c: u32) -> bool {
+        let w = WindowRef {
+            seq,
+            logical_offset,
+            len: u32::try_from(window.len()).unwrap_or(u32::MAX),
+            window,
+            crc32c,
+        };
+        // send_window logs its own failure
+        self.event_header(w.body_len())
+            .is_some_and(|h| self.conn.send_window(&h, &w))
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl ConnStream<'_> {
+    /// Waits for the stream's event credit (serving the session meanwhile), then the `EVENT` frame header for a body of
+    /// `len` bytes. `None` (logged) when the stream or the session ended, or the frame is outside the session's limits.
+    fn event_header(&mut self, len: usize) -> Option<FrameHeader> {
+        let Ok(len) = u32::try_from(len) else {
+            return None;
         };
         loop {
             match self.conn.session.send_event(self.id) {
@@ -2023,34 +2122,30 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
                             stream = self.id,
                             "storage: the stream or session ended while an event waited for credit"
                         );
-                        return false;
+                        return None;
                     }
                 },
                 Err(e) => {
                     tracing::warn!(stream = self.id, error = ?e, "storage: the session refused an event send");
-                    return false;
+                    return None;
                 }
             }
         }
-        let Ok(h) = FrameHeader::new(
+        let h = FrameHeader::new(
             FrameType::Event,
             0,
             self.id,
             len,
             self.conn.session.decode_limits(),
-        ) else {
+        );
+        if h.is_err() {
             tracing::warn!(
                 stream = self.id,
                 len,
                 "storage: an event frame outside the session's limits"
             );
-            return false;
-        };
-        // send_frame and send_window log their own failure
-        match body {
-            Some(body) => self.conn.send_frame(&h, &body),
-            None => self.conn.send_window(&h, &ev),
         }
+        h.ok()
     }
 }
 
@@ -2650,7 +2745,12 @@ mod tests {
             usize::MAX
         });
         let start = Instant::now();
-        let waited = send_packet(&me, b"the end", Duration::from_secs(10)).expect("sent");
+        let waited = send_packet(
+            &me,
+            &[IoSlice::new(b"the "), IoSlice::new(b"end")],
+            Duration::from_secs(10),
+        )
+        .expect("sent");
         // PRESERVE: the packet went once the peer read, after more than one slice (the old rule failed at the first)
         assert!(waited >= Duration::from_millis(1_000), "waited {waited:?}");
         assert!(start.elapsed() < Duration::from_secs(10));
@@ -2666,7 +2766,11 @@ mod tests {
     fn deny_a_send_whose_peer_never_reads_past_the_idle_bound() {
         let (me, _peer) = full_pair("stalled");
         let start = Instant::now();
-        let got = send_packet(&me, b"the end", Duration::from_millis(700));
+        let got = send_packet(
+            &me,
+            &[IoSlice::new(b"the end")],
+            Duration::from_millis(700),
+        );
         let took = start.elapsed();
         // DENY: no room for the whole idle bound: the send fails as the slice's timeout, not sooner, and not much later
         let (e, waited) = got.expect_err("a peer that never reads");
@@ -3074,23 +3178,47 @@ mod tests {
 
     #[cfg(feature = "bed-config-source")]
     #[test]
-    fn a_get_window_from_the_reused_buffer_has_mains_bytes() {
+    fn a_get_window_frame_is_prosts_encoding() {
         use nv_stx_rpc::proto::exec as px;
         let (conn, peer) = send_conn("window");
-        let window = |seq: u32, len: usize| px::StreamEvent {
-            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+        // (seq, logical_offset, window length, crc32c): a full window, a small one and the final short one of an
+        // object; every field at its default (prost omits it); multi-byte varints in every field
+        let cases: [(u32, u64, usize, u32); 7] = [
+            (0, 0, 61_440, 0x1234_5678),
+            (1, 61_440, 100, 0x9ABC_DEF0),
+            (2, 122_880, 61_440, 7),
+            (1_093, 67_153_920, 26_624, 0xFFFF_FFFF),
+            (0, 0, 1, 0),
+            (u32::MAX, 1 << 40, 127, 128),
+            (16_384, u64::MAX, 128, 1),
+        ];
+        for (seq, logical_offset, n, crc32c) in cases {
+            let window: Vec<u8> = (0..n).map(|i| (i % 251) as u8 ^ seq as u8).collect();
+            let w = WindowRef {
                 seq,
-                logical_offset: u64::from(seq) * 61_440,
-                len: u32::try_from(len).expect("len"),
-                window: (0..len).map(|i| (i % 251) as u8 ^ seq as u8).collect(),
-                crc32c: 0x1234_5678 ^ seq,
-            })),
-        };
-        let mut cap = None;
-        // a full window, then a short one: the short frame carries no byte of the longer one before it
-        for (seq, len) in [(0, 61_440), (1, 100), (2, 61_440)] {
-            let ev = window(seq, len);
-            let body = ev.encode_to_vec();
+                logical_offset,
+                len: u32::try_from(n).expect("len"),
+                window: &window,
+                crc32c,
+            };
+            // the oracle: prost's encoding of the same event, as main sent it
+            let body = px::StreamEvent {
+                event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                    seq,
+                    logical_offset,
+                    len: w.len,
+                    window: window.clone(),
+                    crc32c,
+                })),
+            }
+            .encode_to_vec();
+            assert_eq!(w.body_len(), body.len(), "case {seq}");
+            let mut around = Vec::new();
+            let at = w.encode_around(&mut around);
+            let mut joined = around[..at].to_vec();
+            joined.extend_from_slice(&window);
+            joined.extend_from_slice(&around[at..]);
+            assert_eq!(joined, body, "case {seq}");
             let h = FrameHeader::new(
                 FrameType::Event,
                 0,
@@ -3099,12 +3227,11 @@ mod tests {
                 DecodeLimits::PRE_HELLO,
             )
             .expect("hdr");
-            assert!(conn.send_window(&h, &ev));
-            assert_eq!(recv_packet(&peer), main_packet(&h, &body), "window {seq}");
-            // sized once to the largest frame: never reallocated, so no unwiped copy is freed
-            let now = conn.send_buf.borrow().capacity();
-            assert!(now >= HEADER_LEN + frame::DEFAULT_MAX_FRAME_BODY as usize);
-            assert_eq!(*cap.get_or_insert(now), now, "window {seq}");
+            // the packet on the socket is main's packet for the same header and event, byte for byte
+            assert!(conn.send_window(&h, &w));
+            assert_eq!(recv_packet(&peer), main_packet(&h, &body), "case {seq}");
+            // the reused buffer holds the header and fields only, never the payload
+            assert!(conn.send_buf.borrow().len() < HEADER_LEN + 32, "case {seq}");
         }
     }
 }

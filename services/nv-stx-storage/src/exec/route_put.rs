@@ -97,6 +97,20 @@ pub(crate) trait StreamIo {
     fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed>;
     /// Sends one `EVENT` frame; `false` when the session is gone.
     fn send_event(&mut self, ev: px::StreamEvent) -> bool;
+    /// Sends one GET `WindowPosted` frame whose `window` is `window` (`len` is its length). The session's stream sends
+    /// the bytes from `window` itself, with no copy; the default (test doubles) builds the event and calls
+    /// [`StreamIo::send_event`]. The frame's bytes are the same either way.
+    fn send_window(&mut self, seq: u32, logical_offset: u64, window: &[u8], crc32c: u32) -> bool {
+        self.send_event(px::StreamEvent {
+            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset,
+                len: u32::try_from(window.len()).unwrap_or(u32::MAX),
+                window: window.to_vec(),
+                crc32c,
+            })),
+        })
+    }
     /// Serves the session for about `slice` while an operation runs off this thread: the timer runs and every frame
     /// that arrives is fed to the machine, so a PING is answered (SEAM-08 §3.6 rule 10) and the peer's liveness never
     /// closes a session whose worker is still busy. An `EVENT` of this stream is kept for [`StreamIo::recv_event`].
