@@ -4,7 +4,9 @@
 //!
 //! Each operation is one guarded CP-019 transaction, in the DELETE's style ([`super::delete`]): the records are read for
 //! update, so a concurrent writer conflicts the commit and the loop re-evaluates every check, at most
-//! [`PUBLISH_CONFLICT_RETRIES`] times (`IO_PUBLISH_CONFLICT` after that). Every write commit carries a
+//! [`PUBLISH_CONFLICT_RETRIES`] times (`IO_PUBLISH_CONFLICT` after that), each retry after SEAM-20's `io.publish_conflict`
+//! jittered backoff and a WARN naming the operation, upload and part. The exception is a part commit's read of its
+//! upload, which takes no lock, so concurrent parts of one upload never queue on its record ([`commit_part`]). Every write commit carries a
 //! `PublicationMarker` under the operation's own `CommitId` (SEAM-03 §3.7a: a write commit's only reconcile identity).
 //! An undetermined commit is `IO_COMMIT_AMBIGUOUS` with that `CommitId`; the pilot does not reconcile it (the caller
 //! answers it as an unresolved failure, never as a success).
@@ -83,9 +85,9 @@ use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, ManifestId, Upl
 use nv_stx_types::name::ObjectKey;
 
 use super::publication::{
-    PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, PublishRequest, StagedManifest, VersionFacts,
-    commit_ambiguous, head_sequence, precheck, sha256, staged_manifest, version_absent,
-    version_rows,
+    PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishRequest, StagedManifest,
+    TokioPacer, VersionFacts, backoff, commit_ambiguous, deadline_exceeded, head_sequence,
+    precheck, sha256, staged_manifest, version_absent, version_rows,
 };
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.multipart";
@@ -173,13 +175,26 @@ fn same_bucket(ctx: &RequestContext, bucket: BucketId) -> Result<(), NvStxError>
     }
 }
 
-/// The upload, read for update, if it is this key's and `Initiated`; every other case is the concealed miss.
+/// How an operation reads its upload: Abort and Complete lock it ([`UploadRead::ForUpdate`]); a part commit reads it
+/// without a lock ([`UploadRead::Snapshot`]), so concurrent parts of one upload never queue on its one record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadRead {
+    ForUpdate,
+    Snapshot,
+}
+
+/// The upload, read as `how` says, if it is this key's and `Initiated`; every other case is the concealed miss.
 async fn initiated_upload<T: GuardedTxn>(
     txn: &mut T,
     upload_key: &MultipartUploadKey,
     key: &ObjectKey,
+    how: UploadRead,
 ) -> Result<Versioned<MultipartUpload>, NvStxError> {
-    let Some(upload) = txn.get_for_update::<MultipartUpload>(upload_key).await? else {
+    let read = match how {
+        UploadRead::ForUpdate => txn.get_for_update::<MultipartUpload>(upload_key).await?,
+        UploadRead::Snapshot => txn.get::<MultipartUpload>(upload_key).await?,
+    };
+    let Some(upload) = read else {
         return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
     };
     // SEAM-05 INV-IO-14: the upload key holds no object key (SEAM-03 §3.4.4), so the stored key is compared here: an
@@ -193,12 +208,22 @@ async fn initiated_upload<T: GuardedTxn>(
     Ok(upload)
 }
 
+/// What a multipart transaction contends on, for the conflict WARN: the operation, its upload and its part number (0
+/// for none). Never the object key, which is tenant data (SEAM-18).
+#[derive(Clone, Copy, Debug)]
+struct Site {
+    op: &'static str,
+    upload: UploadId,
+    part: u16,
+}
+
 /// One transaction per attempt, retried on `MD_CONFLICT`; the attempt queues its writes, the commit carries `marker`.
 async fn run<'m, Md, A>(
     md: &'m Md,
     ctx: &RequestContext,
     marker: &PublicationMarker,
     commit_id: CommitId,
+    site: Site,
     mut attempt: A,
 ) -> Result<u64, NvStxError>
 where
@@ -207,6 +232,8 @@ where
 {
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let deadline = ctx.deadline();
+    let pacer = TokioPacer;
     let mut retries = 0u32;
     loop {
         let mut txn = md
@@ -234,6 +261,23 @@ where
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
         retries += 1;
+        let delay = backoff(retries)?;
+        tracing::warn!(
+            request_id = %ctx.request_id(),
+            origin = ORIGIN,
+            f.op = site.op,
+            f.upload_id = %site.upload.to_text(),
+            f.part_number = site.part,
+            f.retry = retries,
+            f.delay_us = u64::try_from(delay.as_micros()).unwrap_or(u64::MAX),
+            "io.multipart: the transaction conflicted on its upload's records; retrying after a jittered backoff"
+        );
+        // SEAM-20 INV-ERR-19: a retry never outlives the request; SEAM-05 INV-IO-05: no wait inside a transaction
+        match deadline.remaining(pacer.now()) {
+            Some(left) if left > delay => {}
+            _ => return Err(deadline_exceeded()),
+        }
+        pacer.pause(delay).await;
     }
 }
 
@@ -282,7 +326,12 @@ pub async fn create_upload<Md: MetadataAuthority>(
         upload: req.upload_id,
     };
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
-    run(md, req.ctx, &marker, req.commit_id, async |txn| {
+    let site = Site {
+        op: "create",
+        upload: req.upload_id,
+        part: 0,
+    };
+    run(md, req.ctx, &marker, req.commit_id, site, async |txn| {
         // as the DELETE: only an unversioned bucket (versioned multipart is out of the pilot's scope). Read in this
         // transaction and checked on every attempt, never locked: every Create and Complete in the bucket would
         // otherwise queue on its one BucketRecord lock, and concurrent uploads of different keys conflict and retry
@@ -338,8 +387,13 @@ pub async fn abort_upload<Md: MetadataAuthority>(
         upload: req.upload_id,
     };
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
-    run(md, req.ctx, &marker, req.commit_id, async |txn| {
-        let upload = initiated_upload(txn, &upload_key, req.key).await?;
+    let site = Site {
+        op: "abort",
+        upload: req.upload_id,
+        part: 0,
+    };
+    run(md, req.ctx, &marker, req.commit_id, site, async |txn| {
+        let upload = initiated_upload(txn, &upload_key, req.key, UploadRead::ForUpdate).await?;
         let mut aborted = upload.record.clone();
         aborted.state = UploadState::Aborted as i32;
         // SEAM-05 INV-IO-23: only the upload's state changes; its parts become unreferenced staging, reclaimed by
@@ -398,9 +452,22 @@ pub async fn commit_part<Md: MetadataAuthority>(
     let key = &staged.put.key;
     let marker = marker(bucket, key, staged.put.generation, staged.commit_id);
     let mut part_generation = 0u64;
-    let commit_ts = run(md, staged.ctx, &marker, staged.commit_id, async |txn| {
-        // the upload first, for update: a concurrent Abort or Complete conflicts this commit
-        let upload = initiated_upload(txn, &upload_key, key).await?;
+    let site = Site {
+        op: "upload_part",
+        upload: req.upload_id,
+        part: req.part_number,
+    };
+    let commit_ts = run(md, staged.ctx, &marker, staged.commit_id, site, async |txn| {
+        // A new part number reads the upload without a lock. Locking it made every concurrent part of one upload queue
+        // on its one record, and the stock aws-cli's ten parts in flight then failed IO_PUBLISH_CONFLICT (bed, 7
+        // November 2026). Such a part writes only its own keys: the part, a fresh manifest page and fresh directory
+        // rows. An Abort or Complete that commits between this read and this commit reads none of them (Complete reads
+        // only the listed parts, and a new number is not among them, or Complete would have found it absent), so it
+        // serializes after the part. The part is then unreferenced staging under a closed upload, never visible: every
+        // reader of a part reads its upload first and refuses one that is not Initiated (S3 says the same of parts in
+        // flight during an Abort). A part that begins after the Abort or Complete commits is refused. A re-upload
+        // locks the upload below.
+        let upload = initiated_upload(txn, &upload_key, key, UploadRead::Snapshot).await?;
         // a part whose checksum names another algorithm than the upload requested at Create is refused, never stored
         // under the upload (S3: the upload's checksum type is fixed at Create)
         let wanted = upload.record.checksum_alg;
@@ -408,6 +475,13 @@ pub async fn commit_part<Md: MetadataAuthority>(
             return Err(refuse(s3::S3_CHECKSUM_MISMATCH));
         }
         let previous = txn.get_for_update::<MultipartPart>(&part_key).await?;
+        // SEAM-05 INV-IO-24: a re-upload replaces a part that a Complete may have listed and already published. The
+        // unlocked read above may predate that Complete, so a re-upload reads the upload again, locked and current,
+        // and is refused once the upload is no longer Initiated. Re-uploads are rare, so the common path stays
+        // lock-free.
+        if previous.is_some() {
+            initiated_upload(txn, &upload_key, key, UploadRead::ForUpdate).await?;
+        }
         let (generation, base) = match &previous {
             None => (1, None),
             Some(p) => {
@@ -774,7 +848,12 @@ pub async fn complete_upload<Md: MetadataAuthority>(
     let scope = ctx.scope();
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
     let mut out: Option<(u64, u64, Vec<u8>)> = None;
-    let commit_ts = run(md, ctx, &marker, req.commit_id, async |txn| {
+    let site = Site {
+        op: "complete",
+        upload: req.upload_id,
+        part: 0,
+    };
+    let commit_ts = run(md, ctx, &marker, req.commit_id, site, async |txn| {
         // C1: as Create, only an unversioned bucket, read and checked on every attempt but never locked (the bucket's
         // one record would serialize every Complete in it; the future versioning writer fences these itself).
         // WP-D0-13 task 5: Complete publishes, so it carries the namespace fence (read with the BucketRecord, one round
@@ -794,8 +873,9 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if b.record.versioning != Versioning::Unversioned as i32 {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
-        // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort, part or Complete conflicts
-        let upload = initiated_upload(txn, &upload_key, req.key).await?;
+        // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort or Complete conflicts (a part
+        // commit reads it without a lock; C3's locks on the listed parts are what conflict a re-upload of one)
+        let upload = initiated_upload(txn, &upload_key, req.key, UploadRead::ForUpdate).await?;
         // SEAM-05 INV-IO-24: C2, the current security requirements are rechecked, not only the initiation pin
         // SEAM-05 INV-IO-13: the parts were encoded under the pinned profile, explicit none included
         if upload.record.encryption_profile.as_slice() != bucket.encryption.id.as_bytes() {
