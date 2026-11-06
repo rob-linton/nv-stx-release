@@ -1257,6 +1257,129 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     assert!(chunks.iter().all(|c| page(&md, c)) && (0..20).all(|i| directory(&md, i)));
 }
 
+/// PRESERVE (the XO's check while the chunk reclaimer is deferred, 6 November 2026): a chunked PUT that dies after its
+/// first chunk (the second chunk's commit undetermined, as a storage kill between them leaves it) leaves unreferenced
+/// staging behind; a NEW PUT of the same key (a fresh generation, commit, manifest, chunks and records, as the lb and a
+/// restarted storage mint them) still publishes over it, and a GET of the key returns exactly the new object, at the new
+/// generation, with its whole-object digest verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::read::ReadConfig;
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_types::generation::ExecutionGeneration;
+
+    let ctx = context();
+    let md = Mem::default();
+    let store = Arc::new(RoundTripStore::default());
+
+    // the failed PUT: twenty 4 KiB records, two chunks; the second chunk's commit is undetermined
+    let old = body(4096 * 20);
+    let put = put_req(old.len() as u64);
+    let mut s = PutSession::begin(&ctx, store.as_ref(), scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Seq(0);
+    s.write(&old, &mut ids).await.unwrap();
+    let ready = s.finish().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], old.len() as u64, ready.sha256())
+        .unwrap();
+    let chunks = chunk_ids(2);
+    md.0.lock().unwrap().ambiguous_on.insert(2);
+    let e = publish(
+        &md,
+        &PublishRequest {
+            chunks: &chunks,
+            ..publish_req(&ctx, &put, &ready, &v)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_CANDIDATE_ABANDONED);
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+
+    // the new PUT of the same key: another body and length, every identity fresh
+    let new: Vec<u8> = (0..4096 * 19 + 123).map(|i| (i * 7 % 253) as u8).collect();
+    let mut put2 = put_req(new.len() as u64);
+    put2.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    let commit2 = CommitId::from_bytes([0x62; 16]).unwrap();
+    let mut s = PutSession::begin(&ctx, store.as_ref(), scope(2), &put2, &LIMITS, lease()).unwrap();
+    let mut ids2 = Seq(1000);
+    for w in new.chunks(5000) {
+        s.write(w, &mut ids2).await.unwrap();
+    }
+    let ready2 = s.finish().unwrap();
+    let v2 = ready2
+        .verdict(commit2, [0x5A; 16], new.len() as u64, ready2.sha256())
+        .unwrap();
+    let chunks2 = chunk_ids_at(2, 0x10);
+    let out = publish(
+        &md,
+        &PublishRequest {
+            ctx: &ctx,
+            put: &put2,
+            verdict: &v2,
+            commit_id: commit2,
+            manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
+            receipts: ready2.receipts(),
+            etag: b"\"e2\"".to_vec(),
+            committed_at_ns: 2,
+            placement_generation: 1,
+            chunks: &chunks2,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((out.generation, out.commit_id), (put2.generation, commit2));
+
+    let pool = HostPool::new(PoolConfig {
+        slots: 8,
+        slot_bytes: 8192,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        md.clone(),
+        Arc::clone(&store),
+        pool,
+        ReadConfig {
+            read_workers: 1,
+            verify_workers: 1,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    );
+    let mut read_scope = scope(2);
+    read_scope.ops = StoreOps::READ;
+    read_scope.writer_epoch = None;
+    let req = GetRequest {
+        bucket: put2.bucket,
+        key: put2.key.clone(),
+        version: VersionSelector::Current,
+        range: None,
+    };
+    let mut g = engine
+        .get(
+            Arc::clone(&ctx),
+            &req,
+            read_scope,
+            ExecutionGeneration::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g.meta().generation, put2.generation);
+    assert_eq!(g.meta().logical_length, new.len() as u64);
+    let mut got = Vec::new();
+    while let Some(item) = g.next().await {
+        got.extend_from_slice(item.unwrap().view());
+    }
+    assert!(got == new, "the GET returns exactly the new object");
+    assert_eq!(g.payload_check(), PayloadCheck::DigestVerified);
+}
+
 /// DENY (PILOT chunked PUT): chunk identities that are missing, miscounted or reused are refused before any
 /// transaction; a multipart part (no chunk identities) keeps the one-page bound.
 #[test]
