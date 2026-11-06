@@ -58,7 +58,8 @@ test_id!(
     ClusterId,
     ManifestId,
     RecordId,
-    UploadId
+    UploadId,
+    OutboxEventId
 );
 
 fn id<T: TestId>(b: u8) -> T {
@@ -1553,4 +1554,105 @@ fn bucket_content_ranges_cover_one_bucket_in_one_namespace() {
     .encode(&s)
     .unwrap();
     assert!(!(heads.start <= neighbour && neighbour < heads.end));
+}
+
+fn draft(event: u8, partition: u16) -> OutboxEventDraft {
+    OutboxEventDraft {
+        event_id: id(event),
+        class: EventClass::AuditRequired,
+        partition,
+        time_ns: 7,
+        commit_id: Some(id(0x51)),
+        policy_generation: 1,
+        trace_id: None,
+        data: b"payload".to_vec(),
+    }
+}
+
+/// CT-MD-22 unit half (WP-D0-11 (e)): `emit` writes the event at the partition head's `next_order` and advances the
+/// head in the same transaction, so a partition's orders are 1, 2, ... with no gap; a rolled-back transaction
+/// consumes no number (INV-MD-30, INV-MD-31); the stored event decodes back through the §3.6.11 codec; and a
+/// partition outside `0..P` or a body that breaks a rule writes nothing.
+#[test]
+fn t5_emit_orders_each_partition_gap_free_and_aborts_consume_no_number() {
+    let mem = Mem::default();
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let emit = |ev: OutboxEventDraft, commit: bool| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let pos = t.emit(ev).await;
+            if commit && pos.is_ok() {
+                t.commit(None).await.unwrap();
+            } else {
+                t.rollback().await.unwrap();
+            }
+            pos
+        })
+    };
+    let at = |p: u16, o: u64| OutboxPosition {
+        partition: p,
+        commit_order: o,
+    };
+    assert_eq!(emit(draft(0x61, 3), true).unwrap(), at(3, 1));
+    // an aborted transaction's event is gone and its number is not consumed
+    assert_eq!(emit(draft(0x62, 3), false).unwrap(), at(3, 2));
+    assert_eq!(emit(draft(0x63, 3), true).unwrap(), at(3, 2));
+    // another partition has its own sequence
+    assert_eq!(emit(draft(0x64, 0), true).unwrap(), at(0, 1));
+    let read = |k: OutboxEventKey| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let v = t.get::<outbox::OutboxEvent>(&k).await.unwrap();
+            t.rollback().await.unwrap();
+            v
+        })
+    };
+    let first = read(OutboxEventKey {
+        partition: 3,
+        commit_order: 1,
+        event: id(0x61),
+    })
+    .unwrap()
+    .record;
+    assert_eq!(first.r#type, "nvstx.audit.required.v1");
+    assert_eq!(
+        outbox::class_of(&first.r#type),
+        Some(EventClass::AuditRequired)
+    );
+    assert_eq!((first.partition, first.commit_order), (3, 1));
+    assert_eq!(first.commit_id, id::<CommitId>(0x51).as_bytes().to_vec());
+    assert_eq!(first.data, b"payload");
+    assert!(
+        read(OutboxEventKey {
+            partition: 3,
+            commit_order: 2,
+            event: id(0x62),
+        })
+        .is_none(),
+        "the aborted event never committed"
+    );
+    // DENY: a partition outside 0..P, a 0 policy generation and data over 16 KiB are refused, and write nothing
+    assert_eq!(
+        code(&emit(draft(0x65, OUTBOX_PARTITIONS), true).unwrap_err()),
+        md::MD_KEY_MALFORMED
+    );
+    let mut zero = draft(0x66, 3);
+    zero.policy_generation = 0;
+    assert_eq!(code(&emit(zero, true).unwrap_err()), md::MD_VALUE_MALFORMED);
+    let mut big = draft(0x67, 3);
+    big.data = vec![0; outbox::MAX_OUTBOX_DATA_LEN + 1];
+    assert_eq!(code(&emit(big, true).unwrap_err()), md::MD_VALUE_MALFORMED);
+    assert_eq!(emit(draft(0x68, 3), true).unwrap(), at(3, 3));
+    // the partition of an object event is its stripe while P = 16 (§3.8, §3.12)
+    let digest = [0xAB; 32];
+    assert_eq!(
+        outbox_partition_from_digest(&digest),
+        stripe_from_digest(&digest)
+    );
 }

@@ -19,7 +19,7 @@ use nv_stx_types::context::{OperationCode, RequestContext};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
-    RecordId, ReservationId, TenantId, UploadId,
+    OutboxEventId, RecordId, ReservationId, TenantId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -27,9 +27,11 @@ use nv_stx_types::{NamespaceScope, PolicyGuardSet, PublicVersionSelector, Versio
 
 use crate::error::MdCodecError;
 use crate::key::{DomainClass, KeyBuf, esc_into};
+use crate::outbox::EventClass;
 use crate::records::credential;
 use crate::records::multipart;
 use crate::records::namespace_fence;
+use crate::records::outbox;
 use crate::records::policy_state;
 use crate::records::publication::{
     self as bodies, Body, ManifestRootRef, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -1114,6 +1116,121 @@ multipart_record!(
     FAMILY_MULTIPART_PART
 );
 
+/// The outbox family tags (§3.4.4; §3.6.6).
+pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;
+pub const FAMILY_OUTBOX_PARTITION_HEAD: u8 = 0x71;
+
+/// §3.12: a namespace's outbox partition count `P`, a stand-in at the §3.12 default (16) for every namespace until the
+/// NamespaceDescriptor carries `P` (OD-MD-36's stand-ins; XO ruling Q3, 7 November 2026). With `P` = 16 an object
+/// event's partition equals its §3.8 policy stripe: both are the first two bytes of SHA-256(bucket_id ‖ esc(key)) mod 16.
+pub const OUTBOX_PARTITIONS: u16 = 16;
+
+/// §3.12: an object event's partition from the caller's SHA-256 of [`stripe_hash_input`] (the crate stays crypto-free,
+/// INV-MD-59); namespace-level events use partition 0.
+pub fn outbox_partition_from_digest(digest: &[u8; 32]) -> u16 {
+    let [a, b, ..] = *digest;
+    u16::from_be_bytes([a, b]) % OUTBOX_PARTITIONS
+}
+
+/// OutboxEvent `0x70` key (§3.4.4): `(partition:u16, commit_order:u64, event_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxEventKey {
+    pub partition: u16,
+    pub commit_order: u64,
+    pub event: OutboxEventId,
+}
+
+impl ReadSetKey for OutboxEventKey {
+    const FAMILY: u8 = FAMILY_OUTBOX_EVENT;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u16(self.partition)
+            .u64(self.commit_order)
+            .id(self.event.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// OutboxPartitionHead `0x71` key (§3.4.4): `(partition:u16)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxPartitionHeadKey {
+    pub partition: u16,
+}
+
+impl ReadSetKey for OutboxPartitionHeadKey {
+    const FAMILY: u8 = FAMILY_OUTBOX_PARTITION_HEAD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u16(self.partition);
+        Ok(())
+    }
+}
+
+read_set_key!(OutboxEventKey, OutboxPartitionHeadKey);
+
+macro_rules! outbox_record {
+    ($body:ty, $key:ty, $family:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = $family;
+            const SCHEMA_ID: u16 = <$body as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = outbox::OUTBOX_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(schema_version, outbox::OUTBOX_SCHEMA_VERSION)?;
+                Ok(bodies::decode_body(body)?)
+            }
+        }
+    };
+}
+
+outbox_record!(outbox::OutboxEvent, OutboxEventKey, FAMILY_OUTBOX_EVENT);
+outbox_record!(
+    outbox::OutboxPartitionHead,
+    OutboxPartitionHeadKey,
+    FAMILY_OUTBOX_PARTITION_HEAD
+);
+
+/// One event a mutation writes into its namespace's outbox, in its own transaction ([`GuardedTxn::emit`], §3.12). The
+/// event ID is kernel-minted (SEAM-02 0x0022: "Kernel, inserted by CP-019"): MD inserts it and draws none (INV-MD-59).
+#[derive(Clone)]
+pub struct OutboxEventDraft {
+    pub event_id: OutboxEventId,
+    pub class: EventClass,
+    /// `0..OUTBOX_PARTITIONS`: [`outbox_partition_from_digest`] for an object event, 0 for a namespace-level one.
+    pub partition: u16,
+    /// Advisory; ordering uses the commit order.
+    pub time_ns: i64,
+    /// Present for the events of a publication-class transaction.
+    pub commit_id: Option<CommitId>,
+    /// ≥ 1.
+    pub policy_generation: u64,
+    pub trace_id: Option<[u8; 16]>,
+    /// The class's payload, at most 16 KiB, namespace-private.
+    pub data: Vec<u8>,
+}
+
+impl core::fmt::Debug for OutboxEventDraft {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the payload may carry exact keys (§3.6.6): only its length is rendered
+        f.debug_struct("OutboxEventDraft")
+            .field("class", &self.class)
+            .field("partition", &self.partition)
+            .field("data_len", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where an emitted event sits (§3.12): its partition and its gap-free commit order there. It holds only once the
+/// transaction commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutboxPosition {
+    pub partition: u16,
+    pub commit_order: u64,
+}
+
 /// NamespaceFence and WriterLock family tags (§3.4.4; SEAM-06 §3.17 and §3.9).
 pub const FAMILY_NAMESPACE_FENCE: u8 = 0x0F;
 pub const FAMILY_WRITER_LOCK: u8 = 0x12;
@@ -1328,7 +1445,7 @@ pub trait MetadataAuthority: Send + Sync + 'static {
     ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send;
 }
 
-/// §3.7 `GuardedTxn`, the §3.7a subset (`scan` and `emit` are deferred).
+/// §3.7 `GuardedTxn`, the §3.7a subset plus §3.12 `emit` (WP-D0-11 (e)); `scan` is deferred.
 pub trait GuardedTxn {
     fn start_ts(&self) -> u64;
     fn get<R: Record>(
@@ -1372,6 +1489,76 @@ pub trait GuardedTxn {
         k: &R::Key,
         expected: NamespaceEpoch,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+    /// §3.12 `emit` (WP-D0-11 (e)): writes `ev` into this transaction's namespace outbox. The partition head is read
+    /// for update, the event is written at the head's `next_order` (1 for a partition with no head yet), and the head
+    /// advances, all in this transaction, so the event commits with its mutation and an aborted transaction consumes
+    /// no number: each partition's sequence stays gap-free (INV-MD-30, INV-MD-31). Call it last before
+    /// [`GuardedTxn::commit`], so the head is locked as late as possible (OD-MD-06). The position holds only once the
+    /// commit returns.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a partition outside `0..OUTBOX_PARTITIONS`; `MD_VALUE_MALFORMED` for a body that breaks
+    /// a §3.6.11 rule (a 0 policy generation, `data` over 16 KiB); the read and write errors of the transaction.
+    fn emit(
+        &mut self,
+        ev: OutboxEventDraft,
+    ) -> impl Future<Output = Result<OutboxPosition, MdError>> + Send
+    where
+        Self: Send,
+    {
+        async move {
+            // SEAM-03 INV-MD-30: the partition is one of the namespace's P (§3.12), never a caller's free choice
+            if ev.partition >= OUTBOX_PARTITIONS {
+                return Err(MdCodecError::KeyMalformed("outbox partition outside 0..P").into());
+            }
+            let head_key = OutboxPartitionHeadKey {
+                partition: ev.partition,
+            };
+            let head = self
+                .get_for_update::<outbox::OutboxPartitionHead>(&head_key)
+                .await?;
+            let (order, revision) = match &head {
+                Some(h) => (h.record.next_order, Some(h.revision)),
+                None => (1, None),
+            };
+            let next = order.checked_add(1).ok_or(MdCodecError::ValueMalformed(
+                "outbox head next_order exhausted",
+            ))?;
+            let body = outbox::OutboxEvent {
+                id: ev.event_id.as_bytes().to_vec(),
+                r#type: outbox::event_type(ev.class),
+                time_ns: ev.time_ns,
+                partition: u32::from(ev.partition),
+                commit_order: order,
+                commit_id: ev
+                    .commit_id
+                    .map(|c| c.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                policy_generation: ev.policy_generation,
+                trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
+                data: ev.data,
+            };
+            let key = OutboxEventKey {
+                partition: ev.partition,
+                commit_order: order,
+                event: ev.event_id,
+            };
+            // SEAM-03 INV-MD-31: the event at `order` is new, and the head commits only at the revision read here
+            self.put_if_revision(&key, &body, None)?;
+            self.put_if_revision(
+                &head_key,
+                &outbox::OutboxPartitionHead {
+                    next_order: next,
+                    last_event_id: ev.event_id.as_bytes().to_vec(),
+                },
+                revision,
+            )?;
+            Ok(OutboxPosition {
+                partition: ev.partition,
+                commit_order: order,
+            })
+        }
+    }
     /// Commits, writing `marker` in the same transaction for a publication (INV-MD-60).
     fn commit(
         self,
