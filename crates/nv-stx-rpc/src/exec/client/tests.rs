@@ -556,6 +556,77 @@ fn aborts_cancel_before_the_permit_and_change_nothing_after() {
     assert_eq!(c.reason, CANCEL_DEADLINE);
 }
 
+fn delete_committed(generation: &[u8], public: &[u8]) -> Completed {
+    completed(outcome::Kind::Committed(CommittedOutcome {
+        internal_generation: generation.to_vec(),
+        public_version_id: public.to_vec(),
+        etag: Vec::new(),
+        commit_id: COMMIT.to_vec(),
+    }))
+}
+
+fn dispatched_delete() -> Operation {
+    let mut op = Operation::delete(scope(), GEN.to_vec());
+    op.reserve().expect("reserve");
+    assert_eq!(op.credit_granted(&grant()), Ok(Step::Dispatch));
+    op
+}
+
+/// XO ruling R2 (nv-stx6 #739 LOW-2). PRESERVE: a unary DELETE's `Completed` naming the dispatched generation and no
+/// public version is its outcome. DENY: another generation, a public version, an `Accepted`, a window event, a
+/// `Completed` before the Dispatch, and an upload-body refusal.
+#[test]
+fn delete_is_unary_and_completes_only_for_its_generation() {
+    let mut op = dispatched_delete();
+    let done = delete_committed(&GEN, b"");
+    assert!(matches!(
+        op.on_completed(&done),
+        Ok(Step::Done(outcome::Kind::Committed(_)))
+    ));
+    assert_eq!(op.state(), State::Completed);
+
+    assert!(
+        dispatched_delete()
+            .on_completed(&delete_committed(&[0x78; 16], b""))
+            .is_err(),
+        "another generation"
+    );
+    assert!(
+        dispatched_delete()
+            .on_completed(&delete_committed(&GEN, b"null"))
+            .is_err(),
+        "a public version on an unversioned DELETE"
+    );
+    assert!(dispatched_delete().on_accepted(&accepted_put()).is_err());
+    assert!(
+        dispatched_delete()
+            .on_window_event(&stream_event::Event::WindowReleased(
+                WindowReleased::default()
+            ))
+            .is_err()
+    );
+    let mut early = Operation::delete(scope(), GEN.to_vec());
+    early.reserve().expect("reserve");
+    assert!(early.on_completed(&done).is_err(), "before the Dispatch");
+    assert!(dispatched_delete().payload_invalid().is_err());
+}
+
+/// nv-stx6 #739 MED-1: a session lost after a DELETE's Dispatch reselects (the single alternate) the same
+/// generation-bound DELETE, never a re-resolved one; the alternate's Completed must still name that generation.
+#[test]
+fn a_lost_delete_reselects_the_same_generation_once() {
+    let mut op = dispatched_delete();
+    assert_eq!(op.session_lost(), Ok(Step::Reselect));
+    op.reserve().expect("reserve");
+    assert_eq!(op.credit_granted(&grant()), Ok(Step::Dispatch));
+    assert!(
+        op.clone()
+            .on_completed(&delete_committed(&[0x78; 16], b""))
+            .is_err()
+    );
+    assert_eq!(op.session_lost(), Ok(Step::Overloaded));
+}
+
 #[test]
 fn terminal_states_refuse_everything() {
     let mut op = permit_sent_put();

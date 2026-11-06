@@ -12,6 +12,8 @@
 //!   `WindowGrant` return them; then `StreamEnd` and the signed `FinalValidationPermit`; storage answers `Completed`.
 //! - GET: storage posts its windows against the session's event credits, with no window grant from the lb, then
 //!   `StreamEnd`, then `Completed`. The lb pins the head to the generation and length it resolved.
+//! - DELETE (XO ruling R2): unary. `ReserveCredits` (write), then a `Dispatch` with a `DeleteTarget` naming the
+//!   generation the lb resolved; storage's only answer is `Completed` (no `Accepted`, no stream event).
 //! - Storage serves one exec request per session at a time, so the lb runs one operation at a time ([`ExecClient`]).
 
 use std::collections::VecDeque;
@@ -265,8 +267,11 @@ impl ExecClient {
         parts: DispatchParts,
         target: px::target_identity::Kind,
         grant: u64,
-        read: bool,
     ) -> Result<Stream, ExecFail> {
+        // a GET's plan carries its release token; a PUT's and a DELETE's carry none (SEAM-08 validate_plan)
+        let read = matches!(target, px::target_identity::Kind::Read(_));
+        // only a PUT sends after its Dispatch (its body and permit); a GET's and a unary DELETE's half closes with it
+        let close = !matches!(target, px::target_identity::Kind::Put(_));
         let storage = self.peer.storage.instance;
         let d = px::Dispatch {
             op: parts.op,
@@ -307,8 +312,7 @@ impl ExecClient {
         };
         let (envelope, _) =
             self.envelope(h, method::DISPATCH, proto::envelope::Body::Dispatch(d))?;
-        // a GET sends nothing after its Dispatch, so its half closes with it; a PUT's stays open for its body
-        self.session.open(envelope, read).await.map_err(|_| {
+        self.session.open(envelope, close).await.map_err(|_| {
             fail(
                 err::ERR_TRANSPORT_LOST,
                 "the Dispatch stream could not open",
@@ -339,7 +343,7 @@ impl ExecClient {
             // SEAM-08 INV-RPC-37: the lb-minted write generation the capability binds
             generation: generation.to_vec(),
         });
-        let stream = Owned(self.dispatch(h, parts, target, grant, false).await?);
+        let stream = Owned(self.dispatch(h, parts, target, grant).await?);
         let mut put = PutStream {
             stream,
             op,
@@ -369,14 +373,8 @@ impl ExecClient {
         let mut op = Operation::read(h.scope.clone(), head, expected);
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, expected).await?;
         let mut stream = Owned(
-            self.dispatch(
-                h,
-                parts,
-                px::target_identity::Kind::Read(target),
-                grant,
-                true,
-            )
-            .await?,
+            self.dispatch(h, parts, px::target_identity::Kind::Read(target), grant)
+                .await?,
         );
         let cap = usize::try_from(expected).map_err(|_| {
             fail(
@@ -440,6 +438,37 @@ impl ExecClient {
                     return Err(fail(err::ERR_CANCELLED, "storage cancelled the GET"));
                 }
             }
+        }
+    }
+
+    /// One key DELETE of `target.generation`, the current version the lb resolved (XO ruling R2): reserve, then a
+    /// unary `Dispatch` whose only answer is `Completed`. The pilot never replays it: a lost session or a deadline is a
+    /// retryable refusal, and the client's retry resolves again.
+    pub(crate) async fn delete(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::DeleteTarget,
+    ) -> Result<(), ExecFail> {
+        let _slot = self.slot(h).await?;
+        let until = until(h.deadline);
+        let mut op = Operation::delete(h.scope.clone(), target.generation.clone());
+        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
+        let mut stream = Owned(
+            self.dispatch(h, parts, px::target_identity::Kind::Delete(target), grant)
+                .await?,
+        );
+        match recv_until(&mut stream, until).await? {
+            Inbound::Response { body, .. } => {
+                let c = completed(&body, "the DELETE")?;
+                // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
+                match op.on_completed(&c) {
+                    Ok(Step::Done(px::outcome::Kind::Committed(_))) => Ok(()),
+                    _ => Err(internal("a DELETE Completed outside its shape")),
+                }
+            }
+            Inbound::Event { .. } => Err(internal("storage sent a stream event on a DELETE")),
+            Inbound::Cancel { .. } => Err(fail(err::ERR_CANCELLED, "storage cancelled the DELETE")),
         }
     }
 }

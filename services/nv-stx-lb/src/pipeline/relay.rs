@@ -171,7 +171,7 @@ fn holder(peer: &ExecPeer) -> HolderFacts {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
-    /// Relays one authorized GET or PUT; `body` is the connection, positioned after the request head.
+    /// Relays one authorized GET, PUT or key DELETE; `body` is the connection, positioned after the request head.
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
@@ -181,11 +181,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         r: Relay<'_, '_>,
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
-        // SEAM-07 INV-S3-22: only a GET or a PUT is relayed (#735 review MED-3). Every other operation is refused here,
-        // by name, never taken for a PUT (a DELETE would relay as a zero-byte PUT, a LIST would reach the PUT path)
-        let get = match r.p.op() {
-            S3OperationId::GetObject => true,
-            S3OperationId::PutObject => false,
+        // SEAM-07 INV-S3-22 (#735 review MED-3): only a GET, a PUT or a key DELETE is relayed. Every other operation
+        // is refused here, by name, never taken for another (a LIST would reach the PUT path)
+        let (get, delete) = match r.p.op() {
+            S3OperationId::GetObject => (true, false),
+            S3OperationId::PutObject => (false, false),
+            S3OperationId::DeleteObject => (false, true),
             other => {
                 tracing::error!(op = ?other, "an operation that is not relayed reached the relay");
                 return Err(code(err::ERR_INTERNAL));
@@ -216,15 +217,15 @@ impl<C: MonotonicClock> Pipeline<C> {
             RequestParts {
                 request_id: r.header.request_id,
                 target_scope: scope,
-                operation: if get {
-                    cap_op::GET_OBJECT
-                } else {
-                    cap_op::PUT_OBJECT
+                operation: match (get, delete) {
+                    (true, _) => cap_op::GET_OBJECT,
+                    (_, true) => cap_op::DELETE_OBJECT,
+                    _ => cap_op::PUT_OBJECT,
                 },
-                access: if get {
-                    AccessClass::Read
-                } else {
-                    AccessClass::Write
+                access: match (get, delete) {
+                    (true, _) => AccessClass::Read,
+                    (_, true) => AccessClass::Delete,
+                    _ => AccessClass::Write,
                 },
                 bucket: Some(OwnedBucket {
                     scope: BucketScope {
@@ -293,8 +294,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
         };
-        if get {
-            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
+        if get || delete {
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read or delete capability exists
             let resolve = ResolveRead {
                 ctx: LbVerifiedContext {
                     endpoint: r.ev.endpoint,
@@ -314,11 +315,43 @@ impl<C: MonotonicClock> Pipeline<C> {
                 range: None,
                 window_pages: 1,
             };
-            let plan = self.meta.resolve_read(&eh, &resolve).await.map_err(|e| {
-                tracing::debug!(class = e.class(), "ResolveRead refused");
-                // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
-                code(e.resolve_code())
-            })?;
+            let deleted = || {
+                self.adapter
+                    .render_success(SuccessOutcome::DeleteObject, &r.header.request_id)
+            };
+            let plan = match self.meta.resolve_read(&eh, &resolve).await {
+                Ok(plan) => plan,
+                // XO ruling R2 (SEAM-07 §3.19): a DELETE of a key with no current version answers 204 after
+                // authentication and authorization, with no dispatch
+                Err(e) if delete && e.is_not_found() => return Ok(deleted()),
+                Err(e) => {
+                    tracing::debug!(class = e.class(), "ResolveRead refused");
+                    // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
+                    return Err(code(e.resolve_code()));
+                }
+            };
+            if delete {
+                if plan.kind == VersionKind::DeleteMarker {
+                    // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
+                    return Ok(deleted());
+                }
+                // SEAM-14 OD-AUZ-34 (XO ruling R2): the token binds the generation just resolved; storage commits
+                // only while it is still current, on an unversioned bucket
+                let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
+                let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
+                parts.capability = Zeroizing::new(token.into_token());
+                let target = px::DeleteTarget {
+                    bucket: bucket.bucket.as_bytes().to_vec(),
+                    key: key_bytes.to_vec(),
+                    generation: plan.generation.as_bytes().to_vec(),
+                };
+                return match exec.delete(&eh, parts, target).await {
+                    Ok(()) => Ok(deleted()),
+                    // removed between the resolution and the commit: the key is gone, as the client asked
+                    Err(e) if e.code == io::IO_NOT_FOUND => Ok(deleted()),
+                    Err(e) => Err(exec_err(e)),
+                };
+            }
             if plan.kind == VersionKind::DeleteMarker {
                 // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
                 return Err(code(io::IO_NOT_FOUND));

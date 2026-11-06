@@ -153,7 +153,7 @@ fn check_range(r: &RangeSpec) -> Result<(), S3WireError> {
 /// The rules the encoder and the decoder both hold.
 fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
     match o.op {
-        S3OperationId::PutObject | S3OperationId::GetObject => {}
+        S3OperationId::PutObject | S3OperationId::GetObject | S3OperationId::DeleteObject => {}
         _ => return Err(S3WireError::UnsupportedOperation),
     }
     // SEAM-07 INV-S3-22: the arguments and the body belong to the operation; nothing is reinterpreted
@@ -163,7 +163,7 @@ fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
     match (&o.args, o.body) {
         (OperationArgs::PutObject(p), BodyPlan::Relay { declared_length })
             if declared_length == p.content_length => {}
-        (OperationArgs::GetObject(_), BodyPlan::None) => {}
+        (OperationArgs::GetObject(_) | OperationArgs::DeleteObject, BodyPlan::None) => {}
         _ => return Err(S3WireError::ArgsMismatch),
     }
     bucket_name(&o.bucket)?;
@@ -212,6 +212,7 @@ fn check(o: &NormalizedOperation) -> Result<(), S3WireError> {
                 check_range(r)?;
             }
         }
+        OperationArgs::DeleteObject => {}
     }
     if o.required_capabilities.len() > MAX_REQUIRED_CAPABILITIES
         || o.required_capabilities.contains(&0)
@@ -348,6 +349,10 @@ fn args_value(a: &OperationArgs) -> DValue {
                 DValue::Map(m),
             ])
         }
+        OperationArgs::DeleteObject => DValue::Array(vec![
+            u(u64::from(S3OperationId::DeleteObject.code())),
+            DValue::Map(Vec::new()),
+        ]),
     }
 }
 
@@ -637,6 +642,10 @@ fn decode_args(v: &DValue, op: S3OperationId) -> Result<OperationArgs, S3WireErr
             };
             Ok(OperationArgs::GetObject(GetArgs { range }))
         }
+        S3OperationId::DeleteObject => {
+            f.only(&[])?;
+            Ok(OperationArgs::DeleteObject)
+        }
         _ => Err(S3WireError::UnsupportedOperation),
     }
 }
@@ -679,7 +688,10 @@ pub fn decode_operation(bytes: &[u8]) -> Result<NormalizedOperation, S3WireError
     }
     let op = S3OperationId::from_code(as_uint(f.req(T_OP, "op")?, "op")?)
         .ok_or(S3WireError::Malformed("op"))?;
-    if !matches!(op, S3OperationId::PutObject | S3OperationId::GetObject) {
+    if !matches!(
+        op,
+        S3OperationId::PutObject | S3OperationId::GetObject | S3OperationId::DeleteObject
+    ) {
         return Err(S3WireError::UnsupportedOperation);
     }
     let key = match f.req(T_KEY, "key")? {

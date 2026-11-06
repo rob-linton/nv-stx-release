@@ -138,6 +138,11 @@ enum Kind {
     Put {
         stream_end_sent: bool,
     },
+    /// XO ruling R2: a unary key DELETE of the generation the lb resolved (`DeleteTarget.generation`): no `Accepted`,
+    /// no stream event, then `Completed`.
+    Delete {
+        generation: Vec<u8>,
+    },
 }
 
 /// One relayed operation on the lb (§3.14).
@@ -174,6 +179,13 @@ impl Operation {
         )
     }
 
+    /// A unary key DELETE of `generation`, the current version the lb resolved and the token binds (XO ruling R2). A
+    /// lost session after its `Dispatch` reselects the same generation-bound DELETE (the single alternate), never a
+    /// re-resolved one: storage commits it only while that generation is still current.
+    pub fn delete(scope: proto::EnvelopeScope, generation: Vec<u8>) -> Self {
+        Self::new(scope, Kind::Delete { generation })
+    }
+
     fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
         Self {
             kind,
@@ -204,6 +216,7 @@ impl Operation {
         match self.kind {
             Kind::Read { .. } => TargetKind::Read,
             Kind::Put { .. } => TargetKind::Put,
+            Kind::Delete { .. } => TargetKind::Delete,
         }
     }
 
@@ -309,6 +322,8 @@ impl Operation {
                 Ok(self.finish(State::Streaming, Step::HeadersMayBeSent))
             }
             Kind::Put { .. } => Ok(self.finish(State::Streaming, Step::Continue)),
+            // validate_accepted refuses every Accepted of a DELETE (unary); never reached
+            Kind::Delete { .. } => Err(OrderError::Invalid(ExecError::BodyMismatch)),
         }
     }
 
@@ -491,10 +506,32 @@ impl Operation {
         let ready = match self.kind {
             Kind::Read { .. } => State::StreamEnded,
             Kind::Put { .. } => State::PermitSent,
+            // unary: the terminal answer to the Dispatch itself
+            Kind::Delete { .. } => State::Dispatched,
         };
         self.expect("on_completed", &[ready])?;
         let commit_id = self.commit_id().unwrap_or_default().to_vec();
         exec::validate_completed(c, self.target(), &commit_id).map_err(OrderError::Invalid)?;
+        // XO ruling R2: a DELETE removes exactly the generation it was dispatched for, and an unversioned bucket's
+        // version is "null" (an empty public version ID)
+        if let (
+            Kind::Delete { generation },
+            Some(px::Outcome {
+                kind: Some(px::outcome::Kind::Committed(o)),
+            }),
+        ) = (&self.kind, &c.outcome)
+        {
+            if o.internal_generation != *generation {
+                return Err(OrderError::Invalid(ExecError::Inconsistent {
+                    rule: "a DELETE's Completed names the generation it was dispatched for",
+                }));
+            }
+            if !o.public_version_id.is_empty() {
+                return Err(OrderError::Invalid(ExecError::Inconsistent {
+                    rule: "an unversioned DELETE's Completed names no public version",
+                }));
+            }
+        }
         if let (
             Kind::Read { .. },
             Some(px::Outcome {
@@ -523,9 +560,9 @@ impl Operation {
 
     /// The upload body failed validation (§3.17 row 2): the worker abandons and never publishes.
     pub fn payload_invalid(&mut self) -> Result<Step, OrderError> {
-        if matches!(self.kind, Kind::Read { .. }) {
+        if matches!(self.kind, Kind::Read { .. } | Kind::Delete { .. }) {
             return Err(OrderError::NotNow {
-                input: "payload_invalid (GET)",
+                input: "payload_invalid (no upload body)",
                 state: self.state,
             });
         }
@@ -562,8 +599,15 @@ impl Operation {
             (Kind::Put { .. }, State::PermitSent | State::Uncertain) => Ok(self.uncertain()),
             // Nothing was sent yet: selection simply continues.
             (_, State::Selecting) => Ok(Step::Continue),
-            // Before execution: reselect, using the alternate (rows 1, 4).
+            // Before execution: reselect, using the alternate (rows 1, 4). A DELETE's Dispatch may have committed: the
+            // alternate re-sends the same generation-bound target, which storage commits only while that generation is
+            // current, so it never removes a version written after the resolution (XO ruling R2, nv-stx6 #739 MED-1)
             (_, State::Reserving | State::Dispatched) => Ok(self.alternate()),
+            // A DELETE never leaves Dispatched but to a terminal state
+            (Kind::Delete { .. }, s) => Err(OrderError::NotNow {
+                input: "session_lost (DELETE)",
+                state: s,
+            }),
             // Row 6: payload windows sent and no permit: the lb never buffers the body to replay it.
             (Kind::Put { .. }, _) => {
                 Ok(self.finish(State::Failed, Step::Fail(Failure::SessionLostBeforePermit)))

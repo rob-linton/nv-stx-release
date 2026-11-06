@@ -539,6 +539,23 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
     })
 }
 
+/// A key DELETE's checks (XO ruling R2): no request body, and no conditional, SSE, lock-bypass or other header this
+/// version cannot honour (SEAM-07 INV-S3-22: an explicit 501, never ignored).
+fn delete_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    if req.headers().iter().any(|&(n, _)| {
+        conditional(n)
+            || refused_on_any_op(n)
+            || n.eq_ignore_ascii_case(b"x-amz-bypass-governance-retention")
+            || n.eq_ignore_ascii_case(b"x-amz-mfa")
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    Ok(())
+}
+
 fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
     // SEAM-07 INV-S3-33: a cuObject-selecting GET is refused before qualification, never served as an HTTPS body
@@ -821,8 +838,13 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 )
             }
             S3OperationId::GetObject => (OperationArgs::GetObject(get_args(req)?), BodyPlan::None),
-            // SEAM-07 INV-S3-22: only PutObject and GetObject are normalized in this version (§3.9.1); DeleteObject
-            // included, since no `Current` DELETE is wired yet (P5-3d-4)
+            // XO ruling R2: a key DELETE of the current version (the classifier admits no query on it, so never a
+            // `versionId`); a request body or an unsupported header is refused, never ignored
+            S3OperationId::DeleteObject => {
+                delete_args(req)?;
+                (OperationArgs::DeleteObject, BodyPlan::None)
+            }
+            // SEAM-07 INV-S3-22: only PutObject, GetObject and DeleteObject are normalized in this version (§3.9.1)
             _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
         };
         let (bucket, key) = target(req)?;
@@ -1082,6 +1104,12 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: Vec::new(),
                 }
             }
+            // SEAM-07 §3.19: a key DELETE answers 204 with only the request id, whether or not the key existed
+            SuccessOutcome::DeleteObject => S3Response {
+                status: 204,
+                headers,
+                body: Vec::new(),
+            },
         }
     }
 }

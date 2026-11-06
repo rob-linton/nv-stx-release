@@ -7,9 +7,9 @@
 //! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
-//! 3. the op gate: only GetObject, PutObject, ListObjectsV2 and HeadBucket go further, every other operation is 501
-//!    before any lookup (D3); a ListObjectsV2 query and HeadBucket's checks are parsed here, before any lookup
-//!    (SEAM-07 §3.13, §3.8 row 4);
+//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2 and HeadBucket go further, every other
+//!    operation is 501 before any lookup (D3); a ListObjectsV2 query and HeadBucket's checks are parsed here, before any
+//!    lookup (SEAM-07 §3.13, §3.8 row 4);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
@@ -23,7 +23,8 @@
 //!    an `Inactive` membership (field 9; SEAM-14 §3.8 check 4, after the signature) and authorization binds the
 //!    `PrincipalMirror(p)` pair at exactly the grant's generation (field 10);
 //! 8. (pilot goal 1) with an authority, [`relay`] mints the request context, issues the capability for the session's
-//!    storage worker and relays the GET or PUT over [`exec`]; with no EXEC client the request is the not-ready 503. A
+//!    storage worker and relays the GET, PUT or key DELETE (XO ruling R2: resolved first; an absent key is 204 with no
+//!    dispatch) over [`exec`]; with no EXEC client the request is the not-ready 503. A
 //!    ListObjectsV2 is never relayed: [`list`] answers it with one C2 `ListObjects` page (XO ruling R1). Nor is a
 //!    HeadBucket: authorization already found the bucket (absent: `ERR_CONCEALED_NOT_FOUND`, 404 `NoSuchBucket`), so
 //!    an authority answers it 200 with no further call.
@@ -75,9 +76,10 @@ pub(crate) use endpoint::EndpointDirectory;
 /// ListObjectsV2 is served too (XO ruling R1): its oracle is CP-021's `list_v2_args`, since `normalize` keeps object
 /// operations only and LIST never reaches the relay. HeadBucket likewise (warp's `BucketExists`): its oracle is
 /// CP-021's `head_bucket_args`.
-pub(crate) const SERVED: [S3OperationId; 4] = [
+pub(crate) const SERVED: [S3OperationId; 5] = [
     S3OperationId::GetObject,
     S3OperationId::PutObject,
+    S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
     S3OperationId::HeadBucket,
 ];

@@ -198,6 +198,9 @@ pub enum SuccessOutcome<'a> {
         /// The endpoint's `signing_region` (OD-S3-06).
         region: &'a crate::sigv4::SigningRegion,
     },
+    /// `DeleteObject` of an unversioned bucket's key (XO ruling R2): `204` with no body and no version header, also
+    /// for a key that did not exist (S3 semantics).
+    DeleteObject,
 }
 
 /// The endpoint's lifecycle state as the lb read it (SEAM-12 §3.8.1 `EndpointState`, copied value for value; this

@@ -307,6 +307,8 @@ pub enum OperationArgs {
     PutObject(PutArgs),
     /// GetObject.
     GetObject(GetArgs),
+    /// DeleteObject of the current version (XO ruling R2): no arguments, no body.
+    DeleteObject,
 }
 
 impl OperationArgs {
@@ -315,6 +317,7 @@ impl OperationArgs {
         match self {
             OperationArgs::PutObject(_) => S3OperationId::PutObject,
             OperationArgs::GetObject(_) => S3OperationId::GetObject,
+            OperationArgs::DeleteObject => S3OperationId::DeleteObject,
         }
     }
 }
