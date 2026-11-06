@@ -126,6 +126,9 @@ pub struct XfsLifecycleConfig {
 pub struct XfsLifecycle {
     cfg: XfsLifecycleConfig,
     facts: Box<dyn MountFacts>,
+    /// PILOT (bed only): the pool is a plain directory; only [`XfsLifecycle::bed_plain_dir`] (feature `bed-plain-dir`)
+    /// sets it, so a build without the feature always runs the full open.
+    plain_dir: bool,
 }
 
 impl XfsLifecycle {
@@ -133,12 +136,34 @@ impl XfsLifecycle {
         Self {
             cfg,
             facts: Box::new(RealMountFacts),
+            plain_dir: false,
+        }
+    }
+
+    /// PILOT (XO, 6 Nov 2026; the Captain's q15 fallback, no XFS device on the goal-1 bed): a lifecycle whose pools
+    /// are plain directories. `open` skips three checks and keeps the rest:
+    /// - step 2's mountinfo match (a plain directory is not a mount);
+    /// - step 3's XFS type check;
+    /// - step 5's udev fs UUID, which is taken from the registration (the bed's `pools[]` row) instead.
+    ///
+    /// Steps 1 and 4 (no symlinks, `nv-stx` beneath the same mount), `POOL.desc` with every other §3.4 check, the
+    /// development-only qualification, `LOCK` and the store are unchanged, and a production descriptor is refused.
+    /// Built only with the `bed-plain-dir` feature, which only nv-stx-storage's `bed-config-source` enables.
+    #[cfg(feature = "bed-plain-dir")]
+    pub fn bed_plain_dir(cfg: XfsLifecycleConfig) -> Self {
+        Self {
+            plain_dir: true,
+            ..Self::new(cfg)
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_facts(cfg: XfsLifecycleConfig, facts: Box<dyn MountFacts>) -> Self {
-        Self { cfg, facts }
+        Self {
+            cfg,
+            facts,
+            plain_dir: false,
+        }
     }
 
     fn open_blocking(&self, mount_ref: &Path, reg: &PoolRegistration) -> Result<OpenPool, PfError> {
@@ -152,22 +177,33 @@ impl XfsLifecycle {
             Mode::empty(),
         )
         .map_err(|_| refuse(M::MountMismatch))?;
+        let plain = self.plain_dir;
         // 2. the mountinfo entry the fd is on, which must be the mount mount_ref names
         let mount_ref_mount_id = self.facts.mount_id(mount.as_fd())?;
-        let entry = entry_for(
-            &read_mountinfo(&self.cfg.host.mountinfo)?,
-            mount_ref_mount_id,
-        )?;
-        // SEAM-04 INV-PF-10: a stacked, moved or missing mount refuses; mount_ref is only a reference
-        if Path::new(&entry.mount_point) != mount_ref {
-            return Err(refuse(M::MountMismatch));
-        }
-        let st = fstat(&mount).map_err(|_| io_err(OpenIoError::Fstat))?;
-        if (major(st.st_dev), minor(st.st_dev)) != entry.dev {
-            return Err(refuse(M::MountMismatch));
-        }
-        // 3. the filesystem type
-        let statfs_type = self.facts.statfs_type(mount.as_fd())?;
+        // PILOT (bed_plain_dir): a plain directory is not a mount, so it has no entry of its own
+        let entry = if plain {
+            None
+        } else {
+            let entry = entry_for(
+                &read_mountinfo(&self.cfg.host.mountinfo)?,
+                mount_ref_mount_id,
+            )?;
+            // SEAM-04 INV-PF-10: a stacked, moved or missing mount refuses; mount_ref is only a reference
+            if Path::new(&entry.mount_point) != mount_ref {
+                return Err(refuse(M::MountMismatch));
+            }
+            let st = fstat(&mount).map_err(|_| io_err(OpenIoError::Fstat))?;
+            if (major(st.st_dev), minor(st.st_dev)) != entry.dev {
+                return Err(refuse(M::MountMismatch));
+            }
+            Some(entry)
+        };
+        // 3. the filesystem type; PILOT (bed_plain_dir): a plain directory on any filesystem stands in for XFS
+        let statfs_type = if plain {
+            crate::pool_identity::XFS_SUPER_MAGIC
+        } else {
+            self.facts.statfs_type(mount.as_fd())?
+        };
         // 4. the pool root, kept for the pool's lifetime
         let pool_root = match openat2(
             &mount,
@@ -181,10 +217,16 @@ impl XfsLifecycle {
             Err(_) => return Err(refuse(M::PoolRootUnusable)),
         };
         let pool_root_mount_id = self.facts.mount_id(pool_root.as_fd())?;
-        // 5. the fs UUID, udev's for the entry's device and never guessed
-        let fs_uuid = udev_fs_uuid(&entry, &self.cfg.host.udev_data)?
-            .ok_or(refuse(M::FsUuid))?
-            .uuid;
+        // 5. the fs UUID, udev's for the entry's device and never guessed; PILOT (bed_plain_dir): the registration's,
+        // so the check below still binds POOL.desc to the bed's pools[] row
+        let fs_uuid = match &entry {
+            Some(entry) => {
+                udev_fs_uuid(entry, &self.cfg.host.udev_data)?
+                    .ok_or(refuse(M::FsUuid))?
+                    .uuid
+            }
+            None => reg.fs_uuid,
+        };
         // 6.-7. the descriptor beneath the kept pool root, then every §3.4 check
         let image = read_descriptor_at(pool_root.as_fd(), "POOL.desc")?;
         let d = verify_pool_identity(
@@ -199,6 +241,10 @@ impl XfsLifecycle {
         )?;
         // SEAM-04 INV-PF-42: an attachment that could not be classified may be host-exported, so it admits no production
         if reg.attachment == Attachment::Unknown && d.qualification == Qualification::Production {
+            return Err(refuse(M::HostExportedProduction));
+        }
+        // PILOT (bed_plain_dir): a plain-directory pool is development-only, whatever its attachment says
+        if plain && d.qualification == Qualification::Production {
             return Err(refuse(M::HostExportedProduction));
         }
         // 8. the first write
