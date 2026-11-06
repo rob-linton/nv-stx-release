@@ -1,0 +1,646 @@
+//! PILOT (D9-4, fleet goal 1: one S3 PUT and one GET end to end; the XO's INTEGRATE FIRST order of 6 November 2026):
+//! the exec server the bed acceptor drives. Crude on purpose, and every shortcut is named here:
+//! - one exec request at a time per session, served inline on the session thread (the acceptor answers any other
+//!   REQUEST on the session `DECLINED_OVERLOAD` while a `Dispatch` stream is open);
+//! - payload bytes travel inline in `WindowPosted.window` as EVENT frames on the `Dispatch` stream (at most
+//!   [`WINDOW_BYTES`] each), not on the SEAM-09 payload channel;
+//! - step 6 runs over [`PilotView`]: the carried guard set's digest, no writer fence, no W1 point read;
+//! - the namespace's allocation is found by scanning the pool's `ALLOC.desc` files once, after the pool opens;
+//! - `HeadConfirm.etag` is empty (the GET engine's version view carries no etag; the lb pins generation and length).
+//!
+//! What is real: `admit` (claim, capability verify with the session key, route, credits, dedupe), the bed's CP-019
+//! snapshot per `Dispatch`, and object-io's GET engine over the one open CP-014 pool.
+
+use std::any::Any;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
+use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
+use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+use nv_stx_errors::{NvStxError, err};
+use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
+use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
+use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
+use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck};
+use nv_stx_rpc::exec::TargetKind;
+use nv_stx_rpc::permit::PermitKey;
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::context::{AdmissionRef, RequestContext};
+use nv_stx_types::handle::ByteRange;
+use nv_stx_types::id::{AllocationId, BucketId, InstanceId, NamespaceId, NodeId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
+use tokio::runtime::Handle;
+
+use super::bed_authority::{ExecReads, PilotView, carried_guard_digest};
+use super::route_put::{MdPublisher, PutArgs, StreamIo, route_put};
+use super::{
+    Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
+    LocalExec, SessionParts, WorkerCredits, admit, credits, envelope_scope,
+};
+use crate::acceptor::{ExecConn, ExecServe, LbExecPeer};
+use crate::meta_host::SharedAuthority;
+
+/// The largest inline window: 60 KiB, so an encoded `StreamEvent` fits the agreed 64 KiB frame body (nv-stx8's
+/// pilot framing, 6 November 2026).
+pub(crate) const WINDOW_BYTES: usize = 61_440;
+/// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
+const PAYLOAD_TTL_MS: u32 = 10_000;
+
+/// What the pool open pass hands the exec server (D9 E2b's GET host calls [`ExecHost::hosted`]).
+pub(crate) trait DataSink: Send + Sync {
+    /// The GET engine and the opened store it reads, type-erased (the host is generic over both).
+    fn hosted(&self, engine: Arc<dyn Any + Send + Sync>, store: Arc<dyn Any + Send + Sync>);
+}
+
+/// One namespace's allocation on the open pool, from its `ALLOC.desc`.
+#[derive(Clone, Copy, Debug)]
+struct Allocation {
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    id: [u8; 16],
+    generation: u64,
+}
+
+/// The data path once the one pool is open.
+struct DataPath {
+    engine: Arc<GetEngine<SharedAuthority>>,
+    pool: Arc<OpenPool>,
+    allocations: Vec<Allocation>,
+}
+
+impl DataPath {
+    /// The kernel store scope of a request: its own namespace's allocation, under the token's capability.
+    fn store_scope(
+        &self,
+        ctx: &RequestContext,
+        capability: [u8; 16],
+        ops: StoreOps,
+    ) -> Option<StoreScope> {
+        let s = ctx.scope();
+        let a = self
+            .allocations
+            .iter()
+            .find(|a| a.tenant == *s.tenant.as_bytes() && a.namespace == *s.namespace.as_bytes())?;
+        Some(StoreScope {
+            capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability).ok()?,
+            tenant: s.tenant,
+            namespace: s.namespace,
+            allocation: AllocationId::from_bytes(a.id).ok()?,
+            allocation_generation: a.generation,
+            ops,
+            // PILOT: the one writer epoch of the single-node bed
+            writer_epoch: ops.contains(StoreOps::WRITE).then_some(1),
+        })
+    }
+}
+
+/// The process's exec server (bed only).
+pub(crate) struct ExecHost {
+    reads: ExecReads<SharedAuthority, SharedBedSource>,
+    /// The one PD client the GET engine reads and the PUT arm publishes through.
+    meta: SharedAuthority,
+    source: SharedBedSource,
+    credits: Arc<WorkerCredits>,
+    executions: Arc<Executions>,
+    rt: Handle,
+    service: LocalService,
+    device_context_digest: [u8; 16],
+    pool_root: Option<PathBuf>,
+    data: OnceLock<DataPath>,
+}
+
+impl ExecHost {
+    /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest.
+    pub(crate) fn new(
+        meta: SharedAuthority,
+        source: SharedBedSource,
+        service: LocalService,
+        device_context_digest: [u8; 16],
+        rt: Handle,
+    ) -> Self {
+        // PILOT: the bed's one pool row for this node (`<mount>/nv-stx` is CP-014's pool root)
+        let pool_root = source
+            .source()
+            .pools()
+            .iter()
+            .find(|r| r.node.as_bytes() == service.issuer.node.as_bytes())
+            .map(|r| r.mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
+        Self {
+            reads: ExecReads::new(meta.clone(), source.clone()),
+            meta,
+            source,
+            credits: Arc::new(WorkerCredits::new(
+                credits::MAX_LIVE_GRANTS,
+                credits::GRANT_TTL,
+            )),
+            executions: Arc::new(Executions::new()),
+            rt,
+            service,
+            device_context_digest,
+            pool_root,
+            data: OnceLock::new(),
+        }
+    }
+}
+
+impl DataSink for ExecHost {
+    fn hosted(&self, engine: Arc<dyn Any + Send + Sync>, store: Arc<dyn Any + Send + Sync>) {
+        let (Ok(engine), Ok(pool)) = (
+            engine.downcast::<GetEngine<SharedAuthority>>(),
+            store.downcast::<OpenPool>(),
+        ) else {
+            tracing::error!(
+                "exec: the hosted engine or store is not the bed's type; no Dispatch is served"
+            );
+            return;
+        };
+        let allocations = self
+            .pool_root
+            .as_deref()
+            .map(scan_allocations)
+            .unwrap_or_default();
+        tracing::info!(
+            allocations = allocations.len(),
+            "exec: data path ready (pilot)"
+        );
+        let _ = self.data.set(DataPath {
+            engine,
+            pool,
+            allocations,
+        });
+    }
+}
+
+/// Every readable, active `ALLOC.desc` under `<root>/a/*/*/` (PILOT: read once; CP-014 checks the descriptor again on
+/// every write). A file that does not decode is skipped and logged.
+fn scan_allocations(root: &Path) -> Vec<Allocation> {
+    use nv_stx_format::desc::{AllocationState, decode_allocation_descriptor};
+    use nv_stx_format::record::DecodeOptions;
+    let mut out = Vec::new();
+    let Ok(fan) = std::fs::read_dir(root.join("a")) else {
+        tracing::warn!("exec: the pool has no allocation directory; no namespace can be served");
+        return out;
+    };
+    for d in fan.flatten() {
+        let Ok(allocs) = std::fs::read_dir(d.path()) else {
+            continue;
+        };
+        for a in allocs.flatten() {
+            let Ok(bytes) = std::fs::read(a.path().join("ALLOC.desc")) else {
+                continue;
+            };
+            match decode_allocation_descriptor(&bytes, DecodeOptions::default()) {
+                Ok(desc) if desc.state == AllocationState::Active => out.push(Allocation {
+                    tenant: desc.tenant_id,
+                    namespace: desc.namespace_id,
+                    id: desc.allocation_id,
+                    generation: desc.allocation_generation,
+                }),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = ?e, "exec: an ALLOC.desc does not decode; skipped")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The session peer row 1 checks against: the lb's verified decision namespaces (key 36). A `pool` scope expands to
+/// what `assigned` answers for the lb's own node (the bed's assignments, OD-MD-29 stand-in), never a wider set.
+fn authorized_peer(
+    service: ServiceInstanceRef,
+    decision: &DecisionNamespaces,
+    assigned: impl FnOnce(&NodeId) -> Vec<NamespaceScope>,
+) -> AuthenticatedPeer {
+    // SEAM-08 INV-RPC-01: the peer's namespaces are its verified decision's, so row 1 refuses every other one
+    let namespaces: Vec<NamespaceId> = match decision {
+        DecisionNamespaces::Explicit(ids) => ids
+            .iter()
+            .filter_map(|b| NamespaceId::from_bytes(*b).ok())
+            .collect(),
+        DecisionNamespaces::Pool => assigned(&service.node)
+            .into_iter()
+            .map(|s| s.namespace)
+            .collect(),
+    };
+    if namespaces.is_empty() {
+        tracing::warn!(
+            "exec: the lb's verified decision authorizes no namespace here; every exec request refuses"
+        );
+    }
+    AuthenticatedPeer::from_verified_session(service, namespaces)
+}
+
+impl ExecServe for ExecHost {
+    fn open(
+        self: Arc<Self>,
+        lb: LbExecPeer,
+        cap_key: nv_stx_auth::capability::SessionCapKey,
+        permit_key: PermitKey,
+        (instance_id, instance_generation): ([u8; 16], u64),
+    ) -> Option<Box<dyn ExecConn>> {
+        let peer = authorized_peer(lb.service, &lb.namespaces, |node| {
+            self.source.source().assigned_namespaces(node)
+        });
+        let local = LocalExec {
+            instance: InstanceRef {
+                id: InstanceId::from_bytes(instance_id).ok()?,
+                generation: nv_stx_types::generation::InstanceGeneration::new(instance_generation)?,
+            },
+            service: self.service,
+            device_context_digest: self.device_context_digest,
+        };
+        let session = ExecSession::new(SessionParts {
+            peer,
+            cap_key,
+            permit_key,
+            local,
+            credits: Arc::clone(&self.credits),
+            executions: Arc::clone(&self.executions),
+            epoch: Instant::now(),
+            limits: ExecLimits::default(),
+        });
+        Some(Box::new(SessionExec {
+            host: self,
+            session,
+            lb_instance: lb.instance,
+            lb_admission: lb.admission,
+            instance_id,
+            instance_generation,
+        }))
+    }
+}
+
+/// One session's exec state.
+struct SessionExec {
+    host: Arc<ExecHost>,
+    session: ExecSession,
+    /// The lb's HELLO instance (the permit issuer).
+    lb_instance: proto::InstanceRef,
+    /// The lb's HELLO admission, checked against its decision (SEAM-13 §3.15a check 4).
+    lb_admission: AdmissionRef,
+    instance_id: [u8; 16],
+    instance_generation: u64,
+}
+
+fn ok_with(body: proto::response_envelope::Body) -> proto::ResponseEnvelope {
+    proto::ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        error: None,
+        required: None,
+        body: Some(body),
+    }
+}
+
+fn failure(status: RpcStatus, error: &NvStxError) -> proto::ResponseEnvelope {
+    proto::ResponseEnvelope {
+        status: status.to_wire(),
+        error: Some(error.to_status().into()),
+        required: None,
+        body: None,
+    }
+}
+
+fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelope {
+    failure(status, &NvStxError::builder(c).build())
+}
+
+impl SessionExec {
+    /// One `Dispatch`'s authority view of `scope` (and `bucket`), read from one CP-019 snapshot.
+    fn view(
+        &self,
+        scope: NamespaceScope,
+        bucket: Option<BucketId>,
+    ) -> Option<super::bed_authority::ExecView> {
+        let peer = &self.session.peer;
+        self.host
+            .rt
+            .block_on(self.host.reads.view(peer, self.lb_admission, scope, bucket))
+            .ok()
+    }
+
+    fn execution_ref(&self, a: &Admitted) -> px::ExecutionRef {
+        px::ExecutionRef {
+            worker: self.instance_id.to_vec(),
+            instance_generation: self.instance_generation,
+            execution_generation: a.execution.get(),
+        }
+    }
+
+    /// The GET arm: object-io's engine over the open pool, its verified leases sent as inline windows.
+    fn get(
+        &mut self,
+        a: &Admitted,
+        scope: NamespaceScope,
+        t: &px::ReadTarget,
+        io: &mut dyn StreamIo,
+    ) -> proto::ResponseEnvelope {
+        let Some(data) = self.host.data.get() else {
+            return code(RpcStatus::DeclinedOverload, err::ERR_NOT_AVAILABLE);
+        };
+        let AdmittedTarget::Read { generation } = a.target else {
+            return code(RpcStatus::Failed, err::ERR_INTERNAL);
+        };
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let range = match t.range {
+            Some(r) => match ByteRange::new(r.start, r.end_exclusive) {
+                Some(r) => Some(r),
+                None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+            },
+            None => None,
+        };
+        let cap = *a.capability.header().capability_id.as_bytes();
+        let Some(store_scope) = data.store_scope(&a.ctx, cap, StoreOps::READ) else {
+            tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on the open pool");
+            return code(RpcStatus::Failed, err::ERR_NOT_AVAILABLE);
+        };
+        let req = GetRequest {
+            bucket,
+            key,
+            version: VersionSelector::Generation(generation),
+            range,
+        };
+        let rt = self.host.rt.clone();
+        let mut get =
+            match rt.block_on(
+                data.engine
+                    .get(Arc::clone(&a.ctx), &req, store_scope, a.execution),
+            ) {
+                Ok(g) => g,
+                Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
+            };
+        let meta = *get.meta();
+        let Some(token) = payload_token() else {
+            return code(RpcStatus::Failed, err::ERR_INTERNAL);
+        };
+        let accepted = px::Accepted {
+            exec: Some(self.execution_ref(a)),
+            commit_id: Vec::new(),
+            windows: Vec::new(),
+            head: Some(px::HeadConfirm {
+                internal_generation: meta.generation.as_bytes().to_vec(),
+                length: meta.logical_length,
+                representation: Vec::new(),
+                // PILOT: no etag in the engine's version view; the lb compares generation and length
+                etag: Vec::new(),
+            }),
+            payload_bind: Some(px::PayloadChannelToken {
+                namespace: scope.namespace.as_bytes().to_vec(),
+                token,
+                ttl_ms: PAYLOAD_TTL_MS,
+            }),
+        };
+        if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
+            return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+        }
+        let mut seq: u32 = 0;
+        let mut offset = meta.range.start();
+        let mut sent: u64 = 0;
+        loop {
+            let lease = match rt.block_on(get.next()) {
+                None => break,
+                Some(Ok(l)) => l,
+                Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+            };
+            for chunk in lease.view().chunks(WINDOW_BYTES) {
+                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                let posted = px::WindowPosted {
+                    seq,
+                    logical_offset: offset,
+                    len,
+                    window: chunk.to_vec(),
+                    crc32c: nv_stx_metadata::crc32c::crc32c(chunk),
+                };
+                if !io.send_event(event(px::stream_event::Event::WindowPosted(posted))) {
+                    return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+                }
+                seq = seq.wrapping_add(1);
+                offset = offset.saturating_add(u64::from(len));
+                sent = sent.saturating_add(u64::from(len));
+            }
+            lease.release();
+        }
+        if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
+            total_len: sent,
+        }))) {
+            return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+        }
+        tracing::info!(bytes = sent, windows = seq, "exec: GET served (pilot)");
+        ok_with(proto::response_envelope::Body::Completed(px::Completed {
+            outcome: Some(px::Outcome {
+                kind: Some(px::outcome::Kind::ReadDone(px::ReadDone {
+                    bytes_sent: sent,
+                    checksum_verified: get.payload_check() == PayloadCheck::DigestVerified,
+                })),
+            }),
+            audit: None,
+        }))
+    }
+
+    /// The PUT arm: nv-stx6's `route_put` over the open pool, publishing through the GET engine's metadata store.
+    fn put(
+        &mut self,
+        a: Admitted,
+        scope: NamespaceScope,
+        io: &mut dyn StreamIo,
+    ) -> proto::ResponseEnvelope {
+        let Some(data) = self.host.data.get() else {
+            return code(RpcStatus::DeclinedOverload, err::ERR_NOT_AVAILABLE);
+        };
+        let cap = *a.capability.header().capability_id.as_bytes();
+        let Some(store_scope) = data.store_scope(&a.ctx, cap, StoreOps::WRITE) else {
+            tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on the open pool");
+            return code(RpcStatus::Failed, err::ERR_NOT_AVAILABLE);
+        };
+        let publisher = MdPublisher(self.host.meta.authority());
+        let args = PutArgs {
+            session: &self.session,
+            admitted: a,
+            lb: self.lb_instance.clone(),
+            lb_admission: self.lb_admission,
+            reads: &self.host.reads,
+            store: &*data.pool,
+            scope: store_scope,
+            publisher: &publisher,
+            rt: &self.host.rt,
+        };
+        match route_put(args, io) {
+            Ok(c) => {
+                tracing::info!("exec: PUT committed (pilot)");
+                ok_with(proto::response_envelope::Body::Completed(c))
+            }
+            Err(f) => {
+                tracing::info!(status = f.status.name(), code = %f.error.code(), "exec: PUT refused");
+                failure(f.status, &f.error)
+            }
+        }
+    }
+}
+
+fn event(e: px::stream_event::Event) -> px::StreamEvent {
+    px::StreamEvent { event: Some(e) }
+}
+
+/// A fresh 32-byte payload-channel token (nobody redeems it in the pilot; validate_accepted requires one).
+fn payload_token() -> Option<Vec<u8>> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    let mut t = vec![0u8; 32];
+    SystemRandom::new().fill(&mut t).ok()?;
+    Some(t)
+}
+
+impl ExecConn for SessionExec {
+    fn reserve(
+        &mut self,
+        env: &proto::Envelope,
+        r: &px::ReserveCredits,
+    ) -> proto::ResponseEnvelope {
+        let Some(scope) = env.scope.as_ref().and_then(envelope_scope) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let view = self.view(scope, None);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, None));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        match self
+            .session
+            .reserve_credits(authority, env, r, Instant::now())
+        {
+            Ok(g) => ok_with(proto::response_envelope::Body::CreditGrant(g)),
+            Err(refused) => refused.to_response(),
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        kind: TargetKind,
+        io: &mut dyn StreamIo,
+    ) -> proto::ResponseEnvelope {
+        let received_at = Instant::now();
+        let Some(scope) = env.scope.as_ref().and_then(envelope_scope) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        let target = d.target.as_ref().and_then(|t| t.kind.as_ref());
+        let bucket_wire = match target {
+            Some(px::target_identity::Kind::Read(t)) => &t.bucket,
+            Some(px::target_identity::Kind::Put(t)) => &t.bucket,
+            None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+        };
+        let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok());
+        let view = self.view(scope, bucket);
+        let pilot = view
+            .as_ref()
+            .map(|v| PilotView::new(v, carried_guard_digest(&d.policy_guards)));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match admit(&mut self.session, authority, env, d, kind, received_at) {
+            Ok(Admission::New(a)) => *a,
+            // PILOT: a duplicate does not attach to the running execution yet
+            Ok(Admission::Duplicate(_)) => {
+                return code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED);
+            }
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: Dispatch refused");
+                return r.to_response();
+            }
+        };
+        match (target, admitted.target) {
+            (Some(px::target_identity::Kind::Read(t)), AdmittedTarget::Read { .. }) => {
+                self.get(&admitted, scope, t, io)
+            }
+            (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
+                self.put(admitted, scope, io)
+            }
+            _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
+        }
+    }
+}
+
+/// Storage's own exec identity from its verified bed decision: its service and the SEAM-14 holder digest over the
+/// decision's keys 7, 30 and 33 (what the lb's kernel binds the token's holder to).
+pub(crate) fn local_service(
+    node: [u8; 16],
+    admission: AdmissionRef,
+    device_admission: [u8; 16],
+    service_key_spki_sha256: &[u8; 32],
+) -> Option<(LocalService, [u8; 16])> {
+    let node_id = nv_stx_types::id::NodeId::from_bytes(node).ok()?;
+    let device = nv_stx_types::id::AdmissionId::from_bytes(device_admission).ok()?;
+    let digest =
+        nv_stx_auth::capability::device_context_digest(&node_id, &device, service_key_spki_sha256);
+    Some((
+        LocalService {
+            issuer: admission.service,
+            admission,
+        },
+        digest,
+    ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use nv_stx_types::id::TenantId;
+    use std::cell::Cell;
+
+    fn ns(b: u8) -> NamespaceId {
+        NamespaceId::from_bytes([b; 16]).unwrap()
+    }
+
+    fn lb() -> ServiceInstanceRef {
+        ServiceInstanceRef {
+            node: NodeId::from_bytes([0x4C; 16]).unwrap(),
+            role: nv_stx_types::ServiceRole::Lb,
+        }
+    }
+
+    #[test]
+    fn an_explicit_decision_authorizes_exactly_its_namespaces() {
+        let peer = authorized_peer(
+            lb(),
+            &DecisionNamespaces::Explicit(vec![[0x22; 16], [0x23; 16]]),
+            |_| panic!("an explicit scope never reads the assignments"),
+        );
+        // PRESERVE: both listed namespaces
+        assert!(peer.authorizes(&ns(0x22)) && peer.authorizes(&ns(0x23)));
+        // DENY: a namespace the decision does not list
+        assert!(!peer.authorizes(&ns(0x33)));
+    }
+
+    #[test]
+    fn a_pool_decision_authorizes_only_the_lb_nodes_assignments() {
+        let asked = Cell::new(None);
+        let peer = authorized_peer(lb(), &DecisionNamespaces::Pool, |node| {
+            asked.set(Some(*node));
+            vec![NamespaceScope {
+                tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+                namespace: ns(0x22),
+            }]
+        });
+        // the assignments are read for the verified lb's own node, never another
+        assert_eq!(asked.get(), Some(lb().node));
+        // PRESERVE: the assigned namespace; DENY: any other
+        assert!(peer.authorizes(&ns(0x22)));
+        assert!(!peer.authorizes(&ns(0x33)));
+        // DENY: an lb node with no assignment is authorized for nothing
+        let none = authorized_peer(lb(), &DecisionNamespaces::Pool, |_| Vec::new());
+        assert!(!none.authorizes(&ns(0x22)));
+    }
+}

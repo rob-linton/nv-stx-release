@@ -1598,6 +1598,17 @@ impl BedConfigSource {
         self.pool_node
     }
 
+    /// The namespaces `node` holds a ServiceAssignment for (`assignments[]`, OD-MD-29 stand-in), in file order: the
+    /// bed's expansion of a `pool` service scope (D9-4 pilot). Empty for a node the file does not assign.
+    // SEAM-03 INV-MD-61 OD-MD-29: the same rows `is_assigned` answers from, never a wider set
+    pub fn assigned_namespaces(&self, node: &NodeId) -> Vec<NamespaceScope> {
+        self.assignments
+            .iter()
+            .filter(|(n, _)| n == node)
+            .map(|(_, s)| *s)
+            .collect()
+    }
+
     /// The namespace's default bucket profile, or `None` for a namespace the file does not list (OD-MD-29 stand-in;
     /// read by CreateBucket once that path exists).
     pub fn default_bucket_profile(&self, scope: &NamespaceScope) -> Option<DefaultBucketProfile> {

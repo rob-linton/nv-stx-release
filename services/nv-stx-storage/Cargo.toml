@@ -90,6 +90,9 @@ aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
 # The bed's stderr log, `bed-config-source` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
 tracing-subscriber = { workspace = true, optional = true }
+# D9-4 pilot: the exec server finds a namespace's allocation by decoding the open pool's ALLOC.desc files (decode only;
+# the [artifacts] row names it). Also the PUT executor's tests' `DurabilityReceipt` types (D9-3b)
+nv-stx-format = { workspace = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
@@ -111,10 +114,6 @@ nv-stx-kernel = { workspace = true, features = ["test-doubles"] }
 # D36 D9-2a: the test-only counting allocator (SEAM-01 0.18, CT-WS-56) as the unit-test binary's global allocator, for
 # the windows-to-leases zero-allocation and backpressure proofs (src/windows/tests.rs); dev edge only
 nv-stx-alloc-count = { workspace = true }
-# D36 D9-3b: the PUT executor's tests (src/exec/put_tests.rs) answer `write_records` with a SEAM-04 `DurabilityReceipt`
-# from an in-memory store double, whose `locator` and `flush_profile` types live only in nv-stx-format (L1). A dev edge
-# only: storage's normal edges stay its [artifacts] row, which names no nv-stx-format (check-layers reads normal edges)
-nv-stx-format = { workspace = true }
 # Q8: the META host's in-process tests run CP-019's real LbAdapter over the sealed skeleton fixture
 # (`test_doubles::LbAdapterFixture`, `MemPolicyStore`); SEAM-01 layers.toml [mint.dev-only]
 # "nv-stx-cp-019-tikv-metadata/test-doubles" grants this crate's dev edge only (INV-WS-40), and `xtask dist` refuses the

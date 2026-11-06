@@ -220,14 +220,25 @@ pub(crate) struct PilotView<'a> {
 }
 
 impl<'a> PilotView<'a> {
-    /// `view` with the guard digest of the carried set `carried_guards` (at admission, the `Dispatch`'s carried set;
-    /// at a PUT's permit re-run, the admitted token's own digest).
+    /// `view` with the guard digest of the carried set `carried_guards` (at admission, the `Dispatch`'s carried set
+    /// from [`carried_guard_digest`]; at a PUT's permit re-run, the admitted token's own digest).
     pub(crate) fn new(view: &'a ExecView, carried_guards: Option<[u8; 16]>) -> Self {
         Self {
             view,
             carried_guards,
         }
     }
+}
+
+/// The SEAM-14 §3.12 digest of a `Dispatch`'s carried `policy_guards` bytes, or `None` when they are empty or do not
+/// decode as one canonical `PolicyGuardSet` (step 6 then refuses).
+pub(crate) fn carried_guard_digest(policy_guards: &[u8]) -> Option<[u8; 16]> {
+    use nv_stx_types::Cbe;
+    if policy_guards.is_empty() {
+        return None;
+    }
+    let set = nv_stx_types::guard::PolicyGuardSet::from_cbe_slice(policy_guards).ok()?;
+    Some(nv_stx_auth::capability::guard_digest(&set))
 }
 
 impl LiveAuthority for PilotView<'_> {

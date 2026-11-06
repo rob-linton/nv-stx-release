@@ -205,6 +205,11 @@ pub(crate) struct BedIdentity {
     admission_id: [u8; 16],
     admission_generation: u64,
     node_id: [u8; 16],
+    /// D9-4: key 30's device `AdmissionId` and key 33 of storage's own verified decision (the holder digest's input).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    device_admission: [u8; 16],
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    service_key_spki_sha256: [u8; 32],
 }
 
 impl core::fmt::Debug for BedIdentity {
@@ -331,13 +336,19 @@ impl BedIdentity {
         // SEAM-13 INV-ID-57: storage's own decision, bound to its own leaf; refusal-only, nothing cached as valid
         let v = verify_decision(&admission_result, &ctx)
             .map_err(|e| refused("identity.files.admission_result", e))?;
-        let role = v.decision.service.as_ref().map(|s| s.role);
-        if role != Some(u64::from(STORAGE_ROLE)) {
+        let Some(svc) = v
+            .decision
+            .service
+            .as_ref()
+            .filter(|s| s.role == u64::from(STORAGE_ROLE))
+        else {
             return Err(refused(
                 "identity.files.admission_result",
                 "not a Storage decision",
             ));
-        }
+        };
+        let (device_admission, service_key_spki_sha256) =
+            (svc.device_decision.0, svc.service_key_spki_sha256);
         let c = &v.decision.common;
         let (admission_id, admission_generation, node_id) =
             (c.admission_id, c.generation, c.node_id);
@@ -358,7 +369,33 @@ impl BedIdentity {
             admission_id,
             admission_generation,
             node_id,
+            device_admission,
+            service_key_spki_sha256,
         })
+    }
+
+    /// D9-4: storage as the exec worker: its service (issuer and admission, from its verified decision) and the
+    /// SEAM-14 holder digest over keys 7, 30 and 33. `None` when an ID is all zero.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn exec_service(
+        &self,
+    ) -> Option<(nv_stx_kernel::authority::LocalService, [u8; 16])> {
+        let admission = nv_stx_types::context::AdmissionRef {
+            admission: nv_stx_types::id::AdmissionId::from_bytes(self.admission_id).ok()?,
+            generation: nv_stx_types::generation::AdmissionGeneration::new(
+                self.admission_generation,
+            )?,
+            service: ServiceInstanceRef {
+                node: NodeId::from_bytes(self.node_id).ok()?,
+                role: ServiceRole::Storage,
+            },
+        };
+        crate::exec::serve::local_service(
+            self.node_id,
+            admission,
+            self.device_admission,
+            &self.service_key_spki_sha256,
+        )
     }
 
     /// Storage's service certificate chain (DER, leaf first), as presented in HELLO_ACK.
@@ -467,10 +504,14 @@ pub(crate) struct ProcessCtx {
     gid: u32,
     pid: u32,
     instance_id: [u8; 16],
+    instance_generation: u64,
     topology: TopologyValues,
     epoch: AtomicU64,
     /// The sessions holding a [`SessionSlot`].
     active: Arc<AtomicUsize>,
+    /// D9-4 PILOT: the exec server, when this build and config have one.
+    #[cfg(feature = "bed-config-source")]
+    exec: Option<Arc<dyn ExecServe>>,
 }
 
 /// One of the [`MAX_SESSIONS`] session slots. It is released on drop, so a session thread that unwinds from a panic,
@@ -521,10 +562,29 @@ impl ProcessCtx {
             gid: rustix::process::getegid().as_raw(),
             pid,
             instance_id,
+            instance_generation: 1,
             topology,
             epoch: AtomicU64::new(1),
             active: Arc::new(AtomicUsize::new(0)),
+            #[cfg(feature = "bed-config-source")]
+            exec: None,
         })
+    }
+
+    /// D9-4 PILOT: serves EXEC requests through `exec`.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_exec(mut self, exec: Arc<dyn ExecServe>) -> Self {
+        self.exec = Some(exec);
+        self
+    }
+
+    /// D9-4 (bed-config-source): this process is the instance the bed's `holders[]` row names for its node, so a
+    /// `Dispatch` routed to ResolveRead's candidate passes exec check (a).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_instance(mut self, instance: nv_stx_types::topology::InstanceRef) -> Self {
+        self.instance_id = *instance.id.as_bytes();
+        self.instance_generation = instance.generation.get();
+        self
     }
 }
 
@@ -694,6 +754,55 @@ struct VerifiedLb {
     endpoint: Endpoint,
     /// Q8: the lb's node as its verified admission decision names it: the META peer, never a HELLO field.
     node: NodeId,
+    /// D9-4: what the exec arm needs of the verified lb.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    exec: LbExecPeer,
+}
+
+/// D9-4: the lb as the exec arm sees it, every field from the HELLO checks 1-4 (SEAM-13 §3.15a).
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+pub(crate) struct LbExecPeer {
+    /// Its service instance (node and role `Lb`), as the HELLO `admission_ref` names it and check 4 matched.
+    pub(crate) service: nv_stx_types::topology::ServiceInstanceRef,
+    /// Its HELLO `admission_ref`, matched against its verified decision (check 4).
+    pub(crate) admission: nv_stx_types::context::AdmissionRef,
+    /// Its HELLO instance: the only issuer a permit may name.
+    pub(crate) instance: proto::InstanceRef,
+    /// Key 36 `ServiceScope.namespaces` of its verified decision.
+    pub(crate) namespaces: nv_stx_identity::decision::codec::NamespaceScope,
+}
+
+/// D9-4 PILOT: the exec server, when this build and config have one (`exec::serve::ExecHost`).
+#[cfg(feature = "bed-config-source")]
+pub(crate) trait ExecServe: Send + Sync {
+    /// One Ready session's exec state, holding the session's keys; `None` when it cannot be built (logged).
+    fn open(
+        self: Arc<Self>,
+        lb: LbExecPeer,
+        cap_key: SessionCapKey,
+        permit_key: PermitKey,
+        instance: ([u8; 16], u64),
+    ) -> Option<Box<dyn ExecConn>>;
+}
+
+/// D9-4 PILOT: one session's exec requests, after `validate_envelope`.
+#[cfg(feature = "bed-config-source")]
+pub(crate) trait ExecConn: Send {
+    /// EXEC 1: the terminal answer.
+    fn reserve(
+        &mut self,
+        env: &proto::Envelope,
+        r: &nv_stx_rpc::proto::exec::ReserveCredits,
+    ) -> proto::ResponseEnvelope;
+    /// EXEC 3: runs the execution over `io` and returns its terminal answer.
+    fn dispatch(
+        &mut self,
+        env: &proto::Envelope,
+        d: &nv_stx_rpc::proto::exec::Dispatch,
+        kind: nv_stx_rpc::exec::TargetKind,
+        io: &mut dyn crate::exec::route_put::StreamIo,
+    ) -> proto::ResponseEnvelope;
 }
 
 /// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
@@ -756,6 +865,15 @@ fn verify_lb(vh: &ValidHello, ident: &BedIdentity) -> Result<VerifiedLb, Refusal
     );
     Ok(VerifiedLb {
         node,
+        exec: LbExecPeer {
+            service: r.service,
+            admission: *r,
+            instance: proto::InstanceRef {
+                instance_id: vh.instance.id.as_bytes().to_vec(),
+                generation: vh.instance.generation.get(),
+            },
+            namespaces: svc.scope.namespaces.clone(),
+        },
         spki,
         // SEAM-13 INV-ID-57: the initiator endpoint comes from the verified decision, never the unverified HELLO
         endpoint: Endpoint {
@@ -977,8 +1095,14 @@ impl Drop for Conn {
 /// The session keys of a Ready session, kept for D9-1 (Dispatch admission) and D9-3 (permits). Both zeroize on drop.
 /// Q8 adds what the META arm needs: the negotiated features and the verified lb's node.
 struct ReadyKeys {
-    _cap_key: SessionCapKey,
-    _permit_key: PermitKey,
+    /// Moved into the exec server's session state when this process has one (D9-4), else held until the end.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    cap_key: Option<SessionCapKey>,
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    permit_key: Option<PermitKey>,
+    /// D9-4: the verified lb, for the exec server.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    lb: LbExecPeer,
     /// The session's negotiated feature set (`validate_meta_envelope` checks `required` and bit 15 against it).
     negotiated: FeatureSet,
     /// The lb's node from its verified admission decision (SEAM-13 §3.15a check 4), never from the HELLO.
@@ -1013,13 +1137,39 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         buf: Zeroizing::new(Vec::new()),
     };
     conn.size_buffer();
-    let Some(keys) = handshake(&mut conn, ctx, cred, lb_pid, stop) else {
+    #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
+    let Some(mut keys) = handshake(&mut conn, ctx, cred, lb_pid, stop) else {
         return;
     };
     tracing::info!("nvrpc/1 session ready");
-    serve(&mut conn, ctx, &keys, stop);
+    // D9-4 PILOT: the session's keys move into its exec state, which zeroizes them on drop
+    #[cfg(feature = "bed-config-source")]
+    let mut exec = match (&ctx.exec, keys.cap_key.take(), keys.permit_key.take()) {
+        (Some(e), Some(cap), Some(permit)) => Arc::clone(e).open(
+            keys.lb.clone(),
+            cap,
+            permit,
+            (ctx.instance_id, ctx.instance_generation),
+        ),
+        _ => None,
+    };
+    #[cfg(feature = "bed-config-source")]
+    serve(&mut conn, ctx, &keys, exec.as_deref_mut(), stop);
+    #[cfg(not(feature = "bed-config-source"))]
+    serve(&mut conn, ctx, &keys, None, stop);
+    #[cfg(feature = "bed-config-source")]
+    drop(exec);
     drop(keys);
 }
+
+/// A build with no exec server: EXEC is refused like every unserved service.
+#[cfg(not(feature = "bed-config-source"))]
+enum NoExec {}
+
+#[cfg(feature = "bed-config-source")]
+type ExecArm<'a> = Option<&'a mut (dyn ExecConn + 'static)>;
+#[cfg(not(feature = "bed-config-source"))]
+type ExecArm<'a> = Option<&'a mut NoExec>;
 
 /// HELLO → HELLO_ACK → HELLO_FINISH (plan §3 steps 2-6). `None` after any refusal (already sent).
 fn handshake(
@@ -1103,7 +1253,7 @@ fn handshake(
     let acceptor = Endpoint {
         node_id: ident.node_id,
         role: STORAGE_ROLE,
-        instance_generation: 1,
+        instance_generation: ctx.instance_generation,
     };
     let ours_fields = TranscriptFields {
         transport: BindingTransport::UnixSeqpacket,
@@ -1168,10 +1318,11 @@ fn handshake(
             features_supported: Some(ours.offer.supported().into()),
             features_required: Some(ours.offer.required().into()),
             role: u32::from(STORAGE_ROLE),
-            // SEAM-11 OD-TOP-02: no instance registry yet; a random 16-byte InstanceId at generation 1 per process (bed)
+            // SEAM-11 OD-TOP-02: no instance registry yet; a random 16-byte InstanceId at generation 1 per process, or
+            // (D9-4, bed-config-source) the bed's holders[] row for this node, which ResolveRead's candidates name
             instance: Some(proto::InstanceRef {
                 instance_id: ctx.instance_id.to_vec(),
-                generation: 1,
+                generation: ctx.instance_generation,
             }),
             // SEAM-11 OD-TOP-04: no cluster topology counter yet; generation 1 in the bed, as the lb sends
             topology: Some(proto::Topology {
@@ -1279,8 +1430,9 @@ fn handshake(
     }
     conn.size_buffer();
     Some(ReadyKeys {
-        _cap_key: cap_key,
-        _permit_key: permit_key,
+        cap_key: Some(cap_key),
+        permit_key: Some(permit_key),
+        lb: lb.exec.clone(),
         negotiated: features,
         // SEAM-13 INV-ID-57: the META peer is the node the verified decision names, never a HELLO field
         lb_node: lb.node,
@@ -1452,8 +1604,203 @@ fn answer_meta(
     conn.session.local_end(stream_id).is_ok()
 }
 
+/// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
+#[cfg(feature = "bed-config-source")]
+fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope) -> bool {
+    let body = Zeroizing::new(resp.encode_to_vec());
+    let Ok(len) = u32::try_from(body.len()) else {
+        return false;
+    };
+    let Ok(h) = FrameHeader::new(
+        FrameType::Response,
+        END_STREAM,
+        stream_id,
+        len,
+        conn.session.decode_limits(),
+    ) else {
+        return false;
+    };
+    if !conn.send_frame(&h, &body) {
+        return false;
+    }
+    // our half may already be closed when the peer cancelled; the session goes on
+    let _ = conn.session.local_end(stream_id);
+    conn.session.phase() != Phase::Closed
+}
+
+/// D9-4 PILOT: one EXEC request. `validate_envelope` first (a refusal keeps its `ExecError` status, as on the META
+/// arm); `ReserveCredits` answers at once; a `Dispatch` runs to its end over [`ConnStream`], one at a time.
+#[cfg(feature = "bed-config-source")]
+fn answer_exec(
+    conn: &mut Conn,
+    stream_id: u64,
+    env: &proto::Envelope,
+    exec: &mut dyn ExecConn,
+    negotiated: FeatureSet,
+    stop: &AtomicBool,
+) -> bool {
+    use nv_stx_rpc::exec::{ExecRequest, validate_envelope};
+    let resp = match validate_envelope(env, negotiated) {
+        Err(e) => {
+            let status = e.status();
+            tracing::info!(status = status.name(), "exec: envelope refused");
+            proto::ResponseEnvelope {
+                status: status.to_wire(),
+                error: Some(envelope_error(status).to_status().into()),
+                required: None,
+                body: None,
+            }
+        }
+        Ok(ExecRequest::ReserveCredits(r)) => exec.reserve(env, r),
+        Ok(ExecRequest::Dispatch(d, kind)) => {
+            let mut io = ConnStream {
+                conn: &mut *conn,
+                id: stream_id,
+                stop,
+                pending: std::collections::VecDeque::new(),
+            };
+            exec.dispatch(env, d, kind, &mut io)
+        }
+        // SEAM-08 INV-RPC-05: ReleaseCredits and Reconcile are not served in the pilot
+        Ok(_) => proto::ResponseEnvelope {
+            status: RpcStatus::MethodUnsupported.to_wire(),
+            error: Some(
+                NvStxError::builder(err::ERR_UNSUPPORTED)
+                    .build()
+                    .to_status()
+                    .into(),
+            ),
+            required: None,
+            body: None,
+        },
+    };
+    send_terminal(conn, stream_id, &resp)
+}
+
+/// D9-4 PILOT: one `Dispatch` stream's EVENT frames over the session: each one received returns one event credit to
+/// the lb; each one sent spends one of ours, waiting (and reading frames) until the lb grants more. A REQUEST that
+/// opens another stream meanwhile is answered `DECLINED_OVERLOAD` (one exec request at a time per session).
+#[cfg(feature = "bed-config-source")]
+struct ConnStream<'a> {
+    conn: &'a mut Conn,
+    id: u64,
+    stop: &'a AtomicBool,
+    /// Events of this stream read while waiting for credit, delivered first.
+    pending: std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl ConnStream<'_> {
+    /// Reads one frame and handles it. `Err` when the session ended; `Ok(Some(ev))` for an event of this stream.
+    fn pump(
+        &mut self,
+    ) -> Result<Option<nv_stx_rpc::proto::exec::StreamEvent>, crate::exec::route_put::StreamClosed>
+    {
+        use crate::exec::route_put::StreamClosed;
+        let (h, n) = match self.conn.recv(self.stop) {
+            Recv::Frame(h, n) => (h, n),
+            Recv::Closed | Recv::Stop => return Err(StreamClosed),
+        };
+        if self.conn.feed(h, n) {
+            self.conn.wipe(n);
+            return Err(StreamClosed);
+        }
+        let other = h.stream_id();
+        let ft = h.frame_type();
+        if other == self.id && ft == FrameType::Event {
+            let ev = nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n));
+            self.conn.wipe(n);
+            // the event is consumed: one credit back to the lb (its allowance stays at the initial window)
+            if let Ok(a) = self.conn.session.grant_credit(self.id, 1)
+                && self.conn.exec(vec![a])
+            {
+                return Err(StreamClosed);
+            }
+            return ev.map(Some).map_err(|_| StreamClosed);
+        }
+        self.conn.wipe(n);
+        if other == self.id && ft == FrameType::Cancel {
+            return Err(StreamClosed);
+        }
+        if ft == FrameType::Request
+            && other != self.id
+            && self.conn.session.open_streams().contains(&other)
+        {
+            let busy = proto::ResponseEnvelope {
+                status: RpcStatus::DeclinedOverload.to_wire(),
+                error: Some(
+                    NvStxError::builder(err::ERR_RESERVE_EXHAUSTED)
+                        .build()
+                        .to_status()
+                        .into(),
+                ),
+                required: None,
+                body: None,
+            };
+            if !send_terminal(self.conn, other, &busy) {
+                return Err(StreamClosed);
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl crate::exec::route_put::StreamIo for ConnStream<'_> {
+    fn recv_event(
+        &mut self,
+    ) -> Result<nv_stx_rpc::proto::exec::StreamEvent, crate::exec::route_put::StreamClosed> {
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(ev);
+        }
+        loop {
+            if let Some(ev) = self.pump()? {
+                return Ok(ev);
+            }
+        }
+    }
+
+    fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
+        let body = ev.encode_to_vec();
+        let Ok(len) = u32::try_from(body.len()) else {
+            return false;
+        };
+        loop {
+            match self.conn.session.send_event(self.id) {
+                Ok(()) => break,
+                Err(nv_stx_rpc::machine::LocalError::NoCredit) => match self.pump() {
+                    Ok(Some(ev)) => self.pending.push_back(ev),
+                    Ok(None) => {}
+                    Err(_) => return false,
+                },
+                Err(_) => return false,
+            }
+        }
+        let Ok(h) = FrameHeader::new(
+            FrameType::Event,
+            0,
+            self.id,
+            len,
+            self.conn.session.decode_limits(),
+        ) else {
+            return false;
+        };
+        self.conn.send_frame(&h, &body)
+    }
+}
+
 /// The Ready loop (plan §3 steps 7-8).
-fn serve(conn: &mut Conn, ctx: &ProcessCtx, keys: &ReadyKeys, stop: &AtomicBool) {
+#[cfg_attr(
+    not(feature = "bed-config-source"),
+    allow(unused_mut, unused_variables)
+)]
+fn serve(
+    conn: &mut Conn,
+    ctx: &ProcessCtx,
+    keys: &ReadyKeys,
+    mut exec: ExecArm<'_>,
+    stop: &AtomicBool,
+) {
     loop {
         match conn.recv(stop) {
             Recv::Closed => return,
@@ -1473,22 +1820,28 @@ fn serve(conn: &mut Conn, ctx: &ProcessCtx, keys: &ReadyKeys, stop: &AtomicBool)
                 // a REQUEST the machine accepted opened a stream; one it ignored (after our GOAWAY) did not (M1)
                 let opened = h.frame_type() == FrameType::Request
                     && conn.session.open_streams().contains(&id);
-                // Q8 M1: with a META host, the envelope is decoded from the frame before the wipe
-                let request = match (opened, ctx.meta.as_deref()) {
-                    (true, Some(host)) => Some((host, proto::Envelope::decode(conn.body(n)))),
-                    _ => None,
-                };
+                // Q8 M1: with a META host (or, D9-4, an exec server), the envelope is decoded before the wipe
+                let decode = ctx.meta.is_some() || exec.is_some();
+                let env = (opened && decode).then(|| proto::Envelope::decode(conn.body(n)));
                 conn.wipe(n);
                 if !opened {
                     continue;
                 }
-                let answered = match request {
+                let answered = match (env, ctx.meta.as_deref()) {
                     // Q8 (XO ruling, 5 November 2026: one self-contained arm): C2 META, or an envelope that does not
                     // decode (21), goes to the adapter host
-                    Some((host, env))
+                    (Some(env), Some(host))
                         if env.as_ref().map_or(true, |e| e.service == service::META) =>
                     {
                         answer_meta(conn, id, env, host, keys)
+                    }
+                    // D9-4 PILOT: EXEC, when this process has an exec server
+                    #[cfg(feature = "bed-config-source")]
+                    (Some(Ok(env)), _) if env.service == service::EXEC && exec.is_some() => {
+                        match exec.as_deref_mut() {
+                            Some(e) => answer_exec(conn, id, &env, e, keys.negotiated, stop),
+                            None => answer_unsupported(conn, id),
+                        }
                     }
                     // every other service is unchanged, and so is every build without a host
                     _ => answer_unsupported(conn, id),
