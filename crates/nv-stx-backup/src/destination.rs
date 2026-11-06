@@ -20,6 +20,7 @@
 //! types.
 
 use nv_stx_types::id::{EgressGrantId, RepositoryId};
+use nv_stx_types::name::BucketName;
 
 /// Multipart threshold of the reference profile: 64 MiB (§3.9.1 default).
 pub const MULTIPART_THRESHOLD: u64 = 64 * 1024 * 1024;
@@ -96,9 +97,10 @@ pub struct DestinationProfile {
     pub egress_grant: EgressGrantId,
     /// Bucket addressing.
     pub addressing: Addressing,
-    /// Destination bucket.
-    pub bucket: String,
-    /// Prefix under the bucket; empty, or `/`-separated segments without `.`/`..` segments.
+    /// Destination bucket (SEAM-02 §3.3 `BucketName`, so valid by construction).
+    pub bucket: BucketName,
+    /// Prefix under the bucket; empty, or `/`-separated segments without `.`/`..` and without the repository segments
+    /// [`RESERVED_SEGMENTS`].
     pub prefix: String,
     /// The destination bucket's Object Lock mode.
     pub object_lock: ObjectLockMode,
@@ -139,12 +141,16 @@ impl DestinationError {
 
 impl DestinationProfile {
     /// The pinned `nvstx-reference-v1` profile (module docs) for `bucket`/`prefix` behind `egress_grant`.
-    pub fn nvstx_reference_v1(egress_grant: EgressGrantId, bucket: &str, prefix: &str) -> Self {
+    pub fn nvstx_reference_v1(
+        egress_grant: EgressGrantId,
+        bucket: BucketName,
+        prefix: &str,
+    ) -> Self {
         Self {
             kind: DestinationKind::NvStxCluster,
             egress_grant,
             addressing: Addressing::Path,
-            bucket: bucket.to_owned(),
+            bucket,
             prefix: prefix.to_owned(),
             object_lock: ObjectLockMode::Compliance,
             conditional_create: true,
@@ -192,9 +198,6 @@ impl DestinationProfile {
         if nvstx && self.addressing != Addressing::Path {
             return Err(DestinationError::Field("addressing"));
         }
-        if !bucket_name_ok(&self.bucket) {
-            return Err(DestinationError::Field("bucket"));
-        }
         if !prefix_ok(&self.prefix) {
             return Err(DestinationError::Field("prefix"));
         }
@@ -217,20 +220,13 @@ impl DestinationProfile {
     }
 }
 
-/// S3 bucket naming: 3-63 of `[a-z0-9.-]`, starting and ending with a letter or digit, no `..`.
-fn bucket_name_ok(b: &str) -> bool {
-    let bytes = b.as_bytes();
-    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    (3..=63).contains(&bytes.len())
-        && bytes
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-')
-        && edge(bytes.first())
-        && edge(bytes.last())
-        && !b.contains("..")
-}
+/// Path segments a prefix may not contain: the repository (§3.10.1) and export roots. With them one policy's prefix
+/// could place its repository root inside another repository's root, under that root's `ConnectorEgressPolicy`
+/// `path_prefix` (XO ruling on #1006, 7 November 2026).
+pub const RESERVED_SEGMENTS: [&str; 2] = ["nvstx-bak", "nvstx-exp"];
 
-/// Empty, or `/`-separated non-empty segments of `[A-Za-z0-9._-]`, none `.` or `..`, at most [`PREFIX_MAX`] bytes.
+/// Empty, or `/`-separated non-empty segments of `[A-Za-z0-9._-]`, none `.`, `..` or a [`RESERVED_SEGMENTS`] entry, at
+/// most [`PREFIX_MAX`] bytes.
 fn prefix_ok(p: &str) -> bool {
     p.is_empty()
         || (p.len() <= PREFIX_MAX
@@ -238,6 +234,8 @@ fn prefix_ok(p: &str) -> bool {
                 !s.is_empty()
                     && s != "."
                     && s != ".."
+                    // SEAM-24 INV-BAK-07: repository roots never nest, so no root lies under another's path prefix
+                    && !RESERVED_SEGMENTS.contains(&s)
                     && s.bytes()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
             }))

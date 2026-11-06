@@ -13,6 +13,7 @@ use nv_stx_backup::destination::{
     MULTIPART_THRESHOLD, PART_SIZE, repository_root,
 };
 use nv_stx_types::id::{EgressGrantId, RepositoryId};
+use nv_stx_types::name::BucketName;
 
 const SEAM: &str = include_str!("../../../PLANS/architecture/seams/SEAM-24-backup-recovery.md");
 const MGT: &str = include_str!("../../../schemas/errors/mgt.v1.toml");
@@ -22,7 +23,11 @@ fn grant() -> EgressGrantId {
 }
 
 fn reference() -> DestinationProfile {
-    DestinationProfile::nvstx_reference_v1(grant(), "nvstx-backups", "tenant-a/ns-1")
+    DestinationProfile::nvstx_reference_v1(
+        grant(),
+        BucketName::new("nvstx-backups").unwrap(),
+        "tenant-a/ns-1",
+    )
 }
 
 fn field(p: &DestinationProfile) -> Result<(), DestinationError> {
@@ -72,10 +77,13 @@ fn the_repository_root_is_the_seam_layout() {
     let repo = RepositoryId::from_bytes([0x22; 16]).unwrap();
     let p = reference();
     let want = layout
-        .replace("<bucket>", &p.bucket)
+        .replace("<bucket>", p.bucket.as_str())
         .replace("<prefix>", &p.prefix)
         .replace("<repository_id>", &repo.to_string());
-    assert_eq!(format!("{}/{}", p.bucket, repository_root(&p, repo)), want);
+    assert_eq!(
+        format!("{}/{}", p.bucket.as_str(), repository_root(&p, repo)),
+        want
+    );
     assert!(repo.to_string().starts_with("br_"));
     // an empty prefix leaves no empty segment
     let mut bare = reference();
@@ -89,7 +97,7 @@ fn the_repository_root_is_the_seam_layout() {
 #[test]
 fn each_rule_refuses_its_mutation() {
     type Mutation = fn(&mut DestinationProfile);
-    let cases: [(&str, Mutation); 10] = [
+    let cases: [(&str, Mutation); 9] = [
         ("addressing", |p| p.addressing = Addressing::VirtualHost),
         ("conditional_create", |p| p.conditional_create = false),
         ("part_size", |p| p.part_size = 5 * 1024 * 1024 - 1),
@@ -107,7 +115,6 @@ fn each_rule_refuses_its_mutation() {
                 qualification_id: [1; 16],
             };
         }),
-        ("bucket", |p| p.bucket = "Backups".into()),
     ];
     for (name, mutate) in cases {
         let mut p = reference();
@@ -124,15 +131,36 @@ fn each_rule_refuses_its_mutation() {
 
 #[test]
 fn bucket_and_prefix_names() {
+    // Per SEAM-02 §3.3, through the owner's BucketName type (XO ruling on #1006)
     let long = "a".repeat(64);
-    for bad in ["ab", "a_b", "-ab", "ab-", "a..b", ".ab", long.as_str(), ""] {
-        let mut p = reference();
-        p.bucket = bad.into();
-        assert_eq!(field(&p), Err(DestinationError::Field("bucket")), "{bad:?}");
+    for bad in [
+        "ab",
+        "a_b",
+        "-ab",
+        "ab-",
+        "a..b",
+        ".ab",
+        "a.-b",
+        "a-.b",
+        "Backups",
+        "192.168.1.1",
+        "1.2.3.4",
+        long.as_str(),
+        "",
+    ] {
+        assert!(BucketName::new(bad).is_err(), "{bad:?}");
     }
-    for good in ["abc", "a.b-c", "0-backups-9", &"a".repeat(63)] {
+    for good in [
+        "abc",
+        "a.b-c",
+        "0-backups-9",
+        "1.2.3",
+        "1.2.3.4.5",
+        "1.2.3.a",
+        &"a".repeat(63),
+    ] {
         let mut p = reference();
-        p.bucket = good.into();
+        p.bucket = BucketName::new(good).unwrap();
         assert_eq!(field(&p), Ok(()), "{good:?}");
     }
     let long = "a".repeat(513);
@@ -151,7 +179,15 @@ fn bucket_and_prefix_names() {
         p.prefix = bad.into();
         assert_eq!(field(&p), Err(DestinationError::Field("prefix")), "{bad:?}");
     }
-    for good in ["", "a", "tenant-a/ns_1/x.y", &"a".repeat(512)] {
+    for good in [
+        "",
+        "a",
+        "tenant-a/ns_1/x.y",
+        "nvstx-bakx",
+        "x-nvstx-bak",
+        "nvstx",
+        &"a".repeat(512),
+    ] {
         let mut p = reference();
         p.prefix = good.into();
         assert_eq!(field(&p), Ok(()), "{good:?}");
@@ -199,7 +235,7 @@ fn refusal_codes_are_the_owners_names() {
         SEAM.contains(&format!("| `{nq}` | `unsupported_feature` |")),
         "{nq} in SEAM-24 §6"
     );
-    let f = DestinationError::Field("bucket").code();
+    let f = DestinationError::Field("prefix").code();
     assert!(
         MGT.contains(&format!("\"{f}\"")),
         "{f} registered in mgt.v1.toml"
