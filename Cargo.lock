@@ -2288,6 +2288,8 @@ dependencies = [
 name = "nv-stx-cp-023-admin"
 version = "0.1.0"
 dependencies = [
+ "num-bigint",
+ "nv-stx-billing",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
 ]
