@@ -22,7 +22,7 @@
 //! is `PartStaged`. An ambiguous part commit is not reconciled either (unresolved `IO_COMMIT_AMBIGUOUS`).
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -156,7 +156,10 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         if let Some(p @ W6::BeforeCommit) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
-        let out = publication::publish(self.0, req).await?;
+        let t = super::spans::Timer::start();
+        let out = publication::publish(self.0, req).await;
+        t.end("cp019.publish", out.is_ok());
+        let out = out?;
         if let Some(p @ W6::AfterCommitBeforeReply) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
@@ -179,7 +182,10 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     }
 
     async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
-        multipart::commit_part(self.0, req).await
+        let t = super::spans::Timer::start();
+        let out = multipart::commit_part(self.0, req).await;
+        t.end("cp019.commit_part", out.is_ok());
+        out
     }
 
     async fn reconcile(
@@ -367,7 +373,10 @@ fn release_stream<St: EncodedStore, E: IdEntropy>(
         );
         return;
     };
-    match rt.block_on(store.release_stream(scope, stream, segments)) {
+    let t = super::spans::Timer::start();
+    let released = rt.block_on(store.release_stream(scope, stream, segments));
+    t.end("cp014.release", released.is_ok());
+    match released {
         Ok(()) if !segments.is_empty() => tracing::info!(
             segments = segments.len(),
             "exec: an abandoned PUT's stream segments reclaimed"
@@ -453,7 +462,11 @@ where
                         dm::DM_MALFORMED_ENCODING,
                     ));
                 }
-                a.rt.block_on(put.window(a.session, &w, &w.window, Instant::now()))?;
+                let t = super::spans::Timer::start();
+                let wrote =
+                    a.rt.block_on(put.window(a.session, &w, &w.window, Instant::now()));
+                t.end("cp014.write", wrote.is_ok());
+                wrote?;
                 if !release_and_regrant(io, w.seq) {
                     put.session_lost();
                     return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
@@ -547,16 +560,24 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     io: &mut dyn StreamIo,
     meter: &StageMeter,
 ) -> Result<(px::StreamEvent, u64), PutFailure> {
+    // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
+    let writes = Mutex::new(super::spans::Child::new("cp014.write"));
     let (stop, written) = std::thread::scope(|sc| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(INGEST_DEPTH);
         let ingest = &mut *put;
+        let writes = &writes;
         let worker = std::thread::Builder::new()
             .name("put-ingest".into())
             .spawn_scoped(sc, move || -> Result<u64, PutRefused> {
                 let mut bytes = 0u64;
                 for w in rx {
                     let at = Instant::now();
-                    rt.block_on(ingest.window(session, &w, &w.window, at))?;
+                    let t = super::spans::Timer::start();
+                    let wrote = rt.block_on(ingest.window(session, &w, &w.window, at));
+                    if let Ok(mut f) = writes.lock() {
+                        f.add(t, wrote.is_ok());
+                    }
+                    wrote?;
                     let n = u64::try_from(w.window.len()).unwrap_or(u64::MAX);
                     meter.record(n, at.elapsed());
                     bytes = bytes.saturating_add(n);
@@ -589,6 +610,9 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         drop(tx);
         (stop, worker.join().ok())
     });
+    if let Ok(f) = writes.into_inner() {
+        super::spans::merge(f);
+    }
     match (written, stop) {
         // the ingest thread's refusal (it abandoned the PUT) comes first: it is about an earlier window
         (Some(Err(r)), _) => Err(r.into()),

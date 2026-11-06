@@ -14,10 +14,24 @@
 //!   split (OD-TEL-17); with the stage file's 8 MiB and the log file's 4 MiB the spool stays within 16 MiB.
 //! - Instrumentation never stops serving: until the spool is attached, and after a write error, no span is written;
 //!   the Dispatch's answer is never changed.
+//!
+//! Provider spans (WP-D0-11 (S1.11), EX-D0-11 "trace context storage → CP-019/CP-014"): the Dispatch line carries its
+//! own random `span_id`, and after it come one child line per provider call class the Dispatch made, named by the
+//! storage call site that enters the provider: `cp019.view` (the exec authority's snapshot read), `cp019.resolve` (the
+//! GET's version resolve and plan), `cp019.publish` (the PUT's publication commit), `cp014.read` (pool reads),
+//! `cp014.write` (pool writes), `cp014.release` (the PUT's stream release) and `cp019.commit_part` (a part's commit). A child's `parent_span_id` is the
+//! Dispatch's `span_id`, and its trace and request IDs are the Dispatch's. A class's calls fold into one line:
+//! `calls`, `failed`, `start_unix_ns` of the first call and `duration_ns` summed over the calls (time inside the
+//! provider, not the wall extent), so a 138-window GET writes one `cp014.read` line, never 138. At most
+//! [`CHILD_OPS`] classes per Dispatch. The collector is per thread and open only while one Dispatch is served, on the
+//! thread serving it; outside a Dispatch a timer records nothing. No child carries a field the Dispatch line lacks
+//! beyond the class, the counts and the timing.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
@@ -54,22 +68,15 @@ pub(crate) fn line(
     op: &'static str,
     start_unix_ns: u64,
     duration_ns: u64,
+    span_id: Option<[u8; 8]>,
     answer: &proto::ResponseEnvelope,
 ) -> String {
-    let request = env
-        .ids
-        .as_ref()
-        .and_then(|ids| <[u8; 16]>::try_from(ids.request_id.as_slice()).ok())
-        .and_then(|b| RequestId::from_bytes(b).ok())
-        .map_or_else(|| "invalid".to_owned(), |r| r.to_text());
-    let (trace, parent) = TraceContext::decode(&env.trace).map_or_else(
-        |_| ("invalid".to_owned(), "invalid".to_owned()),
-        |t| (hex(&t.trace_id), hex(&t.parent_span_id)),
-    );
+    let (request, trace, parent) = ids(env);
+    let span = span_id.map_or_else(|| "invalid".to_owned(), |b| hex(&b));
     let status = RpcStatus::from_wire(answer.status).map_or("unknown", RpcStatus::name);
     let mut s = format!(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"request_id\":\"{request}\",\"trace_id\":\"{trace}\",\
-         \"parent_span_id\":\"{parent}\",\"op\":\"{op}\",\"start_unix_ns\":{start_unix_ns},\
+         \"parent_span_id\":\"{parent}\",\"span_id\":\"{span}\",\"op\":\"{op}\",\"start_unix_ns\":{start_unix_ns},\
          \"duration_ns\":{duration_ns},\"status\":\"{status}\""
     );
     if let Some(code) = answer
@@ -82,6 +89,147 @@ pub(crate) fn line(
     }
     s.push('}');
     s
+}
+
+/// The request ID text, the trace ID and the lb's span ID (hex) of `env`, each `invalid` when malformed.
+fn ids(env: &proto::Envelope) -> (String, String, String) {
+    let request = env
+        .ids
+        .as_ref()
+        .and_then(|ids| <[u8; 16]>::try_from(ids.request_id.as_slice()).ok())
+        .and_then(|b| RequestId::from_bytes(b).ok())
+        .map_or_else(|| "invalid".to_owned(), |r| r.to_text());
+    let (trace, parent) = TraceContext::decode(&env.trace).map_or_else(
+        |_| ("invalid".to_owned(), "invalid".to_owned()),
+        |t| (hex(&t.trace_id), hex(&t.parent_span_id)),
+    );
+    (request, trace, parent)
+}
+
+/// The provider call classes one Dispatch may record (module doc); a further class is not recorded.
+pub(crate) const CHILD_OPS: usize = 8;
+
+/// One provider call class of a Dispatch, its calls folded (module doc).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Child {
+    pub(crate) op: &'static str,
+    pub(crate) start_unix_ns: u64,
+    pub(crate) duration_ns: u64,
+    pub(crate) calls: u32,
+    pub(crate) failed: u32,
+}
+
+thread_local! {
+    /// The open Dispatch's provider calls on this thread; `None` outside a Dispatch.
+    static OPEN: RefCell<Option<Vec<Child>>> = const { RefCell::new(None) };
+}
+
+/// Opens this thread's collector for one Dispatch (a collector a panicked Dispatch left open is replaced).
+pub(crate) fn open() {
+    OPEN.with(|o| *o.borrow_mut() = Some(Vec::new()));
+}
+
+/// Closes this thread's collector and returns what the Dispatch recorded.
+pub(crate) fn close() -> Vec<Child> {
+    OPEN.with(|o| o.borrow_mut().take().unwrap_or_default())
+}
+
+/// The bed system clock (this module exists only in a bed build), in ms resolution like the Dispatch line's start.
+fn now_unix_ns() -> u64 {
+    crate::acceptor::bed_system_clock()
+        .0
+        .saturating_mul(1_000_000)
+}
+
+/// Times one provider call; [`Timer::end`] records it in the open Dispatch's collector, if any.
+#[derive(Debug)]
+pub(crate) struct Timer {
+    start_unix_ns: u64,
+    started: Instant,
+}
+
+impl Timer {
+    pub(crate) fn start() -> Self {
+        Self {
+            start_unix_ns: now_unix_ns(),
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn end(self, op: &'static str, ok: bool) {
+        let mut c = Child::new(op);
+        c.add(self, ok);
+        merge(c);
+    }
+}
+
+impl Child {
+    /// An empty fold of class `op`, for calls made off the Dispatch's thread (the PUT's ingest thread), handed back
+    /// with [`merge`] on that thread.
+    pub(crate) fn new(op: &'static str) -> Self {
+        Self {
+            op,
+            start_unix_ns: 0,
+            duration_ns: 0,
+            calls: 0,
+            failed: 0,
+        }
+    }
+
+    /// Folds one timed call in.
+    pub(crate) fn add(&mut self, t: Timer, ok: bool) {
+        let took = u64::try_from(t.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if self.calls == 0 {
+            self.start_unix_ns = t.start_unix_ns;
+        }
+        self.calls = self.calls.saturating_add(1);
+        self.duration_ns = self.duration_ns.saturating_add(took);
+        self.failed = self.failed.saturating_add(u32::from(!ok));
+    }
+}
+
+/// Merges a fold into this thread's open Dispatch, if any: into its class's line, or a new line while fewer than
+/// [`CHILD_OPS`] classes are held. An empty fold records nothing.
+pub(crate) fn merge(c: Child) {
+    if c.calls == 0 {
+        return;
+    }
+    OPEN.with(|o| {
+        let mut g = o.borrow_mut();
+        let Some(v) = g.as_mut() else { return };
+        if let Some(have) = v.iter_mut().find(|h| h.op == c.op) {
+            have.calls = have.calls.saturating_add(c.calls);
+            have.duration_ns = have.duration_ns.saturating_add(c.duration_ns);
+            have.failed = have.failed.saturating_add(c.failed);
+        } else if v.len() < CHILD_OPS {
+            v.push(c);
+        }
+    });
+}
+
+/// A fresh span ID for a Dispatch: 8 random non-zero bytes, `None` when the CSPRNG fails (no child is then written).
+pub(crate) fn span_id() -> Option<[u8; 8]> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 8];
+    SystemRandom::new().fill(&mut b).ok()?;
+    (b != [0u8; 8]).then_some(b)
+}
+
+/// One child line (no newline): the provider class `c` of the Dispatch on `env` whose span is `parent`.
+pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> String {
+    let (request, trace, _) = ids(env);
+    format!(
+        "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"request_id\":\"{request}\",\"trace_id\":\"{trace}\",\
+         \"parent_span_id\":\"{}\",\"op\":\"{}\",\"start_unix_ns\":{},\"duration_ns\":{},\"calls\":{},\
+         \"failed\":{},\"status\":\"{}\"}}",
+        hex(&parent),
+        c.op,
+        c.start_unix_ns,
+        c.duration_ns,
+        c.calls,
+        c.failed,
+        if c.failed == 0 { "OK" } else { "FAILED" }
+    )
 }
 
 fn hex(b: &[u8]) -> String {
@@ -163,7 +311,7 @@ mod tests {
     fn a_dispatch_span_carries_the_request_trace_op_timing_and_status() {
         let env = envelope(*rid().as_bytes());
         let ok = proto::ResponseEnvelope::default();
-        let l = line(&env, "get", 1_000, 250, &ok);
+        let l = line(&env, "get", 1_000, 250, Some([0x34; 8]), &ok);
         assert!(
             l.contains(&format!("\"request_id\":\"{}\"", rid().to_text())),
             "{l}"
@@ -178,7 +326,7 @@ mod tests {
         );
         assert!(
             l.contains(
-                "\"op\":\"get\",\"start_unix_ns\":1000,\"duration_ns\":250,\"status\":\"OK\""
+                "\"span_id\":\"3434343434343434\",\"op\":\"get\",\"start_unix_ns\":1000,\"duration_ns\":250,\"status\":\"OK\""
             ),
             "{l}"
         );
@@ -215,17 +363,97 @@ mod tests {
             status: RpcStatus::NamespaceMismatch as u32,
             ..proto::ResponseEnvelope::default()
         };
-        let l = line(&env, "put", 5, 6, &refused);
+        let l = line(&env, "put", 5, 6, None, &refused);
         for canary in [key, token, "tenant-canary", "namespace-canary", "payroll"] {
             assert!(!l.contains(canary), "{canary} in {l}");
         }
         assert!(l.contains("\"status\":\"NAMESPACE_MISMATCH\""), "{l}");
         // a malformed request ID or trace is named as invalid, never guessed
         let bad = proto::Envelope::default();
-        let l = line(&bad, "unknown", 0, 0, &proto::ResponseEnvelope::default());
+        let l = line(
+            &bad,
+            "unknown",
+            0,
+            0,
+            None,
+            &proto::ResponseEnvelope::default(),
+        );
         assert!(
             l.contains("\"request_id\":\"invalid\",\"trace_id\":\"invalid\""),
             "{l}"
         );
+    }
+
+    /// A Dispatch's provider calls fold into one child line per class, under the Dispatch's span, with its trace and
+    /// request; calls outside an open Dispatch record nothing, and a class past [`CHILD_OPS`] is dropped.
+    #[test]
+    fn provider_calls_fold_into_child_spans_under_the_dispatch() {
+        Timer::start().end("cp019.view", true); // no Dispatch open: nothing
+        assert!(close().is_empty());
+
+        open();
+        Timer::start().end("cp019.resolve", true);
+        for i in 0..138 {
+            Timer::start().end("cp014.read", i != 7);
+        }
+        let got = close();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            (got[0].op, got[0].calls, got[0].failed),
+            ("cp019.resolve", 1, 0)
+        );
+        assert_eq!(
+            (got[1].op, got[1].calls, got[1].failed),
+            ("cp014.read", 138, 1)
+        );
+        assert!(close().is_empty(), "close empties the collector");
+
+        let env = envelope(*rid().as_bytes());
+        let l = child_line(&env, [0x56; 8], &got[1]);
+        assert!(
+            l.contains(&format!("\"request_id\":\"{}\"", rid().to_text())),
+            "{l}"
+        );
+        assert!(
+            l.contains(&format!("\"trace_id\":\"{}\"", "ab".repeat(16))),
+            "{l}"
+        );
+        assert!(
+            l.contains("\"parent_span_id\":\"5656565656565656\",\"op\":\"cp014.read\""),
+            "{l}"
+        );
+        assert!(
+            l.contains("\"calls\":138,\"failed\":1,\"status\":\"FAILED\"}"),
+            "{l}"
+        );
+        let ok = child_line(&env, [0x56; 8], &got[0]);
+        assert!(
+            ok.ends_with("\"calls\":1,\"failed\":0,\"status\":\"OK\"}"),
+            "{ok}"
+        );
+
+        open();
+        for op in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            Timer::start().end(op, true);
+        }
+        assert_eq!(close().len(), CHILD_OPS);
+
+        // a fold made on another thread lands in the Dispatch's line of its class
+        open();
+        Timer::start().end("cp014.write", true);
+        let mut off = Child::new("cp014.write");
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                for _ in 0..3 {
+                    off.add(Timer::start(), true);
+                }
+            });
+        });
+        merge(off);
+        merge(Child::new("cp014.release")); // empty: nothing
+        let got = close();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].op, got[0].calls), ("cp014.write", 4));
+        assert!(span_id().is_some_and(|b| b != [0; 8]));
     }
 }

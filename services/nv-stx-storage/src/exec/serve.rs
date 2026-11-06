@@ -539,10 +539,13 @@ impl SessionExec {
         bucket: Option<BucketId>,
     ) -> Option<super::bed_authority::ExecView> {
         let peer = &self.session.peer;
-        self.host
+        let t = super::spans::Timer::start();
+        let v = self
+            .host
             .rt
-            .block_on(self.host.reads.view(peer, self.lb_admission, scope, bucket))
-            .ok()
+            .block_on(self.host.reads.view(peer, self.lb_admission, scope, bucket));
+        t.end("cp019.view", v.is_ok());
+        v.ok()
     }
 
     fn execution_ref(&self, a: &Admitted) -> px::ExecutionRef {
@@ -594,14 +597,16 @@ impl SessionExec {
             range,
         };
         let rt = self.host.rt.clone();
-        let mut get =
-            match rt.block_on(
-                data.engine
-                    .get(Arc::clone(&a.ctx), &req, store_scope, a.execution),
-            ) {
-                Ok(g) => g,
-                Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
-            };
+        let t = super::spans::Timer::start();
+        let got = rt.block_on(
+            data.engine
+                .get(Arc::clone(&a.ctx), &req, store_scope, a.execution),
+        );
+        t.end("cp019.resolve", got.is_ok());
+        let mut get = match got {
+            Ok(g) => g,
+            Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
+        };
         let meta = *get.meta();
         let Some(token) = payload_token() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
@@ -630,7 +635,12 @@ impl SessionExec {
         let mut offset = meta.range.start();
         let mut sent: u64 = 0;
         loop {
-            let lease = match rt.block_on(get.next()) {
+            let t = super::spans::Timer::start();
+            let next = rt.block_on(get.next());
+            if let Some(r) = &next {
+                t.end("cp014.read", r.is_ok());
+            }
+            let lease = match next {
                 None => break,
                 Some(Ok(l)) => l,
                 Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
@@ -1316,13 +1326,24 @@ impl ExecConn for SessionExec {
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         // WP-D0-11 PR-4a: one span per answered Dispatch; the answer itself is never changed
+        // EX-D0-11: the provider calls it makes become child spans under its own span ID
         let (start_ns, started) = (unix_ns(), Instant::now());
+        super::spans::open();
         let answer = self.dispatch_traced(env, d, kind, io);
+        let children = super::spans::close();
         let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let span = super::spans::span_id();
         self.host
             .spans
-            .record(&super::spans::line(env, op, start_ns, took, &answer));
+            .record(&super::spans::line(env, op, start_ns, took, span, &answer));
+        if let Some(span) = span {
+            for c in &children {
+                self.host
+                    .spans
+                    .record(&super::spans::child_line(env, span, c));
+            }
+        }
         answer
     }
 }
