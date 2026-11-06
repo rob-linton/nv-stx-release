@@ -155,6 +155,19 @@ impl MetaError {
             other => other.policy_code(),
         }
     }
+
+    /// The SEAM-20 code of a `ResolveRead` that failed this way (#735 follow-up). A missing key passes through
+    /// ([`RESOLVE_MISS_CODES`]: SEAM-03 §3.16 item (f) answers an absent ObjectHead or current version
+    /// `ERR_CONCEALED_NOT_FOUND`; `IO_NOT_FOUND` is the object path's own miss), so the client gets `NoSuchKey` 404. A
+    /// key of another namespace and a key that exists nowhere answer alike (SEAM-03 INV-MD-34). Every other answer is
+    /// as [`MetaError::policy_code`].
+    pub(crate) fn resolve_code(&self) -> ErrorCode {
+        match self {
+            // SEAM-07 INV-S3-14: a miss renders as the own-scope NoSuchKey, whichever namespace the key is in
+            MetaError::Peer { error, .. } if RESOLVE_MISS_CODES.contains(&error.code) => error.code,
+            other => other.policy_code(),
+        }
+    }
 }
 
 /// The codes a `ListObjects` answers non-`OK` with beyond [`POLICY_PEER_CODES`] (CP-019 `lb_adapter_list`): every
@@ -164,6 +177,13 @@ pub(crate) const LIST_PEER_CODES: [ErrorCode; 3] = [
     md::MD_TOKEN_INVALID,
     auz::AUZ_POLICY_CHANGED,
     auz::AUZ_TIME_UNTRUSTED,
+];
+
+/// (#735 follow-up) The codes a `ResolveRead` answers a missing key with: SEAM-03 §3.16 item (f)'s concealed miss and
+/// the object path's `IO_NOT_FOUND`. Both render `NoSuchKey` 404 for an object (SEAM-20 §3.20 `not_found` by resource).
+pub(crate) const RESOLVE_MISS_CODES: [ErrorCode; 2] = [
+    err::ERR_CONCEALED_NOT_FOUND,
+    nv_stx_errors::io::IO_NOT_FOUND,
 ];
 
 /// (P5-3d-2) The codes a `ReadPolicyState` may answer non-`OK` with (SEAM-03 §3.16 skeleton item (d), §6): the
