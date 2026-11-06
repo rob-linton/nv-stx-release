@@ -2145,6 +2145,486 @@ fn ct_s3_49_debug_shows_shapes_only() {
     assert!(shown.contains("NET_MISDIRECTED"), "{shown}");
 }
 
+// ---------------------------------------------------------------- aws-chunked trailers (SEAM-07 §3.6.1)
+
+// The signed-trailer vectors are pinned from `python3 -I tools/fixture-ref/s3_trailer_ref.py --print`: a Python
+// standard-library SigV4 signer sharing no code with CP-021 or #347 (it reproduces the AWS chunked example's published
+// seed and chunk signatures). The payload is `hello world`; its CRC32 `DUoRhQ==`, CRC32C `yZRlqg==` (a bitwise CRC-32C
+// checked against the catalogue value E3069283) and SHA-256 come from Python's zlib, that CRC and hashlib.
+const TR_SEED: &str = "104eb457859df5918819fbad341ed73c8b5d1c0b037d13b8f4d3631767291ea9";
+const TR_CHUNKS: [&str; 2] = [
+    "b3a3ca9fa8c38c3436388413380eb0b66b32a7b3aa35e31a7bdb8eaffe5ba870",
+    "c0eff85b47fef23dd18346965c106f4bce6d34f0c20ed6c00e818c7df70537f0",
+];
+const TR_GOOD_CRC32: &str = "DUoRhQ==";
+const TR_GOOD_SIG: &str = "8e7c2a7a04fa246196f139148331d10d0cd6b1478fdb6b36d06163f86a62bf4f";
+/// A wrong CRC32 with a valid trailer signature over it.
+const TR_BAD_CRC32: &str = "AAAAAA==";
+const TR_BAD_SIG: &str = "68ce1394fbac449aec5682469325a92f91aa31fbd96afb7ba1b4d7880a54e24f";
+const HELLO_CRC32C: &str = "yZRlqg==";
+const HELLO_SHA256_B64: &str = "uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=";
+const HELLO_SHA256_HEX: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+
+const SIGNED_TRAILER: PayloadMode = PayloadMode::Streaming {
+    chunk_signed: true,
+    trailer: true,
+};
+const UNSIGNED_TRAILER: PayloadMode = PayloadMode::Streaming {
+    chunk_signed: false,
+    trailer: true,
+};
+
+/// The oracle's `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER` PutObject head, as signed.
+fn signed_trailer_request() -> Owned {
+    let mut headers: Vec<(Vec<u8>, Vec<u8>)> = [
+        ("content-encoding", "aws-chunked"),
+        ("content-length", "304"),
+        ("host", "s3.amazonaws.com"),
+        (
+            "x-amz-content-sha256",
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+        ),
+        ("x-amz-date", DATE),
+        ("x-amz-decoded-content-length", "11"),
+        ("x-amz-trailer", "x-amz-checksum-crc32"),
+    ]
+    .iter()
+    .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+    .collect();
+    headers.push((
+        b"Authorization".to_vec(),
+        format!(
+            "AWS4-HMAC-SHA256 Credential={AKID}/20130524/us-east-1/s3/aws4_request, SignedHeaders=content-encoding;\
+             content-length;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer, \
+             Signature={TR_SEED}"
+        )
+        .into_bytes(),
+    ));
+    Owned {
+        method: b"PUT".to_vec(),
+        path: b"/examplebucket/trailer.txt".to_vec(),
+        query: Vec::new(),
+        headers,
+    }
+}
+
+/// The signed-trailer body: `hello world` in one chunk, the final chunk, the checksum line and the trailer signature.
+fn signed_trailer_body(chunks: [&str; 2], value: &str, trailer_sig: &str) -> Vec<u8> {
+    format!(
+        "b;chunk-signature={}\r\nhello world\r\n0;chunk-signature={}\r\nx-amz-checksum-crc32:{value}\r\n\
+         x-amz-trailer-signature:{trailer_sig}\r\n\r\n",
+        chunks[0], chunks[1]
+    )
+    .into_bytes()
+}
+
+/// A `STREAMING-UNSIGNED-PAYLOAD-TRAILER` head signed by #347 with a `Content-Length` (the form of the SDKs that send
+/// one; botocore sends `Transfer-Encoding: chunked` instead, see `botocore_trailer_request`), or, with a query, an
+/// UploadPart, declaring `alg`'s trailer, with `extra` headers.
+fn unsigned_trailer_request(
+    query: &str,
+    alg: &str,
+    body_len: usize,
+    extra: &[(&str, &str)],
+) -> Owned {
+    let len = body_len.to_string();
+    let trailer = format!("x-amz-checksum-{}", alg.to_ascii_lowercase());
+    let mut headers = vec![
+        ("content-encoding", "aws-chunked"),
+        ("content-length", len.as_str()),
+        ("x-amz-decoded-content-length", "11"),
+        ("x-amz-trailer", trailer.as_str()),
+        ("x-amz-sdk-checksum-algorithm", alg),
+    ];
+    headers.extend_from_slice(extra);
+    signed_with(
+        "PUT",
+        "s3.amazonaws.com",
+        "/examplebucket/u.txt",
+        query,
+        &headers,
+        Payload::Sha256Hex("STREAMING-UNSIGNED-PAYLOAD-TRAILER".into()),
+        "s3",
+        "us-east-1",
+    )
+    .0
+}
+
+/// botocore's unsigned trailer body for `hello world` with trailer line `name:value`.
+fn unsigned_trailer_body(name: &str, value: &str) -> Vec<u8> {
+    format!("b\r\nhello world\r\n0\r\n{name}:{value}\r\n\r\n").into_bytes()
+}
+
+/// `req` through `parse_head` → `verify` → `body_validator`, the lb's order; returns the evidence and the validator.
+fn trailer_validator(req: &Owned) -> (VerifiedRequestEvidence, Box<dyn BodyValidator>) {
+    let a = adapter();
+    let conn = Conn::example();
+    let keys = Keys::new();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let head = wire(req);
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    let v = a.body_validator(&p, &ev, &keys).unwrap();
+    (ev, v)
+}
+
+/// Run `body` through a fresh validator of `req`: `Ok(decoded)` only when `finish` grants the final validation.
+fn run_trailer(req: &Owned, body: &[u8], piece: usize) -> Result<Vec<u8>, S3Error> {
+    let (_, mut v) = trailer_validator(req);
+    let d = drain(&mut v, body, piece, 7)?;
+    assert_eq!(d.consumed, body.len());
+    let fin = v.finish()?;
+    assert_eq!(fin.decoded_length, d.decoded.len() as u64);
+    assert_eq!(hex(&fin.received_digest), HELLO_SHA256_HEX);
+    Ok(d.decoded)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// SEAM-07 §3.6.1 and INV-S3-20, the signed trailer mode (deny + allow on the oracle's fixture). PRESERVE: the oracle's
+/// request verifies as `Streaming { chunk_signed, trailer }`, normalizes to its decoded length with `x-amz-trailer`,
+/// and its body completes with the decoded bytes, whole and in 1- and 7-byte reads. DENY: a flipped chunk signature
+/// and a flipped trailer signature are `403 SignatureDoesNotMatch`; a wrong CRC32 under a valid trailer signature is
+/// `400 BadDigest` and no final validation (so no permit, so nothing stored) is ever granted.
+#[test]
+fn ct_s3_49_the_signed_trailer_verifies_and_a_bad_chunk_or_trailer_signature_or_checksum_does_not()
+{
+    let req = signed_trailer_request();
+    let good = signed_trailer_body(TR_CHUNKS, TR_GOOD_CRC32, TR_GOOD_SIG);
+    assert_eq!(good.len(), 304);
+    let (ev, _) = trailer_validator(&req);
+    assert_eq!(ev.payload, SIGNED_TRAILER);
+    let a = adapter();
+    let head = wire(&req);
+    let p = a.parse_head(&Conn::example().ctx(), &head).unwrap();
+    let op = a.normalize(&p, &ev).unwrap();
+    assert_eq!(
+        op.body,
+        BodyPlan::Relay {
+            declared_length: 11
+        }
+    );
+    for piece in [good.len(), 1, 7] {
+        assert_eq!(run_trailer(&req, &good, piece).unwrap(), b"hello world");
+    }
+    let flip = |s: &str| {
+        let first = if s.starts_with('0') { "1" } else { "0" };
+        format!("{first}{}", &s[1..])
+    };
+    let chunk_flipped = flip(TR_CHUNKS[0]);
+    let trailer_flipped = flip(TR_GOOD_SIG);
+    for (what, body) in [
+        (
+            "chunk signature",
+            signed_trailer_body([&chunk_flipped, TR_CHUNKS[1]], TR_GOOD_CRC32, TR_GOOD_SIG),
+        ),
+        (
+            "trailer signature",
+            signed_trailer_body(TR_CHUNKS, TR_GOOD_CRC32, &trailer_flipped),
+        ),
+        // the good signature over another value
+        (
+            "trailer value under the good signature",
+            signed_trailer_body(TR_CHUNKS, TR_BAD_CRC32, TR_GOOD_SIG),
+        ),
+    ] {
+        let e = run_trailer(&req, &body, 4_096).unwrap_err();
+        assert_eq!(code(&e), "S3_CHUNK_SIGNATURE_MISMATCH", "{what}");
+        assert_eq!(
+            rendered(&e),
+            (403, "SignatureDoesNotMatch".into()),
+            "{what}"
+        );
+    }
+    // a correctly signed wrong checksum: BadDigest, and finish never grants the final validation
+    let bad = signed_trailer_body(TR_CHUNKS, TR_BAD_CRC32, TR_BAD_SIG);
+    let (_, mut v) = trailer_validator(&req);
+    let e = drain(&mut v, &bad, 4_096, 7).unwrap_err();
+    assert_eq!(code(&e), "S3_CHECKSUM_MISMATCH");
+    assert_eq!(rendered(&e), (400, "BadDigest".into()));
+    assert_eq!(code(&v.finish().unwrap_err()), "S3_INCOMPLETE_BODY");
+    // signed chunks with no trailer signature line (shorter than the signed Content-Length; refused at the blank line)
+    let no_signature = format!(
+        "b;chunk-signature={}\r\nhello world\r\n0;chunk-signature={}\r\nx-amz-checksum-crc32:{TR_GOOD_CRC32}\r\n\r\n",
+        TR_CHUNKS[0], TR_CHUNKS[1]
+    );
+    let (_, mut v) = trailer_validator(&req);
+    let e = drain(&mut v, no_signature.as_bytes(), 4_096, 7).unwrap_err();
+    assert_eq!(code(&e), "S3_CHUNK_FRAMING_INVALID");
+}
+
+/// SEAM-07 §3.6.1, the stock aws-cli default (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`, botocore's wire form). PRESERVE:
+/// CRC32, CRC32C and SHA256 trailers with their `x-amz-sdk-checksum-algorithm` verify, normalize and complete with the
+/// decoded bytes. DENY on the same fixture: a wrong value is `400 BadDigest` with no final validation; a trailer line
+/// naming another algorithm than `x-amz-trailer`, a chunk extension, and a malformed base64 value are
+/// `400 InvalidRequest` framing refusals.
+#[test]
+fn ct_s3_49_the_unsigned_trailer_checksums_are_compared_and_a_mismatch_is_bad_digest() {
+    for (alg, value) in [
+        ("CRC32", TR_GOOD_CRC32),
+        ("CRC32C", HELLO_CRC32C),
+        ("SHA256", HELLO_SHA256_B64),
+    ] {
+        let name = format!("x-amz-checksum-{}", alg.to_ascii_lowercase());
+        let body = unsigned_trailer_body(&name, value);
+        let req = unsigned_trailer_request("", alg, body.len(), &[]);
+        let (ev, _) = trailer_validator(&req);
+        assert_eq!(ev.payload, UNSIGNED_TRAILER, "{alg}");
+        let a = adapter();
+        let head = wire(&req);
+        let p = a.parse_head(&Conn::example().ctx(), &head).unwrap();
+        let op = a.normalize(&p, &ev).unwrap();
+        assert_eq!(
+            op.body,
+            BodyPlan::Relay {
+                declared_length: 11
+            },
+            "{alg}"
+        );
+        for piece in [body.len(), 1, 5] {
+            assert_eq!(
+                run_trailer(&req, &body, piece).unwrap(),
+                b"hello world",
+                "{alg}"
+            );
+        }
+        // DENY: the other algorithm's value under this name (same length class for the CRCs)
+        let wrong = if alg == "CRC32" {
+            HELLO_CRC32C
+        } else if alg == "CRC32C" {
+            TR_GOOD_CRC32
+        } else {
+            "AAAAAA=="
+        };
+        let bad = unsigned_trailer_body(&name, wrong);
+        let req = unsigned_trailer_request("", alg, bad.len(), &[]);
+        let (_, mut v) = trailer_validator(&req);
+        let e = drain(&mut v, &bad, 4_096, 7).unwrap_err();
+        assert_eq!(code(&e), "S3_CHECKSUM_MISMATCH", "{alg}");
+        assert_eq!(rendered(&e), (400, "BadDigest".into()), "{alg}");
+        assert!(
+            v.finish().is_err(),
+            "{alg}: no final validation after a mismatch"
+        );
+    }
+    for (what, body) in [
+        (
+            "trailer names another algorithm",
+            unsigned_trailer_body("x-amz-checksum-crc32c", HELLO_CRC32C),
+        ),
+        (
+            "chunk extension in unsigned mode",
+            format!(
+                "b;chunk-signature={}\r\nhello world\r\n0\r\nx-amz-checksum-crc32:{TR_GOOD_CRC32}\r\n\r\n",
+                TR_CHUNKS[0]
+            )
+            .into_bytes(),
+        ),
+        (
+            "non-canonical base64",
+            unsigned_trailer_body("x-amz-checksum-crc32", "DUoRhR=="),
+        ),
+    ] {
+        let req = unsigned_trailer_request("", "CRC32", body.len(), &[]);
+        let (_, mut v) = trailer_validator(&req);
+        let e = drain(&mut v, &body, 4_096, 7).unwrap_err();
+        assert_eq!(code(&e), "S3_CHUNK_FRAMING_INVALID", "{what}");
+        assert_eq!(rendered(&e), (400, "InvalidRequest".into()), "{what}");
+    }
+}
+
+/// botocore's exact trailer PUT head (captured from aws-cli 1.46.3 / botocore 1.43.62 on the b1 bed, 6 November
+/// 2026): `Transfer-Encoding: chunked`, `Expect: 100-continue`, no `Content-Length`.
+fn botocore_trailer_request(alg: &str) -> Owned {
+    let trailer = format!("x-amz-checksum-{}", alg.to_ascii_lowercase());
+    signed_with(
+        "PUT",
+        "s3.amazonaws.com",
+        "/examplebucket/u.txt",
+        "",
+        &[
+            ("expect", "100-continue"),
+            ("transfer-encoding", "chunked"),
+            ("content-encoding", "aws-chunked"),
+            ("x-amz-trailer", trailer.as_str()),
+            ("x-amz-decoded-content-length", "11"),
+            ("x-amz-sdk-checksum-algorithm", alg),
+        ],
+        Payload::Sha256Hex("STREAMING-UNSIGNED-PAYLOAD-TRAILER".into()),
+        "s3",
+        "us-east-1",
+    )
+    .0
+}
+
+/// `aws` wrapped in HTTP/1.1 chunks of at most `size` bytes, then the last chunk and the empty trailer section.
+fn te_wrap(aws: &[u8], size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for c in aws.chunks(size) {
+        out.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+        out.extend_from_slice(c);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+/// SEAM-07 §3.6.1, the HTTP framing of the stock aws-cli PUT (the bed found it: before this, 411 MissingContentLength).
+/// PRESERVE: the aws-chunked trailer body inside HTTP chunks (several chunk sizes, several read sizes) normalizes to the
+/// decoded length and completes; the validator reports `is_done` only at the last HTTP chunk and consumes nothing past
+/// it (a pipelined next head). DENY on the same fixture: a wrong CRC32 is `400 BadDigest`; an HTTP trailer field is a
+/// malformed message (`400`); a body that ends before the last HTTP chunk gets no final validation.
+#[test]
+fn ct_s3_49_the_botocore_chunked_transfer_trailer_put_completes() {
+    let req = botocore_trailer_request("CRC32");
+    let aws = unsigned_trailer_body("x-amz-checksum-crc32", TR_GOOD_CRC32);
+    let a = adapter();
+    let (ev, _) = trailer_validator(&req);
+    assert_eq!(ev.payload, UNSIGNED_TRAILER);
+    let head = wire(&req);
+    let p = a.parse_head(&Conn::example().ctx(), &head).unwrap();
+    assert!(p.expect_continue());
+    let op = a.normalize(&p, &ev).unwrap();
+    assert_eq!(
+        op.body,
+        BodyPlan::Relay {
+            declared_length: 11
+        }
+    );
+    for size in [1, 7, aws.len()] {
+        let body = te_wrap(&aws, size);
+        for piece in [1, 5, body.len()] {
+            let (_, mut v) = trailer_validator(&req);
+            let mut pipelined = body.clone();
+            pipelined.extend_from_slice(b"GET / HTTP/1.1\r\n");
+            assert!(!v.is_done());
+            let d = drain(&mut v, &pipelined, piece, 7).unwrap();
+            assert!(v.is_done(), "size {size} piece {piece}");
+            assert_eq!(d.consumed, body.len(), "size {size} piece {piece}");
+            assert_eq!(d.decoded, b"hello world");
+            let fin = v.finish().unwrap();
+            assert_eq!(fin.decoded_length, 11);
+            assert_eq!(hex(&fin.received_digest), HELLO_SHA256_HEX);
+        }
+    }
+    // DENY: a wrong checksum inside the HTTP chunks
+    let bad = te_wrap(
+        &unsigned_trailer_body("x-amz-checksum-crc32", HELLO_CRC32C),
+        7,
+    );
+    let (_, mut v) = trailer_validator(&req);
+    let e = drain(&mut v, &bad, 4_096, 7).unwrap_err();
+    assert_eq!(code(&e), "S3_CHECKSUM_MISMATCH");
+    assert_eq!(rendered(&e), (400, "BadDigest".into()));
+    assert!(v.finish().is_err());
+    // DENY: an HTTP trailer field is refused, never dropped
+    let mut field = te_wrap(&aws, 7);
+    field.truncate(field.len() - 2);
+    field.extend_from_slice(b"x-amz-checksum-crc32: AAAAAA==\r\n\r\n");
+    let (_, mut v) = trailer_validator(&req);
+    let e = drain(&mut v, &field, 4_096, 7).unwrap_err();
+    assert_eq!(code(&e), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(rendered(&e).0, 400);
+    // DENY: the aws-chunked body complete but the last HTTP chunk missing: not done, no final validation
+    let body = te_wrap(&aws, 7);
+    let (_, mut v) = trailer_validator(&req);
+    drain(&mut v, &body[..body.len() - 5], 4_096, 7).unwrap();
+    assert!(!v.is_done());
+    assert_eq!(code(&v.finish().unwrap_err()), "S3_INCOMPLETE_BODY");
+}
+
+/// The UploadPart half (XO 2026-11-06: UploadPart's normalization goes through the same trailer validator). An
+/// UploadPart-classified request carrying the aws-cli default trailer gets the same `body_validator` as PutObject: the
+/// validator keys on the verified payload mode only, never on the operation. #786's UploadPart normalizes through
+/// `put_args`, which runs the same `trailer_algorithm` header checks. PRESERVE: the good CRC32 completes; DENY: a wrong
+/// one is `400 BadDigest`.
+#[test]
+fn ct_s3_49_upload_part_bodies_go_through_the_same_trailer_validator() {
+    let body = unsigned_trailer_body("x-amz-checksum-crc32", TR_GOOD_CRC32);
+    let req = unsigned_trailer_request("partNumber=1&uploadId=u1", "CRC32", body.len(), &[]);
+    let head = wire(&req);
+    let p = adapter().parse_head(&Conn::example().ctx(), &head).unwrap();
+    assert_eq!(p.op(), S3OperationId::UploadPart);
+    assert_eq!(run_trailer(&req, &body, 3).unwrap(), b"hello world");
+    let bad = unsigned_trailer_body("x-amz-checksum-crc32", HELLO_CRC32C);
+    let req = unsigned_trailer_request("partNumber=1&uploadId=u1", "CRC32", bad.len(), &[]);
+    let e = run_trailer(&req, &bad, 3).unwrap_err();
+    assert_eq!(code(&e), "S3_CHECKSUM_MISMATCH");
+    assert_eq!(rendered(&e), (400, "BadDigest".into()));
+}
+
+/// SEAM-07 §3.6.1 header rules (INV-S3-22). DENY: `x-amz-trailer` naming SHA1 or CRC64NVME, or sent without a trailer
+/// mode, and an `x-amz-sdk-checksum-algorithm` other than the trailer's, are `501`; a trailer mode without
+/// `x-amz-trailer` is a framing refusal. PRESERVE: the matching pair normalizes.
+#[test]
+fn ct_s3_49_trailer_headers_are_checked() {
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let norm = |payload: PayloadMode, extra: &[(&str, &str)]| {
+        let mut headers = vec![
+            ("Content-Length", "60"),
+            ("Content-Encoding", "aws-chunked"),
+            ("x-amz-decoded-content-length", "11"),
+        ];
+        headers.extend_from_slice(extra);
+        let head = wire(&unverified("PUT", "ep", "/bk1/k", "", &headers));
+        let p = a.parse_head(&conn.ctx(), &head).unwrap();
+        a.normalize(&p, &evidence(payload))
+    };
+    let crc32 = ("x-amz-trailer", "x-amz-checksum-crc32");
+    assert!(
+        norm(
+            UNSIGNED_TRAILER,
+            &[crc32, ("x-amz-sdk-checksum-algorithm", "CRC32")]
+        )
+        .is_ok()
+    );
+    assert!(
+        norm(
+            SIGNED_TRAILER,
+            &[("x-amz-trailer", "x-amz-checksum-sha256")]
+        )
+        .is_ok()
+    );
+    for (payload, extra) in [
+        (
+            UNSIGNED_TRAILER,
+            vec![("x-amz-trailer", "x-amz-checksum-sha1")],
+        ),
+        (
+            UNSIGNED_TRAILER,
+            vec![("x-amz-trailer", "x-amz-checksum-crc64nvme")],
+        ),
+        (
+            UNSIGNED_TRAILER,
+            vec![(
+                "x-amz-trailer",
+                "x-amz-checksum-crc32,x-amz-checksum-sha256",
+            )],
+        ),
+        (
+            UNSIGNED_TRAILER,
+            vec![crc32, ("x-amz-sdk-checksum-algorithm", "CRC32C")],
+        ),
+        (
+            UNSIGNED_TRAILER,
+            vec![crc32, ("x-amz-checksum-crc32", "DUoRhQ==")],
+        ),
+        (STREAMING, vec![crc32]),
+        (STREAMING, vec![("x-amz-sdk-checksum-algorithm", "CRC32")]),
+    ] {
+        let e = norm(payload, &extra).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{payload:?} {extra:?}");
+        assert_eq!(rendered(&e), (501, "NotImplemented".into()));
+    }
+    for extra in [vec![], vec![crc32, crc32]] {
+        let e = norm(UNSIGNED_TRAILER, &extra).unwrap_err();
+        assert_eq!(code(&e), "S3_CHUNK_FRAMING_INVALID", "{extra:?}");
+    }
+}
+
 /// The trait identifies the adapter: the digest and instance generation it was built with (reporting, not
 /// enforcement: the kernel compares the evidence with its own configured value).
 #[test]

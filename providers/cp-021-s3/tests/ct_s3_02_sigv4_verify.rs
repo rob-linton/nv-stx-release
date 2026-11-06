@@ -252,7 +252,29 @@ fn ct_s3_02_payload_modes() {
     let digest = hex(&common::sha256(b"body"));
     for (payload, mode) in [
         (Payload::Unsigned, PayloadMode::Unsigned),
-        (Payload::Streaming, PayloadMode::Streaming),
+        (
+            Payload::Streaming,
+            PayloadMode::Streaming {
+                chunk_signed: true,
+                trailer: false,
+            },
+        ),
+        // the trailer modes are served since the XO ruling of 6 November 2026 (SEAM-07 §3.6.1); #347 signs the payload
+        // line verbatim
+        (
+            Payload::Sha256Hex("STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER".into()),
+            PayloadMode::Streaming {
+                chunk_signed: true,
+                trailer: true,
+            },
+        ),
+        (
+            Payload::Sha256Hex("STREAMING-UNSIGNED-PAYLOAD-TRAILER".into()),
+            PayloadMode::Streaming {
+                chunk_signed: false,
+                trailer: true,
+            },
+        ),
         (
             Payload::Sha256Hex(digest.clone()),
             PayloadMode::SignedSha256(common::sha256(b"body")),
@@ -264,11 +286,11 @@ fn ct_s3_02_payload_modes() {
     let mut missing = req.clone();
     missing.remove("x-amz-content-sha256");
     assert_eq!(ok(&missing), Err(SigV4Error::AuthHeaderMalformed));
+    // the payload line is signed: a trailer mode swapped in after signing is a signature mismatch, never a pass
     let mut trailer = req.clone();
     trailer.set("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER");
-    assert_eq!(ok(&trailer), Err(SigV4Error::PayloadModeNotImplemented));
-    // refused by parse_authorization itself, before any key lookup (SEAM-07 0.2 §3.6.1), for both trailer modes; the
-    // paired positive: the plain streaming mode parses
+    assert_eq!(ok(&trailer), Err(SigV4Error::SignatureMismatch));
+    // both trailer modes parse (no 501 at parse_authorization any more)
     for mode in [
         "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
         "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
@@ -276,11 +298,7 @@ fn ct_s3_02_payload_modes() {
         let mut t = req.clone();
         t.set("x-amz-content-sha256", mode);
         let pairs = t.pairs();
-        assert_eq!(
-            parse_authorization(&t.head(&pairs)).err(),
-            Some(SigV4Error::PayloadModeNotImplemented),
-            "{mode}"
-        );
+        assert!(parse_authorization(&t.head(&pairs)).is_ok(), "{mode}");
     }
     let streaming = signed("/b/k", "", &[], Payload::Streaming);
     let pairs = streaming.pairs();
@@ -547,7 +565,13 @@ fn ct_s3_02_no_secret_in_debug() {
         );
     }
     // the canary still verifies
-    assert_eq!(v.payload, PayloadMode::Streaming);
+    assert_eq!(
+        v.payload,
+        PayloadMode::Streaming {
+            chunk_signed: true,
+            trailer: false
+        }
+    );
 }
 
 const SEAM07: &str = include_str!("../../../PLANS/architecture/seams/SEAM-07-s3-api.md");

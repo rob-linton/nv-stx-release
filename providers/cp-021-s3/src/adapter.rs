@@ -28,9 +28,11 @@ use nv_stx_types::id::{RequestId, UploadId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::{ArtifactDigest, DomainError, NamespaceScope, PublicVersionSelector};
 
-use crate::http::aws_chunked::{ChunkError, Decoder, Event};
+use crate::checksum;
+use crate::http::aws_chunked::{ChunkError, Decoder, Event, Mode};
 use crate::http::head::{BodyFraming, DEFAULT_LIMITS, HeadError, parse_head as parse_http_head};
 use crate::http::pct::decode_once;
+use crate::http::te_chunked;
 use crate::ingest::IngestHasher;
 use crate::op::{Classified, Op, classify};
 use crate::sigv4::{
@@ -132,6 +134,7 @@ fn chunk_code(e: ChunkError, decoder: &Decoder) -> ErrorCode {
         | ChunkError::BadSignature
         | ChunkError::MissingCrlf
         | ChunkError::LengthMismatch
+        | ChunkError::TrailerMalformed
         | ChunkError::TrailingBytes => codes::S3_CHUNK_FRAMING_INVALID,
     }
 }
@@ -372,6 +375,41 @@ fn od_md_33_refused(name: &[u8], value: &[u8]) -> bool {
             .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case(b"aws-chunked"))
 }
 
+/// The trailer checksum of an aws-chunked `-TRAILER` request (SEAM-07 §3.6.1, §3.11; the OD-S3-15 deferral of the
+/// trailer overridden, XO 2026-11-06): the one served algorithm its `x-amz-trailer` names, `None` for any other payload
+/// mode. The body validator compares the trailing value with the checksum it computes over the decoded bytes before
+/// the permit. #786's UploadPart normalizes through `put_args`, so it gets the same check.
+///
+/// # Errors
+/// `S3_HEADER_UNSUPPORTED` for an `x-amz-trailer` naming an algorithm not served (SHA1, CRC64NVME, a list) or sent
+/// without a `-TRAILER` mode (it could not be honoured, SEAM-07 INV-S3-22); `S3_CHUNK_FRAMING_INVALID` for a `-TRAILER`
+/// mode with no `x-amz-trailer`, or with two.
+pub(crate) fn trailer_algorithm(
+    req: &ParsedRequest<'_>,
+    payload: PayloadMode,
+) -> Result<Option<checksum::Algorithm>, S3Error> {
+    let trailer_mode = matches!(payload, PayloadMode::Streaming { trailer: true, .. });
+    let declared = single(req.headers(), b"x-amz-trailer")
+        .map_err(|()| fail(codes::S3_CHUNK_FRAMING_INVALID))?;
+    match (trailer_mode, declared) {
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(fail(codes::S3_HEADER_UNSUPPORTED)),
+        (true, None) => Err(fail(codes::S3_CHUNK_FRAMING_INVALID)),
+        (true, Some(v)) => checksum::Algorithm::from_header_name(v.trim_ascii())
+            .map(Some)
+            .ok_or_else(|| fail(codes::S3_HEADER_UNSUPPORTED)),
+    }
+}
+
+/// An `x-amz-sdk-checksum-algorithm` that names the request's trailer checksum: the SDK's statement of the checksum the
+/// trailer carries, validated in the body and not stored (SEAM-03 OD-MD-33 (a)), so not an OD-MD-33 refusal. Any other
+/// value stays refused.
+fn names_the_trailer(name: &[u8], value: &[u8], trailer: Option<checksum::Algorithm>) -> bool {
+    name.eq_ignore_ascii_case(b"x-amz-sdk-checksum-algorithm")
+        && trailer
+            .is_some_and(|t| checksum::Algorithm::from_sdk_name(value.trim_ascii()) == Some(t))
+}
+
 /// The §3.10 headers refused on any operation in this version: server-side encryption (`501` until FF-023, no false
 /// SSE claim), grants (`501`, OD-S3-08), and the expected-owner checks, which need the bucket owner that P5-3d-2
 /// supplies (`501` until then; never ignored, since a mismatch must be `403`).
@@ -476,12 +514,14 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
     if headers.iter().any(|&(n, _)| cuobject(n)) {
         return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
     }
+    let trailer = trailer_algorithm(req, ev.payload)?;
     // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet (OD-MD-33), a conditional, or a §3.10 header
     // this version does not serve is an explicit 501, never dropped (no false SSE, ACL, lock or tagging claim)
-    if headers
-        .iter()
-        .any(|&(n, v)| od_md_33_refused(n, v) || conditional(n) || put_header_unsupported(n, v))
-    {
+    if headers.iter().any(|&(n, v)| {
+        (od_md_33_refused(n, v) && !names_the_trailer(n, v, trailer))
+            || conditional(n)
+            || put_header_unsupported(n, v)
+    }) {
         return Err(unsupported());
     }
     // SEAM-07 INV-S3-22: a storage class other than STANDARD is refused precisely, never stored as STANDARD
@@ -515,7 +555,9 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
     }
     user_metadata.sort();
     let content_length = match (ev.payload, req.framing()) {
-        (PayloadMode::Streaming { .. }, Framing::Length(_)) => decoded_length(req)?,
+        (PayloadMode::Streaming { .. }, Framing::Length(_) | Framing::Chunked) => {
+            decoded_length(req)?
+        }
         (PayloadMode::SignedSha256(_) | PayloadMode::Unsigned, Framing::Length(n)) => n,
         _ => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
     };
@@ -574,8 +616,8 @@ fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
         return Err(unsupported());
     }
     // SEAM-07 INV-S3-22: `x-amz-checksum-mode: ENABLED` is accepted and returns no checksum, which is true only while
-    // `od_md_33_refused` refuses every checksum on PutObject (§3.23 OD-MD-33 interim); storing checksums must change
-    // this in the same change
+    // no checksum is stored: a header checksum on PutObject is refused (§3.23 OD-MD-33 interim) and a trailer checksum
+    // is validated, never stored (SEAM-03 OD-MD-33 (a)); storing checksums must change this in the same change
     let range = match single(req.headers(), b"range") {
         Ok(None) => None,
         // SEAM-07 INV-S3-22: anything but one well-formed range is refused, never served as the whole object
@@ -821,9 +863,12 @@ impl S3ProtocolAdapter for Cp021Adapter {
         let payload = match verified.payload {
             sigv4::PayloadMode::SignedSha256(d) => PayloadMode::SignedSha256(d),
             sigv4::PayloadMode::Unsigned => PayloadMode::Unsigned,
-            sigv4::PayloadMode::Streaming => PayloadMode::Streaming {
-                chunk_signed: true,
-                trailer: false,
+            sigv4::PayloadMode::Streaming {
+                chunk_signed,
+                trailer,
+            } => PayloadMode::Streaming {
+                chunk_signed,
+                trailer,
             },
         };
         let signed_headers = auth
@@ -950,28 +995,47 @@ impl S3ProtocolAdapter for Cp021Adapter {
         {
             return Err(fail(auz::AUZ_POLICY_CHANGED));
         }
-        let wire_len = match req.framing() {
-            Framing::Length(n) => n,
-            Framing::None => 0,
+        let streaming = matches!(ev.payload, PayloadMode::Streaming { .. });
+        let (wire_len, te) = match req.framing() {
+            Framing::Length(n) => (n, None),
+            Framing::None => (0, None),
+            // SEAM-07 OD-S3-15: (§3.6.1) an aws-chunked body may come HTTP-chunked with no Content-Length (botocore's
+            // every trailer PUT); its end is the last HTTP chunk, and the aws-chunked decoder bounds the decoded length
+            Framing::Chunked if streaming => (u64::MAX, Some(te_chunked::Decoder::new())),
             Framing::Chunked => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
         };
         match ev.payload {
             PayloadMode::Streaming {
-                chunk_signed: true,
-                trailer: false,
+                chunk_signed,
+                trailer,
             } => {
                 let decoded = decoded_length(req)?;
-                let chain = sigv4::chain_for(&head, &auth, &grant.k_signing).map_err(sig)?;
+                // the head's checks again, so a validator is never built for a trailer it cannot name
+                let algorithm = trailer_algorithm(req, ev.payload)?;
+                let chain = if chunk_signed {
+                    Some(sigv4::chain_for(&head, &auth, &grant.k_signing).map_err(sig)?)
+                } else {
+                    None
+                };
                 Ok(Box::new(Chunked {
-                    decoder: Decoder::new(decoded),
+                    decoder: Decoder::with_mode(
+                        decoded,
+                        Mode {
+                            signed_chunks: chunk_signed,
+                            trailer,
+                        },
+                    ),
                     chain,
-                    hasher: IngestHasher::new(true),
+                    hasher: IngestHasher::new(chunk_signed),
+                    checksum: algorithm.map(checksum::Running::new),
+                    trailer,
+                    checksum_verified: false,
+                    te,
                     wire_left: wire_len,
                     data_left: 0,
                     pending: None,
                 }))
             }
-            PayloadMode::Streaming { .. } => Err(fail(codes::S3_PAYLOAD_MODE_NOT_IMPLEMENTED)),
             PayloadMode::SignedSha256(declared) => Ok(Box::new(Plain {
                 left: wire_len,
                 hasher: IngestHasher::new(false),
@@ -1486,20 +1550,93 @@ impl BodyValidator for Plain {
     }
 }
 
-/// The validator of an aws-chunked body: framing, every chunk signature, the decoded length.
+/// The validator of an aws-chunked body: framing, every chunk signature (signed modes), the decoded length, and for the
+/// `-TRAILER` modes the trailer checksum (and, signed, the trailer signature). One validator for every operation that
+/// relays an aws-chunked body (PutObject; UploadPart with #786), keyed on the verified payload mode only.
 struct Chunked {
     decoder: Decoder,
-    chain: ChunkChain,
+    /// The chunk-signature chain; `None` for unsigned chunks (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`).
+    chain: Option<ChunkChain>,
     hasher: IngestHasher,
+    /// The checksum `x-amz-trailer` names, over the decoded bytes; `None` without a trailer.
+    checksum: Option<checksum::Running>,
+    /// A `-TRAILER` mode: completion needs the trailer checksum (and, signed, the trailer signature) verified.
+    trailer: bool,
+    checksum_verified: bool,
+    /// The HTTP/1.1 chunked framing around the aws-chunked content, for a body sent with `Transfer-Encoding: chunked`
+    /// and no `Content-Length` (then `wire_left` is unbounded and the end is this decoder's).
+    te: Option<te_chunked::Decoder>,
     /// Wire bytes still owed by `Content-Length`; nothing past it is consumed (a pipelined next request).
     wire_left: u64,
     /// Data bytes still owed by the current chunk.
     data_left: u64,
-    pending: Option<(u64, [u8; 64])>,
+    pending: Option<(u64, Option<[u8; 64]>)>,
 }
 
-impl BodyValidator for Chunked {
-    fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed, S3Error> {
+impl Chunked {
+    /// Step the chunk chain for a chunk of `size` whose data hashed to the hasher's current chunk (signed modes only;
+    /// the decoder guarantees a signature exactly when chunks are signed).
+    fn step_chunk(&mut self, size: u64, signature: Option<[u8; 64]>) -> Result<(), S3Error> {
+        let Some(chain) = self.chain.as_mut() else {
+            return Ok(());
+        };
+        let signature = signature.ok_or_else(|| fail(codes::S3_CHUNK_FRAMING_INVALID))?;
+        let digest = self
+            .hasher
+            .end_chunk()
+            .ok_or_else(|| fail(err::ERR_INTERNAL))?;
+        // SEAM-07 INV-S3-20: every chunk signature verifies before the body can complete
+        chain.step(size, &digest, &signature).map_err(sig)
+    }
+
+    /// At the end of a `-TRAILER` body: the trailer names the declared algorithm, its signature verifies (signed
+    /// modes), and its value equals the checksum computed over the decoded bytes.
+    fn check_trailer(&mut self) -> Result<(), S3Error> {
+        let Some(running) = self.checksum.take() else {
+            return Ok(());
+        };
+        let framing = || fail(codes::S3_CHUNK_FRAMING_INVALID);
+        let trailer = self.decoder.trailer().ok_or_else(framing)?;
+        // the trailing header must be the one `x-amz-trailer` declared
+        if trailer.name != running.algorithm().header_name() {
+            return Err(framing());
+        }
+        if let Some(chain) = self.chain.as_mut() {
+            let signature = trailer.signature.ok_or_else(framing)?;
+            // both are bounded by the trailer line (MAX_HEADER_LINE)
+            let mut canonical = Vec::with_capacity(
+                trailer
+                    .name
+                    .len()
+                    .saturating_add(trailer.value.len())
+                    .saturating_add(2),
+            );
+            canonical.extend_from_slice(trailer.name);
+            canonical.push(b':');
+            canonical.extend_from_slice(trailer.value);
+            canonical.push(b'\n');
+            let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &canonical);
+            let digest: [u8; 32] = digest
+                .as_ref()
+                .try_into()
+                .map_err(|_| fail(err::ERR_INTERNAL))?;
+            // SEAM-07 INV-S3-20: the trailer signature verifies before the body can complete
+            chain.step_trailer(&digest, &signature).map_err(sig)?;
+        }
+        let sent = checksum::decode_base64(trailer.value).ok_or_else(framing)?;
+        // SEAM-07 INV-S3-20: the trailer checksum equals the decoded bytes' before the permit; a mismatch publishes
+        // nothing (S3_CHECKSUM_MISMATCH, `400 BadDigest`)
+        if sent != running.finish() {
+            return Err(fail(codes::S3_CHECKSUM_MISMATCH));
+        }
+        self.checksum_verified = true;
+        Ok(())
+    }
+}
+
+impl Chunked {
+    /// The aws-chunked content bytes `wire` (the body itself, or the data of its HTTP chunks), decoded into `out`.
+    fn feed_aws(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed, S3Error> {
         let limit = usize::try_from(self.wire_left)
             .unwrap_or(usize::MAX)
             .min(wire.len());
@@ -1522,11 +1659,7 @@ impl BodyValidator for Chunked {
                 .map_err(|e| fail(chunk_code(e, &self.decoder)))?;
             match event {
                 Some(Event::ChunkStart { size: 0, signature }) => {
-                    let digest = self
-                        .hasher
-                        .end_chunk()
-                        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
-                    self.chain.step(0, &digest, &signature).map_err(sig)?;
+                    self.step_chunk(0, signature)?;
                 }
                 Some(Event::ChunkStart { size, signature }) => {
                     self.pending = Some((size, signature));
@@ -1541,6 +1674,9 @@ impl BodyValidator for Chunked {
                         .ok_or_else(|| fail(err::ERR_INTERNAL))?;
                     dst.copy_from_slice(data);
                     self.hasher.absorb(data);
+                    if let Some(c) = self.checksum.as_mut() {
+                        c.update(data);
+                    }
                     produced = end;
                     self.data_left = self
                         .data_left
@@ -1549,14 +1685,10 @@ impl BodyValidator for Chunked {
                 Some(Event::ChunkEnd) => {
                     let (size, signature) =
                         self.pending.take().ok_or_else(|| fail(err::ERR_INTERNAL))?;
-                    let digest = self
-                        .hasher
-                        .end_chunk()
-                        .ok_or_else(|| fail(err::ERR_INTERNAL))?;
-                    // SEAM-07 INV-S3-20: every chunk signature verifies before the body can complete
-                    self.chain.step(size, &digest, &signature).map_err(sig)?;
+                    self.step_chunk(size, signature)?;
                 }
-                Some(Event::End) | None => {}
+                Some(Event::End) => self.check_trailer()?,
+                None => {}
             }
             if n == 0 && event.is_none() {
                 break;
@@ -1569,9 +1701,67 @@ impl BodyValidator for Chunked {
         }
         Ok(Fed { consumed, produced })
     }
+}
+
+impl BodyValidator for Chunked {
+    fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed, S3Error> {
+        let Some(mut te) = self.te.take() else {
+            return self.feed_aws(wire, out);
+        };
+        // the HTTP chunked layer: framing bytes are consumed here, chunk data goes to the aws-chunked decoder
+        let result = (|| -> Result<Fed, S3Error> {
+            let (mut consumed, mut produced) = (0usize, 0usize);
+            while !te.is_done() {
+                let rest = wire.get(consumed..).unwrap_or_default();
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(remaining) = te.data_remaining() {
+                    let k = usize::try_from(remaining)
+                        .unwrap_or(usize::MAX)
+                        .min(rest.len());
+                    let dst = out.get_mut(produced..).unwrap_or_default();
+                    let fed = self.feed_aws(rest.get(..k).unwrap_or_default(), dst)?;
+                    te.advance_data(u64::try_from(fed.consumed).unwrap_or(u64::MAX));
+                    consumed = consumed.saturating_add(fed.consumed);
+                    produced = produced.saturating_add(fed.produced);
+                    if fed.consumed == 0 {
+                        // `out` is full: the caller drains it and feeds the rest
+                        break;
+                    }
+                } else {
+                    let n = te
+                        .feed_control(rest)
+                        .map_err(|_| fail(err::ERR_MALFORMED_MESSAGE))?;
+                    consumed = consumed.saturating_add(n);
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            Ok(Fed { consumed, produced })
+        })();
+        self.te = Some(te);
+        result
+    }
+
+    fn is_done(&self) -> bool {
+        self.te.as_ref().is_some_and(te_chunked::Decoder::is_done)
+    }
 
     fn finish(self: Box<Self>) -> Result<FinalValidation, S3Error> {
-        if !(self.decoder.is_done() && self.chain.is_finished() && self.wire_left == 0) {
+        // SEAM-07 INV-S3-20: complete only with the framing done (the Content-Length consumed, or the last HTTP
+        // chunk), every chunk signature (and the trailer signature) verified, and the trailer checksum matched
+        let framing_done = self
+            .te
+            .as_ref()
+            .map_or(self.wire_left == 0, te_chunked::Decoder::is_done);
+        let chain_done = self
+            .chain
+            .as_ref()
+            .is_none_or(|c| c.is_finished() && (!self.trailer || c.is_trailer_verified()));
+        let checksum_done = !self.trailer || self.checksum_verified;
+        if !(self.decoder.is_done() && chain_done && checksum_done && framing_done) {
             return Err(fail(codes::S3_INCOMPLETE_BODY));
         }
         let (digest, len) = self.hasher.finish();
@@ -1583,8 +1773,101 @@ impl BodyValidator for Chunked {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    /// The UploadPart normalization half of the trailer (XO 2026-11-06). #786's UploadPart normalizes through
+    /// `put_args`, so this drives `put_args` itself with an UploadPart-classified request (`?partNumber=1&uploadId=u`).
+    /// PRESERVE: the stock aws-cli trailer headers (HTTP-chunked, CRC32, the matching SDK algorithm) normalize to the
+    /// decoded length. DENY on the same request: an unserved trailer algorithm, an SDK algorithm other than the
+    /// trailer's, and a trailer mode with no `x-amz-trailer`.
+    #[test]
+    fn upload_part_normalization_runs_the_trailer_header_checks() {
+        use nv_stx_s3::adapter::ParsedParts;
+        use nv_stx_s3::op::{SourceAddr, TransportFacts};
+        use nv_stx_s3::sigv4::{AccessKeyId, SigV4Date};
+        use nv_stx_types::generation::{CredentialGeneration, EndpointGeneration};
+        use nv_stx_types::id::TypedId;
+        let id = |b: u8| {
+            let mut a = [0u8; 16];
+            a[15] = b;
+            a
+        };
+        let ev = VerifiedRequestEvidence {
+            adapter_digest: ArtifactDigest([7; 32]),
+            adapter_instance_generation: NonZeroU64::new(1).unwrap(),
+            endpoint: TypedId::from_bytes(id(3)).unwrap(),
+            endpoint_generation: EndpointGeneration::new(1).unwrap(),
+            tenant: TypedId::from_bytes(id(1)).unwrap(),
+            namespace: TypedId::from_bytes(id(2)).unwrap(),
+            credential: TypedId::from_bytes(id(4)).unwrap(),
+            credential_generation: CredentialGeneration::new(1).unwrap(),
+            principal: TypedId::from_bytes(id(5)).unwrap(),
+            auth_form: AuthForm::Header,
+            payload: PayloadMode::Streaming {
+                chunk_signed: false,
+                trailer: true,
+            },
+            signed_headers: vec!["host".into()],
+            request_time_ms: 0,
+            sni_host: "s3.example".into(),
+            authority: "s3.example".into(),
+            addressing: Addressing::Path,
+            transport: TransportFacts { resumed: false },
+            source: SourceAddr::V4([192, 0, 2, 1], 1),
+        };
+        let part = |headers: Vec<(&'static [u8], &'static [u8])>| {
+            let req = ParsedRequest::new(ParsedParts {
+                head_len: 0,
+                method: b"PUT",
+                raw_path: b"/b/k",
+                raw_query: b"partNumber=1&uploadId=u",
+                headers,
+                authority: b"s3.example",
+                framing: Framing::Chunked,
+                expect_continue: true,
+                keep_alive: false,
+                op: S3OperationId::UploadPart,
+                bucket: Some(b"bkt".to_vec()),
+                key: Some(b"k".to_vec()),
+                addressing: Addressing::Path,
+                access_key_id: AccessKeyId::new(b"AKIDEXAMPLE").unwrap(),
+                date: SigV4Date::new(*b"20261106").unwrap(),
+                region: SigningRegion::new(b"us-east-1").unwrap(),
+                request_id: TypedId::from_bytes(id(9)).unwrap(),
+            });
+            assert_eq!(req.op(), S3OperationId::UploadPart);
+            put_args(&req, &ev).map(|p| p.content_length)
+        };
+        let base: [(&'static [u8], &'static [u8]); 3] = [
+            (b"transfer-encoding", b"chunked"),
+            (b"content-encoding", b"aws-chunked"),
+            (b"x-amz-decoded-content-length", b"11"),
+        ];
+        let with = |extra: &[(&'static [u8], &'static [u8])]| {
+            let mut h = base.to_vec();
+            h.extend_from_slice(extra);
+            h
+        };
+        let crc32: (&'static [u8], &'static [u8]) = (b"x-amz-trailer", b"x-amz-checksum-crc32");
+        assert_eq!(
+            part(with(&[crc32, (b"x-amz-sdk-checksum-algorithm", b"CRC32")])).ok(),
+            Some(11)
+        );
+        let refused = |h, want: ErrorCode| {
+            assert_eq!(part(h).unwrap_err().error().code(), want);
+        };
+        refused(
+            with(&[(b"x-amz-trailer", b"x-amz-checksum-sha1")]),
+            codes::S3_HEADER_UNSUPPORTED,
+        );
+        refused(
+            with(&[crc32, (b"x-amz-sdk-checksum-algorithm", b"SHA256")]),
+            codes::S3_HEADER_UNSUPPORTED,
+        );
+        refused(with(&[]), codes::S3_CHUNK_FRAMING_INVALID);
+    }
 
     /// DENY (rev5 M-1): a template with a placeholder renders the kind's title; neither the placeholder nor a value
     /// that would fill it appears. PRESERVE: a template without one renders itself.

@@ -70,6 +70,9 @@ const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
 /// `STREAM_SIGNATURE`: every aws-chunked chunk signature checked.
 const VALIDATED_STREAM_SIGNATURE: u32 = 0b0100;
+/// `TRAILER` and `CHECKSUMS`: an aws-chunked `-TRAILER` body's trailer parsed (and, signed, its signature checked) and
+/// its checksum equal to the decoded bytes' (SEAM-07 §3.11; validated, not stored: SEAM-03 OD-MD-33 (a)).
+const VALIDATED_TRAILER_CHECKSUMS: u32 = 0b1_1000;
 
 /// One authorized request, as the relay needs it.
 pub(crate) struct Relay<'r, 'p> {
@@ -589,9 +592,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err(code(err::ERR_INTERNAL));
         };
         let mut validator = self.adapter.body_validator(r.p, r.ev, key)?;
-        let Framing::Length(mut left) = r.p.framing() else {
-            // pilot: a Content-Length body only
-            return Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH));
+        // A Content-Length body is read to that length. An HTTP-chunked body (botocore's aws-chunked trailer PUT: no
+        // Content-Length; SEAM-07 §3.6.1) is read until the validator reports its framed end; CP-021 builds a validator
+        // for one only in a streaming payload mode, and the connection closes after it (`Pipeline::answer`)
+        let mut left: Option<u64> = match r.p.framing() {
+            Framing::Length(n) => Some(n),
+            Framing::Chunked if matches!(r.ev.payload, PayloadMode::Streaming { .. }) => None,
+            _ => return Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
         };
         let mut put = exec
             .begin_put(
@@ -621,7 +628,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut md5 = Md5::new();
         let mut window = Vec::with_capacity(INLINE_WINDOW);
         let mut out = vec![0u8; INLINE_WINDOW];
-        while left > 0 {
+        while left.map_or(!validator.is_done(), |l| l > 0) {
             // SEAM-07 INV-S3-07: a stalled body is bounded (review H1): each read waits at most the body progress
             // deadline, and the PUT's stream is then cancelled as it drops. D9-4e: a body that keeps progressing has no
             // total limit (SEAM-20 §3.13), so the request's head deadline no longer cuts it
@@ -632,7 +639,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             if chunk.is_empty() {
                 return Err(code(s3_codes::S3_INCOMPLETE_BODY));
             }
-            let take = usize::try_from(left).map_or(chunk.len(), |l| l.min(chunk.len()));
+            let take = left.map_or(chunk.len(), |l| {
+                usize::try_from(l).map_or(chunk.len(), |l| l.min(chunk.len()))
+            });
             let wire = chunk.get(..take).unwrap_or_default();
             // the decoded bytes of `wire`, one validator call at a time (it may stop short of the input)
             let mut used = 0usize;
@@ -653,7 +662,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
             }
             body.consume(used);
-            left = left.saturating_sub(u64::try_from(used).unwrap_or(u64::MAX));
+            left = left.map(|l| l.saturating_sub(u64::try_from(used).unwrap_or(u64::MAX)));
             if used == 0 {
                 return Err(code(s3_codes::S3_INCOMPLETE_BODY));
             }
@@ -665,10 +674,21 @@ impl<C: MonotonicClock> Pipeline<C> {
         if !window.is_empty() {
             put.post(&window).await.map_err(exec_err)?;
         }
+        // SEAM-07 INV-S3-20: the permit states only what the validator checked
         let validated = match r.ev.payload {
             PayloadMode::Streaming {
-                chunk_signed: true, ..
-            } => VALIDATED_FRAMING_LENGTH | VALIDATED_STREAM_SIGNATURE,
+                chunk_signed,
+                trailer,
+            } => {
+                let mut v = VALIDATED_FRAMING_LENGTH;
+                if chunk_signed {
+                    v |= VALIDATED_STREAM_SIGNATURE;
+                }
+                if trailer {
+                    v |= VALIDATED_TRAILER_CHECKSUMS;
+                }
+                v
+            }
             _ => VALIDATED_FRAMING_LENGTH,
         };
         let md5: [u8; 16] =

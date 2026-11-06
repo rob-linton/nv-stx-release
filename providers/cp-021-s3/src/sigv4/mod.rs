@@ -88,8 +88,9 @@ pub enum SigV4Error {
     Anonymous,
     /// SigV4A, SigV2 or an STS session token (§3.6.1): `S3_AUTH_FORM_UNSUPPORTED`, `400 InvalidRequest`.
     AuthFormUnsupported,
-    /// A `STREAMING-*-TRAILER` payload mode before DEV-1 (SEAM-07 §3.6.1, OD-S3-15): `S3_PAYLOAD_MODE_NOT_IMPLEMENTED`,
-    /// `501 NotImplemented` (INV-S3-22).
+    /// A payload mode not implemented (SEAM-07 §3.6.1, OD-S3-15): `S3_PAYLOAD_MODE_NOT_IMPLEMENTED`,
+    /// `501 NotImplemented` (INV-S3-22). No longer raised for the two trailer modes, which are served since DEV-1; the
+    /// variant and its registered ordinal stay (never reused).
     PayloadModeNotImplemented,
     /// Presigned query authentication before DEV-1 (SEAM-07 §3.6.1, §9): `S3_PRESIGNED_NOT_IMPLEMENTED`,
     /// `501 NotImplemented` (INV-S3-22).
@@ -237,7 +238,6 @@ pub(crate) fn decode_hex32(text: &[u8]) -> Option<[u8; 32]> {
 
 /// Parse the `Authorization` header. Refuses, before any key lookup:
 /// - presigned query authentication (`X-Amz-Algorithm` / `X-Amz-Signature`): [`SigV4Error::PresignedNotImplemented`];
-/// - a `STREAMING-*-TRAILER` `x-amz-content-sha256`: [`SigV4Error::PayloadModeNotImplemented`];
 /// - `x-amz-security-token` (STS, FF-001), SigV4A and SigV2: [`SigV4Error::AuthFormUnsupported`];
 /// - no `Authorization`: [`SigV4Error::Anonymous`];
 /// - anything malformed: [`SigV4Error::AuthHeaderMalformed`];
@@ -251,12 +251,10 @@ pub fn parse_authorization<'a>(head: &RawRequestHead<'a>) -> Result<AuthHeader<'
             || p.starts_with(b"X-Amz-Signature=")
             || p.starts_with(b"X-Amz-Credential=")
     });
-    // SEAM-07 INV-S3-22: presigned authentication and the trailer modes are DEV-1; refused before any lookup (§3.6.1)
+    // SEAM-07 INV-S3-22: presigned authentication is DEV-1; refused before any lookup (§3.6.1). The two trailer modes
+    // are served (OD-S3-15 default: by DEV-1, the SDK default checksum path)
     if presigned {
         return Err(SigV4Error::PresignedNotImplemented);
-    }
-    if head.values(b"x-amz-content-sha256").any(is_trailer_mode) {
-        return Err(SigV4Error::PayloadModeNotImplemented);
     }
     if head.values(b"x-amz-security-token").next().is_some() {
         return Err(SigV4Error::AuthFormUnsupported);
@@ -369,8 +367,13 @@ pub enum PayloadMode {
     SignedSha256([u8; 32]),
     /// `UNSIGNED-PAYLOAD` (over TLS).
     Unsigned,
-    /// `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`: chunk signatures chained from the seed ([`ChunkChain`]).
-    Streaming,
+    /// aws-chunked streaming (`Content-Encoding: aws-chunked`):
+    /// - `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`: `chunk_signed`, no trailer;
+    /// - `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`: `chunk_signed` and a signed trailer;
+    /// - `STREAMING-UNSIGNED-PAYLOAD-TRAILER`: unsigned chunks and an unsigned trailer.
+    ///
+    /// Signed chunks and the trailer signature chain from the seed ([`ChunkChain`]).
+    Streaming { chunk_signed: bool, trailer: bool },
 }
 
 /// The result of a verified header signature.
@@ -393,21 +396,22 @@ impl core::fmt::Debug for VerifiedHeader {
     }
 }
 
-/// The two trailer payload modes (SEAM-07 §3.6.1), not implemented before DEV-1.
-fn is_trailer_mode(value: &[u8]) -> bool {
-    matches!(
-        value,
-        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" | b"STREAMING-UNSIGNED-PAYLOAD-TRAILER"
-    )
-}
-
 fn payload_mode(value: &[u8]) -> Result<PayloadMode, SigV4Error> {
+    // SEAM-07 INV-S3-02: the mode is the exact signed literal (§3.6.1); anything else must be a hex digest
     match value {
         b"UNSIGNED-PAYLOAD" => Ok(PayloadMode::Unsigned),
-        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => Ok(PayloadMode::Streaming),
-        // trailer modes are DEV-1 (OD-S3-15): refused explicitly, never verified as something else. parse_authorization
-        // already refused them before any lookup; this second refusal keeps verify_header fail-closed on its own.
-        mode if is_trailer_mode(mode) => Err(SigV4Error::PayloadModeNotImplemented),
+        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD" => Ok(PayloadMode::Streaming {
+            chunk_signed: true,
+            trailer: false,
+        }),
+        b"STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" => Ok(PayloadMode::Streaming {
+            chunk_signed: true,
+            trailer: true,
+        }),
+        b"STREAMING-UNSIGNED-PAYLOAD-TRAILER" => Ok(PayloadMode::Streaming {
+            chunk_signed: false,
+            trailer: true,
+        }),
         hex => decode_hex32(hex)
             .map(PayloadMode::SignedSha256)
             .ok_or(SigV4Error::AuthHeaderMalformed),
@@ -505,7 +509,10 @@ pub(crate) fn chain_for(
         .ok_or(SigV4Error::AuthHeaderMalformed)?;
     let (amz_date, request_time_ms) = parse_amz_date(amz_date)?;
     let seed = VerifiedHeader {
-        payload: PayloadMode::Streaming,
+        payload: PayloadMode::Streaming {
+            chunk_signed: true,
+            trailer: false,
+        },
         request_time_ms,
         amz_date,
         seed_signature: auth.signature,

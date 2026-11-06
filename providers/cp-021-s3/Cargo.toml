@@ -15,6 +15,8 @@ nv-stx-s3    = { workspace = true }
 # SEAM-07 §3.6.2: SHA-256 of the canonical request, HMAC-SHA256 and constant-time compare (SEAM-01 §3.14 lists CP-021);
 # WP-D0-16 P1a: SHA-256 for the fused ingest hasher too
 aws-lc-rs    = { workspace = true }
+# SEAM-07 §3.11 (OD-S3-15): CRC32 and CRC32C of the aws-chunked trailer checksum; [library], default features off, `std`
+crc-fast     = { workspace = true }
 # SEAM-07 §3.9 (C2): the adapter builds the evidence and the normalized operation from SEAM-02 identity types
 nv-stx-types  = { workspace = true }
 # SEAM-07 §3.22, SEAM-20 §3.20 (C2): S3Error carries a registered code; render_error maps it through map::s3

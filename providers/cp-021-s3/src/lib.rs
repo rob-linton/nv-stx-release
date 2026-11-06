@@ -25,6 +25,7 @@
 
 pub mod adapter;
 pub mod bucket;
+pub mod checksum;
 pub mod complete;
 pub mod http;
 pub mod ingest;

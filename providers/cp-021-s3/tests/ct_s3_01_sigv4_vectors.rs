@@ -210,7 +210,13 @@ fn ct_s3_01_s3_chunked_example_end_to_end() {
     };
     let mut scratch = Scratch::default();
     let verified = verify_header(&head, &auth, &k, &expect, &mut scratch).unwrap();
-    assert_eq!(verified.payload, PayloadMode::Streaming);
+    assert_eq!(
+        verified.payload,
+        PayloadMode::Streaming {
+            chunk_signed: true,
+            trailer: false
+        }
+    );
     assert_eq!(verified.request_time_ms, EXAMPLE_TIME_MS);
     let mut chain = ChunkChain::new(&k, &verified, &auth);
     let published = [
@@ -311,10 +317,12 @@ fn drive_example(body: &[u8], piece: usize) -> Result<([u8; 32], u64), Refused> 
                 Some(Event::ChunkStart { size: 0, signature }) => {
                     let digest = hasher.end_chunk().unwrap();
                     chain
-                        .step(0, &digest, &signature)
+                        .step(0, &digest, &signature.unwrap())
                         .map_err(Refused::Signature)?;
                 }
-                Some(Event::ChunkStart { size, signature }) => pending = Some((size, signature)),
+                Some(Event::ChunkStart { size, signature }) => {
+                    pending = Some((size, signature.unwrap()))
+                }
                 Some(Event::Data(data)) => hasher.absorb(data),
                 Some(Event::ChunkEnd) => {
                     let (size, signature) = pending.take().unwrap();

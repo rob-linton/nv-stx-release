@@ -40,7 +40,7 @@ pub trait ProtocolAdapter: Send + Sync {
 pub trait S3ProtocolAdapter: ProtocolAdapter {
     /// Parse a complete request head (the lb has already bounded it by its `HEAD_MAX`) and run, in order, before any
     /// lookup: `Host` equals SNI (else `421`); the endpoint state (`Suspended` `403`, `Pending`/`Retired` `421`); the
-    /// `Authorization` refusals (presigned, trailer mode, unsupported form, anonymous, malformed, unsigned
+    /// `Authorization` refusals (presigned, unsupported form or payload mode, anonymous, malformed, unsigned
     /// `x-nv-stx-*`); the credential scope against the endpoint (service `s3`, region, the `x-amz-date` day); the
     /// addressing style; the operation classification (anything not served is `501`).
     ///
@@ -665,6 +665,13 @@ pub trait BodyValidator: Send {
     /// # Errors
     /// [`S3Error`]: framing, chunk signature or length; the stream is then aborted.
     fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed, S3Error>;
+
+    /// Whether the body has reached the end its own framing gives (an HTTP/1.1 `Transfer-Encoding: chunked` body,
+    /// which carries no `Content-Length`): the relay stops reading once it is true, and `feed` consumes nothing past
+    /// it. `false` for a body the relay bounds by `Content-Length` (SEAM-07 §3.6.1).
+    fn is_done(&self) -> bool {
+        false
+    }
 
     /// The end of the stream: succeeds only when the framing, the length, every chunk signature and the signed
     /// digest validated.

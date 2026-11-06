@@ -324,6 +324,7 @@ source         = "[PROPOSED] SEAM-07 §3.23 ordinal 22: Content-MD5 mismatch"
 name           = "S3_CHECKSUM_MISMATCH"
 ordinal        = 23
 kind           = "payload_invalid"
+s3             = "BadDigest"
 retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"
