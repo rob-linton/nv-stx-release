@@ -441,6 +441,8 @@ pub(crate) enum AdmittedTarget {
         upload_id: UploadId,
         /// The part number, 1..=10,000 (`validate_target` checked it).
         part_number: u16,
+        /// `PartTarget.checksum_alg`, 0..=4 (`validate_target` checked it): compared with the upload's at the commit.
+        checksum_alg: u32,
     },
     /// PILOT multipart: a unary CreateMultipartUpload or AbortMultipartUpload.
     Upload {
@@ -1052,6 +1054,7 @@ pub(crate) fn admit(
                 declared_len,
                 upload_id,
                 part_number,
+                checksum_alg: t.checksum_alg,
             }
         }
         (None, Some(px::target_identity::Kind::Upload(t))) => {

@@ -449,7 +449,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 declared_len,
                 upload_id,
                 part_number,
-            } => (generation, declared_len, Some((upload_id, part_number))),
+                checksum_alg,
+            } => (
+                generation,
+                declared_len,
+                Some((upload_id, part_number, checksum_alg)),
+            ),
             _ => return Err(internal(PutCheck::Engine)),
         };
         let pass = admitted
@@ -461,7 +466,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             (Some(b), Some(ObjectTarget::Unresolved { key, .. })) => (b.bucket, key.clone()),
             _ => return Err(internal(PutCheck::Engine)),
         };
-        let part = part.map(|(upload_id, part_number)| PartBinding {
+        let part = part.map(|(upload_id, part_number, checksum_alg)| PartBinding {
             upload_id,
             part_number,
             wire: px::PartTarget {
@@ -471,6 +476,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 part_number: u32::from(part_number),
                 declared_len: Some(declared_len),
                 generation: generation.as_bytes().to_vec(),
+                checksum_alg,
             },
         });
         // SEAM-05 INV-IO-54: the PUT generation is adopted from PutTarget.generation; storage mints none. A part's is
@@ -986,6 +992,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 staged: &staged,
                 upload_id: part.upload_id,
                 part_number: part.part_number,
+                checksum_alg: part.wire.checksum_alg,
             };
             // §21.3 F2: from here until the outcome is known, only part_staged() or fenced() reaches WorkerPut
             self.outcome = Outcome::Publishing;

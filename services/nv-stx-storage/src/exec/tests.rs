@@ -2167,6 +2167,7 @@ fn part_with(n: u8, token: &str, declared_len: Option<u64>, grant: u64) -> proto
             part_number: 2,
             declared_len,
             generation: raw(GEN).to_vec(),
+            checksum_alg: 0,
         }),
     )
 }
@@ -2183,6 +2184,7 @@ fn upload_with(n: u8, token: &str, op: u32, grant: u64) -> proto::Envelope {
             upload_id: raw(UPLOAD).to_vec(),
             op,
             generation: raw(GEN).to_vec(),
+            checksum_alg: 0,
         }),
     )
 }
@@ -2201,6 +2203,7 @@ fn pilot_part_admitted_with_a_stage_token() {
             declared_len: 3,
             upload_id: UploadId::from_bytes(raw(UPLOAD)).unwrap(),
             part_number: 2,
+            checksum_alg: 0,
         }
     );
     assert!(a.stage_pass.is_some());
@@ -2243,6 +2246,7 @@ fn deny_pilot_multipart_token_presented_for_another_operation() {
             upload_id: raw(UPLOAD).to_vec(),
             op,
             generation: raw(GEN).to_vec(),
+            checksum_alg: 0,
         })
     };
     let part = px::target_identity::Kind::Part(px::PartTarget {
@@ -2252,6 +2256,7 @@ fn deny_pilot_multipart_token_presented_for_another_operation() {
         part_number: 2,
         declared_len: Some(3),
         generation: raw(GEN).to_vec(),
+        checksum_alg: 0,
     });
     let cases = [
         (
@@ -2440,6 +2445,7 @@ fn deny_pilot_complete_with_a_token_or_claim_of_another_operation_or_kind() {
         part_number: 2,
         declared_len: Some(3),
         generation: raw(GEN).to_vec(),
+        checksum_alg: 0,
     });
     let cases = [
         (

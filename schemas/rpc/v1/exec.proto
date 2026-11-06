@@ -127,6 +127,9 @@ message PartTarget {
   optional uint64 declared_len = 5;           // the part's declared decoded length, as PutTarget.declared_len
   bytes generation = 6;                       // 16-byte InternalGenerationId the part's staged records carry, lb-kernel
                                               // minted and bound by the ObjectStage token, as PutTarget.generation
+  uint32 checksum_alg = 7;                    // ChecksumAlg the part's checksum names (the lb verified it over the
+                                              // decoded bytes): 0 none, 1 CRC32, 2 CRC32C, 3 SHA256, 4 CRC64NVME; others
+                                              // are refused. Storage refuses one other than the upload's
 }
 
 message CompleteTarget {
@@ -151,6 +154,9 @@ message UploadTarget {
   bytes generation = 5;                       // 16-byte InternalGenerationId the lb kernel minted with the ObjectStage
                                               // token: every SEAM-02 CapabilityBinding names one, and §3.8 check 5
                                               // compares it; it names no version
+  uint32 checksum_alg = 6;                    // CREATE only: the ChecksumAlg x-amz-checksum-algorithm requested (codes as
+                                              // PartTarget.checksum_alg), recorded on the upload; 0 none. Non-zero on
+                                              // ABORT, or outside 0..=4, is refused
 }
 
 message DeleteTarget {

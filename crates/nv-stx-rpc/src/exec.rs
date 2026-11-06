@@ -366,6 +366,15 @@ fn part_number(n: u32, field: &'static str) -> Result<u32> {
     }
 }
 
+/// A `checksum_alg` code: [`px::CHECKSUM_ALG_NONE`] through [`px::CHECKSUM_ALG_CRC64NVME`].
+fn checksum_alg(code: u32, field: &'static str) -> Result<u32> {
+    if code <= px::CHECKSUM_ALG_CRC64NVME {
+        Ok(code)
+    } else {
+        Err(ExecError::BadCode { field, code })
+    }
+}
+
 /// A structurally valid request body, borrowed from its envelope.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ExecRequest<'a> {
@@ -733,6 +742,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             part_number(p.part_number, "target.part_number")?;
             // as a PUT's: the lb-minted, token-bound generation the part's staged records carry
             id(&p.generation, "target.generation")?;
+            checksum_alg(p.checksum_alg, "target.checksum_alg")?;
             Ok(TargetKind::Part)
         }
         Some(px::target_identity::Kind::Complete(c)) => {
@@ -770,6 +780,12 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             // the token's binding names a generation (SEAM-02 CapabilityBinding), so check 5 has one to compare
             id(&u.generation, "target.generation")?;
+            checksum_alg(u.checksum_alg, "target.checksum_alg")?;
+            if u.op == px::UPLOAD_OP_ABORT && u.checksum_alg != px::CHECKSUM_ALG_NONE {
+                return Err(ExecError::Inconsistent {
+                    rule: "target.checksum_alg only on CREATE",
+                });
+            }
             Ok(TargetKind::Upload)
         }
         // bucket ops: a CREATE names only the name (storage mints the BucketId), a DELETE only the bucket

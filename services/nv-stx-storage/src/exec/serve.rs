@@ -871,6 +871,7 @@ impl SessionExec {
             commit_id,
             now_ns: unix_ns(),
             placement_generation: a.placement,
+            checksum_alg: t.checksum_alg,
         };
         let md = self.host.meta.authority();
         let done = match op {

@@ -268,8 +268,8 @@ fn delete_and_list_bucket_args_preserve_and_deny() {
 }
 
 /// PutBucketPolicy's head (WP-D0-17 PR-2). PRESERVE: what a current AWS SDK sends, a CRC32 checksum header with its
-/// matching `x-amz-sdk-checksum-algorithm`; CRC32C; SHA256; `Content-MD5`; no digest; the 20 KiB bound itself. DENY: a
-/// checksum algorithm not served (CRC64NVME, SHA1) and an SDK algorithm naming another or no checksum header (501, never
+/// matching `x-amz-sdk-checksum-algorithm`; CRC32C; SHA256; the CRC64NVME a stock aws-cli 2.31.35 sends; `Content-MD5`;
+/// no digest; the 20 KiB bound itself. DENY: a checksum algorithm not served (SHA1) and an SDK algorithm naming another or no checksum header (501, never
 /// ignored); a malformed or second digest (400 InvalidDigest); an empty, chunked or over-bound body.
 #[test]
 fn put_bucket_policy_args_take_a_named_digest_and_refuse_what_they_cannot_check() {
@@ -313,13 +313,25 @@ fn put_bucket_policy_args_take_a_named_digest_and_refuse_what_they_cannot_check(
         put(n, vec![(b"content-md5", b"1B2M2Y8AsgTpgAmY7PhCfg==")]).map(|a| a.digest),
         Ok(Some(BodyDigest::Md5(_)))
     ));
+    // the aws-cli's header for the 52-byte document (independent Python CRC-64/NVME: 3e52aa73c224d911)
+    assert_eq!(
+        put(
+            n,
+            vec![
+                (b"x-amz-checksum-crc64nvme", b"PlKqc8Ik2RE="),
+                (b"x-amz-sdk-checksum-algorithm", b"CRC64NVME"),
+            ]
+        )
+        .expect("the aws-cli's CRC64NVME")
+        .digest,
+        Some(BodyDigest::Checksum(
+            Algorithm::Crc64Nvme,
+            vec![0x3e, 0x52, 0xaa, 0x73, 0xc2, 0x24, 0xd9, 0x11]
+        ))
+    );
     assert_eq!(put(n, vec![]).expect("no digest").digest, None);
     assert!(put(Framing::Length(POLICY_BODY_MAX), vec![]).is_ok());
     for (headers, want) in [
-        (
-            vec![(&b"x-amz-checksum-crc64nvme"[..], &b"AAAAAAAAAAA="[..])],
-            codes::S3_HEADER_UNSUPPORTED,
-        ),
         (
             vec![(
                 &b"x-amz-checksum-sha1"[..],

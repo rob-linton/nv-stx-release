@@ -14,7 +14,7 @@
 //! Refusals, each a registered code:
 //! - **Before any lookup** ([`delete_objects_args`]): a body framed other than by `Content-Length` is
 //!   `S3_MISSING_CONTENT_LENGTH`; an empty one `S3_MISSING_BODY`; one over [`BODY_MAX`] (the §3.3 8 MiB envelope)
-//!   `S3_CONTROL_TOO_LARGE`. Neither `Content-MD5` nor one `x-amz-checksum-{crc32,crc32c,sha256}` (§3.14: one is
+//!   `S3_CONTROL_TOO_LARGE`. Neither `Content-MD5` nor one `x-amz-checksum-{crc32,crc32c,crc64nvme,sha256}` (§3.14: one is
 //!   required), a malformed value, or more than one of them: `S3_DIGEST_MALFORMED` (`400 InvalidDigest`). Another
 //!   checksum algorithm, `x-amz-bypass-governance-retention` (no Object Lock is served), `x-amz-mfa`, a conditional or
 //!   an any-operation refusal: `S3_HEADER_UNSUPPORTED` (`501`), never ignored (INV-S3-22).
@@ -112,13 +112,13 @@ pub fn delete_objects_args(req: &ParsedRequest<'_>) -> Result<DeleteArgs, S3Erro
     Ok(DeleteArgs { body_len, digest })
 }
 
-/// The one body digest a request names, `Content-MD5` or one `x-amz-checksum-{crc32,crc32c,sha256}`, decoded; `None`
+/// The one body digest a request names, `Content-MD5` or one `x-amz-checksum-{crc32,crc32c,crc64nvme,sha256}`, decoded; `None`
 /// when it names none. Shared by DeleteObjects and PutBucketPolicy, each of which compares it with the whole body
 /// through [`check_digest`].
 ///
 /// # Errors
 /// `S3_DIGEST_MALFORMED` (`400 InvalidDigest`) for a malformed value or more than one digest; `S3_HEADER_UNSUPPORTED`
-/// (`501`) for a checksum algorithm not served (SHA1, CRC64NVME).
+/// (`501`) for a checksum algorithm not served (SHA1).
 pub fn named_digest(req: &ParsedRequest<'_>) -> Result<Option<BodyDigest>, S3Error> {
     let mut digest: Option<BodyDigest> = None;
     for &(name, value) in req.headers() {

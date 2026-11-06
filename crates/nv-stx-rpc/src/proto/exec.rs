@@ -232,7 +232,21 @@ pub struct PartTarget {
     /// 16-byte `InternalGenerationId` the part's staged records carry, lb-minted and token-bound.
     #[prost(bytes = "vec", tag = "6")]
     pub generation: Vec<u8>,
+    /// The `CHECKSUM_ALG_*` code the part's checksum names (the lb verified it); [`CHECKSUM_ALG_NONE`] for none.
+    #[prost(uint32, tag = "7")]
+    pub checksum_alg: u32,
 }
+
+/// `checksum_alg`: no checksum.
+pub const CHECKSUM_ALG_NONE: u32 = 0;
+/// `checksum_alg`: CRC-32.
+pub const CHECKSUM_ALG_CRC32: u32 = 1;
+/// `checksum_alg`: CRC-32C.
+pub const CHECKSUM_ALG_CRC32C: u32 = 2;
+/// `checksum_alg`: SHA-256.
+pub const CHECKSUM_ALG_SHA256: u32 = 3;
+/// `checksum_alg`: CRC-64/NVME.
+pub const CHECKSUM_ALG_CRC64NVME: u32 = 4;
 
 /// A CompleteMultipartUpload target (pilot).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -284,6 +298,10 @@ pub struct UploadTarget {
     /// names no version.
     #[prost(bytes = "vec", tag = "5")]
     pub generation: Vec<u8>,
+    /// Create only: the `CHECKSUM_ALG_*` code `x-amz-checksum-algorithm` requested, recorded on the upload;
+    /// [`CHECKSUM_ALG_NONE`] for none (and always on Abort).
+    #[prost(uint32, tag = "6")]
+    pub checksum_alg: u32,
 }
 
 /// `UploadTarget.op`: CreateMultipartUpload.
