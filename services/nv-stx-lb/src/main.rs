@@ -23,6 +23,9 @@ mod admission;
 // WP-D0-11 PR-3: the bed's nvstx.log.v1 log and the spool's bounded file
 #[cfg(feature = "bed-file-identity")]
 mod bed_log;
+// WP-D0-11 PR-4b: one span per answered S3 request to the same spool
+#[cfg(feature = "bed-file-identity")]
+mod bed_spans;
 
 // WP-D0-16 P5-3c-2: the nvrpc/1 client session to storage (SEAM-08 §3.6); bed builds only (XO D-R3)
 #[cfg(feature = "bed-file-identity")]
@@ -629,6 +632,11 @@ impl FrontInputs {
                     match bed_log::LOG.attach(dir) {
                         Ok(()) => tracing::info!(file = ?dir.join(bed_log::LOG_FILE), "lb: log lines to the spool"),
                         Err(e) => tracing::warn!(error = %e, "lb: the log spool cannot be opened; log lines stay on stderr"),
+                    }
+                    // PR-4b: and the request spans
+                    match bed_spans::SPANS.attach(dir) {
+                        Ok(()) => tracing::info!(file = ?dir.join(bed_spans::SPAN_FILE), "lb: request spans to the spool"),
+                        Err(e) => tracing::warn!(error = %e, "lb: the span spool cannot be opened; requests are served without spans"),
                     }
                     Some(s)
                 }
