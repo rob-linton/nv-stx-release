@@ -36,6 +36,7 @@ use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, VerifiedSession};
 use nv_stx_errors::{ErrorCode, auz, err};
 use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginRequest, ME_PATH, MeView, SESSIONS_PATH};
+use nv_stx_mgmt_api::health::{HEALTH_PATH, HealthStatus, HealthView};
 use nv_stx_types::id::RealmId;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -336,6 +337,8 @@ async fn route(
     };
     match (rq.method.as_str(), rq.target.as_str()) {
         ("GET", ME_PATH) => me(&session, host),
+        // SEAM-17 OD-MGT-27 (b): any session valid for this listener gets the verdict; component detail is not served
+        ("GET", HEALTH_PATH) => health(),
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host),
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
@@ -476,6 +479,18 @@ fn me(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         session,
     };
     serde_json::to_vec(&body).map_or_else(|_| unavailable(), |b| Answer::Json(200, b))
+}
+
+/// `GET /v1/health` (SEAM-17 §3.11): the serving host's liveness. Reaching this handler means the host accepted the
+/// connection, completed TLS and verified the session, so the verdict is `pass`.
+fn health() -> Answer {
+    serde_json::to_vec(&HealthView {
+        status: HealthStatus::Pass,
+    })
+    .map_or_else(
+        |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        |b| Answer::Json(200, b),
+    )
 }
 
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session.

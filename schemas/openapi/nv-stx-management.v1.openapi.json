@@ -85,6 +85,12 @@
           "session": {"$ref": "#/components/schemas/SessionView"}
         }
       },
+      "HealthView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status"],
+        "properties": {"status": {"type": "string", "enum": ["pass", "fail"]}}
+      },
       "ClaimRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -156,6 +162,20 @@
         "security": [{"session": []}],
         "responses": {
           "200": {"description": "Identity", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MeView"}}}},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/health": {
+      "get": {
+        "operationId": "discovery.health.get",
+        "summary": "The serving host's liveness (SEAM-17 §3.11); needs a session, like every discovery route (OD-MGT-27 (b), CT-MGT-70)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "responses": {
+          "200": {"description": "Verdict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealthView"}}}},
           "401": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         }

@@ -125,6 +125,7 @@ fn remote(port: u16, ca: PathBuf) -> Remote {
         host: "127.0.0.1".into(),
         port,
         ca_file: ca,
+        token_file: None,
         path: "/v1/health",
     }
 }
@@ -240,5 +241,109 @@ fn a_bad_ca_file_names_no_pin() {
         );
     }
     assert!(load_pin(&remote(1, ca)).is_ok());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Serves one connection: keeps the request head, answers `200 {"status":"pass"}`, closes.
+fn serve_pass(cfg: Arc<ServerConfig>) -> (u16, std::sync::mpsc::Receiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (tcp, _) = l.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if tls.read(&mut b).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(b[0]);
+        }
+        let _ = tx.send(String::from_utf8(head).unwrap());
+        let body = r#"{"status":"pass"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    (port, rx)
+}
+
+fn token_file(d: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = d.join(name);
+    std::fs::write(&p, text).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    p
+}
+
+/// `--token-file` (SEAM-17 §3.24.1, INV-MGT-37). ALLOW: a 0600 file's token is sent as `Authorization: Bearer`, and
+/// the 200 verdict exits 0. DENY: a file others can read, a symlink, two lines or a token that could end the header
+/// is refused before any connection (exit 2), and the token never reaches stderr.
+#[test]
+fn the_token_file_is_0600_and_becomes_the_bearer() {
+    let d = tmp("tok");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let good = token_file(&d, "good", "nvx1a_secretvalue\n", 0o600);
+
+    // ALLOW
+    let (port, head) = serve_pass(cfg);
+    let mut r = remote(port, ca.clone());
+    r.token_file = Some(good.clone());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        run(&r, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let head = head.recv().unwrap();
+    assert!(head.starts_with("GET /v1/health HTTP/1.1\r\n"), "{head}");
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_secretvalue\r\n"),
+        "{head}"
+    );
+    assert!(String::from_utf8_lossy(&out).contains(r#""status":"pass""#));
+    assert!(!String::from_utf8_lossy(&err).contains("secretvalue"));
+
+    // DENY
+    let link = d.join("link");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    for bad in [
+        token_file(&d, "wide", "nvx1a_secretvalue\n", 0o644),
+        token_file(&d, "group", "nvx1a_secretvalue\n", 0o640),
+        token_file(&d, "two", "nvx1a_a\nnvx1a_b\n", 0o600),
+        token_file(&d, "empty", "", 0o600),
+        token_file(&d, "inject", "nvx1a_a\rX-Injected: 1", 0o600),
+        link,
+        d.join("absent"),
+    ] {
+        let mut r = remote(1, ca.clone());
+        r.token_file = Some(bad.clone());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let err_s = String::from_utf8_lossy(&err);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err_s}");
+        assert!(out.is_empty(), "{bad:?}");
+        assert!(!err_s.contains("secretvalue"), "{bad:?}: {err_s}");
+    }
+
+    let ok = parse_argv(&[
+        "--endpoint",
+        "https://127.0.0.1:7443",
+        "--ca-file",
+        "/c.pem",
+        "--token-file",
+        "/t",
+        "health",
+        "show",
+    ])
+    .unwrap();
+    assert_eq!(ok.token_file.as_deref(), Some(Path::new("/t")));
     let _ = std::fs::remove_dir_all(d);
 }

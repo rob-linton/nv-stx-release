@@ -485,8 +485,8 @@ fn login_refuses_malformed_requests_before_any_hash() {
 /// CT-MGT-35 (SEAM-17 §3.26 rule 3, the half that can run before the route registry exists): every operation in
 /// the committed OpenAPI document reaches a handler of this router, never the concealed 404 an unrouted path gets.
 /// The independent side is the router itself: a documented operation the agent does not serve fails here, whatever
-/// `coverage-manifest.json` says. PRESERVE: an undocumented path (`/v1/health`, listed planned) is the concealed 404
-/// for the same verified caller, so the check can tell routed from unrouted.
+/// `coverage-manifest.json` says. PRESERVE: an undocumented path (`/v1/readiness`, listed planned) is the concealed
+/// 404 for the same verified caller, so the check can tell routed from unrouted.
 #[test]
 fn ct_mgt_35_every_documented_operation_is_routed() {
     let doc: serde_json::Value = serde_json::from_str(include_str!(
@@ -504,7 +504,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert_eq!(ops.len(), 4, "the routes main serves: {ops:?}");
+    assert_eq!(ops.len(), 5, "the routes main serves: {ops:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, _)| m == "DELETE");
     for (method, path) in &ops {
@@ -539,8 +539,61 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     }
     // PRESERVE: a fresh verified caller on a path the document does not list
     let bearer = format!("Bearer {}", login(&h, "admin"));
-    assert!(doc["paths"].get("/v1/health").is_none());
-    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/health", Some(&bearer)));
+    assert!(doc["paths"].get("/v1/readiness").is_none());
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/readiness", Some(&bearer)));
     assert_eq!(status, 404, "{body}");
     assert!(json(&body).get("detail_code").is_none(), "concealed");
+}
+
+/// `GET /v1/health` (SEAM-17 §3.11, OD-MGT-27 (b); CT-MGT-70), sent as `nv-stxctl health show` sends it
+/// (`nv_stx_mgmt_api::health::get_request`, the builder the CLI uses). DENY: no token, another node's token and a
+/// logged-out token get the §3.8 401 with no verdict. ALLOW: the admin's session and the restricted claim session get
+/// `200 {"status":"pass"}`.
+#[test]
+fn ct_mgt_70_health_needs_a_session_and_answers_pass() {
+    use nv_stx_mgmt_api::health::get_request;
+    let (da, db) = (tmp("h70a"), tmp("h70b"));
+    let (a, b) = (host(&da.0, 13), host(&db.0, 14));
+    let restricted = claim(&a, "admin");
+    claim(&b, "admin");
+    let token = login(&a, "admin");
+    let other = login(&b, "admin");
+    let ctl = |t: Option<&str>| get_request(HEALTH_PATH, "node:7443", t, "nv-stxctl/test").unwrap();
+
+    // DENY: no session, and another node's session
+    for (h, t) in [(&a, None), (&a, Some(other.as_str()))] {
+        let (status, head, body) = ask(h, ctl(t).as_bytes());
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned()),
+            "{t:?}"
+        );
+        assert!(head.contains("www-authenticate: Bearer"));
+        assert!(
+            !body.contains("\"pass\"") && !body.contains("\"fail\""),
+            "no verdict: {body}"
+        );
+    }
+
+    // ALLOW: the admin's session and the restricted claim session
+    for t in [&token, &restricted] {
+        let (status, head, body) = ask(&a, ctl(Some(t)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        assert!(head.contains("content-type: application/json"), "{head}");
+        let v: HealthView = serde_json::from_str(&body).unwrap();
+        assert_eq!(v.status, HealthStatus::Pass);
+    }
+
+    // DENY: the same token after logout
+    let (status, _, _) = ask(
+        &a,
+        &with_auth(
+            "DELETE",
+            CURRENT_SESSION_PATH,
+            Some(&format!("Bearer {token}")),
+        ),
+    );
+    assert_eq!(status, 204);
+    let (status, _, body) = ask(&a, ctl(Some(&token)).as_bytes());
+    assert_eq!(status, 401, "{body}");
 }
