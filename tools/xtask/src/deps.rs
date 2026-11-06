@@ -1001,9 +1001,12 @@ pub fn write_canary(dir: &Path, version: &str) -> Result<std::path::PathBuf> {
     Ok(meta)
 }
 
-/// Runs the advisory canary against the root `deny.toml` (`xtask ci` step "cargo deny (advisory canary)").
+/// Runs the advisory canary against the root `deny.toml` (`xtask ci` step "cargo deny (advisory canary)"). With
+/// `offline` (the network-off aarch64 leg, `ci::deny_offline`) it reads the advisory database the runner fetched before
+/// ci and never fetches, so the canary still proves that copy flags the RUSTSEC release; an absent copy is a harness
+/// failure, never a pass.
 #[allow(clippy::print_stdout)] // CLI report
-pub fn run_canary(root: &Path) -> Result<bool> {
+pub fn run_canary(root: &Path, offline: bool) -> Result<bool> {
     let base = root.join("target/xtask/deny-canary");
     let run = |version: &str| -> Result<(bool, String)> {
         let meta = write_canary(&base.join(version), version)?;
@@ -1013,7 +1016,8 @@ pub fn run_canary(root: &Path) -> Result<bool> {
             .arg(&meta)
             .arg("--config")
             .arg(root.join("deny.toml"))
-            .args(["check", "advisories"])
+            .args(crate::ci::deny_check_tail(offline))
+            .arg("advisories")
             .output()
             .context("spawning cargo deny")?;
         let text = format!(

@@ -351,6 +351,28 @@ fn deny_fetch_args() -> [&'static str; 4] {
     ["deny", "--locked", "fetch", "db"]
 }
 
+/// True on a network-off run (`CARGO_NET_OFFLINE=true`, set by the aarch64 leg, offcard_build.py `ci_command`). Its
+/// runner fetches the advisory database with the network on just before ci, so every cargo-deny call then reads that
+/// copy with `--disable-fetch` instead of trying to fetch (which can only fail there) and is a real check, never NO DATA.
+pub(crate) fn deny_offline() -> bool {
+    std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true")
+}
+
+/// `check`, plus `--disable-fetch` when `offline`: the arguments that end every cargo-deny check ci runs.
+pub(crate) fn deny_check_tail(offline: bool) -> &'static [&'static str] {
+    if offline {
+        &["check", "--disable-fetch"]
+    } else {
+        &["check"]
+    }
+}
+
+/// The offline replacement of the fetch step: an advisories check that may not fetch, so it fails when the runner's
+/// pre-fetched database is absent or unreadable (check-deps reads that same copy next).
+fn deny_offline_db_args() -> [&'static str; 5] {
+    ["deny", "--locked", "check", "--disable-fetch", "advisories"]
+}
+
 fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
     let mut c = Command::new("cargo");
     c.current_dir(root).args(args);
@@ -640,13 +662,19 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("check-allow-all", || crate::allow_all::run(root))?;
     // SEAM-01 INV-WS-28: the one locked fetch of the advisory database, before check-deps reads it (§3.14): on a fresh
     // builder check-deps otherwise finds no database, and on a warm one a stale one. A failed fetch fails the run.
-    // The name keeps the `cargo deny` prefix, so the network-off aarch64 leg records it NO DATA (offcard_build.py).
+    // On the network-off aarch64 leg the runner has fetched it already (offcard_build.py), so the step proves that copy
+    // opens without a fetch instead.
+    let offline = deny_offline();
     r.step("cargo deny fetch (advisory database)", || {
-        run_status(
-            Command::new("cargo")
-                .current_dir(root)
-                .args(deny_fetch_args()),
-        )
+        let mut c = Command::new("cargo");
+        c.current_dir(root);
+        if offline {
+            println!("  offline (CARGO_NET_OFFLINE=true): using the advisory database the runner fetched before ci");
+            c.args(deny_offline_db_args());
+        } else {
+            c.args(deny_fetch_args());
+        }
+        run_status(&mut c)
     })?;
     r.step("check-deps", || {
         crate::deps::run(
@@ -710,27 +738,32 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         run_status(
             Command::new("cargo")
                 .current_dir(root)
-                .args(["deny", "--locked", "check"]),
+                .args(["deny", "--locked"])
+                .args(deny_check_tail(offline)),
         )
     })?;
     // CT-WS-05: the root policy still fails a RUSTSEC-flagged release (since the 0.4 removal of the publication-age
     // rule nothing else backs it up); the patched version must pass, or the run is a harness failure
     r.step("cargo deny (advisory canary)", || {
-        crate::deps::run_canary(root)
+        crate::deps::run_canary(root, offline)
     })?;
     // the nested workspaces have their own lockfiles. plugins/ is checked against the root policy; the dev-only fuzz/
     // graph against fuzz/deny.toml, which check-deps holds equal to the root policy plus the single libfuzzer-sys
     // licence exception (SEAM-01 §3.14; CT ID assigned by SEAM-01 0.4)
     let deny_nested = |manifest: &str, config: &str| -> Result<bool> {
-        run_status(Command::new("cargo").current_dir(root).args([
-            "deny",
-            "--locked",
-            "--manifest-path",
-            manifest,
-            "--config",
-            config,
-            "check",
-        ]))
+        run_status(
+            Command::new("cargo")
+                .current_dir(root)
+                .args([
+                    "deny",
+                    "--locked",
+                    "--manifest-path",
+                    manifest,
+                    "--config",
+                    config,
+                ])
+                .args(deny_check_tail(offline)),
+        )
     };
     if root.join("plugins/Cargo.toml").exists() {
         r.step("cargo deny (plugins)", || {
@@ -853,6 +886,39 @@ mod tests {
         );
         // PRESERVE: the fetch is cargo-deny's locked fetch of the databases, nothing wider
         assert_eq!(deny_fetch_args(), ["deny", "--locked", "fetch", "db"]);
+    }
+
+    /// CT-WS-46 on the network-off aarch64 leg: every cargo-deny check ci runs (the root check, the nested plugins and
+    /// fuzz checks, the canary) and the fetch step's offline replacement read the pre-fetched database with
+    /// `--disable-fetch`, so the leg runs them for real instead of failing on a fetch; online nothing changes.
+    #[test]
+    fn ct_ws_46_offline_deny_checks_never_fetch() {
+        assert_eq!(deny_check_tail(false), ["check"]);
+        assert_eq!(deny_check_tail(true), ["check", "--disable-fetch"]);
+        assert_eq!(
+            deny_offline_db_args(),
+            ["deny", "--locked", "check", "--disable-fetch", "advisories"]
+        );
+        // an independent read of the sources: no deny call spells its own `check`, each goes through the tail
+        let body = include_str!("ci.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert_eq!(
+            body.matches("deny_check_tail(offline)").count(),
+            2,
+            "root check and the nested checks"
+        );
+        assert!(!body.contains(r#""deny", "--locked", "check"]"#));
+        let deps = include_str!("deps.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            deps.contains("crate::ci::deny_check_tail(offline)"),
+            "the canary"
+        );
+        assert!(!deps.contains(r#".args(["check", "advisories"])"#));
     }
 
     /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step keeps its selection
