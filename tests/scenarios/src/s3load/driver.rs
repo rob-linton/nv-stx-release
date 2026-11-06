@@ -485,25 +485,53 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         };
         // nothing acknowledged, nothing to read back; otherwise an unreachable read-back is NO DATA (Err), since no
         // acknowledgement may be credited unverified
+        // The read-back runs at the run's concurrency, each worker on its own connection, over one shared cursor. What
+        // it reads, how it verifies and how a failure is counted are unchanged; only the wall time is. On one connection
+        // the read-back of every 64 MiB object took longer than the timed run itself (T1-37 r2, 6 November 2026).
         if !sample.is_empty() {
-            let mut conn: Option<Conn> = None;
-            for i in sample {
-                let want = gen_data::sha256_as(cfg.content, cfg.seed, i, cfg.size);
-                readback_checked += 1;
-                let c = match &mut conn {
-                    Some(c) => c,
-                    None => conn.insert(connect(&t).await?),
-                };
-                let mut keep = false;
-                let res = get(c, &t, cfg.seed, i, cfg.size, &want, &mut keep).await;
-                if !keep {
-                    conn = None; // reconnect before the next read, never after the last
-                }
-                if let Err(r) = res {
-                    readback_failed += 1;
-                    product_failure = true;
-                    withdrawn.insert(i, Refusal::ReadbackFailed(Box::new(r)));
-                }
+            let sample = Arc::new(sample);
+            let cursor = Arc::new(AtomicU64::new(0));
+            let failed: Arc<Mutex<Vec<(u64, Refusal)>>> = Arc::new(Mutex::new(Vec::new()));
+            let (content, seed, size) = (cfg.content, cfg.seed, cfg.size);
+            let mut workers = Vec::new();
+            for _ in 0..cfg.concurrency.clamp(1, sample.len()) {
+                let (t, sample, cursor, failed) =
+                    (t.clone(), sample.clone(), cursor.clone(), failed.clone());
+                workers.push(tokio::spawn(async move {
+                    let mut conn: Option<Conn> = None;
+                    loop {
+                        let k = usize::try_from(cursor.fetch_add(1, Ordering::Relaxed))
+                            .map_err(|e| e.to_string())?;
+                        let Some(&i) = sample.get(k) else { break };
+                        let want = gen_data::sha256_as(content, seed, i, size);
+                        let c = match &mut conn {
+                            Some(c) => c,
+                            None => conn.insert(connect(&t).await?),
+                        };
+                        let mut keep = false;
+                        let res = get(c, &t, seed, i, size, &want, &mut keep).await;
+                        if !keep {
+                            conn = None; // reconnect before this worker's next read, never after its last
+                        }
+                        if let Err(r) = res {
+                            failed
+                                .lock()
+                                .map_err(|_| "poisoned".to_owned())?
+                                .push((i, r));
+                        }
+                    }
+                    Ok::<(), String>(())
+                }));
+            }
+            // an unreachable read-back (a connect that fails) is still NO DATA (Err) for the whole run
+            for h in workers {
+                h.await.map_err(|e| format!("read-back worker: {e}"))??;
+            }
+            readback_checked = sample.len() as u64;
+            for (i, r) in std::mem::take(&mut *failed.lock().map_err(|_| "poisoned")?) {
+                readback_failed += 1;
+                product_failure = true;
+                withdrawn.insert(i, Refusal::ReadbackFailed(Box::new(r)));
             }
         }
     }
