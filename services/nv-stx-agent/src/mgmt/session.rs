@@ -337,7 +337,7 @@ async fn route(
     };
     match (rq.method.as_str(), rq.target.as_str()) {
         ("GET", ME_PATH) => me(&session, host),
-        // SEAM-17 OD-MGT-27 (b): any session valid for this listener gets the verdict; component detail is not served
+        // SEAM-17 OD-MGT-27: option (b), any session valid for this listener gets the verdict; no component detail
         ("GET", HEALTH_PATH) => health(),
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host),
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
