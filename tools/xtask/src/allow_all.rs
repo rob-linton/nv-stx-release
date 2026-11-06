@@ -23,14 +23,23 @@
 //! module holding `br"…"` and `'\''` literals, each of which must be found. It also fails unless it saw both allowed
 //! evaluators (a blind scan is never a pass).
 //!
-//! Not covered here: the artefact `nm` scan and the runtime readiness refusal of the plan. The lb's runtime half is
-//! SEAM-14 `choose_evaluator`/`resolve_evaluator` with the exact-release CP-018 admission (#858): a selected provider
-//! that is not admitted is 503, never owner-only or allow-all.
+//! **The artefact half** (`check-allow-all --artifact BIN…`) reads what was linked, not what was written: `nm -C
+//! --defined-only` of each built binary. It fails on any `<T as …AuthorizationEvaluator>` symbol whose `T` is not one of
+//! [`ALLOWED_ARTIFACT_EVALUATORS`]. `T` is read back to its matching `<`, and a type that cannot be read is a failure.
+//! It also fails on an allow-all name among a symbol's identifiers, and on a listing with no symbols, because a
+//! stripped binary proves nothing. Its oracles are a planted listing (`planted.nm.in`) and a verbatim excerpt of the
+//! pilot nv-stx-lb's listing (`lb-pilot.nm.in`).
+//!
+//! Not covered here: the runtime readiness refusal of the plan. The lb's runtime half is SEAM-14
+//! `choose_evaluator`/`resolve_evaluator` with the exact-release CP-018 admission (#858): a selected provider that is
+//! not admitted is 503, never owner-only or allow-all.
 
 use crate::util::{Findings, read, rel, strip_rust_noncode, walk};
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The evaluators a product build may contain, as (file, type).
 pub const ALLOWED_EVALUATORS: &[(&str, &str)] = &[
@@ -39,6 +48,13 @@ pub const ALLOWED_EVALUATORS: &[(&str, &str)] = &[
         "providers/cp-018-authz/src/bucket_policy.rs",
         "ProductPolicyEvaluator",
     ),
+];
+
+/// The evaluator types a built artefact may implement `AuthorizationEvaluator` for, as `nm -C` prints them: the same two
+/// as [`ALLOWED_EVALUATORS`].
+pub const ALLOWED_ARTIFACT_EVALUATORS: &[&str] = &[
+    "nv_stx_auth::decision::OwnerOnlyEvaluator",
+    "nv_stx_cp_018_authz::bucket_policy::ProductPolicyEvaluator",
 ];
 
 /// The allow-all word sequences, lower case; an identifier is an allow-all name when its words contain one of these
@@ -69,11 +85,15 @@ const IDENT: &str = r"[A-Za-z_][A-Za-z0-9_]*";
 const FEATURE: &str =
     r#"^\s*"?(insecure|skip[-_]|disable[-_]auth|allow[-_]all|no[-_]auth)[A-Za-z0-9_-]*"?\s*="#;
 
+/// The trait half of an `<T as …AuthorizationEvaluator>` in a demangled symbol.
+const SYMBOL_IMPL: &str = r"\s+as\s+[A-Za-z0-9_:]*\bAuthorizationEvaluator>";
+
 /// The compiled patterns.
 pub struct Patterns {
     imp: Regex,
     ident: Regex,
     feature: Regex,
+    symbol_impl: Regex,
 }
 
 impl Patterns {
@@ -86,6 +106,7 @@ impl Patterns {
             imp: Regex::new(IMPL)?,
             ident: Regex::new(IDENT)?,
             feature: Regex::new(FEATURE)?,
+            symbol_impl: Regex::new(SYMBOL_IMPL)?,
         })
     }
 }
@@ -286,6 +307,135 @@ pub fn run(root: &Path) -> Result<bool> {
     Ok(scan(root)?.report("check-allow-all"))
 }
 
+/// The `Self` type of each `<T as …AuthorizationEvaluator>` in one demangled symbol, read back to its matching `<`
+/// (nested generics included); `None` when a match has no matching `<`.
+fn evaluator_types<'a>(p: &Patterns, symbol: &'a str) -> Option<Vec<&'a str>> {
+    let bytes = symbol.as_bytes();
+    let mut out = Vec::new();
+    for m in p.symbol_impl.find_iter(symbol) {
+        let mut depth = 0usize;
+        let mut i = m.start();
+        let start = loop {
+            i = i.checked_sub(1)?;
+            match bytes[i] {
+                b'>' => depth += 1,
+                b'<' if depth == 0 => break i + 1,
+                b'<' => depth -= 1,
+                _ => {}
+            }
+        };
+        out.push(symbol[start..m.start()].trim());
+    }
+    Some(out)
+}
+
+/// The first 200 characters of a symbol, for a message.
+fn short(symbol: &str) -> &str {
+    symbol
+        .char_indices()
+        .nth(200)
+        .map_or(symbol, |(i, _)| &symbol[..i])
+}
+
+/// Scans one `nm -C --defined-only` listing of the artefact `name`: a foreign evaluator, an evaluator type that cannot
+/// be read, an allow-all name, or no symbol at all is an error. Each type or name is reported once.
+#[allow(clippy::print_stdout)] // CLI report
+pub fn scan_listing(p: &Patterns, name: &str, listing: &str, f: &mut Findings) {
+    let mut symbols = 0usize;
+    let mut reported = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    for symbol in listing.lines().filter(|l| !l.trim().is_empty()) {
+        symbols += 1;
+        match evaluator_types(p, symbol) {
+            Some(types) => {
+                for ty in types {
+                    if ALLOWED_ARTIFACT_EVALUATORS.contains(&ty) {
+                        seen.insert(ty);
+                    } else if reported.insert(format!("impl {ty}")) {
+                        f.err(format!(
+                            "{name}: `{ty}` implements AuthorizationEvaluator: not an allowed evaluator (symbol `{}`)",
+                            short(symbol)
+                        ));
+                    }
+                }
+            }
+            None => f.err(format!(
+                "{name}: an AuthorizationEvaluator impl whose type cannot be read (symbol `{}`)",
+                short(symbol)
+            )),
+        }
+        for m in p.ident.find_iter(symbol) {
+            if allow_all_name(m.as_str()) && reported.insert(format!("name {}", m.as_str())) {
+                f.err(format!(
+                    "{name}: allow-all name `{}` (symbol `{}`)",
+                    m.as_str(),
+                    short(symbol)
+                ));
+            }
+        }
+    }
+    if symbols == 0 {
+        f.err(format!(
+            "{name}: no symbols (stripped?): a stripped artefact proves nothing; scan the unstripped build"
+        ));
+    } else {
+        println!(
+            "check-allow-all: {name}: {symbols} symbol(s), allowed evaluators linked: {seen:?}"
+        );
+    }
+}
+
+/// Scans one built artefact through `nm -C --defined-only` (binutils).
+///
+/// # Errors
+/// `nm` cannot be run.
+pub fn scan_artifact(path: &Path) -> Result<Findings> {
+    let p = Patterns::new()?;
+    let mut f = Findings::default();
+    let name = path.display().to_string();
+    let out = Command::new("nm")
+        .args(["-C", "--defined-only"])
+        .arg(path)
+        .output()
+        .context("check-allow-all: running nm (binutils)")?;
+    if out.status.success() {
+        scan_listing(&p, &name, &String::from_utf8_lossy(&out.stdout), &mut f);
+    } else {
+        f.err(format!(
+            "{name}: nm failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(f)
+}
+
+/// `check-allow-all [--artifact BIN]...`: the source scan with no argument, otherwise the artefact scan of each `BIN`.
+///
+/// # Errors
+/// An unknown argument, `--artifact` without a path, or as [`scan`] and [`scan_artifact`].
+pub fn run_cli(root: &Path, args: &[String]) -> Result<bool> {
+    if args.is_empty() {
+        return run(root);
+    }
+    let mut paths = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--artifact" => paths
+                .push(PathBuf::from(it.next().ok_or_else(|| {
+                    anyhow!("check-allow-all: --artifact needs a path")
+                })?)),
+            other => bail!("check-allow-all: unknown argument {other:?}"),
+        }
+    }
+    let mut f = Findings::default();
+    for path in &paths {
+        f.extend(scan_artifact(path)?);
+    }
+    Ok(f.report("check-allow-all (artefacts)"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,5 +586,71 @@ mod tests {
         );
         let open = "#[cfg(test)]\nmod tests {\n    fn a() {\n";
         assert!(rust("crates/a/src/lib.rs", open).has("cannot find"));
+    }
+
+    const PLANTED_NM: &str = include_str!("../tests/fixtures/allow-all-planted/planted.nm.in");
+    const LB_PILOT_NM: &str = include_str!("../tests/fixtures/allow-all-planted/lb-pilot.nm.in");
+
+    /// A fixture listing without its `#` header lines.
+    fn listing(fixture: &str) -> String {
+        fixture
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    fn symbols(text: &str) -> Findings {
+        let mut f = Findings::default();
+        scan_listing(&Patterns::new().unwrap(), "bin", text, &mut f);
+        f
+    }
+
+    /// CT-AUZ-45 (artefact) DENY: in a planted `nm -C` listing, a foreign evaluator, a foreign evaluator with nested
+    /// generics (read back to its matching `<`), and two allow-all names are each found; the allowed `OwnerOnlyEvaluator`
+    /// beside them is not reported.
+    #[test]
+    fn the_planted_symbols_are_found() {
+        let f = symbols(&listing(PLANTED_NM));
+        for needle in [
+            "`nv_stx_lb::dev::Trusting` implements AuthorizationEvaluator",
+            "`nv_stx_lb::dev::Wrapped<alloc::vec::Vec<u8>, core::option::Option<u32>>` implements AuthorizationEvaluator",
+            "allow-all name `skip_auth`",
+            "allow-all name `PermitAll`",
+        ] {
+            assert!(f.has(needle), "not found: {needle}");
+        }
+        assert!(!f.has("OwnerOnlyEvaluator` implements"));
+    }
+
+    /// CT-AUZ-45 (artefact) PRESERVE: the pilot nv-stx-lb's own evaluator symbols (both allowed evaluators, their
+    /// closures, the `dyn` uses of the trait) and a sample of its other symbols pass.
+    #[test]
+    fn the_pilot_lb_symbols_pass() {
+        let f = symbols(&listing(LB_PILOT_NM));
+        assert!(f.ok(), "{f:?}");
+    }
+
+    /// Fail closed: an impl whose type cannot be read, an empty listing (a stripped binary) and a binary nm cannot
+    /// read are failures, never a pass.
+    #[test]
+    fn what_the_artefact_scan_cannot_read_fails() {
+        assert!(
+            symbols("0 T  as nv_stx_auth::decision::AuthorizationEvaluator>::evaluate\n")
+                .has("cannot be read")
+        );
+        assert!(symbols("").has("no symbols"));
+        assert!(symbols("\n  \n").has("no symbols"));
+        let missing = scan_artifact(Path::new("/nonexistent/nv-stx-lb"));
+        assert!(missing.is_err() || !missing.unwrap().ok());
+    }
+
+    #[test]
+    fn the_cli_takes_artifacts_only() {
+        let root = Path::new(".");
+        let a = |v: &[&str]| run_cli(root, &v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(a(&["--artifact"]).is_err());
+        assert!(a(&["--bogus"]).is_err());
+        assert!(!a(&["--artifact", "/nonexistent/x"]).unwrap_or(false));
     }
 }

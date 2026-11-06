@@ -62,6 +62,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   check-schemas [--verbose]         schema names and headers vs seam-catalogue.toml (§3.18)
   check-allow-all                   no foreign AuthorizationEvaluator, allow-all identifier or escape-hatch feature
                                     in product source (SEAM-14 INV-AUZ-48/53, CT-AUZ-45; INV-WS-15)
+  check-allow-all --artifact BIN... the same over each built binary's `nm -C` symbols (foreign evaluator impl,
+                                    allow-all name, or no symbols)
   check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/), and the
                                     identifier scan of the tracked text files under evidence/ (or PATH);
                                     with no PATH also the credential scan of every path changed against
@@ -163,7 +165,7 @@ pub fn run(args: &[String]) -> Result<bool> {
             )
         }
         Some("check-schemas") => schemas::run(&root, has("--verbose")),
-        Some("check-allow-all") => allow_all::run(&root),
+        Some("check-allow-all") => allow_all::run_cli(&root, args.get(1..).unwrap_or_default()),
         Some("check-secrets") => match args.get(1) {
             Some(path) => secrets::run(&root, Some(path)),
             None => secrets::run_gate(&root, "origin/main"),
