@@ -1173,6 +1173,495 @@ print(json.dumps(out))
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// D37 fairness (XO ruling, 6 November 2026, review M1): stopping the nv-stx arm also takes its PD + TiKV down
+/// (`bed-meta.py down --dir <bed>`, after the launcher's stop), so they never run during MinIO's tiers; the next start's
+/// bring-up runs `up` again. A recording transport; no host touched.
+/// - **DENY:** a failing `down` makes the stop fail (A3.6: an arm never left running between arms or tiers).
+/// - **PRESERVE:** a good `down` stops the arm; MinIO's stop never calls bed-meta.
+#[test]
+fn stopping_the_nvstx_arm_takes_its_pd_and_tikv_down() {
+    let d = scratch("nvstx-stop-down");
+    let r = py(&format!(
+        r##"
+import os
+import t1_bed, t1_bed_run
+D = {d:?}
+V = {{'down_rc': 0}}
+class T:
+    def __init__(self): self.ops = []
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]
+        for tool, tag in (('bed-meta.py', 'bed-meta'), ('minio-baseline.sh', 'minio')):
+            if any(x.endswith(tool) for x in a):
+                sub = a[[i for i, x in enumerate(a) if x.endswith(tool)][0] + 1]
+                if tag == 'bed-meta':
+                    self.ops.append([tag, sub, a[a.index('--dir') + 1], timeout])
+                    return (V['down_rc'] if sub == 'down' else 0), '', ''
+                self.ops.append([tag, sub]); return 0, '', ''
+        if a[0].endswith('launcher.sh'): self.ops.append(['launcher', a[1]])
+        return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(D, 'ob'), 'run_dir': D,
+       'remote_dir': os.path.join(D, 'rem'), 'bindir': D, 'profile': 'rehearsal', 'arms': ['minio', 'nvstx'],
+       'drives': [os.path.join(D, 'd1')], 'nvstx_launcher': os.path.join(D, 'launcher.sh')}}
+out = {{}}
+for case, rc in (('ok', 0), ('down_fails', 1)):
+    V['down_rc'] = rc; t = T(); r = t1_bed_run.Run(t1_bed.Session('rehearsal', cfg, transport=t))
+    o = {{'bed': r.nvstx_bed, 'nvstx': r.arm_stop('nvstx'), 'ops_nvstx': list(t.ops)}}
+    t.ops.clear()
+    o['minio'] = r.arm_stop('minio'); o['ops_minio'] = list(t.ops)
+    out[case] = o
+print(json.dumps(out))
+"##
+    ));
+    for case in ["ok", "down_fails"] {
+        let c = &r[case];
+        let bed = c["bed"].as_str().unwrap();
+        assert_eq!(
+            c["ops_nvstx"],
+            json!([["launcher", "stop"], ["bed-meta", "down", bed, 120]]),
+            "{case}: the launcher's stop, then PD + TiKV down in the arm's own bed: {r}"
+        );
+        assert_eq!(c["minio"], true, "{case}: {r}");
+        assert_eq!(
+            c["ops_minio"],
+            json!([["minio", "stop"]]),
+            "{case}: MinIO's stop never touches bed-meta: {r}"
+        );
+    }
+    assert_eq!(r["ok"]["nvstx"], true, "{r}");
+    assert_eq!(
+        r["down_fails"]["nvstx"], false,
+        "a failed down is a failed stop: {r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// #762's review M1 (XO ruling, 6 November 2026): a failed nv-stx start stops the arm, so a bring-up that got as far as
+/// `up` (PD + TiKV running) never leaves them running into MinIO's next tier. A recording transport; no host touched.
+/// - **DENY:** a failed bring-up and a failed launcher `start` each end with the launcher's `stop` and `bed-meta down`.
+/// - **PRESERVE:** a good start stops nothing; MinIO's failed start never calls bed-meta.
+#[test]
+fn a_failed_nvstx_start_takes_its_pd_and_tikv_down() {
+    let d = scratch("nvstx-start-fails");
+    let r = py(&format!(
+        r##"
+import os
+import t1_bed, t1_bed_run
+D = {d:?}
+V = {{}}
+class T:
+    def __init__(self): self.ops = []
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]
+        for tool, tag in (('bed-meta.py', 'bed-meta'), ('minio-baseline.sh', 'minio')):
+            if any(x.endswith(tool) for x in a):
+                sub = a[[i for i, x in enumerate(a) if x.endswith(tool)][0] + 1]
+                self.ops.append(tag + ' ' + sub)
+                return (1 if (tag, sub) == ('minio', 'start') else 0), '', ''
+        if a[0].endswith('launcher.sh'):
+            self.ops.append('launcher ' + a[1])
+            return (1 if a[1] == 'start' and V['start_fails'] else 0), '', ''
+        return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+for n in ('lb', 'st'): open(os.path.join(D, n), 'w').write(n)
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(D, 'ob'), 'run_dir': D,
+       'remote_dir': os.path.join(D, 'rem'), 'bindir': D, 'profile': 'rehearsal', 'arms': ['minio', 'nvstx'],
+       'drives': [os.path.join(D, 'd1')], 'nvstx_launcher': os.path.join(D, 'launcher.sh'),
+       'nvstx_binary': os.path.join(D, 'lb'), 'nvstx_storage_binary': os.path.join(D, 'st')}}
+out = {{}}
+for case, up_ok, start_fails in (('bring-up fails', False, False), ('start fails', True, True), ('good', True, False)):
+    V['start_fails'] = start_fails
+    t1_bed_run.Run.nvstx_bring_up = lambda self, up_ok=up_ok: (up_ok, 'stub bring-up')
+    t = T(); r = t1_bed_run.Run(t1_bed.Session('rehearsal', cfg, transport=t))
+    ok, why = r.arm_start('nvstx')
+    out[case] = {{'ok': ok, 'ops': list(t.ops)}}
+t = T(); r = t1_bed_run.Run(t1_bed.Session('rehearsal', cfg, transport=t))
+out['minio fails'] = {{'ok': r.arm_start('minio')[0], 'ops': [o for o in t.ops if o.startswith('bed-meta')]}}
+print(json.dumps(out))
+"##
+    ));
+    assert_eq!(
+        r["bring-up fails"],
+        json!({"ok": false, "ops": ["launcher stop", "bed-meta down"]}),
+        "a failed bring-up stops the arm and takes PD + TiKV down: {r}"
+    );
+    assert_eq!(
+        r["start fails"],
+        json!({"ok": false, "ops": ["launcher start", "launcher stop", "bed-meta down"]}),
+        "a failed start stops the arm and takes PD + TiKV down: {r}"
+    );
+    assert_eq!(
+        r["good"],
+        json!({"ok": true, "ops": ["launcher start"]}),
+        "{r}"
+    );
+    assert_eq!(r["minio fails"], json!({"ok": false, "ops": []}), "{r}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// #762's review M2 (XO ruling, 6 November 2026): a SIGTERM during the session (a runner's timeout, a kill) goes
+/// through `finish` like an exception: every arm stopped, closing with the nv-stx teardown, the pull with SHA256SUMS,
+/// exit 3 naming it. The handler is the session's only: the previous one is back afterwards. Rehearsal, a recording
+/// transport; the signal is the real one, sent to this process from inside the timed part.
+/// - **DENY:** the SIGTERM ends the session as NO DATA, never a pass, and nothing timed runs after it.
+/// - **PRESERVE:** the teardown and the pull still happen, and the process's SIGTERM handler is restored.
+#[test]
+fn a_sigterm_during_the_session_still_runs_closing_and_the_pull() {
+    let d = scratch("t1-sigterm");
+    let r = py(&format!(
+        r##"
+import os, shutil, signal, time
+import t1_bed, t1_bed_run
+D = {d:?}
+class T:
+    def __init__(self): self.ops = []
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]; j = ' '.join(a)
+        for tool, tag in (('bed-meta.py', 'bed-meta'), ('minio-baseline.sh', 'minio')):
+            if any(x.endswith(tool) for x in a):
+                self.ops.append(tag + ' ' + a[[i for i, x in enumerate(a) if x.endswith(tool)][0] + 1]); return 0, '', ''
+        if a[0].endswith('launcher.sh'): self.ops.append('launcher ' + a[1])
+        if 'warp_glue.py' in j or 's3-load' in j: self.ops.append('timed')
+        return 0, '', ''
+    def put(self, h, src, dst): shutil.copy(src, dst)
+    def get(self, *a): pass
+def pf(self):
+    self.touched = True
+    os.makedirs(self.rpath('out'), exist_ok=True)
+    open(self.rpath('out', 'client.json'), 'w').write('{{}}')
+    return True
+def stages(self):
+    self.t.ops.append('stages')
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(5)  # the handler raises here; reaching the next line means it did not
+    self.t.ops.append('after the signal')
+t1_bed_run.Run.preflight = pf
+t1_bed_run.Run.stages = stages
+t1_bed_run.precheck = lambda mode, c: []
+before = signal.getsignal(signal.SIGTERM)
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(D, 'ob'), 'run_dir': D,
+       'remote_dir': os.path.join(D, 'rem'), 'bindir': D, 'profile': 'rehearsal', 'arms': ['minio', 'nvstx'],
+       'drives': [os.path.join(D, 'd1')], 'cap_min': 600, 'nvstx_launcher': os.path.join(D, 'launcher.sh')}}
+t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t)
+rc = t1_bed_run.run_session(s)
+sums = os.path.join(s.out, 'SHA256SUMS')
+print(json.dumps({{'rc': rc, 'ops': t.ops, 'steps': [[e['step'], e['decision'], e.get('note')] for e in s.ledger],
+                  'sums': sorted(l.split('  ', 1)[1] for l in open(sums).read().splitlines() if l) if os.path.exists(sums) else None,
+                  'restored': signal.getsignal(signal.SIGTERM) == before}}))
+"##
+    ));
+    assert_eq!(r["rc"], 3, "a SIGTERM is NO DATA: {r}");
+    let ops: Vec<&str> = r["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !ops.contains(&"after the signal"),
+        "the handler raised: {r}"
+    );
+    assert!(!ops.contains(&"timed"), "nothing timed after it: {r}");
+    let at = |op: &str| ops.iter().position(|o| *o == op);
+    assert!(at("stages") < at("minio stop"), "every arm stopped: {r}");
+    for op in ["launcher stop", "bed-meta reset", "bed-meta down"] {
+        assert!(at(op).is_some(), "the nv-stx teardown ran ({op}): {r}");
+    }
+    let exit = r["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e[0] == "exit")
+        .unwrap_or_else(|| panic!("an exit step: {r}"));
+    assert_eq!(exit[1], "NoData", "{r}");
+    assert!(
+        exit[2].as_str().unwrap().contains("Terminated: SIGTERM"),
+        "{r}"
+    );
+    assert!(
+        r["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e[0] == "pull" && e[1] == "checksummed"),
+        "{r}"
+    );
+    let sums = r["sums"].as_array().unwrap();
+    assert!(sums.contains(&json!("session.json")), "{r}");
+    assert!(sums.contains(&json!("client.json")), "{r}");
+    assert_eq!(
+        r["restored"], true,
+        "the previous SIGTERM handler is back: {r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// warp exits 0 and prints an average even when requests failed (nv-stx2's probe on b1, 6 November 2026: "* Average:
+/// 29.32 MiB/s, 0.77 obj/s, 4 errors", rc 0). The oracle checks `t1_bed.warp_errors` beside the parse (XO launch
+/// requirement). The fixtures are warp 1.3.1's report lines, as captured; a recording transport; no host touched.
+/// - **DENY:** a report counting errors, or an `<ERROR>` line, makes that mix NoData with its count in
+///   `session.json`'s `warp_errors`, never a score; the step closes rc 3 naming it.
+/// - **PRESERVE:** a clean report is scored as before.
+#[test]
+fn a_warp_run_with_failed_requests_is_no_data_never_a_score() {
+    let d = scratch("warp-errors");
+    let r = py(&format!(
+        r##"
+import os
+import t1_bed, t1_bed_run
+D = {d:?}
+OUT = {{}}
+class T:
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]
+        if a[:1] == ['cat'] and '/warp-minio-' in a[1]:
+            return 0, OUT['put' if a[1].endswith('-put.stdout') else 'get'], ''
+        return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+clean = 'Report: {{op}}. Concurrency: 32. Ran: 16s\n * Average: 931.58 MiB/s, 14.56 obj/s\n'
+cases = {{
+    'clean': (clean.format(op='PUT'), clean.format(op='GET')),
+    'report errors': ('Report: PUT. Concurrency: 32. Ran: 16s\n * Average: 29.32 MiB/s, 0.77 obj/s, 4 errors\n',
+                      clean.format(op='GET')),
+    'error lines': (clean.format(op='PUT'),
+                    'warp: <ERROR> GET d36/d36-get/x: 503 Service Unavailable\n'
+                    'warp: <ERROR> GET d36/d36-get/y: 503 Service Unavailable\n' + clean.format(op='GET')),
+}}
+out = {{}}
+for case, (put, get) in cases.items():
+    OUT.update(put=put, get=get)
+    rd = os.path.join(D, case.replace(' ', '-')); os.makedirs(rd)
+    cfg = {{'hosts': {{'storage': {{'alias': 'l', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'l'}}}},
+           'outbox': os.path.join(rd, 'ob'), 'run_dir': rd, 'remote_dir': os.path.join(rd, 'rem'), 'bindir': rd,
+           'profile': 'rehearsal', 'arms': ['minio'], 'drives': ['/x/d1']}}
+    s = t1_bed.Session('rehearsal', cfg, transport=T()); r = t1_bed_run.Run(s)
+    r.missing, r.object_ok, r.object_row_ok = {{}}, {{'minio': (True, 'green')}}, True
+    r.arm_start = lambda arm: (True, None); r.arm_health = lambda arm: True
+    r.arm_empty = lambda arm: True; r.arm_stop = lambda arm: True
+    rows = r.oracle()
+    out[case] = {{'rows': sorted([w['mix'], round(w['warp_gb_per_s'], 3)] for w in rows),
+                 'errors': s.session.get('warp_errors'),
+                 'step': [[e.get('rc'), e.get('note')] for e in s.ledger if e['step'] == 'oracle warp minio']}}
+print(json.dumps(out))
+"##
+    ));
+    let clean = &r["clean"];
+    assert_eq!(
+        clean["rows"].as_array().unwrap().len(),
+        2,
+        "both mixes scored: {r}"
+    );
+    assert_eq!(clean["errors"], Value::Null, "{r}");
+    assert_eq!(clean["step"], json!([[0, null]]), "{r}");
+    let rep = &r["report errors"];
+    assert_eq!(
+        rep["rows"].as_array().unwrap().len(),
+        1,
+        "only GET scored: {r}"
+    );
+    assert_eq!(rep["rows"][0][0], "get", "{r}");
+    assert_eq!(rep["errors"][0]["mix"], "put", "{r}");
+    assert_eq!(rep["errors"][0]["errors"], 4, "the report's count: {r}");
+    assert_eq!(rep["step"][0][0], 3, "{r}");
+    assert!(
+        rep["step"][0][1]
+            .as_str()
+            .unwrap()
+            .contains("warp PUT (4 failed requests): not scored"),
+        "{r}"
+    );
+    let lines = &r["error lines"];
+    assert_eq!(
+        lines["rows"].as_array().unwrap().len(),
+        1,
+        "only PUT scored: {r}"
+    );
+    assert_eq!(lines["rows"][0][0], "put", "{r}");
+    assert_eq!(lines["errors"][0]["mix"], "get", "{r}");
+    assert_eq!(lines["errors"][0]["errors"], 2, "two <ERROR> lines: {r}");
+    assert!(
+        lines["errors"][0]["first"]
+            .as_str()
+            .unwrap()
+            .contains("<ERROR>"),
+        "{r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// Review M3 (XO ruling, 6 November 2026): once preflight has touched a host, every exit runs closing (the nv-stx
+/// teardown and the credential removal), the outbox, the analysis and the §9 pull with its SHA256SUMS: a plan that
+/// cannot fit (NoData), a harness exception in the timed part, and a preflight refusal after staging. Each exits 3
+/// with an `exit` NoData step naming why, and the warp oracle (a timed run) is skipped. A recording transport whose
+/// `put` copies, so the pulled outbox is real; the real `t1_analyse.py` runs.
+#[test]
+fn every_exit_after_preflight_still_tears_down_and_pulls_the_outbox() {
+    let d = scratch("t1-finish");
+    let r = py(&format!(
+        r##"
+import os, shutil
+import t1_bed, t1_bed_run
+D = {d:?}
+MODE = {{}}
+class T:
+    def __init__(self): self.ops = []
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]; j = ' '.join(a)
+        for tool, tag in (('bed-meta.py', 'bed-meta'), ('minio-baseline.sh', 'minio')):
+            if any(x.endswith(tool) for x in a):
+                self.ops.append(tag + ' ' + a[[i for i, x in enumerate(a) if x.endswith(tool)][0] + 1]); return 0, '', ''
+        if a[0].endswith('launcher.sh'): self.ops.append('launcher ' + a[1])
+        if 'warp_glue.py' in j or 's3-load' in j: self.ops.append('timed ' + j[:40])
+        return 0, '', ''
+    def put(self, h, src, dst): shutil.copy(src, dst)
+    def get(self, *a): pass
+def pf(self):
+    self.touched = True
+    os.makedirs(self.rpath('out'), exist_ok=True)
+    open(self.rpath('out', 'client.json'), 'w').write('{{}}')
+    fd = os.open(os.path.join(self.rd, 'nvstx.creds'), os.O_WRONLY | os.O_CREAT, 0o600); os.close(fd)
+    if MODE['m'] == 'preflight-refused':
+        self.s.step('preflight', decision='NoData', note='stub refusal after staging')
+        return False
+    return True
+def stages(self):
+    if MODE['m'] == 'exception': raise RuntimeError('boom')
+t1_bed_run.Run.preflight = pf
+t1_bed_run.Run.stages = stages
+t1_bed_run.precheck = lambda mode, c: []
+body0, oracle0 = t1_bed_run.sessions_body, t1_bed_run.Run.oracle
+t1_bed_run.sessions_body = lambda r, s: None if MODE['m'] == 'oracle-interrupted' else body0(r, s)
+def oracle(self):
+    if MODE['m'] == 'oracle-interrupted': raise KeyboardInterrupt('operator')  # Ctrl-C during closing's warp
+    return oracle0(self)
+t1_bed_run.Run.oracle = oracle
+out = {{}}
+for m, cap in (('plan-nodata', 1), ('exception', 600), ('preflight-refused', 600), ('oracle-interrupted', 600)):
+    MODE['m'] = m; rd = os.path.join(D, m)
+    cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(rd, 'ob'),
+           'run_dir': rd, 'remote_dir': os.path.join(rd, 'rem'), 'bindir': rd, 'profile': 'rehearsal',
+           'arms': ['minio', 'nvstx'], 'drives': [os.path.join(rd, 'd1')], 'cap_min': cap,
+           'nvstx_launcher': os.path.join(rd, 'launcher.sh')}}
+    os.makedirs(rd)
+    t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t)
+    rc = t1_bed_run.run_session(s)
+    sums = os.path.join(s.out, 'SHA256SUMS')
+    out[m] = {{'rc': rc, 'ops': t.ops, 'steps': [[e['step'], e['decision'], e.get('note')] for e in s.ledger],
+              'sums': sorted(l.split('  ', 1)[1] for l in open(sums).read().splitlines() if l) if os.path.exists(sums) else None,
+              'creds_left': os.path.exists(os.path.join(rd, 'nvstx.creds'))}}
+print(json.dumps(out))
+"##
+    ));
+    for m in [
+        "plan-nodata",
+        "exception",
+        "preflight-refused",
+        "oracle-interrupted",
+    ] {
+        let c = &r[m];
+        assert_eq!(c["rc"], 3, "{m}: NO DATA: {r}");
+        let steps: Vec<(String, String)> = c["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e[0].as_str().unwrap().to_owned(),
+                    e[1].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        let has = |step: &str, dec: &str| steps.iter().any(|(s, d)| s == step && d == dec);
+        // an interrupted oracle is recorded as its own NoData step (the exit was not yet known to be NoData)
+        let why = if m == "oracle-interrupted" {
+            "oracle"
+        } else {
+            "exit"
+        };
+        assert!(has(why, "NoData"), "{m}: the exit names why: {r}");
+        assert!(
+            steps.iter().any(|(s, _)| s == "closing"),
+            "{m}: closing ran: {r}"
+        );
+        assert!(has("pull", "checksummed"), "{m}: the §9 pull ran: {r}");
+        let sums: Vec<&str> = c["sums"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{m}: SHA256SUMS written: {r}"))
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for f in ["client.json", "session.json", "oracle.json"] {
+            assert!(sums.contains(&f), "{m}: {f} pulled and summed: {r}");
+        }
+        let ops: Vec<&str> = c["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for op in ["launcher stop", "bed-meta reset", "bed-meta down"] {
+            assert!(
+                ops.contains(&op),
+                "{m}: the nv-stx teardown ran ({op}): {r}"
+            );
+        }
+        assert!(
+            !ops.iter().any(|o| o.starts_with("timed")),
+            "{m}: no timed run (warp oracle skipped): {r}"
+        );
+        assert_eq!(
+            c["creds_left"], false,
+            "{m}: the local credential is removed: {r}"
+        );
+    }
+    let plan = &r["plan-nodata"]["steps"];
+    assert!(
+        plan.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e[0] == "plan" && e[1] == "NoData"),
+        "a 1-minute cap cannot hold the plan: {r}"
+    );
+    let oi: Vec<&str> = r["oracle-interrupted"]["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        oi.contains(&"minio stop"),
+        "an interrupted oracle stops every arm (review H1 of this PR): {r}"
+    );
+    let ex = &r["exception"];
+    let note = ex["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e[0] == "exit")
+        .unwrap()[2]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(note.contains("RuntimeError: boom"), "{r}");
+    let ops: Vec<&str> = ex["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let minio_stop = ops.iter().position(|o| *o == "minio stop");
+    let reset = ops.iter().position(|o| *o == "bed-meta reset");
+    assert!(
+        minio_stop.is_some() && minio_stop < reset,
+        "an exception stops every arm before closing: {r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// B3's nv-stx arm: its S3 credential is `rd/nvstx.creds`, the one arm_start made from its bring-up's seed, copied to
 /// the storage host only when it is a 0600 file, because the host copy is always chmod 600 and objcheck's own check
 /// there would then pass whatever the workstation file was. A recording transport; no host touched.
