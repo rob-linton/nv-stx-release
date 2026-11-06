@@ -3,7 +3,8 @@
 //!
 //! The linked artifact may use only runtime, config, package, types, errors and, since SEAM-01 0.48, journal (SEAM-01
 //! §3.6, INV-WS-09, INV-WS-61). Since SEAM-01 0.60 it also uses `rustix` `fs`, for `prepare`'s read-only walker only
-//! (§3.14). It takes no free-form argument; the argv is matched before any file is read:
+//! (§3.14), and `nv-stx-net`'s `proc_ids` for `prepare`'s effective uid (SEAM-13 INV-ID-58). It takes no free-form
+//! argument; the argv is matched before any file is read:
 //!
 //! | argv | action | exit |
 //! |---|---|---|
