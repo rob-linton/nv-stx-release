@@ -454,11 +454,11 @@ mod tests {
         struct Restore(Rlimit);
         impl Drop for Restore {
             fn drop(&mut self) {
-                let _ = setrlimit(Resource::Memlock, self.0.clone());
+                let _ = setrlimit(Resource::Memlock, self.0);
             }
         }
         let host = getrlimit(Resource::Memlock);
-        let _restore = Restore(host.clone());
+        let _restore = Restore(host);
         if host.current.is_some_and(|c| c > 8 << 20) {
             setrlimit(
                 Resource::Memlock,
