@@ -2075,9 +2075,11 @@ fn multipart_dispatch(
     grant: u64,
     kind: px::target_identity::Kind,
 ) -> proto::Envelope {
-    // the lb's claim names the operation the target is (UploadPart 31, Create 30, Abort 34; the tokens' operations)
+    // the lb's claim names the operation the target is (UploadPart 31, Create 30, Abort 34, Complete 33; the tokens'
+    // operations)
     let operation = match &kind {
         px::target_identity::Kind::Part(_) => 31,
+        px::target_identity::Kind::Complete(_) => 33,
         px::target_identity::Kind::Upload(u) if u.op == px::UPLOAD_OP_CREATE => 30,
         px::target_identity::Kind::Upload(_) => 34,
         _ => 20,
@@ -2289,34 +2291,144 @@ fn deny_pilot_upload_with_a_read_or_delete_token_or_a_read_grant() {
     ));
 }
 
-/// DENY: CompleteMultipartUpload is S2's; until then it is `METHOD_UNSUPPORTED` before any live read.
+// =====================================================================================================================
+// PILOT multipart S2: CompleteMultipartUpload admission (an ObjectPublish token, operation 33, W1)
+// =====================================================================================================================
+
+fn complete_target() -> px::target_identity::Kind {
+    px::target_identity::Kind::Complete(px::CompleteTarget {
+        bucket: raw(BUCKET).to_vec(),
+        key: KEY.to_vec(),
+        upload_id: raw(UPLOAD).to_vec(),
+        generation: raw(GEN).to_vec(),
+        parts: vec![px::CompletedPart {
+            part_number: 1,
+            etag: b"\"e\"".to_vec(),
+        }],
+    })
+}
+
+/// A Complete of `UPLOAD` in namespace `n`, `CompleteTarget.generation` = `raw(GEN)`, claim operation 33.
+fn complete_with(n: u8, token: &str, grant: u64) -> proto::Envelope {
+    multipart_dispatch(n, token, grant, complete_target())
+}
+
+/// PRESERVE: a Complete with the ObjectPublish token for operation 33 and `CompleteTarget.generation` is admitted on a
+/// Write grant (range [0, 0), ops PUBLISH), with its generation and upload, after one W1 read that found no version;
+/// it streams nothing, so it carries no stage pass.
 #[test]
-fn deny_pilot_complete_is_method_unsupported() {
+fn pilot_complete_admitted_with_a_publish_token() {
     let mut fx = Fx::std();
     let g = reserve_write(&mut fx, A, 1);
     let reads = fx.reads();
-    let complete = multipart_dispatch(
-        A,
-        "token-put-stage-a",
-        g,
-        px::target_identity::Kind::Complete(px::CompleteTarget {
-            bucket: raw(BUCKET).to_vec(),
-            key: KEY.to_vec(),
-            upload_id: raw(UPLOAD).to_vec(),
-            generation: raw(GEN).to_vec(),
-            parts: vec![px::CompletedPart {
-                part_number: 1,
-                etag: b"\"e\"".to_vec(),
-            }],
-        }),
+    let a = admitted(fx.admit(&complete_with(A, "token-complete-publish-a", g), fx.at(1)));
+    assert_eq!(
+        a.target,
+        AdmittedTarget::Complete {
+            generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+            upload_id: UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+        }
     );
-    deny(
-        fx.admit(&complete, fx.at(1)),
-        AdmitCheck::Put,
-        RpcStatus::MethodUnsupported,
-        err::ERR_UNSUPPORTED,
-    );
-    assert_eq!(fx.reads(), reads);
+    assert!(a.stage_pass.is_none());
+    assert!(fx.reads() > reads, "W1 read the generation");
+    assert_eq!(fx.s.dedupe_len(), 1);
+}
+
+/// DENY (the XO's required case, SEAM-14 INV-AUZ-31): a token or claim of another operation never admits a Complete:
+/// the UploadPart token with its own claim (31) or with a Complete claim (33), the PutObject token (20) either way, the
+/// Abort token (34), and the Complete token under a part's claim; plus, by kind, an ObjectStage token bound to
+/// operation 33 (it carries PUBLISH, which verify admits) and the DELETE and GET tokens (step 5, ops). Each is
+/// CAPABILITY_INVALID with no dedupe entry and the grant unspent. PRESERVE: the ObjectPublish token is then admitted
+/// on the same session and grant.
+#[test]
+fn deny_pilot_complete_with_a_token_or_claim_of_another_operation_or_kind() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let part = px::target_identity::Kind::Part(px::PartTarget {
+        bucket: raw(BUCKET).to_vec(),
+        key: KEY.to_vec(),
+        upload_id: raw(UPLOAD).to_vec(),
+        part_number: 2,
+        declared_len: Some(3),
+        generation: raw(GEN).to_vec(),
+    });
+    let cases = [
+        (
+            "UploadPart token and claim as Complete",
+            "token-part-stage-a",
+            complete_target(),
+            31,
+        ),
+        (
+            "UploadPart token, Complete claim",
+            "token-part-stage-a",
+            complete_target(),
+            33,
+        ),
+        (
+            "PutObject token and claim as Complete",
+            "token-put-stage-a",
+            complete_target(),
+            20,
+        ),
+        (
+            "PutObject token, Complete claim",
+            "token-put-stage-a",
+            complete_target(),
+            33,
+        ),
+        (
+            "Abort token, Complete claim",
+            "token-abort-stage-a",
+            complete_target(),
+            33,
+        ),
+        (
+            "ObjectStage token bound to Complete",
+            "token-complete-stage-a",
+            complete_target(),
+            33,
+        ),
+        ("DELETE token", "token-delete-a", complete_target(), 33),
+        ("GET token", "token-get-a", complete_target(), 33),
+        (
+            "Complete token and claim as a part",
+            "token-complete-publish-a",
+            part,
+            33,
+        ),
+    ];
+    for (i, (what, token, kind, operation)) in cases.into_iter().enumerate() {
+        let at = fx.at(u64::try_from(i).unwrap() + 1);
+        match fx.admit(&multipart_dispatch_as(A, token, g, kind, operation), at) {
+            Err(r) => assert_eq!(r.status, RpcStatus::CapabilityInvalid, "{what}"),
+            Ok(_) => panic!("DENY {what}: admitted"),
+        }
+    }
+    assert_eq!(fx.s.dedupe_len(), 0);
+    admitted(fx.admit(&complete_with(A, "token-complete-publish-a", g), fx.at(20)));
+}
+
+/// DENY CT-IO-59 W1 for a Complete (SEAM-05 INV-IO-54): a committed version at `CompleteTarget.generation` refuses it
+/// with `IO_GENERATION_EXISTS` and no dedupe entry; a Read grant never pays for a Complete. PRESERVE: once the version
+/// is gone, the unspent Write grant admits it.
+#[test]
+fn deny_pilot_complete_generation_exists_or_read_grant() {
+    let mut fx = Fx::std();
+    authority(&fx).commit_version(A, GEN, VersionKind::Object);
+    let g = reserve_write(&mut fx, A, 1);
+    let env = complete_with(A, "token-complete-publish-a", g);
+    deny_generation_exists(fx.admit(&env, fx.at(1)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    authority(&fx).versions.lock().unwrap().clear();
+    admitted(fx.admit(&env, fx.at(2)));
+
+    let mut fx = Fx::std();
+    let read = fx.reserve(A, 1, fx.t0);
+    deny_credit(fx.admit(
+        &complete_with(A, "token-complete-publish-a", read),
+        fx.at(1),
+    ));
 }
 
 // =====================================================================================================================

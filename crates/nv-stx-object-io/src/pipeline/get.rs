@@ -27,6 +27,13 @@
 //!   record longer than the slot is refused for every GET kind (`RecordLargerThanSlot`, nv-stx's option (b)); a
 //!   covering window the read window cannot hold (an odd `check_block_size`, or a directory/header length
 //!   disagreement, logged at warn) fails closed as `BlockWindow`.
+//! - **Assembly (multipart) versions** (PILOT multipart S2; SEAM-04 §3.13, SEAM-05 INV-IO-24). The root page is a
+//!   one-page assembly whose part entries name each part's manifest and the SHA-256 of its root page. Each part that
+//!   the served range touches has its root page read in the same snapshot and checked by SEAM-04 `verify_part`
+//!   (digest, owner, root, not nested, length = the entry's range) before it is interpreted; the range is mapped
+//!   into the part's own offsets and planned through the part's leaves exactly as a single-part object's. Every part
+//!   read belongs to the one resolved version, pinned by its generation (INV-IO-28). A multi-page part manifest is
+//!   refused `StagedManifest`, as a multi-page root is.
 //! - **Payload digest** (SEAM-03 R19 `payload_sha256`). Checked only on a whole-object GET, with the last chunk withheld
 //!   until it matches; absent means no digest check, and the session never reports [`PayloadCheck::DigestVerified`].
 //!
@@ -48,7 +55,7 @@ use nv_stx_encoded_store::store::{
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::locator::decode_locator;
-use nv_stx_format::manifest::{AuthTagPolicy, Entries, LeafEntry, verify_root};
+use nv_stx_format::manifest::{AuthTagPolicy, Entries, LeafEntry, verify_part, verify_root};
 use nv_stx_format::record::RecordHeaderV1;
 use nv_stx_kernel::resources::buffers::{
     CheckRange, HostLease, HostPool, RecordCheck, RecordFacts, RecordRepr, VerifiedLease,
@@ -108,7 +115,8 @@ pub enum Unsupported {
     StagedManifest,
     /// A manifest page format other than v1.
     PageFormat,
-    /// An assembly (multipart) manifest.
+    /// Retired by PILOT multipart S2 (one-page assembly manifests are read): never produced any more, and kept so that
+    /// the name is never reused for another meaning.
     AssemblyManifest,
     /// A record representation other than all-`none` (INV-IO-11; the verifier seals only that one).
     Representation,
@@ -896,21 +904,58 @@ impl<M: SnapshotSource> GetEngine<M> {
         {
             return Err(bad(Integrity::ManifestMismatch));
         }
-        if page.assembly {
-            return Err(GetError::Unsupported(Unsupported::AssemblyManifest));
-        }
-        let Entries::Leaf(leaves) = &page.entries else {
-            return Err(GetError::Unsupported(Unsupported::StagedManifest));
-        };
-        let mut reads = Vec::with_capacity(leaves.len());
-        for leaf in leaves {
-            let at_leaf = |e| reported(e, &generation, Some(&leaf.record_id));
-            let Some((a, b)) = overlap(leaf, &range).map_err(at_leaf)? else {
-                continue;
-            };
-            self.plan_record(&mut snap, leaf, a, b, &mut reads)
-                .await
-                .map_err(at_leaf)?;
+        let mut reads = Vec::new();
+        match (&page.entries, page.assembly) {
+            (Entries::Leaf(leaves), false) => {
+                self.plan_leaves(&mut snap, leaves, &range, &generation, &mut reads)
+                    .await?;
+            }
+            (Entries::Part(parts), true) => {
+                for (index, part) in parts.iter().enumerate() {
+                    // the part's object range [lo, hi) and the served range's piece of it, checked u64 (INV-IO-40)
+                    let (lo, hi) = (part.logical_start, part.logical_end);
+                    let a = lo.max(range.start());
+                    let b = hi.min(range.end_exclusive());
+                    if a >= b {
+                        continue;
+                    }
+                    let part_manifest = ManifestId::from_bytes(part.part_manifest_id)
+                        .map_err(|_| bad(Integrity::ManifestMismatch))?;
+                    let bytes = snap
+                        .get::<ManifestPageBody>(&ManifestPageKey {
+                            manifest: part_manifest,
+                            page: 0,
+                        })
+                        .await
+                        .map_err(md)?
+                        .ok_or_else(|| bad(Integrity::ManifestMissing))?
+                        .record;
+                    // SEAM-05 INV-IO-24: the part's manifest is reached only through the assembly's entry, and its root
+                    // page is checked against the entry's digest, owner and range before it is interpreted
+                    let part_page = verify_part(
+                        &page,
+                        index,
+                        bytes.as_bytes(),
+                        AuthTagPolicy::Absent,
+                        &sha256,
+                    )
+                    .map_err(|e| reported(manifest_error(&e), &generation, None))?;
+                    let Entries::Leaf(leaves) = &part_page.entries else {
+                        return Err(GetError::Unsupported(Unsupported::StagedManifest));
+                    };
+                    // SEAM-05 INV-IO-28: the piece is mapped into the part's own offsets; every part read is of this one
+                    // pinned version, never another generation's
+                    let rel = |x: u64| x.checked_sub(lo).ok_or(GetError::Internal);
+                    let in_part = ByteRange::new(rel(a)?, rel(b)?).ok_or(GetError::Internal)?;
+                    self.plan_leaves(&mut snap, leaves, &in_part, &generation, &mut reads)
+                        .await?;
+                }
+            }
+            (Entries::Interior(_), _) => {
+                return Err(GetError::Unsupported(Unsupported::StagedManifest));
+            }
+            // SEAM-04 INV-PF-33: an assembly flag that disagrees with the entry kind is a damaged page
+            _ => return Err(bad(Integrity::ManifestMismatch)),
         }
         drop(snap);
         Ok(Plan {
@@ -923,6 +968,28 @@ impl<M: SnapshotSource> GetEngine<M> {
             digest: if whole { view.payload_sha256 } else { None },
             reads,
         })
+    }
+
+    /// The record reads of one leaf page's entries that `range` (in the page's own offsets: the object's, or a part's)
+    /// touches, appended to `reads` in order.
+    async fn plan_leaves<Sn: ReadSnapshot>(
+        &self,
+        snap: &mut Sn,
+        leaves: &[LeafEntry],
+        range: &ByteRange,
+        generation: &InternalGenerationId,
+        reads: &mut Vec<PlannedRead>,
+    ) -> Result<(), GetError> {
+        for leaf in leaves {
+            let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
+            let Some((a, b)) = overlap(leaf, range).map_err(at_leaf)? else {
+                continue;
+            };
+            self.plan_record(snap, leaf, a, b, reads)
+                .await
+                .map_err(at_leaf)?;
+        }
+        Ok(())
     }
 
     /// One leaf's record reads, appended to `reads`: its directory entry (from the GET's snapshot), the checks against

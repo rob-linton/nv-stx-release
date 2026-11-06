@@ -1,6 +1,6 @@
-//! PILOT multipart, slice S1 (the XO-approved multipart plan, 6 November 2026): the storage half of
-//! CreateMultipartUpload, AbortMultipartUpload and UploadPart's part commit (SEAM-05 §3.17; SEAM-03 §3.6.4).
-//! CompleteMultipartUpload is S2's.
+//! PILOT multipart, slices S1 and S2 (the XO-approved multipart plan, 6 November 2026): the storage half of
+//! CreateMultipartUpload, AbortMultipartUpload, UploadPart's part commit (S1) and CompleteMultipartUpload (S2)
+//! (SEAM-05 §3.17; SEAM-03 §3.6.4).
 //!
 //! Each operation is one guarded CP-019 transaction, in the DELETE's style ([`super::delete`]): the records are read for
 //! update, so a concurrent writer conflicts the commit and the loop re-evaluates every check, at most
@@ -27,28 +27,64 @@
 //!   `staged_manifest_id` is that page's `manifest_id`, so Complete (S2) finds the part's records through ManifestPage
 //!   (`staged_manifest_id`, page 0). A re-uploaded part number commits `part_generation` g+1 (SEAM-05 §3.17 Part
 //!   replacement); the g records become unreferenced staging.
+//! - [`complete_upload`] (S2) publishes the assembled object in one transaction, C1-C8 of SEAM-05 §3.17 as the
+//!   pilot runs them:
+//!   - C1: the bucket is unversioned (else `ERR_UNSUPPORTED`) and this key's upload is `Initiated`, read for update
+//!     (else the concealed miss);
+//!   - C2: the upload's pinned encryption profile and pipeline generation still equal the context's (the current
+//!     authority re-checked by the lb kernel's token at this request; the policy generation is the context's own).
+//!     A moved pipeline generation is `ERR_UNSUPPORTED`: the parts were encoded under the old pipeline and the pilot
+//!     does not re-encode (SEAM-05 §6's own code, `IO_PIPELINE_REVOKED`, is held, not registered). A different
+//!     encryption profile cannot happen to one bucket (SEAM-02 INV-DM-13: the profile is never updated), so it is
+//!     `IO_INTEGRITY_FAILURE`, logged;
+//!   - C3: each listed part's MultipartPart is read for update; an absent part or an ETag that differs from the stored
+//!     one (both compared with one surrounding pair of `"` removed) is `S3_PART_INVALID`;
+//!   - C4: a non-final part below 5 MiB is `S3_PART_TOO_SMALL`; the checked-u64 total above 50,000 GiB is
+//!     `S3_ENTITY_TOO_LARGE` (MVP §8 L578);
+//!   - C5: one SEAM-04 §3.13 ASSEMBLY root page whose part-manifest entries name each part's own manifest
+//!     (`staged_manifest_id`), its object range and the SHA-256 of its page 0, which is read and checked here; no
+//!     payload or extent is copied (INV-IO-24); the part number, part generation and size stay in MultipartPart;
+//!   - C6 (`object.validate`) has nothing to run in the zero-plugin core;
+//!   - C7: head, version, order and release rows exactly as a PUT publication writes them ([`version_rows`]), with
+//!     the assembled length, the multipart ETag, the token-bound generation (E2 expected absent) and no whole-object
+//!     `payload_sha256` (R19: absent, so a GET checks each record's CRC only);
+//!   - C8: the upload is marked `Completed` in the same transaction.
+//!
+//!   Pilot bounds, refused before any transaction: more than 509 parts (one assembly page, SEAM-04 OD-PF-07;
+//!   `ERR_UNSUPPORTED`; multi-page assemblies are out of the pilot) and, in the transaction, a zero-length final part
+//!   (a part-manifest entry cannot be empty; `ERR_UNSUPPORTED`).
 //!
 //! Every miss of the upload (absent, another key, not `Initiated`) is the one concealed answer
 //! `ERR_CONCEALED_NOT_FOUND` (the same code as another bucket's; CP-021 renders it `NoSuchUpload`, agreed with
 //! nv-stx8), so a request naming another key's upload learns nothing about it.
 
-use nv_stx_errors::{NvStxError, err, io, md};
+use md5::{Digest as _, Md5};
+use nv_stx_errors::{NvStxError, err, io, md, s3};
+use nv_stx_format::manifest::{
+    AuthTagPolicy, Entries, MAX_PAGE_ENTRIES, ManifestPageV1, PartEntry, decode_manifest_page,
+    encode_manifest_page,
+};
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
-    MultipartPartKey, MultipartUploadKey, ScopePurpose, TxnOptions, Versioned,
+    MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey, ScopePurpose,
+    TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::multipart::{
     MultipartPart, MultipartUpload, UploadState, is_part_number,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
-use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+use nv_stx_metadata::records::publication::{
+    ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, PublicationMarker,
+};
+use nv_stx_metadata::records::record_directory::ManifestPageBody;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, UploadId};
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, ManifestId, UploadId};
 use nv_stx_types::name::ObjectKey;
 
 use super::publication::{
-    PUBLISH_CONFLICT_RETRIES, PublishRequest, StagedManifest, commit_ambiguous, precheck,
-    staged_manifest,
+    PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, PublishRequest, StagedManifest, VersionFacts,
+    commit_ambiguous, head_sequence, precheck, sha256, staged_manifest, version_absent,
+    version_rows,
 };
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.multipart";
@@ -390,6 +426,395 @@ pub async fn commit_part<Md: MetadataAuthority>(
     Ok(PartOutcome {
         part_generation,
         commit_ts,
+    })
+}
+
+/// The smallest non-final part (MVP §8 L578; SEAM-05 §3.17 limits).
+pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
+/// The largest assembled object: 50,000 GiB (MVP §8 L578; SEAM-05 §3.17 limits).
+pub const MAX_OBJECT_SIZE: u64 = 53_687_091_200_000;
+
+/// One entry of the client's ordered part list, as the lb relays it (SEAM-08 `CompletedPart`).
+#[derive(Clone, Copy, Debug)]
+pub struct ListedPart<'a> {
+    /// The part number, 1..=10,000.
+    pub part_number: u32,
+    /// The ETag as the client sent it (1..=64 bytes, quoted or not).
+    pub etag: &'a [u8],
+}
+
+/// One CompleteMultipartUpload.
+#[derive(Clone, Copy, Debug)]
+pub struct CompleteRequest<'a> {
+    /// The kernel-minted context (its scope, bucket, principal, policy and pinned pipeline).
+    pub ctx: &'a RequestContext,
+    /// The bucket the request names; must be the context's.
+    pub bucket: BucketId,
+    /// The object key the request names.
+    pub key: &'a ObjectKey,
+    /// The upload completed.
+    pub upload_id: UploadId,
+    /// `CompleteTarget.generation`: the lb-minted, token-bound generation the assembled object is published under.
+    pub generation: InternalGenerationId,
+    /// The publication's commit identity, storage-minted and fresh.
+    pub commit_id: CommitId,
+    /// The assembly manifest's identity, storage-minted and fresh.
+    pub manifest_id: ManifestId,
+    /// The client's ordered part list: 1..=509 entries in the pilot, strictly ascending.
+    pub parts: &'a [ListedPart<'a>],
+    /// `committed_at_ns` (informational, never a decision; SEAM-06 INV-LK-31); positive.
+    pub committed_at_ns: i64,
+    /// The placement generation the Dispatch pins; never 0.
+    pub placement_generation: u64,
+}
+
+/// A committed CompleteMultipartUpload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompleteOutcome {
+    /// The published generation (the request's).
+    pub generation: InternalGenerationId,
+    /// Its commit-order sequence.
+    pub version_seq: u64,
+    /// The commit identity.
+    pub commit_id: CommitId,
+    /// The metadata commit timestamp.
+    pub commit_ts: u64,
+    /// The assembled object's length.
+    pub logical_length: u64,
+    /// The multipart ETag, `"<hex>-<N>"` with its quotes.
+    pub etag: Vec<u8>,
+}
+
+/// An ETag with one surrounding pair of `"` removed (S3 clients send the ETag quoted or not).
+fn unquoted(e: &[u8]) -> &[u8] {
+    match e {
+        [b'"', inner @ .., b'"'] => inner,
+        _ => e,
+    }
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// The 16-byte MD5 a single-part ETag (`"` + 32 hex + `"`) names; `None` for any other form.
+fn etag_md5(stored: &[u8]) -> Option<[u8; 16]> {
+    let hex = unquoted(stored);
+    if hex.len() != 32 {
+        return None;
+    }
+    let (pairs, _) = hex.as_chunks::<2>();
+    let mut out = [0u8; 16];
+    for (o, [hi, lo]) in out.iter_mut().zip(pairs) {
+        *o = (hex_nibble(*hi)? << 4) | hex_nibble(*lo)?;
+    }
+    Some(out)
+}
+
+/// The S3 multipart ETag (SEAM-07 §3.11 validators table): `"` + lower-case hex MD5 of the parts' concatenated 16-byte
+/// binary MD5s, in part order, + `-` + the part count + `"`. `None` when a stored part ETag is not an MD5.
+pub(crate) fn multipart_etag(part_etags: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut h = Md5::new();
+    for e in part_etags {
+        h.update(etag_md5(e)?);
+    }
+    let digest = h.finalize();
+    let mut out = Vec::with_capacity(48);
+    out.push(b'"');
+    for b in digest.iter() {
+        out.extend_from_slice(format!("{b:02x}").as_bytes());
+    }
+    out.extend_from_slice(format!("-{}\"", part_etags.len()).as_bytes());
+    Some(out)
+}
+
+/// A stored record that cannot be what Complete reads (a fault of the store, never of the client): logged, then
+/// `IO_INTEGRITY_FAILURE`.
+fn integrity(ctx: &RequestContext, what: &'static str) -> NvStxError {
+    tracing::error!(
+        request_id = %ctx.request_id(),
+        origin = ORIGIN,
+        what,
+        "io.multipart: CompleteMultipartUpload read an inconsistent record; refused"
+    );
+    refuse(io::IO_INTEGRITY_FAILURE)
+}
+
+/// The checks that need no metadata read, run before the first `begin`.
+fn complete_precheck(req: &CompleteRequest<'_>) -> Result<(), NvStxError> {
+    same_bucket(req.ctx, req.bucket)?;
+    if req.parts.is_empty() || req.committed_at_ns <= 0 || req.placement_generation == 0 {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // the lb's validate_target refused a disordered list already; here it is the client's InvalidPartOrder
+    let mut last = 0u32;
+    for p in req.parts {
+        if !is_part_number(p.part_number) || p.part_number <= last {
+            return Err(refuse(s3::S3_PART_ORDER_INVALID));
+        }
+        last = p.part_number;
+    }
+    // SEAM-04 INV-PF-33: the pilot assembles into one root page, which holds at most 509 part entries
+    if req.parts.len() > MAX_PAGE_ENTRIES {
+        return Err(refuse(err::ERR_UNSUPPORTED));
+    }
+    Ok(())
+}
+
+/// One attempt's assembly: the parts read (C3), checked (C4) and their page-0 digests (C5).
+struct Assembly {
+    entries: Vec<PartEntry>,
+    total: u64,
+    etag: Vec<u8>,
+}
+
+/// C3-C5 inside the attempt's transaction.
+async fn assemble<T: GuardedTxn>(
+    txn: &mut T,
+    req: &CompleteRequest<'_>,
+) -> Result<Assembly, NvStxError> {
+    let ctx = req.ctx;
+    // C3: every listed part, read for update, so a concurrent re-upload of a listed part conflicts this commit
+    let mut parts = Vec::with_capacity(req.parts.len());
+    for listed in req.parts {
+        let number = u16::try_from(listed.part_number).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let key = MultipartPartKey {
+            bucket: req.bucket,
+            upload: req.upload_id,
+            part: number,
+        };
+        let Some(p) = txn.get_for_update::<MultipartPart>(&key).await? else {
+            return Err(refuse(s3::S3_PART_INVALID));
+        };
+        // SEAM-03 INV-MD-38: a stored part body names the part number of the key it is stored under
+        if p.record.part_number != listed.part_number {
+            return Err(integrity(ctx, "part number differs from its key"));
+        }
+        // the client's ETag must name this part's committed generation exactly (quotes aside)
+        if unquoted(&p.record.etag) != unquoted(listed.etag) {
+            return Err(refuse(s3::S3_PART_INVALID));
+        }
+        parts.push(p.record);
+    }
+    // C4: every part but the last is at least 5 MiB; the total is checked u64 and bounded (MVP §8 L578, L582)
+    let last = parts.len().saturating_sub(1);
+    let mut total = 0u64;
+    for (i, p) in parts.iter().enumerate() {
+        if i < last && p.size < MIN_PART_SIZE {
+            return Err(refuse(s3::S3_PART_TOO_SMALL));
+        }
+        // SEAM-05 INV-IO-40: checked u64, never wrapped
+        total = total
+            .checked_add(p.size)
+            .ok_or_else(|| refuse(s3::S3_ENTITY_TOO_LARGE))?;
+    }
+    if total > MAX_OBJECT_SIZE {
+        return Err(refuse(s3::S3_ENTITY_TOO_LARGE));
+    }
+    // C5: one part-manifest entry per part, naming its manifest and the digest of its page 0
+    let own = ctx.scope();
+    let mut entries = Vec::with_capacity(parts.len());
+    let mut offset = 0u64;
+    for p in &parts {
+        // pilot bound: a part-manifest entry covers a non-empty range (SEAM-04 §3.13), so a zero-length (final) part
+        // cannot be assembled
+        if p.size == 0 {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        let id: [u8; 16] = p
+            .staged_manifest_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| integrity(ctx, "staged_manifest_id"))?;
+        let manifest =
+            ManifestId::from_bytes(id).map_err(|_| integrity(ctx, "staged_manifest_id"))?;
+        let Some(page) = txn
+            .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
+            .await?
+        else {
+            return Err(integrity(ctx, "part manifest page missing"));
+        };
+        let bytes = page.record.as_bytes();
+        // SEAM-04 INV-PF-33: the part's page is decoded and checked before its digest is bound into the assembly
+        let decoded = decode_manifest_page(bytes, AuthTagPolicy::Absent)
+            .map_err(|_| integrity(ctx, "part manifest page does not decode"))?;
+        if !decoded.root
+            || decoded.assembly
+            || decoded.manifest_id != id
+            || decoded.tenant_id != *own.tenant.as_bytes()
+            || decoded.namespace_id != *own.namespace.as_bytes()
+            || decoded.object_logical_length != p.size
+        {
+            return Err(integrity(
+                ctx,
+                "part manifest page is not the part's own root",
+            ));
+        }
+        let end = offset
+            .checked_add(p.size)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let digest: [u8; 32] = sha256(bytes)
+            .try_into()
+            .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // SEAM-05 INV-IO-24: the assembly references the part's manifest by identity and root digest; no payload or
+        // extent is copied
+        entries.push(PartEntry {
+            part_manifest_id: id,
+            logical_start: offset,
+            logical_end: end,
+            part_root_sha256: digest,
+        });
+        offset = end;
+    }
+    let etags: Vec<&[u8]> = parts.iter().map(|p| p.etag.as_slice()).collect();
+    let etag =
+        multipart_etag(&etags).ok_or_else(|| integrity(ctx, "a part ETag is not an MD5 ETag"))?;
+    Ok(Assembly {
+        entries,
+        total,
+        etag,
+    })
+}
+
+/// CompleteMultipartUpload: publishes the assembled object and marks the upload `Completed`, in one transaction (module
+/// doc, C1-C8).
+///
+/// # Errors
+/// - Before any transaction: `ERR_CONCEALED_NOT_FOUND` (the context names another bucket), `S3_PART_ORDER_INVALID`
+///   (a part number outside 1..=10,000 or not strictly ascending), `ERR_UNSUPPORTED` (more than 509 parts) and
+///   `ERR_INTERNAL` (an empty list, `committed_at_ns` not positive, placement generation 0: wiring faults).
+/// - C1: `ERR_UNSUPPORTED` for a versioned or suspended bucket; `ERR_CONCEALED_NOT_FOUND` for no bucket record, or an
+///   upload that is absent, another key's or not `Initiated`.
+/// - C2: `ERR_UNSUPPORTED` (the pipeline generation moved), `IO_INTEGRITY_FAILURE` (another encryption profile).
+/// - C3: `S3_PART_INVALID` (a listed part is absent or its ETag differs); `IO_INTEGRITY_FAILURE` (a stored part names
+///   another number, or its manifest page is missing or not its own root, or its ETag is not an MD5 ETag).
+/// - C4: `S3_PART_TOO_SMALL`, `S3_ENTITY_TOO_LARGE`; a zero-length part is `ERR_UNSUPPORTED` (pilot bound).
+/// - C7: `IO_GENERATION_EXISTS` (another commit's version at the generation; logged as a security event).
+/// - `IO_PUBLISH_CONFLICT`, `IO_COMMIT_AMBIGUOUS` (with this `CommitId`) and any other store error, as in the module
+///   doc. On every error nothing was committed and the upload stays `Initiated` (SEAM-05 §3.17: "upload stays open").
+pub async fn complete_upload<Md: MetadataAuthority>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+) -> Result<CompleteOutcome, NvStxError> {
+    complete_precheck(req)?;
+    let ctx = req.ctx;
+    let bucket = ctx
+        .bucket()
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+    let upload_key = MultipartUploadKey {
+        bucket: req.bucket,
+        upload: req.upload_id,
+    };
+    let head_key = ObjectHeadKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+    };
+    let version_key = ObjectVersionKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    };
+    let scope = ctx.scope();
+    let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
+    let mut out: Option<(u64, u64, Vec<u8>)> = None;
+    let commit_ts = run(md, ctx, &marker, req.commit_id, async |txn| {
+        // C1: as Create, only an unversioned bucket; read for update so a concurrent versioning change conflicts
+        let b = txn
+            .get_for_update::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+            .await?
+            .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+        if b.record.versioning != Versioning::Unversioned as i32 {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort, part or Complete conflicts
+        let upload = initiated_upload(txn, &upload_key, req.key).await?;
+        // SEAM-05 INV-IO-24: C2, the current security requirements are rechecked, not only the initiation pin
+        // SEAM-05 INV-IO-13: the parts were encoded under the pinned profile, explicit none included
+        if upload.record.encryption_profile.as_slice() != bucket.encryption.id.as_bytes() {
+            return Err(integrity(ctx, "upload pins another encryption profile"));
+        }
+        if upload.record.pipeline_generation != bucket.pipeline_generation.get() {
+            return Err(refuse(err::ERR_UNSUPPORTED));
+        }
+        let a = assemble(txn, req).await?;
+        let page_bytes = encode_manifest_page(
+            &ManifestPageV1 {
+                page_level: 0,
+                root: true,
+                assembly: true,
+                manifest_id: *req.manifest_id.as_bytes(),
+                page_number: 0,
+                logical_start: 0,
+                logical_end: a.total,
+                object_logical_length: a.total,
+                tenant_id: *scope.tenant.as_bytes(),
+                namespace_id: *scope.namespace.as_bytes(),
+                entries: Entries::Part(a.entries),
+                auth_tag: None,
+            },
+            AuthTagPolicy::Absent,
+        )
+        .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let root = ManifestRootRef {
+            manifest_id: req.manifest_id.as_bytes().to_vec(),
+            page_count: 1,
+            root_digest: sha256(&page_bytes),
+            page_format_version: PAGE_FORMAT_VERSION,
+        };
+        let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // C7: the head, then the version key, read for update, as a PUT publication locks them
+        let current = txn.get_for_update::<ObjectHead>(&head_key).await?;
+        let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
+        // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
+        version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        let facts = VersionFacts {
+            ctx,
+            bucket,
+            key: req.key,
+            generation: req.generation,
+            commit_id: req.commit_id,
+            manifest_id: req.manifest_id,
+            len: a.total,
+            etag: &a.etag,
+            committed_at_ns: req.committed_at_ns,
+            placement_generation: req.placement_generation,
+            // R19: no whole-object digest of the assembled bytes exists (each record keeps its own CRC)
+            payload_sha256: Vec::new(),
+        };
+        // the assembly writes no RecordDirectory entry: its records are the parts', written with them
+        let set = version_rows(
+            &facts,
+            root,
+            page,
+            Vec::new(),
+            head_sequence(current.as_ref())?,
+        )?;
+        txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
+        txn.put_if_revision(&set.version_key, &set.version, None)?;
+        txn.put_if_revision(&set.order_key, &set.order, None)?;
+        txn.put_if_revision(&set.release_key, &set.release, None)?;
+        txn.put_if_revision(&set.page_key, &set.page, None)?;
+        // C8: the upload is Completed with the publication, in the same transaction
+        let mut completed = upload.record.clone();
+        completed.state = UploadState::Completed as i32;
+        txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
+        out = Some((set.version.version_seq, a.total, a.etag));
+        Ok(())
+    })
+    .await?;
+    let (version_seq, logical_length, etag) = out.ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    Ok(CompleteOutcome {
+        generation: req.generation,
+        version_seq,
+        commit_id: req.commit_id,
+        commit_ts,
+        logical_length,
+        etag,
     })
 }
 

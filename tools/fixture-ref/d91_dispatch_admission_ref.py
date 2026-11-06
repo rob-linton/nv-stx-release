@@ -55,14 +55,14 @@ ROLE_STORAGE = 3                      # SEAM-02 §3.7 ServiceRole::Storage
 KEY_ID = 77
 KEY = bytes([0x5A]) * 32              # published test vector only
 OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2, "DELETE": 1 << 5}
-KIND = {"ObjectRead": 1, "ObjectStage": 2, "ObjectDelete": 5}
+KIND = {"ObjectRead": 1, "ObjectStage": 2, "ObjectPublish": 3, "ObjectDelete": 5}
 
 TENANT, NS_A, NS_B, BUCKET = ident(0x01), ident(0x02), ident(0x03), ident(0x14)
 OBJECT_KEY = b"k"
 GEN, GEN2 = ident(0x30), ident(0x31)
 OP_GET, OP_OTHER, OP_PUT, OP_DELETE = 21, 22, 20, 23
-# SEAM-07 §3.9 CreateMultipartUpload, UploadPart, AbortMultipartUpload (pilot multipart)
-OP_CREATE_MPU, OP_UPLOAD_PART, OP_ABORT_MPU = 30, 31, 34
+# SEAM-07 §3.9 CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload (pilot multipart)
+OP_CREATE_MPU, OP_UPLOAD_PART, OP_COMPLETE_MPU, OP_ABORT_MPU = 30, 31, 33, 34
 WORKER_NODE, WORKER_OTHER_NODE = ident(0x05), ident(0x06)
 POLICY, POLICY_OTHER = 4, 5
 CAP_ID, CAP_ID2 = ident(0x63), ident(0x64)
@@ -147,6 +147,12 @@ def render():
                                         op=OP_CREATE_MPU).hex(),
         "token-abort-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
                                        op=OP_ABORT_MPU).hex(),
+        # PILOT multipart S2: namespace A's Complete token, kind ObjectPublish with ops exactly PUBLISH (SEAM-14 §3.15
+        # CapOps table), for CompleteTarget.generation GEN; and the same operation on an ObjectStage token (STAGE|PUBLISH,
+        # which verify admits for PUBLISH), which storage must refuse by its kind
+        "token-complete-publish-a=" + token(kind="ObjectPublish", ops=OPS["PUBLISH"], op=OP_COMPLETE_MPU).hex(),
+        "token-complete-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
+                                          op=OP_COMPLETE_MPU).hex(),
     ]
     return "\n".join(lines) + "\n"
 

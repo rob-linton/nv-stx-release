@@ -26,7 +26,10 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck};
-use nv_stx_object_io::pipeline::multipart::{UploadRequest, abort_upload, create_upload};
+use nv_stx_object_io::pipeline::multipart::{
+    CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
+    create_upload,
+};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -35,8 +38,8 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{AdmissionRef, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    AllocationId, BucketId, CommitKind, InstanceId, InternalGenerationId, NamespaceId, NodeId,
-    UploadId,
+    AllocationId, BucketId, CommitKind, InstanceId, InternalGenerationId, ManifestKind,
+    NamespaceId, NodeId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -617,6 +620,102 @@ impl SessionExec {
         };
         upload_answer(op, upload_id, done)
     }
+
+    /// PILOT multipart S2: the unary CompleteMultipartUpload, one object-io transaction (`complete_upload`) under a
+    /// fresh storage-minted `CommitId` and assembly `ManifestId`. Admission verified the `ObjectPublish` token for
+    /// operation 33 and ran W1 just before, so (as the unary DELETE) there is no PUBLISH re-run.
+    fn complete(
+        &mut self,
+        a: &Admitted,
+        t: &px::CompleteTarget,
+        generation: InternalGenerationId,
+        upload_id: UploadId,
+    ) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let mut entropy = OsEntropy::new();
+        let (Ok(commit_id), Ok(manifest_id)) = (
+            ids::mint::<Storage, CommitKind>(&mut entropy),
+            ids::mint::<Storage, ManifestKind>(&mut entropy),
+        ) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let parts: Vec<ListedPart<'_>> = t
+            .parts
+            .iter()
+            .map(|p| ListedPart {
+                part_number: p.part_number,
+                etag: &p.etag,
+            })
+            .collect();
+        let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
+        let req = CompleteRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            upload_id,
+            generation,
+            commit_id,
+            manifest_id,
+            parts: &parts,
+            committed_at_ns,
+            placement_generation: a.placement,
+        };
+        let done = self
+            .host
+            .rt
+            .block_on(complete_upload(self.host.meta.authority(), &req));
+        complete_answer(done)
+    }
+}
+
+/// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an
+/// unversioned bucket names no version), etag, commit_id } }` with no audit required, or the refusal mapped as the
+/// DELETE maps its own: `ERR_UNSUPPORTED` is METHOD_UNSUPPORTED (8: a versioned bucket, a pipeline that moved, over 509
+/// parts, a zero-length part); everything else by `engine_status`: `ERR_CONCEALED_NOT_FOUND` (no such upload),
+/// `S3_PART_INVALID`, `S3_PART_ORDER_INVALID`, `S3_PART_TOO_SMALL`, `S3_ENTITY_TOO_LARGE` and `IO_PUBLISH_CONFLICT`
+/// are FAILED (23) carrying their code; `IO_INTEGRITY_FAILURE`, `IO_GENERATION_EXISTS` and `ERR_INTERNAL` are
+/// INTERNAL; `IO_COMMIT_AMBIGUOUS` (effect unknown) is OUTCOME_UNKNOWN; a store deadline or authority loss keeps its
+/// own status.
+fn complete_answer(done: Result<CompleteOutcome, NvStxError>) -> proto::ResponseEnvelope {
+    match done {
+        Ok(o) => {
+            tracing::info!(
+                logical_length = o.logical_length,
+                "exec: CompleteMultipartUpload committed (pilot)"
+            );
+            ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                outcome: Some(px::Outcome {
+                    kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                        internal_generation: o.generation.as_bytes().to_vec(),
+                        public_version_id: Vec::new(),
+                        etag: o.etag,
+                        commit_id: o.commit_id.as_bytes().to_vec(),
+                    })),
+                }),
+                audit: Some(px::AuditEvidence {
+                    required: false,
+                    persisted: Vec::new(),
+                }),
+            }))
+        }
+        Err(e) => {
+            let status = if e.code() == err::ERR_UNSUPPORTED {
+                RpcStatus::MethodUnsupported
+            } else {
+                engine_status(&e)
+            };
+            tracing::info!(status = status.name(), code = %e.code(), "exec: CompleteMultipartUpload refused");
+            failure(status, &e)
+        }
+    }
 }
 
 /// The answer to a multipart Create or Abort: `Completed { Meta { upload_id } }` with no audit required, or the
@@ -712,7 +811,6 @@ impl ExecConn for SessionExec {
             Some(px::target_identity::Kind::Delete(t)) => &t.bucket,
             Some(px::target_identity::Kind::Part(t)) => &t.bucket,
             Some(px::target_identity::Kind::Upload(t)) => &t.bucket,
-            // admit refuses a Complete (S2's) before any live read
             Some(px::target_identity::Kind::Complete(t)) => &t.bucket,
             None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
         };
@@ -762,6 +860,13 @@ impl ExecConn for SessionExec {
                     op,
                 },
             ) => self.upload(&admitted, t, generation, upload_id, op),
+            (
+                Some(px::target_identity::Kind::Complete(t)),
+                AdmittedTarget::Complete {
+                    generation,
+                    upload_id,
+                },
+            ) => self.complete(&admitted, t, generation, upload_id),
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
     }
@@ -870,5 +975,56 @@ mod tests {
             refused(err::ERR_UNSUPPORTED).status,
             RpcStatus::MethodUnsupported.to_wire()
         );
+    }
+
+    /// PILOT multipart S2: a committed Complete answers `Committed` with the multipart ETag and no public version,
+    /// which the lb's `validate_completed` accepts for a Complete target (and not for a Read); each refusal gets the
+    /// status `complete_answer` documents.
+    #[test]
+    fn a_complete_answer_passes_the_lbs_check_and_maps_refusals() {
+        use nv_stx_errors::{io, s3};
+        let o = CompleteOutcome {
+            generation: InternalGenerationId::from_bytes([0xA7; 16]).unwrap(),
+            version_seq: 1,
+            commit_id: nv_stx_types::id::CommitId::from_bytes([0xC5; 16]).unwrap(),
+            commit_ts: 42,
+            logical_length: 5 * 1024 * 1024 + 7,
+            etag: b"\"b871e39d1a3258ca21654616395f5079-2\"".to_vec(),
+        };
+        let r = complete_answer(Ok(o));
+        assert_eq!(r.status, RpcStatus::Ok.to_wire());
+        let Some(proto::response_envelope::Body::Completed(c)) = r.body.as_ref() else {
+            panic!("no Completed");
+        };
+        nv_stx_rpc::exec::validate_completed(c, TargetKind::Complete, &[]).unwrap();
+        assert!(nv_stx_rpc::exec::validate_completed(c, TargetKind::Read, &[]).is_err());
+        let Some(px::outcome::Kind::Committed(k)) =
+            c.outcome.as_ref().and_then(|o| o.kind.as_ref())
+        else {
+            panic!("not Committed");
+        };
+        assert_eq!(k.internal_generation, vec![0xA7; 16]);
+        assert_eq!(k.commit_id, vec![0xC5; 16]);
+        assert!(k.public_version_id.is_empty());
+        assert_eq!(k.etag, b"\"b871e39d1a3258ca21654616395f5079-2\"".to_vec());
+        let status = |c| {
+            let r = complete_answer(Err(NvStxError::builder(c).build()));
+            assert!(r.body.is_none());
+            r.status
+        };
+        for (c, s) in [
+            (err::ERR_UNSUPPORTED, RpcStatus::MethodUnsupported),
+            (err::ERR_CONCEALED_NOT_FOUND, RpcStatus::Failed),
+            (s3::S3_PART_INVALID, RpcStatus::Failed),
+            (s3::S3_PART_ORDER_INVALID, RpcStatus::Failed),
+            (s3::S3_PART_TOO_SMALL, RpcStatus::Failed),
+            (s3::S3_ENTITY_TOO_LARGE, RpcStatus::Failed),
+            (io::IO_PUBLISH_CONFLICT, RpcStatus::Failed),
+            (io::IO_INTEGRITY_FAILURE, RpcStatus::Internal),
+            (io::IO_GENERATION_EXISTS, RpcStatus::Internal),
+            (err::ERR_INTERNAL, RpcStatus::Internal),
+        ] {
+            assert_eq!(status(c), s.to_wire(), "{c:?}");
+        }
     }
 }

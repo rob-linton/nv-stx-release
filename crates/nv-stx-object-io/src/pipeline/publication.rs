@@ -56,6 +56,7 @@ use nv_stx_metadata::records::record_directory::{
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
 use nv_stx_types::id::{CommitId, InternalGenerationId, ManifestId};
+use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutRequest};
@@ -151,7 +152,7 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).build()
 }
 
-fn sha256(b: &[u8]) -> Vec<u8> {
+pub(crate) fn sha256(b: &[u8]) -> Vec<u8> {
     let mut c = Context::new(&SHA256);
     c.update(b);
     c.finish().as_ref().to_vec()
@@ -224,14 +225,14 @@ pub fn put_lost(at: LostAt, key: &PutKey) -> NvStxError {
 /// `IO_GENERATION_EXISTS`, with the SEAM-05 §6 security event logged first. Every path that refuses with this code
 /// goes through here. The event names the request, the generation and the error; never the object key, the bucket
 /// name or any body byte (SEAM-18 class S3 stays out of the log).
-fn generation_exists(req: &PublishRequest<'_>) -> NvStxError {
+fn generation_exists(ctx: &RequestContext, generation: InternalGenerationId) -> NvStxError {
     let e = NvStxError::builder(io::IO_GENERATION_EXISTS)
         .origin(ORIGIN)
         .build();
     // SEAM-05 INV-IO-54: a PUT whose generation names another commit's version is refused, logged as a security event
     tracing::error!(
-        request_id = %req.ctx.request_id(),
-        generation = %req.put.generation,
+        request_id = %ctx.request_id(),
+        generation = %generation,
         err.code = %e.code(),
         err.kind = e.kind().public_code(),
         err.retry = e.retry().name(),
@@ -365,9 +366,39 @@ pub fn build(
         page,
         directory,
     } = staged_manifest(req)?;
+    let facts = VersionFacts {
+        ctx: req.ctx,
+        bucket,
+        key: &req.put.key,
+        // SEAM-05 INV-IO-54: the generation the PUT token binds is adopted unchanged; object-io never mints or
+        // substitutes one
+        generation: req.put.generation,
+        commit_id: req.commit_id,
+        manifest_id: req.manifest_id,
+        len: req.put.len,
+        etag: &req.etag,
+        committed_at_ns: req.committed_at_ns,
+        placement_generation: req.placement_generation,
+        // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
+        // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a
+        // client's checksum, which PublishRequest cannot carry
+        payload_sha256: req.verdict.digest().to_vec(),
+    };
+    version_rows(
+        &facts,
+        manifest_root,
+        page,
+        directory,
+        head_sequence(current)?,
+    )
+}
 
-    // R8: the head revision the commit assigns is the stored revision + 1, or 1 when absent
-    let (version_seq, base_revision, head_revision) = match current {
+/// R8: the version sequence the publication takes, the head revision it read (`None`: absent) and the revision the
+/// commit assigns (the stored revision + 1, or 1 when absent).
+pub(crate) fn head_sequence(
+    current: Option<&Versioned<ObjectHead>>,
+) -> Result<(u64, Option<u64>, u64), NvStxError> {
+    Ok(match current {
         Some(v) => (
             v.record
                 .last_version_seq
@@ -379,15 +410,34 @@ pub fn build(
                 .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         ),
         None => (1, None, 1),
-    };
-    build_rows(
-        req,
-        bucket,
-        manifest_root,
-        page,
-        directory,
-        (version_seq, base_revision, head_revision),
-    )
+    })
+}
+
+/// What one unversioned version publication writes, whatever built its manifest: a PUT's leaf page ([`build`]) or a
+/// multipart assembly page (`super::multipart::complete_upload`).
+pub(crate) struct VersionFacts<'a> {
+    /// The kernel-minted context; the owner, the policy generation and the bucket come from it.
+    pub(crate) ctx: &'a RequestContext,
+    /// The context's bucket.
+    pub(crate) bucket: &'a BucketContext,
+    /// The object key.
+    pub(crate) key: &'a ObjectKey,
+    /// The token-bound generation the version is published under.
+    pub(crate) generation: InternalGenerationId,
+    /// The publication's commit identity.
+    pub(crate) commit_id: CommitId,
+    /// The version's manifest (its page 0 is `page`).
+    pub(crate) manifest_id: ManifestId,
+    /// The version's logical length.
+    pub(crate) len: u64,
+    /// The S3 ETag bytes (at most 64).
+    pub(crate) etag: &'a [u8],
+    /// `committed_at_ns` (informational).
+    pub(crate) committed_at_ns: i64,
+    /// The placement generation; never 0.
+    pub(crate) placement_generation: u64,
+    /// R19 field 21: 32 bytes, or empty for "no whole-object digest".
+    pub(crate) payload_sha256: Vec<u8>,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -471,20 +521,19 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
     })
 }
 
-/// The version, head, order, release and marker rows of [`build`] over its staged manifest.
-fn build_rows(
-    req: &PublishRequest<'_>,
-    bucket: &BucketContext,
+/// The version, head, order, release and marker rows of one publication over its manifest (`page`, `directory`) and
+/// [`head_sequence`]'s values (pure).
+pub(crate) fn version_rows(
+    f: &VersionFacts<'_>,
     manifest_root: ManifestRootRef,
     page: ManifestPageBody,
     directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
     (version_seq, base_revision, head_revision): (u64, Option<u64>, u64),
 ) -> Result<PublicationSet, NvStxError> {
-    let len = req.put.len;
-    // SEAM-05 INV-IO-54: the generation the PUT token binds is adopted unchanged; object-io never mints or substitutes
-    // one
-    let generation = req.put.generation.as_bytes().to_vec();
-    let commit_id = req.commit_id.as_bytes().to_vec();
+    let bucket = f.bucket;
+    let len = f.len;
+    let generation = f.generation.as_bytes().to_vec();
+    let commit_id = f.commit_id.as_bytes().to_vec();
 
     let version = ObjectVersion {
         generation: generation.clone(),
@@ -492,9 +541,9 @@ fn build_rows(
         public_version: PublicVersionKind::Null as i32,
         kind: EntryKind::Object as i32,
         commit_id: commit_id.clone(),
-        committed_at_ns: req.committed_at_ns,
+        committed_at_ns: f.committed_at_ns,
         logical_length: len,
-        etag: req.etag.clone(),
+        etag: f.etag.to_vec(),
         manifest_root: Some(manifest_root.clone()),
         representation: Some(Representation {
             encryption_profile: bucket.encryption.id.as_bytes().to_vec(),
@@ -503,16 +552,13 @@ fn build_rows(
             pipeline_digest: pipeline_digest(bucket, RECORD_FORMAT_VERSION).to_vec(),
             record_format_version: u32::from(RECORD_FORMAT_VERSION),
         }),
-        policy_generation: req.ctx.policy_generation().get(),
+        policy_generation: f.ctx.policy_generation().get(),
         pipeline_generation: bucket.pipeline_generation.get(),
-        placement_generation: req.placement_generation,
+        placement_generation: f.placement_generation,
         // SEAM-16 OD-EXT-35: no binding-set generation reaches the zero-plugin path yet; 0 until OD-EXT-35 decides
         binding_set_generation: 0,
-        owner_principal: req.ctx.principal().principal.as_bytes().to_vec(),
-        // SEAM-05 INV-IO-19: R19 field 21 is the engine's own SHA-256, from the only PermitVerdict constructor
-        // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a client's
-        // checksum, which PublishRequest cannot carry
-        payload_sha256: req.verdict.digest().to_vec(),
+        owner_principal: f.ctx.principal().principal.as_bytes().to_vec(),
+        payload_sha256: f.payload_sha256.clone(),
         // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
         provider_attachment: Vec::new(),
         ..Default::default()
@@ -525,14 +571,14 @@ fn build_rows(
         manifest_root: Some(manifest_root),
         summary: Some(HeadSummary {
             logical_length: len,
-            etag: req.etag.clone(),
-            last_modified_ns: req.committed_at_ns,
+            etag: f.etag.to_vec(),
+            last_modified_ns: f.committed_at_ns,
             storage_class: 1,
         }),
         head_revision,
         last_commit_id: commit_id.clone(),
     };
-    let key = &req.put.key;
+    let key = f.key;
     Ok(PublicationSet {
         head_key: ObjectHeadKey {
             bucket: bucket.bucket,
@@ -543,7 +589,7 @@ fn build_rows(
         version_key: ObjectVersionKey {
             bucket: bucket.bucket,
             key: key.clone(),
-            generation: req.put.generation,
+            generation: f.generation,
         },
         version,
         order_key: ObjectVersionOrderKey {
@@ -558,15 +604,15 @@ fn build_rows(
         release_key: VersionReleaseRowKey {
             bucket: bucket.bucket,
             key: key.clone(),
-            generation: req.put.generation,
+            generation: f.generation,
         },
         release: VersionReleaseRow {
             release_state: ReleaseStateCode::Released as i32,
-            changed_at_ns: req.committed_at_ns,
+            changed_at_ns: f.committed_at_ns,
             ..Default::default()
         },
         page_key: ManifestPageKey {
-            manifest: req.manifest_id,
+            manifest: f.manifest_id,
             page: 0,
         },
         page,
@@ -605,13 +651,23 @@ fn check_version_absent(
     req: &PublishRequest<'_>,
     existing: Option<&Versioned<ObjectVersion>>,
 ) -> Result<(), NvStxError> {
+    version_absent(req.ctx, req.put.generation, req.commit_id, existing)
+}
+
+/// [`check_version_absent`] for any publication of `generation` under `commit_id` (a PUT, or a multipart Complete).
+pub(crate) fn version_absent(
+    ctx: &RequestContext,
+    generation: InternalGenerationId,
+    commit_id: CommitId,
+    existing: Option<&Versioned<ObjectVersion>>,
+) -> Result<(), NvStxError> {
     match existing {
         None => Ok(()),
         // SEAM-05 INV-IO-21: an own committed version is reconciled by CommitId, never published twice
-        Some(v) if v.record.commit_id.as_slice() == req.commit_id.as_bytes() => {
-            Err(commit_ambiguous(req.commit_id))
+        Some(v) if v.record.commit_id.as_slice() == commit_id.as_bytes() => {
+            Err(commit_ambiguous(commit_id))
         }
-        Some(_) => Err(generation_exists(req)),
+        Some(_) => Err(generation_exists(ctx, generation)),
     }
 }
 

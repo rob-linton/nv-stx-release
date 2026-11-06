@@ -40,8 +40,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use nv_stx_auth::capability::{
-    self, CapOps, HolderContext, Refusal, RequestFacts, SeenTable, SessionCapKey, StagePass,
-    VerifiedCapability,
+    self, CapKind, CapOps, HolderContext, Refusal, RequestFacts, SeenTable, SessionCapKey,
+    StagePass, VerifiedCapability,
 };
 use nv_stx_auth::error::AuthError;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, RemainingBudget, auz, dm, err, io, md};
@@ -449,6 +449,15 @@ pub(crate) enum AdmittedTarget {
         /// Which of the two.
         op: UploadOp,
     },
+    /// PILOT multipart S2: a unary CompleteMultipartUpload. `generation` is `CompleteTarget.generation`, the lb-minted
+    /// one the `ObjectPublish` token binds: the assembled version is published under it (SEAM-05 INV-IO-54), and W1
+    /// found no committed version there. The part list is read from the Dispatch's target.
+    Complete {
+        /// The generation the Complete publishes.
+        generation: InternalGenerationId,
+        /// The upload completed.
+        upload_id: UploadId,
+    },
 }
 
 /// PILOT multipart: `UploadTarget.op`.
@@ -805,20 +814,15 @@ pub(crate) fn admit(
             (TargetKind::Upload, Some(px::target_identity::Kind::Upload(t))) => {
                 (&t.bucket, &t.key, &t.generation, None, None)
             }
-            // PILOT multipart: CompleteMultipartUpload is slice S2's; until then a request form this release does not
-            // serve (SEAM-08 §6.1 row 8), refused before any live read
-            (TargetKind::Complete, Some(px::target_identity::Kind::Complete(_))) => {
-                return Err(refused(
-                    AdmitCheck::Put,
-                    RpcStatus::MethodUnsupported,
-                    err::ERR_UNSUPPORTED,
-                    false,
-                ));
+            // PILOT multipart S2: a unary CompleteMultipartUpload; it moves no byte (its parts are already staged)
+            (TargetKind::Complete, Some(px::target_identity::Kind::Complete(t))) => {
+                (&t.bucket, &t.key, &t.generation, None, None)
             }
             _ => return Err(structure()),
         };
     let delete = kind == TargetKind::Delete;
     let upload = kind == TargetKind::Upload;
+    let complete = kind == TargetKind::Complete;
     // SEAM-08 INV-RPC-24: (a) the route names this worker at its current generation
     let chosen = d
         .route
@@ -850,11 +854,14 @@ pub(crate) fn admit(
         )
     })?;
     // b1: PILOT multipart. Put, Part, Create and Abort all carry STAGE ops, so the ops alone no longer tell their tokens
-    // apart: the claim's operation must be the one the target names (UploadPart 31; Create 30, Abort 34). d3 then ties
-    // the token's binding to the same operation, so a token minted for one never admits another
+    // apart: the claim's operation must be the one the target names (UploadPart 31; Create 30, Abort 34; Complete 33).
+    // d3 then ties the token's binding to the same operation, so a token minted for one never admits another
     // SEAM-14 INV-AUZ-31: the token binds the operation; storage refuses one presented for another
     let expected_operation = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
         Some(px::target_identity::Kind::Part(_)) => Some(authority::op::UPLOAD_PART),
+        Some(px::target_identity::Kind::Complete(_)) => {
+            Some(authority::op::COMPLETE_MULTIPART_UPLOAD)
+        }
         Some(px::target_identity::Kind::Upload(t)) if t.op == px::UPLOAD_OP_CREATE => {
             Some(authority::op::CREATE_MULTIPART_UPLOAD)
         }
@@ -885,9 +892,9 @@ pub(crate) fn admit(
     // the range the request touches. A GET: the target's, else the claim's authorized range; with neither, nothing to
     // bound. A PUT: [0, declared length), which the token's range must contain
     // A DELETE reads and writes no byte: [0, 0), within any range its token binds from 0
-    // A multipart Create or Abort reads and writes no byte either
+    // A multipart Create or Abort reads and writes no byte either, nor does a Complete (its parts' bytes are staged)
     let range = match (declared_len, target_range) {
-        _ if delete || upload => ByteRange::new(0, 0),
+        _ if delete || upload || complete => ByteRange::new(0, 0),
         (Some(len), _) => ByteRange::new(0, len),
         (None, Some(r)) => ByteRange::new(r.start, r.end_exclusive),
         (None, None) => claim.authorized_range,
@@ -896,8 +903,12 @@ pub(crate) fn admit(
     // a DELETE token's ops are exactly DELETE (SEAM-14 K2), paid from a Write grant
     // a part (declared length) and a multipart Create or Abort carry an ObjectStage token (the XO's ruling), paid from a
     // Write grant
+    // a Complete carries an ObjectPublish token, ops exactly PUBLISH (SEAM-14 §3.15 CapOps table), paid from a Write
+    // grant
     let (ops, class) = if delete {
         (CapOps::DELETE, CreditClass::Write)
+    } else if complete {
+        (CapOps::PUBLISH, CreditClass::Write)
     } else if upload || declared_len.is_some() {
         (CapOps::STAGE, CreditClass::Write)
     } else {
@@ -923,6 +934,12 @@ pub(crate) fn admit(
     let mut cap = capability::verify(&d.capability, &holder, &facts, &currency, &mut s.seen)
         .map_err(capability_refusal)?;
     if cap.header().capability_id.as_bytes().as_slice() != d.capability_id.as_slice() {
+        return Err(capability_invalid(AdmitCheck::Capability));
+    }
+    // PILOT multipart S2: verify checks the ops, not the kind, and an ObjectStage token may carry PUBLISH too, so a
+    // Complete names its kind: only an ObjectPublish token publishes an assembly
+    // SEAM-14 INV-AUZ-31: a token of another kind never admits a Complete
+    if complete && cap.header().kind != CapKind::ObjectPublish {
         return Err(capability_invalid(AdmitCheck::Capability));
     }
     // the bytes the PUBLISH re-run verifies again, copied only now that they verified (D9-3 plan §21.2)
@@ -1045,6 +1062,30 @@ pub(crate) fn admit(
                 generation,
                 upload_id,
                 op,
+            }
+        }
+        // PILOT multipart S2: a Complete publishes a version under `generation`, so W1 runs exactly as a PUT's; the
+        // Complete's own transaction (E2 expected absent) stays the authoritative refusal
+        (None, Some(px::target_identity::Kind::Complete(t))) => {
+            let upload_id = id16(&t.upload_id)
+                .and_then(|u| UploadId::from_bytes(u).ok())
+                .ok_or_else(structure)?;
+            // SEAM-05 INV-IO-54: the token-bound generation names no committed version
+            match source.version_at(&scope, bucket, &object.key, generation) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
+                Err(ReadFailed) => {
+                    return Err(refused(
+                        AdmitCheck::Generation,
+                        RpcStatus::AuthorityUnavailable,
+                        md::MD_AUTHORITY_UNAVAILABLE,
+                        false,
+                    ));
+                }
+            }
+            AdmittedTarget::Complete {
+                generation,
+                upload_id,
             }
         }
         (Some(declared_len), _) => {
