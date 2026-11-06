@@ -2870,14 +2870,15 @@ print(json.dumps(out))
     assert_eq!(r["pair"], 1.5);
     assert_eq!(r["before"], json!([true, null, 0]));
     assert!(r["util"][0].is_null(), "{r}");
-    assert!(
-        r["util"][1].as_str().unwrap().contains("nvme2n1"),
-        "{r}"
-    );
+    assert!(r["util"][1].as_str().unwrap().contains("nvme2n1"), "{r}");
     assert!(r["moved"][0].is_null(), "{r}");
     assert_eq!(r["moved"][1], 2.5, "a read is not held to the write's size");
     assert_eq!(r["after"], json!([true, null, 1.5]));
-    assert_eq!(r["layout"], json!([true, null, []]), "red, and the laid-out file is still removed");
+    assert_eq!(
+        r["layout"],
+        json!([true, null, []]),
+        "red, and the laid-out file is still removed"
+    );
     assert_eq!(r["mismatch"], true);
     assert_eq!(r["full20"], json!([true, null]));
     assert_eq!(r["full29"], json!([false, "not tested on T1: the cap"]));
