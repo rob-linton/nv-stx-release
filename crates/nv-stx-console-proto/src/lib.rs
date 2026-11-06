@@ -11,4 +11,4 @@
 )]
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-23-console-distribution.md`).
-pub const SEAM_VERSION: &str = "0.4";
+pub const SEAM_VERSION: &str = "0.6";

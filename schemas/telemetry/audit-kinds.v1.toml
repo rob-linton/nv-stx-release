@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-18"
-x-nv-stx-seam-version = "0.9"
+x-nv-stx-seam-version = "0.16"
 
 # The single audit event-kind registry (SEAM-18 §3.6; 0.10). `audit-kinds.v1.yaml` in any seam document means this
 # file. Owning seams contribute kinds as rows here; there are no per-seam kind files. A row's owner seam defines its

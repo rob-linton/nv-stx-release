@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-18
-// x-nv-stx-seam-version: 0.9
+// x-nv-stx-seam-version: 0.16
 //
 // nvstx.audit.v1, the audit event envelope (SEAM-18 §3.5; 0.10). The single definition of the envelope bytes; the
 // kind registry is schemas/telemetry/audit-kinds.v1.toml (§3.6).

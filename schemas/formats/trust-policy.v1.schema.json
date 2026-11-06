@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/formats/trust-policy.v1.schema.json",
   "title": "nv-stx package trust policy v1 (SEAM-19 §3.15, host journal record 0x8011)",
   "x-nv-stx-seam": "SEAM-19",
-  "x-nv-stx-seam-version": "0.28",
+  "x-nv-stx-seam-version": "0.46",
   "description": "JSON form of TrustPolicy (the journal stores it as deterministic CBOR, SEAM-19 §3.20). Changed only through the separately authorized and audited /v1/system/trust route; `generation` is monotonic. `policy_class` fixture exists only for golden fixtures and tests: a card never accepts it, and a production or pre-release policy listing any key whose key_id starts with `fixture-` is invalid (F83, INV-DEP-52). A key is matched by key_id; `fingerprint` = \"sha256:\" + hex(SHA-256(public_key bytes)) and must agree with `public_key`.",
   "type": "object",
   "additionalProperties": false,

@@ -1,6 +1,6 @@
 {
   "x-nv-stx-seam": "SEAM-02",
-  "x-nv-stx-seam-version": "0.28",
+  "x-nv-stx-seam-version": "0.36",
   "description": "Representation-code registry (SEAM-02 §3.11). Append-only. A ReprTag is {code: u16, version: u16}; the high byte of code is the family; 0x0000 is invalid in every family. `selectable` names the SEAM-02 §3.10/§3.13 selection that may carry the code (codec, chunking, payload_suite) or is null (INV-DM-43). `versions` lists the admitted versions where §3.11 enumerates them; null means the code's own version rule applies. nv-stx-types tests check this file against the §3.11 table and against the crate's admitted sets (CT-DM-31).",
   "codes": [
     { "from": "0x0000", "to": "0x0000", "family": "all", "name": "INVALID", "versions": null, "selectable": null, "status": "permanent" },

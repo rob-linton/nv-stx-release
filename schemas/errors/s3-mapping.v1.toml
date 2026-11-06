@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-20"
-x-nv-stx-seam-version = "0.23"
+x-nv-stx-seam-version = "0.28"
 
 # SEAM-20 §3.20: the machine form of the "Mapping to S3" table [PROPOSED throughout; the S3 codes and statuses are
 # SEAM-07 §3.23's catalogue].

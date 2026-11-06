@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://nv-stx.invalid/schemas/config/node-bootstrap.v1.schema.json",
   "x-nv-stx-seam": "SEAM-19",
-  "x-nv-stx-seam-version": "0.28",
+  "x-nv-stx-seam-version": "0.46",
   "title": "nv-stx node bootstrap file /etc/nv-stx/node.toml (SEAM-19 §3.10, layer L3), after TOML decoding",
   "description": "Every table is closed: an unknown key is rejected (DEP_CONFIG_UNKNOWN_KEY, INV-DEP-41). Mode and development epoch are never keys (INV-DEP-14), and there is no [enrollment] table: the console URL and trust live only in the ConsoleBinding record 0x8021. Absent optional keys take the L0 defaults of the §3.10 example (local_socket true, preset empty-core@1, 16 MiB state, 2 GiB staging, dedicated_card false, servo_owner platform). Rules a schema cannot express are enforced by nv_stx_config::bootstrap::NodeBootstrap::parse: binds are address:port literals, never unspecified, port not 0, unique; servo_owner never names an nv-stx component (INV-DEP-34). A failed parse is exit 78 at the agent (§3.12 step 2).",
   "type": "object",

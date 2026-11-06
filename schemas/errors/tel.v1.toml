@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-18"
-x-nv-stx-seam-version = "0.9"
+x-nv-stx-seam-version = "0.16"
 
 # SEAM-18 telemetry-audit codes, domain 0x12 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); SEAM-20 §3.5 reserves
 # 0x12 for TEL and names this file). PARTIAL DOMAIN. Meanings: the SEAM-18 §6 table; kind and retry: SEAM-20 §3.6's

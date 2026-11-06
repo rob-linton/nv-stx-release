@@ -1,5 +1,5 @@
 # x-nv-stx-seam: SEAM-01
-# x-nv-stx-seam-version: 0.57
+# x-nv-stx-seam-version: 0.78
 #
 # The derived seam regions (SEAM-01 §3.21; INV-WS-63). These are the lines `cargo xtask seam-stamp` writes from the
 # changelog fragments under PLANS/architecture/seams/changelog/SEAM-NN/<version>-<slug>.md. A PR adds a fragment and
