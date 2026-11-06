@@ -125,13 +125,13 @@ fn ct_id_06_41_signer_refuses_self_approval_and_signs_for_others() {
             .is_ok()
     );
 
-    // DENY CT-ID-06: the device decision for the member's own node
+    // DENY CT-ID-06 and CT-ID-41 (its device-decision half): the device decision for the member's own node
     let e = signer
         .sign_device(&device(HOST), &agent, &worker)
         .unwrap_err();
     assert_eq!(e, SignRefusal::SelfApproval);
     assert_eq!(e.code(), IdCode::SelfApprovalForbidden);
-    // DENY CT-ID-41: requested by the signer itself
+    // DENY CT-ID-06: requested by the signer itself
     assert_eq!(
         signer.sign_device(&allowed, &own, &worker),
         Err(SignRefusal::SelfApproval)

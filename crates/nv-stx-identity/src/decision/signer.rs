@@ -81,7 +81,7 @@ impl<T: IdentityTypes<NodeId = [u8; 16]>> AdmissionSigner<T> {
         if d.service.is_some() {
             return Err(SignRefusal::NotDevice);
         }
-        // SEAM-13 INV-ID-41: the decision's verifier member is the one whose key signs (OD-ID-30 (a) on the consumer)
+        // SEAM-13 OD-ID-30: (a) on the signer side: the decision's verifier member is the one whose key signs
         if d.common.verifier.0 != self.member_id {
             return Err(SignRefusal::NotThisMember);
         }
