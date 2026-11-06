@@ -577,7 +577,7 @@ fn read_from_unresolved(
     let Some(generation) = req.read_generation else {
         return Err(refused("K1", "a resolved kind from an unresolved context"));
     };
-    // SEAM-14 OD-AUZ-34 (XO ruling R2): a `Current` DELETE binds the resolved generation as a GET does; storage commits
+    // SEAM-14 OD-AUZ-34: (XO ruling R2) a `Current` DELETE binds the resolved generation as a GET does; storage commits
     // it only while the head's current generation is that one, on an unversioned bucket
     if !matches!(row.kind, CapKind::ObjectRead | CapKind::ObjectDelete) {
         return Err(refused(

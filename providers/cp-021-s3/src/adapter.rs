@@ -1104,7 +1104,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: Vec::new(),
                 }
             }
-            // SEAM-07 §3.19: a key DELETE answers 204 with only the request id, whether or not the key existed
+            // Per SEAM-07 §3.19, a key DELETE answers 204 with only the request id, whether or not the key existed
             SuccessOutcome::DeleteObject => S3Response {
                 status: 204,
                 headers,

@@ -181,7 +181,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         r: Relay<'_, '_>,
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
-        // SEAM-07 INV-S3-22 (#735 review MED-3): only a GET, a PUT or a key DELETE is relayed. Every other operation
+        // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed. Every other operation
         // is refused here, by name, never taken for another (a LIST would reach the PUT path)
         let (get, delete) = match r.p.op() {
             S3OperationId::GetObject => (true, false),
@@ -335,7 +335,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
                     return Ok(deleted());
                 }
-                // SEAM-14 OD-AUZ-34 (XO ruling R2): the token binds the generation just resolved; storage commits
+                // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits
                 // only while it is still current, on an unversioned bucket
                 let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
                 let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
