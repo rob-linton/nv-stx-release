@@ -1,0 +1,260 @@
+//! D9 pilot (MASTER_PLAN "INTEGRATE FIRST"): the PUT arm of the exec server loop. One admitted PUT on one Dispatch
+//! stream, served inline on the session's thread:
+//! 1. `Accepted`, carrying [`CREDITS`] window grants (`window_seq` 0..[`CREDITS`]);
+//! 2. per inline `WindowPosted`: its CRC-32C and length checked here, its bytes written through [`PutExec::window`],
+//!    then `WindowReleased { seq }` and `WindowGrant { seq + CREDITS }`;
+//! 3. `StreamEnd`, then the lb's `FinalValidationPermit`, re-run over a fresh view of the PUT's scope
+//!    ([`PutExec::permit_over_reads`]) and published to the metadata store through [`MdPublisher`].
+//!
+//! The loop sends the returned `Completed`, or an `ErrorStatus` built from the [`PutFailure`].
+//!
+//! Pilot deviations, agreed with nv-stx5 (the loop) and nv-stx8 (the lb) on 6 November 2026:
+//! - the payload rides inline in `WindowPosted.window` (at most [`MAX_WINDOW`] bytes), not on a SEAM-09 payload
+//!   channel;
+//! - no audit evidence is required (`AuditEvidence { required: false }`) until X10b;
+//! - [`MdPublisher::reconcile`] reads nothing, so an ambiguous publication stays unresolved (`IO_COMMIT_AMBIGUOUS`).
+
+use std::time::Instant;
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
+use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
+use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
+use nv_stx_metadata::authority::MetadataAuthority;
+use nv_stx_metadata::crc32c::crc32c;
+use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
+use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
+use nv_stx_rpc::exec::server::Timeouts;
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::proto::exec::stream_event::Event;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::context::{AdmissionRef, RequestContext};
+use nv_stx_types::id::{CommitId, IdEntropy};
+
+use super::bed_authority::ExecReads;
+use super::entropy::OsEntropy;
+use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::{Admitted, ExecSession};
+
+/// The window grants outstanding at any time: the lb posts only on a sequence number it holds.
+pub(crate) const CREDITS: u32 = 4;
+/// The largest inline window the pilot accepts: a 64 KiB frame body less its envelope (agreed with the lb).
+pub(crate) const MAX_WINDOW: usize = 61_440;
+/// The `payload_bind` token's lifetime; the pilot opens no payload channel, so the token is never presented.
+const PAYLOAD_TOKEN_TTL_MS: u32 = 10_000;
+
+/// The Dispatch stream's events, as the loop carries them.
+pub(crate) trait StreamIo {
+    /// The next `EVENT` frame of this stream. `Err` when the stream or the session ended (a `CANCEL`, a lost peer).
+    fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed>;
+    /// Sends one `EVENT` frame; `false` when the session is gone.
+    fn send_event(&mut self, ev: px::StreamEvent) -> bool;
+}
+
+/// The stream ended before the PUT did.
+#[derive(Debug)]
+pub(crate) struct StreamClosed;
+
+/// A PUT that ended without `Completed`: the loop's `ErrorStatus` is built from both fields.
+#[derive(Debug)]
+pub(crate) struct PutFailure {
+    /// The SEAM-08 status.
+    pub(crate) status: RpcStatus,
+    /// The SEAM-20 error.
+    pub(crate) error: NvStxError,
+}
+
+impl From<PutRefused> for PutFailure {
+    fn from(r: PutRefused) -> Self {
+        Self {
+            status: r.status,
+            error: r.error,
+        }
+    }
+}
+
+fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
+    PutFailure {
+        status,
+        error: NvStxError::builder(code).build(),
+    }
+}
+
+/// [`Publish`] over a `MetadataAuthority`: SEAM-05 W6-W7 through object-io's `publish`, the rows the GET engine and
+/// the lb's `ResolveRead` read.
+pub(crate) struct MdPublisher<'a, Md>(pub(crate) &'a Md);
+
+impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
+    async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        publication::publish(self.0, req).await
+    }
+
+    async fn reconcile(
+        &self,
+        _ctx: &RequestContext,
+        _put: &PutRequest,
+        _commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        // pilot: no marker read; `Absent` keeps the outcome open, answered with IO_COMMIT_AMBIGUOUS and its reference
+        Ok(Reconciled::Absent)
+    }
+}
+
+/// What one PUT needs from the session and the node.
+pub(crate) struct PutArgs<'a, St, S, G, Pb> {
+    /// The nvrpc/1 session the Dispatch arrived on.
+    pub(crate) session: &'a ExecSession,
+    /// The Dispatch's admission (with its stage pass).
+    pub(crate) admitted: Admitted,
+    /// The session peer's HELLO-verified instance: the only issuer a permit may name.
+    pub(crate) lb: proto::InstanceRef,
+    /// The session peer's HELLO-verified admission, for the permit's fresh view.
+    pub(crate) lb_admission: AdmissionRef,
+    /// The exec reads: one fresh view per permit, never the admission's.
+    pub(crate) reads: &'a ExecReads<S, G>,
+    /// The opened pool's store.
+    pub(crate) store: &'a St,
+    /// The pool's store scope.
+    pub(crate) scope: StoreScope,
+    /// The publication port: in product `MdPublisher` over the metadata store the GET engine reads.
+    pub(crate) publisher: &'a Pb,
+    /// The runtime the async engine and metadata calls run on.
+    pub(crate) rt: &'a tokio::runtime::Handle,
+}
+
+fn event(e: Event) -> px::StreamEvent {
+    px::StreamEvent { event: Some(e) }
+}
+
+/// Serves one admitted PUT to its end (module doc).
+///
+/// # Errors
+/// A [`PutFailure`] for any refusal, a lost stream or an event out of order; the PUT is then abandoned, or its
+/// publication's outcome stays open (`OutcomeUnknown`).
+pub(crate) fn route_put<St, S, G, Pb>(
+    a: PutArgs<'_, St, S, G, Pb>,
+    io: &mut dyn StreamIo,
+) -> Result<px::Completed, PutFailure>
+where
+    St: EncodedStore,
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    Pb: Publish,
+{
+    route_put_with(a, io, OsEntropy::new())
+}
+
+/// [`route_put`] with the stream's ID entropy (a test's fixed sequence).
+pub(crate) fn route_put_with<St, S, G, Pb, E>(
+    a: PutArgs<'_, St, S, G, Pb>,
+    io: &mut dyn StreamIo,
+    entropy: E,
+) -> Result<px::Completed, PutFailure>
+where
+    St: EncodedStore,
+    S: PolicyStateStore,
+    G: GuardStandIns,
+    Pb: Publish,
+    E: IdEntropy,
+{
+    let mut put = PutExec::accept(
+        a.session,
+        a.admitted,
+        a.store,
+        a.scope,
+        a.lb,
+        Timeouts::default(),
+        &EngineLimits::DEFAULT,
+        entropy,
+        Instant::now(),
+    )?;
+    let mut accepted = put.accepted();
+    // The payload-channel token (SEAM-09 §3.13) that `validate_accepted` requires of every Accepted: the pilot carries
+    // the bytes inline, so the token is a fresh random value that nothing ever presents
+    let mut token = [0u8; 32];
+    if SystemRandom::new().fill(&mut token).is_err() {
+        put.session_lost();
+        return Err(failure(RpcStatus::Internal, err::ERR_INTERNAL));
+    }
+    accepted.payload_bind = Some(px::PayloadChannelToken {
+        namespace: put.read_scope().0.namespace.as_bytes().to_vec(),
+        token: token.to_vec(),
+        ttl_ms: PAYLOAD_TOKEN_TTL_MS,
+    });
+    accepted.windows = (0..CREDITS)
+        .map(|window_seq| px::WindowGrantEntry {
+            window_seq,
+            remote_window: Vec::new(),
+        })
+        .collect();
+    if !io.send_event(event(Event::Accepted(accepted))) {
+        put.session_lost();
+        return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
+    }
+    loop {
+        let Ok(ev) = io.recv_event() else {
+            put.session_lost();
+            return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
+        };
+        match ev.event {
+            Some(Event::WindowPosted(w)) => {
+                // the pilot's inline window: its own length bound and checksum, before a byte reaches the engine
+                if w.window.len() > MAX_WINDOW || crc32c(&w.window) != w.crc32c {
+                    put.session_lost();
+                    return Err(failure(
+                        RpcStatus::PayloadInvalid,
+                        dm::DM_MALFORMED_ENCODING,
+                    ));
+                }
+                a.rt.block_on(put.window(a.session, &w, &w.window, Instant::now()))?;
+                let released = event(Event::WindowReleased(px::WindowReleased { seq: w.seq }));
+                let grant = event(Event::WindowGrant(px::WindowGrant {
+                    grants: vec![px::WindowGrantEntry {
+                        window_seq: w.seq.wrapping_add(CREDITS),
+                        remote_window: Vec::new(),
+                    }],
+                }));
+                if !io.send_event(released) || !io.send_event(grant) {
+                    put.session_lost();
+                    return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
+                }
+            }
+            Some(Event::StreamEnd(e)) => put.stream_end(a.session, &e, Instant::now())?,
+            Some(Event::FinalValidationPermit(p)) => {
+                let audit = px::AuditEvidence {
+                    required: false,
+                    persisted: Vec::new(),
+                };
+                match a.rt.block_on(put.permit_over_reads(
+                    a.session,
+                    a.reads,
+                    a.lb_admission,
+                    &p,
+                    audit,
+                    committed_at_ns(),
+                    a.publisher,
+                    Instant::now(),
+                )) {
+                    PutAnswer::Completed(c) => return Ok(*c),
+                    PutAnswer::Refused(r) => return Err(r.into()),
+                    PutAnswer::Ignored => {}
+                }
+            }
+            _ => {
+                put.session_lost();
+                return Err(failure(
+                    RpcStatus::ProtocolViolation,
+                    err::ERR_MALFORMED_MESSAGE,
+                ));
+            }
+        }
+    }
+}
+
+/// `Last-Modified`: informational only (SEAM-06 INV-LK-31), from the bed's system clock (this module exists only in a
+/// bed build; a production build reads SEAM-06 `TrustedTime`).
+fn committed_at_ns() -> i64 {
+    let (unix_ms, _) = crate::acceptor::bed_system_clock();
+    i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+}

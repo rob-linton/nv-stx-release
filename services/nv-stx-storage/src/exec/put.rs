@@ -357,6 +357,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     req: PutRequest,
     /// The admitted token bytes, the only bytes the re-run verifies (D9-3 plan §21.2).
     token: Vec<u8>,
+    /// PILOT (D9-4): the admitted token's guard digest, which admission matched against the carried guard set; the
+    /// re-run's step 6 reads it through `bed_authority::PilotView`.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    guard_digest: [u8; 16],
     /// The head's pass, consumed by the re-run (a refusal consumes it too).
     pass: Option<StagePass>,
     execution: ExecutionGeneration,
@@ -414,6 +418,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let pass = admitted
             .stage_pass
             .ok_or_else(|| internal(PutCheck::Engine))?;
+        let guard_digest = admitted.capability.body().guard_digest;
         let ctx = admitted.ctx;
         let (bucket, key) = match (ctx.bucket(), ctx.object()) {
             (Some(b), Some(ObjectTarget::Unresolved { key, .. })) => (b.bucket, key.clone()),
@@ -461,6 +466,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             ctx,
             req,
             token: admitted.token,
+            guard_digest,
             pass: Some(pass),
             execution: admitted.execution,
             exec,
@@ -644,7 +650,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             .view(&session.peer, peer_admission, scope, Some(bucket))
             .await
             .ok();
-        let authority = view.as_ref().map(|v| v as &dyn ExecAuthority);
+        // PILOT (D9-4): step 6 over the admitted guard digest, no writer fence, no W1 read (bed_authority::PilotView)
+        let pilot = view
+            .as_ref()
+            .map(|v| super::bed_authority::PilotView::new(v, Some(self.guard_digest)));
+        let authority = pilot.as_ref().map(|v| v as &dyn ExecAuthority);
         self.permit(session, authority, p, audit, committed_at_ns, publisher, at)
             .await
     }

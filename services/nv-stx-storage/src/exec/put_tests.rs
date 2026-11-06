@@ -1431,11 +1431,12 @@ mod bed_rerun {
         ))
     }
 
-    /// DENY (E3: `guard_digest` fails closed): the re-run over a fresh view of the PUT's own scope refuses with 12 +
-    /// `AUZ_DEPENDENCY_UNAVAILABLE` and publishes nothing; the permit read exactly one new snapshot. PRESERVE: the
-    /// same stream over the map double publishes (`put_abc_publishes_with_the_oracle_permit`).
+    /// PRESERVE (D9-4 pilot, `PilotView`): the re-run reads exactly one fresh view of the PUT's own scope per permit
+    /// and, with step 6 over the admitted guard digest, no writer fence and no W1 read, publishes once. (Before the
+    /// pilot, E3's fail-closed `guard_digest` refused this with 12.) A failed view read still refuses 12
+    /// (`deny_a_failed_bed_view_read_at_the_permit_is_12`).
     #[test]
-    fn deny_the_bed_rerun_reads_a_fresh_view_and_refuses_12() {
+    fn the_bed_rerun_reads_a_fresh_view_and_publishes_under_the_pilot_view() {
         let stand_ins = bed_view::fixture();
         let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
         let mut fx = Fx::std();
@@ -1444,19 +1445,15 @@ mod bed_rerun {
         let mut put = open(&mut fx, &store, 3);
         send(&fx, &mut put, b"abc");
         assert_eq!(reads.store().snapshots(), 0);
-        let r = refused(
-            permit_over(&fx, &mut put, &reads, &publisher),
-            PutCheck::Publication,
-            RpcStatus::AuthorityUnavailable,
-            auz::AUZ_DEPENDENCY_UNAVAILABLE,
-        );
-        assert_eq!(r.status.to_wire(), 12);
+        let c = completed(permit_over(&fx, &mut put, &reads, &publisher));
+        assert_eq!(committed_put(&c).etag, pv("etag-abc"));
         assert_eq!(
             reads.store().snapshots(),
             1,
             "one fresh snapshot per permit"
         );
-        nothing_published(&put, &publisher);
+        assert_eq!(publisher.count(), 1);
+        assert_eq!(put.state(), PutState::Committed);
     }
 
     /// DENY (E3: `ReadFailed` maps to 12): a store that is down fails the permit's view read; the re-run refuses with
@@ -1480,6 +1477,153 @@ mod bed_rerun {
         );
         assert_eq!(r.status.to_wire(), 12);
         nothing_published(&put, &publisher);
+    }
+
+    /// The pilot's PUT arm (`route_put`) over a scripted Dispatch stream.
+    mod route {
+        use std::collections::VecDeque;
+
+        use super::*;
+
+        use nv_stx_errors::dm;
+        use nv_stx_metadata::crc32c::crc32c;
+        use nv_stx_rpc::exec::{TargetKind, validate_accepted};
+        use nv_stx_rpc::proto::exec::stream_event::Event;
+
+        use crate::exec::route_put::{
+            CREDITS, PutArgs, PutFailure, StreamClosed, StreamIo, route_put_with,
+        };
+
+        #[derive(Default)]
+        struct Script {
+            inbox: VecDeque<px::StreamEvent>,
+            sent: Vec<px::StreamEvent>,
+        }
+
+        impl StreamIo for Script {
+            fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+                self.inbox.pop_front().ok_or(StreamClosed)
+            }
+            fn send_event(&mut self, ev: px::StreamEvent) -> bool {
+                self.sent.push(ev);
+                true
+            }
+        }
+
+        fn ev(e: Event) -> px::StreamEvent {
+            px::StreamEvent { event: Some(e) }
+        }
+
+        fn window(bytes: &[u8], crc: u32) -> px::StreamEvent {
+            ev(Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: bytes.len() as u32,
+                window: bytes.to_vec(),
+                crc32c: crc,
+            }))
+        }
+
+        /// Serves one admitted 3-byte PUT over `script`; also returns the Dispatch's envelope scope.
+        fn serve(
+            script: &mut Script,
+            publisher: &Pub,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            let stand_ins = bed_view::fixture();
+            let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let g = reserve_write(&mut fx, A, 1);
+            let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+            set_attempt(&mut env, 1);
+            let scope = env.scope.clone().unwrap();
+            let a = admitted(fx.admit(&env, fx.at(1)));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let r = route_put_with(
+                PutArgs {
+                    session: &fx.s,
+                    admitted: a,
+                    lb: lb_peer(),
+                    lb_admission: lb_service().admission,
+                    reads: &reads,
+                    store: &store,
+                    scope: store_scope(),
+                    publisher,
+                    rt: rt.handle(),
+                },
+                script,
+                Seq(0xC1),
+            );
+            (r, scope)
+        }
+
+        /// PRESERVE, the arm end to end: `Accepted` carries the four grants and a `payload_bind` that
+        /// `validate_accepted` takes; two inline windows ("ab", "c") are written, each released and re-granted at
+        /// `seq + CREDITS`; the permit's re-run over a fresh bed view (`PilotView`) passes and the PUT publishes once,
+        /// answered with `Completed` and the oracle's ETag.
+        #[test]
+        fn route_put_serves_a_two_window_put_to_completed() {
+            let mut s = Script::default();
+            let mut second = window(b"c", crc32c(b"c"));
+            if let Some(Event::WindowPosted(w)) = second.event.as_mut() {
+                w.seq = 1;
+                w.logical_offset = 2;
+            }
+            s.inbox.extend([
+                window(b"ab", crc32c(b"ab")),
+                second,
+                ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                ev(Event::FinalValidationPermit(permit_abc())),
+            ]);
+            let publisher = Pub::new(Then::Commit);
+            let (r, scope) = serve(&mut s, &publisher);
+            let c = r.unwrap();
+            assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
+            assert_eq!(s.sent.len(), 5, "{:?}", s.sent);
+            let Some(Event::Accepted(a)) = &s.sent[0].event else {
+                panic!("not Accepted: {:?}", s.sent[0]);
+            };
+            assert_eq!(
+                a.windows.iter().map(|w| w.window_seq).collect::<Vec<_>>(),
+                (0..CREDITS).collect::<Vec<_>>()
+            );
+            validate_accepted(a, TargetKind::Put, &scope).unwrap();
+            for (i, seq) in [(1, 0), (3, 1)] {
+                assert_eq!(
+                    s.sent[i].event,
+                    Some(Event::WindowReleased(px::WindowReleased { seq }))
+                );
+                assert_eq!(
+                    s.sent[i + 1].event,
+                    Some(Event::WindowGrant(px::WindowGrant {
+                        grants: vec![px::WindowGrantEntry {
+                            window_seq: seq + CREDITS,
+                            remote_window: Vec::new(),
+                        }],
+                    }))
+                );
+            }
+        }
+
+        /// DENY: an inline window whose CRC-32C does not match its bytes is refused with 16 + `DM_MALFORMED_ENCODING`
+        /// before a byte reaches the engine: no release, no grant, nothing published.
+        #[test]
+        fn deny_route_put_refuses_a_window_with_a_bad_crc32c() {
+            let mut s = Script::default();
+            s.inbox.push_back(window(b"abc", crc32c(b"abc") ^ 1));
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve(&mut s, &publisher);
+            let f = r.unwrap_err();
+            assert_eq!(
+                (f.status, f.error.code()),
+                (RpcStatus::PayloadInvalid, dm::DM_MALFORMED_ENCODING)
+            );
+            assert_eq!(s.sent.len(), 1, "only Accepted: {:?}", s.sent);
+            assert_eq!(publisher.count(), 0);
+        }
     }
 }
 
