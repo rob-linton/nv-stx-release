@@ -902,3 +902,281 @@ fn an_aborted_uploads_parts_retire_and_a_live_uploads_never_do() {
         0
     );
 }
+
+// ---- multi-page manifests (SEAM-04 §3.13): a > 509-part object's records retire like any other
+
+/// Writes `rec` at `key` as a raw row of the double (one version above the row it replaces).
+fn raw_put<R: Record>(md: &Mem, ctx: &RequestContext, key: &R::Key, rec: &R) {
+    let k = key.encode(&object_io(ctx)).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    let mut store = md.0.lock().unwrap();
+    let v = store.rows.get(&k).map_or(0, |(_, v)| *v);
+    store.rows.insert(k, (body, v + 1));
+}
+
+/// The records of part `p` (two per part, distinct from every case's records).
+fn part_record(p: u16, k: u8) -> RecordId {
+    let [hi, lo] = p.to_be_bytes();
+    RecordId::from_bytes([
+        0x31, hi, lo, k, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31, 0x31,
+    ])
+    .unwrap()
+}
+
+/// Turns the published version of generation `g` into a `parts`-part ASSEMBLY of the shared fixture
+/// (`paged_manifest_fixture`, the pages GET's tests read): each part's own leaf root page with two records, the
+/// assembly's pages at `per_page` entries, each record's `Protected` RecordDirectory row, and the version's (and
+/// head's) root naming page 0 with its `page_count`. Returns the part records and the root.
+fn make_paged(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    parts: u16,
+    per_page: usize,
+) -> (
+    Vec<RecordId>,
+    ManifestRootRef,
+    crate::pipeline::paged_manifest_fixture::PagedAssembly,
+) {
+    use crate::pipeline::paged_manifest_fixture::{paged_assembly, sha};
+    use nv_stx_format::manifest::{
+        LEAF_RECORD_KIND_DATA, LeafEntry, PartEntry, encode_manifest_page,
+    };
+    let s = ctx.scope();
+    let (tenant, namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let template = row(md, ctx, record_of(g));
+    let mut records = Vec::new();
+    let mut entries = Vec::new();
+    for p in 0..parts {
+        let [hi, lo] = p.to_be_bytes();
+        let pm = [
+            0x32, hi, lo, g, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
+        ];
+        let leaves: Vec<LeafEntry> = (0..2u8)
+            .map(|k| {
+                let r = part_record(p, k);
+                records.push(r);
+                let mut e = template.clone();
+                e.record_id = r.as_bytes().to_vec();
+                raw_put(md, ctx, &RecordDirectoryKey { record: r }, &e);
+                LeafEntry {
+                    logical_offset: u64::from(k) * 5,
+                    logical_length: 5,
+                    record_id: *r.as_bytes(),
+                    record_logical_offset: 0,
+                    record_logical_length: 5,
+                    record_kind: LEAF_RECORD_KIND_DATA,
+                }
+            })
+            .collect();
+        let page = encode_manifest_page(
+            &ManifestPageV1 {
+                page_level: 0,
+                root: true,
+                assembly: false,
+                manifest_id: pm,
+                page_number: 0,
+                logical_start: 0,
+                logical_end: 10,
+                object_logical_length: 10,
+                tenant_id: tenant,
+                namespace_id: namespace,
+                entries: Entries::Leaf(leaves),
+                auth_tag: None,
+            },
+            AuthTagPolicy::Absent,
+        )
+        .unwrap();
+        raw_put(
+            md,
+            ctx,
+            &ManifestPageKey {
+                manifest: ManifestId::from_bytes(pm).unwrap(),
+                page: 0,
+            },
+            &ManifestPageBody::new(page.clone()).unwrap(),
+        );
+        let at = u64::from(p) * 10;
+        entries.push(PartEntry {
+            part_manifest_id: pm,
+            logical_start: at,
+            logical_end: at + 10,
+            part_root_sha256: sha(&page),
+        });
+    }
+    let manifest = [
+        0x33, g, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    ];
+    let built = paged_assembly(manifest, tenant, namespace, &entries, per_page);
+    for (number, bytes) in &built.pages {
+        raw_put(
+            md,
+            ctx,
+            &ManifestPageKey {
+                manifest: ManifestId::from_bytes(manifest).unwrap(),
+                page: *number,
+            },
+            &ManifestPageBody::new(bytes.clone()).unwrap(),
+        );
+    }
+    let root = ManifestRootRef {
+        manifest_id: manifest.to_vec(),
+        page_count: built.page_count,
+        root_digest: sha(&built.root).to_vec(),
+        page_format_version: 1,
+    };
+    let vkey = ObjectVersionKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(g),
+    };
+    let mut v = read::<ObjectVersion>(md, ctx, &vkey).unwrap().record;
+    v.manifest_root = Some(root.clone());
+    raw_put(md, ctx, &vkey, &v);
+    let hkey = ObjectHeadKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+    };
+    let mut h = read::<ObjectHead>(md, ctx, &hkey).unwrap().record;
+    if h.manifest_root.is_some() {
+        h.manifest_root = Some(root.clone());
+        raw_put(md, ctx, &hkey, &h);
+    }
+    (records, root, built)
+}
+
+/// The XO's case (7 November 2026): an unversioned overwrite of nv-stx8's 600-part shape (509 part entries on
+/// level-0 page 1 and 91 on page 2, under a level-1 root, `page_count` 3) retires the records of every part on both
+/// pages, through the descent GET uses; the new version's record stays `Protected`.
+#[test]
+fn an_overwritten_600_part_objects_records_retire_from_every_page() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x51);
+    let (records, root, built) = make_paged(&md, &ctx, 0x51, 600, 509);
+    assert_eq!(
+        (built.level0.len(), root.page_count, built.root_level),
+        (2, 3, 1)
+    );
+    assert_eq!(put(&md, &ctx, 0x52).superseded, Some(generation(0x51)));
+    let scope = maintenance(&ctx);
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x51, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 1_200, "two records for each of 600 parts");
+    for r in &records {
+        assert_eq!(state(&md, &ctx, *r), ProtectionState::Retiring, "{r:?}");
+    }
+    assert_eq!(
+        state(&md, &ctx, record_of(0x52)),
+        ProtectionState::Protected
+    );
+}
+
+/// A DELETE of the 600-part object reports its multi-page root, and with it every page's records retire.
+#[test]
+fn a_deleted_600_part_objects_records_retire_from_every_page() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x54);
+    let (records, root, _) = make_paged(&md, &ctx, 0x54, 600, 509);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let out = block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(0x54),
+            commit_id: CommitId::from_bytes([0xD4; 16]).unwrap(),
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        out.manifest_root.as_ref(),
+        Some(&root),
+        "the DELETE read the multi-page root"
+    );
+    let scope = maintenance(&ctx);
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x54, Some(root)),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 1_200);
+    for r in &records {
+        assert_eq!(state(&md, &ctx, *r), ProtectionState::Retiring, "{r:?}");
+    }
+}
+
+/// PRESERVE: a level-2 root (20 entries per page: 30 level-0 pages under 2 level-1 pages, `page_count` 33), so the
+/// descent pops back up a level and resumes (the path nv-stx8's review named): every record still retires. DENY
+/// (SEAM-04 INV-PF-33): one level-0 page whose bytes no longer match its parent's digest fails the walk with
+/// `ERR_INTERNAL`, and nothing flips.
+#[test]
+fn a_level_2_root_retires_every_record_and_a_damaged_page_retires_none() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x56);
+    let (records, root, built) = make_paged(&md, &ctx, 0x56, 600, 20);
+    assert_eq!(
+        (built.level0.len(), root.page_count, built.root_level),
+        (30, 33, 2)
+    );
+    put(&md, &ctx, 0x57);
+    let scope = maintenance(&ctx);
+    let n = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x56, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!(n, 1_200);
+    assert!(
+        records
+            .iter()
+            .all(|r| state(&md, &ctx, *r) == ProtectionState::Retiring)
+    );
+
+    // DENY: the same shape with level-0 page 17's bytes replaced by page 16's
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x58);
+    let (records, root, built) = make_paged(&md, &ctx, 0x58, 600, 20);
+    let manifest = ManifestId::from_bytes(root.manifest_id.as_slice().try_into().unwrap()).unwrap();
+    raw_put(
+        &md,
+        &ctx,
+        &ManifestPageKey { manifest, page: 17 },
+        &ManifestPageBody::new(built.level0[15].clone()).unwrap(),
+    );
+    put(&md, &ctx, 0x59);
+    let e = block_on(retire(
+        &md,
+        &scope,
+        &superseded(0x58, None),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL, "{e:?}");
+    assert!(
+        records
+            .iter()
+            .all(|r| state(&md, &ctx, *r) == ProtectionState::Protected)
+    );
+}

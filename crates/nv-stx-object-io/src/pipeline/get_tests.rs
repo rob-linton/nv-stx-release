@@ -25,7 +25,7 @@ use nv_stx_errors::Deadline;
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::{RecordLocatorV1, encode_locator};
 use nv_stx_format::manifest::{
-    InteriorEntry, LEAF_RECORD_KIND_DATA, ManifestPageV1, PartEntry, encode_manifest_page,
+    LEAF_RECORD_KIND_DATA, ManifestPageV1, PartEntry, encode_manifest_page,
 };
 use nv_stx_format::record::RecordKind;
 use nv_stx_format::segment::FIRST_RECORD_OFFSET;
@@ -1017,26 +1017,6 @@ fn put_paged_assembly(
     let s = ctx.scope();
     let o = Opts::default();
     let manifest = fresh();
-    let page_of = |level: u8, root: bool, number: u32, lo: u64, hi: u64, len: u64, entries| {
-        encode_manifest_page(
-            &ManifestPageV1 {
-                page_level: level,
-                root,
-                assembly: true,
-                manifest_id: manifest,
-                page_number: number,
-                logical_start: lo,
-                logical_end: hi,
-                object_logical_length: len,
-                tenant_id: *s.tenant.as_bytes(),
-                namespace_id: *s.namespace.as_bytes(),
-                entries,
-                auth_tag: None,
-            },
-            AuthTagPolicy::Absent,
-        )
-        .unwrap()
-    };
     let mut part_entries = Vec::new();
     let mut records = Vec::new();
     let mut at = 0u64;
@@ -1053,34 +1033,24 @@ fn put_paged_assembly(
         at = end;
     }
     let len = at;
-    let put_page = |number: u32, bytes: &[u8]| {
+    let built = crate::pipeline::paged_manifest_fixture::paged_assembly(
+        manifest,
+        *s.tenant.as_bytes(),
+        *s.namespace.as_bytes(),
+        &part_entries,
+        per_page,
+    );
+    for (number, bytes) in &built.pages {
         w.meta.put(
             &md_scope(ctx),
             &ManifestPageKey {
                 manifest: ManifestId::from_bytes(manifest).unwrap(),
-                page: number,
+                page: *number,
             },
-            &ManifestPageBody::new(bytes.to_vec()).unwrap(),
+            &ManifestPageBody::new(bytes.clone()).unwrap(),
         );
-    };
-    let mut interior = Vec::new();
-    let mut pages = Vec::new();
-    for (i, chunk) in part_entries.chunks(per_page).enumerate() {
-        let number = u32::try_from(i + 1).unwrap();
-        let (lo, hi) = (chunk[0].logical_start, chunk[chunk.len() - 1].logical_end);
-        let bytes = page_of(0, false, number, lo, hi, len, Entries::Part(chunk.to_vec()));
-        put_page(number, &bytes);
-        interior.push(InteriorEntry {
-            child_page_number: number,
-            logical_start: lo,
-            logical_end: hi,
-            child_sha256: sha(&bytes),
-        });
-        pages.push(bytes);
     }
-    let page_count = u32::try_from(pages.len() + 1).unwrap();
-    let root = page_of(1, true, 0, 0, len, len, Entries::Interior(interior));
-    put_page(0, &root);
+    let (root, pages, page_count) = (built.root, built.level0, built.page_count);
     let wr = publish_root(
         w,
         ctx,
