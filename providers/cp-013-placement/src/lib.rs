@@ -53,16 +53,22 @@ impl PlacementPolicy for LocalDevPlacement {
             return Err(PlacementError::NotOneEligibleNode);
         };
         // SEAM-11 INV-TOP-12: the planner proposes only from its scoped inventory, here this namespace's grants
-        let pool = inv
+        let mut candidates = inv
             .pools
             .iter()
-            .find(|p| {
+            .filter(|p| {
                 p.node == node.node
                     && p.state == PoolState::Active
                     && inv.namespace_grants.holds(&p.pool)
-                    && fits_below_high_water(p, need)
             })
-            .ok_or(PlacementError::NoEligiblePool)?;
+            .peekable();
+        if candidates.peek().is_none() {
+            return Err(PlacementError::NoEligiblePool);
+        }
+        // SEAM-11 INV-TOP-11 OD-TOP-11: a pool past high-water after the request is no candidate, never a fallback
+        let pool = candidates
+            .find(|p| fits_below_high_water(p, need))
+            .ok_or(PlacementError::OverHighWater)?;
         let slots = (0..req.slots)
             .map(|index| SlotTarget {
                 index,

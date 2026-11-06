@@ -324,8 +324,10 @@ pub enum PlacementError {
     GrantMismatch,
     /// The policy needs exactly one eligible (member, ready) node and the snapshot does not have exactly one.
     NotOneEligibleNode,
-    /// No active, granted pool on the eligible node stays below high-water after the request.
+    /// No active pool on the eligible node is in the namespace's grants.
     NoEligiblePool,
+    /// The eligible node's active, granted pools all pass high-water after the request (or their size is unknown).
+    OverHighWater,
     /// The planner does not relocate.
     RelocationUnsupported,
 }
@@ -339,6 +341,7 @@ impl PlacementError {
             Self::GrantMismatch => "grant-mismatch",
             Self::NotOneEligibleNode => "not-one-eligible-node",
             Self::NoEligiblePool => "no-eligible-pool",
+            Self::OverHighWater => "over-high-water",
             Self::RelocationUnsupported => "relocation-unsupported",
         }
     }

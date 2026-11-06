@@ -105,13 +105,13 @@ fn refuses_a_request_that_would_pass_high_water() {
     assert!(propose(&request(1, 30 * GIB), &s, &grants()).is_ok());
     assert_eq!(
         propose(&request(1, 30 * GIB + 1), &s, &grants()),
-        Err(PlacementError::NoEligiblePool)
+        Err(PlacementError::OverHighWater)
     );
     // slots multiply: 3 x 10 GiB fits, 3 x (10 GiB + 1) does not
     assert!(propose(&request(3, 10 * GIB), &s, &grants()).is_ok());
     assert_eq!(
         propose(&request(3, 10 * GIB + 1), &s, &grants()),
-        Err(PlacementError::NoEligiblePool)
+        Err(PlacementError::OverHighWater)
     );
 }
 
@@ -122,13 +122,13 @@ fn refuses_a_pool_of_unknown_or_inconsistent_size() {
     s.pools[0].free_bytes = 0;
     assert_eq!(
         propose(&request(1, 1), &s, &grants()),
-        Err(PlacementError::NoEligiblePool)
+        Err(PlacementError::OverHighWater)
     );
     s.pools[0].usable_bytes = GIB;
     s.pools[0].free_bytes = 2 * GIB;
     assert_eq!(
         propose(&request(1, 1), &s, &grants()),
-        Err(PlacementError::NoEligiblePool)
+        Err(PlacementError::OverHighWater)
     );
 }
 
