@@ -2805,6 +2805,7 @@ dependencies = [
 name = "nv-stx-telemetry"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "prost 0.14.4",
  "serde_json",
  "tracing",
