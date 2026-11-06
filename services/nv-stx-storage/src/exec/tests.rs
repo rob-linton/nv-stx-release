@@ -750,7 +750,7 @@ fn preserve_a_consistent_get_is_admitted() {
         }
     );
     assert_eq!(fx.s.dedupe_len(), 1);
-    // the grant is consumed: it cannot be redeemed again, though it still holds its slot until it expires
+    // the grant is consumed: it cannot be redeemed again, and it holds its slot while the operation runs
     let session = fx.s.session.unwrap();
     let what = GrantFor {
         scope: ns(A),
@@ -758,8 +758,40 @@ fn preserve_a_consistent_get_is_admitted() {
         request_id: raw(REQUEST),
         route_attempt: 1,
     };
-    assert!(!fx.credits.redeem(session, a.grant, what, at));
+    assert!(!fx.credits.redeem(session, a.grant.id(), what, at));
     assert_eq!(fx.credits.live(at), 1);
+}
+
+/// SEAM-08 L860 (T1 dry run 5): a redeemed grant is its operation's slot. It holds the slot past the grant's TTL while
+/// the operation runs (refused: another reservation on a full table), and frees it the moment the operation ends
+/// (allowed: the next reservation), not a TTL later.
+#[test]
+fn a_redeemed_grant_holds_its_slot_until_its_operation_ends() {
+    let credits = Arc::new(WorkerCredits::new(1, credits::GRANT_TTL));
+    let mut fx = Fx::from(Spec {
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let g = fx.reserve(A, 1, fx.t0);
+    let running = admitted(fx.admit(&get(A, "token-get-a", g), fx.at(1)));
+    let long_after = fx.t0 + credits::GRANT_TTL * 30;
+    assert_eq!(
+        credits.live(long_after),
+        1,
+        "a running operation keeps its slot"
+    );
+    let e = fx.reserve_class(A, 2, 1, long_after).unwrap_err();
+    assert_eq!(
+        (e.status, e.error.code()),
+        (RpcStatus::DeclinedOverload, err::ERR_RESERVE_EXHAUSTED)
+    );
+    drop(running);
+    assert_eq!(
+        credits.live(fx.at(2)),
+        0,
+        "the ended operation freed its slot"
+    );
+    assert!(fx.reserve_class(A, 2, 1, fx.at(2)).is_ok());
 }
 
 /// PRESERVE (SEAM-08 §3.9): the same (request, attempt) reserves the same grant again; another attempt gets its own.
@@ -1791,7 +1823,10 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
         request_id: raw(REQUEST),
         route_attempt: 1,
     };
-    assert!(!fx.credits.redeem(fx.s.session.unwrap(), a.grant, what, at));
+    assert!(
+        !fx.credits
+            .redeem(fx.s.session.unwrap(), a.grant.id(), what, at)
+    );
 }
 
 /// DENY (CT-RPC-53 (b), SEAM-14 INV-AUZ-64): the gen-A token with `PutTarget.generation` B is refused at step 5,

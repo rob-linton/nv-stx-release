@@ -7,8 +7,14 @@
 //! - It is redeemable only on the session that reserved it, for its namespace, class, request and attempt
 //!   (fail closed; for nv-stx8 to confirm, plan §10). A foreign grant answers exactly like an unknown one.
 //! - At most [`MAX_LIVE_GRANTS`] grants live at this worker across all sessions (SEAM-08 L839: a credit is a slot "at
-//!   that worker"). A full table declines and never evicts. An expired grant is reclaimed; a session's grants are
-//!   released at its teardown ([`WorkerCredits::release_session`]).
+//!   that worker"). A full table declines and never evicts. An expired unused grant is reclaimed; a session's grants
+//!   are released at its teardown ([`WorkerCredits::release_session`]).
+//! - A redeemed grant is a [`GrantSlot`], "one admitted concurrent operation slot of its class at that worker"
+//!   (SEAM-08 L860). It keeps its place in the bound while its admission is held and frees it when that drops: a GET,
+//!   DELETE, upload, Complete or bucket operation holds it to its end; a PUT or UploadPart frees it once `PutExec`
+//!   accepts it, before the body (review MED-1, open). Before, a consumed grant kept its place until its TTL ran out,
+//!   so the bound counted requests started in the last 2 s, not operations running: 32 sessions of 8 MiB GETs (about
+//!   110 a second) filled the 128 places and storage declined the rest (T1 dry run 5: 480 × 503 at c32).
 //! - Only `Read` and `Write` are served. `Meta` (the §3.12 reserved share) and the peer classes are declined as
 //!   ineligible, so no reserved share is ever spent here (INV-RPC-36, SEAM-21 INV-ADM-24).
 //!
@@ -17,7 +23,7 @@
 //! not wire it without a per-session sub-cap or the SEAM-21 policy.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_types::scope::NamespaceScope;
@@ -148,8 +154,9 @@ impl WorkerCredits {
         now: Instant,
     ) -> Result<Grant, Decline> {
         let mut st = self.lock().ok_or(Decline::Overload)?;
-        // an unused grant expires and is reclaimed (SEAM-08 §3.12)
-        st.grants.retain(|_, e| e.expires > now);
+        // an unused grant expires and is reclaimed (SEAM-08 §3.12); a redeemed one is its operation's slot until the
+        // operation ends ([`GrantSlot`])
+        st.grants.retain(|_, e| e.consumed || e.expires > now);
         if let Some(e) = st.grants.values().find(|e| {
             e.session == session
                 && e.what.request_id == what.request_id
@@ -229,10 +236,65 @@ impl WorkerCredits {
         }
     }
 
-    /// Grants still counted against the bound at `now` (live, consumed or not).
+    /// The end of a redeemed grant's operation: its slot goes back to the bound. Only this session's consumed grant
+    /// is removed; an unused or another session's grant is untouched.
+    fn retire(&self, session: SessionId, grant_id: u64) {
+        if let Some(mut st) = self.lock()
+            && st
+                .grants
+                .get(&grant_id)
+                .is_some_and(|e| e.session == session && e.consumed)
+        {
+            st.grants.remove(&grant_id);
+        }
+    }
+
+    /// Grants counted against the bound at `now`: unused ones until they expire, redeemed ones until their operation
+    /// ends.
     pub(crate) fn live(&self, now: Instant) -> usize {
         self.lock().map_or(0, |st| {
-            st.grants.values().filter(|e| e.expires > now).count()
+            st.grants
+                .values()
+                .filter(|e| e.consumed || e.expires > now)
+                .count()
         })
+    }
+}
+
+/// A redeemed grant, held by its admission (SEAM-08 L860: one admitted concurrent operation slot). Dropping it frees
+/// the slot (see the module documentation for when each kind drops it).
+#[derive(Debug)]
+pub(crate) struct GrantSlot {
+    credits: Arc<WorkerCredits>,
+    session: SessionId,
+    grant_id: u64,
+}
+
+impl GrantSlot {
+    /// Redeems `grant_id` ([`WorkerCredits::redeem`]); `None` on every refusal.
+    pub(crate) fn redeem(
+        credits: &Arc<WorkerCredits>,
+        session: SessionId,
+        grant_id: u64,
+        what: GrantFor,
+        now: Instant,
+    ) -> Option<Self> {
+        credits.redeem(session, grant_id, what, now).then(|| Self {
+            credits: Arc::clone(credits),
+            session,
+            grant_id,
+        })
+    }
+
+    /// The grant's ID.
+    pub(crate) fn id(&self) -> u64 {
+        self.grant_id
+    }
+}
+
+impl Drop for GrantSlot {
+    fn drop(&mut self) {
+        // SEAM-08 INV-RPC-16: the bound counts running operations, so a finished one returns its slot
+        self.credits.retire(self.session, self.grant_id);
     }
 }

@@ -30,7 +30,7 @@ use nv_stx_types::Cbe;
 use nv_stx_types::context::{ContextClaim, RequestContext};
 use nv_stx_types::id::ScopedCapabilityId;
 
-use super::credits::{CreditClass, GrantFor};
+use super::credits::{CreditClass, GrantFor, GrantSlot};
 use super::{
     AdmitCheck, AuthoritySource, ExecAuthority, ExecSession, Refused, capability_invalid,
     capability_refusal, concealed, envelope_scope, holder_ctx, id16, overload, refused,
@@ -44,8 +44,8 @@ pub(crate) struct BucketAdmitted {
     pub(crate) ctx: Arc<RequestContext>,
     /// The verified token.
     pub(crate) capability: VerifiedBucketAdmin,
-    /// The consumed grant.
-    pub(crate) grant: u64,
+    /// The consumed grant: the operation's slot in the worker's bound, freed when this admission drops.
+    pub(crate) grant: GrantSlot,
 }
 
 /// Steps 6 and 7 for a `BucketAdmin` token at this worker: the holder admission is this worker's, the namespace's
@@ -249,12 +249,12 @@ pub(crate) fn admit_bucket(
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let redeemed = s
+    let Some(grant) = s
         .session
-        .is_some_and(|session| s.credits.redeem(session, grant, what, received_at));
-    if !redeemed {
+        .and_then(|session| GrantSlot::redeem(&s.credits, session, grant, what, received_at))
+    else {
         return Err(overload(AdmitCheck::Credit));
-    }
+    };
     Ok(BucketAdmitted {
         ctx,
         capability: cap,

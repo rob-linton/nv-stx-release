@@ -120,7 +120,7 @@ fn bucket_create_preserve_the_owner_token_admits_in_its_namespace() {
             name: NAME.to_vec()
         }
     );
-    assert_eq!(a.grant, g);
+    assert_eq!(a.grant.id(), g);
 }
 
 #[test]
