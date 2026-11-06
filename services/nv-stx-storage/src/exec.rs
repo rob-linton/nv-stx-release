@@ -76,9 +76,10 @@ pub(crate) mod serve;
 pub(crate) mod put;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod route_put;
-// the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures
+// the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
+// session tests (`meta_host/tests.rs`) borrow its GET envelope
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use credits::{CreditClass, Decline, GrantFor, SessionId, WorkerCredits};
 
