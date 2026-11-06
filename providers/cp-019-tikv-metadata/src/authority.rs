@@ -39,7 +39,9 @@
 //! `Warn`), and its pessimistic locks stay until their TTL expires.
 
 use core::marker::PhantomData;
-use std::time::Instant;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
@@ -420,6 +422,61 @@ const REASON_PESSIMISTIC_RETRY: i32 = 2;
 /// `MD_CONFLICT`. Each try fetches a fresh `for_update_ts` and returns the newest committed value, which the caller
 /// re-checks, so a retry never hides a state change (TiDB retries the same answer the same way).
 const LOCK_RETRIES: u32 = 16;
+
+/// The process's count of locks retaken in place, so contention on a shared key shows even when no request fails.
+static RETAKEN: Retaken = Retaken::new();
+
+/// Locks retaken after a [`REASON_PESSIMISTIC_RETRY`] loss and the time those lost requests waited, reported as one
+/// `warn` line at most every [`Retaken::REPORT_EVERY_S`] seconds, with the counts since the previous line (the key
+/// family never appears: CP-019 does not log key bytes, SEAM-18).
+pub(crate) struct Retaken {
+    count: AtomicU64,
+    waited_us: AtomicU64,
+    /// Seconds since `since` at the last line (0: none yet).
+    last_s: AtomicU64,
+    since: OnceLock<Instant>,
+}
+
+impl Retaken {
+    pub(crate) const REPORT_EVERY_S: u64 = 10;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            waited_us: AtomicU64::new(0),
+            last_s: AtomicU64::new(0),
+            since: OnceLock::new(),
+        }
+    }
+
+    /// Counts one retaken lock whose lost request waited `waited`; returns the `(count, waited_us)` it reported, if
+    /// this call wrote the line.
+    pub(crate) fn note(&self, waited: Duration) -> Option<(u64, u64)> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.waited_us.fetch_add(us, Ordering::Relaxed);
+        let now = self.since.get_or_init(Instant::now).elapsed().as_secs() + Self::REPORT_EVERY_S;
+        let last = self.last_s.load(Ordering::Relaxed);
+        if now < last + Self::REPORT_EVERY_S
+            || self
+                .last_s
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        let (n, w) = (
+            self.count.swap(0, Ordering::Relaxed),
+            self.waited_us.swap(0, Ordering::Relaxed),
+        );
+        tracing::warn!(
+            f.retaken = n,
+            f.waited_ms = w / 1_000,
+            "cp-019: pessimistic locks retaken after losing to a later commit (contention on a shared key); counts since the previous line"
+        );
+        Some((n, w))
+    }
+}
 
 /// The key errors inside a client failure (a lock request reports them wrapped in `PessimisticLockError`).
 fn key_errors(e: &tikv_client::Error) -> Vec<&tikv_client::ProtoKeyError> {
@@ -1060,8 +1117,12 @@ impl TikvTxn<'_> {
             // whole transaction (bed, 7 November 2026: IO_PUBLISH_CONFLICT after three whole-transaction retries).
             let mut tries = 0u32;
             loop {
+                let asked = Instant::now();
                 match self.txn.get_for_update(key.clone()).await {
-                    Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => tries += 1,
+                    Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
+                        RETAKEN.note(asked.elapsed());
+                        tries += 1;
+                    }
                     r => break r,
                 }
             }

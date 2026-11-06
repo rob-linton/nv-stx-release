@@ -261,6 +261,16 @@ where
         }
         // SEAM-05 INV-IO-52: a conflict is retried with every check re-evaluated, then refused as a conflict
         if retries >= PUBLISH_CONFLICT_RETRIES {
+            // one line per exhausted operation: the client's 503 SlowDown is otherwise in no storage log
+            tracing::warn!(
+                request_id = %ctx.request_id(),
+                origin = ORIGIN,
+                f.op = site.op,
+                f.upload_id = %site.upload.to_text(),
+                f.part_number = site.part,
+                f.retries = retries,
+                "io.multipart: still conflicting after the bounded retries; IO_PUBLISH_CONFLICT, nothing committed"
+            );
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
         retries += 1;

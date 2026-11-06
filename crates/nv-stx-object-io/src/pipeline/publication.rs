@@ -1241,7 +1241,16 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
         // SEAM-05 INV-IO-52: a conflict on any guard key is retried with every guard re-evaluated, then refused
         // as IO_PUBLISH_CONFLICT, never as a precondition failure
         if retries >= PUBLISH_CONFLICT_RETRIES {
-            return Err(after_last_conflict(md, &scope, req, &version_key).await);
+            let e = after_last_conflict(md, &scope, req, &version_key).await;
+            // one line per exhausted PUT: the client's 503 SlowDown is otherwise in no storage log
+            tracing::warn!(
+                request_id = %req.ctx.request_id(),
+                origin = ORIGIN,
+                f.retries = retries,
+                f.code = e.code().name().unwrap_or("?"),
+                "io.publish: still conflicting after the bounded retries; nothing was published"
+            );
+            return Err(e);
         }
         retries += 1;
         let delay = backoff(retries)?;
