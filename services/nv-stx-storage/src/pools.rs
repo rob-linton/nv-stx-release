@@ -85,7 +85,8 @@ pub(crate) const POOL_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const SEGMENT_TARGET_BYTES: u64 = 1 << 30;
 
 // D9 E5 owes: the digest of the artifact that contains CP-014 (SEAM-04 §3.21a `PackageDigest`). It reaches a segment
-// header only through a write, and no write path is hosted before E5 (the X7 PUT-refused-at-admit test guards it)
+// header only through a write, and no write path is hosted before E5 (Q5; `pools::tests::no_write_path_reaches_an_opened_pool`
+// guards it)
 #[cfg(feature = "bed-config-source")]
 const STUB_PROVIDER_DIGEST_UNTIL_E5: nv_stx_types::ArtifactDigest =
     nv_stx_types::ArtifactDigest([0; 32]);

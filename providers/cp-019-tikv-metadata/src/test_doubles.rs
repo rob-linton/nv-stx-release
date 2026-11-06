@@ -371,6 +371,14 @@ impl GuardStandIns for &LbAdapterFixture {
             .find(|(s, _)| s == scope)
             .map(|(_, v)| v.clone())
     }
+    fn endpoints_of(&self, scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        // SEAM-03 INV-MD-02: only the asked scope's rows
+        self.endpoints
+            .iter()
+            .filter(|(_, _, s)| s == scope)
+            .map(|(e, g, _)| (*e, *g))
+            .collect()
+    }
 }
 
 // SEAM-03 OD-MD-29: the `cp019-token-root` ring of the skeleton (OD-MD-18 custody), sealed to test-doubles (B2)

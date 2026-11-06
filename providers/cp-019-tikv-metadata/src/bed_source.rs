@@ -1567,6 +1567,14 @@ impl GuardStandIns for BedConfigSource {
     fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
         self.facts(scope).map(|n| n.authority.clone())
     }
+    // SEAM-03 INV-MD-02 OD-MD-29: (0.30) only the asked scope's endpoint rows, matched on the whole (tenant, namespace)
+    fn endpoints_of(&self, scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        self.endpoints
+            .iter()
+            .filter(|(_, _, s)| s == scope)
+            .map(|(e, g, _)| (*e, *g))
+            .collect()
+    }
 }
 
 // SEAM-03 OD-MD-29: the `cp019-token-root` ring of the bed (SEAM-13 §3.19 custody is OD-MD-18), from 0600 key files
@@ -1672,6 +1680,9 @@ impl GuardStandIns for SharedBedSource {
     }
     fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
         self.0.namespace_authority(scope)
+    }
+    fn endpoints_of(&self, scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        self.0.endpoints_of(scope)
     }
 }
 

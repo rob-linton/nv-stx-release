@@ -739,3 +739,309 @@ async fn an_open_role_whose_host_pool_fails_is_engine_stage_no_worker() {
     assert_eq!(r.statuses, vec![not_open(), no_worker()]);
     assert!(!r.hosted.expect("hosted").is::<GetEngine<NoMeta>>());
 }
+
+// ---- Q5: no stub value reaches disk ---------------------------------------------------------------------------
+
+/// Q5's guard (lane nv-stx's condition, owned by nv-stx; XO ruling (a) on #697, D9 E3's first commit). While
+/// `STUB_PROVIDER_DIGEST_UNTIL_E5` and `STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8` stand, no write may reach an opened
+/// pool. So, outside test files, storage's source names no `EncodedStore` write and no object-io write path, and the
+/// opened store is moved once, into the GET engine, and never cloned. The harness first checks that each needle is
+/// the API its defining crate declares (an independent source), so a rename cannot make the scan vacuous. Files are
+/// read whole, comments included, and the needles are split with `concat!` so this file never matches itself. This is
+/// the text arm: the primary oracle is `tests/q5_product_sources.rs`, which scans exactly the files rustc read for the
+/// product binary (its dep-info), each whole, so no spelling of a pull-in and no skip rule can hide a compiled write.
+///
+/// Each needle is the bare identifier, so every call form matches: a method call, `EncodedStore::write_records(s, ..)`,
+/// `<S as EncodedStore>::write_records(..)`, a renamed trait import (lane nv-stx's #715 MED-1 mutant B), and CP-014's
+/// inherent `XfsStore::write_blocking`, which `OpenPool::store()` reaches. A file is skipped only when its parent
+/// declares it test-only (`#[cfg(test)]` on the line above `mod <name>;`; a `tests.rs` must be), and product code may pull in no source
+/// through `#[path]` (bare or inside `cfg_attr`) or `include!`, so nothing outside the scanned files can hide a write
+/// (#715 LOW-1). Those two are matched with every whitespace character removed, across lines, since Rust allows
+/// whitespace between their tokens, and product code defines no `macro_rules!`, which could assemble a `#[path]` from
+/// metavariables that no needle sees. An identifier built by a macro (`paste`, `concat_idents!`) is out of reach:
+/// storage has no `paste` in its graph, `concat_idents!` is unstable, and `macro_rules!` cannot form a new identifier,
+/// so every call to a write method spells its name in the source. `include_str!` and `include_bytes!` pull in data,
+/// never code.
+#[test]
+fn no_write_path_reaches_an_opened_pool() {
+    fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                rs_files(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    // Comments removed (each replaced by one space, line breaks kept), with string and char literals copied whole, so a
+    // comment between two tokens cannot split a needle (lane nv-stx's #715 MED-B (i)). A mis-lexed literal can only
+    // remove text from this copy, and the needles are matched against the copy with comments left in as well.
+    fn strip_comments(src: &str) -> String {
+        let c: Vec<char> = src.chars().collect();
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < c.len() {
+            let at = |k: usize| c.get(i + k).copied();
+            if at(0) == Some('/') && at(1) == Some('/') {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            } else if at(0) == Some('/') && at(1) == Some('*') {
+                // block comments nest in Rust
+                let mut depth = 0usize;
+                while i < c.len() {
+                    if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                        depth = depth.saturating_sub(1);
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if c[i] == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                out.push(' ');
+            } else if at(0) == Some('r')
+                && matches!(at(1), Some('"' | '#'))
+                && (i == 0 || !ident(c[i - 1]) || (c[i - 1] == 'b' && (i < 2 || !ident(c[i - 2]))))
+            {
+                // a raw string (`r"..."`, `r#"..."#`, `br"..."`), copied to its close; `r#ident` is plain text
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while c.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if c.get(j) != Some(&'"') {
+                    out.push(c[i]);
+                    i += 1;
+                    continue;
+                }
+                j += 1;
+                while j < c.len() {
+                    if c[j] == '"' && (1..=hashes).all(|h| c.get(j + h) == Some(&'#')) {
+                        j += 1 + hashes;
+                        break;
+                    }
+                    j += 1;
+                }
+                let end = j.min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            } else if at(0) == Some('"') {
+                let mut j = i + 1;
+                while j < c.len() && c[j] != '"' {
+                    if c[j] == '\\' {
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                let end = (j + 1).min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            } else if at(0) == Some('\'') && (at(1) == Some('\\') || at(2) == Some('\'')) {
+                // a char literal (`'x'`, `'\n'`, `'\''`, `'"'`); a lifetime (`'a`) is plain text
+                let mut j = if at(1) == Some('\\') { i + 3 } else { i + 2 };
+                while j < c.len() && c[j] != '\'' {
+                    j += 1;
+                }
+                let end = (j + 1).min(c.len());
+                out.extend(&c[i..end]);
+                i = end;
+            } else {
+                out.push(c[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+    // A product file's lines, whole: no cut and no comment filter (lane nv-stx's #715 round 3, MED-F and
+    // /check-your-work's N3: a filter or a cut is a place to hide code). engines.rs's tests live out of line in
+    // `engines/tests.rs`, so no product file holds a write path even in its tests.
+    let code_lines = |src: &str| -> Vec<(usize, String)> {
+        src.lines()
+            .enumerate()
+            .map(|(i, l)| (i + 1, l.to_string()))
+            .collect()
+    };
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let ws = crate_dir.join("../..");
+    // (needle, its defining file, the declaration that makes it the real API)
+    let needles = [
+        (
+            concat!("write", "_records"),
+            "crates/nv-stx-encoded-store/src/store.rs",
+            concat!("fn write", "_records("),
+        ),
+        (
+            // CP-014's synchronous write, one call from `OpenPool::store()` (the same write `write_records` runs)
+            concat!("write", "_blocking"),
+            "providers/cp-014-xfs-store/src/store.rs",
+            concat!("pub fn write", "_blocking("),
+        ),
+        (
+            concat!("start", "_write_path"),
+            "crates/nv-stx-object-io/src/pipeline/write.rs",
+            concat!("pub fn start", "_write_path"),
+        ),
+        (
+            concat!("Put", "Session"),
+            "crates/nv-stx-object-io/src/pipeline/put.rs",
+            concat!("pub struct Put", "Session"),
+        ),
+        (
+            concat!("spawn", "_batch_stage"),
+            "crates/nv-stx-object-io/src/pipeline/durable.rs",
+            concat!("pub fn spawn", "_batch_stage"),
+        ),
+    ];
+    for (_, file, decl) in needles {
+        let src = std::fs::read_to_string(ws.join(file)).unwrap();
+        assert!(src.contains(decl), "harness: {file} declares {decl}");
+    }
+    let mut files = Vec::new();
+    rs_files(&crate_dir.join("src"), &mut files);
+    let mut scanned = 0;
+    let mut skipped = 0;
+    for f in &files {
+        // A module file is skipped only when its parent (`main.rs` for a file directly in `src/`, else `<dir>.rs`
+        // beside its directory) declares it test-only: `#[cfg(test)]` on the line above every `mod <name>;`. A `tests.rs`
+        // must be. Lane nv-stx's ruling on D9-3b makes a test-only module (`#[cfg(test)] mod put;`) a skipped file too.
+        // This skip trusts the parent's text, which a string literal or an inline module can spoof (round 3, MED-E), so
+        // it is advisory only: the authoritative arm, `tests/q5_product_sources.rs`, reads every file of the product
+        // binary's dep-info whole with no skip, so a spoofed skip of a compiled file is still read there.
+        let is_tests = f.file_name().is_some_and(|n| n == "tests.rs");
+        let name = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("harness: a file name");
+        let dir = f.parent().expect("harness: a directory");
+        let parent = if dir == crate_dir.join("src") {
+            dir.join("main.rs")
+        } else {
+            dir.with_extension("rs")
+        };
+        let test_only = name != "main"
+            && std::fs::read_to_string(&parent).is_ok_and(|src| {
+                let lines: Vec<&str> = src.lines().map(str::trim).collect();
+                let decl = format!("mod {name};");
+                let declared: Vec<usize> = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        l.ends_with(&decl)
+                            && (l.len() == decl.len() || l.ends_with(&format!(" {decl}")))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                !declared.is_empty()
+                    && declared
+                        .iter()
+                        .all(|&i| i > 0 && lines[i - 1] == "#[cfg(test)]")
+            });
+        assert!(
+            !is_tests || test_only,
+            "{}: tests.rs is not declared test-only by {}",
+            f.display(),
+            parent.display()
+        );
+        if test_only {
+            skipped += 1;
+            continue;
+        }
+        scanned += 1;
+        let lines = code_lines(&std::fs::read_to_string(f).unwrap());
+        for (n, line) in &lines {
+            for (needle, _, _) in needles {
+                assert!(
+                    !line.contains(needle),
+                    "{}:{n}: a write path outside tests ({needle}): {line}",
+                    f.display()
+                );
+            }
+        }
+        // no product source outside the scanned files: no `#[path]` module (also inside `cfg_attr`, where the
+        // attribute is only `path = "..."`) and no `include!` of code. Rust allows whitespace and line breaks between
+        // these tokens (`# [ path`, `include ! (`, a `path` / `=` / `"..."` split over lines), so the needles are
+        // matched against the file's product code with every whitespace character removed, across lines (#715 W1-W5),
+        // both with comments left in and with them removed (MED-B (i): `path /* c */ = ".."`)
+        let product = lines
+            .iter()
+            .map(|(_, l)| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stripped = strip_comments(&product);
+        for text in [&product, &stripped] {
+            // no `include` identifier at all, in either copy (round 3, MED-D: a mis-lexed literal can hide it from
+            // one copy only): not `include!` in any spacing, and not a renamed import of it either (MED-B (ii):
+            // `use std::include as q;`); storage's product code has no other use of the word
+            assert!(
+                !text
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                    .any(|w| w == concat!("incl", "ude")),
+                "{}: product code names the `include` macro, which pulls in a source the scan does not read",
+                f.display()
+            );
+            let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            for pull in [
+                concat!("#[pa", "th"),
+                concat!("pa", "th=\""),
+                // the raw-string forms (`r"..."`, `r#"..."#`), never a bare `r`, which an ordinary `let path = root`
+                // has
+                concat!("pa", "th=r\""),
+                concat!("pa", "th=r#"),
+                concat!("incl", "ude!("),
+                concat!("incl", "ude!{"),
+                concat!("incl", "ude!["),
+                // a `macro_rules!` can pass the attribute's name or value as a metavariable (`#[$a = $p]`, a `cfg_attr`
+                // holding `path = $p`), which no needle above sees; storage's product code defines none
+                // (/check-your-work N1, N2)
+                concat!("macro", "_rules!"),
+            ] {
+                assert!(
+                    !squashed.contains(pull),
+                    "{}: product code pulls in a source the scan does not read ({pull}, whitespace removed)",
+                    f.display()
+                );
+            }
+        }
+    }
+    assert!(scanned >= 10, "harness: scanned {scanned} source files");
+    assert!(skipped >= 5, "harness: checked {skipped} test files");
+    // The compiler's own list of what the PRODUCT build read is the primary oracle, in the integration test
+    // `tests/q5_product_sources.rs` (lane nv-stx's #715 round 3): this scan is the second line, for code a feature this
+    // run did not build leaves out.
+    // the opened store: moved once, into the GET engine, and never cloned
+    let pools_rs = crate_dir.join("src/pools.rs");
+    let pools = code_lines(&std::fs::read_to_string(&pools_rs).unwrap());
+    let moved = pools
+        .iter()
+        .filter(|(_, l)| l.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")))
+        .count();
+    assert_eq!(
+        moved, 1,
+        "harness: the store's one hand-off to the GET engine"
+    );
+    for (n, line) in &pools {
+        for needle in [
+            concat!("store", ".clone()"),
+            concat!("Arc::clone(&", "store"),
+            concat!("Arc::new(", "store)"),
+        ] {
+            assert!(
+                !line.contains(needle)
+                    || line.contains(concat!("GetEngine::start(meta, Arc::new(", "store)")),
+                "src/pools.rs:{n}: the opened store is cloned or shared again: {line}"
+            );
+        }
+    }
+}

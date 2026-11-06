@@ -27,6 +27,11 @@
 //! - S11 (SEAM-03 0.22, D12 part 4b): the LB adapter's `ResolveRead` over a real TiKV snapshot. A's endpoint gets the
 //!   plan and a kind-8 token that opens (PRESERVE); B's endpoint, with its own context, gets for A's key exactly the
 //!   answer it gets for a key that exists nowhere (DENY). S11 writes both namespaces' stripes itself.
+//! - S13 (SEAM-03 0.30, D9 E3): storage's exec reads (`lb_adapter::exec_reads::read_exec_facts`, §3.16 item (g)) over a
+//!   real TiKV snapshot, in the run's own namespaces D, E, F and G. D's Active bucket answers its context with D's view
+//!   at stripe 0 and D's endpoint row (PRESERVE); the same bucket ID asked under E is absent while E's own view answers,
+//!   D's Deleting bucket is not answered, E's correctly stamped record planted at D's key is `MD_OWNERSHIP_MISMATCH`,
+//!   F (a stand-in but no stripe 0) is `MD_VALUE_MALFORMED`, and G (no stand-in) has no namespace (DENY).
 
 use std::time::{Duration, Instant};
 
@@ -719,6 +724,8 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
         "s12_bed_seed_bucket_policy_state",
         s12_bed_seed_bucket_policy_state(auth, raw).await,
     ));
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+    out.push(("s13_exec_reads", s13_exec_reads(auth, raw).await));
     out
 }
 
@@ -741,6 +748,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s10_bed_seed_lookup_credential",
             "s11_resolve_read",
             "s12_bed_seed_bucket_policy_state",
+            "s13_exec_reads",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
@@ -2323,6 +2331,213 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
         Err(c) if c == md::MD_GUARD_KEY_UNKNOWN => Ok(()),
         other => Err(format!("B read A's bucket guard: {other:?}")),
     }
+}
+
+/// S13's stand-ins (D9 E3): S9's namespace-authority stand-in for the namespaces in `with_view` only, and one
+/// endpoint row, `0x48` at generation 3, in `d` only. Every other port answers nothing.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+struct S13StandIns {
+    d: NamespaceScope,
+    with_view: [NamespaceScope; 3],
+}
+
+// the one out-of-crate implementer, through the test-doubles door (SEAM-03 OD-MD-29)
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+impl GuardStandInsSeal for S13StandIns {}
+
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+impl GuardStandIns for S13StandIns {
+    fn principal_mirror(&self, _: &NamespaceScope, _: &PrincipalId) -> Option<NonZeroU64> {
+        None
+    }
+    fn tenant_mirror(&self, _: &NamespaceScope) -> Option<NonZeroU64> {
+        None
+    }
+    fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> {
+        None
+    }
+    fn namespace_authority(&self, s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        self.with_view.contains(s).then(|| s9_stand_in(s)).flatten()
+    }
+    fn endpoints_of(&self, s: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        if *s != self.d {
+            return Vec::new();
+        }
+        match (
+            EndpointId::from_bytes([0x48; 16]).ok(),
+            EndpointGeneration::new(3),
+        ) {
+            (Some(e), Some(g)) => vec![(e, g)],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// S13 (SEAM-03 0.30, D9 E3): storage's exec reads over a real TiKV snapshot, in the run's own namespaces D, E and F
+/// (and G, which has no stand-in). Records are written raw, as CP-019 stores them.
+/// - PRESERVE: D's Active bucket answers its context, with D's view at stripe 0 (4) and D's endpoint row.
+/// - DENY: the same bucket ID asked under E is absent, while E's own view (stripe 0 at 6) answers and E has no
+///   endpoint; D's Deleting bucket is not answered (D's view still is); E's correctly stamped record planted at D's
+///   key is `MD_OWNERSHIP_MISMATCH`; F, with a stand-in and no stripe 0, is `MD_VALUE_MALFORMED`; G has no view.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s13_exec_reads(auth: &TikvAuthority, raw: &TransactionClient) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::read_exec_facts;
+    let (d, e, f, g) = (
+        ns_scope(1, 0x13)?,
+        ns_scope(1, 0x14)?,
+        ns_scope(1, 0x15)?,
+        ns_scope(1, 0x16)?,
+    );
+    let active = ids(BucketId::from_bytes(run_bytes(0xBD)?), "bucket")?;
+    let deleting = ids(BucketId::from_bytes(run_bytes(0xBE)?), "bucket")?;
+    let planted = ids(BucketId::from_bytes(run_bytes(0xBF)?), "bucket")?;
+    let md = |x: MdError| format!("key: {:?}", x.code());
+    let ctx = |b: BucketId| -> Result<BucketContext, String> {
+        Ok(BucketContext {
+            bucket: b,
+            bucket_generation: BucketGeneration::new(5).ok_or("bucket generation")?,
+            pipeline_generation: PipelineGeneration::new(2).ok_or("pipeline generation")?,
+            deduplication: Selection::None,
+            compression: Selection::None,
+            encryption: BucketEncryptionSummary {
+                id: ids(BucketEncryptionProfileId::from_bytes([0x0E; 16]), "profile")?,
+                mode: EncryptionSummary::None,
+                security_domain: ids(SecurityDomainId::from_bytes([0x0C; 16]), "domain")?,
+            },
+        })
+    };
+    let record = |b: BucketId, state: BucketState| -> Result<BucketRecord, String> {
+        Ok(BucketRecord {
+            bucket_id: b.as_bytes().to_vec(),
+            name: b"s13".to_vec(),
+            owner_principal: vec![0x50; 16],
+            created_at_ns: 1,
+            versioning: Versioning::Enabled as i32,
+            encryption_profile: vec![0x0E; 16],
+            pipeline_generation: 2,
+            bucket_policy_generation: 7,
+            state: state as i32,
+            context: ctx(b)?.to_cbe_vec(),
+        })
+    };
+    let stripe0 = |s: &NamespaceScope| {
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(s)
+    };
+    let record_key = |s: &NamespaceScope, b: BucketId| BucketRecordKey { bucket: b }.encode_in(s);
+    put_owned(
+        raw,
+        &d,
+        stripe0(&d).map_err(md)?,
+        &PolicyStripe {
+            policy_generation: 4,
+        },
+    )
+    .await?;
+    put_owned(
+        raw,
+        &e,
+        stripe0(&e).map_err(md)?,
+        &PolicyStripe {
+            policy_generation: 6,
+        },
+    )
+    .await?;
+    // F has a stand-in and no stripe 0, whatever an earlier run on this data root left
+    raw_write(raw, stripe0(&f).map_err(md)?, None).await?;
+    put_owned(
+        raw,
+        &d,
+        record_key(&d, active).map_err(md)?,
+        &record(active, BucketState::Active)?,
+    )
+    .await?;
+    put_owned(
+        raw,
+        &d,
+        record_key(&d, deleting).map_err(md)?,
+        &record(deleting, BucketState::Deleting)?,
+    )
+    .await?;
+    // E's correctly stamped record (the encoder builds it only at E's key), planted at D's key
+    let e_value = owned_value(
+        &e,
+        &record_key(&e, planted).map_err(md)?,
+        &record(planted, BucketState::Active)?,
+    )?;
+    raw_write(raw, record_key(&d, planted).map_err(md)?, Some(e_value)).await?;
+
+    let stand = S13StandIns {
+        d,
+        with_view: [d, e, f],
+    };
+    let store = S9Store(auth);
+    let read = |s: NamespaceScope, b: Option<BucketId>| {
+        let (store, stand) = (&store, &stand);
+        async move { read_exec_facts(store, stand, &s, b).await }
+    };
+    // PRESERVE: D's Active bucket, D's view at stripe 0, D's endpoint row
+    let got = read(d, Some(active))
+        .await
+        .map_err(|x| format!("D, Active bucket: {:?}", x.code()))?;
+    if got.namespace != Some(s9_view(&d, 4)?) {
+        return Err(format!("D's view: {:?}", got.namespace));
+    }
+    if got.bucket != Some(ctx(active)?) {
+        return Err("D's Active bucket did not answer its context".into());
+    }
+    let row = (
+        ids(EndpointId::from_bytes([0x48; 16]), "endpoint")?,
+        EndpointGeneration::new(3).ok_or("endpoint generation")?,
+    );
+    if got.endpoints != vec![row] {
+        return Err(format!("D's endpoints: {:?}", got.endpoints));
+    }
+    // DENY: D's bucket ID asked under E is absent; E's own view answers, and E has no endpoint
+    let got = read(e, Some(active))
+        .await
+        .map_err(|x| format!("E, D's bucket ID: {:?}", x.code()))?;
+    if got.bucket.is_some() {
+        return Err("E answered D's bucket".into());
+    }
+    if got.namespace != Some(s9_view(&e, 6)?) {
+        return Err(format!("E's view: {:?}", got.namespace));
+    }
+    if !got.endpoints.is_empty() {
+        return Err(format!("E's endpoints: {:?}", got.endpoints));
+    }
+    // DENY: D's Deleting bucket is not answered, while D's view is
+    let got = read(d, Some(deleting))
+        .await
+        .map_err(|x| format!("D, Deleting bucket: {:?}", x.code()))?;
+    if got.bucket.is_some() || got.namespace.is_none() {
+        return Err(format!(
+            "D, Deleting bucket: bucket {} namespace {}",
+            got.bucket.is_some(),
+            got.namespace.is_some()
+        ));
+    }
+    // DENY (INV-MD-05): E's record at D's key
+    match read(d, Some(planted)).await {
+        Err(x) if x.code() == md::MD_OWNERSHIP_MISMATCH => {}
+        other => return Err(format!("E's record at D's key: {other:?}")),
+    }
+    // DENY: F's stand-in with no stripe 0 is malformed state
+    match read(f, None).await {
+        Err(x) if x.code() == md::MD_VALUE_MALFORMED => {}
+        other => return Err(format!("F with no stripe 0: {other:?}")),
+    }
+    // DENY: G has no stand-in, so no view
+    let got = read(g, None)
+        .await
+        .map_err(|x| format!("G: {:?}", x.code()))?;
+    if got.namespace.is_some() {
+        return Err("G answered a view with no stand-in".into());
+    }
+    Ok(())
 }
 
 /// A SEAM-04 §3.13-shaped page for `manifest`: MD stores the bytes verbatim and never decodes them (R12), so the

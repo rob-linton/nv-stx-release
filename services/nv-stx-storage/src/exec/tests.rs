@@ -542,20 +542,11 @@ impl Fx {
             .credits
             .unwrap_or_else(|| Arc::new(WorkerCredits::standard()));
         let live = sp.live.map(Arc::new);
-        let source: AuthoritySource = live.clone().map(|l| l as Arc<dyn ExecAuthority>);
         let peer = AuthenticatedPeer::for_test(
             lb_service().issuer,
             sp.peer.iter().map(|n| ns(*n)).collect(),
         );
-        let s = ExecSession::new(
-            peer,
-            sp.key,
-            sp.local,
-            source,
-            credits.clone(),
-            t0,
-            sp.limits,
-        );
+        let s = ExecSession::new(peer, sp.key, sp.local, credits.clone(), t0, sp.limits);
         Self {
             s,
             t0,
@@ -593,7 +584,10 @@ impl Fx {
         let Ok(ExecRequest::ReserveCredits(r)) = validate_envelope(&env, negotiated()) else {
             panic!("a valid ReserveCredits");
         };
-        self.s.reserve_credits(&env, r, at)
+        // the authority is passed per call, as storage passes its per-Dispatch view
+        let live = self.live.clone();
+        let source: AuthoritySource<'_> = live.as_deref().map(|l| l as &dyn ExecAuthority);
+        self.s.reserve_credits(source, &env, r, at)
     }
 
     fn reserve(&mut self, n: u8, attempt: u32, at: Instant) -> u64 {
@@ -605,7 +599,9 @@ impl Fx {
         let ExecRequest::Dispatch(d, kind) = req else {
             panic!("a Dispatch");
         };
-        admit(&mut self.s, env, d, kind, at)
+        let live = self.live.clone();
+        let source: AuthoritySource<'_> = live.as_deref().map(|l| l as &dyn ExecAuthority);
+        admit(&mut self.s, source, env, d, kind, at)
     }
 
     fn reads(&self) -> usize {
@@ -1974,4 +1970,393 @@ fn ct_io_59_w1_preserve_duplicate_attaches() {
     let mut again = put(A, "token-put-stage-a", GEN, Some(3), g2);
     set_attempt(&mut again, 2);
     deny_generation_exists(fx.admit(&again, fx.at(3)));
+}
+
+// =====================================================================================================================
+// D9 E3: the bed's CP-019-backed view (plan-d9-e3 §3), over CP-019's in-memory store of real encoded records and the
+// sealed skeleton fixture (SEAM-03 OD-MD-29; SEAM-01 INV-WS-40: `LbAdapterFixture::for_test` in cfg(test) code only)
+// =====================================================================================================================
+
+#[cfg(feature = "bed-config-source")]
+mod bed_view {
+    use super::*;
+
+    use core::num::NonZeroU16;
+    use std::future::Future;
+
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::NamespaceAuthorityStandIn;
+    use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
+    use nv_stx_cp_019_tikv_metadata::test_doubles::{
+        FixtureParts, LbAdapterFixture, MemPolicyStore,
+    };
+    use nv_stx_metadata::authority::{BucketRecordKey, NamespaceKey, PolicyStripeKey, StripeScope};
+    use nv_stx_metadata::lb_adapter::ReadAudit;
+    use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    use nv_stx_types::generation::ProviderProfileGeneration;
+    use nv_stx_types::id::ClusterId;
+
+    use crate::exec::bed_authority::{ExecReads, ExecView};
+
+    type Reads<'a> = ExecReads<MemPolicyStore, &'a LbAdapterFixture>;
+
+    fn block<F: Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    /// Namespace A's stand-in, equal to `profile()` and the claims' epoch and format, and A's endpoint row. Namespace
+    /// B has none: the peer is authorized for it, but no authority answers it.
+    fn fixture() -> LbAdapterFixture {
+        LbAdapterFixture::for_test(FixtureParts {
+            endpoints: vec![(endpoint().endpoint, endpoint().generation, ns(A))],
+            assignments: vec![],
+            credentials: vec![],
+            now_ms: 0,
+            ring_key: zeroize::Zeroizing::new([0x6b; 32]),
+            principal_mirrors: vec![],
+            tenant_mirrors: vec![],
+            namespace_owners: vec![],
+            namespace_authorities: vec![(
+                ns(A),
+                NamespaceAuthorityStandIn {
+                    profile_id: profile().profile_id,
+                    profile_version: profile().profile_version,
+                    trust_class: TrustClass::TrustedInfrastructure,
+                    namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+                    storage_format_version: NonZeroU16::new(1).unwrap(),
+                    authz_selection: Selection::None,
+                    read_audit: ReadAudit::NotRequired,
+                    storage_provider_profile_generation: ProviderProfileGeneration::new(5).unwrap(),
+                },
+            )],
+            token_root: vec![],
+            token_root_active: None,
+            cluster: ClusterId::from_bytes(raw(0xC1)).unwrap(),
+            holders: vec![],
+        })
+        .unwrap()
+    }
+
+    /// A's NsPolicy stripe 0 at generation 4 and A's bucket `BUCKET` in `state`, as real encoded records.
+    fn store(state: BucketState) -> MemPolicyStore {
+        let mut m = MemPolicyStore::default();
+        let key = PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(&ns(A))
+        .unwrap();
+        let value = encode_owned(
+            &ns(A),
+            &key,
+            &PolicyStripe {
+                policy_generation: 4,
+            },
+        )
+        .unwrap();
+        m.insert(key, value);
+        let key = BucketRecordKey {
+            bucket: tid(BUCKET),
+        }
+        .encode_in(&ns(A))
+        .unwrap();
+        let record = BucketRecord {
+            bucket_id: raw(BUCKET).to_vec(),
+            name: b"photos".to_vec(),
+            owner_principal: raw(0x50).to_vec(),
+            created_at_ns: 1,
+            versioning: Versioning::Enabled as i32,
+            encryption_profile: raw(0x0E).to_vec(),
+            pipeline_generation: 1,
+            bucket_policy_generation: 1,
+            state: state as i32,
+            context: bucket_ctx(BUCKET).to_cbe_vec(),
+        };
+        let value = encode_owned(&ns(A), &key, &record).unwrap();
+        m.insert(key, value);
+        m
+    }
+
+    fn peer(namespaces: &[u8]) -> AuthenticatedPeer {
+        AuthenticatedPeer::for_test(
+            lb_service().issuer,
+            namespaces.iter().map(|n| ns(*n)).collect(),
+        )
+    }
+
+    fn view_of(reads: &Reads<'_>, p: &AuthenticatedPeer, n: u8) -> ExecView {
+        block(reads.view(p, lb_service().admission, ns(n), Some(tid(BUCKET)))).unwrap()
+    }
+
+    fn live_a() -> LiveNamespace {
+        LiveNamespace {
+            profile: profile(),
+            policy_generation: PolicyGeneration::new(4).unwrap(),
+            storage_format: StorageFormatVersion(1),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        }
+    }
+
+    /// PRESERVE: the view answers its own scope's real values, from exactly one snapshot. DENY: another namespace of
+    /// the same tenant, the same bucket ID under it, another bucket, another endpoint and another service get `None`.
+    #[test]
+    fn the_view_answers_its_own_scope_and_bucket_only() {
+        let fx = fixture();
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        let v = view_of(&reads, &peer(&[A, B]), A);
+        assert_eq!(reads.store().snapshots(), 1, "one snapshot per Dispatch");
+        assert_eq!(v.namespace(&ns(A)), Some(live_a()));
+        assert_eq!(v.bucket(&ns(A), tid(BUCKET)), Some(bucket_ctx(BUCKET)));
+        assert_eq!(
+            v.endpoint(&ns(A), endpoint().endpoint),
+            Some(endpoint().generation)
+        );
+        assert_eq!(
+            v.admission(&lb_service().issuer),
+            Some(lb_service().admission)
+        );
+        assert_eq!(v.namespace(&ns(B)), None);
+        assert_eq!(v.bucket(&ns(B), tid(BUCKET)), None);
+        assert_eq!(v.bucket(&ns(A), tid(0x15)), None);
+        assert_eq!(v.endpoint(&ns(B), endpoint().endpoint), None);
+        assert_eq!(v.endpoint(&ns(A), tid(0x0D)), None);
+        assert_eq!(v.admission(&worker()), None);
+        // DENY: an admission the session holds for another service is never answered as the peer's, even when the
+        // peer itself asks (the view's second condition); PRESERVE above: the peer's own admission is
+        let foreign = AdmissionRef {
+            service: worker(),
+            ..lb_service().admission
+        };
+        let p = peer(&[A]);
+        let v = block(reads.view(&p, foreign, ns(A), Some(tid(BUCKET)))).unwrap();
+        assert_eq!(v.admission(&lb_service().issuer), None);
+        assert_eq!(v.admission(&worker()), None);
+        assert_eq!(v.namespace(&ns(A)), Some(live_a()));
+    }
+
+    /// DENY: a scope the peer is not authorized for reads nothing (zero snapshots) and answers nothing. PRESERVE: the
+    /// same read for an authorized peer opens exactly one snapshot and answers.
+    #[test]
+    fn an_unauthorized_scope_reads_nothing() {
+        let fx = fixture();
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        let v = view_of(&reads, &peer(&[B]), A);
+        assert_eq!(
+            reads.store().snapshots(),
+            0,
+            "the acceptance rule runs before any read"
+        );
+        assert_eq!(v.namespace(&ns(A)), None);
+        assert_eq!(v.bucket(&ns(A), tid(BUCKET)), None);
+        assert_eq!(v.endpoint(&ns(A), endpoint().endpoint), None);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert_eq!(reads.store().snapshots(), 1);
+        assert_eq!(v.namespace(&ns(A)), Some(live_a()));
+    }
+
+    /// DENY: a `Deleting` or `Tombstoned` bucket is not answered (a `Deleting` record keeps its context). PRESERVE: the
+    /// same record `Active` is.
+    #[test]
+    fn only_an_active_bucket_is_answered() {
+        let fx = fixture();
+        for (state, want) in [
+            (BucketState::Deleting, None),
+            (BucketState::Tombstoned, None),
+            (BucketState::Active, Some(bucket_ctx(BUCKET))),
+        ] {
+            let reads = ExecReads::new(store(state), &fx);
+            let v = view_of(&reads, &peer(&[A]), A);
+            assert_eq!(v.bucket(&ns(A), tid(BUCKET)), want, "{state:?}");
+        }
+    }
+
+    /// DENY: a store failure is `Err` (row 0 in `admit`), never an empty view.
+    #[test]
+    fn a_store_failure_is_an_error() {
+        let fx = fixture();
+        let mut m = store(BucketState::Active);
+        m.set_down(true);
+        let reads = ExecReads::new(m, &fx);
+        let (r, events) = captured(|| {
+            block(reads.view(
+                &peer(&[A]),
+                lb_service().admission,
+                ns(A),
+                Some(tid(BUCKET)),
+            ))
+        });
+        assert_eq!(r.unwrap_err(), ReadFailed);
+        // plan L1: the log line names the code and the scope, at warn (an availability failure)
+        assert!(
+            events.contains("WARN") && events.contains("MD_QUORUM_UNAVAILABLE"),
+            "{events}"
+        );
+        assert!(
+            events.contains(&format!("{:?}", ns(A).namespace)),
+            "{events}"
+        );
+    }
+
+    /// DENY (INV-MD-05): B's correctly stamped record planted at A's key is refused, and the error line carries the
+    /// code and the scope IDs only, never the bucket's name (plan L1, SEAM-18 INV-TEL-10). PRESERVE: the unplanted store
+    /// answers A's bucket (`the_view_answers_its_own_scope_and_bucket_only`).
+    #[test]
+    fn an_integrity_failure_is_logged_with_the_code_and_scope_only() {
+        let fx = fixture();
+        let mut m = store(BucketState::Active);
+        let key_of = |n: u8| {
+            BucketRecordKey {
+                bucket: tid(BUCKET),
+            }
+            .encode_in(&ns(n))
+            .unwrap()
+        };
+        let record = BucketRecord {
+            bucket_id: raw(BUCKET).to_vec(),
+            name: b"secret-bucket-name".to_vec(),
+            owner_principal: raw(0x50).to_vec(),
+            created_at_ns: 1,
+            versioning: Versioning::Enabled as i32,
+            encryption_profile: raw(0x0E).to_vec(),
+            pipeline_generation: 1,
+            bucket_policy_generation: 1,
+            state: BucketState::Active as i32,
+            context: bucket_ctx(BUCKET).to_cbe_vec(),
+        };
+        let b_value = encode_owned(&ns(B), &key_of(B), &record).unwrap();
+        m.insert(key_of(A), b_value);
+        let reads = ExecReads::new(m, &fx);
+        let (r, events) = captured(|| {
+            block(reads.view(
+                &peer(&[A]),
+                lb_service().admission,
+                ns(A),
+                Some(tid(BUCKET)),
+            ))
+        });
+        assert_eq!(r.unwrap_err(), ReadFailed);
+        assert!(
+            events.contains("ERROR") && events.contains("MD_OWNERSHIP_MISMATCH"),
+            "{events}"
+        );
+        assert!(
+            events.contains(&format!("{:?}", ns(A).namespace)),
+            "{events}"
+        );
+        assert!(!events.contains("secret-bucket-name"), "{events}");
+    }
+
+    /// DENY (fail closed until the carried guard set and SEAM-03's `WriterLock` exist): both step 6 reads refuse.
+    #[test]
+    fn the_step_6_reads_fail_closed() {
+        let fx = fixture();
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        let v = view_of(&reads, &peer(&[A]), A);
+        assert_eq!(v.guard_digest(&ns(A), tid(BUCKET)), Err(ReadFailed));
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        assert_eq!(v.writer_fence(&ns(A), tid(BUCKET), &key), Err(ReadFailed));
+        // D9-3a's row w: "no version at this generation" is never assumed either
+        let generation = InternalGenerationId::from_bytes(raw(GEN)).unwrap();
+        assert_eq!(
+            v.version_at(&ns(A), tid(BUCKET), &key, generation),
+            Err(ReadFailed)
+        );
+    }
+
+    /// PRESERVE (SEAM-02 §3.13): the kernel's `revalidate` mints a fresh context from the lb's claim over the view.
+    /// DENY: the same claim while the bucket is `Deleting` is the concealed scope mismatch.
+    #[test]
+    fn revalidate_over_the_view() {
+        let fx = fixture();
+        let p = peer(&[A]);
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+        let reads = ExecReads::new(store(BucketState::Active), &fx);
+        let v = view_of(&reads, &p, A);
+        let ctx = authority::revalidate(&lb_claim(A), &p, &v, &local().service, deadline).unwrap();
+        assert_eq!(ctx.bucket(), Some(&bucket_ctx(BUCKET)));
+        assert_eq!(*ctx.admission(), local().service.admission);
+        let reads = ExecReads::new(store(BucketState::Deleting), &fx);
+        let v = view_of(&reads, &p, A);
+        let e =
+            authority::revalidate(&lb_claim(A), &p, &v, &local().service, deadline).unwrap_err();
+        assert_eq!(e, DomainError::ScopeMismatch);
+    }
+
+    fn admit_over(
+        fx: &mut Fx,
+        view: Option<&ExecView>,
+        env: &proto::Envelope,
+    ) -> Result<Admission, Refused> {
+        let Ok(ExecRequest::Dispatch(d, kind)) = validate_envelope(env, negotiated()) else {
+            panic!("a valid Dispatch");
+        };
+        let at = fx.at(1);
+        admit(
+            &mut fx.s,
+            view.map(|v| v as &dyn ExecAuthority),
+            env,
+            d,
+            kind,
+            at,
+        )
+    }
+
+    /// End to end through `admit` (plan §3): a valid GET over the view passes rows 1, a and c, capability steps 1-5
+    /// and step 6's namespace and policy-generation reads, then refuses at the guard digest (fail closed: 12 +
+    /// `AUZ_DEPENDENCY_UNAVAILABLE`), the documented E3 state. With a failed prefetch (`None` passed for this call)
+    /// the same GET refuses at row 0.
+    #[test]
+    fn a_valid_get_over_the_view_refuses_at_step_6() {
+        let store_fx = fixture();
+        let reads = ExecReads::new(store(BucketState::Active), &store_fx);
+        let mut fx = Fx::std();
+        let g = fx.reserve(A, 1, fx.t0);
+        let v = view_of(&reads, &fx.s.peer, A);
+        deny(
+            admit_over(&mut fx, Some(&v), &get(A, "token-get-a", g)),
+            AdmitCheck::Capability,
+            RpcStatus::AuthorityUnavailable,
+            auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        );
+        let mut fx = Fx::std();
+        let g = fx.reserve(A, 1, fx.t0);
+        deny(
+            admit_over(&mut fx, None, &get(A, "token-get-a", g)),
+            AdmitCheck::Authority,
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        );
+    }
+
+    /// Concealment (plan L2: the encoded refusal bytes, not the check): a scope the peer is not authorized for (row 1)
+    /// and an authorized scope no authority answers (row c) are byte-identical, both before any capability check.
+    #[test]
+    fn an_unauthorized_scope_and_an_unanswered_scope_look_the_same() {
+        let store_fx = fixture();
+        let reads = ExecReads::new(store(BucketState::Active), &store_fx);
+        let not_peers = {
+            let mut fx = Fx::from(Spec {
+                peer: vec![B],
+                ..spec()
+            });
+            let v = view_of(&reads, &fx.s.peer, A);
+            concealed_at(
+                admit_over(&mut fx, Some(&v), &get(A, "token-get-a", 1)),
+                AdmitCheck::Namespace,
+            )
+        };
+        let unanswered = {
+            let mut fx = Fx::std();
+            let g = fx.reserve(B, 1, fx.t0);
+            let v = view_of(&reads, &fx.s.peer, B);
+            concealed_at(
+                admit_over(&mut fx, Some(&v), &get(B, "token-get-b", g)),
+                AdmitCheck::Epoch,
+            )
+        };
+        assert_eq!(wire(&not_peers), wire(&unanswered));
+    }
 }

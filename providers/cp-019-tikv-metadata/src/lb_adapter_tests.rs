@@ -2460,4 +2460,197 @@ mod policy_state {
             stand_in(0x60).view(PolicyGeneration::new(4).unwrap())
         );
     }
+
+    /// SEAM-03 0.30 §3.16 item (g), D9 E3: storage's exec reads, over the same seeded store and stand-ins.
+    #[cfg(feature = "bed-config-source")]
+    mod exec_reads {
+        use super::*;
+        use crate::lb_adapter::exec_reads::{ExecFacts, read_exec_facts};
+
+        fn facts<G: GuardStandIns>(
+            m: &Mem,
+            g: G,
+            s: (u8, u8),
+            b: Option<u8>,
+        ) -> Result<ExecFacts, NvStxError> {
+            run(read_exec_facts(&m, &g, &ns(s), b.map(bucket)))
+        }
+
+        /// A's bucket `b` with `state` (catalog-free: the exec read is by ID).
+        fn put_record(
+            m: &mut Mem,
+            owner: (u8, u8),
+            under: (u8, u8),
+            key_b: u8,
+            id_b: u8,
+            state: BucketState,
+        ) {
+            m.put(
+                ns(owner),
+                BucketRecordKey {
+                    bucket: bucket(key_b),
+                }
+                .encode_in(&ns(under))
+                .unwrap(),
+                &BucketRecord {
+                    bucket_id: vec![id_b; 16],
+                    name: b"other".to_vec(),
+                    owner_principal: vec![0x50; 16],
+                    created_at_ns: 1,
+                    versioning: Versioning::Enabled as i32,
+                    encryption_profile: vec![0x0E; 16],
+                    pipeline_generation: 2,
+                    bucket_policy_generation: 1,
+                    state: state as i32,
+                    context: ctx(id_b, 5).to_cbe_vec(),
+                },
+            );
+        }
+
+        // PRESERVE: the namespace view at stripe 0's generation and the Active bucket's context, in one snapshot
+        #[test]
+        fn an_owned_active_bucket_and_its_namespace_are_answered() {
+            let m = seeded();
+            let f = facts(&m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap();
+            assert_eq!(
+                f.namespace,
+                Some(stand_in(0x60).view(PolicyGeneration::new(4).unwrap()))
+            );
+            assert_eq!(f.bucket, Some(ctx(PHOTOS, 5)));
+            assert_eq!(m.snapshots.load(Ordering::SeqCst), 1, "one snapshot");
+        }
+
+        // DENY: another namespace's bucket ID asked under B is simply absent there (its key is under A); B's own
+        // namespace view still answers with B's generation (PRESERVE of the scope's own facts)
+        #[test]
+        fn a_bucket_of_another_namespace_is_not_answered() {
+            let m = seeded();
+            let f = facts(&m, &Stand { tenant: true }, NS_B, Some(PHOTOS)).unwrap();
+            assert_eq!(f.bucket, None);
+            assert_eq!(
+                f.namespace,
+                Some(stand_in(0x61).view(PolicyGeneration::new(6).unwrap()))
+            );
+        }
+
+        // DENY: a Deleting or Tombstoned record is not answered; PRESERVE: the same record Active is
+        #[test]
+        fn only_an_active_bucket_is_answered() {
+            for (state, want) in [
+                (BucketState::Deleting, false),
+                (BucketState::Tombstoned, false),
+                (BucketState::Active, true),
+            ] {
+                let mut m = seeded();
+                put_record(&mut m, NS_A, NS_A, 0x40, 0x40, state);
+                let f = facts(&m, &Stand { tenant: true }, NS_A, Some(0x40)).unwrap();
+                assert_eq!(f.bucket.is_some(), want, "{state:?}");
+            }
+        }
+
+        // DENY: a record under a bucket's key naming another bucket ID is malformed state, never answered
+        #[test]
+        fn a_record_naming_another_bucket_is_refused() {
+            let mut m = seeded();
+            put_record(&mut m, NS_A, NS_A, 0x40, 0x41, BucketState::Active);
+            let e = facts(&m, &Stand { tenant: true }, NS_A, Some(0x40)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        }
+
+        // DENY (INV-MD-05): B's own correctly stamped record (the encoder builds it only at B's key), planted at A's
+        // key, is refused by the owner check; PRESERVE: at B's key it answers under B
+        #[test]
+        fn a_record_stamped_with_another_owner_is_refused() {
+            let _g = callsite_lock();
+            let mut m = seeded();
+            put_record(&mut m, NS_B, NS_B, 0x40, 0x40, BucketState::Active);
+            let key_of = |s| {
+                BucketRecordKey {
+                    bucket: bucket(0x40),
+                }
+                .encode_in(&ns(s))
+                .unwrap()
+            };
+            let ok = facts(&m, &Stand { tenant: true }, NS_B, Some(0x40)).unwrap();
+            assert_eq!(ok.bucket, Some(ctx(0x40, 5)));
+            let b_value = m.map[&key_of(NS_B)].clone();
+            m.map.insert(key_of(NS_A), b_value);
+            let e = facts(&m, &Stand { tenant: true }, NS_A, Some(0x40)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_OWNERSHIP_MISMATCH);
+        }
+
+        // DENY: no stand-in for the scope gives no namespace (the caller refuses; never a default), and no stripe is
+        // read for it; an absent bucket is None
+        #[test]
+        fn no_stand_in_gives_no_namespace_and_reads_no_stripe() {
+            let m = seeded();
+            let stand = Stand { tenant: true };
+            let f = facts(&m, &WithView(&stand, None), NS_A, Some(0x7E)).unwrap();
+            assert_eq!(f.namespace, None);
+            assert_eq!(f.bucket, None);
+            let stripe0 = PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            assert_eq!(m.reads_of(&stripe0), 0);
+        }
+
+        // DENY: a namespace with a stand-in but no NsPolicy stripe 0 is malformed state (a structural key)
+        #[test]
+        fn a_missing_stripe_zero_is_malformed() {
+            let mut m = seeded();
+            let stripe0 = PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            m.map.remove(&stripe0);
+            let e = facts(&m, &Stand { tenant: true }, NS_A, None).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        }
+
+        // DENY: a lost quorum is an error, never empty facts
+        #[test]
+        fn a_store_failure_is_an_error() {
+            let mut m = seeded();
+            m.down = true;
+            let e = facts(&m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_QUORUM_UNAVAILABLE);
+        }
+
+        // PRESERVE: the fixture's endpoint row of A; DENY: none for B, and none from a source that holds no rows
+        #[test]
+        fn endpoints_are_the_asked_scopes_only() {
+            let fx = fixture();
+            let mut m = seeded();
+            let f = facts(&m, &fx, NS_A, None).unwrap();
+            assert_eq!(
+                f.endpoints,
+                vec![(endpoint(0x45), EndpointGeneration::new(7).unwrap())]
+            );
+            m.map.clear();
+            let stand = Stand { tenant: true };
+            let none = facts(&m, &WithView(&stand, None), NS_B, None).unwrap();
+            assert!(none.endpoints.is_empty());
+            assert!((&fx).endpoints_of(&ns(NS_B)).is_empty());
+            assert!(NoStandIns.endpoints_of(&ns(NS_A)).is_empty());
+        }
+
+        // DENY (INV-DM-11): a confidential stand-in is refused, as ReadPolicyState refuses it; PRESERVE: the same
+        // stand-in trusted-infrastructure answers
+        #[test]
+        fn a_confidential_stand_in_is_refused() {
+            let m = seeded();
+            let stand = Stand { tenant: true };
+            let mut confidential = stand_in(0x60);
+            confidential.trust_class = TrustClass::ConfidentialNamespace;
+            let e = facts(&m, &WithView(&stand, Some(confidential)), NS_A, None).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+            let ok = facts(&m, &WithView(&stand, Some(stand_in(0x60))), NS_A, None).unwrap();
+            assert!(ok.namespace.is_some());
+        }
+    }
 }

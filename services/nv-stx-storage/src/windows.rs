@@ -135,7 +135,7 @@ fn pool(b: WindowBudget) -> Result<HostPool, ConfigError> {
     .map_err(ConfigError::Pool)
 }
 
-/// Where a received window goes: the PUT engine (`PutSession::write`, after X5-b2). It reads the window's bytes during
+/// Where a received window goes: the PUT engine (its session's `write`, after X5-b2). It reads the window's bytes during
 /// the call and keeps no reference to them; the lease is released when it returns.
 pub(crate) trait WindowSink {
     /// Takes one window, in stream order.

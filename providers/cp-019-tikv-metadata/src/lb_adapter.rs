@@ -69,6 +69,12 @@ use nv_stx_types::{
 #[path = "lb_adapter_resolve.rs"]
 mod resolve;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
+
+/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a bed-only read beside the adapter, sharing its value
+/// path; not an adapter operation.
+#[cfg(feature = "bed-config-source")]
+#[path = "exec_reads.rs"]
+pub mod exec_reads;
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
@@ -190,6 +196,11 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
     /// The eight namespace-authority facts with no record body yet (SEAM-03 0.25 §3.16, OD-MD-36), looked up by the
     /// endpoint's own `scope`; `None` when no value is held, which `ReadPolicyState` refuses (never a default).
     fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn>;
+    /// The endpoints of `scope`'s namespace at their current generation (SEAM-03 0.30 §3.16 item (g), OD-MD-29 item
+    /// (1)), for storage's exec reads. None by default: a source that holds no endpoint rows answers no endpoint.
+    fn endpoints_of(&self, _scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        Vec::new()
+    }
 }
 
 /// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
