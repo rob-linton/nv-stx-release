@@ -962,6 +962,10 @@ struct Conn {
     /// Since when `recv` has found a packet already waiting on every call (the timer deferred); `None` once it found
     /// none, and after a send that blocked (its packets queued unread, so the window starts again).
     reading_since: std::cell::Cell<Option<Instant>>,
+    /// The one packet buffer of the GET `WindowPosted` frames ([`Conn::send_window`]), reused for every window and
+    /// wiped once, when the connection drops. Every other frame gets its own packet, wiped after its send.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    send_buf: std::cell::RefCell<Zeroizing<Vec<u8>>>,
 }
 
 /// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
@@ -985,11 +989,47 @@ impl Conn {
         }
     }
 
+    /// Sends one frame in a packet of its own, wiped right after the send. Every frame but a GET `WindowPosted` goes
+    /// this way: HELLO_ACK carries the permit key, and a Response, SESSION_ERROR or other event may carry a token or
+    /// a credential (the D9-1b acceptor's zeroized buffers, #576).
     fn send_frame(&self, header: &FrameHeader, body: &[u8]) -> bool {
         let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
         packet.extend_from_slice(&header.encode());
         packet.extend_from_slice(body);
-        let sent = send_packet(&self.sock, &packet, SEND_IDLE);
+        self.send_wiped(header, &mut packet)
+    }
+
+    /// Sends `packet`, then wipes it, whatever the send's outcome.
+    fn send_wiped(&self, header: &FrameHeader, packet: &mut [u8]) -> bool {
+        let sent = self.send_logged(header, packet);
+        packet.zeroize();
+        sent
+    }
+
+    /// Sends a GET `WindowPosted` event frame from the connection's one reused packet buffer, sized once to the
+    /// session's largest frame so it never reallocates (a reallocation would free an unwiped copy). The frame holds
+    /// object bytes, a CRC and offsets only, so the buffer is wiped once, when the connection drops, instead of after
+    /// every 60 KiB window (D36 per-window cost: the per-frame packet and its wipe were about 60% of the send loop's
+    /// CPU). The bytes are those [`Conn::send_frame`] would send for the same header and event.
+    #[cfg(feature = "bed-config-source")]
+    fn send_window(&self, header: &FrameHeader, ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
+        let mut buf = self.send_buf.borrow_mut();
+        let need = HEADER_LEN.saturating_add(ev.encoded_len());
+        if buf.capacity() < need {
+            let frame = usize::try_from(self.session.decode_limits().body_bound()).unwrap_or(0);
+            buf.zeroize();
+            **buf = Vec::with_capacity(need.max(HEADER_LEN.saturating_add(frame)));
+        }
+        buf.clear();
+        buf.extend_from_slice(&header.encode());
+        if ev.encode(&mut **buf).is_err() {
+            return false;
+        }
+        self.send_logged(header, &buf)
+    }
+
+    fn send_logged(&self, header: &FrameHeader, packet: &[u8]) -> bool {
+        let sent = send_packet(&self.sock, packet, SEND_IDLE);
         if !sent.as_ref().is_ok_and(Duration::is_zero) {
             // the send blocked: what the peer sent meanwhile is read before the timer runs (`recv`)
             self.reading_since.set(None);
@@ -1241,6 +1281,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         started: Instant::now(),
         buf: Zeroizing::new(Vec::new()),
         reading_since: std::cell::Cell::new(None),
+        send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
     };
     conn.size_buffer();
     #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
@@ -1942,8 +1983,17 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
-        let body = ev.encode_to_vec();
-        let Ok(len) = u32::try_from(body.len()) else {
+        // a GET window (object bytes only) goes out of the connection's reused buffer; every other event (Accepted
+        // carries the payload-channel token) keeps its own packet, wiped after the send
+        let window = matches!(
+            ev.event,
+            Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(
+                _
+            ))
+        );
+        let body = (!window).then(|| ev.encode_to_vec());
+        let Ok(len) = u32::try_from(body.as_ref().map_or_else(|| ev.encoded_len(), Vec::len))
+        else {
             return false;
         };
         loop {
@@ -1981,8 +2031,11 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
             );
             return false;
         };
-        // send_frame logs its own failure
-        self.conn.send_frame(&h, &body)
+        // send_frame and send_window log their own failure
+        match body {
+            Some(body) => self.conn.send_frame(&h, &body),
+            None => self.conn.send_window(&h, &ev),
+        }
     }
 }
 
@@ -2517,6 +2570,7 @@ mod tests {
                 .expect("clock"),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         };
         conn.size_buffer();
         let h = FrameHeader::new(FrameType::Hello, 0, 0, 8, DecodeLimits::PRE_HELLO).expect("hdr");
@@ -2718,6 +2772,7 @@ mod tests {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -2792,5 +2847,121 @@ mod tests {
         let blocked = slow_operation("live-blocked", false);
         assert!(blocked.closed, "{blocked:?}");
         assert!(!blocked.answered, "{blocked:?}");
+    }
+
+    /// A Ready-free connection for the send-path tests (no session state is read by a send).
+    fn send_conn(tag: &str) -> (Conn, SeqpacketSocket) {
+        let (me, peer) = pair(tag);
+        let conn = Conn {
+            sock: me,
+            session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        };
+        (conn, peer)
+    }
+
+    fn recv_packet(peer: &SeqpacketSocket) -> Vec<u8> {
+        let mut buf = vec![0u8; HEADER_LEN + frame::DEFAULT_MAX_FRAME_BODY as usize + 1];
+        let n = peer.recv(&mut buf).expect("recv");
+        buf.truncate(n);
+        buf
+    }
+
+    /// The packet main built for every frame: the header's 24 bytes, then the body.
+    fn main_packet(h: &FrameHeader, body: &[u8]) -> Vec<u8> {
+        let mut p = h.encode().to_vec();
+        p.extend_from_slice(body);
+        p
+    }
+
+    #[test]
+    fn send_frame_bytes_are_mains_for_every_frame_type() {
+        let (conn, peer) = send_conn("bytes");
+        let body: Vec<u8> = (0..40u8).collect();
+        for (ft, stream) in [
+            (FrameType::HelloAck, 0),
+            (FrameType::HelloFinish, 0),
+            (FrameType::Request, 7),
+            (FrameType::Response, 7),
+            (FrameType::Event, 7),
+            (FrameType::Cancel, 7),
+            (FrameType::StreamCredit, 7),
+            (FrameType::Ping, 0),
+            (FrameType::Pong, 0),
+            (FrameType::GoAway, 0),
+            (FrameType::SessionError, 0),
+        ] {
+            let h = FrameHeader::new(ft, 0, stream, 40, DecodeLimits::PRE_HELLO).expect("hdr");
+            assert!(conn.send_frame(&h, &body), "{ft:?}");
+            assert_eq!(recv_packet(&peer), main_packet(&h, &body), "{ft:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_packet_is_wiped_after_its_send() {
+        let (conn, peer) = send_conn("wipe");
+        let h = FrameHeader::new(
+            FrameType::Response,
+            END_STREAM,
+            7,
+            64,
+            DecodeLimits::PRE_HELLO,
+        )
+        .expect("hdr");
+        let sent = main_packet(&h, &[0xA5; 64]);
+        let mut packet = sent.clone();
+        assert!(conn.send_wiped(&h, &mut packet));
+        assert_eq!(recv_packet(&peer), sent, "the peer gets the frame");
+        assert!(
+            packet.iter().all(|b| *b == 0),
+            "the packet is zero after the send"
+        );
+        // a failed send wipes too
+        drop(peer);
+        let mut packet = sent.clone();
+        assert!(!conn.send_wiped(&h, &mut packet));
+        assert!(
+            packet.iter().all(|b| *b == 0),
+            "the packet is zero after a failed send"
+        );
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_get_window_from_the_reused_buffer_has_mains_bytes() {
+        use nv_stx_rpc::proto::exec as px;
+        let (conn, peer) = send_conn("window");
+        let window = |seq: u32, len: usize| px::StreamEvent {
+            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset: u64::from(seq) * 61_440,
+                len: u32::try_from(len).expect("len"),
+                window: (0..len).map(|i| (i % 251) as u8 ^ seq as u8).collect(),
+                crc32c: 0x1234_5678 ^ seq,
+            })),
+        };
+        let mut cap = None;
+        // a full window, then a short one: the short frame carries no byte of the longer one before it
+        for (seq, len) in [(0, 61_440), (1, 100), (2, 61_440)] {
+            let ev = window(seq, len);
+            let body = ev.encode_to_vec();
+            let h = FrameHeader::new(
+                FrameType::Event,
+                0,
+                7,
+                u32::try_from(body.len()).expect("len"),
+                DecodeLimits::PRE_HELLO,
+            )
+            .expect("hdr");
+            assert!(conn.send_window(&h, &ev));
+            assert_eq!(recv_packet(&peer), main_packet(&h, &body), "window {seq}");
+            // sized once to the largest frame: never reallocated, so no unwiped copy is freed
+            let now = conn.send_buf.borrow().capacity();
+            assert!(now >= HEADER_LEN + frame::DEFAULT_MAX_FRAME_BODY as usize);
+            assert_eq!(*cap.get_or_insert(now), now, "window {seq}");
+        }
     }
 }
