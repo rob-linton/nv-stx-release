@@ -576,7 +576,21 @@ fn schema_ids_match_the_generated_registry() {
         // 0.13: the inline ManifestPage (SEAM-04's page body, verbatim) and RecordDirectory
         ns(0x20, 0x0401, "SEAM-04 page body"),
         ns(0x22, 0x0307, "RecordDirectoryEntry"),
+        // the multipart pilot (#755): its code constants, so a body allocated in code but missing here fails
+        ns(
+            0x30,
+            nv_stx_metadata::records::multipart::MULTIPART_UPLOAD_SCHEMA_ID,
+            "MultipartUpload",
+        ),
+        ns(
+            0x31,
+            nv_stx_metadata::records::multipart::MULTIPART_PART_SCHEMA_ID,
+            "MultipartPart",
+        ),
         ns(0x45, 0x030B, "S3CredentialById"),
+        // WP-D0-11 (e): the outbox bodies (outbox.v1.proto)
+        ns(0x70, 0x030F, "OutboxEvent"),
+        ns(0x71, 0x0310, "OutboxPartitionHead"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
     ];
     assert_eq!(listed, want);
