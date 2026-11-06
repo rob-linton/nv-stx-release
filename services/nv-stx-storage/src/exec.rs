@@ -422,6 +422,11 @@ pub(crate) enum AdmittedTarget {
         /// The decoded length the PUT declares.
         declared_len: u64,
     },
+    /// PILOT (XO ruling R2): a unary DELETE of `DeleteTarget.generation`, the head the lb resolved as current.
+    Delete {
+        /// The generation the DELETE removes while it is still current.
+        generation: InternalGenerationId,
+    },
 }
 
 /// The outcome of a `Dispatch` that passed every check.
@@ -749,8 +754,13 @@ pub(crate) fn admit(
                 };
                 (&t.bucket, &t.key, &t.generation, Some(len), None)
             }
+            // PILOT (XO ruling R2): the unary key DELETE of the generation the lb resolved as current
+            (TargetKind::Delete, Some(px::target_identity::Kind::Delete(t))) => {
+                (&t.bucket, &t.key, &t.generation, None, None)
+            }
             _ => return Err(structure()),
         };
+    let delete = kind == TargetKind::Delete;
     // SEAM-08 INV-RPC-24: (a) the route names this worker at its current generation
     let chosen = d
         .route
@@ -797,13 +807,17 @@ pub(crate) fn admit(
     };
     // the range the request touches. A GET: the target's, else the claim's authorized range; with neither, nothing to
     // bound. A PUT: [0, declared length), which the token's range must contain
+    // A DELETE reads and writes no byte: [0, 0), within any range its token binds from 0
     let range = match (declared_len, target_range) {
+        _ if delete => ByteRange::new(0, 0),
         (Some(len), _) => ByteRange::new(0, len),
         (None, Some(r)) => ByteRange::new(r.start, r.end_exclusive),
         (None, None) => claim.authorized_range,
     }
     .ok_or_else(|| capability_invalid(AdmitCheck::Capability))?;
+    // a DELETE token's ops are exactly DELETE (SEAM-14 K2), paid from a Write grant
     let (ops, class) = match declared_len {
+        _ if delete => (CapOps::DELETE, CreditClass::Write),
         Some(_) => (CapOps::STAGE, CreditClass::Write),
         None => (CapOps::READ, CreditClass::Read),
     };
@@ -917,6 +931,8 @@ pub(crate) fn admit(
     // authorized namespace's bucket; after row 2, so a duplicate of an admitted attempt attaches instead (plan §6.2).
     // W6's expected-absent E2 write stays the authoritative refusal
     let target = match declared_len {
+        // the DELETE's own transaction checks the head still names `generation` (XO ruling R2)
+        _ if delete => AdmittedTarget::Delete { generation },
         Some(declared_len) => {
             match source.version_at(&scope, bucket, &object.key, generation) {
                 Ok(None) => {}

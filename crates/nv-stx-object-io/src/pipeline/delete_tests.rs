@@ -1,0 +1,165 @@
+//! The pilot DELETE (XO ruling R2) over the publication tests' in-memory `MetadataAuthority` double: a PUT is
+//! published through the real `publish`, then deleted.
+
+use super::*;
+
+use nv_stx_metadata::authority::{Record, RecordKey};
+use nv_stx_metadata::records::policy_state::BucketState;
+use nv_stx_types::Cbe;
+
+use crate::pipeline::publication::publish;
+use crate::pipeline::publication::tests::{
+    Case, KEY, Mem, block_on, bucket_ctx, context, head_key, read,
+};
+
+const GEN_A: u8 = 0x31;
+const GEN_B: u8 = 0x32;
+
+fn generation(g: u8) -> InternalGenerationId {
+    InternalGenerationId::from_bytes([g; 16]).unwrap()
+}
+
+/// The bucket's record, with `versioning`, as the bed seeds it.
+fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+    let b = bucket_ctx();
+    let rec = BucketRecord {
+        bucket_id: b.bucket.as_bytes().to_vec(),
+        name: b"photos".to_vec(),
+        owner_principal: vec![6; 16],
+        created_at_ns: 1,
+        versioning: versioning as i32,
+        encryption_profile: b.encryption.id.as_bytes().to_vec(),
+        pipeline_generation: b.pipeline_generation.get(),
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: b.to_cbe_vec(),
+    };
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+/// Publishes a 5-byte PUT at generation `g` (commit `c`).
+fn put(md: &Mem, ctx: &RequestContext, g: u8, c: u8) {
+    let case = Case::new(g, c, &[5]);
+    block_on(publish(md, &case.req(ctx))).unwrap();
+}
+
+fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxError> {
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(delete_current(
+        md,
+        &DeleteRequest {
+            ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
+        },
+    ))
+}
+
+fn version_key(g: u8) -> ObjectVersionKey {
+    ObjectVersionKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: generation(g),
+    }
+}
+
+/// ALLOW (R2): on an unversioned bucket, a DELETE bound to the current generation removes the version, its order row
+/// and its release row, and leaves the head with no current version, in one commit carrying the DELETE's own marker.
+/// A second DELETE then finds nothing current: `IO_NOT_FOUND`.
+#[test]
+fn r2_allow_unversioned_delete_of_the_current_generation_removes_it() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_some());
+    let rows_before = md.0.lock().unwrap().rows.len();
+
+    let o = delete(&md, &ctx, GEN_A).unwrap();
+    assert_eq!(o.generation, generation(GEN_A));
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(head.record.current.is_empty() && head.record.null_version.is_empty());
+    assert_eq!(head.record.last_version_seq, 1);
+    assert_eq!(head.record.last_commit_id, vec![0xD0; 16]);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    {
+        let s = md.0.lock().unwrap();
+        // version, order and release removed; the head rewritten in place; the DELETE's marker added
+        assert_eq!(s.rows.len(), rows_before - 3 + 1);
+        let m = s.markers.last().unwrap();
+        assert_eq!(m.commit_id, vec![0xD0; 16]);
+        assert_eq!(m.generation, vec![GEN_A; 16]);
+    }
+    assert_eq!(
+        delete(&md, &ctx, GEN_A).unwrap_err().code(),
+        io::IO_NOT_FOUND
+    );
+}
+
+/// Review HIGH-1: after an overwrite and a DELETE, the key takes a new PUT. The overwritten version's order row still
+/// holds sequence 1, so the head must keep `last_version_seq` (2) for the new PUT to take sequence 3; a deleted head
+/// would restart at 1 and conflict on every retry.
+#[test]
+fn r2_a_put_after_overwrite_and_delete_publishes() {
+    const GEN_C: u8 = 0x33;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    put(&md, &ctx, GEN_B, 0x42);
+    delete(&md, &ctx, GEN_B).unwrap();
+    put(&md, &ctx, GEN_C, 0x43);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.current, vec![GEN_C; 16]);
+    assert_eq!(head.record.last_version_seq, 3);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_C)).is_some());
+}
+
+/// DENY (R2): a DELETE on a versioning-enabled bucket is refused `ERR_UNSUPPORTED` and removes nothing, so no token
+/// ever creates a delete marker.
+#[test]
+fn r2_deny_versioned_bucket_is_unsupported_and_removes_nothing() {
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let ctx = context();
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, v);
+        put(&md, &ctx, GEN_A, 0x41);
+        let e = delete(&md, &ctx, GEN_A).unwrap_err();
+        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{v:?}");
+        assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_some());
+        assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    }
+}
+
+/// DENY (R2): once a later PUT made another generation current, a DELETE bound to the old one is refused
+/// `IO_PUBLISH_CONFLICT` (the lb resolves again) and the current version stays.
+#[test]
+fn r2_deny_generation_moved_is_a_conflict_and_removes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    put(&md, &ctx, GEN_B, 0x42);
+    let e = delete(&md, &ctx, GEN_A).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.current, vec![GEN_B; 16]);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).is_some());
+}
+
+/// A key with no head (a concurrent DELETE won) is `IO_NOT_FOUND`, never a success for a DELETE that did not happen.
+#[test]
+fn r2_absent_head_is_not_found() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let e = delete(&md, &ctx, GEN_A).unwrap_err();
+    assert_eq!(e.code(), io::IO_NOT_FOUND);
+    assert!(md.0.lock().unwrap().markers.is_empty());
+}
