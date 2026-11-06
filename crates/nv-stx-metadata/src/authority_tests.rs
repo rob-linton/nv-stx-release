@@ -1692,9 +1692,7 @@ fn t5_emit_orders_each_partition_gap_free_and_aborts_consume_no_number() {
     assert_eq!(emit(draft(0x6E, 3), true).unwrap(), at(3, 7));
     assert_eq!(emit(draft(0x6F, 4), true).unwrap(), at(4, 1));
     // an object event's partition is the digest's first two bytes mod P = 256 (§3.12; D36), within the Frontier v1
-    // bound, and its §3.8 stripe is that partition mod 16
-    assert_eq!(OUTBOX_PARTITIONS, 256);
-    assert!(OUTBOX_PARTITIONS <= crate::outbox::MAX_PARTITIONS);
+    // bound (a compile-time assertion beside the constant), and its §3.8 stripe is that partition mod 16
     for (digest, want) in [
         ([0xAB; 32], 0xAB_u16),
         ([0x01; 32], 0x01),
