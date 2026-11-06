@@ -904,13 +904,13 @@ fn ct_auz_68_a_context_without_an_object_is_refused() {
     );
 }
 
-/// OD-AUZ-34 (a), SEAM-14 0.20 DENY (the residual 0.18 named, live until 0.20): a DELETE with no `versionId`
-/// (selector `Current`) resolved to the current version is refused, nothing minted, whether or not the context holds a
-/// writer fence. On a versioning-enabled or suspended bucket that request creates a delete marker (SEAM-05 §3.19), and
-/// before 0.20 its token was identical to a version DELETE's. The kernel cannot see the bucket's versioning state, so
-/// v1 refuses every `Current` DELETE. PRESERVE (same fixture): `ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies`.
+/// OD-AUZ-34, XO ruling R2 (6 November 2026) ALLOW: a DELETE with no `versionId` (selector `Current`) resolved to the
+/// current version issues a token that verifies at the holder and binds exactly that version, with or without a writer
+/// fence in the context. The holder, not the issuer, keeps it from creating a marker: storage refuses a key DELETE on
+/// any bucket that is not unversioned and commits only while the head's current generation is the bound one (SEAM-05
+/// §3.19). DENY (same fixture, unresolved): `ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies`.
 #[test]
-fn ct_auz_68_a_delete_without_a_version_id_is_refused() {
+fn ct_auz_68_a_resolved_current_delete_issues_for_the_resolved_version() {
     let g = guards();
     for spec in [
         Spec::delete(),
@@ -920,18 +920,32 @@ fn ct_auz_68_a_delete_without_a_version_id_is_refused() {
         },
     ] {
         let ctx = spec.resolved();
-        assert!(ctx.object_version().is_some(), "the context is resolved");
-        refused(
-            &request(
-                &ctx,
-                &g,
-                CapKind::ObjectDelete,
-                CapOps::DELETE,
-                range(0, 0),
-                None,
-            ),
-            "a resolved DELETE without a versionId",
+        assert_eq!(ctx.selector(), Some(PublicVersionSelector::Current));
+        let c = issued(&request(
+            &ctx,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        ));
+        let v = at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            generation(),
+            range(0, 0),
+            op::DELETE_OBJECT,
+            CapOps::DELETE,
+        )
+        .unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectDelete);
+        assert_eq!(
+            &v.body().binding.object,
+            ctx.object_version().unwrap().object()
         );
+        assert_eq!(v.body().binding.generation, generation());
     }
 }
 
@@ -1009,6 +1023,57 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
         // the request's selector is kept on the resolved target (SEAM-02 0.33)
         assert_eq!(resolved.selector(), Some(spec.selector));
     }
+}
+
+/// XO ruling R2 PRESERVE: a `Current` DELETE from an unresolved context, with the generation the lb resolved through C2
+/// `ResolveRead` (the same bytes as SEAM-08 `DeleteTarget.generation`), issues an `ObjectDelete` bound to the context's
+/// object at that generation, and the holder refuses another generation (step 5). DENY: the same generation on a
+/// version-naming DELETE (resolved by its own `versionId`, never by the caller); without a generation, above.
+#[test]
+fn ct_auz_68_a_current_delete_binds_the_generation_it_resolved() {
+    let g = guards();
+    let with_generation = |ctx| IssueRequest {
+        read_generation: Some(generation()),
+        ..request(
+            ctx,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        )
+    };
+    let unresolved = Spec::delete().unresolved();
+    let c = issued(&with_generation(&unresolved));
+    let at = |named: InternalGenerationId| {
+        at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            named,
+            range(0, 0),
+            op::DELETE_OBJECT,
+            CapOps::DELETE,
+        )
+    };
+    let v = at(generation()).unwrap();
+    assert_eq!(v.header().kind, CapKind::ObjectDelete);
+    assert_eq!(v.body().binding.object, object(NS));
+    assert_eq!(
+        v.body().binding.generation.as_bytes(),
+        generation().as_bytes()
+    );
+    assert_eq!(
+        at(tid(5)).unwrap_err().error,
+        AuthError::CapabilityInvalid,
+        "another generation (step 5)"
+    );
+    let named = Spec::delete_version().unresolved();
+    refused(
+        &with_generation(&named),
+        "a resolved generation for a named version",
+    );
 }
 
 /// OD-AUZ-33 DENY: a LIST context (`ListObjectsV2`, access `List`, no object) asking for `MetadataRead` with `LIST`,
