@@ -1434,6 +1434,67 @@ fn d37_an_assembled_get_takes_five_round_trips_and_a_deny_is_unchanged() {
     );
 }
 
+/// #979 review M1 (XO: HIGH, a D36 performance defect): bulk reads through the prefetch are linear and uncached. At the
+/// read path's assembly limit (509 parts × 509 records ≈ 260,000 directory rows in one `get_many`), the old linear
+/// `contains` dedup was about 3.4 × 10^10 key comparisons; now both `get_many` and `prime` are one hashed pass. Unprimed
+/// keys are answered from the snapshot in key order (repeats twice, absences `None`) and never enter the cache, so a
+/// manifest's values are held once.
+#[test]
+fn d37_prefetch_bulk_reads_are_linear_and_uncached() {
+    use std::time::{Duration, Instant};
+    let mut m = MemPolicyStore::default();
+    for i in 0..1_000u32 {
+        m.insert(i.to_be_bytes().to_vec(), vec![(i % 251) as u8]);
+    }
+    let mut snap = run(m.snapshot()).unwrap();
+    let mut pf = Prefetch::new(&mut snap);
+    run(pf.prime(
+        vec![0u32.to_be_bytes().to_vec(), 7u32.to_be_bytes().to_vec()],
+        16,
+    ))
+    .unwrap();
+    let keys: Vec<Vec<u8>> = (0..260_000u32)
+        .map(|i| (i % 2_000).to_be_bytes().to_vec())
+        .collect();
+    let want = |k: &[u8]| {
+        let i = u32::from_be_bytes(k.try_into().unwrap());
+        (i < 1_000).then(|| vec![(i % 251) as u8])
+    };
+
+    let t = Instant::now();
+    let got = run(pf.get_many(keys.clone(), 16)).unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "bulk get_many took {:?}",
+        t.elapsed()
+    );
+    assert_eq!(got.len(), keys.len());
+    assert!(keys.iter().zip(&got).all(|(k, v)| *v == want(k)));
+    assert_eq!(pf.cache.len(), 2, "unprimed bulk keys are never cached");
+
+    // 260,000 distinct keys, the case the old dedup scanned quadratically, plus every one again (a repeat primes once)
+    let distinct: Vec<Vec<u8>> = (0..260_000u32)
+        .chain(0..260_000u32)
+        .map(|i| i.to_be_bytes().to_vec())
+        .collect();
+    let t = Instant::now();
+    run(pf.prime(distinct, 16)).unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "prime took {:?}",
+        t.elapsed()
+    );
+    assert_eq!(pf.cache.len(), 260_000, "each distinct key primed once");
+    assert_eq!(
+        run(pf.get(999u32.to_be_bytes().to_vec())).unwrap(),
+        want(&999u32.to_be_bytes())
+    );
+    assert_eq!(
+        run(pf.get(259_999u32.to_be_bytes().to_vec())).unwrap(),
+        None
+    );
+}
+
 /// M4: candidates are ordered by stored bytes descending, ties by node ID ascending, and capped at 4. Instance IDs run
 /// opposite to node IDs and records list nodes in descending order, so a tie broken by instance ID or by insertion
 /// order would show.

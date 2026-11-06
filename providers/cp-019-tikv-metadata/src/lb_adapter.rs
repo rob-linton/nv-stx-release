@@ -22,7 +22,7 @@
 
 use core::future::Future;
 use core::num::{NonZeroU16, NonZeroU64};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -1336,12 +1336,12 @@ impl<'s, P: PolicySnapshot> Prefetch<'s, P> {
         keys: Vec<Vec<u8>>,
         max_value_len: usize,
     ) -> Result<(), MdError> {
-        let mut want: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-        for k in keys {
-            if !self.cache.contains_key(&k) && !want.contains(&k) {
-                want.push(k);
-            }
-        }
+        // linear, never a quadratic scan: a hashed set of the keys already taken (#979 review M1)
+        let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(keys.len());
+        let want: Vec<Vec<u8>> = keys
+            .into_iter()
+            .filter(|k| !self.cache.contains_key(k) && seen.insert(k.clone()))
+            .collect();
         if want.is_empty() {
             return Ok(());
         }
@@ -1368,11 +1368,28 @@ impl<P: PolicySnapshot> PolicySnapshot for Prefetch<'_, P> {
         keys: Vec<Vec<u8>>,
         max_value_len: usize,
     ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
-        self.prime(keys.clone(), max_value_len).await?;
-        Ok(keys
+        // a primed key answers from the cache; the rest (a manifest's part pages and directory rows, never primed) go
+        // to the snapshot in one get_many and are NOT cached: one copy of each value, linear work (#979 review M1)
+        let mut out: Vec<Option<Option<Vec<u8>>>> =
+            keys.iter().map(|k| self.cache.get(k).cloned()).collect();
+        let missing: Vec<Vec<u8>> = keys
             .iter()
-            .map(|k| self.cache.get(k).cloned().flatten())
-            .collect())
+            .zip(&out)
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !missing.is_empty() {
+            let got = self.snap.get_many(missing, max_value_len).await?;
+            let mut got = got.into_iter();
+            for slot in out.iter_mut().filter(|v| v.is_none()) {
+                // SEAM-03 INV-MD-19: one answer per key, never a short list read as absences
+                *slot = Some(got.next().ok_or_else(|| error(err::ERR_INTERNAL))?);
+            }
+            if got.next().is_some() {
+                return Err(error(err::ERR_INTERNAL));
+            }
+        }
+        Ok(out.into_iter().map(Option::flatten).collect())
     }
 
     async fn scan(
