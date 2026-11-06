@@ -174,6 +174,13 @@ fn bucket_and_prefix_names() {
         "a b",
         "a\\b",
         long.as_str(),
+        // reserved repository and export segments: a root under another root (INV-BAK-07)
+        "nvstx-bak",
+        "x/nvstx-bak/v1/br_x",
+        "a/nvstx-bak/v1/x",
+        "nvstx-exp",
+        "a/nvstx-exp",
+        "nvstx-exp/b",
     ] {
         let mut p = reference();
         p.prefix = bad.into();
