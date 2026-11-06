@@ -542,7 +542,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert_eq!(ops.len(), 10, "the routes main serves: {ops:?}");
+    assert_eq!(ops.len(), 11, "the routes main serves: {ops:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -629,6 +629,109 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
 /// (`nv_stx_mgmt_api::health::get_request`, the builder the CLI uses). DENY: no token, another node's token and a
 /// logged-out token get the §3.8 401 with no verdict. ALLOW: the admin's session and the restricted claim session get
 /// `200 {"status":"pass"}`.
+/// Footprint inputs that read nothing: every file, the `systemctl` child and the walk fail, the clocks answer. The
+/// report still builds, each field `unavailable` with its reason, so the route's answer is the report, never a 0.
+struct NoHostSources;
+
+impl crate::footprint::FootprintSources for NoHostSources {
+    fn read_file(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn systemctl_show(&self, _: &str, _: &[&str]) -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+        Err("missing")
+    }
+    fn monotonic_ms(&self) -> Option<u64> {
+        Some(5_000)
+    }
+    fn wall_unix_millis(&self) -> Option<u64> {
+        Some(1_762_300_000_000)
+    }
+    fn path_exists(&self, _: &Path) -> bool {
+        false
+    }
+}
+
+/// `GET /v1/system/footprint` (EX-D0-11). DENY: no session is 401; the claim's restricted host-maintenance session is
+/// 403 `AUZ_DENIED` with no report; a host without a footprint host is 503, never an empty report. ALLOW: the
+/// node.admin session gets the footprint-report.v1 record (`nv-stxctl node footprint`'s request).
+#[test]
+fn footprint_needs_node_admin_and_serves_the_report() {
+    use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
+    use nv_stx_mgmt_api::health::get_request;
+    let (d, d2) = (tmp("fp"), tmp("fp-none"));
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: Vec::new(),
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
+    let j: Arc<Mutex<dyn Journal>> =
+        Arc::new(Mutex::new(Store::open_settled(&d.0, [21; 16]).unwrap()));
+    let h = Arc::new(
+        ClaimHost::open(j, node(21), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_footprint(Some(Arc::new(fp))),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let ctl =
+        |t: Option<&str>| get_request(FOOTPRINT_PATH, "node:7443", t, "nv-stxctl/test").unwrap();
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session
+    let (status, _, body) = ask(&h, ctl(Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("rss_bytes"), "no report: {body}");
+
+    // ALLOW: node.admin gets the report
+    let (status, head, body) = ask(&h, ctl(Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["state"], "active_management", "{body}");
+    assert_eq!(v["platform"]["os"], "ubuntu-22.04", "{body}");
+    assert_eq!(v["rss_bytes"]["status"], "unavailable", "{body}");
+    assert!(
+        v["rss_bytes"]["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()),
+        "{body}"
+    );
+
+    // DENY: a host with no footprint host answers 503, never an empty report
+    let bare = host(&d2.0, 22);
+    claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let (status, _, body) = ask(&bare, ctl(Some(&t2)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+}
+
 #[test]
 fn ct_mgt_70_health_needs_a_session_and_answers_pass() {
     use nv_stx_mgmt_api::health::get_request;

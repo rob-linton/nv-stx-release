@@ -415,12 +415,26 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let bed_state = a.state_root.as_deref();
     #[cfg(not(feature = "bed-probe-root"))]
     let bed_state = None;
-    let claim_host = claim_host.with_packages(mgmt::package::open_for_node(
-        bed_state,
-        platform,
-        now.saturating_mul(1000),
-        node.journal.clone(),
-    ));
+    // EX-D0-11: the footprint report's baseline, taken before READY so a report covers this run of the agent
+    // (off the runtime: the sample runs one `systemctl show` child); a failed task leaves the route's 503
+    let footprint_facts = platform.clone();
+    let footprint = tokio::task::spawn_blocking(move || {
+        crate::footprint::FootprintHost::start(
+            std::sync::Arc::new(crate::footprint::HostSources),
+            footprint_facts,
+        )
+    })
+    .await
+    .ok()
+    .map(std::sync::Arc::new);
+    let claim_host = claim_host
+        .with_packages(mgmt::package::open_for_node(
+            bed_state,
+            platform,
+            now.saturating_mul(1000),
+            node.journal.clone(),
+        ))
+        .with_footprint(footprint);
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),

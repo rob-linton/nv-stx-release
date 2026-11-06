@@ -28,6 +28,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::meta::Rfc3339Millis;
 
+/// `GET /v1/system/footprint` (SEAM-17 §3.11.1; `nv-stxctl node footprint`): the node's own core footprint report,
+/// SEAM-19 §3.23 `FootprintReport` (`schemas/telemetry/footprint-report.v1.schema.json`), on demand. Node authority
+/// only, for an unrestricted `node.admin` session.
+pub const FOOTPRINT_PATH: &str = "/v1/system/footprint";
+
 mod private {
     /// Seals [`super::MeasuredValue`]: only this crate decides which `T`s SEAM-17 allows and their JSON form.
     pub trait Sealed {}

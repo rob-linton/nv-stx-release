@@ -10,13 +10,14 @@
 //! `io.stat`) are read before the one `systemctl show` call, whose child is charged to the same slice.
 //!
 //! Never 0: a missing, unparsable or decreasing source is `Unavailable { reason }`, and every sum and difference is
-//! checked. There is no on-demand surface yet (no listener or supervisor socket): this is a library with its tests,
-//! and serving lands with the first management or supervisor surface (SEAM-19 0.36; the agent's argv is unchanged).
+//! checked. [`FootprintHost`] serves it on demand on `agent.mgmt` (`GET /v1/system/footprint`, `serve.rs`; EX-D0-11);
+//! the agent's argv is unchanged.
 // No caller outside the tests yet, so the re-exports below are unused in a non-test build.
 #![cfg_attr(not(test), allow(unused_imports))]
 
 mod host;
 mod report;
+mod serve;
 mod sources;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub(crate) use host::HostSources;
 pub(crate) use report::{
     CoreArtifact, FootprintError, FootprintReport, ReportContext, WallQuality, report,
 };
+pub(crate) use serve::FootprintHost;
 pub(crate) use sources::{FootprintSources, Sample, locate};
 
 /// The systemd slice the core runs in (SEAM-19 §3.5); every cgroup and IP accounting source reads it.

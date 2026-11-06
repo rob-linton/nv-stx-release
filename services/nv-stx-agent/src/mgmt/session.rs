@@ -37,6 +37,7 @@ use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, VerifiedSession};
 use nv_stx_errors::{ErrorCode, auz, err};
 use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginRequest, ME_PATH, MeView, SESSIONS_PATH};
+use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, HealthStatus, HealthView};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_types::id::RealmId;
@@ -384,6 +385,8 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", ME_PATH) => me(&session, host),
         // SEAM-17 OD-MGT-27: option (b), any session valid for this listener gets the verdict; no component detail
         ("GET", HEALTH_PATH) => health(),
+        // EX-D0-11: node inventory, for node.admin only
+        ("GET", FOOTPRINT_PATH) => footprint(&session, host).await,
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host),
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
@@ -536,6 +539,24 @@ fn health() -> Answer {
         |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
         |b| Answer::Json(200, b),
     )
+}
+
+/// `GET /v1/system/footprint` (EX-D0-11; `crate::footprint::FootprintHost`): the node's core footprint report for an
+/// unrestricted `node.admin` session. No footprint host is 503, never an empty report (SEAM-17 INV-MGT-34).
+async fn footprint(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let Some(f) = host.footprint.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    match f.report_json().await {
+        Ok(body) => Answer::Json(200, body),
+        Err(e) => {
+            tracing::warn!(error = %e, "footprint report not served");
+            Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
+        }
+    }
 }
 
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session.
