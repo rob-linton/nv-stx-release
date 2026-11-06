@@ -1890,6 +1890,8 @@ class T:
     def run(self, h, argv, timeout=0, env=None):
         a = [str(x) for x in argv]; self.calls.append(a)
         if a[:2] == ['sh', '-c'] and 'MemTotal' in a[2]: return 0, 'MemTotal: 1048576 kB', ''
+        if a[:2] == ['sudo', '-n'] and 'nv-stx-d35' in ' '.join(a):  # the D35 idle hold: HOLD_RC is this case's
+            return HOLD_RC, '', 'sudo: a password is required' if HOLD_RC else ''
         if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, '4242\n', ''
         if a[:2] == ['getent', 'hosts']:  # the client's view of the name: GETENT is this case's answer(s), or none
             if GETENT == 'RC255':  # the client was not reached (ssh)
@@ -1931,6 +1933,7 @@ def handshake(pki, name, leaf='server'):
         res = f'refused {{e.verify_code}}'
     th.join(); ls.close()
     return res
+HOLD_RC = 0
 out = {{}}
 for case, kw, GETENT in (('default', {{}}, None), ('custom', {{'s3_name': 'objects.t1.internal'}}, '192.0.2.10'),
                          ('other', {{}}, '198.51.100.7'), ('stale', {{}}, ['192.0.2.10', '198.51.100.7']),
@@ -2006,6 +2009,7 @@ c['hosts'] = {{'storage': {{'alias': 's', 'addr': '192.0.2.10'}}, 'client': {{'a
 t = T(); t.puts = []; s = t1_bed.Session('bed', c, transport=t); r = t1_bed_run.Run(s)
 ok = r.preflight()
 pki = os.path.join(c['run_dir'], 'pki')
+hold = [a for a in t.calls if a[:2] == ['sudo', '-n'] and 'nv-stx-d35' in ' '.join(a)]
 t.calls = []
 r.stage_c()
 start = [a[2] for a in t.calls if a[:2] == ['sh', '-c'] and 's3-sink' in a[2]]
@@ -2020,6 +2024,24 @@ out['sink'] = {{'ok': ok, 'puts': sorted({{tuple(p) for p in t.puts if p[1].spli
 pj = os.path.join(D, 'push.json')
 out['sink']['push'] = json.load(open(pj)) if os.path.exists(pj) else None
 out['sink']['push_left'] = os.path.exists(os.path.join(c['run_dir'], 'ssm-push'))
+out['sink']['hold'] = hold
+# the D35 idle hold DENY (T1-37 r2, 6 November 2026: the storage host powered itself off mid-PUT): a hold that cannot
+# be written stops a paid preflight at rc 3, before any tool or binary is copied to a host
+HOLD_RC = 1
+c = cfg('nohold', ssm_tool=ok_stub, minio_creds_ssm_name='/nottracked/t1-test/nohold/minio-session', profile='bed',
+        sg_rule_5201={{'group_id': 'sg-0123456789abcdef0', 'rule_id': 'sgr-0123456789abcdef0',
+                       'region': 'ap-southeast-2'}}, aws_action_log=os.path.join(D, 'aws.log'))
+c['hosts'] = {{'storage': {{'alias': 's', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'c'}}}}
+t = T(); t.puts = []; s = t1_bed.Session('bed', c, transport=t); r = t1_bed_run.Run(s)
+ok = r.preflight()
+pre = [e for e in s.ledger if e['step'] == 'preflight'][0]
+out['nohold'] = {{'ok': ok, 'rc': pre.get('rc'), 'note': pre.get('note'), 'puts': len(t.puts)}}
+HOLD_RC = 0
+# the session id reaches minio-baseline.sh --session unchanged: its rule, and the precheck row (T1-37 r2's `_`)
+out['sid'] = {{n: t1_bed.session_id_ok(n) for n in (
+    't1', 't1-37-x86-64-20261106-r3', 't1-37-x86_64-20261106-r2', 'T1', '-t1', 'a' * 64, 'a' * 65, '')}}
+out['sid_row'] = [x[1] for x in t1_bed.precheck('rehearsal', cfg('sidrow', session='t1-37-x86_64-20261106-r2'))
+                  if x[0] == 'session-id']
 # A2.2 DENY (T1-37 r1, 6 November 2026): a name that is not a full /nottracked/<path>/<name> parameter stops preflight
 # at rc 3 before the SSM tool is called (the accepting stub would otherwise record a push)
 if os.path.exists(pj):
@@ -2232,6 +2254,39 @@ print(json.dumps(out))
                 .contains("not a full /nottracked/"),
         "{r}"
     );
+    // the D35 idle hold (T1-37 r2's storage host powered itself off mid-PUT): written on both hosts by a bed
+    // preflight, and a hold that cannot be written stops a paid preflight before anything is copied to a host
+    let hold = "mkdir -p /run/nv-stx-d35 && touch /run/nv-stx-d35/hold";
+    assert_eq!(
+        sink["hold"],
+        json!([
+            ["sudo", "-n", "sh", "-c", hold],
+            ["sudo", "-n", "sh", "-c", hold]
+        ]),
+        "{r}"
+    );
+    let nh = &r["nohold"];
+    assert!(
+        nh["ok"] == false
+            && nh["rc"] == 3
+            && nh["puts"] == 0
+            && nh["note"].as_str().unwrap_or("").contains("D35 idle hold"),
+        "{r}"
+    );
+    // the session id reaches minio-baseline.sh --session unchanged: `_` (T1-37 r2's x86_64) is refused, x86-64 passes
+    for (sid, want) in [
+        ("t1".to_owned(), true),
+        ("t1-37-x86-64-20261106-r3".to_owned(), true),
+        ("t1-37-x86_64-20261106-r2".to_owned(), false),
+        ("T1".to_owned(), false),
+        ("-t1".to_owned(), false),
+        ("a".repeat(64), true),
+        ("a".repeat(65), false),
+        (String::new(), false),
+    ] {
+        assert_eq!(r["sid"][&sid], want, "{sid:?}: {r}");
+    }
+    assert_eq!(r["sid_row"], json!([false]), "{r}");
     assert_eq!(
         r["ssm_param"],
         json!({
