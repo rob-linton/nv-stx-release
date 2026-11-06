@@ -429,7 +429,7 @@ impl PackageHost {
             if end > u.reservation.total_size {
                 return refuse(Refusal::field("offset"));
             }
-            // SEAM-17 §3.14.2: at most four writes at once, and never two over the same bytes
+            // Per SEAM-17 §3.14.2, at most four writes at once, and never two over the same bytes
             if u.in_flight.len() >= MAX_CHUNKS_IN_FLIGHT
                 || u.in_flight.iter().any(|r| overlap(*r, range).is_some())
             {
@@ -452,7 +452,7 @@ impl PackageHost {
             Ok(b) => b,
             Err(r) => return refuse(r),
         };
-        // SEAM-17 §3.14.2: the digest is checked before the range is recorded
+        // Per SEAM-17 §3.14.2, the digest is checked before the range is recorded
         if hex(&sha256(&body)) != expected {
             return refuse(Refusal::field(CHUNK_SHA256_HEADER));
         }
@@ -619,7 +619,7 @@ impl PackageHost {
             }
         };
         let m = &v.manifest;
-        // SEAM-19 §3.15 step 1: the verified artifact is the one the session was reserved for
+        // Per SEAM-19 §3.15 step 1, the verified artifact is the one the session was reserved for
         if m.artifact_kind != reservation.artifact_kind
             || m.name != reservation.release.package_id
             || m.version != reservation.release.version
