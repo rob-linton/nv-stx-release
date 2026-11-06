@@ -526,6 +526,14 @@ impl CheckedPolicyFacts {
 /// }
 /// ```
 #[derive(Debug)]
+#[cfg_attr(
+    not(feature = "capabilities"),
+    expect(
+        dead_code,
+        reason = "read only by `AuthenticatedNamespaceAuthority::from_s3`, which exists with the kernel feature \
+                  `capabilities` (SEAM-01 `[kernel-features]`: nv-stx-lb); a build without it binds the input only"
+    )
+)]
 pub struct S3AuthorityInput {
     scope: NamespaceScope,
     endpoint: EndpointBinding,
