@@ -20,7 +20,8 @@
 //   ‖ the canonical encoding of `clock`; `signature` is ECDSA P-256/SHA-256 (DER) over it by the sealer's `svc` leaf
 //   (SEAM-13 §3.19.2 use `audit-seal`). An unsigned batch (no qualifying leaf, OD-TEL-22) has no `signature` and
 //   `sealer_cert_sha256` all zero; a reader reports it as unsigned, never as verified.
-// - Sizes: at most 256 events and 256 KiB of events per batch; the whole encoded batch, chain included, ≤ 1 MiB.
+// - Sizes: a batch closes at 256 events, or with the event that brings its events to 256 KiB or more (each event
+//   ≤ 12 KiB, so ≈ 272 KiB at most with a chain, SEAM-18 §3.8 "Size"); the whole encoded batch, chain included, ≤ 1 MiB.
 // - Field numbers are never reused.
 syntax = "proto3";
 
