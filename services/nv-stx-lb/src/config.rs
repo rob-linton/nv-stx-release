@@ -43,7 +43,17 @@ pub(crate) struct Values {
     /// client, XO D-R3), where the table is an unknown key.
     #[cfg(feature = "bed-file-identity")]
     topology: Topology,
+    /// D9-4c PILOT (bed only): how many storage sessions the exec path holds, 1..=[`MAX_EXEC_SESSIONS`]; absent means
+    /// [`MAX_EXEC_SESSIONS`].
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    exec_sessions: Option<u32>,
 }
+
+/// D9-4c PILOT: the most storage sessions the lb's exec path opens, and its default (T1-37's 32 concurrent requests;
+/// storage accepts 40, `nv-stx-storage` `acceptor::MAX_SESSIONS`).
+#[cfg(feature = "bed-file-identity")]
+pub(crate) const MAX_EXEC_SESSIONS: u32 = 32;
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys, as the HELLO carries them.
 #[cfg(feature = "bed-file-identity")]
@@ -133,6 +143,9 @@ pub(crate) struct LbConfig {
     /// The topology labels of the lb's HELLO (each 1-63 bytes, SEAM-08 §3.6).
     #[cfg(feature = "bed-file-identity")]
     pub(crate) topology: Topology,
+    /// D9-4c PILOT: the exec path's storage sessions (`exec_sessions`, 1..=32, default 32).
+    #[cfg(feature = "bed-file-identity")]
+    pub(crate) exec_sessions: u32,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -380,6 +393,12 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
         t
     };
+    #[cfg(feature = "bed-file-identity")]
+    let exec_sessions = match v.exec_sessions {
+        None => MAX_EXEC_SESSIONS,
+        Some(n) if (1..=MAX_EXEC_SESSIONS).contains(&n) => n,
+        Some(_) => return Err(field("exec_sessions", "must be 1-32")),
+    };
     Ok(LbConfig {
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
@@ -400,6 +419,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         identity,
         #[cfg(feature = "bed-file-identity")]
         topology,
+        #[cfg(feature = "bed-file-identity")]
+        exec_sessions,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,

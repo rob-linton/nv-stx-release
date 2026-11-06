@@ -14,7 +14,10 @@
 //!   `StreamEnd`, then `Completed`. The lb pins the head to the generation and length it resolved.
 //! - DELETE (XO ruling R2): unary. `ReserveCredits` (write), then a `Dispatch` with a `DeleteTarget` naming the
 //!   generation the lb resolved; storage's only answer is `Completed` (no `Accepted`, no stream event).
-//! - Storage serves one exec request per session at a time, so the lb runs one operation at a time ([`ExecClient`]).
+//! - Storage serves one exec request per session at a time, so the lb runs one operation at a time per session
+//!   ([`ExecClient`]) and holds several sessions ([`ExecPool`], D9-4c: T1-37's concurrent tiers). Each relay takes one
+//!   member and mints its capability under that member's own session key, so a token only ever travels on the session
+//!   it was minted for.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -109,6 +112,98 @@ impl core::fmt::Debug for ExecClient {
         f.debug_struct("ExecClient")
             .field("peer", &self.peer)
             .finish_non_exhaustive()
+    }
+}
+
+/// D9-4c PILOT: the lb's storage sessions for the exec path. [`ExecPool::pick`] hands a relay the member with the
+/// fewest relays in flight (ties to the next in rotation); the relay mints and sends on that one member only.
+pub(crate) struct ExecPool<T = ExecClient> {
+    members: Vec<(T, std::sync::atomic::AtomicUsize)>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl<T> core::fmt::Debug for ExecPool<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExecPool")
+            .field("members", &self.members.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One relay's member of the pool; its in-flight count falls when it drops.
+pub(crate) struct Picked<'a, T> {
+    member: &'a T,
+    load: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl<T> core::ops::Deref for Picked<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.member
+    }
+}
+
+impl<T> Drop for Picked<'_, T> {
+    fn drop(&mut self) {
+        self.load.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+impl<T> ExecPool<T> {
+    /// The pool over `members`; `None` when there is none.
+    pub(crate) fn new(members: Vec<T>) -> Option<Self> {
+        if members.is_empty() {
+            return None;
+        }
+        Some(ExecPool {
+            members: members
+                .into_iter()
+                .map(|m| (m, std::sync::atomic::AtomicUsize::new(0)))
+                .collect(),
+            next: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// How many sessions the pool holds.
+    pub(crate) fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// The member with the fewest relays in flight, counted as one more until the returned [`Picked`] drops.
+    pub(crate) fn pick(&self) -> Picked<'_, T> {
+        use std::sync::atomic::Ordering;
+        let n = self.members.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        loop {
+            let mut best = start;
+            let mut best_load = usize::MAX;
+            for k in 0..n {
+                let i = (start + k) % n;
+                let l = self
+                    .members
+                    .get(i)
+                    .map_or(usize::MAX, |m| m.1.load(Ordering::Acquire));
+                if l < best_load {
+                    best = i;
+                    best_load = l;
+                }
+            }
+            let Some((member, load)) = self.members.get(best) else {
+                continue;
+            };
+            // claimed only if no other relay took it since it was read; otherwise look again
+            if load
+                .compare_exchange(
+                    best_load,
+                    best_load.saturating_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Picked { member, load };
+            }
+        }
     }
 }
 
@@ -870,4 +965,36 @@ fn random_vec(n: usize) -> Result<Vec<u8>, ExecFail> {
         *b |= 1;
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::ExecPool;
+
+    /// D9-4c: concurrent relays go to different sessions, a freed session is picked next, and with one session both
+    /// relays share it (they then queue on its one exec slot). The keys half, a token admitted only on the session
+    /// whose key minted it, is storage's `exec::tests::a_pooled_sessions_token_is_admitted_only_on_its_own_session`;
+    /// here the relay mints with `peer()` of the very member it sends on (`Pipeline::relay(&picked)`).
+    #[test]
+    fn concurrent_relays_take_different_sessions() {
+        assert!(ExecPool::<u32>::new(Vec::new()).is_none());
+        let pool = ExecPool::new(vec![10_u32, 11, 12]).unwrap();
+        assert_eq!(pool.len(), 3);
+        let a = pool.pick();
+        let b = pool.pick();
+        let c = pool.pick();
+        let mut held = vec![*a, *b, *c];
+        held.sort_unstable();
+        assert_eq!(held, vec![10, 11, 12], "three in flight: one each");
+        // the freed member is the least loaded, so the next relay takes it
+        let freed = *b;
+        drop(b);
+        let d = pool.pick();
+        assert_eq!(*d, freed);
+        drop((a, c, d));
+        let one = ExecPool::new(vec![7_u32]).unwrap();
+        let x = one.pick();
+        let y = one.pick();
+        assert_eq!((*x, *y), (7, 7));
+    }
 }

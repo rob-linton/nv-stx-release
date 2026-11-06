@@ -232,6 +232,19 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             permit_key_generation = ?ready.permit_key_generation(),
             "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
         );
+        // D9-4c PILOT: the exec path's further sessions, each its own HELLO and keys, all before READY
+        #[cfg(feature = "provider-cp-021")]
+        let mut more = Vec::new();
+        #[cfg(feature = "provider-cp-021")]
+        for _ in 1..cfg.exec_sessions {
+            match session::establish(&id, &inputs, &start.session).await {
+                Ok(r) => more.push(r),
+                Err(e) => {
+                    e.log("start (exec pool)");
+                    return e.exit_code();
+                }
+            }
+        }
         // §0 (c): no READY without lb.s3 bound; the session is dropped (closed) with a refusal
         let bound = match serve::bind(listener.addr) {
             Ok(b) => b,
@@ -268,15 +281,53 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         // the not-ready 503 and the session is only held
         #[cfg(feature = "provider-cp-021")]
         let held = {
-            // pilot goal 1: the session's EXEC part (cap key, permit key, storage facts) goes to the relay
-            let (client, exec, task) = session::serve_exec(ready, stop);
-            let exec = pipeline::exec::ExecClient::new(client.clone(), exec);
+            // pilot goal 1: each session's EXEC part (cap key, permit key, storage facts) goes to the relay; D9-4c: one
+            // stop reaches every session, META rides session 0, and the first session to end ends the lb
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+                let _ = rx.wait_for(|s| *s).await;
+            };
+            let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
+            let mut members = vec![pipeline::exec::ExecClient::new(client.clone(), exec)];
+            // each session's task on the runtime's workers (b1 GET c32: polled inline here, all 32 shared this one
+            // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
+            let mut tasks = vec![tokio::spawn(task)];
+            for r in more {
+                let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                members.push(pipeline::exec::ExecClient::new(c, e));
+                tasks.push(tokio::spawn(t));
+            }
+            let Some(pool) = pipeline::exec::ExecPool::new(members) else {
+                return EXIT_SOFTWARE;
+            };
+            tracing::info!(sessions = pool.len(), "exec pool serving");
             let front =
-                std::sync::Arc::new(front.into_pipeline(meta::MetaClient::new(client), exec));
+                std::sync::Arc::new(front.into_pipeline(meta::MetaClient::new(client), pool));
             let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
-            tokio::select! {
-                h = task => h,
-                never = serving => match never {},
+            let first = std::future::poll_fn(move |cx| {
+                for t in &mut tasks {
+                    if let std::task::Poll::Ready(j) = std::pin::Pin::new(t).poll(cx) {
+                        return std::task::Poll::Ready(j.unwrap_or_else(|e| {
+                            // a session task that panicked is a lost session (exit 75)
+                            tracing::error!(error = %e, "a storage session task ended abnormally");
+                            session::Held::Lost(session::SessionError::Closed)
+                        }));
+                    }
+                }
+                std::task::Poll::Pending
+            });
+            let stop_all = async move {
+                stop.await;
+                let _ = stop_tx.send(true);
+            };
+            tokio::pin!(first, serving, stop_all);
+            let mut stopping = false;
+            loop {
+                tokio::select! {
+                    h = &mut first => break h,
+                    never = &mut serving => match never {},
+                    () = &mut stop_all, if !stopping => stopping = true,
+                }
             }
         };
         #[cfg(not(feature = "provider-cp-021"))]
@@ -360,7 +411,7 @@ impl FrontInputs {
     fn into_pipeline(
         self,
         meta: meta::MetaClient,
-        exec: pipeline::exec::ExecClient,
+        exec: pipeline::exec::ExecPool,
     ) -> pipeline::Pipeline {
         pipeline::Pipeline {
             adapter: self.adapter,

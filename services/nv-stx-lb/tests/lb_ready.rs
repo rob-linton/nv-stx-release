@@ -164,7 +164,9 @@ fn case_with(tag: &str, storage: Storage, port: u16, endpoints: bool) -> Case {
             "listeners": { "lb_s3": { "port": port } }
         },
         "runtime_dir": dir.join("run").to_str().expect("utf-8"),
-        "topology": { "site": "bed", "rack": "bed", "server": tag }
+        "topology": { "site": "bed", "rack": "bed", "server": tag },
+        // D9-4c: the scripted storage serves one session (the default pool of 32 is the bed's)
+        "exec_sessions": 1
     });
     values["identity"] = bed.identity_json();
     // a zero-plugin build has no S3 front end, and its config takes no endpoints key

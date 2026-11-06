@@ -100,8 +100,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) config_generation: NonZeroU64,
     /// The cluster the lb was admitted to (its SEAM-13 admission signers'): an S3 principal acts under its authority.
     pub(crate) cluster: nv_stx_types::id::ClusterId,
-    /// The EXEC client on the storage session (pilot goal 1); `None`: an authorized request is the not-ready 503.
-    pub(crate) exec: Option<exec::ExecClient>,
+    /// The EXEC clients on the storage sessions (pilot goal 1; D9-4c a pool); `None`: an authorized request is the
+    /// not-ready 503.
+    pub(crate) exec: Option<exec::ExecPool>,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,
@@ -503,10 +504,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                     };
                 }
                 // 8. The relay (pilot goal 1)
-                let Some(exec) = self.exec.as_ref() else {
+                let Some(pool) = self.exec.as_ref() else {
                     // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                     return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
                 };
+                // D9-4c: one session for the whole relay; its capability is minted under that session's key
+                let exec = pool.pick();
                 let r = relay::Relay {
                     p: &p,
                     ev,
@@ -514,7 +517,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     authority: &authority,
                     header: &header,
                 };
-                match self.relay(exec, r, body).await {
+                match self.relay(&exec, r, body).await {
                     Ok(response) => Answer {
                         response,
                         head_only: target.head_only,

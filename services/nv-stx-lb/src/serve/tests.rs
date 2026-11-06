@@ -1554,6 +1554,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             rack: "bed".into(),
             server: "lb".into(),
         },
+        exec_sessions: 1,
         generation: 3,
         release: [0xAB; 32],
     }
