@@ -302,7 +302,7 @@ struct Entry {
     namespace_id: NamespaceId,
     restriction: Option<CredentialRestrictionView>,
     not_after_ms: u64,
-    // SEAM-03 0.32: the facts travel with the cached grant, so a cache hit and a shared refetch keep them
+    // (SEAM-03 0.32) The facts travel with the cached grant, so a cache hit and a shared refetch keep them
     facts: PrincipalFacts,
     fetched_at_ns: u64,
     tick: u64,
@@ -777,7 +777,7 @@ impl<L: CredentialLookup, C: MonotonicClock> LbSigningKeyProvider<L, C> {
             namespace_id: answer.namespace_id,
             restriction,
             not_after_ms: answer.not_after_ms,
-            // SEAM-03 0.32: all four from the same answer, never defaulted (the decoder refused a missing one)
+            // (SEAM-03 0.32) All four from the same answer, never defaulted (the decoder refused a missing one)
             facts: PrincipalFacts {
                 kind: answer.principal_kind,
                 home: answer.principal_home,

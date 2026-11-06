@@ -408,8 +408,8 @@ pub(crate) fn decide(
         }
         _ => return Err(internal("credential guard")),
     }
-    // SEAM-03 0.32 fence: the decision binds exactly the PrincipalMirror(p) generation the grant's facts were read at
-    // (CredentialAnswer field 10); a mirror that moved since (kind, home or membership changed) is the credential
+    // (SEAM-03 0.32) The fence: the decision binds exactly the PrincipalMirror(p) generation the grant's facts were
+    // read at (CredentialAnswer field 10); a mirror that moved since (kind, home or membership changed) is the credential
     // generation's case, AUZ_POLICY_CHANGED, so facts cached as Active are never bound after a deactivation
     let mirror_key = PolicyGuardKey::PrincipalMirror {
         principal: ev.principal,
@@ -470,8 +470,8 @@ pub(crate) fn decide(
             generation: parts.grant.credential.generation,
             principal: parts.grant.principal,
             namespace: parts.grant.namespace_id,
-            // SEAM-03 0.32: the verified grant's own facts (CredentialAnswer fields 7 and 8), never a default; check 4's
-            // membership half ran in `authenticate`, and the kernel refuses a home outside the endpoint's tenant
+            // (SEAM-03 0.32) The verified grant's own facts (CredentialAnswer fields 7 and 8), never a default; check
+            // 4's membership half ran in `authenticate`, and the kernel refuses a home outside the endpoint's tenant
             principal_kind: Some(parts.grant.facts.kind),
             principal_home: Some(parts.grant.facts.home),
         },

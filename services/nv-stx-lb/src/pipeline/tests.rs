@@ -1073,7 +1073,7 @@ fn seam14_check4_an_inactive_member_is_403_after_the_signature_and_an_active_one
     );
 }
 
-/// SEAM-03 0.32 field 10, the fence: the decision binds the `PrincipalMirror(p)` pair at exactly the generation the
+/// (SEAM-03 0.32) Field 10, the fence: the decision binds the `PrincipalMirror(p)` pair at exactly the generation the
 /// grant's principal facts were read at (the double serves them at 1), so facts cached as `Active` are never bound
 /// after the mirror moved.
 /// - DENY: read #2 answers the mirror at 2: `AUZ_POLICY_CHANGED` 503 at the authorization stage, the two reads only
