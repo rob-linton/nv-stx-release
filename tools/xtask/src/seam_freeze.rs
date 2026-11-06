@@ -90,7 +90,11 @@ fn items(cell: &str) -> Vec<String> {
             ')' | '}' if !tick => depth -= 1,
             _ => {}
         }
-        if !tick && depth == 0 && (c == ',' || c == ';') && b.get(i + 1) == Some(&' ') {
+        // a sentence boundary ends an item too, so a trailing note never carries an existing path across rows
+        let sentence = c == '.'
+            && b.get(i + 1) == Some(&' ')
+            && b.get(i + 2).is_some_and(|n| n.is_uppercase() || *n == '`');
+        if !tick && depth == 0 && (c == ',' || c == ';' || sentence) && b.get(i + 1) == Some(&' ') {
             out.push(cur.trim().to_owned());
             cur.clear();
             i += 2;
@@ -105,14 +109,42 @@ fn items(cell: &str) -> Vec<String> {
     out
 }
 
-/// Whether every concrete `schemas/` path the item names exists (patterns with `<` or `*` count as present, as in
-/// CT-WS-39).
-fn item_exists(item: &str, exists: &dyn Fn(&str) -> bool) -> bool {
-    header_paths(&format!("{SCHEMAS_ROW} {item} |"))
-        .iter()
-        .filter(|p| !p.contains('<') && !p.contains('*'))
-        .flat_map(|p| expand_braces(p))
-        .all(|q| exists(&q))
+/// Whether the item belongs in the existing row: it names at least one `schemas/` path, every one of them (braces
+/// expanded; a `*` or `<name>` pattern must match at least one file) is `present`, and it names no bare file name
+/// (a name without `schemas/…`, which no check could resolve). Anything else, prose with no path included, is planned.
+fn item_exists(item: &str, present: &dyn Fn(&str) -> bool) -> bool {
+    let paths = header_paths(&format!("{SCHEMAS_ROW} {item} |"));
+    let bare = Regex::new(r"`[^`/\s]+\.(?:json|toml|proto|cddl|md|yaml|abnf|h|txt)`")
+        .is_ok_and(|r| r.is_match(item));
+    !bare
+        && !paths.is_empty()
+        && paths
+            .iter()
+            .flat_map(|p| expand_braces(p))
+            .all(|q| present(&q))
+}
+
+/// `present` over the files under `schemas/`: a path or pattern (`*` one name segment part, `<name>` one segment)
+/// matches a file, or the directory of one.
+pub fn present_in(files: &BTreeSet<String>, p: &str) -> bool {
+    let mut re = String::from("^");
+    let mut chars = p.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => re.push_str("[^/]*"),
+            '<' => {
+                for n in chars.by_ref() {
+                    if n == '>' {
+                        break;
+                    }
+                }
+                re.push_str("[^/]+");
+            }
+            _ => re.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    re.push_str(if p.ends_with('/') { ".*" } else { "(?:/.*)?$" });
+    Regex::new(&re).is_ok_and(|r| files.iter().any(|f| r.is_match(f)))
 }
 
 /// The header rows after the split, or `None` when there is nothing to move (or it was split already).
@@ -264,7 +296,11 @@ pub fn fragment(n: usize) -> String {
 /// Every file the freeze writes, path → new content.
 pub fn plan(root: &Path) -> Result<BTreeMap<String, String>> {
     let cat = Catalogue::load(root)?;
-    let exists = |p: &str| root.join(p).exists();
+    let files: BTreeSet<String> = crate::util::walk_all(&root.join("schemas"))
+        .iter()
+        .map(|p| crate::util::rel(root, p))
+        .collect();
+    let exists = |p: &str| present_in(&files, p);
     let (mut changes, mut all) = (BTreeMap::new(), BTreeSet::new());
     for s in &cat.seam {
         let text = read(&root.join(&s.doc))?;
@@ -338,10 +374,36 @@ mod tests {
 | OD-XX-03 | q3 | (a) (b) | (b) | M1 |\n\n## 13 Next\n";
 
     fn exists(p: &str) -> bool {
-        matches!(
-            p,
-            "schemas/a.v1.toml" | "schemas/telemetry/audit-kinds.v1.toml" | "schemas/c/d.v1.json"
-        )
+        let files: BTreeSet<String> = [
+            "schemas/a.v1.toml",
+            "schemas/telemetry/audit-kinds.v1.toml",
+            "schemas/c/d.v1.json",
+            "schemas/g/one.v1.json",
+            "schemas/r/x.v1.json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        present_in(&files, p)
+    }
+
+    /// #PR-A review HIGH: an item is existing only when it names a resolvable `schemas/` path and nothing else; bare
+    /// names, globs matching nothing and prose go to the planned row, and a sentence boundary splits items.
+    #[test]
+    fn bare_names_unmatched_globs_and_prose_are_planned() {
+        let doc = "| Machine-readable schemas | `schemas/g/*.v1.json`, `schemas/x/*.json`, `schemas/r/` (`realm.v1.json`, \
+`owner.v1.json`), `schemas/r/x.v1.json` (the record). The `schemas/q.v1.toml` file comes later, `schemas/r/<n>.v1.json`, \
+both with `owner_seam = X` |\n";
+        let (first, second) = split_header(doc, &exists).unwrap();
+        assert_eq!(
+            first,
+            "| Machine-readable schemas | `schemas/g/*.v1.json`, `schemas/r/x.v1.json` (the record), `schemas/r/<n>.v1.json` |"
+        );
+        assert_eq!(
+            second,
+            "| Planned schemas (created with the code that first needs them) | `schemas/x/*.json`, `schemas/r/` \
+(`realm.v1.json`, `owner.v1.json`), The `schemas/q.v1.toml` file comes later, both with `owner_seam = X` |"
+        );
     }
 
     #[test]
