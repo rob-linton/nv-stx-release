@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::AuthError;
-use nv_stx_auth::local::{LoginName, PasswordPolicy, SecretBytes};
+use nv_stx_auth::local::{LoginName, PasswordPolicy, SecretBytes, StoreError};
 use nv_stx_auth::node::bootstrap::{Bootstrap, BootstrapEvent, BootstrapStore, ClaimProof};
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_auth::realm::Audience;
@@ -263,6 +263,29 @@ impl ClaimHost {
                 "local-only refusal: the J1 audit record was not written; its count moves to the next record"
             );
         }
+    }
+
+    /// Writes the J1 record of session `session_id` of `principal` reaching `e` ([`super::session_audit`]), through the
+    /// journal's audit-only door. Blocking: one `fdatasync`.
+    ///
+    /// # Errors
+    /// `Unavailable` when the record cannot be built; the store's persistence error.
+    pub(crate) fn audit_session(
+        &self,
+        principal: &PrincipalId,
+        session_id: &CredentialId,
+        e: super::session_audit::SessionEvent,
+    ) -> Result<(), StoreError> {
+        let at = self.store.now_unix_ns().ok_or(StoreError::Unavailable)?;
+        let (_, _, bytes) = super::session_audit::record(
+            *self.node.as_bytes(),
+            at,
+            *principal.as_bytes(),
+            *session_id.as_bytes(),
+            e,
+        )
+        .map_err(|_| StoreError::Unavailable)?;
+        self.store.append_audit_bytes(&bytes)
     }
 
     /// Writes the refusal fold's outstanding counts at a clean stop (SEAM-18 §3.7): one `mgt.local_only.refused`

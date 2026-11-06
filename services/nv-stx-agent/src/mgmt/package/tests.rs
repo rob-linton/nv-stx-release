@@ -124,7 +124,7 @@ fn host_with(
     stride: u64,
 ) -> (Arc<ClaimHost>, Arc<Mutex<Store>>) {
     let store = Arc::new(Mutex::new(
-        Store::open_settled_with(&d.join("journal"), [9; 16], budgets).unwrap(),
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), budgets).unwrap(),
     ));
     let j: Arc<Mutex<dyn Journal>> = store.clone();
     let trust = d.join("trust");
@@ -1691,7 +1691,7 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
         if src_audit.exists() {
             copy_tree(&src_audit, &audit_dir_of(&j));
         }
-        let mut s = Store::open_settled(&j, [9; 16]).unwrap();
+        let mut s = Store::open_settled(&j, *node().as_bytes()).unwrap();
         failpoint::arm(k);
         let r = s.compact(&[&UploadProgressFold, &BootstrapFold]);
         let labels = failpoint::labels();
@@ -1701,7 +1701,7 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
         let held = layout::rules_holding(&j, &audit_dir_of(&j)).unwrap();
         assert_eq!(held.len(), 1, "{k} {labels:?}: {held:?}");
         assert_ne!(held[0], Rule::Five, "{k} {labels:?}");
-        let s = Store::open_settled(&j, [9; 16]).unwrap();
+        let s = Store::open_settled(&j, *node().as_bytes()).unwrap();
         assert!(s.read_only().is_none(), "{k}: {:?}", s.read_only());
         let live: Vec<String> = fold_progress(s.frames())
             .into_iter()

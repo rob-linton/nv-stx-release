@@ -296,7 +296,7 @@ impl JournalBootstrapStore {
     }
 
     /// Now, in Unix nanoseconds on the audit clock; `None` past `i64`.
-    fn now_unix_ns(&self) -> Option<i64> {
+    pub(crate) fn now_unix_ns(&self) -> Option<i64> {
         let mono = u64::try_from(self.origin.elapsed().as_millis()).ok()?;
         crate::mgmt::claim_audit::unix_ns(self.wall_origin_ms.checked_add(mono)?)
     }
@@ -314,7 +314,16 @@ impl JournalBootstrapStore {
         let at = self.now_unix_ns().ok_or(StoreError::Unavailable)?;
         let (_, _, bytes) = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
             .map_err(|_| StoreError::Unavailable)?;
-        let ev = decode(&bytes).map_err(|_| StoreError::Unavailable)?;
+        self.append_audit_bytes(&bytes)
+    }
+
+    /// Appends one audit-only J1 event, its exact SEAM-18 bytes, through [`Journal::append_audit_event`].
+    ///
+    /// # Errors
+    /// `Unavailable` when the bytes do not decode or the handle is damaged; the journal's persistence error (an
+    /// unknown outcome latches the handle).
+    pub(crate) fn append_audit_bytes(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        let ev = decode(bytes).map_err(|_| StoreError::Unavailable)?;
         self.with(|inner, j| {
             j.append_audit_event(&ev).map(|_| ()).map_err(|e| {
                 let mapped = persist_error(&e);

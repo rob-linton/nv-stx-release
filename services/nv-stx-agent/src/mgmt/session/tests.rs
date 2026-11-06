@@ -48,8 +48,9 @@ fn node(last: u8) -> NodeId {
 
 /// A host for node `last` over a fresh journal under `d`.
 fn host(d: &Path, last: u8) -> Arc<ClaimHost> {
-    let j: Arc<Mutex<dyn Journal>> =
-        Arc::new(Mutex::new(Store::open_settled(d, [last; 16]).unwrap()));
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(last).as_bytes()).unwrap(),
+    ));
     Arc::new(ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0)
 }
 
@@ -358,8 +359,9 @@ impl LocalLogin for ProductRealm {
 
 /// A host for node `last` whose product realm is `product` (`None`: no product realm).
 fn host_with_product(d: &Path, last: u8, product: Option<Arc<ProductRealm>>) -> Arc<ClaimHost> {
-    let j: Arc<Mutex<dyn Journal>> =
-        Arc::new(Mutex::new(Store::open_settled(d, [last; 16]).unwrap()));
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(last).as_bytes()).unwrap(),
+    ));
     let mut h = ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0;
     h.product_login = product.map(|p| p as Arc<dyn LocalLogin>);
     Arc::new(h)
@@ -514,7 +516,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     };
     // the packages store journals its upload sessions in the claim host's own journal (0x0031)
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d.0.join("journal"), [11; 16]).unwrap(),
+        Store::open_settled(&d.0.join("journal"), *node(11).as_bytes()).unwrap(),
     ));
     let store = super::super::package::PackageHost::open(
         &packages,
@@ -779,4 +781,99 @@ fn ct_mgt_70_health_needs_a_session_and_answers_pass() {
     assert_eq!(status, 204);
     let (status, _, body) = ask(&a, ctl(Some(&token)).as_bytes());
     assert_eq!(status, 401, "{body}");
+}
+
+/// The J1 `mgt.session.*` events in the journal, in order: (kind, action, actor principal, target session ID).
+fn session_events(store: &Arc<Mutex<Store>>) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)> {
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    let s = store.lock().unwrap();
+    s.frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|ev| ev.kind_code >> 16 == 0x0007 && ev.kind_code & 0xFFFF >= 4)
+        .map(|ev| {
+            let Some(A::Principal(a)) = ev.actor.as_ref().unwrap().actor.clone() else {
+                panic!("actor {:?}", ev.actor);
+            };
+            assert_eq!(a.realm, "local");
+            let t = ev.target.as_ref().unwrap();
+            assert_eq!(t.resource_kind, "node_session");
+            (
+                ev.kind_code,
+                ev.action,
+                a.principal_id,
+                t.resource_id.clone(),
+            )
+        })
+        .collect()
+}
+
+/// WP-D0-11 (S1.11): a login writes `mgt.session.created` (action 8) and a logout `mgt.session.revoked` (action 9)
+/// before the answer, naming the session's principal and the session; a refused login or logout writes neither.
+#[test]
+fn login_and_logout_write_their_session_audit_records() {
+    use nv_stx_telemetry::audit::kinds::{MGT_SESSION_CREATED, MGT_SESSION_REVOKED};
+    let d = tmp("session-audit");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(9).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store.clone();
+    let h = Arc::new(ClaimHost::open(j, node(9), 1_762_400_000_000).unwrap().0);
+    claim(&h, "admin");
+    assert!(session_events(&store).is_empty());
+
+    // ALLOW: a login is audited with its session
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(status, 201, "{body}");
+    let v = json(&body);
+    let sid = CredentialId::parse_text(v["session"]["session_id"].as_str().unwrap()).unwrap();
+    let token = v["access_token"].as_str().unwrap().to_owned();
+    let got = session_events(&store);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let principal = got[0].2.clone();
+    assert_eq!(principal.len(), 16);
+    assert_eq!(
+        got[0],
+        (
+            MGT_SESSION_CREATED,
+            8,
+            principal.clone(),
+            sid.as_bytes().to_vec()
+        )
+    );
+
+    // DENY: a wrong password issues nothing and records nothing
+    let (status, _, body) = ask(&h, &login_request("local", "admin", "wrong"));
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(session_events(&store).len(), 1);
+
+    // ALLOW: the logout is audited with the same session
+    let bearer = format!("Bearer {token}");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("DELETE", CURRENT_SESSION_PATH, Some(&bearer)),
+    );
+    assert_eq!(status, 204, "{body}");
+    let got = session_events(&store);
+    assert_eq!(
+        got[1..],
+        [(MGT_SESSION_REVOKED, 9, principal, sid.as_bytes().to_vec())]
+    );
+
+    // DENY: a second logout of the revoked session is refused and records nothing
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("DELETE", CURRENT_SESSION_PATH, Some(&bearer)),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_SESSION_REVOKED".to_owned())
+    );
+    assert_eq!(session_events(&store).len(), 2);
 }
