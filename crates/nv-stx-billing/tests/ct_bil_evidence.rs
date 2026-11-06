@@ -279,6 +279,12 @@ fn refusals() {
     assert!(unsupported(&[0x08, 0x02, 0x12, 0x00]));
     assert!(unsupported(&[0x08, 0x01]));
     assert!(unsupported(&[0x08, 0x01, 0x3A, 0x00]));
+    // a v2 whose field 2 is no longer a message: not v1 wire, still Unsupported (schema_version read first)
+    let v2 = [0x08, 0x02, 0x10, 0x05];
+    assert!(<MeteringEvidence as prost::Message>::decode(&v2[..]).is_err());
+    assert!(unsupported(&v2));
+    // a top level that is not protobuf at all
+    assert_eq!(decode(&[0x08]).unwrap_err().code(), "BIL_EVIDENCE_REJECTED");
     assert_eq!(
         decode(&[0x08, 0x01]).unwrap_err().code(),
         "BIL_EVIDENCE_UNSUPPORTED"
@@ -336,6 +342,49 @@ fn refusals() {
     rejected(lifecycle(&|l| l.deltas = vec![ld(1, 1); 5]));
     rejected(lifecycle(&|l| l.bucket_id.clear()));
     rejected(lifecycle(&|l| l.actor_principal = vec![1; 17]));
+    // owner review of #983: meters outside the catalogue stop the cursor; each body carries only its kind of meter
+    let unsupported_ev = |e: MeteringEvidence| {
+        assert!(
+            matches!(encode(&e), Err(EvidenceError::Unsupported(_))),
+            "{e:?}"
+        );
+        let bytes = prost::Message::encode_to_vec(&e);
+        assert_eq!(
+            decode(&bytes).unwrap_err().code(),
+            "BIL_EVIDENCE_UNSUPPORTED"
+        );
+    };
+    unsupported_ev(lifecycle(&|l| l.deltas = vec![ld(0x7777, 1)]));
+    unsupported_ev(lifecycle(&|l| l.deltas = vec![ld(0x1_0001, 1)]));
+    unsupported_ev(with(&|c| c.series[0].meter_ordinal = 0x7777));
+    rejected(lifecycle(&|l| l.transition = 0));
+    rejected(lifecycle(&|l| l.deltas = vec![ld(0x10, 1)]));
+    rejected(with(&|c| c.series[0].meter_ordinal = 0x0001));
+    let transfer = |f: &dyn Fn(&mut AttributionTransfer)| {
+        let Body::Transfer(mut t) = samples()[3].1.body.clone().unwrap() else {
+            panic!()
+        };
+        f(&mut t);
+        ev(Body::Transfer(t))
+    };
+    rejected(transfer(&|t| t.levels = vec![ld(3, 1)]));
+    rejected(transfer(&|t| t.levels = vec![ld(1, -1)]));
+    assert!(encode(&transfer(&|t| t.levels = vec![ld(1, 0), ld(2, 7)])).is_ok());
+    let Body::Boundary(mut restored) = samples()[5].1.body.clone().unwrap() else {
+        panic!()
+    };
+    restored.levels[0].levels = vec![ld(3, 5)];
+    rejected(ev(Body::Boundary(restored)));
+    let reconcile = |d: Vec<LevelDelta>| {
+        let Body::Reconcile(mut r) = samples()[6].1.body.clone().unwrap() else {
+            panic!()
+        };
+        r.drift = d;
+        ev(Body::Reconcile(r))
+    };
+    rejected(reconcile(vec![ld(3, 1)]));
+    rejected(reconcile(vec![ld(0x10, 1)]));
+    assert!(encode(&reconcile(vec![ld(1, -9), ld(2, 9)])).is_ok());
     let Body::Boundary(mut b) = samples()[4].1.body.clone().unwrap() else {
         panic!()
     };
@@ -358,7 +407,7 @@ fn refusals() {
                 principal_kind: u32::MAX,
                 binding_id: X.to_vec(),
                 binding_generation: u64::MAX,
-                meter_ordinal: u32::from(u16::MAX),
+                meter_ordinal: 0x20,
                 delta: u64::MAX,
                 cumulative: u64::MAX,
             };

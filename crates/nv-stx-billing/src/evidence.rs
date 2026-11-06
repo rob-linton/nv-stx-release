@@ -2,17 +2,21 @@
 //! from `schemas/records/bil/metering-evidence.v1.proto` (field numbers and types are that file's), plus [`encode`]
 //! and [`decode`] with the file's rules.
 //!
-//! - An unknown `schema_version`, or a `body` this reader does not know (a later additive member decodes to none),
-//!   is [`EvidenceError::Unsupported`] (`BIL_EVIDENCE_UNSUPPORTED`): intake stops the cursor and never skips the event
-//!   (§5). Unknown fields inside a known message are additive within v1 and are ignored, as protobuf ignores them.
+//! - An unknown `schema_version` (read from the wire before any decode), a `body` this reader does not know (a later
+//!   additive member decodes to none), or a meter ordinal outside the catalogue is [`EvidenceError::Unsupported`]
+//!   (`BIL_EVIDENCE_UNSUPPORTED`): intake stops the cursor and never skips the event (§5, §6). Unknown fields inside
+//!   a known message are additive within v1 and are ignored, as protobuf ignores them.
 //! - Bytes that do not decode, an event over [`MAX_EVIDENCE_BYTES`], or a field outside its bound is
 //!   [`EvidenceError::Rejected`] (`BIL_EVIDENCE_REJECTED`).
 //!
 //! The payload carries no object key, version ID, user metadata, tags, ACLs or content (INV-BIL-29): no field here can
-//! hold one. Not yet here: the `LifecycleTransition` codes (§3.8's table has no numbers), `MeterCounterSet`, the
+//! hold one. Each body carries only its kind of meter (owner review of #983). Not yet here: the `LifecycleTransition`
+//! codes past 1 and 2 (transition 0 is refused; §3.8 numbers them in the daily docs PR), `MeterCounterSet`, the
 //! producer epoch packing and the intake checks that need state (sequence, cumulative, assignment).
 
 use prost::Message;
+
+use crate::meter::{Aggregation, MeterEvidenceSource, MeterOrdinal, by_ordinal};
 
 /// `MeteringEvidence.schema_version` of this module.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -254,6 +258,56 @@ fn id_or_empty(v: &[u8], why: &'static str) -> Result<(), EvidenceError> {
     if v.is_empty() { Ok(()) } else { id(v, why) }
 }
 
+/// How a body may use a meter (§3.8, §3.9, §3.13, §3.21; SEAM-25 owner review of #983, nv-stx3, 7 November 2026).
+#[derive(Clone, Copy)]
+enum MeterUse {
+    /// `LifecycleDelta.deltas`: a level meter the kernel captures (`storage.*`, versions included).
+    Lifecycle,
+    /// `AttributionTransfer.levels`, `BucketLevels.levels`: a level meter other than `storage.versions` (§3.21: it
+    /// has no ADM counter); never negative.
+    Level,
+    /// `ReconcileDelta.drift`: a meter §3.13 maps from an ADM dimension.
+    Adm,
+    /// `SeriesDelta`: a counter meter (sum of deltas).
+    Counter,
+}
+
+/// A meter ordinal outside the catalogue (or above u16) is `Unsupported`: intake stops the cursor (§6). A known
+/// meter in a body that may not carry it is `Rejected`.
+fn meter(ordinal: u32, how: MeterUse) -> Result<(), EvidenceError> {
+    let row = u16::try_from(ordinal)
+        .ok()
+        .and_then(|o| by_ordinal(MeterOrdinal(o)))
+        .ok_or(EvidenceError::Unsupported(
+            "meter_ordinal not in the catalogue",
+        ))?;
+    let level = row.aggregation == Aggregation::TimeIntegralOfLevel;
+    let ok = match how {
+        MeterUse::Lifecycle => level && row.sources.contains(&MeterEvidenceSource::KernelLifecycle),
+        MeterUse::Level => level && row.id.as_str() != "storage.versions",
+        MeterUse::Adm => matches!(
+            row.id.as_str(),
+            "storage.logical_retained" | "storage.staged"
+        ),
+        MeterUse::Counter => row.aggregation == Aggregation::SumOfDeltas,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(reject("a meter this body may not carry"))
+    }
+}
+
+fn levels(ds: &[LevelDelta]) -> Result<(), EvidenceError> {
+    for d in ds {
+        meter(d.meter_ordinal, MeterUse::Level)?;
+        if d.delta < 0 {
+            return Err(reject("a negative level"));
+        }
+    }
+    Ok(())
+}
+
 /// The file's rules on a decoded or to-be-encoded payload.
 ///
 /// # Errors
@@ -270,6 +324,13 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
             id_or_empty(&l.actor_principal, "actor_principal")?;
             if l.deltas.len() > MAX_LIFECYCLE_DELTAS {
                 return Err(reject("more than 4 deltas"));
+            }
+            // owner ruling: §3.8's transition codes start at 1 (VersionPublished), so 0 is never a transition
+            if l.transition == 0 {
+                return Err(reject("transition 0"));
+            }
+            for d in &l.deltas {
+                meter(d.meter_ordinal, MeterUse::Lifecycle)?;
             }
             Ok(())
         }
@@ -294,13 +355,15 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
                 id_or_empty(&s.bucket_id, "series bucket_id")?;
                 id_or_empty(&s.principal_id, "series principal_id")?;
                 id_or_empty(&s.binding_id, "series binding_id")?;
+                meter(s.meter_ordinal, MeterUse::Counter)?;
             }
             Ok(())
         }
         Some(Body::Transfer(t)) => {
             id(&t.bucket_id, "bucket_id")?;
             id(&t.from_owner, "from_owner")?;
-            id(&t.to_owner, "to_owner")
+            id(&t.to_owner, "to_owner")?;
+            levels(&t.levels)
         }
         Some(Body::Boundary(b)) => {
             let restored = b.kind == boundary_kind::RESTORED;
@@ -315,13 +378,18 @@ pub fn check(e: &MeteringEvidence) -> Result<(), EvidenceError> {
             for l in &b.levels {
                 id(&l.bucket_id, "levels bucket_id")?;
                 id(&l.owner_principal, "levels owner_principal")?;
+                levels(&l.levels)?;
             }
             Ok(())
         }
         Some(Body::Reconcile(r)) => {
             id(&r.bucket_id, "bucket_id")?;
             id(&r.owner_principal, "owner_principal")?;
-            id(&r.reconciliation_id, "reconciliation_id")
+            id(&r.reconciliation_id, "reconciliation_id")?;
+            for d in &r.drift {
+                meter(d.meter_ordinal, MeterUse::Adm)?;
+            }
+            Ok(())
         }
     }
 }
@@ -341,12 +409,56 @@ pub fn encode(e: &MeteringEvidence) -> Result<Vec<u8>, EvidenceError> {
 /// Decodes and checks a payload.
 ///
 /// # Errors
-/// [`EvidenceError::Rejected`] for bytes over [`MAX_EVIDENCE_BYTES`] or that do not decode; then [`check`]'s.
+/// [`EvidenceError::Rejected`] for bytes over [`MAX_EVIDENCE_BYTES`] or whose top level is not protobuf;
+/// [`EvidenceError::Unsupported`] for a `schema_version` other than 1, read from the wire before any decode, so a later
+/// version whose bodies are not v1 wire still stops the cursor (§5); then `Rejected` if v1 bytes do not decode, and
+/// [`check`]'s.
 pub fn decode(bytes: &[u8]) -> Result<MeteringEvidence, EvidenceError> {
     if bytes.len() > MAX_EVIDENCE_BYTES {
         return Err(reject("over 16 KiB"));
     }
+    let version = wire_schema_version(bytes).ok_or(reject("not protobuf"))?;
+    if version != u64::from(SCHEMA_VERSION) {
+        return Err(EvidenceError::Unsupported("schema_version"));
+    }
     let e = MeteringEvidence::decode(bytes).map_err(|_| reject("not a MeteringEvidence"))?;
     check(&e)?;
     Ok(e)
+}
+
+/// The top-level `schema_version` (field 1, a varint; 0 when absent), walking the top level's fields without decoding
+/// any body. `None`: the top level is not well-formed protobuf.
+fn wire_schema_version(mut b: &[u8]) -> Option<u64> {
+    let mut version = 0;
+    while !b.is_empty() {
+        let key = varint(&mut b)?;
+        match (key.checked_shr(3)?, key & 7) {
+            (1, 0) => version = varint(&mut b)?,
+            (_, 0) => {
+                varint(&mut b)?;
+            }
+            (_, 1) => b = b.get(8..)?,
+            (_, 2) => {
+                let n = usize::try_from(varint(&mut b)?).ok()?;
+                b = b.get(n..)?;
+            }
+            (_, 5) => b = b.get(4..)?,
+            _ => return None,
+        }
+    }
+    Some(version)
+}
+
+/// One base-128 varint (at most 10 bytes), advancing `b`.
+fn varint(b: &mut &[u8]) -> Option<u64> {
+    let mut v: u64 = 0;
+    for shift in (0..70).step_by(7) {
+        let (&byte, rest) = b.split_first()?;
+        *b = rest;
+        v |= u64::from(byte & 0x7F).checked_shl(shift)?;
+        if byte & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
 }

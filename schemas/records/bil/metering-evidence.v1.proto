@@ -15,9 +15,15 @@
 //   `restore_id` only on a `Restored` boundary;
 // - `LifecycleDelta.deltas` holds at most 4 entries; `CounterCheckpoint` has `producer_kind` LbRelay (1),
 //   StorageWorker (2) or ExtensionHost (6), `boot_epoch` != 0, `seq` >= 1, 1 <= `parts` <= 52, `part` < `parts`, and
-//   at most 160 `series`.
+//   at most 160 `series`;
+// - `schema_version` is read from the wire before any body is decoded (a later version need not be v1 wire);
+// - every `meter_ordinal` is in the SEAM-25 §3.6 catalogue, else `BIL_EVIDENCE_UNSUPPORTED`; each body carries only
+//   its kind (owner review of #983, nv-stx3, 7 November 2026): `LifecycleDelta.deltas` kernel-captured level meters;
+//   `AttributionTransfer.levels` and `BucketLevels.levels` level meters other than `storage.versions`, never negative;
+//   `ReconcileDelta.drift` the ADM-mapped meters of §3.13 (`storage.logical_retained`, `storage.staged`);
+//   `SeriesDelta` counter meters;
+// - `LifecycleDelta.transition` is never 0 (§3.8's codes start at VersionPublished = 1, NullVersionOverwrite = 2).
 // The payload never carries an object key, version ID, user metadata, tags, ACLs or content (INV-BIL-29).
-// Not yet fixed here: the `LifecycleTransition` codes of `LifecycleDelta.transition` (§3.8's table has no numbers).
 syntax = "proto3";
 
 package nvstx.bil.v1;
