@@ -1,6 +1,6 @@
 //! The C2 META service's wire rules (SEAM-08 0.7 §3.20, §3.28 "META bodies"): methods 1 `ResolveRead`,
-//! 4 `LookupCredential`, 8 `ReadPolicyState`, 10 `ListObjects` (XO ruling R1, 6 November 2026) and 11 `ListBuckets`,
-//! whose bodies are SEAM-03's `md-lb-adapter.v1` messages.
+//! 4 `LookupCredential`, 8 `ReadPolicyState`, 10 `ListObjects` (XO ruling R1, 6 November 2026), 11 `ListBuckets`,
+//! 12 `ListUploads` and 13 `ListParts`, whose bodies are SEAM-03's `md-lb-adapter.v1` messages.
 //!
 //! `nv-stx-rpc` is L1 and cannot depend on `nv-stx-metadata` (L2), where SEAM-03's prost mirror lives, so it carries
 //! each body as its encoded bytes. That is wire-identical to the embedded message. These checks are structural; the
@@ -28,6 +28,11 @@ pub mod method {
     /// `ListBuckets`: the namespace's buckets (the next free ID after 10, §3.20). Like method 10 it needs no feature
     /// bit: an older storage answers `METHOD_UNSUPPORTED`.
     pub const LIST_BUCKETS: u32 = 11;
+    /// `ListUploads`: one page of a bucket's in-progress multipart uploads (pilot multipart listing; the next free ID
+    /// after main's 11 `ListBuckets`, #777). No feature bit, as for `ListObjects`.
+    pub const LIST_UPLOADS: u32 = 12;
+    /// `ListParts`: one page of an in-progress upload's parts (pilot multipart listing). No feature bit.
+    pub const LIST_PARTS: u32 = 13;
 }
 
 /// `ResolveReadRequest` carriage bound.
@@ -51,6 +56,11 @@ pub const MAX_LIST_OBJECTS_ANSWER: usize = 48 * 1_024;
 pub const MAX_LIST_BUCKETS: usize = 4_096;
 /// `ListBucketsAnswer` carriage bound: at most 256 buckets of at most ~115 bytes each, within one 64 KiB frame body.
 pub const MAX_LIST_BUCKETS_ANSWER: usize = 48 * 1_024;
+/// `ListUploadsRequest` / `ListPartsRequest` carriage bound: the context (up to 32 guard pairs) and one name of at most
+/// 1,024 bytes.
+pub const MAX_LIST_MULTIPART: usize = 8_192;
+/// `ListUploadsAnswer` / `ListPartsAnswer` carriage bound: the same page budget as `ListObjectsAnswer`.
+pub const MAX_LIST_MULTIPART_ANSWER: usize = 48 * 1_024;
 
 /// A structurally valid META request: the method and its SEAM-03 body bytes, borrowed from the envelope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +75,10 @@ pub enum MetaRequest<'a> {
     ListObjects(&'a [u8]),
     /// META 11: `nvstx.md.lb.v1.ListBucketsRequest`, encoded.
     ListBuckets(&'a [u8]),
+    /// META 12: `nvstx.md.lb.v1.ListUploadsRequest`, encoded.
+    ListUploads(&'a [u8]),
+    /// META 13: `nvstx.md.lb.v1.ListPartsRequest`, encoded.
+    ListParts(&'a [u8]),
 }
 
 impl core::fmt::Debug for MetaRequest<'_> {
@@ -75,6 +89,8 @@ impl core::fmt::Debug for MetaRequest<'_> {
             MetaRequest::ReadPolicyState(b) => write!(f, "ReadPolicyState({} bytes)", b.len()),
             MetaRequest::ListObjects(b) => write!(f, "ListObjects({} bytes)", b.len()),
             MetaRequest::ListBuckets(b) => write!(f, "ListBuckets({} bytes)", b.len()),
+            MetaRequest::ListUploads(b) => write!(f, "ListUploads({} bytes)", b.len()),
+            MetaRequest::ListParts(b) => write!(f, "ListParts({} bytes)", b.len()),
         }
     }
 }
@@ -102,6 +118,8 @@ pub fn validate_meta_envelope(
                 | method::READ_POLICY_STATE
                 | method::LIST_OBJECTS
                 | method::LIST_BUCKETS
+                | method::LIST_UPLOADS
+                | method::LIST_PARTS
         )
     {
         return Err(ExecError::MethodUnsupported {
@@ -140,6 +158,14 @@ pub fn validate_meta_envelope(
         (method::LIST_BUCKETS, Some(Body::ListBuckets(b))) => {
             bounded(b, MAX_LIST_BUCKETS, "list_buckets")?;
             Ok(MetaRequest::ListBuckets(b))
+        }
+        (method::LIST_UPLOADS, Some(Body::ListUploads(b))) => {
+            bounded(b, MAX_LIST_MULTIPART, "list_uploads")?;
+            Ok(MetaRequest::ListUploads(b))
+        }
+        (method::LIST_PARTS, Some(Body::ListParts(b))) => {
+            bounded(b, MAX_LIST_MULTIPART, "list_parts")?;
+            Ok(MetaRequest::ListParts(b))
         }
         (_, None) => Err(ExecError::Missing { field: "body" }),
         _ => Err(ExecError::BodyMismatch),
@@ -184,6 +210,12 @@ pub fn take_response_body(
         (method::LIST_BUCKETS, Some(Body::ListBucketsAnswer(_))) => {
             (MAX_LIST_BUCKETS_ANSWER, "list_buckets_answer", true)
         }
+        (method::LIST_UPLOADS, Some(Body::ListUploadsAnswer(_))) => {
+            (MAX_LIST_MULTIPART_ANSWER, "list_uploads_answer", true)
+        }
+        (method::LIST_PARTS, Some(Body::ListPartsAnswer(_))) => {
+            (MAX_LIST_MULTIPART_ANSWER, "list_parts_answer", true)
+        }
         (_, None) => return Err(ExecError::Missing { field: "body" }),
         // A foreign body stays in place, untouched, and is refused.
         (_, Some(_)) => return Err(ExecError::BodyMismatch),
@@ -194,7 +226,9 @@ pub fn take_response_body(
             | Body::CredentialAnswer(b)
             | Body::PolicyStateAnswer(b)
             | Body::ListObjectsAnswer(b)
-            | Body::ListBucketsAnswer(b),
+            | Body::ListBucketsAnswer(b)
+            | Body::ListUploadsAnswer(b)
+            | Body::ListPartsAnswer(b),
         ) => Zeroizing::new(core::mem::take(b)),
         _ => return Err(ExecError::Missing { field: "body" }),
     };

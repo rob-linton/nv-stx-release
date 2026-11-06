@@ -22,7 +22,7 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::{
     BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, NamespaceProfileId,
-    PrincipalId,
+    PrincipalId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
@@ -39,9 +39,10 @@ use core::num::{NonZeroU16, NonZeroU64};
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
     LbVerifiedContext, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects, ListObjectsAnswer,
-    ListedBucket, LookupCredential, MembershipFact, NamespaceAuthorityView, PageSummary,
-    PolicyStateAnswer, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject,
-    SigningKey, USER_METADATA_MAX, UserMetadataEntry, release_state_code, release_state_from_code,
+    ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, ListedBucket, LookupCredential,
+    MembershipFact, NamespaceAuthorityView, PageSummary, PartEntry, PolicyStateAnswer, ReadAudit,
+    ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey, USER_METADATA_MAX,
+    UploadEntry, UserMetadataEntry, release_state_code, release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -365,6 +366,37 @@ pub mod pb {
         }
     }
 
+    /// `ListUploadsRequest` (C2 method 12, pilot multipart listing).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ListUploadsRequest {
+        #[prost(message, optional, tag = "1")]
+        pub ctx: Option<LbVerifiedContext>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub bucket: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub prefix: Vec<u8>,
+        #[prost(uint32, tag = "4")]
+        pub max_uploads: u32,
+        /// Empty: not given.
+        #[prost(bytes = "vec", tag = "5")]
+        pub key_marker: Vec<u8>,
+        /// Empty: not given; else a 16-byte non-zero `UploadId`.
+        #[prost(bytes = "vec", tag = "6")]
+        pub upload_id_marker: Vec<u8>,
+    }
+
+    impl core::fmt::Debug for ListUploadsRequest {
+        // SEAM-02 INV-DM-34: names are never rendered; only their lengths
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ListUploadsRequest")
+                .field("prefix_len", &self.prefix.len())
+                .field("max_uploads", &self.max_uploads)
+                .field("key_marker_len", &self.key_marker.len())
+                .finish_non_exhaustive()
+        }
+    }
+
     /// `ListBucketsAnswer`.
     #[derive(Clone, PartialEq, ::prost::Message)]
     #[prost(skip_debug)]
@@ -380,6 +412,89 @@ pub mod pb {
                 .field("buckets", &self.buckets.len())
                 .finish()
         }
+    }
+
+    /// `UploadEntry`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct UploadEntry {
+        #[prost(bytes = "vec", tag = "1")]
+        pub key: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub upload_id: Vec<u8>,
+        #[prost(uint64, tag = "3")]
+        pub initiated_ms: u64,
+    }
+
+    impl core::fmt::Debug for UploadEntry {
+        // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("UploadEntry")
+                .field("key_len", &self.key.len())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `ListUploadsAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ListUploadsAnswer {
+        #[prost(message, repeated, tag = "1")]
+        pub uploads: Vec<UploadEntry>,
+        #[prost(bool, tag = "2")]
+        pub is_truncated: bool,
+    }
+
+    /// `ListPartsRequest` (C2 method 13, pilot multipart listing).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ListPartsRequest {
+        #[prost(message, optional, tag = "1")]
+        pub ctx: Option<LbVerifiedContext>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub bucket: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub key: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub upload_id: Vec<u8>,
+        #[prost(uint32, tag = "5")]
+        pub part_number_marker: u32,
+        #[prost(uint32, tag = "6")]
+        pub max_parts: u32,
+    }
+
+    impl core::fmt::Debug for ListPartsRequest {
+        // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ListPartsRequest")
+                .field("key_len", &self.key.len())
+                .field("part_number_marker", &self.part_number_marker)
+                .field("max_parts", &self.max_parts)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `PartEntry`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct PartEntry {
+        #[prost(uint32, tag = "1")]
+        pub part_number: u32,
+        #[prost(uint64, tag = "2")]
+        pub size: u64,
+        #[prost(bytes = "vec", tag = "3")]
+        pub etag: Vec<u8>,
+        #[prost(uint64, tag = "4")]
+        pub last_modified_ms: u64,
+    }
+
+    /// `ListPartsAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ListPartsAnswer {
+        #[prost(message, repeated, tag = "1")]
+        pub parts: Vec<PartEntry>,
+        #[prost(bool, tag = "2")]
+        pub is_truncated: bool,
+        #[prost(uint32, tag = "3")]
+        pub next_part_number_marker: u32,
     }
 
     /// `InstanceRef`, wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef` (mirrored, not imported).
@@ -1122,6 +1237,71 @@ pub fn decode_list_buckets(bytes: &[u8]) -> Result<ListBuckets, ShapeReject> {
     Ok(r)
 }
 
+// --- ListUploads / ListParts (C2 methods 12, 13; pilot multipart listing) ---------------------------------------------
+
+const OP_LIST_UPLOADS: &str = "ListUploads";
+const OP_LIST_UPLOADS_ANSWER: &str = "ListUploadsAnswer";
+const OP_LIST_PARTS: &str = "ListParts";
+const OP_LIST_PARTS_ANSWER: &str = "ListPartsAnswer";
+
+fn page_count(v: u32, op: &'static str, why: &'static str) -> Result<u16, ShapeReject> {
+    u16::try_from(v).map_err(|_| reject(op, why))
+}
+
+/// Encodes a `ListUploadsRequest` after its shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_list_uploads(r: &ListUploads) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::ListUploadsRequest {
+        ctx: Some(ctx_to_pb(&r.ctx)),
+        bucket: r.bucket.as_bytes().to_vec(),
+        prefix: r.prefix.clone(),
+        max_uploads: u32::from(r.max_uploads),
+        key_marker: r.key_marker.clone(),
+        upload_id_marker: r
+            .upload_id_marker
+            .as_ref()
+            .map(|u| u.as_bytes().to_vec())
+            .unwrap_or_default(),
+    }))
+}
+
+/// Decodes a `ListUploadsRequest` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_list_uploads(bytes: &[u8]) -> Result<ListUploads, ShapeReject> {
+    let op = OP_LIST_UPLOADS;
+    let w: pb::ListUploadsRequest = wire(bytes, op)?;
+    let ctx = w.ctx.as_ref().ok_or_else(|| reject(op, "ctx is absent"))?;
+    let r = ListUploads {
+        ctx: ctx_from_pb(ctx, op)?,
+        bucket: id(
+            &w.bucket,
+            BucketId::from_bytes,
+            op,
+            "bucket is not a 16-byte non-zero id",
+        )?,
+        prefix: w.prefix,
+        max_uploads: page_count(w.max_uploads, op, "max_uploads above 1,000")?,
+        key_marker: w.key_marker,
+        upload_id_marker: if w.upload_id_marker.is_empty() {
+            None
+        } else {
+            Some(id(
+                &w.upload_id_marker,
+                UploadId::from_bytes,
+                op,
+                "upload_id_marker is not a 16-byte non-zero id",
+            )?)
+        },
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
 /// Encodes a `ListBucketsAnswer` after its shape check.
 ///
 /// # Errors
@@ -1181,6 +1361,155 @@ pub fn decode_list_buckets_answer(bytes: &[u8]) -> Result<ListBucketsAnswer, Sha
                 })
             })
             .collect::<Result<_, ShapeReject>>()?,
+    };
+    a.check_shape()?;
+    Ok(a)
+}
+
+/// Encodes a `ListUploadsAnswer` after its shape check.
+///
+/// # Errors
+/// The answer's [`ShapeReject`].
+pub fn encode_list_uploads_answer(a: &ListUploadsAnswer) -> Result<Vec<u8>, ShapeReject> {
+    a.check_shape()?;
+    Ok(encode(&pb::ListUploadsAnswer {
+        uploads: a
+            .uploads
+            .iter()
+            .map(|u| pb::UploadEntry {
+                key: u.key.clone(),
+                upload_id: u.upload.as_bytes().to_vec(),
+                initiated_ms: u.initiated_ms,
+            })
+            .collect(),
+        is_truncated: a.is_truncated,
+    }))
+}
+
+/// Decodes a `ListUploadsAnswer` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire or shape violation.
+pub fn decode_list_uploads_answer(bytes: &[u8]) -> Result<ListUploadsAnswer, ShapeReject> {
+    let op = OP_LIST_UPLOADS_ANSWER;
+    let w: pb::ListUploadsAnswer = wire(bytes, op)?;
+    let mut uploads = Vec::with_capacity(w.uploads.len());
+    for u in w.uploads {
+        uploads.push(UploadEntry {
+            key: u.key,
+            upload: id(
+                &u.upload_id,
+                UploadId::from_bytes,
+                op,
+                "upload_id is not a 16-byte non-zero id",
+            )?,
+            initiated_ms: u.initiated_ms,
+        });
+    }
+    let a = ListUploadsAnswer {
+        uploads,
+        is_truncated: w.is_truncated,
+    };
+    a.check_shape()?;
+    Ok(a)
+}
+
+/// Encodes a `ListPartsRequest` after its shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_list_parts(r: &ListParts) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::ListPartsRequest {
+        ctx: Some(ctx_to_pb(&r.ctx)),
+        bucket: r.bucket.as_bytes().to_vec(),
+        key: r.key.clone(),
+        upload_id: r.upload.as_bytes().to_vec(),
+        part_number_marker: u32::from(r.part_number_marker),
+        max_parts: u32::from(r.max_parts),
+    }))
+}
+
+/// Decodes a `ListPartsRequest` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_list_parts(bytes: &[u8]) -> Result<ListParts, ShapeReject> {
+    let op = OP_LIST_PARTS;
+    let w: pb::ListPartsRequest = wire(bytes, op)?;
+    let ctx = w.ctx.as_ref().ok_or_else(|| reject(op, "ctx is absent"))?;
+    let r = ListParts {
+        ctx: ctx_from_pb(ctx, op)?,
+        bucket: id(
+            &w.bucket,
+            BucketId::from_bytes,
+            op,
+            "bucket is not a 16-byte non-zero id",
+        )?,
+        key: w.key,
+        upload: id(
+            &w.upload_id,
+            UploadId::from_bytes,
+            op,
+            "upload_id is not a 16-byte non-zero id",
+        )?,
+        part_number_marker: page_count(
+            w.part_number_marker,
+            op,
+            "part_number_marker above 10,000",
+        )?,
+        max_parts: page_count(w.max_parts, op, "max_parts above 1,000")?,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+/// Encodes a `ListPartsAnswer` after its shape check.
+///
+/// # Errors
+/// The answer's [`ShapeReject`].
+pub fn encode_list_parts_answer(a: &ListPartsAnswer) -> Result<Vec<u8>, ShapeReject> {
+    a.check_shape()?;
+    Ok(encode(&pb::ListPartsAnswer {
+        parts: a
+            .parts
+            .iter()
+            .map(|p| pb::PartEntry {
+                part_number: u32::from(p.part_number),
+                size: p.size,
+                etag: p.etag.clone(),
+                last_modified_ms: p.last_modified_ms,
+            })
+            .collect(),
+        is_truncated: a.is_truncated,
+        next_part_number_marker: u32::from(a.next_part_number_marker),
+    }))
+}
+
+/// Decodes a `ListPartsAnswer` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire or shape violation.
+pub fn decode_list_parts_answer(bytes: &[u8]) -> Result<ListPartsAnswer, ShapeReject> {
+    let op = OP_LIST_PARTS_ANSWER;
+    let w: pb::ListPartsAnswer = wire(bytes, op)?;
+    let mut parts = Vec::with_capacity(w.parts.len());
+    for p in w.parts {
+        parts.push(PartEntry {
+            part_number: page_count(p.part_number, op, "part_number above 10,000")?,
+            size: p.size,
+            etag: p.etag,
+            last_modified_ms: p.last_modified_ms,
+        });
+    }
+    let a = ListPartsAnswer {
+        parts,
+        is_truncated: w.is_truncated,
+        next_part_number_marker: page_count(
+            w.next_part_number_marker,
+            op,
+            "next_part_number_marker above 10,000",
+        )?,
     };
     a.check_shape()?;
     Ok(a)

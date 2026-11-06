@@ -36,7 +36,24 @@ pub enum Op {
     UploadPart,
     CompleteMultipartUpload,
     AbortMultipartUpload,
+    ListMultipartUploads,
+    ListParts,
 }
+
+/// The query parameters ListMultipartUploads accepts besides `uploads` (`mpl_list::uploads_args` refuses the ones the
+/// pilot does not serve with an explicit 501).
+const LIST_UPLOADS_PARAMS: &[&[u8]] = &[
+    b"uploads",
+    b"prefix",
+    b"max-uploads",
+    b"delimiter",
+    b"key-marker",
+    b"upload-id-marker",
+    b"encoding-type",
+];
+
+/// The query parameters ListParts accepts.
+const LIST_PARTS_PARAMS: &[&[u8]] = &[b"uploadId", b"max-parts", b"part-number-marker"];
 
 /// The classification of one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +159,9 @@ pub fn classify<'a>(
             b"POST" if matches!(ps.as_slice(), [(n, v)] if *n == b"delete" && v.is_none_or(<[u8]>::is_empty)) => {
                 Op::DeleteObjects
             }
+            b"GET" if has(&ps, b"uploads") && names_within(&ps, LIST_UPLOADS_PARAMS) => {
+                Op::ListMultipartUploads
+            }
             _ => return Classified::NotImplemented,
         },
         // An object.
@@ -156,6 +176,9 @@ pub fn classify<'a>(
                 }
             }
             b"GET" if names_within(&ps, none) => Op::GetObject,
+            b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
+                Op::ListParts
+            }
             b"HEAD" if names_within(&ps, none) => Op::HeadObject,
             b"DELETE" if ps.is_empty() => Op::DeleteObject,
             b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
@@ -244,6 +267,20 @@ mod tests {
                 Some("uploadId=u"),
                 false,
                 Op::AbortMultipartUpload,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("uploads&prefix=a&max-uploads=3"),
+                false,
+                Op::ListMultipartUploads,
+            ),
+            (
+                "GET",
+                "/b/k",
+                Some("uploadId=u&max-parts=2&part-number-marker=1"),
+                false,
+                Op::ListParts,
             ),
         ] {
             assert_eq!(op(m, p, q, copy), Some(want), "{m} {p} {q:?}");

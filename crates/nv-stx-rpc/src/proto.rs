@@ -344,7 +344,10 @@ pub struct Envelope {
     #[prost(bytes = "vec", tag = "15")]
     pub ext: Vec<u8>,
     /// The request body.
-    #[prost(oneof = "envelope::Body", tags = "16, 17, 18, 19, 20, 21, 22, 23, 24")]
+    #[prost(
+        oneof = "envelope::Body",
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+    )]
     pub body: Option<envelope::Body>,
 }
 
@@ -384,6 +387,13 @@ pub mod envelope {
         /// META 11: `nvstx.md.lb.v1.ListBucketsRequest`, encoded.
         #[prost(bytes = "vec", tag = "24")]
         ListBuckets(Vec<u8>),
+        /// META 12 (pilot multipart listing): `nvstx.md.lb.v1.ListUploadsRequest`, encoded. Tag 24 is main's META 11
+        /// `ListBuckets` (#777).
+        #[prost(bytes = "vec", tag = "25")]
+        ListUploads(Vec<u8>),
+        /// META 13 (pilot multipart listing): `nvstx.md.lb.v1.ListPartsRequest`, encoded.
+        #[prost(bytes = "vec", tag = "26")]
+        ListParts(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -399,6 +409,8 @@ pub mod envelope {
                 Body::ReadPolicyState(b) => write!(f, "ReadPolicyState({} bytes)", b.len()),
                 Body::ListObjects(b) => write!(f, "ListObjects({} bytes)", b.len()),
                 Body::ListBuckets(b) => write!(f, "ListBuckets({} bytes)", b.len()),
+                Body::ListUploads(b) => write!(f, "ListUploads({} bytes)", b.len()),
+                Body::ListParts(b) => write!(f, "ListParts({} bytes)", b.len()),
             }
         }
     }
@@ -419,7 +431,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -454,6 +466,13 @@ pub mod response_envelope {
         /// META 11: `nvstx.md.lb.v1.ListBucketsAnswer`, encoded.
         #[prost(bytes = "vec", tag = "23")]
         ListBucketsAnswer(Vec<u8>),
+        /// META 12 (pilot multipart listing): `nvstx.md.lb.v1.ListUploadsAnswer`, encoded. Tag 23 is main's META 11
+        /// `ListBucketsAnswer` (#777).
+        #[prost(bytes = "vec", tag = "24")]
+        ListUploadsAnswer(Vec<u8>),
+        /// META 13 (pilot multipart listing): `nvstx.md.lb.v1.ListPartsAnswer`, encoded.
+        #[prost(bytes = "vec", tag = "25")]
+        ListPartsAnswer(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -468,6 +487,8 @@ pub mod response_envelope {
                 Body::PolicyStateAnswer(b) => write!(f, "PolicyStateAnswer({} bytes)", b.len()),
                 Body::ListObjectsAnswer(b) => write!(f, "ListObjectsAnswer({} bytes)", b.len()),
                 Body::ListBucketsAnswer(b) => write!(f, "ListBucketsAnswer({} bytes)", b.len()),
+                Body::ListUploadsAnswer(b) => write!(f, "ListUploadsAnswer({} bytes)", b.len()),
+                Body::ListPartsAnswer(b) => write!(f, "ListPartsAnswer({} bytes)", b.len()),
             }
         }
     }

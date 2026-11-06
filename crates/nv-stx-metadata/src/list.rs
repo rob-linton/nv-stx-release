@@ -8,13 +8,20 @@
 //! delimiter emits each common prefix once and seeks past it, never enumerating its descendants; the page stops at
 //! `max-keys` items (common prefixes count), at the answer's byte budget or at the scan budget.
 
+use std::collections::BTreeMap;
+
 use nv_stx_errors::{err, md};
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::BucketId;
+use nv_stx_types::id::{BucketId, UploadId};
 
-use crate::authority::{FAMILY_OBJECT_HEAD, MdError};
+use crate::authority::{
+    FAMILY_MULTIPART_PART, FAMILY_MULTIPART_UPLOAD, FAMILY_OBJECT_HEAD, MdError,
+};
 use crate::key::{self, KeyBuf, KeyRange, esc_into};
-use crate::lb_adapter::{LIST_TOKEN_MAX, ListEntry};
+use crate::lb_adapter::{
+    LIST_TOKEN_MAX, ListEntry, ListPartsAnswer, ListUploads, ListUploadsAnswer, PartEntry,
+    UploadEntry, after_upload_markers,
+};
 use crate::records::publication::{EntryKind, ObjectHead};
 use crate::token::{ListSubKind, ResumeFlags};
 
@@ -348,6 +355,169 @@ impl<'a> PageBuilder<'a> {
             common_prefixes: self.prefixes,
             resume,
         })
+    }
+}
+
+// --- Pilot multipart listing (C2 methods 12 `ListUploads` and 13 `ListParts`) ----------------------------------------
+
+/// The MultipartUpload `0x30` range of one bucket under one namespace (§3.4.4 key `(bucket_id, upload_id)`).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for a zero ID.
+pub fn upload_range(ns: &NamespaceScope, bucket: &BucketId) -> Result<KeyRange, MdError> {
+    // SEAM-03 INV-MD-07: both bounds extend the bucket's header under the scope's namespace, never a request range
+    let mut k = KeyBuf::namespace(
+        ns.tenant.as_bytes(),
+        ns.namespace.as_bytes(),
+        FAMILY_MULTIPART_UPLOAD,
+    )?;
+    k.id(bucket.as_bytes())?;
+    Ok(key::prefix_range(k.as_bytes(), &[])?)
+}
+
+/// The MultipartPart `0x31` range of one upload (§3.4.4 key `(bucket_id, upload_id, part:u16)`), in part order.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for a zero ID.
+pub fn part_range(
+    ns: &NamespaceScope,
+    bucket: &BucketId,
+    upload: &UploadId,
+) -> Result<KeyRange, MdError> {
+    let mut k = KeyBuf::namespace(
+        ns.tenant.as_bytes(),
+        ns.namespace.as_bytes(),
+        FAMILY_MULTIPART_PART,
+    )?;
+    k.id(bucket.as_bytes())?.id(upload.as_bytes())?;
+    Ok(key::prefix_range(k.as_bytes(), &[])?)
+}
+
+/// Encoded bytes one listed upload or part may take beyond its key or ETag: field tags, lengths and varints.
+const MULTIPART_ENTRY_OVERHEAD: usize = 48;
+
+/// The most MultipartUpload records one `ListUploads` reads. The `0x30` range is in upload-ID order, so a key-ordered
+/// page needs the whole bucket range: past this bound the listing is refused (`ERR_LIMIT_EXCEEDED`), never answered
+/// with an in-flight upload missing.
+pub const UPLOAD_SCAN_MAX: u32 = 1_000_000;
+
+/// One `ListUploads` page built over a scan of the whole bucket range in any order, in bounded memory: only uploads
+/// under the prefix and after the markers are offered on, and only the first `max_uploads + 1` of them in (key, upload
+/// ID) order are kept, so terminal or older uploads never push an in-flight one off the page.
+#[derive(Debug)]
+pub struct UploadsPager<'r> {
+    prefix: &'r [u8],
+    key_marker: &'r [u8],
+    upload_id_marker: Option<&'r UploadId>,
+    max_uploads: u16,
+    kept: BTreeMap<(Vec<u8>, [u8; 16]), UploadEntry>,
+}
+
+impl<'r> UploadsPager<'r> {
+    /// The pager of `req`'s page.
+    #[must_use]
+    pub fn new(req: &'r ListUploads) -> Self {
+        Self::window(
+            &req.prefix,
+            &req.key_marker,
+            req.upload_id_marker.as_ref(),
+            req.max_uploads,
+        )
+    }
+
+    /// The pager of one page window: prefix, markers and size.
+    #[must_use]
+    pub fn window(
+        prefix: &'r [u8],
+        key_marker: &'r [u8],
+        upload_id_marker: Option<&'r UploadId>,
+        max_uploads: u16,
+    ) -> Self {
+        Self {
+            prefix,
+            key_marker,
+            upload_id_marker,
+            max_uploads,
+            kept: BTreeMap::new(),
+        }
+    }
+
+    /// Offers one in-progress upload found by the scan.
+    pub fn offer(&mut self, u: UploadEntry) {
+        if !u.key.starts_with(self.prefix)
+            || !after_upload_markers(self.key_marker, self.upload_id_marker, &u.key, &u.upload)
+        {
+            return;
+        }
+        let keep = usize::from(self.max_uploads).saturating_add(1);
+        self.kept.insert((u.key.clone(), *u.upload.as_bytes()), u);
+        while self.kept.len() > keep {
+            self.kept.pop_last();
+        }
+    }
+
+    /// The page: the kept uploads in order, cut at `max_uploads` or the answer's byte budget; truncated when any kept
+    /// upload is left off.
+    #[must_use]
+    pub fn page(self) -> ListUploadsAnswer {
+        uploads_page(self.kept.into_values().collect(), self.max_uploads)
+    }
+}
+
+/// One `ListUploads` page from uploads already in (key, upload ID) order, all after the markers.
+fn uploads_page(mut found: Vec<UploadEntry>, max: u16) -> ListUploadsAnswer {
+    let mut bytes = 0usize;
+    let mut take = 0usize;
+    for u in &found {
+        let n = u.key.len().saturating_add(MULTIPART_ENTRY_OVERHEAD);
+        if take >= usize::from(max) || bytes.saturating_add(n) > ITEMS_BUDGET {
+            break;
+        }
+        bytes = bytes.saturating_add(n);
+        take = take.saturating_add(1);
+    }
+    // a page cut before its first upload (max 0) is an empty, non-truncated page, as `max-keys=0` is
+    let is_truncated = take > 0 && take < found.len();
+    found.truncate(take);
+    ListUploadsAnswer {
+        uploads: found,
+        is_truncated,
+    }
+}
+
+/// One `ListParts` page from an upload's parts in part order (as its range scans): those after `marker`, cut at `max`
+/// parts or the answer's byte budget; the next marker is the last listed part's number when cut.
+#[must_use]
+pub fn parts_page(parts: Vec<PartEntry>, marker: u16, max: u16) -> ListPartsAnswer {
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    let mut is_truncated = false;
+    for p in parts.into_iter().filter(|p| p.part_number > marker) {
+        let n = p.etag.len().saturating_add(MULTIPART_ENTRY_OVERHEAD);
+        if out.len() >= usize::from(max) || bytes.saturating_add(n) > ITEMS_BUDGET {
+            is_truncated = true;
+            break;
+        }
+        bytes = bytes.saturating_add(n);
+        out.push(p);
+    }
+    let next_part_number_marker = if is_truncated {
+        out.last().map_or(0, |p| p.part_number)
+    } else {
+        0
+    };
+    // a page cut before its first part (max 0) is an empty, non-truncated page, as `max-keys=0` is
+    if out.is_empty() {
+        return ListPartsAnswer {
+            parts: out,
+            is_truncated: false,
+            next_part_number_marker: 0,
+        };
+    }
+    ListPartsAnswer {
+        parts: out,
+        is_truncated,
+        next_part_number_marker,
     }
 }
 

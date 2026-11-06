@@ -249,3 +249,224 @@ fn the_query_fingerprint_input_separates_prefix_from_delimiter() {
         [&[1u8, 1, 0, 2][..], b"p/", &[0, 1], b"/"].concat()
     );
 }
+
+// --- pilot multipart listing (C2 methods 12, 13) ------------------------------------------------------------------
+
+fn upload(n: u8) -> UploadId {
+    UploadId::from_bytes([n; 16]).unwrap()
+}
+
+fn entry(key: &str, up: u8, ms: u64) -> UploadEntry {
+    UploadEntry {
+        key: key.as_bytes().to_vec(),
+        upload: upload(up),
+        initiated_ms: ms,
+    }
+}
+
+fn part(n: u16) -> PartEntry {
+    PartEntry {
+        part_number: n,
+        size: 5 << 20,
+        etag: format!("\"{n:032x}\"").into_bytes(),
+        last_modified_ms: 1_700_000_000_000,
+    }
+}
+
+fn inside(r: &KeyRange, k: &[u8]) -> bool {
+    r.start.as_slice() <= k && k < r.end.as_slice()
+}
+
+#[test]
+fn an_upload_or_part_key_falls_inside_its_range_and_no_other() {
+    use crate::authority::{MultipartPartKey, MultipartUploadKey};
+    let (s, b) = (ns(1), bucket(2));
+    let u = MultipartUploadKey {
+        bucket: b,
+        upload: upload(3),
+    }
+    .encode_in(&s)
+    .unwrap();
+    let r = upload_range(&s, &b).unwrap();
+    assert!(inside(&r, &u), "the bucket's upload is in range");
+    let other = MultipartUploadKey {
+        bucket: bucket(4),
+        upload: upload(3),
+    }
+    .encode_in(&s)
+    .unwrap();
+    assert!(!inside(&r, &other), "another bucket's upload is not");
+    assert!(
+        !inside(&upload_range(&ns(5), &b).unwrap(), &u),
+        "another namespace's range excludes it"
+    );
+    let p = MultipartPartKey {
+        bucket: b,
+        upload: upload(3),
+        part: 7,
+    }
+    .encode_in(&s)
+    .unwrap();
+    let pr = part_range(&s, &b, &upload(3)).unwrap();
+    assert!(inside(&pr, &p), "the upload's part is in range");
+    let q = MultipartPartKey {
+        bucket: b,
+        upload: upload(9),
+        part: 7,
+    }
+    .encode_in(&s)
+    .unwrap();
+    assert!(!inside(&pr, &q), "another upload's part is not");
+}
+
+fn pager_page(
+    found: &[UploadEntry],
+    prefix: &[u8],
+    key_marker: &[u8],
+    upload_id_marker: Option<&UploadId>,
+    max: u16,
+) -> ListUploadsAnswer {
+    let mut p = UploadsPager::window(prefix, key_marker, upload_id_marker, max);
+    for u in found {
+        p.offer(u.clone());
+    }
+    p.page()
+}
+
+fn listed(a: &ListUploadsAnswer) -> Vec<(&[u8], u8)> {
+    a.uploads
+        .iter()
+        .map(|u| (u.key.as_slice(), u.upload.as_bytes()[0]))
+        .collect()
+}
+
+#[test]
+fn uploads_are_listed_by_key_then_upload_id_filtered_and_cut() {
+    // offered in scan (upload ID) order, not key order
+    let found = vec![
+        entry("b", 3, 10),
+        entry("a", 2, 20),
+        entry("b", 1, 30),
+        entry("c/x", 4, 5),
+    ];
+    let a = pager_page(&found, b"", b"", None, 1_000);
+    assert_eq!(
+        listed(&a),
+        vec![
+            (&b"a"[..], 2),
+            (&b"b"[..], 1),
+            (&b"b"[..], 3),
+            (&b"c/x"[..], 4)
+        ]
+    );
+    assert!(!a.is_truncated);
+    assert!(a.check_shape().is_ok());
+    assert_eq!(
+        pager_page(&found, b"b", b"", None, 1_000).uploads.len(),
+        2,
+        "the prefix filters"
+    );
+    let cut = pager_page(&found, b"", b"", None, 2);
+    assert_eq!(listed(&cut), vec![(&b"a"[..], 2), (&b"b"[..], 1)]);
+    assert!(cut.is_truncated, "more uploads than max-uploads");
+    assert!(cut.check_shape().is_ok());
+    let none = pager_page(&found, b"", b"", None, 0);
+    assert!(
+        none.uploads.is_empty() && !none.is_truncated,
+        "max-uploads 0 is an empty, whole page"
+    );
+}
+
+#[test]
+fn uploads_after_the_markers_start_the_next_page() {
+    let found = vec![
+        entry("b", 3, 10),
+        entry("a", 2, 20),
+        entry("b", 1, 30),
+        entry("c/x", 4, 5),
+    ];
+    // key-marker alone: keys above it only, every upload of the marker key excluded
+    assert_eq!(
+        listed(&pager_page(&found, b"", b"b", None, 1_000)),
+        vec![(&b"c/x"[..], 4)]
+    );
+    // with upload-id-marker: the marker key's uploads above that ID, then the keys above
+    assert_eq!(
+        listed(&pager_page(&found, b"", b"b", Some(&upload(1)), 1_000)),
+        vec![(&b"b"[..], 3), (&b"c/x"[..], 4)]
+    );
+    // a key-marker below every key lists everything
+    assert_eq!(pager_page(&found, b"", b"0", None, 1_000).uploads.len(), 4);
+}
+
+#[test]
+fn walking_the_pages_by_next_markers_lists_every_upload_once() {
+    // 2,500 uploads over 50 keys, offered in a scrambled (scan) order
+    let mut found: Vec<UploadEntry> = (0u32..2_500)
+        .map(|i| UploadEntry {
+            key: format!("k{:02}", (i * 7) % 50).into_bytes(),
+            upload: UploadId::from_bytes({
+                let mut b = [0u8; 16];
+                b[..4].copy_from_slice(&(i.wrapping_mul(2_654_435_761) | 1).to_be_bytes());
+                b[15] = 1;
+                b
+            })
+            .unwrap(),
+            initiated_ms: u64::from(i),
+        })
+        .collect();
+    found.reverse();
+    let mut seen = Vec::new();
+    let (mut km, mut um): (Vec<u8>, Option<UploadId>) = (Vec::new(), None);
+    for _ in 0..10 {
+        let a = pager_page(&found, b"", &km, um.as_ref(), 1_000);
+        assert!(a.check_shape().is_ok());
+        seen.extend(
+            a.uploads
+                .iter()
+                .map(|u| (u.key.clone(), *u.upload.as_bytes())),
+        );
+        if !a.is_truncated {
+            break;
+        }
+        let last = a.uploads.last().unwrap();
+        km = last.key.clone();
+        um = Some(last.upload);
+    }
+    let mut want: Vec<(Vec<u8>, [u8; 16])> = found
+        .iter()
+        .map(|u| (u.key.clone(), *u.upload.as_bytes()))
+        .collect();
+    want.sort();
+    assert_eq!(
+        seen, want,
+        "three pages list all 2,500 uploads once, in order"
+    );
+}
+
+#[test]
+fn parts_after_the_marker_are_paged_with_the_last_number_as_next_marker() {
+    let parts: Vec<PartEntry> = (1..=5).map(part).collect();
+    let numbers = |a: &ListPartsAnswer| a.parts.iter().map(|p| p.part_number).collect::<Vec<_>>();
+    let all = parts_page(parts.clone(), 0, 1_000);
+    assert_eq!(numbers(&all), vec![1, 2, 3, 4, 5]);
+    assert!(!all.is_truncated);
+    assert_eq!(all.next_part_number_marker, 0);
+    let first = parts_page(parts.clone(), 0, 2);
+    assert_eq!(numbers(&first), vec![1, 2]);
+    assert!(first.is_truncated);
+    assert_eq!(first.next_part_number_marker, 2);
+    let next = parts_page(parts.clone(), first.next_part_number_marker, 2);
+    assert_eq!(numbers(&next), vec![3, 4]);
+    let last = parts_page(parts.clone(), 4, 2);
+    assert_eq!(numbers(&last), vec![5]);
+    assert!(!last.is_truncated);
+    let none = parts_page(parts, 0, 0);
+    assert!(
+        none.parts.is_empty() && !none.is_truncated,
+        "max-parts 0 is an empty page"
+    );
+    for a in [&all, &first, &next, &last, &none] {
+        assert!(a.check_shape().is_ok());
+    }
+}

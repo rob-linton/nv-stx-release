@@ -682,6 +682,55 @@ fn ct_s3_50_multipart_a_non_owner_is_denied_and_the_owner_is_authorized() {
     }
 }
 
+/// Pilot multipart listing: ListMultipartUploads is `s3:ListBucketMultipartUploads` on the bucket, ListParts
+/// `s3:ListMultipartUploadParts` on the object. DENY: a non-owner is refused 403 `AUZ_DENIED` for each. PRESERVE: the
+/// bucket owner's is served 200 with its result document.
+#[test]
+fn ct_s3_50_multipart_listing_a_non_owner_is_denied_and_the_owner_is_authorized() {
+    let steps: [(S3OperationId, &str, &str); 2] = [
+        (S3OperationId::ListMultipartUploads, "/own", "uploads"),
+        (
+            S3OperationId::ListParts,
+            "/own/k",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
+        ),
+    ];
+    for (op, path, query) in steps {
+        let other = signed_query_at("GET", NAME, path, query, &[], OTHER_KEY, OTHER_SECRET, 0);
+        let own = signed_query_at("GET", NAME, path, query, &[], OWNER_KEY, SECRET, 0);
+        let (a, _) = answers(
+            "p-mpl-owner",
+            world(),
+            directory(NAME),
+            true,
+            vec![(NAME, other), (NAME, own)],
+        );
+        assert_refused(&a[0], 403, "AccessDenied", &format!("a non-owner {op:?}"));
+        assert_eq!(a[0].code, auz::AUZ_DENIED);
+        // the owner's listing is served: one C2 page (the double's is empty), rendered 200 as its result document
+        assert_eq!(
+            (a[1].response.status, a[1].stage),
+            (200, Stage::Served),
+            "PRESERVE the bucket owner's {op:?}"
+        );
+        assert_eq!(a[1].op, Some(op));
+        let body = String::from_utf8(a[1].response.body.clone()).unwrap();
+        let root = match op {
+            S3OperationId::ListParts => "<ListPartsResult",
+            _ => "<ListMultipartUploadsResult",
+        };
+        assert!(body.contains(root), "{op:?}: {body}");
+    }
+    assert_eq!(
+        authz::action_of(S3OperationId::ListMultipartUploads),
+        Some("s3:ListBucketMultipartUploads")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::ListParts),
+        Some("s3:ListMultipartUploadParts")
+    );
+}
+
 /// XO ruling R2: a key DELETE is authorized as `s3:DeleteObject` on the object. DENY: a non-owner is refused 403
 /// `AUZ_DENIED`. PRESERVE: the bucket owner is authorized.
 #[test]
@@ -2442,7 +2491,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-length", "64"),
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
-    let cases: [Case; 16] = [
+    let cases: [Case; 18] = [
         (O::ListBuckets, "GET", "/", "", &[]),
         (O::DeleteObjects, "POST", "/own", "delete", DEL),
         (O::CreateBucket, "PUT", "/newb", "", CL),
@@ -2477,6 +2526,14 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             "uploadId=up_0123456789abcdefghjkmnpqrs",
             &[],
         ),
+        (O::ListMultipartUploads, "GET", "/own", "uploads", &[]),
+        (
+            O::ListParts,
+            "GET",
+            "/own/k",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[],
+        ),
     ];
     let mut normalized = Vec::new();
     for (want, method, path, query, extra) in cases {
@@ -2503,6 +2560,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::DeleteObjects {
                 // never normalized as a whole: CP-021's DeleteObjects checks; each key becomes a key DELETE
                 nv_stx_cp_021_s3::delete::delete_objects_args(p).map(|_| ())
+            } else if p.op() == O::ListMultipartUploads {
+                nv_stx_cp_021_s3::mpl_list::uploads_args(p).map(|_| ())
+            } else if p.op() == O::ListParts {
+                nv_stx_cp_021_s3::mpl_list::parts_args(p).map(|_| ())
             } else {
                 adapter.normalize(p, &ev).map(|_| ())
             };

@@ -64,6 +64,7 @@ pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
 mod list_buckets;
+mod mpl_list;
 mod multipart;
 mod relay;
 pub(crate) mod render;
@@ -92,7 +93,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// keys is relayed as the key DELETE CP-021's `delete::normalize_entry` makes of it.
 /// The four pilot multipart steps are served too (row L): `normalize` answers them (a malformed `uploadId` is
 /// `NoSuchUpload`, never 501), and the relay hands them to `multipart`.
-pub(crate) const SERVED: [S3OperationId; 15] = [
+/// The two pilot multipart listings are served like LIST: their oracles are CP-021's `mpl_list::uploads_args` and
+/// `parts_args`, and `mpl_list` answers them with one C2 page each, never relayed.
+pub(crate) const SERVED: [S3OperationId; 17] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -108,6 +111,8 @@ pub(crate) const SERVED: [S3OperationId; 15] = [
     S3OperationId::UploadPart,
     S3OperationId::CompleteMultipartUpload,
     S3OperationId::AbortMultipartUpload,
+    S3OperationId::ListMultipartUploads,
+    S3OperationId::ListParts,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -429,6 +434,20 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
+        // Per SEAM-07 §3.15, the multipart listings' queries are refused, like LIST's, before any metadata call
+        let mpl_args = match p.op() {
+            S3OperationId::ListMultipartUploads => {
+                match nv_stx_cp_021_s3::mpl_list::uploads_args(&p) {
+                    Ok(a) => Some(mpl_list::Args::Uploads(a)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::ListParts => match nv_stx_cp_021_s3::mpl_list::parts_args(&p) {
+                Ok(a) => Some(mpl_list::Args::Parts(a)),
+                Err(e) => return fail(e, Stage::Parse),
+            },
+            _ => None,
+        };
         // SEAM-07 INV-S3-22: a HeadBucket or GetBucketLocation with a body or a header this version cannot honour is
         // refused, never ignored
         if matches!(
@@ -686,6 +705,29 @@ impl<C: MonotonicClock> Pipeline<C> {
                             code: AnswerCode(None),
                             op: Some(p.op()),
                             streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::List),
+                    };
+                }
+                // 8a'. The pilot multipart listings: one C2 page each, read-only, no capability; never relayed
+                if let Some(args) = mpl_args.as_ref() {
+                    let m = mpl_list::MplList {
+                        scope: *authority.scope(),
+                        bucket_name: bucket,
+                        key: p.key(),
+                        args,
+                        ev,
+                        decided: &decided,
+                        header: &header,
+                    };
+                    return match self.mpl_list(m).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
                         },
                         Err(e) => fail(e, Stage::List),
                     };
