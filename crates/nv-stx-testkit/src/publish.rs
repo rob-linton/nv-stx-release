@@ -25,6 +25,12 @@ fn refuse_matches(e: &mut Vec<String>, file: &str, text: &str) {
             "{file}:{line}: identifier pattern `{pat}` (name the machine by role, for example `x86-builder`)"
         ));
     }
+    // the XO's redaction ruling of 4 November 2026 (M0 §6.2): a hardware identifier never leaves in a published run
+    for (pat, line) in crate::secrets::scan_hardware_ids(text) {
+        e.push(format!(
+            "{file}:{line}: hardware identifier `{pat}` (redact it before publication)"
+        ));
+    }
 }
 
 /// Files larger than this go to Git LFS (INV-WS-39; OD-WS-10 closed (c): "files over 1 MiB in Git LFS").
@@ -319,6 +325,41 @@ mod tests {
         assert!(
             publish(&r, record(), &[good]).is_ok(),
             "PRESERVE: the clean blob publishes"
+        );
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A planted MAC address in a run's blob refuses publication and writes nothing (EX-D0-02 step 01 published 14
+    /// card MACs with `secrets_removed: true`); the same output with the MAC masked publishes.
+    #[test]
+    fn mac_address_in_a_blob_refuses_publication() {
+        let r = root("mac");
+        let mac = ["a0", "88", "c2", "46", "0b", "1e"].join(":");
+        let bad = Blob {
+            name: "workload.stdout".into(),
+            bytes: format!("EX02 inventory OBSERVED platform: nic p0 {mac}\n").into_bytes(),
+        };
+        let err = publish(&r, record(), &[bad]).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|e| e == "workload.stdout:1: hardware identifier `mac-address` (redact it before publication)"),
+            "DENY: {err:?}"
+        );
+        assert!(
+            err.iter().all(|e| !e.contains(&mac)),
+            "the match is never printed"
+        );
+        assert!(
+            !r.join("evidence/runs/fx-publish").exists(),
+            "nothing published"
+        );
+        let good = Blob {
+            name: "workload.stdout".into(),
+            bytes: b"EX02 inventory OBSERVED platform: nic p0 <redacted-mac>\n".to_vec(),
+        };
+        assert!(
+            publish(&r, record(), &[good]).is_ok(),
+            "PRESERVE: the masked blob publishes"
         );
         let _ = std::fs::remove_dir_all(r);
     }
