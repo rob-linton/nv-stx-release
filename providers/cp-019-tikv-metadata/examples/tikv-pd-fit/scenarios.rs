@@ -705,6 +705,97 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
     }
     .await;
     out.push(("s7_inline_page_and_directory", s7));
+
+    // S14 (WP-D0-11 (e), SEAM-03 §3.12): `GuardedTxn::emit` over real TiKV. An event commits at its partition head's
+    // next order and advances the head in the same pessimistic transaction; a rolled-back emit consumes no number (the
+    // next committed event takes the same order: gap-free, INV-MD-30, INV-MD-31); the stored event decodes back; and
+    // B's namespace finds nothing at A's position (INV-MD-03).
+    let s14 = async {
+        use nv_stx_metadata::authority::{OutboxEventDraft, OutboxEventKey};
+        use nv_stx_metadata::outbox::EventClass;
+        use nv_stx_metadata::records::outbox::OutboxEvent;
+        let draft = |tag: u8| {
+            Ok::<_, String>(OutboxEventDraft {
+                event_id: ids(
+                    nv_stx_types::id::OutboxEventId::from_bytes(run_bytes(tag)?),
+                    "outbox event",
+                )?,
+                class: EventClass::AuditRequired,
+                partition: 5,
+                time_ns: 1,
+                commit_id: None,
+                policy_generation: 4,
+                trace_id: None,
+                data: vec![tag; 8],
+            })
+        };
+        let (sa, sg) = (&a, &g1);
+        // a write commit needs its reconcile identity (SEAM-20 INV-ERR-13): each commits with its own marker, as a
+        // publication does
+        let emit = |ev: OutboxEventDraft, commit: bool| async move {
+            let mut t = auth
+                .begin(sa, TxnOptions::publication(sa.deadline()))
+                .await
+                .map_err(|e| format!("begin: {:?}", e.code()))?;
+            let at = match t.emit(ev).await {
+                Ok(at) => at,
+                Err(e) => {
+                    let _ = t.rollback().await;
+                    return Err(format!("emit: {:?}", e.code()));
+                }
+            };
+            if commit {
+                t.commit(Some(marker(&run_bytes(0x7F)?, bucket, "s14-outbox", sg)))
+                    .await
+                    .map_err(|e| format!("commit: {:?}", e.code()))?;
+            } else {
+                let _ = t.rollback().await;
+            }
+            Ok::<_, String>(at)
+        };
+        let first = draft(0x71)?;
+        let first_id = first.event_id;
+        let one = emit(first, true).await?;
+        let aborted = emit(draft(0x72)?, false).await?;
+        let two = emit(draft(0x73)?, true).await?;
+        if aborted.commit_order != one.commit_order + 1 || two.commit_order != one.commit_order + 1
+        {
+            return Err(format!(
+                "orders {} / aborted {} / {}: not gap-free",
+                one.commit_order, aborted.commit_order, two.commit_order
+            ));
+        }
+        let at_one = OutboxEventKey {
+            partition: one.partition,
+            commit_order: one.commit_order,
+            event: first_id,
+        };
+        let read = |s: MetadataScope| async move {
+            let mut t = auth
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .map_err(|e| format!("begin: {:?}", e.code()))?;
+            let v: Result<Option<Versioned<OutboxEvent>>, MdError> = t.get(&at_one).await;
+            let _ = t.rollback().await;
+            v.map_err(|e| format!("get: {:?}", e.code()))
+        };
+        let ev = read(a.clone())
+            .await?
+            .ok_or("A's committed event is not there")?
+            .record;
+        if ev.r#type != "nvstx.audit.required.v1"
+            || ev.data != vec![0x71; 8]
+            || ev.commit_order != one.commit_order
+        {
+            return Err(format!("A's event read back as {ev:?}"));
+        }
+        match read(b.clone()).await? {
+            None => Ok(()),
+            Some(_) => Err("B found A's outbox event".into()),
+        }
+    }
+    .await;
+    out.push(("s14_outbox_emit", s14));
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
     #[cfg(feature = "test-doubles")]
     out.push((

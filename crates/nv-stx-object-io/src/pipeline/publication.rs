@@ -31,7 +31,8 @@
 //!   check (no `Guard::WriterLock` in §3.7a).
 //!
 //! Effects written: E1, E2 (expected absent), E3, E5, E9; E10 (the head moves, the old version stays). E4: none
-//! declared. Deferred: E6 and E11 (§3.7a has no `emit`), E7 and E8 (no StagingLease body; no quota record). The SEAM-20
+//! declared. E11 (WP-D0-11 (e)): the `io.object.published` T1 audit record, the transaction's `audit.required`
+//! outbox event ([`super::published_audit`]), emitted last before the commit. Deferred: E6, E7 and E8 (no StagingLease body; no quota record). The SEAM-20
 //! `RetryBudget` of this loop is deferred with the rest of the SEAM-20 backoff code; attempts and the deadline bound
 //! it until then.
 
@@ -48,8 +49,8 @@ use nv_stx_format::manifest::{
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MetadataAuthority,
-    MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, RecordDirectoryKey,
-    ScopePurpose, TxnOptions, VersionReleaseRowKey, Versioned,
+    MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxPosition,
+    RecordDirectoryKey, ScopePurpose, TxnOptions, VersionReleaseRowKey, Versioned,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{
@@ -63,7 +64,7 @@ use nv_stx_metadata::records::record_directory::{
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
 use nv_stx_types::generation::NamespaceEpoch;
-use nv_stx_types::id::{CommitId, InternalGenerationId, ManifestId};
+use nv_stx_types::id::{AuditEventId, CommitId, InternalGenerationId, ManifestId, OutboxEventId};
 use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
@@ -114,6 +115,10 @@ pub struct PublishRequest<'a> {
     /// order ([`chunk_count`]), kernel-minted by the caller. Empty for every other publication, and for a multipart
     /// part, which stays one page.
     pub chunks: &'a [ChunkIds],
+    /// The `io.object.published` event's ID (SEAM-02 0x00A3), kernel-minted by the caller (WP-D0-11 (e)).
+    pub audit_event_id: AuditEventId,
+    /// The ID of the `audit.required` outbox event carrying it (SEAM-02 0x0022), kernel-minted by the caller.
+    pub outbox_event_id: OutboxEventId,
 }
 
 /// The kernel-minted identities of one chunk sub-manifest of a chunked PUT: its own staging commit (the marker its
@@ -153,6 +158,9 @@ pub struct PublishOutcome {
     /// reclamation after the commit (WP-D0-13 task 6). `None` for a new key, and for an outcome settled by the reconcile
     /// (the attempt's head read is not known there).
     pub superseded: Option<InternalGenerationId>,
+    /// Where the publication's T1 `io.object.published` record sits in the namespace outbox (WP-D0-11 (e)); the T1
+    /// `AuditRef` names it. `None` only for an outcome settled by the reconcile.
+    pub audit: Option<OutboxPosition>,
 }
 
 /// Every record one publication writes, with the head revision it expects (R8).
@@ -950,7 +958,7 @@ pub(crate) async fn fenced_bucket<T: GuardedTxn>(
 }
 
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
-async fn attempt<T: GuardedTxn>(
+async fn attempt<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &PublishRequest<'_>,
     head_key: &ObjectHeadKey,
@@ -962,6 +970,7 @@ async fn attempt<T: GuardedTxn>(
         PublicationSet,
         Option<LifecycleDelta>,
         Option<InternalGenerationId>,
+        OutboxPosition,
     ),
     NvStxError,
 > {
@@ -994,13 +1003,18 @@ async fn attempt<T: GuardedTxn>(
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
+    // SEAM-05 E11 (WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
+    // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited
+    let audit = txn
+        .emit(super::published_audit::draft(req, set.version.version_seq)?)
+        .await?;
     // WP-D0-13 task 6: the generation this commit takes the head from, read above (no extra read), for CP-017
     let superseded = current
         .as_ref()
         .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
         .and_then(|g| InternalGenerationId::from_bytes(g).ok())
         .filter(|g| *g != req.put.generation);
-    Ok((set, evidence, superseded))
+    Ok((set, evidence, superseded, audit))
 }
 
 /// SEAM-25 §3.8: the metering capture point of this publication transaction. Disabled (the default), it reads and
@@ -1193,26 +1207,29 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     loop {
         let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
-            Ok((set, evidence, superseded)) => match txn.commit(Some(set.marker.clone())).await {
-                // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
-                Ok(CommitOutcome::Committed { commit_ts }) => {
-                    let outcome = PublishOutcome {
-                        generation: req.put.generation,
-                        version_seq: set.version.version_seq,
-                        commit_id: req.commit_id,
-                        commit_ts,
-                        superseded,
-                    };
-                    return Ok((outcome, evidence));
+            Ok((set, evidence, superseded, audit)) => {
+                match txn.commit(Some(set.marker.clone())).await {
+                    // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
+                    Ok(CommitOutcome::Committed { commit_ts }) => {
+                        let outcome = PublishOutcome {
+                            generation: req.put.generation,
+                            version_seq: set.version.version_seq,
+                            commit_id: req.commit_id,
+                            commit_ts,
+                            superseded,
+                            audit: Some(audit),
+                        };
+                        return Ok((outcome, evidence));
+                    }
+                    Err(e) if e.code() == md::MD_CONFLICT => {}
+                    // SEAM-05 INV-IO-21: an undetermined commit is reconciled by CommitId, never retried or replayed; the
+                    // reconcile within the deadline is the D9-3 caller's (`publish`'s errors), so no marker is read here
+                    Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
+                        return Err(commit_ambiguous(req.commit_id));
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.code() == md::MD_CONFLICT => {}
-                // SEAM-05 INV-IO-21: an undetermined commit is reconciled by CommitId, never retried or replayed; the
-                // reconcile within the deadline is the D9-3 caller's (`publish`'s errors), so no marker is read here
-                Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
-                    return Err(commit_ambiguous(req.commit_id));
-                }
-                Err(e) => return Err(e),
-            },
+            }
             Err(e) => {
                 // nothing was committed; the candidate is abandoned by the caller (SEAM-05 §3.25)
                 let _ = txn.rollback().await;

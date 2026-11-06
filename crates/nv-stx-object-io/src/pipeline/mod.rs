@@ -35,6 +35,7 @@ pub mod get;
 pub mod health;
 pub mod multipart;
 pub mod publication;
+pub(crate) mod published_audit;
 pub mod put;
 pub mod read;
 pub mod reclaim;

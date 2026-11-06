@@ -661,6 +661,8 @@ impl Case {
             committed_at_ns: 1_762_000_000_000_000_000,
             placement_generation: self.placement_generation,
             chunks: &[],
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         }
     }
 }
@@ -844,8 +846,47 @@ fn preserve_first_put_writes_the_record_set() {
     let c = Case::new(0x11, 0x61, &[4096, 100]);
     let out = run(&md, &ctx, &c).unwrap();
     assert_eq!((out.version_seq, out.commit_ts), (1, 42));
-    // head, version, order, release, page, two directory entries and the marker
-    assert_eq!(counts(&md), (1, 1, 1, 8));
+    // head, version, order, release, page, two directory entries, the marker, and (E11, WP-D0-11 (e)) the outbox
+    // event with its partition head
+    assert_eq!(counts(&md), (1, 1, 1, 10));
+    // E11: the transaction's audit.required outbox event is the T1 io.object.published record of this version, read
+    // back through SEAM-03's outbox codec and SEAM-18's audit codec (independent of the producer's builder)
+    let at = out.audit.unwrap();
+    assert_eq!(at.commit_order, 1, "the partition's first event");
+    let ev = read::<nv_stx_metadata::records::outbox::OutboxEvent>(
+        &md,
+        &ctx,
+        &nv_stx_metadata::authority::OutboxEventKey {
+            partition: at.partition,
+            commit_order: at.commit_order,
+            event: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(ev.r#type, "nvstx.audit.required.v1");
+    assert_eq!(ev.commit_id, c.commit.as_bytes().to_vec());
+    let audit = nv_stx_telemetry::audit::decode(&ev.data).unwrap();
+    let a = audit.event();
+    assert_eq!(
+        a.kind_code,
+        nv_stx_telemetry::audit::kinds::IO_OBJECT_PUBLISHED
+    );
+    assert_eq!(a.event_id, vec![0xA3; 16]);
+    let stream = a.stream.as_ref().unwrap();
+    assert_eq!(
+        stream.stream_kind,
+        nv_stx_telemetry::audit::proto::StreamKind::T1 as i32
+    );
+    assert_eq!(stream.partition, at.partition.to_be_bytes().to_vec());
+    match a.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(nv_stx_telemetry::audit::proto::audit_details::Details::IoObjectPublished(p)) => {
+            assert_eq!(p.commit_id, c.commit.as_bytes().to_vec());
+            assert_eq!(p.internal_generation, vec![0x11; 16]);
+            assert_eq!((p.public_version_id.as_str(), p.version_seq), ("null", 1));
+        }
+        other => panic!("not io.object.published details: {other:?}"),
+    }
 
     let h = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
     assert_eq!((h.revision, h.record.head_revision), (1, 1));
@@ -986,8 +1027,8 @@ fn preserve_empty_object_publishes() {
     let c = Case::new(0x11, 0x61, &[]);
     let out = run(&md, &ctx, &c).unwrap();
     assert_eq!(out.version_seq, 1);
-    // head, version, order, release, page and the marker
-    assert_eq!(counts(&md), (1, 1, 1, 6));
+    // head, version, order, release, page, the marker, and (E11) the outbox event with its partition head
+    assert_eq!(counts(&md), (1, 1, 1, 8));
     let page = read::<ManifestPageBody>(
         &md,
         &ctx,
