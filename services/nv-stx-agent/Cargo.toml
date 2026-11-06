@@ -72,7 +72,6 @@ rustix = { workspace = true, features = ["fs"] }
 # (SEAM-18 field names); the subscriber is installed by nv-stx-runtime in a later slice
 tracing = { workspace = true }
 # WP-D0-11 task 1: the nvstx.log.v1 subscriber (log_sink.rs)
-tracing-subscriber = { workspace = true }
 # SEAM-19 0.36 §3.23: the `FootprintReport` JSON form (schemas/telemetry/footprint-report.v1.schema.json); Serialize
 # only. Already in the agent's graph through nv-stx-mgmt-api and nv-stx-config, so no crate enters the artifact
 serde = { workspace = true }

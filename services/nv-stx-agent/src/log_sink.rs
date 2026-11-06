@@ -125,13 +125,16 @@ impl LogSink {
 /// The process's log sink.
 pub(crate) static LOG: LogSink = LogSink::new(LOG_FILE_CAP);
 
-/// The `tracing` layer writing each event as one `nvstx.log.v1` line through a [`LogSink`].
-pub(crate) struct LogLayer {
+/// The agent's `tracing` subscriber: each event at INFO or above becomes one `nvstx.log.v1` line through a [`LogSink`].
+/// Spans are not recorded (the log line carries the event only). It is written against `tracing`'s own `Subscriber`
+/// trait: `tracing-subscriber` is confined to the bed builds of nv-stx-lb and nv-stx-storage (dependency-policy.toml,
+/// INV-WS-57).
+pub(crate) struct LogSubscriber {
     sink: &'static LogSink,
     start: Instant,
 }
 
-impl LogLayer {
+impl LogSubscriber {
     pub(crate) fn new(sink: &'static LogSink) -> Self {
         Self {
             sink,
@@ -140,12 +143,28 @@ impl LogLayer {
     }
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
+impl tracing::Subscriber for LogSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::INFO)
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
     #[allow(
         clippy::disallowed_methods,
         reason = "SEAM-18 §3.4 `ts` is the producer's wall clock, informational (the record's `clk` says so); SEAM-06 TrustedTime is not wired to the log, as in the bed lb and storage"
     )]
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+    fn event(&self, event: &tracing::Event<'_>) {
         let mono = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let mut line = String::with_capacity(512);
         encode_event(
@@ -161,15 +180,15 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
         line.push('\n');
         self.sink.write_line(line.as_bytes());
     }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// Installs the agent's subscriber (INFO and above, through [`LOG`]). A second install is a no-op.
 pub(crate) fn install() {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    let subscriber = tracing_subscriber::registry()
-        .with(tracing_subscriber::filter::LevelFilter::INFO)
-        .with(LogLayer::new(&LOG));
-    let _ = tracing::subscriber::set_global_default(subscriber);
+    let _ = tracing::subscriber::set_global_default(LogSubscriber::new(&LOG));
 }
 
 #[cfg(test)]
@@ -179,8 +198,6 @@ mod tests {
     use super::*;
 
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-
-    use tracing_subscriber::layer::SubscriberExt as _;
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvstx-agent-log-{tag}-{}", std::process::id()));
@@ -196,7 +213,7 @@ mod tests {
         static SINK: LogSink = LogSink::new(400);
         let root = scratch("lines");
         SINK.attach(&root).unwrap();
-        let sub = tracing_subscriber::registry().with(LogLayer::new(&SINK));
+        let sub = LogSubscriber::new(&SINK);
         tracing::subscriber::with_default(sub, || {
             for i in 0..20 {
                 tracing::info!(f.n = i, "node identity ready");
@@ -226,7 +243,7 @@ mod tests {
         static SINK: LogSink = LogSink::new(LOG_FILE_CAP);
         let root = scratch("deny");
         SINK.attach(&root).unwrap();
-        let sub = tracing_subscriber::registry().with(LogLayer::new(&SINK));
+        let sub = LogSubscriber::new(&SINK);
         tracing::subscriber::with_default(sub, || {
             tracing::info!(
                 f.password = "hunter2-canary",
