@@ -18,6 +18,7 @@ use nv_stx_s3::op::{
 };
 use nv_stx_s3::wire::{MAX_OPERATION_LEN, S3WireError, decode_operation, encode_operation};
 use nv_stx_types::name::ObjectKey;
+use nv_stx_types::version::PublicVersionSelector;
 
 const VECTORS: &str = include_str!("vectors/normalized-operation-v1.txt");
 
@@ -234,6 +235,35 @@ fn ct_s3_48_the_encoder_refuses_what_the_decoder_refuses() {
     assert!(encode_operation(&get).is_ok());
     // the key the encoder takes is already a SEAM-02 ObjectKey: an empty one cannot even be built
     assert!(ObjectKey::from_wire_bytes(b"").is_err());
+}
+
+/// XO ruling R2: a key DeleteObject (`Current`, no arguments, no body) encodes as `[23, {}]` and decodes back to itself.
+/// DENY: a DeleteObject with a body, with another operation's arguments, and arguments carrying a field.
+#[test]
+fn ct_s3_48_a_delete_object_round_trips_with_no_args_and_no_body() {
+    let mut del = decode_operation(&case("ok-get-whole")).unwrap();
+    del.op = S3OperationId::DeleteObject;
+    del.args = OperationArgs::DeleteObject;
+    del.version = PublicVersionSelector::Current;
+    let bytes = encode_operation(&del).unwrap();
+    assert_eq!(decode_operation(&bytes).unwrap(), del);
+    let mut with_body = del.clone();
+    with_body.body = BodyPlan::Relay { declared_length: 0 };
+    assert_eq!(encode_operation(&with_body), Err(S3WireError::ArgsMismatch));
+    let mut get_args = del.clone();
+    get_args.args = OperationArgs::GetObject(GetArgs { range: None });
+    assert_eq!(encode_operation(&get_args), Err(S3WireError::ArgsMismatch));
+    let extra = mutate(&bytes, |m| {
+        set(
+            m,
+            8,
+            DValue::Array(vec![
+                DValue::Uint(23),
+                DValue::Map(vec![(DValue::Uint(1), DValue::Uint(0))]),
+            ]),
+        );
+    });
+    assert!(decode_operation(&extra).is_err(), "a DeleteObject argument");
 }
 
 /// SEAM-07 INV-S3-39: `Debug` shows no bucket name, key, host or metadata value.

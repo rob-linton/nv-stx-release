@@ -604,14 +604,42 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 }
 
 #[test]
-fn ct_s3_50_delete_object_is_501_before_any_lookup() {
-    let del = signed("DELETE", "/own/k", &[]);
-    let (a, d) = one("p-del", world(), del);
-    assert_refused(&a, 501, "NotImplemented", "DeleteObject");
+fn ct_s3_50_an_unserved_delete_is_501_before_any_lookup() {
+    // AbortMultipartUpload (a DELETE with `uploadId`) is not DeleteObject and is not served
+    let abort = signed_query_at(
+        "DELETE",
+        NAME,
+        "/own/k",
+        "uploadId=u1",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-del", world(), abort);
+    assert_refused(&a, 501, "NotImplemented", "AbortMultipartUpload");
     assert_eq!(a.stage, Stage::OpGate);
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
     let (a, _) = one("p-del-ok", world(), get_own());
     assert_authorized(&a, "GetObject");
+}
+
+/// XO ruling R2: a key DELETE is authorized as `s3:DeleteObject` on the object. DENY: a non-owner is refused 403
+/// `AUZ_DENIED`. PRESERVE: the bucket owner is authorized.
+#[test]
+fn ct_s3_50_delete_a_non_owner_is_denied_and_the_owner_is_authorized() {
+    let other = signed_at("DELETE", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (a, _) = answers(
+        "p-del-owner",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, other), (NAME, signed("DELETE", "/own/k", &[]))],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner DELETE");
+    assert_eq!(a[0].code, auz::AUZ_DENIED);
+    assert_authorized(&a[1], "the bucket owner's DELETE");
+    assert_eq!(a[1].op, Some(S3OperationId::DeleteObject));
 }
 
 // ---- authorization ----------------------------------------------------------------------------------------------
@@ -1861,7 +1889,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         authz::action_of(S3OperationId::HeadBucket),
         Some("s3:ListBucket")
     );
-    assert_eq!(authz::action_of(S3OperationId::DeleteObject), None);
+    assert_eq!(
+        authz::action_of(S3OperationId::DeleteObject),
+        Some("s3:DeleteObject")
+    );
+    assert_eq!(authz::action_of(S3OperationId::HeadObject), None);
 }
 
 // ---- framing --------------------------------------------------------------------------------------------------

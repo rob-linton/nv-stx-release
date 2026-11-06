@@ -1002,15 +1002,52 @@ fn ct_s3_49_precheck_time_applies_the_skew_on_both_sides() {
 
 // ---------------------------------------------------------------- normalize (D7) and operations
 
-/// DENY: `DeleteObject` is `501` (no `Current` DELETE is wired; nv-stx7's P5-3d-4 constraint). PRESERVE: `GetObject`
-/// normalizes to the current version with no range.
+/// XO ruling R2 (SEAM-07 §3.19): a key DELETE's success is `204` with the request id, no body and no version header.
 #[test]
-fn ct_s3_49_delete_object_is_501_and_get_object_normalizes() {
+fn ct_s3_49_a_delete_success_is_204_with_only_the_request_id() {
+    let r = adapter().render_success(
+        nv_stx_s3::adapter::SuccessOutcome::DeleteObject,
+        &request_id(),
+    );
+    assert_eq!(r.status, 204);
+    assert!(r.body.is_empty());
+    assert_eq!(
+        r.header("x-amz-request-id"),
+        Some(request_id().to_text().as_str())
+    );
+    assert_eq!(r.header("x-amz-version-id"), None);
+    assert_eq!(r.header("content-type"), None);
+}
+
+/// XO ruling R2. PRESERVE: a key `DeleteObject` normalizes to the current version with no arguments and no body, and
+/// `GetObject` to the current version with no range. DENY: a conditional DELETE is `501` (never an unconditional
+/// delete), and `HeadObject` is still `501`.
+#[test]
+fn ct_s3_49_delete_object_and_get_object_normalize() {
     let a = adapter();
     let conn = Conn::new("ep", "ep");
     let del = wire(&unverified("DELETE", "ep", "/bk1/k", "", &[]));
     let p = a.parse_head(&conn.ctx(), &del).unwrap();
     assert_eq!(p.op(), S3OperationId::DeleteObject);
+    let op = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap();
+    assert_eq!(op.op, S3OperationId::DeleteObject);
+    assert_eq!(op.version, PublicVersionSelector::Current);
+    assert_eq!(op.body, BodyPlan::None);
+    assert_eq!(op.args, OperationArgs::DeleteObject);
+    let conditional = wire(&unverified(
+        "DELETE",
+        "ep",
+        "/bk1/k",
+        "",
+        &[("if-match", "\"e\"")],
+    ));
+    let p = a.parse_head(&conn.ctx(), &conditional).unwrap();
+    let e = a
+        .normalize(&p, &evidence(PayloadMode::Unsigned))
+        .unwrap_err();
+    assert_eq!(rendered(&e).0, 501);
+    let head = wire(&unverified("HEAD", "ep", "/bk1/k", "", &[]));
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
     let e = a
         .normalize(&p, &evidence(PayloadMode::Unsigned))
         .unwrap_err();

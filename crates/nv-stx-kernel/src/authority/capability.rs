@@ -199,8 +199,8 @@ pub const ISSUE_TABLE: [IssueRow; 4] = [
         access: AccessClass::Write,
         target: TargetForm::Unresolved,
     },
-    // SEAM-14 INV-AUZ-68 OD-AUZ-34: a DELETE token binds a resolved version that the request named (`versionId` = a
-    // token or `null`); an unresolved DELETE and a resolved one without a `versionId` are refused (K1, 0.20)
+    // SEAM-14 INV-AUZ-68 OD-AUZ-34: a DELETE token binds the resolved version (`versionId` = a token, `null`, or none,
+    // XO ruling R2 of 6 November 2026); an unresolved DELETE is refused (K1)
     IssueRow {
         kind: CapKind::ObjectDelete,
         operation: op::DELETE_OBJECT,
@@ -236,9 +236,10 @@ pub struct IssueRequest<'a> {
     /// A PUT's fresh write generation (`ids::mint::<Lb, InternalGenerationKind>`, the same bytes as SEAM-08
     /// `PutTarget.generation`, INV-AUZ-64); `None` for every resolved kind (K1).
     pub write_generation: Option<InternalGenerationId>,
-    /// A GET's current version as the caller resolved it through C2 `ResolveRead` (the same bytes as SEAM-08
-    /// `ReadTarget.generation`): the generation an `ObjectRead` token binds when it is issued from an unresolved
-    /// `Current` context; `None` otherwise (K1). Pilot goal 1: storage admits an unresolved GET claim.
+    /// A GET's or DELETE's current version as the caller resolved it through C2 `ResolveRead` (the same bytes as
+    /// SEAM-08 `ReadTarget.generation` or `DeleteTarget.generation`): the generation an `ObjectRead` or `ObjectDelete`
+    /// token binds when it is issued from an unresolved `Current` context; `None` otherwise (K1). Pilot goal 1: storage
+    /// admits an unresolved GET claim; XO ruling R2: and an unresolved `Current` DELETE claim.
     pub read_generation: Option<InternalGenerationId>,
     /// The range the token binds; within `ctx.authorized_range()` when that is set (K8).
     pub range: ByteRange,
@@ -527,20 +528,11 @@ fn object_version(
             if req.read_generation.is_some() {
                 return Err(refused("K1", "a read generation with a resolved context"));
             }
-            // SEAM-14 INV-AUZ-68 OD-AUZ-34: a DELETE token binds a version the request named (`versionId` = a token or
-            // `null`, SEAM-05 §3.19 "Permanent version deletion"); a DELETE without a `versionId` (`Current`) may create
-            // a delete marker, which v1 does not issue, whatever the bucket's versioning state
-            if row.kind == CapKind::ObjectDelete
-                && !matches!(
-                    ctx.selector(),
-                    Some(PublicVersionSelector::Id(_) | PublicVersionSelector::Null)
-                )
-            {
-                return Err(refused(
-                    "K1",
-                    "a DELETE without a versionId is not issued in this version",
-                ));
-            }
+            // SEAM-14 INV-AUZ-68 OD-AUZ-34: (XO ruling R2, 6 November 2026) a DELETE token binds the resolved version,
+            // whatever the selector: `versionId` = a token or `null` (SEAM-05 §3.19 "Permanent version deletion"), or
+            // none (`Current`, resolved to the current version). The holder keeps a `Current` DELETE from creating a
+            // marker: storage refuses a key DELETE on any bucket that is not unversioned, and commits only while the
+            // head's current generation is the bound one, so the token never deletes more than that one version
             Ok(version.clone())
         }
         TargetForm::Unresolved => {
@@ -585,10 +577,12 @@ fn read_from_unresolved(
     let Some(generation) = req.read_generation else {
         return Err(refused("K1", "a resolved kind from an unresolved context"));
     };
-    if row.kind != CapKind::ObjectRead {
+    // SEAM-14 OD-AUZ-34: (XO ruling R2) a `Current` DELETE binds the resolved generation as a GET does; storage commits
+    // it only while the head's current generation is that one, on an unversioned bucket
+    if !matches!(row.kind, CapKind::ObjectRead | CapKind::ObjectDelete) {
         return Err(refused(
             "K1",
-            "a read generation for a kind other than ObjectRead",
+            "a resolved generation for a kind other than ObjectRead or ObjectDelete",
         ));
     }
     let ObjectTarget::Unresolved {

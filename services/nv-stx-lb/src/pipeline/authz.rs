@@ -52,6 +52,7 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket is authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket => Some("s3:ListBucket"),
+        S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         _ => None,
     }
 }

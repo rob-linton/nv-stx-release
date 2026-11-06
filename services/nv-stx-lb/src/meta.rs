@@ -149,6 +149,12 @@ impl MetaError {
         }
     }
 
+    /// The answer is `ResolveRead`'s concealed refusal of a key with no current version (SEAM-03 §3.16 item (f): an
+    /// absent head, or one whose `current` is empty after a DELETE).
+    pub(crate) fn is_not_found(&self) -> bool {
+        matches!(self, MetaError::Peer { error, .. } if error.code == err::ERR_CONCEALED_NOT_FOUND)
+    }
+
     /// The SEAM-20 code of a C2 `ListObjects` that failed this way: the codes only `ListObjects` answers
     /// ([`LIST_PEER_CODES`]: a token that does not open, a guard that moved since the decision, no trusted time) pass
     /// through; the rest as [`MetaError::policy_code`] (the acceptance, folder and availability codes it shares).

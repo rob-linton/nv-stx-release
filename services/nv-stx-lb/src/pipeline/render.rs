@@ -8,6 +8,7 @@ use nv_stx_s3::adapter::S3Response;
 /// HTTP/1.1 allows.
 pub(crate) fn reason(status: u16) -> &'static str {
     match status {
+        204 => "No Content",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -38,7 +39,8 @@ pub(crate) fn frame(r: &S3Response, head_only: bool, close: bool) -> Vec<u8> {
         out.push_str(value);
         out.push_str("\r\n");
     }
-    if !head_only {
+    // RFC 9110 §8.6: a 204 carries no Content-Length (and no body)
+    if !head_only && r.status != 204 {
         out.push_str(&format!("Content-Length: {}\r\n", r.body.len()));
     }
     if close {
