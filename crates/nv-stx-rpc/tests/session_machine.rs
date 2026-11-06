@@ -329,6 +329,68 @@ fn ping_pong_liveness() {
     );
 }
 
+/// A Ready acceptor session on the §3.25 defaults (PING after 5 s idle, three missed 5 s intervals), last frame at 2.
+fn ready_defaults() -> Session {
+    let mut s = Session::new(Side::Acceptor, SessionConfig::default(), 0);
+    assert!(frame(&mut s, FrameType::Hello, 0, 0, b"", 1).is_empty());
+    s.hello_verified(negotiated(8, 4, FeatureSet::EMPTY), 2)
+        .unwrap();
+    assert!(frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2).is_empty());
+    s.finish_verified(2).unwrap();
+    s
+}
+
+#[test]
+fn a_peer_still_sending_outlives_a_long_unanswered_ping_and_a_silent_one_does_not() {
+    // XO order (6 November 2026): a peer whose PONG waits behind a stall but which is still sending survives a stall
+    // longer than 20 s; a silent peer still ends inside the 60 s idle budget. Default config, virtual time.
+    let mut s = ready_defaults();
+    let a = s.poll(5_002);
+    assert_eq!(sent(&a).first().map(|p| p.0), Some(FrameType::Ping));
+    let ping = proto::Ping { nonce: 0xD0 }.encode_to_vec();
+    // 30 s of frames every 4 s from the peer (its own PINGs, each answered), never the PONG: the session stays Ready,
+    // where counting from the PING alone would have closed it at 20_002
+    let mut t = 5_002;
+    while t < 35_002 {
+        t += 4_000;
+        assert_eq!(
+            sent(&frame(&mut s, FrameType::Ping, 0, 0, &ping, t)),
+            vec![(FrameType::Pong, 0, ping.clone())]
+        );
+        assert!(s.poll(t + 3_999).is_empty(), "frames keep arriving at {t}");
+        assert_eq!(s.phase(), Phase::Ready);
+    }
+    // then silence: three full intervals after the last frame close it, one millisecond less does not
+    assert!(s.poll(t + 14_999).is_empty());
+    assert!(closed_with(
+        &s.poll(t + 15_000),
+        RpcStatus::DeadlineExceeded
+    ));
+
+    // a peer silent from the start: PING 5 s after its last frame, closed 20 s after it, inside 60 s
+    let mut s = ready_defaults();
+    assert!(!s.poll(5_002).is_empty());
+    assert!(s.poll(20_001).is_empty());
+    assert!(closed_with(&s.poll(20_002), RpcStatus::DeadlineExceeded));
+}
+
+#[test]
+fn heard_counts_a_queued_frame_for_liveness_only() {
+    // a caller held in a send reports the frames its reader queued (heard): liveness counts them like fed frames
+    let mut s = ready_defaults();
+    assert!(!s.poll(5_002).is_empty());
+    s.heard(19_000);
+    assert!(s.poll(33_999).is_empty(), "heard at 19 000");
+    assert!(closed_with(&s.poll(34_000), RpcStatus::DeadlineExceeded));
+    // with nothing heard the same session would have closed at 20 002; heard on a closed session changes nothing
+    let mut s = ready_defaults();
+    assert!(!s.poll(5_002).is_empty());
+    assert!(closed_with(&s.poll(20_002), RpcStatus::DeadlineExceeded));
+    s.heard(20_003);
+    assert_eq!(s.phase(), Phase::Closed);
+    assert!(s.poll(20_004).is_empty());
+}
+
 #[test]
 fn goaway_both_directions() {
     // Received: our streams above the mark are unprocessed; no new streams; the budget is the minimum.
