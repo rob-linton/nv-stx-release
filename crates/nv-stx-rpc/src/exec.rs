@@ -1107,8 +1107,8 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             }
         }
         (Some(px::outcome::Kind::ReadDone(_)), TargetKind::Read) => {}
-        // XO ruling R2: the removed generation, the DELETE's own commit, public version "null", no ETag; there is no
-        // Accepted to compare the commit with
+        // XO ruling R2: the removed generation, the DELETE's own commit, no ETag; storage sends an empty public version
+        // (an unversioned bucket's DELETE names none). There is no Accepted to compare the commit with
         (Some(px::outcome::Kind::Committed(o)), TargetKind::Delete) => {
             id(&o.internal_generation, "internal_generation")?;
             id(&o.commit_id, "commit_id")?;
