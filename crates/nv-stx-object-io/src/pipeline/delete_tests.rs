@@ -69,8 +69,9 @@ fn version_key(g: u8) -> ObjectVersionKey {
     }
 }
 
-/// ALLOW (R2): on an unversioned bucket, a DELETE bound to the current generation removes the head, the version, its
-/// order row and its release row in one commit carrying the DELETE's own marker.
+/// ALLOW (R2): on an unversioned bucket, a DELETE bound to the current generation removes the version, its order row
+/// and its release row, and leaves the head with no current version, in one commit carrying the DELETE's own marker.
+/// A second DELETE then finds nothing current: `IO_NOT_FOUND`.
 #[test]
 fn r2_allow_unversioned_delete_of_the_current_generation_removes_it() {
     let ctx = context();
@@ -82,14 +83,42 @@ fn r2_allow_unversioned_delete_of_the_current_generation_removes_it() {
 
     let o = delete(&md, &ctx, GEN_A).unwrap();
     assert_eq!(o.generation, generation(GEN_A));
-    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(head.record.current.is_empty() && head.record.null_version.is_empty());
+    assert_eq!(head.record.last_version_seq, 1);
+    assert_eq!(head.record.last_commit_id, vec![0xD0; 16]);
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
-    let s = md.0.lock().unwrap();
-    // head, version, order and release removed; the DELETE's marker added
-    assert_eq!(s.rows.len(), rows_before - 4 + 1);
-    let m = s.markers.last().unwrap();
-    assert_eq!(m.commit_id, vec![0xD0; 16]);
-    assert_eq!(m.generation, vec![GEN_A; 16]);
+    {
+        let s = md.0.lock().unwrap();
+        // version, order and release removed; the head rewritten in place; the DELETE's marker added
+        assert_eq!(s.rows.len(), rows_before - 3 + 1);
+        let m = s.markers.last().unwrap();
+        assert_eq!(m.commit_id, vec![0xD0; 16]);
+        assert_eq!(m.generation, vec![GEN_A; 16]);
+    }
+    assert_eq!(
+        delete(&md, &ctx, GEN_A).unwrap_err().code(),
+        io::IO_NOT_FOUND
+    );
+}
+
+/// Review HIGH-1: after an overwrite and a DELETE, the key takes a new PUT. The overwritten version's order row still
+/// holds sequence 1, so the head must keep `last_version_seq` (2) for the new PUT to take sequence 3; a deleted head
+/// would restart at 1 and conflict on every retry.
+#[test]
+fn r2_a_put_after_overwrite_and_delete_publishes() {
+    const GEN_C: u8 = 0x33;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    put(&md, &ctx, GEN_B, 0x42);
+    delete(&md, &ctx, GEN_B).unwrap();
+    put(&md, &ctx, GEN_C, 0x43);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.current, vec![GEN_C; 16]);
+    assert_eq!(head.record.last_version_seq, 3);
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_C)).is_some());
 }
 
 /// DENY (R2): a DELETE on a versioning-enabled bucket is refused `ERR_UNSUPPORTED` and removes nothing, so no token

@@ -6,7 +6,8 @@
 //! - the head's current generation is the one the DELETE token binds, so a token never removes a version it did not
 //!   resolve.
 //!
-//! It removes the ObjectHead, the ObjectVersion, its order row and its release row. The manifest page, the
+//! It removes the ObjectVersion, its order row and its release row, and rewrites the ObjectHead with no current version
+//! (keeping the key's `last_version_seq`, which only the head holds). The manifest page, the
 //! RecordDirectory entries and the payload records stay for reclamation (CP-017, not yet built). The commit carries a
 //! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
 //! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
@@ -78,19 +79,35 @@ async fn attempt<T: GuardedTxn>(
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
     // live generation (a PUT won): IO_PUBLISH_CONFLICT, so the lb resolves again (SEAM-05 INV-IO-52: never a
     // precondition failure)
-    match txn.get_for_update::<ObjectHead>(head_key).await? {
+    let head = match txn.get_for_update::<ObjectHead>(head_key).await? {
         None => return Err(refuse(io::IO_NOT_FOUND)),
         Some(h) if h.record.current.is_empty() => return Err(refuse(io::IO_NOT_FOUND)),
         Some(h) if h.record.current != req.generation.as_bytes().as_slice() => {
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
-        Some(_) => {}
-    }
+        Some(h) => h,
+    };
     let version = txn
         .get_for_update::<ObjectVersion>(version_key)
         .await?
         .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-    txn.delete::<ObjectHead>(head_key)?;
+    // The head stays, with no current version: it holds the key's only `last_version_seq`, so the next PUT takes the
+    // next order row, never one an older overwritten version still holds (an unversioned overwrite keeps those rows).
+    // R8: a head without current carries no kind, summary or manifest; its revision is the stored one + 1
+    let emptied = ObjectHead {
+        current: Vec::new(),
+        current_kind: 0,
+        last_version_seq: head.record.last_version_seq,
+        null_version: Vec::new(),
+        manifest_root: None,
+        summary: None,
+        head_revision: head
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        last_commit_id: req.commit_id.as_bytes().to_vec(),
+    };
+    txn.put_if_revision::<ObjectHead>(head_key, &emptied, Some(head.revision))?;
     txn.delete::<ObjectVersion>(version_key)?;
     txn.delete::<ObjectVersionOrder>(&ObjectVersionOrderKey {
         bucket: req.bucket,
