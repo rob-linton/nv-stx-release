@@ -241,6 +241,16 @@ impl XfsStore {
         Ok(l)
     }
 
+    /// Removes `lane` from `key`'s place if it is still there (a failed sync's writers each call this; the first
+    /// removes it, and a lane another writer opened since is kept).
+    fn drop_lane(&self, key: &LaneKey, lane: &Arc<Mutex<Lane>>) -> Result<(), PfError> {
+        let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+        if map.get(key).is_some_and(|l| Arc::ptr_eq(l, lane)) {
+            map.remove(key);
+        }
+        Ok(())
+    }
+
     fn replace_lane(&self, key: &LaneKey, lane: Option<Lane>) -> Result<(), PfError> {
         let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
         match lane {
@@ -333,11 +343,17 @@ impl XfsStore {
                 });
             }
             let mut attempt = 0u8;
-            loop {
+            // the records are written under the lane's lock; their sync is waited for after it is released, so the
+            // writers that append meanwhile share the next `fdatasync` (§3.15 step 5 group commit)
+            let (lane, sync, end) = loop {
                 let lane = self.lane_for(key, make)?;
                 let mut l = lane.lock().map_err(|_| poisoned_lock())?;
-                match l.append(&mut writes, self.reg.as_ref(), &mut lane_out) {
-                    Ok(()) => break,
+                match l.write(&mut writes, self.reg.as_ref(), &mut lane_out) {
+                    Ok(end) => {
+                        let sync = l.sync();
+                        drop(l);
+                        break (lane, sync, end);
+                    }
                     // a full segment refuses before any write: open the next one and retry once
                     Err(e) if e.code() == pf::PF_NO_CAPACITY && attempt == 0 => {
                         attempt = 1;
@@ -353,6 +369,16 @@ impl XfsStore {
                         }
                         return Err(e);
                     }
+                }
+            };
+            match sync.wait_durable(end) {
+                // SEAM-04 INV-PF-11: the receipts exist only once an fdatasync covering every record has returned
+                Ok(seq) => crate::lane::durable(&mut lane_out, seq),
+                Err(e) => {
+                    // SEAM-04 INV-PF-12: the failed sync poisoned the lane; drop it (unless a writer already replaced
+                    // it) so the next call opens a fresh segment
+                    self.drop_lane(key, &lane)?;
+                    return Err(e);
                 }
             }
             for (&i, lr) in idx.iter().zip(lane_out.drain(..)) {
