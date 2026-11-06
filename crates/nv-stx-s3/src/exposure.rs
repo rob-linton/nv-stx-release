@@ -1,8 +1,9 @@
 //! Which registered nv-stx codes may be shown to an S3 client (SEAM-07 §3.22 "nv-stx detail", OD-S3-02; plan-c2 D8b).
 //!
 //! `x-nv-stx-error-code` and `<NvStxDetail>` carry a registered `ErrorCode` name, only when the compatibility manifest
-//! lists that code. No emitter and no manifest exist yet (C2 emits neither). This is the guard every future emitter and
-//! manifest builder calls first:
+//! lists that code. No manifest exists yet; CP-021 emits the header (never the element) for the codes in its own
+//! exposed list (today `IO_PUBLISH_CONFLICT`), each passing this check. This is the guard every emitter and manifest
+//! builder calls first:
 //! - the two credential codes are refused: naming `AUZ_CREDENTIAL_REVOKED` (or its distinction from
 //!   `AUZ_CREDENTIAL_UNKNOWN`) would tell a key-ID holder that a revoked key exists (SEAM-14 §6);
 //! - the two binding codes are refused: naming `AUZ_NAMESPACE_MISMATCH` or `AUZ_SERVICE_NOT_ASSIGNED` would tell a
