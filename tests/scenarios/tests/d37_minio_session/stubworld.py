@@ -544,6 +544,10 @@ def curl(host, argv, m):
                     pid = ln.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in ln else ""
                     if len(cols) >= 4 and cols[3] == f"{ip_}:{port}" and pid and os.path.exists(f"/proc/{pid}"):
                         live_row = True
+        if host == "fsp01" and ip_ in m.get("unreachable_from_host", []):  # no link: the connect times out
+            print(f"curl: (28) Failed to connect to {ip_} port {port} after 3002 ms: Timeout was reached",
+                  file=sys.stderr)
+            return 28
         if ip_ in m.get("open", []) or live_row:
             if "-v" in argv:  # curl -v's connect line names the address without its brackets
                 print(f"* Connected to {ip_.strip('[]')} ({ip_.strip('[]')}) port {port}", file=sys.stderr)
