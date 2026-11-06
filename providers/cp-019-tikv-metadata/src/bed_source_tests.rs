@@ -2131,3 +2131,44 @@ fn a_mirror_guard_is_bound_only_from_the_file_and_an_unlisted_mirror_fails_close
         .remove("tenant_mirror");
     assert!(load(&no_tenant).is_err());
 }
+
+/// S1.14 task 3: `s3_credential_seal_active` names the member new secrets are sealed under (SEAM-14 INV-AUZ-42).
+/// PRESERVE: a named member seals, and the bed's own opener (and the shared source) opens it back for that credential
+/// only. DENY: a named ID that is no member is refused at load (by key, never the value); absent loads, and sealing is
+/// refused `AUZ_DEPENDENCY_UNAVAILABLE`, never sealed under another member.
+#[test]
+fn s3_credential_seal_active_seals_with_its_member_and_absent_refuses() {
+    let d = Dir::new("seal-active");
+    let (token, seal) = keys(&d);
+    let s = scope();
+    let cid = CredentialId::from_bytes([0x43; 16]).unwrap();
+    let secret = [0x5A; SECRET_LEN];
+    let mut v = doc(&token, &seal);
+    v["s3_credential_seal_active"] = 1.into();
+    let src = load(&v).unwrap();
+    let sealed = src.seal_active(s, cid, &secret).unwrap();
+    assert_eq!(*src.open(s, cid, &sealed).unwrap(), secret);
+    assert!(
+        src.open(s, CredentialId::from_bytes([0x44; 16]).unwrap(), &sealed)
+            .is_err()
+    );
+    let shared = SharedBedSource::new(load(&v).unwrap());
+    let again = shared.seal_active(s, cid, &secret).unwrap();
+    assert_eq!(*shared.open(s, cid, &again).unwrap(), secret);
+    assert!(format!("{src:?}").contains("s3_credential_seal_active: Some(1)"));
+
+    // DENY: an ID naming no member
+    let mut bad = v.clone();
+    bad["s3_credential_seal_active"] = 2.into();
+    let e = load(&bad).expect_err("names no member");
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+    assert!(e.to_string().contains("s3_credential_seal_active"), "{e}");
+
+    // absent (the base document): loads, opens as before, seals nothing
+    let none = load(&doc(&token, &seal)).unwrap();
+    assert_eq!(
+        none.seal_active(s, cid, &secret).map(|_| ()),
+        Err(AuthError::DependencyUnavailable)
+    );
+    assert_eq!(*none.open(s, cid, &sealed).unwrap(), secret);
+}

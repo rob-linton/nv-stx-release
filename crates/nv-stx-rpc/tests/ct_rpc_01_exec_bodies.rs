@@ -168,6 +168,12 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
                 TargetKind::Read,
                 &COMMIT,
             )),
+            // S1.14 task 3: unary, so no Accepted commit to compare (storage's own commit is checked as an ID)
+            "completed-principal" => verdict(ex::validate_completed(
+                &round(name, &bytes),
+                TargetKind::Principal,
+                &COMMIT,
+            )),
             "reconcile-fence" => verdict(ex::validate_reconcile_result(&round(name, &bytes), true)),
             "reconcile-nofence" => {
                 verdict(ex::validate_reconcile_result(&round(name, &bytes), false))
@@ -215,7 +221,8 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
         assert_eq!(got, want, "{name}");
         *seen.entry(message.to_owned()).or_default() += 1;
     }
-    assert_eq!(seen.len(), 19, "{seen:?}");
+    // 19 before S1.14 task 3 added completed-principal
+    assert_eq!(seen.len(), 20, "{seen:?}");
     // §3.28: the shared encoder writes exactly the reference's MAC input, and signing reproduces the reference's tag.
     let p = signed_ok.expect("permit-signed-ok");
     assert_eq!(
@@ -270,7 +277,9 @@ fn ct_rpc_02_exec_bodies_truncated() {
             "accepted-put" | "accepted-read" => truncations::<px::Accepted>(name, &bytes),
             "event" => truncations::<px::StreamEvent>(name, &bytes),
             "permit" | "permit-binding" => truncations::<px::FinalValidationPermit>(name, &bytes),
-            "completed-put" | "completed-read" => truncations::<px::Completed>(name, &bytes),
+            "completed-put" | "completed-read" | "completed-principal" => {
+                truncations::<px::Completed>(name, &bytes)
+            }
             "reconcile-fence" | "reconcile-nofence" => {
                 truncations::<px::ReconcileResult>(name, &bytes)
             }
@@ -282,9 +291,9 @@ fn ct_rpc_02_exec_bodies_truncated() {
         n += 1;
     }
     // 93 before SEAM-08 0.10 added the four PUT-generation cases; 97 before 0.14 added the fourteen policy-guard cases;
-    // 111 before 0.14's revision 2 added dispatch-guards-count-1025
+    // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases
     assert_eq!(
-        n, 112,
+        n, 120,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -402,6 +411,9 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "BucketTarget", "name", 2),
     ("exec", "BucketTarget", "bucket", 3),
     ("exec", "BucketTarget", "document", 4),
+    // S1.14 task 3 (pilot): CreateTenantPrincipal
+    ("exec", "TargetIdentity", "principal", 10),
+    ("exec", "PrincipalTarget", "op", 1),
     ("exec", "DeleteTarget", "bucket", 1),
     ("exec", "DeleteTarget", "key", 2),
     ("exec", "DeleteTarget", "generation", 3),
@@ -451,6 +463,11 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "Outcome", "bucket", 5),
     ("exec", "BucketDone", "bucket", 1),
     ("exec", "BucketDone", "commit_id", 2),
+    ("exec", "Outcome", "principal", 6),
+    ("exec", "PrincipalDone", "principal_id", 1),
+    ("exec", "PrincipalDone", "access_key_id", 2),
+    ("exec", "PrincipalDone", "secret", 3),
+    ("exec", "PrincipalDone", "commit_id", 4),
     ("exec", "CommittedOutcome", "internal_generation", 1),
     ("exec", "CommittedOutcome", "public_version_id", 2),
     ("exec", "CommittedOutcome", "etag", 3),

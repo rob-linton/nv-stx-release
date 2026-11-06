@@ -4,7 +4,9 @@
 //! its IDs from the kernel (OD-DM-17 (c), INV-DM-32). [`mint`] issues an ID of a kind whose SEAM-02 §3.2 "Issued by"
 //! cell names the kernel, and only of such a kind: [`KernelIssued`] is sealed and implemented for exactly that list,
 //! and a test parses the §3.2 table and requires equality. A kind with another issuer (`NodeId`, `PrincipalId`,
-//! `ConsoleId`, `AdmissionId`, …) cannot be minted here.
+//! `ConsoleId`, `AdmissionId`, …) cannot be minted here, with one pilot exception: the storage marker also draws
+//! `PrincipalId` and `CredentialId` for CreateTenantPrincipal ([`STORAGE_PILOT_ISSUED`], S1.14 task 3; the SEAM-02
+//! §3.2 rows are owed in lane nv-stx's docs PR).
 //!
 //! **The split (SEAM-01 0.53).** This module is always compiled, so every kernel-linked service can draw the kinds
 //! its §3.2 cell gives it, and only those. [`mint`] takes an issuer marker `I` and a kind `K: IssuedBy<I>`:
@@ -242,14 +244,20 @@ issuer!(Lb => "nv-stx-lb", Agent => "nv-stx-agent", Kms => "nv-stx-kms");
 #[cfg(feature = "object")]
 issuer!(Storage => "nv-stx-storage");
 
-/// A kernel-issued kind that issuer `I` may draw (SEAM-02 §3.2 "Issued by"). Sealed.
-pub trait IssuedBy<I: Issuer>: KernelIssued + sealed::IssuedBy<I> {}
+/// A kind that issuer `I` may draw (SEAM-02 §3.2 "Issued by"): a kernel-issued kind, or one of the storage marker's
+/// [`STORAGE_PILOT_ISSUED`] kinds. Sealed.
+pub trait IssuedBy<I: Issuer>: IdKind + sealed::IssuedBy<I> {}
+
+/// Well-formed only for a [`KernelIssued`] kind: the always-compiled issuers' sets stay kernel-issued (a type, not a
+/// function: this funnel file declares exactly one function, `mint`, SEAM-01 INV-WS-40).
+struct KernelOnly<K: KernelIssued>(core::marker::PhantomData<K>);
 
 macro_rules! issued_by {
     ($($m:ty => [$($k:ty),* $(,)?]),* $(,)?) => {
         $($(
             impl sealed::IssuedBy<$m> for $k {}
             impl IssuedBy<$m> for $k {}
+            const _: KernelOnly<$k> = KernelOnly(core::marker::PhantomData);
         )*)*
         /// `(package, kind codes)` of every always-compiled issuer, the test oracle's other side (SEAM-01 0.53).
         pub const ISSUED_BY: &[(&str, &[u16])] =
@@ -270,6 +278,26 @@ issued_by!(
 impl<K: KernelIssued> sealed::IssuedBy<Storage> for K {}
 #[cfg(feature = "object")]
 impl<K: KernelIssued> IssuedBy<Storage> for K {}
+
+/// (S1.14 task 3, pilot allocation; L4) The kinds the storage marker draws beyond [`KERNEL_ISSUED`]: 0x000F
+/// `PrincipalId` and 0x0018 `CredentialId`, which nv-stx-storage mints for a CreateTenantPrincipal (never taken from
+/// the request). Their SEAM-02 §3.2 "Issued by" cells (today CP-023 / the built-in host, and the agent's management
+/// host) and the SEAM-01 `[mint.kernel-kinds]` note are owed in lane nv-stx's docs PR; the test
+/// `storage_pilot_kinds_are_not_yet_kernel_issued_in_seam_02` fails once those rows name the kernel, so this list
+/// then moves into `kernel_issued!`.
+pub const STORAGE_PILOT_ISSUED: &[u16] = &[
+    <nv_stx_types::id::PrincipalKind as IdKind>::KIND_CODE,
+    <nv_stx_types::id::CredentialKind as IdKind>::KIND_CODE,
+];
+
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::PrincipalKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::PrincipalKind {}
+#[cfg(feature = "object")]
+impl sealed::IssuedBy<Storage> for nv_stx_types::id::CredentialKind {}
+#[cfg(feature = "object")]
+impl IssuedBy<Storage> for nv_stx_types::id::CredentialKind {}
 
 /// A fresh ID of kind `K`, drawn from `entropy` for issuer `I`, which must be allowed to issue `K`.
 ///
@@ -524,6 +552,35 @@ mod tests {
         .into();
         assert_eq!(got, KERNEL_ISSUED.iter().copied().collect());
         assert_eq!(Storage::PACKAGE, "nv-stx-storage");
+        // (S1.14 task 3, pilot) and exactly the two pilot kinds beyond them
+        let pilot: BTreeSet<u16> = [
+            admits::<nv_stx_types::id::PrincipalKind>(),
+            admits::<nv_stx_types::id::CredentialKind>(),
+        ]
+        .into();
+        assert_eq!(pilot, STORAGE_PILOT_ISSUED.iter().copied().collect());
+        assert_eq!(pilot, [0x000F, 0x0018].into());
+    }
+
+    /// (S1.14 task 3, pilot) The storage pilot kinds are outside the kernel-issued set on both sides: not in
+    /// `KERNEL_ISSUED`, and not (yet) kernel-issued in SEAM-02 §3.2. When nv-stx's docs PR makes the §3.2 cells name the
+    /// kernel, this fails and the kinds move into `kernel_issued!` (and this list is removed).
+    #[test]
+    fn storage_pilot_kinds_are_not_yet_kernel_issued_in_seam_02() {
+        let doc = seam_kernel_issued();
+        for c in STORAGE_PILOT_ISSUED {
+            assert!(!KERNEL_ISSUED.contains(c), "0x{c:04X} is in KERNEL_ISSUED");
+            assert!(
+                !doc.contains(c),
+                "0x{c:04X} is kernel-issued in SEAM-02 §3.2 now: move it into kernel_issued!"
+            );
+        }
+        // the always-compiled issuers never gain a pilot kind
+        for (pkg, kinds) in ISSUED_BY {
+            for c in STORAGE_PILOT_ISSUED {
+                assert!(!kinds.contains(c), "{pkg} admits pilot kind 0x{c:04X}");
+            }
+        }
     }
 
     /// DENY: the entropy's error comes back unchanged; a source of zeros ends in `InvalidId`, never an all-zero ID.

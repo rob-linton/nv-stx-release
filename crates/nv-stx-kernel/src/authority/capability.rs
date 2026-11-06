@@ -532,8 +532,10 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
     accepted_for(ctx, req.accepted, req.authority)?;
     // `delete`: the operation acts on an existing bucket, named by the context alone (WP-D0-17 PR-2: the bucket-policy
     // writes too; the binding's operation tells storage which)
+    let principal = ctx.operation() == op::CREATE_PRINCIPAL;
     let delete = match ctx.operation() {
-        op::CREATE_BUCKET => false,
+        // S1.14 task 3: CreateTenantPrincipal acts on the namespace, like a create (no bucket, no object)
+        op::CREATE_BUCKET | op::CREATE_PRINCIPAL => false,
         op::DELETE_BUCKET | op::PUT_BUCKET_POLICY | op::DELETE_BUCKET_POLICY => true,
         _ => {
             return Err(refused(
@@ -549,6 +551,15 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         return Err(refused("K1", "a bucket context names an object"));
     }
     let target = match (delete, ctx.bucket()) {
+        // SEAM-14 INV-AUZ-68: a CreateTenantPrincipal names nothing but its namespace: storage mints every ID, so a
+        // request name is refused
+        (false, None) if principal && req.name.is_empty() => BucketAdminTarget::CreatePrincipal,
+        (false, None) if principal => {
+            return Err(refused(
+                "K1",
+                "a CreateTenantPrincipal request carries a name",
+            ));
+        }
         // SEAM-14 INV-AUZ-68: a create's context names no bucket (the target is the namespace); the name is the request's
         (false, None) => BucketAdminTarget::Create {
             name: req.name.to_vec(),
@@ -572,7 +583,8 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
     Ok((check_ttl(req.ttl_ms)?, target))
 }
 
-/// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`). The
+/// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`), or (S1.14
+/// task 3) for `CreateTenantPrincipal`, whose target is `CreatePrincipal` and whose request carries no name. The
 /// rules, in order: the acceptance is this request's (its target recomputed from the context: the namespace for a
 /// create, the bucket for a delete); K2 the context's operation is one of the two; K8 its access class is `Admin`; K1
 /// it names no object, a create no bucket, a delete its bucket and no name; K8 it was minted by an lb kernel; K3 the

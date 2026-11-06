@@ -1118,6 +1118,246 @@ fn create_bucket_is_allowed_to_the_namespace_owner_only() {
     assert_eq!(a.stage, Stage::Authz);
 }
 
+/// A signed CreateTenantPrincipal (`POST /?x-nv-stx-principals`, no body).
+fn create_principal(akid: &str, secret: &str) -> Vec<u8> {
+    signed_query_at(
+        "POST",
+        NAME,
+        "/",
+        "x-nv-stx-principals",
+        &[("content-length", "0")],
+        akid,
+        secret,
+        0,
+    )
+}
+
+/// S1.14 task 3 (SEAM-14 OD-AUZ-30): `nvstx:CreateTenantPrincipal` on the namespace target, as CreateBucket.
+/// PRESERVE: the namespace owner's create passes the decision and the kernel's acceptance (with no EXEC client, the
+/// authorized 503), after one namespace read naming no bucket.
+/// DENY: a member who is not the namespace owner, a restricted key of the owner, and any caller when the read answered
+/// no owner are refused 403 `AUZ_DENIED` at authorization; namespace B's key never authenticates on A's endpoint. Each
+/// refusal's rendered error (status, headers, body) carries no `SecretAccessKey` and no `<AccessKeyId>`, and storage is
+/// never dispatched: refused at `Stage::Authz`, before the EXEC check, and the only META calls are the credential lookup
+/// and the namespace read, so nothing is minted or written (SEAM-07 owner nv-stx8's added assertion).
+#[test]
+fn create_tenant_principal_is_allowed_to_the_namespace_owner_only() {
+    let mut d = world();
+    d.namespace_owner = Some(Some(OWNER));
+    let (a, d) = answers(
+        "p-ctp",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, create_principal(OWNER_KEY, SECRET)),
+            (NAME, create_principal(OTHER_KEY, OTHER_SECRET)),
+            (NAME, create_principal(GET_ONLY_KEY, SECRET)),
+            (NAME, create_principal(FOREIGN_KEY, SECRET)),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code, a[0].op),
+        (
+            503,
+            Stage::Authorized,
+            dep::DEP_NOT_READY.into(),
+            Some(S3OperationId::CreateTenantPrincipal)
+        ),
+        "PRESERVE the namespace owner: accepted, got {:?}",
+        a[0].code.name()
+    );
+    let no_credential_in = |x: &Answer, what: &str| {
+        let body = String::from_utf8_lossy(&x.response.body).into_owned();
+        assert!(
+            !body.contains("SecretAccessKey") && !body.contains("<AccessKeyId>"),
+            "{what}: {body}"
+        );
+        for (n, v) in &x.response.headers {
+            assert!(
+                !v.contains("SecretAccessKey")
+                    && !v.contains("<AccessKeyId>")
+                    && !v.starts_with("NX"),
+                "{what}: header {n}"
+            );
+        }
+        assert_ne!(
+            x.response.header("cache-control"),
+            Some("no-store"),
+            "{what}"
+        );
+    };
+    for (x, what) in a[1..3].iter().zip([
+        "a member who is not the owner",
+        "the owner's restricted key",
+    ]) {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+        no_credential_in(x, what);
+    }
+    // SEAM-07 INV-S3-03: namespace B's key on A's endpoint is an unknown key there
+    assert_refused(&a[3], 403, "InvalidAccessKeyId", "a key of namespace B");
+    assert_eq!(a[3].code, auz::AUZ_CREDENTIAL_UNKNOWN);
+    no_credential_in(&a[3], "a key of namespace B");
+    no_credential_in(&a[0], "the owner's not-ready 503");
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+    // storage never dispatched and nothing written: the only META calls are reads
+    assert!(
+        d.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(m, _)| matches!(*m, double::LOOKUP_CREDENTIAL | double::READ_POLICY_STATE)),
+        "a principal create's refusal reaches no other call"
+    );
+    use nv_stx_types::PolicyGuardKey as K;
+    let keys = d.policy_keys.lock().unwrap();
+    assert!(
+        keys.iter()
+            .all(|k| !k.iter().any(|k| matches!(k, K::BucketPolicy { .. }))),
+        "a principal create's read names no bucket: {keys:?}"
+    );
+    drop(keys);
+    // no owner answered: nobody is the owner (SEAM-14 INV-AUZ-62: an absent owner never matches)
+    let mut d = world();
+    d.namespace_owner = Some(None);
+    let (a, _) = one("p-ctp-noowner", d, create_principal(OWNER_KEY, SECRET));
+    assert_refused(&a, 403, "AccessDenied", "no namespace owner answered");
+    assert_eq!((a.stage, a.code), (Stage::Authz, auz::AUZ_DENIED.into()));
+    no_credential_in(&a, "no namespace owner answered");
+    // a body, a bucket path or an extra parameter never reaches a lookup (CP-021's `create_principal_args`/classifier)
+    let with_body = signed_query_at(
+        "POST",
+        NAME,
+        "/",
+        "x-nv-stx-principals",
+        &[("content-length", "3")],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-ctp-body", world(), with_body);
+    assert_eq!((a.response.status, a.stage), (501, Stage::Parse));
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+}
+
+/// A test-only subscriber recording every event and span field at every level, TRACE included, on the thread it is
+/// the default of.
+#[derive(Default)]
+struct AllLog(std::sync::Mutex<Vec<String>>);
+
+struct AllFields(String);
+
+impl tracing::field::Visit for AllFields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+        self.0.push_str(&format!("{}={v:?};", f.name()));
+    }
+}
+
+impl tracing::Subscriber for AllLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, a: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut f = AllFields(a.metadata().name().to_owned());
+        a.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, r: &tracing::span::Record<'_>) {
+        let mut f = AllFields(String::new());
+        r.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut f = AllFields(String::new());
+        e.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// S1.14 task 3, the KEYS test at the lb boundary (SEAM-07 INV-S3-39, XO ruling (a)): storage's `PrincipalDone`
+/// (synthetic bytes) rendered by `create_principal::render_created` under a TRACE-level capture.
+/// ALLOW: the one 2xx body carries the secret's text form exactly once, with the principal's canonical text and the
+/// access key ID, and `Cache-Control: no-store`. DENY: no header carries the secret or the access key ID, no captured
+/// line carries any spelling of the secret (raw bytes, hex, text) or the access key ID, and the response's `Debug` shows
+/// neither; a malformed outcome (a 29-byte secret, a lowercase access key ID) is `ERR_INTERNAL`, never a document.
+#[test]
+fn create_tenant_principal_renders_the_secret_once_and_logs_none_of_it() {
+    const AKID: &str = "NXSYNTHETICAAAAAAAAA";
+    let secret = [0x5E_u8; 30];
+    let principal = PrincipalId::from_bytes([0x61; 16]).unwrap();
+    let done = |secret: &[u8], akid: &str| nv_stx_rpc::proto::exec::PrincipalDone {
+        principal_id: principal.as_bytes().to_vec(),
+        access_key_id: akid.as_bytes().to_vec(),
+        secret: secret.to_vec(),
+        commit_id: vec![0x7C; 16],
+    };
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let rid = mint();
+    let log = Arc::new(AllLog::default());
+    let (ok, short, lower) = tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        (
+            super::create_principal::render_created(&adapter, &done(&secret, AKID), &rid),
+            super::create_principal::render_created(&adapter, &done(&secret[..29], AKID), &rid),
+            super::create_principal::render_created(
+                &adapter,
+                &done(&secret, "NXsyntheticaaaaaaaaa"),
+                &rid,
+            ),
+        )
+    });
+    let r = ok.expect("rendered");
+    let text = nv_stx_auth::s3cred::secret_text(&secret);
+    let text = core::str::from_utf8(&*text).unwrap().to_owned();
+    // ALLOW
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    let body = core::str::from_utf8(&r.body).unwrap();
+    assert_eq!(body.matches(text.as_str()).count(), 1, "{}", body.len());
+    assert!(body.contains(&format!("<Principal>{}</Principal>", principal.to_text())));
+    assert!(body.contains(&format!("<AccessKeyId>{AKID}</AccessKeyId>")));
+    // DENY
+    for (n, v) in &r.headers {
+        assert!(
+            !v.contains(text.as_str()) && !v.contains(AKID),
+            "header {n}"
+        );
+    }
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let raw = format!("{:?}", &secret[..]);
+    let raw = raw.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let lines = log.0.lock().unwrap();
+    for leak in [text.as_str(), hex.as_str(), raw.as_str(), AKID] {
+        assert!(
+            lines.iter().all(|l| !l.contains(leak)),
+            "a captured line carries a secret spelling"
+        );
+        assert!(
+            !format!("{r:?}").contains(leak),
+            "Debug carries a secret spelling"
+        );
+    }
+    assert!(
+        !lines.is_empty(),
+        "the refusals' error events were captured"
+    );
+    for e in [short, lower] {
+        assert_eq!(e.expect_err("refused").error().code(), err::ERR_INTERNAL);
+    }
+}
+
 /// CreateBucket's own checks run before any lookup (SEAM-07 §3.8 row 2, CP-021's `create_bucket_args`): a name
 /// outside the S3 rule is 400, an Object Lock create is 501 (never a bucket created unlocked).
 /// A signed DeleteBucket of `/<bucket>`.
@@ -2770,7 +3010,14 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 21] = [
+    let cases: [Case; 22] = [
+        (
+            O::CreateTenantPrincipal,
+            "POST",
+            "/",
+            "x-nv-stx-principals",
+            &[],
+        ),
         (O::PutBucketPolicy, "PUT", "/own", "policy", POLICY),
         (O::GetBucketPolicy, "GET", "/own", "policy", &[]),
         (O::DeleteBucketPolicy, "DELETE", "/own", "policy", &[]),
@@ -2833,6 +3080,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::adapter::head_bucket_args(p)
             } else if p.op() == O::ListBuckets {
                 nv_stx_cp_021_s3::bucket::list_buckets_args(p)
+            } else if p.op() == O::CreateTenantPrincipal {
+                // S1.14 task 3: dispatched as a Principal target, never normalized: CP-021's CreateTenantPrincipal checks
+                nv_stx_cp_021_s3::bucket::create_principal_args(p)
             } else if p.op() == O::CreateBucket {
                 // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
                 nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())

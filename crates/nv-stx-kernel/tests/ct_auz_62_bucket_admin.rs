@@ -249,6 +249,54 @@ fn ct_auz_62_bucket_admin_deny_another_namespace_name_or_operation_at_step_5() {
     );
 }
 
+/// S1.14 task 3: the CreateTenantPrincipal token (target `CreatePrincipal`, wire tag 3, operation 55; the reference's
+/// `token-kcap-principal-create`). PRESERVE: it verifies for exactly its request, and its binding names the namespace
+/// and nothing else. DENY at step 5: the same token for another namespace, for CreateBucket's operation or target, or
+/// for a CreateBucket of a name.
+#[test]
+fn ct_auz_62_create_principal_token_verifies_only_for_its_namespace_and_operation() {
+    const CREATE_PRINCIPAL: u16 = 55;
+    let t = vector("token-kcap-principal-create");
+    let p = BucketAdminTarget::CreatePrincipal;
+    let body = check(&t, 2, &p, CREATE_PRINCIPAL).expect("verifies for its request");
+    assert_eq!(body.binding.target, BucketAdminTarget::CreatePrincipal);
+    assert_eq!(body.binding.scope, scope(2));
+    assert_eq!(body.binding.operation, OperationCode(CREATE_PRINCIPAL));
+    assert_eq!(body.ops, CapOps::BUCKET_ADMIN);
+    for (ns, target, op, why) in [
+        (12, p.clone(), CREATE_PRINCIPAL, "another namespace"),
+        (2, p.clone(), CREATE_BUCKET, "CreateBucket's operation"),
+        (
+            2,
+            create(b"new-bucket"),
+            CREATE_PRINCIPAL,
+            "a bucket create target",
+        ),
+        (
+            2,
+            create(b"new-bucket"),
+            CREATE_BUCKET,
+            "a CreateBucket request",
+        ),
+    ] {
+        assert_eq!(
+            code(check(&t, ns, &target, op)),
+            AuthError::CapabilityInvalid,
+            "{why}"
+        );
+    }
+    // and a CreateBucket token never creates a principal
+    assert_eq!(
+        code(check(
+            &vector("token-bucket-create"),
+            2,
+            &p,
+            CREATE_PRINCIPAL
+        )),
+        AuthError::CapabilityInvalid
+    );
+}
+
 #[test]
 fn ct_auz_62_bucket_admin_deny_a_malformed_or_mis_kinded_token_at_step_1() {
     for name in [

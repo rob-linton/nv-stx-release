@@ -2088,3 +2088,98 @@ fn ct_auz_68_bucket_admin_refuses_what_is_not_a_bucket_delete() {
     // the paired PRESERVE on the same fixture
     assert!(issue_delete(&ctx, &acc, b"").is_ok());
 }
+
+// ---- S1.14 task 3: kind 13 BucketAdmin, target CreatePrincipal (CreateTenantPrincipal) ----------------------------
+
+/// PRESERVE: the kernel's CreateTenantPrincipal code is SEAM-07's (the pilot ordinal 55, `S3OperationId` through the
+/// dev-dependency), and the token issued from a kernel-minted namespace context (no bucket, no object, no name) equals
+/// the independent reference (`token-kcap-principal-create`, target tag 3).
+#[test]
+fn ct_auz_68_create_principal_token_equals_the_independent_reference() {
+    assert_eq!(
+        op::CREATE_PRINCIPAL.0,
+        S3OperationId::CreateTenantPrincipal.code()
+    );
+    assert_eq!(op::CREATE_PRINCIPAL.0, 55);
+    let ctx = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Admin, false);
+    let acc = accepted_for(&ctx, &ns_guards());
+    let t = issue_principal(&ctx, &acc, &authority(NS), b"").unwrap();
+    assert_eq!(t.token(), vector("token-kcap-principal-create"));
+}
+
+/// One kind 13 issuance from `ctx` with the request's `name` (a CreateTenantPrincipal carries none).
+fn issue_principal(
+    ctx: &RequestContext,
+    acc: &AcceptedDecision,
+    auth: &AuthenticatedNamespaceAuthority,
+    name: &[u8],
+) -> Result<IssuedCapability, AuthError> {
+    issue_bucket_admin(
+        &BucketIssueRequest {
+            ctx,
+            accepted: acc,
+            authority: auth,
+            name,
+            holder: holder(),
+            issuer: InstanceRef {
+                id: tid(41),
+                generation: InstanceGeneration::new(1).unwrap(),
+            },
+            issued_at_ms: 0,
+            ttl_ms: None,
+        },
+        tid(99),
+        &session_key(),
+    )
+}
+
+/// DENY, each against the PRESERVE above: a request carrying a name, a context naming a bucket, `Write` access instead
+/// of `Admin`, an acceptance for a bucket target, and another namespace's authority. Nothing is minted for any.
+#[test]
+fn ct_auz_68_create_principal_refuses_what_is_not_a_namespace_principal_create() {
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    let ctx = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Admin, false);
+    let acc = accepted_for(&ctx, &ns_guards());
+    refuse(
+        issue_principal(&ctx, &acc, &authority(NS), b"pi-name"),
+        "a request carrying a name",
+    );
+    let bucketed = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Admin, true);
+    refuse(
+        issue_principal(
+            &bucketed,
+            &accepted_for(&bucketed, &ns_guards()),
+            &authority(NS),
+            b"",
+        ),
+        "a context naming a bucket",
+    );
+    let write = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Write, false);
+    refuse(
+        issue_principal(
+            &write,
+            &accepted_for(&write, &ns_guards()),
+            &authority(NS),
+            b"",
+        ),
+        "Write access",
+    );
+    let for_bucket = AcceptedDecision::for_test(
+        ns_guards(),
+        ctx.principal().principal,
+        ns(NS),
+        target_digest(&ns(NS), &AuthzTarget::Bucket(tid(3))),
+    );
+    refuse(
+        issue_principal(&ctx, &for_bucket, &authority(NS), b""),
+        "an acceptance for a bucket target",
+    );
+    refuse(
+        issue_principal(&ctx, &acc, &authority(OTHER_NS), b""),
+        "another namespace's authority",
+    );
+    // the paired PRESERVE on the same fixture
+    assert!(issue_principal(&ctx, &acc, &authority(NS), b"").is_ok());
+}

@@ -472,7 +472,7 @@ operation without a class fails CT-BIL-05) [PROPOSED]. The v1 mapping covers all
 | `requests.write` | PutObject (20), CopyObject (25), PutObjectTagging (27), DeleteObjectTagging (28), CreateMultipartUpload (30), UploadPart (31), UploadPartCopy (32), CompleteMultipartUpload (33), PutObjectRetention (42), PutObjectLegalHold (44) |
 | `requests.list` | ListBuckets (1), ListObjectsV2 (10), ListObjects (11), ListObjectVersions (12), ListParts (35), ListMultipartUploads (36) |
 | `requests.delete` | DeleteObject (23), DeleteObjects (24; one request per call, not per key), AbortMultipartUpload (34) |
-| `requests.other` | CreateBucket (2), DeleteBucket (3), HeadBucket (4), GetBucketLocation (5), GetBucketVersioning (6), PutBucketVersioning (7), PutBucketPolicy (8), GetBucketPolicy (9), DeleteBucketPolicy (13), PutObjectLockConfiguration (40), GetObjectLockConfiguration (41), PutBucketLifecycleConfiguration (50), GetBucketLifecycleConfiguration (51), DeleteBucketLifecycle (52), PutBucketNotificationConfiguration (53), GetBucketNotificationConfiguration (54) |
+| `requests.other` | CreateBucket (2), DeleteBucket (3), HeadBucket (4), GetBucketLocation (5), GetBucketVersioning (6), PutBucketVersioning (7), PutBucketPolicy (8), GetBucketPolicy (9), DeleteBucketPolicy (13), PutObjectLockConfiguration (40), GetObjectLockConfiguration (41), PutBucketLifecycleConfiguration (50), GetBucketLifecycleConfiguration (51), DeleteBucketLifecycle (52), PutBucketNotificationConfiguration (53), GetBucketNotificationConfiguration (54), CreateTenantPrincipal (55; S1.14 task 3 pilot allocation, SEAM-07 text owed) |
 
 Success and retry rules [PROPOSED unless marked]:
 

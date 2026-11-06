@@ -127,7 +127,11 @@ BUCKET_ADMIN_OPS = 1 << 8                                        # CapOps bit 8 
 BUCKET_NAME = b"new-bucket"
 
 
-def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY, bucket=None):
+OP_CREATE_PRINCIPAL = 55                                         # S1.14 task 3 (pilot): CreateTenantPrincipal
+
+
+def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY, bucket=None,
+                 create_principal=False):
     # Bucket ops PR2b: a kind 13 BucketAdmin token; its body binds BucketAdminBinding v1 (SEAM-14 block 0x1403):
     # NamespaceScope, target Create { name } (tag 1, bytes16) or, with `bucket` (PR2c), Delete { bucket } (tag 2,
     # BucketId), operation, worker, policy
@@ -138,7 +142,9 @@ def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINC
     header += instance_ref(0x28, 3) + DEVICE                     # holder: instance, device context digest
     header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
     binding = u16(0x1403) + u16(1) + TENANT + ns
-    if bucket is None:
+    if create_principal:
+        binding += u8(3)                                         # S1.14 task 3: target CreatePrincipal (no payload)
+    elif bucket is None:
         binding += u8(1) + u16(len(name)) + name
     else:
         binding += u8(2) + bucket
@@ -197,6 +203,11 @@ def render():
         "token-bucket-delete-b=" + bucket_token(ns=NS_B, op=OP_DELETE_BUCKET, bucket=BUCKET).hex(),
         "token-bucket-delete-a-other-bucket=" + bucket_token(op=OP_DELETE_BUCKET, bucket=BUCKET_OTHER).hex(),
         "token-bucket-create-a-other-name=" + bucket_token(name=b"other-bucket").hex(),
+        # S1.14 task 3 (pilot): A's (and B's) CreateTenantPrincipal token, A's for principal 09
+        "token-principal-create-a=" + bucket_token(op=OP_CREATE_PRINCIPAL, create_principal=True).hex(),
+        "token-principal-create-b=" + bucket_token(ns=NS_B, op=OP_CREATE_PRINCIPAL, create_principal=True).hex(),
+        "token-principal-create-a-principal-other="
+        + bucket_token(op=OP_CREATE_PRINCIPAL, create_principal=True, principal=PRINCIPAL_OTHER).hex(),
     ]
     return "\n".join(lines) + "\n"
 

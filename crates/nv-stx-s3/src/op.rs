@@ -97,9 +97,13 @@ pub enum S3OperationId {
     PutBucketNotificationConfiguration,
     /// 54
     GetBucketNotificationConfiguration,
+    /// 55 (S1.14 task 3, pilot allocation): `POST /?x-nv-stx-principals`, an nv-stx extension of the S3 surface that
+    /// creates a principal in the endpoint's namespace with its first S3 credential, for the namespace owner only. The
+    /// SEAM-07 §3.8/§3.9 rows are owed in lane nv-stx's docs PR.
+    CreateTenantPrincipal,
 }
 
-const CODES: [(S3OperationId, u16); 40] = [
+const CODES: [(S3OperationId, u16); 41] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -140,6 +144,7 @@ const CODES: [(S3OperationId, u16); 40] = [
     (S3OperationId::DeleteBucketLifecycle, 52),
     (S3OperationId::PutBucketNotificationConfiguration, 53),
     (S3OperationId::GetBucketNotificationConfiguration, 54),
+    (S3OperationId::CreateTenantPrincipal, 55),
 ];
 
 impl S3OperationId {

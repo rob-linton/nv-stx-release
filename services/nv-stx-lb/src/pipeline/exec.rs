@@ -977,6 +977,31 @@ impl ExecClient {
         }
     }
 
+    /// (S1.14 task 3) One CreateTenantPrincipal: a unary `Dispatch` with the `Principal` target whose only answer is
+    /// `Completed` with `PrincipalDone`. Never replayed (the client's machine fails a session lost after `Dispatched` as
+    /// outcome-unknown): a re-sent create would mint a second principal.
+    pub(crate) async fn principal(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::PrincipalTarget,
+    ) -> Result<px::PrincipalDone, ExecFail> {
+        let op = Operation::principal(h.scope.clone());
+        match self
+            .unary(
+                h,
+                parts,
+                op,
+                px::target_identity::Kind::Principal(target),
+                Vec::new(),
+            )
+            .await?
+        {
+            px::outcome::Kind::Principal(done) => Ok(done),
+            _ => Err(internal("a principal Completed outside its shape")),
+        }
+    }
+
     /// One CreateBucket (bucket ops PR2b): reserve a Write grant, then a unary `Dispatch` with the `Bucket` target
     /// whose only answer is `Completed` with `BucketDone`. Never replayed: a lost session or a deadline is a retryable
     /// refusal, and a client retry of a create that had committed answers 409 BucketAlreadyOwnedByYou.

@@ -501,3 +501,112 @@ fn location_constraint_invalid_renders_400_invalid_location_constraint() {
             .contains("<Code>InvalidLocationConstraint</Code>")
     );
 }
+
+/// S1.14 task 3: CreateTenantPrincipal's head is ListBuckets': PRESERVE the bare service request; DENY a bucket, a
+/// body and a refused header.
+#[test]
+fn create_principal_args_preserve_the_service_root_and_deny_a_bucket_body_or_header() {
+    let op = S3OperationId::CreateTenantPrincipal;
+    assert!(create_principal_args(&req(op, None, Framing::None, vec![])).is_ok());
+    assert!(create_principal_args(&req(op, None, Framing::Length(0), vec![])).is_ok());
+    assert_eq!(
+        code(create_principal_args(&req(
+            op,
+            Some(b"photos"),
+            Framing::None,
+            vec![]
+        ))),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(create_principal_args(&req(
+            op,
+            None,
+            Framing::Length(1),
+            vec![]
+        ))),
+        codes::S3_OPERATION_UNSUPPORTED
+    );
+    assert_eq!(
+        code(create_principal_args(&req(
+            op,
+            None,
+            Framing::None,
+            vec![(b"if-match", b"\"x\"")]
+        ))),
+        codes::S3_HEADER_UNSUPPORTED
+    );
+}
+
+/// Synthetic values only (never a real credential).
+const SYNTH_PRINCIPAL: &str = "pr_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SYNTH_AKID: &str = "NXSYNTHETICAAAAAAAAA";
+const SYNTH_SECRET: &str = "SYNTHETICsecretSYNTHETICsecretSYNTHETIC+";
+
+/// S1.14 task 3, the KEYS test at the CP-021 boundary (SEAM-07 INV-S3-39, XO ruling (a)). ALLOW: the one 2xx body
+/// carries the principal, the access key ID and the secret, once each, with `Cache-Control: no-store`. DENY: no header
+/// carries the secret (nor the access key ID), `Debug` of the outcome and of the response shows neither, and a value
+/// outside its alphabet renders a 500 with no body, never a partial document.
+#[test]
+fn create_tenant_principal_renders_the_secret_once_in_the_body_only() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    let created = nv_stx_s3::adapter::CreatedPrincipalCredential::new(
+        SYNTH_PRINCIPAL.to_owned(),
+        SYNTH_AKID.to_owned(),
+        zeroize::Zeroizing::new(SYNTH_SECRET.to_owned()),
+    );
+    let outcome = SuccessOutcome::CreateTenantPrincipal { created: &created };
+    let shown = format!("{outcome:?}");
+    assert!(
+        !shown.contains(SYNTH_SECRET) && !shown.contains(SYNTH_AKID),
+        "{shown}"
+    );
+    let r = a.render_success(outcome, &rid());
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert_eq!(r.header("content-type"), Some("application/xml"));
+    assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+    let body = core::str::from_utf8(&r.body).expect("utf-8");
+    assert_eq!(
+        body,
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateTenantPrincipalResult><Principal>{SYNTH_PRINCIPAL}\
+             </Principal><AccessKeyId>{SYNTH_AKID}</AccessKeyId><SecretAccessKey>{SYNTH_SECRET}</SecretAccessKey>\
+             </CreateTenantPrincipalResult>"
+        )
+    );
+    assert_eq!(body.matches(SYNTH_SECRET).count(), 1);
+    for (n, v) in &r.headers {
+        assert!(!v.contains(SYNTH_SECRET) && !v.contains(SYNTH_AKID), "{n}");
+    }
+    let shown = format!("{r:?}");
+    assert!(
+        !shown.contains(SYNTH_SECRET) && !shown.contains(SYNTH_AKID),
+        "{shown}"
+    );
+
+    // a value outside its alphabet: a 500, no body, still no-store
+    for (p, k, s) in [
+        ("pr_a<b", SYNTH_AKID, SYNTH_SECRET),
+        ("bk_aaaa", SYNTH_AKID, SYNTH_SECRET),
+        (SYNTH_PRINCIPAL, "NXshort", SYNTH_SECRET),
+        (SYNTH_PRINCIPAL, SYNTH_AKID, "a</SecretAccessKey>"),
+        (SYNTH_PRINCIPAL, SYNTH_AKID, ""),
+    ] {
+        let c = nv_stx_s3::adapter::CreatedPrincipalCredential::new(
+            p.to_owned(),
+            k.to_owned(),
+            zeroize::Zeroizing::new(s.to_owned()),
+        );
+        let r = a.render_success(
+            SuccessOutcome::CreateTenantPrincipal { created: &c },
+            &rid(),
+        );
+        assert_eq!((r.status, r.body.len()), (500, 0), "{p} {k}");
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        assert!(r.header("content-type").is_none());
+    }
+}

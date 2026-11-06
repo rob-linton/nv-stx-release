@@ -97,11 +97,13 @@ def capability_binding(op, range_end=1024, fence=None):
 BUCKET_ADMIN = 1 << 8                                            # CapOps bit 8 (bucket ops PR2b)
 
 
-def bucket_admin_binding(op, name=None, bucket=None, namespace=2, policy=9):
+def bucket_admin_binding(op, name=None, bucket=None, namespace=2, policy=9, principal=False):
     # BucketAdminBinding v1, SEAM-14 block struct 0x1403: scope, target, operation, worker, policy
     out = u16(0x1403) + u16(1)
     out += ident(1) + ident(namespace)                           # NamespaceScope: tenant, namespace
-    if name is not None:
+    if principal:
+        out += u8(3)                                             # target CreatePrincipal (S1.14 task 3), no payload
+    elif name is not None:
         out += u8(1) + u16(len(name)) + name                     # target Create { name }, bytes16
     else:
         out += u8(2) + bucket                                    # target Delete { bucket }
@@ -192,6 +194,10 @@ def render():
         # over the two-key guard set (the bucket decision's NsPolicy and BucketPolicy pairs)
         "token-kcap-bucket-delete=" + bucket_token(bucket_admin_binding(3, bucket=ident(3)),
                                                    guard=guard_digest(guard_set(pairs))).hex(),
+        # S1.14 task 3: CreateTenantPrincipal (op 55) in namespace 2, target CreatePrincipal (tag 3, no payload),
+        # issued from a namespace context over CreateBucket's one-key guard set
+        "token-kcap-principal-create=" + bucket_token(bucket_admin_binding(55, principal=True),
+                                                      guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex(),
     ]
     return "\n".join(lines) + "\n"
 

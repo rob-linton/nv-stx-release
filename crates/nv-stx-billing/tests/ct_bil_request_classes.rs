@@ -1,5 +1,5 @@
 //! SEAM-25 §3.7 request classes v1: [`REQUEST_CLASSES_V1`] equals `request-classes.v1.toml` and the seam document's
-//! §3.7 table (40 operations, the bucket-policy codes 8, 9 and 13 in `requests.other`), each parsed independently. The
+//! §3.7 table (41 operations, the bucket-policy codes 8, 9 and 13 in `requests.other`), each parsed independently. The
 //! "every S3 operation has exactly one class" half of CT-BIL-05 runs in nv-stx-lb, which sees SEAM-07's enum.
 #![allow(
     clippy::unwrap_used,
@@ -61,10 +61,11 @@ fn the_classes_equal_the_seam_table() {
             );
         }
     }
-    // §3.7 classifies all 40 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977)
+    // §3.7 classifies all 41 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977), and
+    // CreateTenantPrincipal 55 (S1.14 task 3 pilot allocation)
     assert_eq!(
         seam.len(),
-        40,
+        41,
         "SEAM-25 §3.7 lists {} operations",
         seam.len()
     );
@@ -85,7 +86,8 @@ fn lookups() {
         assert_eq!(class_of(c), Some(m));
         assert!(by_ordinal(m).unwrap().id.as_str().starts_with("requests."));
     }
-    for c in [0, 14, 19, 29, 37, 46, 55, 0x7FFF, u16::MAX] {
+    // unassigned codes (55 is CreateTenantPrincipal since S1.14 task 3, so the probe past the last code is 56)
+    for c in [0, 14, 19, 29, 37, 46, 56, 0x7FFF, u16::MAX] {
         assert_eq!(class_of(c), None, "{c}");
     }
     assert_eq!(class_of(8), Some(OTHER));
