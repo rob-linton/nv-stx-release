@@ -203,6 +203,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::CreateBucket => S3OperationId::CreateBucket,
         Op::DeleteBucket => S3OperationId::DeleteBucket,
         Op::HeadBucket => S3OperationId::HeadBucket,
+        Op::GetBucketLocation => S3OperationId::GetBucketLocation,
         Op::ListObjectsV2 => S3OperationId::ListObjectsV2,
         Op::PutObject => S3OperationId::PutObject,
         Op::CopyObject => S3OperationId::CopyObject,
@@ -427,7 +428,7 @@ pub(crate) fn conditional(name: &[u8]) -> bool {
 }
 
 /// HeadBucket's checks (§3.8 row 4), the lb op gate's oracle for it (HeadBucket is never normalized: nothing is
-/// relayed). A valid bucket name; no request body; and no §3.10 header this version cannot honour (the any-operation
+/// relayed), and GetBucketLocation's (§3.8 row 5), which is answered the same way. A valid bucket name; no request body; and no §3.10 header this version cannot honour (the any-operation
 /// refusals, a conditional), each an explicit refusal, never ignored (SEAM-07 INV-S3-22).
 ///
 /// # Errors
@@ -1305,6 +1306,24 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     status: 200,
                     headers,
                     body: Vec::new(),
+                }
+            }
+            // GetBucketLocation (SEAM-07 §3.8 row 5, OD-S3-06 (a)): the endpoint's region as a `LocationConstraint`,
+            // empty for `us-east-1` as S3 answers it (clients read an empty constraint as `us-east-1`)
+            SuccessOutcome::GetBucketLocation { region } => {
+                let mut body = String::from(XML_DECL);
+                body.push_str("<LocationConstraint xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\">");
+                if region.as_str() != "us-east-1" {
+                    xml_text(region.as_str(), &mut body);
+                }
+                body.push_str("</LocationConstraint>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
                 }
             }
             // Per SEAM-07 §3.19, a key DELETE answers 204 with only the request id, whether or not the key existed

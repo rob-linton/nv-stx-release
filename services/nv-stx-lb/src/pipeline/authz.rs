@@ -51,8 +51,10 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // a HEAD reads what a GET reads, so it is the same action (AWS: HeadObject needs s3:GetObject)
         S3OperationId::GetObject | S3OperationId::HeadObject => Some("s3:GetObject"),
         S3OperationId::PutObject => Some("s3:PutObject"),
-        // HeadBucket is authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
-        S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket => Some("s3:ListBucket"),
+        // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
+        S3OperationId::ListObjectsV2
+        | S3OperationId::HeadBucket
+        | S3OperationId::GetBucketLocation => Some("s3:ListBucket"),
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
@@ -68,7 +70,10 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
 pub(crate) fn bucket_op(op: S3OperationId) -> bool {
     matches!(
         op,
-        S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket | S3OperationId::DeleteBucket
+        S3OperationId::ListObjectsV2
+            | S3OperationId::HeadBucket
+            | S3OperationId::GetBucketLocation
+            | S3OperationId::DeleteBucket
     )
 }
 
@@ -433,7 +438,7 @@ pub(crate) fn decide(
     let input = bind_input(parts, view)?;
     let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
-    // ListObjectsV2 and HeadBucket are bucket-row actions on the bucket (SEAM-14 §3.10); every other served
+    // ListObjectsV2, HeadBucket and GetBucketLocation are bucket-row actions on the bucket (SEAM-14 §3.10); every other served
     // operation is an object's
     let target = if bucket_op(parts.op) {
         if parts.key.is_some() {

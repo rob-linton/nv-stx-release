@@ -24,6 +24,7 @@ pub enum Op {
     CreateBucket,
     DeleteBucket,
     HeadBucket,
+    GetBucketLocation,
     ListObjectsV2,
     PutObject,
     CopyObject,
@@ -118,6 +119,13 @@ pub fn classify<'a>(
             b"PUT" if ps.is_empty() => Op::CreateBucket,
             b"DELETE" if ps.is_empty() => Op::DeleteBucket,
             b"HEAD" if ps.is_empty() => Op::HeadBucket,
+            // exactly `location`, with no value or an empty one (mc and the SDKs send `?location` or `?location=`)
+            b"GET"
+                if matches!(ps.as_slice(), [(n, v)]
+                    if *n == b"location" && v.is_none_or(<[u8]>::is_empty)) =>
+            {
+                Op::GetBucketLocation
+            }
             b"GET"
                 if ps
                     .iter()
@@ -182,6 +190,8 @@ mod tests {
             ("PUT", "/b", None, false, Op::CreateBucket),
             ("DELETE", "/b/", None, false, Op::DeleteBucket),
             ("HEAD", "/b", None, false, Op::HeadBucket),
+            ("GET", "/b", Some("location"), false, Op::GetBucketLocation),
+            ("GET", "/b", Some("location="), false, Op::GetBucketLocation),
             (
                 "GET",
                 "/b",
@@ -283,6 +293,10 @@ mod tests {
             ("GET", "/b", Some("list-type=2&versions"), false), // a parameter ListObjectsV2 does not take
             ("POST", "/b", Some("delete"), false),              // DeleteObjects (DEV-1)
             ("GET", "/b", Some("acl"), false),                  // bucket subresources
+            ("GET", "/b", Some("location=x"), false),           // GetBucketLocation takes no value
+            ("GET", "/b", Some("location&acl"), false),         // nor a second parameter
+            ("HEAD", "/b", Some("location"), false),
+            ("GET", "/b/k", Some("location"), false),
             ("PUT", "/b", Some("versioning"), false),
             ("GET", "/b/k", Some("tagging"), false),
             ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
