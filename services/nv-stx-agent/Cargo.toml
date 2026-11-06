@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [[bin]]
 name = "nv-stx-helper"
-path = "src/bin/nv-stx-helper.rs"
+path = "src/bin/nv-stx-helper/main.rs"
 
 [features]
 # SEAM-01 0.14 §3.22 (D35): the named feature set of a `generic-host` build; the agent links no NVIDIA code
@@ -58,8 +58,13 @@ rustls = { workspace = true }
 aws-lc-rs = { workspace = true }
 serde_json = { workspace = true }
 # SEAM-01 0.48 (nv-stx ruling, 3 November 2026; INV-WS-61): the one NVJ1 codec (host journal) and the core updater's
-# step-journal reader (SEAM-19 §3.18.3, §3.20). It holds the file I/O, so the agent no longer names rustix
+# step-journal reader (SEAM-19 §3.18.3, §3.20). It holds the journal's file I/O
 nv-stx-journal = { workspace = true }
+# SEAM-01 0.60 (nv-stx ruling on WP-D0-04 task 4 Q2, option (a)): rustix with the fs feature only, for the
+# nv-stx-helper bin's `prepare` walker (SEAM-19 0.30 prepare rules): openat2 with RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS
+# and RESOLVE_NO_MAGICLINKS from a root directory fd, fstat and fgetxattr; no write call, never libc, process or net.
+# A package edge serves both bins, so the limit to the helper bin is enforced by review, not by a tool
+rustix = { workspace = true, features = ["fs"] }
 # SEAM-01 0.58 (nv-stx's A6 ruling, 4 November 2026): one `tracing` event per terminal outcome of the service main
 # (SEAM-18 field names); the subscriber is installed by nv-stx-runtime in a later slice
 tracing = { workspace = true }

@@ -1,0 +1,532 @@
+//! The core-only package's `sysusers.d` and `tmpfiles.d` fragments, as `nv-stx-helper prepare` must read them
+//! (SEAM-19 §3.4, §3.6 "`prepare` rules", §3.9, §3.16).
+//!
+//! `prepare` runs as root, so it checks both fragments before handing them to `systemd-sysusers` and
+//! `systemd-tmpfiles`. This module is the grammar half of that check: two pure parsers of a strict subset of each
+//! format, plus the compile-time paths `prepare` uses. It reads no file, no environment variable and no clock. The
+//! helper reads the bytes (after its own trust checks) and calls [`parse_tmpfiles`] and [`parse_sysusers`].
+//!
+//! Anything outside the subset is refused with a [`FragmentError`] naming the 1-based line and the [`FragmentRule`]
+//! it broke. The error never echoes the line's text, so a refusal can be logged as it is.
+//!
+//! The `tmpfiles.d` subset is `d` lines only, each with exactly six fields: an absolute normalised path under one of
+//! [`ALLOWED_ROOTS`], listed at most once, a four-digit octal mode without setuid, setgid or sticky bits, an owner and
+//! group from {`root`, `nvstx-agent`} and age `-`. A root-owned path under a listed path the agent owns is refused,
+//! so a root-owned directory never sits under one another uid can rename.
+//!
+//! The `sysusers.d` subset is `g`, `u` and `m` lines for the four §3.4 names, every id field `-`. The one `u` line
+//! is `nvstx-agent`, with home [`AGENT_HOME`] and shell `-`; its GECOS may be a quoted string. A `g` line names one
+//! of [`AGENT_GROUPS`] (or the agent's own group), and an `m` line adds `nvstx-agent` to one of [`AGENT_GROUPS`].
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// The core `sysusers.d` fragment, as installed by the core-only package (SEAM-19 §3.4, §3.9; 0.24).
+pub const SYSUSERS_FRAGMENT: &str = "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf";
+
+/// The core `tmpfiles.d` fragment, as installed by the core-only package (SEAM-19 §3.9; 0.24).
+pub const TMPFILES_FRAGMENT: &str = "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf";
+
+/// The `systemd-sysusers` binary `prepare` runs, by absolute path (never through `PATH`).
+pub const SYSTEMD_SYSUSERS: &str = "/usr/bin/systemd-sysusers";
+
+/// The `systemd-tmpfiles` binary `prepare` runs, by absolute path (never through `PATH`).
+pub const SYSTEMD_TMPFILES: &str = "/usr/bin/systemd-tmpfiles";
+
+/// The `getent` binary `prepare` cross-checks the account files with, by absolute path.
+pub const GETENT: &str = "/usr/bin/getent";
+
+/// The only trees a core `tmpfiles.d` line may name (SEAM-19 §3.6 "`prepare` rules"): a listed path equals one of
+/// these or lies under it.
+pub const ALLOWED_ROOTS: [&str; 4] = [
+    "/etc/nv-stx",
+    "/var/lib/nv-stx",
+    "/var/cache/nv-stx",
+    "/run/nv-stx",
+];
+
+/// The largest fragment either parser accepts, in bytes (SEAM-19 §3.6 "`prepare` rules": at most 64 KiB).
+pub const MAX_FRAGMENT_BYTES: u64 = 64 << 10;
+
+/// The superuser's account and group name.
+pub const ROOT_ACCOUNT: &str = "root";
+
+/// The agent's account, and its primary group of the same name (SEAM-19 §3.4).
+pub const AGENT_ACCOUNT: &str = "nvstx-agent";
+
+/// The groups the core fragment creates for the agent to join (SEAM-19 §3.4): `nvstx-admin`, `nvstx-recovery` and
+/// `nvstx-mdadmin`.
+pub const AGENT_GROUPS: [&str; 3] = ["nvstx-admin", "nvstx-recovery", "nvstx-mdadmin"];
+
+/// Every name the core `sysusers.d` fragment may mention: the agent and its three groups.
+pub const CORE_ACCOUNT_NAMES: [&str; 4] = [
+    AGENT_ACCOUNT,
+    "nvstx-admin",
+    "nvstx-recovery",
+    "nvstx-mdadmin",
+];
+
+/// The agent's home directory (SEAM-19 §3.4, §3.9).
+pub const AGENT_HOME: &str = "/var/lib/nv-stx/agent";
+
+/// An owner or group a core `tmpfiles.d` line may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Principal {
+    /// `root`.
+    Root,
+    /// `nvstx-agent`.
+    Agent,
+}
+
+impl Principal {
+    /// The account or group name as the fragment spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Root => ROOT_ACCOUNT,
+            Self::Agent => AGENT_ACCOUNT,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            ROOT_ACCOUNT => Some(Self::Root),
+            AGENT_ACCOUNT => Some(Self::Agent),
+            _ => None,
+        }
+    }
+}
+
+/// One `d` line of the core `tmpfiles.d` fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirSpec {
+    /// The absolute, normalised path, under one of [`ALLOWED_ROOTS`].
+    pub path: String,
+    /// The permission bits, at most `0o777` (no setuid, setgid or sticky bit).
+    pub mode: u16,
+    /// The declared owner.
+    pub user: Principal,
+    /// The declared group.
+    pub group: Principal,
+}
+
+impl DirSpec {
+    /// The path relative to `/` (the leading `/` stripped once), the form a walker resolves beneath a root
+    /// descriptor. Never empty: no allowed root is `/`.
+    #[must_use]
+    pub fn relative(&self) -> &str {
+        self.path.strip_prefix('/').unwrap_or(&self.path)
+    }
+}
+
+/// The `u` line of the core `sysusers.d` fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysUser {
+    /// The account name; always [`AGENT_ACCOUNT`].
+    pub name: String,
+    /// The GECOS description, if the line gives one (quotes removed); `None` for `-`.
+    pub gecos: Option<String>,
+    /// The home directory; always [`AGENT_HOME`].
+    pub home: String,
+}
+
+/// An `m` line: `user` joins `group`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Membership {
+    /// The user; always [`AGENT_ACCOUNT`].
+    pub user: String,
+    /// The group; one of [`AGENT_GROUPS`].
+    pub group: String,
+}
+
+/// The parsed core `sysusers.d` fragment, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SysusersSpec {
+    /// The `g` lines' names.
+    pub groups: Vec<String>,
+    /// The one `u` line.
+    pub user: SysUser,
+    /// The `m` lines.
+    pub memberships: Vec<Membership>,
+}
+
+/// The grammar rule a fragment broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentRule {
+    /// The fragment is larger than [`MAX_FRAGMENT_BYTES`].
+    TooLarge,
+    /// The fragment is not UTF-8.
+    NotUtf8,
+    /// A control character other than a tab, or a backslash, anywhere in the fragment (no escapes, no
+    /// continuation lines, no carriage returns).
+    ForbiddenCharacter,
+    /// A `%` specifier anywhere outside a comment.
+    Specifier,
+    /// A quote where none is allowed, or an unterminated or embedded quote.
+    Quote,
+    /// A line type other than the subset's (`d`; or `g`, `u`, `m`).
+    LineType,
+    /// The wrong number of fields for the line type.
+    FieldCount,
+    /// A path that does not start with `/`.
+    PathNotAbsolute,
+    /// A path with an empty, `.` or `..` component, or a trailing `/`.
+    PathNotNormalised,
+    /// A path byte outside ASCII letters, digits, `-`, `_`, `.` and `/`.
+    PathCharacter,
+    /// A path that is neither one of [`ALLOWED_ROOTS`] nor under one.
+    PathOutsideRoots,
+    /// A path, group, user or membership listed twice.
+    Duplicate,
+    /// A mode that is not exactly four octal digits.
+    ModeSyntax,
+    /// A mode with the setuid, setgid or sticky bit.
+    ModeSpecialBits,
+    /// A `tmpfiles.d` owner or group outside {`root`, `nvstx-agent`}.
+    UnknownPrincipal,
+    /// A `tmpfiles.d` age other than `-`.
+    Age,
+    /// A root-owned listed path under a listed path that root does not own.
+    RootUnderNonRootParent,
+    /// A `sysusers.d` name outside the four the core may declare, or in the wrong position.
+    UnknownAccount,
+    /// A `sysusers.d` id field other than `-`.
+    IdPinned,
+    /// The `u` line's home is not [`AGENT_HOME`].
+    Home,
+    /// The `u` line's shell is not `-`.
+    Shell,
+    /// The `sysusers.d` fragment has no `u` line.
+    UserMissing,
+}
+
+impl FragmentRule {
+    /// The rule's stable name, for the refusal log line.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::TooLarge => "too_large",
+            Self::NotUtf8 => "not_utf8",
+            Self::ForbiddenCharacter => "forbidden_character",
+            Self::Specifier => "specifier",
+            Self::Quote => "quote",
+            Self::LineType => "line_type",
+            Self::FieldCount => "field_count",
+            Self::PathNotAbsolute => "path_not_absolute",
+            Self::PathNotNormalised => "path_not_normalised",
+            Self::PathCharacter => "path_character",
+            Self::PathOutsideRoots => "path_outside_roots",
+            Self::Duplicate => "duplicate",
+            Self::ModeSyntax => "mode_syntax",
+            Self::ModeSpecialBits => "mode_special_bits",
+            Self::UnknownPrincipal => "unknown_principal",
+            Self::Age => "age",
+            Self::RootUnderNonRootParent => "root_under_non_root_parent",
+            Self::UnknownAccount => "unknown_account",
+            Self::IdPinned => "id_pinned",
+            Self::Home => "home",
+            Self::Shell => "shell",
+            Self::UserMissing => "user_missing",
+        }
+    }
+}
+
+impl fmt::Display for FragmentRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A fragment refused by its grammar: the 1-based line and the rule. Line 0 means the whole fragment (its size or
+/// encoding, or a missing `u` line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentError {
+    /// The 1-based line, or 0 for the whole fragment.
+    pub line: usize,
+    /// The rule the line broke.
+    pub rule: FragmentRule,
+}
+
+impl fmt::Display for FragmentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line == 0 {
+            write!(f, "fragment refused: {}", self.rule)
+        } else {
+            write!(f, "fragment refused at line {}: {}", self.line, self.rule)
+        }
+    }
+}
+
+impl std::error::Error for FragmentError {}
+
+const fn refuse(line: usize, rule: FragmentRule) -> FragmentError {
+    FragmentError { line, rule }
+}
+
+/// One whitespace-separated field; `quoted` when it was written as `"..."` (quotes removed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Field<'a> {
+    text: &'a str,
+    quoted: bool,
+}
+
+/// The non-comment lines of a fragment as (1-based line number, fields), after the whole-fragment checks.
+fn lines(bytes: &[u8]) -> Result<Vec<(usize, Vec<Field<'_>>)>, FragmentError> {
+    if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_FRAGMENT_BYTES) {
+        return Err(refuse(0, FragmentRule::TooLarge));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| refuse(0, FragmentRule::NotUtf8))?;
+    let mut out = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let number = index.saturating_add(1);
+        if line
+            .chars()
+            .any(|c| (c.is_control() && c != '\t') || c == '\\')
+        {
+            return Err(refuse(number, FragmentRule::ForbiddenCharacter));
+        }
+        let body = line.trim_start_matches([' ', '\t']);
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        if body.contains('%') {
+            return Err(refuse(number, FragmentRule::Specifier));
+        }
+        out.push((number, fields(body).map_err(|rule| refuse(number, rule))?));
+    }
+    Ok(out)
+}
+
+/// Splits a line into fields on spaces and tabs. A field that starts with `"` runs to the next `"`, which must end
+/// the field; a quote anywhere else is refused.
+fn fields(line: &str) -> Result<Vec<Field<'_>>, FragmentRule> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        if let Some(inner) = rest.strip_prefix('"') {
+            let (text, after) = inner.split_once('"').ok_or(FragmentRule::Quote)?;
+            if !(after.is_empty() || after.starts_with([' ', '\t'])) {
+                return Err(FragmentRule::Quote);
+            }
+            out.push(Field { text, quoted: true });
+            rest = after;
+        } else {
+            let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+            let (text, after) = rest.split_at_checked(end).ok_or(FragmentRule::FieldCount)?;
+            if text.contains('"') {
+                return Err(FragmentRule::Quote);
+            }
+            out.push(Field {
+                text,
+                quoted: false,
+            });
+            rest = after;
+        }
+    }
+}
+
+/// The text of an unquoted field; a quoted one is refused.
+fn plain<'a>(field: &Field<'a>) -> Result<&'a str, FragmentRule> {
+    if field.quoted {
+        Err(FragmentRule::Quote)
+    } else {
+        Ok(field.text)
+    }
+}
+
+/// Exactly `N` fields; the caller checks each one's quoting.
+fn exact<'a, const N: usize>(fields: &[Field<'a>]) -> Result<[Field<'a>; N], FragmentRule> {
+    <[Field<'a>; N]>::try_from(fields).map_err(|_| FragmentRule::FieldCount)
+}
+
+fn check_path(path: &str) -> Result<(), FragmentRule> {
+    let rel = path
+        .strip_prefix('/')
+        .ok_or(FragmentRule::PathNotAbsolute)?;
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(FragmentRule::PathCharacter);
+    }
+    if rel
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(FragmentRule::PathNotNormalised);
+    }
+    let allowed = ALLOWED_ROOTS.iter().any(|root| {
+        path == *root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|tail| tail.starts_with('/'))
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(FragmentRule::PathOutsideRoots)
+    }
+}
+
+fn parse_mode(text: &str) -> Result<u16, FragmentRule> {
+    if text.len() != 4 || !text.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        return Err(FragmentRule::ModeSyntax);
+    }
+    let mode = u16::from_str_radix(text, 8).map_err(|_| FragmentRule::ModeSyntax)?;
+    // the prepare rules refuse a setuid, setgid or sticky directory mode
+    if mode & 0o7000 != 0 {
+        return Err(FragmentRule::ModeSpecialBits);
+    }
+    Ok(mode)
+}
+
+fn tmpfiles_line(fields: &[Field<'_>]) -> Result<DirSpec, FragmentRule> {
+    if fields.first().map(|f| (f.text, f.quoted)) != Some(("d", false)) {
+        return Err(FragmentRule::LineType);
+    }
+    let [_, path, mode, user, group, age] = exact::<6>(fields)?;
+    let path = plain(&path)?;
+    check_path(path)?;
+    let mode = parse_mode(plain(&mode)?)?;
+    let user = Principal::from_name(plain(&user)?).ok_or(FragmentRule::UnknownPrincipal)?;
+    let group = Principal::from_name(plain(&group)?).ok_or(FragmentRule::UnknownPrincipal)?;
+    if plain(&age)? != "-" {
+        return Err(FragmentRule::Age);
+    }
+    Ok(DirSpec {
+        path: path.to_owned(),
+        mode,
+        user,
+        group,
+    })
+}
+
+/// Whether `ancestor` is a proper ancestor of `path` (both normalised and absolute).
+fn is_under(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor)
+        .is_some_and(|tail| tail.starts_with('/'))
+}
+
+/// Parses the core `tmpfiles.d` fragment's strict `d`-only subset (SEAM-19 §3.6 "`prepare` rules").
+///
+/// # Errors
+/// [`FragmentError`] naming the first line that breaks a rule, or line 0 for the size or encoding.
+pub fn parse_tmpfiles(bytes: &[u8]) -> Result<Vec<DirSpec>, FragmentError> {
+    let mut specs: Vec<(usize, DirSpec)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (number, fields) in lines(bytes)? {
+        let spec = tmpfiles_line(&fields).map_err(|rule| refuse(number, rule))?;
+        if !seen.insert(spec.path.clone()) {
+            return Err(refuse(number, FragmentRule::Duplicate));
+        }
+        specs.push((number, spec));
+    }
+    // INV-DEP-66 prepare: a root-owned listed path never sits under a listed path another uid owns and can rename.
+    for (number, spec) in &specs {
+        if spec.user == Principal::Root
+            && specs.iter().any(|(_, other)| {
+                other.user != Principal::Root && is_under(&spec.path, &other.path)
+            })
+        {
+            return Err(refuse(*number, FragmentRule::RootUnderNonRootParent));
+        }
+    }
+    Ok(specs.into_iter().map(|(_, spec)| spec).collect())
+}
+
+fn id_is_dash(field: &Field<'_>) -> Result<(), FragmentRule> {
+    if plain(field)? == "-" {
+        Ok(())
+    } else {
+        Err(FragmentRule::IdPinned)
+    }
+}
+
+/// Parses the core `sysusers.d` fragment's strict subset (SEAM-19 §3.4, §3.6 "`prepare` rules").
+///
+/// # Errors
+/// [`FragmentError`] naming the first line that breaks a rule; line 0 for the size, the encoding or a missing `u`
+/// line.
+pub fn parse_sysusers(bytes: &[u8]) -> Result<SysusersSpec, FragmentError> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut user: Option<SysUser> = None;
+    let mut memberships: Vec<Membership> = Vec::new();
+    for (number, fields) in lines(bytes)? {
+        let at = |rule| refuse(number, rule);
+        let kind = fields.first().map(|f| (f.text, f.quoted));
+        match kind {
+            Some(("g", false)) => {
+                let [_, name, id] = exact::<3>(&fields).map_err(at)?;
+                let name = plain(&name).map_err(at)?;
+                if !(AGENT_GROUPS.contains(&name) || name == AGENT_ACCOUNT) {
+                    return Err(at(FragmentRule::UnknownAccount));
+                }
+                id_is_dash(&id).map_err(at)?;
+                if groups.iter().any(|g| g == name) {
+                    return Err(at(FragmentRule::Duplicate));
+                }
+                groups.push(name.to_owned());
+            }
+            Some(("u", false)) => {
+                let [_, name, id, gecos, home, shell] = exact::<6>(&fields).map_err(at)?;
+                let name = plain(&name).map_err(at)?;
+                if name != AGENT_ACCOUNT {
+                    return Err(at(FragmentRule::UnknownAccount));
+                }
+                id_is_dash(&id).map_err(at)?;
+                let gecos = match gecos {
+                    Field {
+                        text: "-",
+                        quoted: false,
+                    } => None,
+                    Field { text, quoted: true } => Some(text.to_owned()),
+                    Field { quoted: false, .. } => return Err(at(FragmentRule::Quote)),
+                };
+                if plain(&home).map_err(at)? != AGENT_HOME {
+                    return Err(at(FragmentRule::Home));
+                }
+                if plain(&shell).map_err(at)? != "-" {
+                    return Err(at(FragmentRule::Shell));
+                }
+                if user.is_some() {
+                    return Err(at(FragmentRule::Duplicate));
+                }
+                user = Some(SysUser {
+                    name: name.to_owned(),
+                    gecos,
+                    home: AGENT_HOME.to_owned(),
+                });
+            }
+            Some(("m", false)) => {
+                let [_, member, group] = exact::<3>(&fields).map_err(at)?;
+                let member = plain(&member).map_err(at)?;
+                let group = plain(&group).map_err(at)?;
+                if member != AGENT_ACCOUNT || !AGENT_GROUPS.contains(&group) {
+                    return Err(at(FragmentRule::UnknownAccount));
+                }
+                let m = Membership {
+                    user: member.to_owned(),
+                    group: group.to_owned(),
+                };
+                if memberships.contains(&m) {
+                    return Err(at(FragmentRule::Duplicate));
+                }
+                memberships.push(m);
+            }
+            _ => return Err(at(FragmentRule::LineType)),
+        }
+    }
+    let user = user.ok_or(FragmentError {
+        line: 0,
+        rule: FragmentRule::UserMissing,
+    })?;
+    Ok(SysusersSpec {
+        groups,
+        user,
+        memberships,
+    })
+}

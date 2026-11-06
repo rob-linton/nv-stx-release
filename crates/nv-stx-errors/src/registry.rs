@@ -473,7 +473,8 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/dep/codes.v1.json"),
                 "DEP_",
                 0x13,
-                25,
+                // 1-25, then DEP_HELPER_REFUSED (26) since SEAM-20 0.25
+                26,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/ext/codes.v1.json"),
