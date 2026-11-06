@@ -147,6 +147,19 @@ pub(crate) fn affected_packages(
     }
 }
 
+/// The agent's binary-level card bed tests (`bed-probe-root`, never with `generic`). `--all-features` is the generic
+/// build since nv-stx3's #868 (generic preset), so the feature-package step no longer runs them; this step does
+/// (XO, 6 November 2026).
+pub(crate) const AGENT_CARD_BED_TEST_ARGS: &[&str] = &[
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "nv-stx-agent",
+    "--features",
+    "bed-probe-root",
+];
+
 /// The default-feature test step's arguments for a scope: the whole workspace for `None`, else one `-p` per package.
 pub(crate) fn scoped_test_args(scope: &Option<std::collections::BTreeSet<String>>) -> Vec<String> {
     match scope {
@@ -172,6 +185,7 @@ pub const STEPS: &[&str] = &[
     "clippy (feature packages, all features)",
     "test",
     "test (feature packages, all features)",
+    "test (agent card bed, bed-probe-root)",
     "zero-provider build",
     "check-layers",
     "check-seams",
@@ -202,6 +216,7 @@ pub const PILOT_STEPS: &[&str] = &[
     "clippy (feature packages, all features)",
     "test",
     "test (feature packages, all features)",
+    "test (agent card bed, bed-probe-root)",
     "zero-provider build",
     "cargo deny fetch (advisory database)",
     "check-deps",
@@ -579,6 +594,26 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(ok)
     })?;
+    // the agent's card bed tests, which `--all-features` (the generic build) no longer reaches; skipped when a scoped
+    // run changed nothing the agent depends on
+    r.step("test (agent card bed, bed-probe-root)", || {
+        if scope.as_ref().is_some_and(|s| !s.contains("nv-stx-agent")) {
+            println!(
+                "ci-scope: nv-stx-agent is not affected; its card bed tests have nothing to run"
+            );
+            return Ok(true);
+        }
+        let base: Vec<String> = AGENT_CARD_BED_TEST_ARGS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let mut ok = true;
+        for args in test_cmds(&base) {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            ok &= run_status(&mut cargo(root, &args, j))?;
+        }
+        Ok(ok)
+    })?;
     // CT-WS-60 R4 (SEAM-01 0.44; the verifier since 0.50): every data service and the verifier build with no
     // provider, one invocation each so no other package's features unify in; the core-only artifacts link none at all
     // (INV-WS-09)
@@ -854,6 +889,7 @@ mod tests {
         "clippy (feature packages, all features)",
         "test",
         "test (feature packages, all features)",
+        "test (agent card bed, bed-probe-root)",
         "zero-provider build",
         "plugins (build)",
         "fuzz (build)",
@@ -861,6 +897,24 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    /// The card bed step tests the agent with `bed-probe-root` alone: never `--all-features` (the generic build) and
+    /// never `generic`, and the train runs it (a pilot step).
+    #[test]
+    fn the_agent_card_bed_step_runs_bed_probe_root_without_generic() {
+        let a = AGENT_CARD_BED_TEST_ARGS;
+        assert!(a.windows(2).any(|w| w == ["-p", "nv-stx-agent"]), "{a:?}");
+        assert!(
+            a.windows(2).any(|w| w == ["--features", "bed-probe-root"]),
+            "{a:?}"
+        );
+        assert!(
+            !a.iter()
+                .any(|x| x.contains("generic") || *x == "--all-features"),
+            "{a:?}"
+        );
+        assert!(PILOT_STEPS.contains(&"test (agent card bed, bed-probe-root)"));
     }
 
     /// §7d item 1: under `--nextest` a test step keeps cargo test's packages, features and flags; only the runner
@@ -944,7 +998,7 @@ mod tests {
     }
 
     /// CT-WS-67 PRESERVE: no selection is every step (what `--all` runs), and `STEPS` is the 23 steps in the order a
-    /// real train run printed them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`. The
+    /// real train run printed them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`, and the agent card bed tests, just after the feature-package tests. The
     /// fixture is a recorded run and stays as recorded.
     #[test]
     fn ct_ws_67_no_selection_runs_every_step_in_order() {
@@ -956,8 +1010,14 @@ mod tests {
             .position(|n| *n == "check-deps")
             .expect("check-deps in the recorded run");
         want.insert(at, "cargo deny fetch (advisory database)");
+        // and the agent's card bed tests (XO, 6 November 2026), just after the feature-package tests
+        let at = want
+            .iter()
+            .position(|n| *n == "test (feature packages, all features)")
+            .expect("the feature-package tests in the recorded run");
+        want.insert(at + 1, "test (agent card bed, bed-probe-root)");
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 24);
+        assert_eq!(STEPS.len(), 25);
         let r = Runner {
             select: &None,
             results: Vec::new(),
