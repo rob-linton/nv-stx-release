@@ -13,7 +13,7 @@
 //! 5. The destination is written under an `ObjectStage` token and a fresh lb-minted generation, then committed with
 //!    the permit over the bytes read (their MD5 and SHA-256).
 //!
-//! Pilot limits: the bytes are gathered whole, so a source over [`GET_LIMIT`] is refused (`501`); CopyObject's own
+//! Pilot limits: the bytes are gathered whole, so a source over [`COPY_LIMIT`] is refused (`501`); CopyObject's own
 //! limit (5 GiB, OD-S3-20) is above it.
 
 use md5::{Digest as _, Md5};
@@ -50,12 +50,14 @@ use zeroize::Zeroizing;
 
 use super::authn::GrantFacts;
 use super::authz::{self, Decided};
-use super::exec::{DispatchParts, ExecClient, INLINE_WINDOW};
+use super::exec::{DispatchParts, ExecClient, GetOut, INLINE_WINDOW};
 use super::relay::{
-    GET_LIMIT, Relay, VALIDATED_FRAMING_LENGTH, domain, envelope_scope, evidence, exec_err,
-    issue_object, pins,
+    Relay, VALIDATED_FRAMING_LENGTH, domain, envelope_scope, evidence, exec_err, issue_object, pins,
 };
 use super::{Pipeline, Stage};
+
+/// The largest source a pilot copy gathers whole (the GET's former whole-object bound; a GET now streams).
+pub(crate) const COPY_LIMIT: u64 = 256 * 1024 * 1024;
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 
@@ -298,11 +300,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             authority: &src.authority,
             header: c.header,
             key: None,
+            // the relay writes no response head for a copy
+            close: false,
         };
         // SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"): a released object version,
         // else NoSuchKey or 403, before a read capability exists
         let plan = self.resolve_current(&r, &eh, scope, &c.source.key).await?;
-        if plan.logical_length > GET_LIMIT {
+        if plan.logical_length > COPY_LIMIT {
             return Err(S3Error::code(err::ERR_UNSUPPORTED));
         }
         Ok(plan)
@@ -379,8 +383,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             length: total,
             etag: Vec::new(),
         };
-        let bytes = exec
-            .get(&eh, parts, target, head, 0, total)
+        // the source's bytes are buffered (no response head): they become the destination's body, never the client's
+        let mut bytes = Vec::new();
+        let mut out = GetOut::new(&mut bytes, Vec::new());
+        exec.get(&eh, parts, target, head, 0, total, &mut out)
             .await
             .map_err(exec_err)?;
         if u64::try_from(bytes.len()).ok() != Some(total) {

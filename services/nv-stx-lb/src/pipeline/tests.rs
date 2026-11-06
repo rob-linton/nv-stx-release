@@ -604,19 +604,12 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 
 #[test]
 fn ct_s3_50_an_unserved_operation_is_501_before_any_lookup() {
-    // CopyObject (a PUT with `x-amz-copy-source`) is not PutObject and is not served
-    let copy = signed_at(
-        "PUT",
-        NAME,
-        "/own/k",
-        &[("content-length", "0"), ("x-amz-copy-source", "/own/src")],
-        OWNER_KEY,
-        SECRET,
-        0,
-    );
-    let (a, d) = one("p-del", world(), copy);
-    assert_refused(&a, 501, "NotImplemented", "CopyObject");
-    assert_eq!(a.stage, Stage::OpGate);
+    // GetObjectTagging (a GET with `tagging`) is not GetObject and is not served (with CopyObject served, every
+    // operation CP-021 classifies is in SERVED, so the unserved one is refused at parse, still before any lookup)
+    let tagging = signed_query_at("GET", NAME, "/own/k", "tagging", &[], OWNER_KEY, SECRET, 0);
+    let (a, d) = one("p-del", world(), tagging);
+    assert_refused(&a, 501, "NotImplemented", "GetObjectTagging");
+    assert_eq!(a.stage, Stage::Parse);
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
     let (a, _) = one("p-del-ok", world(), get_own());
     assert_authorized(&a, "GetObject");
