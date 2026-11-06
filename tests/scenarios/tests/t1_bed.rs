@@ -1881,7 +1881,7 @@ fn the_bed_certificate_names_the_s3_endpoint_and_clients_send_it() {
     let d = scratch("s3name");
     let r = py(&format!(
         r##"
-import os, socket, ssl, subprocess, threading
+import os, re, socket, ssl, subprocess, threading
 import t1_bed, t1_bed_run
 D = {d:?}
 WARPOUT = False  # True only in the 'figures' case: the stub prints warp's report
@@ -2040,8 +2040,14 @@ HOLD_RC = 0
 # the session id reaches minio-baseline.sh --session unchanged: its rule, and the precheck row (T1-37 r2's `_`)
 out['sid'] = {{n: t1_bed.session_id_ok(n) for n in (
     't1', 't1-37-x86-64-20261106-r3', 't1-37-x86_64-20261106-r2', 'T1', '-t1', 'a' * 64, 'a' * 65, '')}}
-out['sid_row'] = [x[1] for x in t1_bed.precheck('rehearsal', cfg('sidrow', session='t1-37-x86_64-20261106-r2'))
-                  if x[0] == 'session-id']
+out['sid_row'] = [x[1] for c2 in (cfg('sidrow', session='t1-37-x86_64-20261106-r2'),
+                                  cfg('sidok', session='t1-37-x86-64-20261106-r3'))
+                  for x in t1_bed.precheck('rehearsal', c2) if x[0] == 'session-id']
+# stage A's t0.sh session name against t0.sh's own rule, read from the script (its L37 regex and L44 arch spelling)
+t0 = open(os.path.join(os.path.dirname(os.path.abspath(t1_bed.__file__)), '..', '..', 't0', 't0.sh')).read()
+rule = re.search(r'\[\[ "\$SESSION" =~ (\S+) \]\]', t0).group(1)
+out['t0s'] = {{a: [t1_bed_run.t0_session(a), bool(re.fullmatch(rule, t1_bed_run.t0_session(a)))]
+              for a in ('x86_64', 'aarch64')}}
 # A2.2 DENY (T1-37 r1, 6 November 2026): a name that is not a full /nottracked/<path>/<name> parameter stops preflight
 # at rc 3 before the SSM tool is called (the accepting stub would otherwise record a push)
 if os.path.exists(pj):
@@ -2286,7 +2292,15 @@ print(json.dumps(out))
     ] {
         assert_eq!(r["sid"][&sid], want, "{sid:?}: {r}");
     }
-    assert_eq!(r["sid_row"], json!([false]), "{r}");
+    assert_eq!(r["sid_row"], json!([false, true]), "{r}");
+    // stage A's t0.sh session passes t0.sh's own rule, with the storage host's arch spelling (x86_64 / arm64)
+    for (arch, tail) in [("x86_64", "-storage-x86_64"), ("aarch64", "-storage-arm64")] {
+        let t = &r["t0s"][arch];
+        assert!(
+            t[1] == true && t[0].as_str().unwrap().ends_with(tail),
+            "{arch}: {r}"
+        );
+    }
     assert_eq!(
         r["ssm_param"],
         json!({
