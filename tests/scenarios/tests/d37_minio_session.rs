@@ -21,6 +21,10 @@
 //!   open management address, a missing guard source, survivors, a start refusal, a card that does not cool,
 //!   `critical_warning`. An oracle mismatch keeps the windows out of the statistics. A teardown that cannot finish
 //!   blocks the next `run` until `teardown` completes.
+//! - **The nv-stx arm (`arm: nvstx`):** PRESERVE a full session with the decided label and comparison note, the bed
+//!   secrets read by name, the flat kit, the fsp01 hosts line added and removed, warp by the S3 name, both arm
+//!   directories removed; DENY a wildcard lb, a storage TCP row and a PD row off loopback at `listener.*`, and a TiKV
+//!   binary that is not the pin at the gate.
 //! - **Oracles from the product types:** every definition the driver wrote deserialises into
 //!   `nv_stx_testkit::guard::RunDefinition` and passes `validate_definition` with the operator's margin 2 and the
 //!   D40 rules; every stub guard result deserialises into `GuardResult`, so the driver judges the real result shape;
@@ -2322,4 +2326,209 @@ fn deny_a_management_address_open_on_the_card() {
     assert_ne!(o.status.code(), Some(0), "{}", text(&o));
     assert_eq!(b.stop().as_deref(), Some("listener.open:10.99.100.2"));
     assert_eq!(b.stop_detail(), "open");
+}
+
+/// The nv-stx arm (`arm: nvstx`; XO decisions (a)-(d), 6 November 2026).
+const LABEL_NVSTX: &str =
+    "nv-stx arm; 8 cores; PD+TiKV co-located; EX-D0-16 pair with g1-20261106-r1";
+const NVSTX_NAME: &str = "g1-test.nvstx.internal";
+const NVSTX_MARKER: &str = "# nv-stx d37 g1-test";
+
+/// After any nv-stx session: both arm directories (R03, R05) are gone, the fsp01 hosts line is gone, and no bed secret
+/// value reached an argv, the transcript, the ledger, a raw file or the summary.
+fn nvstx_clean(b: &Bed, name: &str) {
+    for d in ["mnt/nvstx-meta", "mnt/nvstx-pool"] {
+        assert!(!b.p(d).exists(), "{name}: {d} is removed");
+    }
+    let hosts = std::fs::read_to_string(b.p("stub/fsp01/root/etc/hosts")).unwrap();
+    assert!(!hosts.contains(NVSTX_MARKER), "{name}: {hosts}");
+    let mut files = vec![b.p("stub/shared/argv.jsonl")];
+    files_under(&b.p("outbox"), &mut files);
+    let (seal, root) = ("a1".repeat(32), "b2".repeat(32));
+    for secret in [
+        "StubS3TestSecretValue0000000000000000000",
+        seal.as_str(),
+        root.as_str(),
+    ] {
+        for f in &files {
+            let t = std::fs::read_to_string(f).unwrap_or_default();
+            assert!(
+                !t.contains(secret),
+                "{name}: a bed secret in {}",
+                f.display()
+            );
+        }
+    }
+}
+
+/// PRESERVE: a full nv-stx session gates (warp, PD and TiKV pins, the lb and storage build records, the bed tools),
+/// reads the bed secrets by name, stages the flat kit and both arm directories, adds the fsp01 hosts line, runs every
+/// guarded run (listener, the two objcheck runs across a full arm restart, the tier), keeps both windows on the netdev
+/// oracle with warp reaching the lb by its S3 name, and tears down completely: the arm stopped outside card-guard's
+/// group, both directories and the hosts line removed. The record carries the decided label and the comparison note.
+#[test]
+fn preserve_an_nvstx_session_counts_and_tears_down() {
+    let b = Bed::new("nvfull", json!({"arm": "nvstx"}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    assert_eq!(l["label"], LABEL_NVSTX);
+    assert!(
+        l["comparison_note"]
+            .as_str()
+            .unwrap()
+            .contains("MinIO (g1-20261106-r1) had the card's 8 cores to itself"),
+        "{l}"
+    );
+    for id in [
+        "gate", "access", "pre", "stage", "listener", "objcheck", "check", "post",
+    ] {
+        assert_eq!(steps(&l, id).len(), 1, "step {id}: {l}");
+    }
+    assert!(steps(&l, "stop").is_empty(), "{l}");
+    assert_eq!(steps(&l, "stage.hosts")[0]["decision"], "added", "{l}");
+    assert_eq!(steps(&l, "teardown.hosts")[0]["decision"], "removed", "{l}");
+    assert_eq!(steps(&l, "teardown.nvstx")[0]["decision"], "stopped", "{l}");
+    assert_eq!(steps(&l, "listener.anon")[0]["decision"], "403", "{l}");
+    let ls = &steps(&l, "listener")[0];
+    assert_eq!(ls["meta"], json!(["pd", "tikv"]), "{ls}");
+    assert_eq!(ls["bind"], "10.99.98.2:9000", "{ls}");
+    // the lb's one row and PD's (three) and TiKV's (two) loopback rows: six new rows, no other
+    assert_eq!(ls["delta"].as_array().unwrap().len(), 6, "{ls}");
+    let w = steps(&l, "window");
+    assert_eq!(w.len(), 2);
+    for x in &w {
+        assert_eq!(x["verdict"], "ok", "the netdev oracle agrees: {x}");
+    }
+    // every guarded run counted; the tier run is the nv-stx one
+    for g in steps(&l, "guard") {
+        assert_eq!(
+            g["end"],
+            json!({"kind": "Completed", "exit_code": 0}),
+            "{g}"
+        );
+    }
+    assert!(b.p("stub/shared/results/t1-nvstx-1.json").exists());
+    // the stage list holds the flat kit beside the binaries and the bed tools
+    let stage = steps(&l, "stage")[0]["card"].as_array().unwrap().clone();
+    for f in [
+        "nvstx-guarded.sh",
+        "bed-meta.py",
+        "local_meta.py",
+        "nvstx-launcher.sh",
+        "effective_config_ref.py",
+        "bin/nv-stx-lb",
+        "bin/nv-stx-storage",
+        "tikv-pd/pd-server",
+        "tikv-pd/tikv-server",
+        "tools/bed-pool-init",
+        "objcheck.py",
+        "s3obj.py",
+    ] {
+        assert!(stage.contains(&json!(f)), "{f}: {stage:?}");
+    }
+    // warp reached the lb by its S3 name with the client credential the driver made after the seed, and the arm's
+    // T1 flags; mc never ran
+    let glue: Vec<Value> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == "warp_glue")
+        .collect();
+    assert_eq!(glue.len(), 2, "{glue:?}");
+    let host = format!("{NVSTX_NAME}:9000");
+    for g in &glue {
+        let a: Vec<&str> = g["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            a.windows(2).any(|p| p == ["--host", host.as_str()]),
+            "{a:?}"
+        );
+        assert!(
+            a.windows(2).any(|p| p == ["--creds", "creds.nvstx"]),
+            "{a:?}"
+        );
+        assert!(a.windows(2).any(|p| p == ["--lookup", "path"]), "{a:?}");
+        assert!(a.contains(&"--disable-multipart"), "{a:?}");
+    }
+    assert!(!b.logged("mc"), "no mc on the nv-stx arm");
+    // the hosts line was added once and removed once, both through sudo on fsp01
+    for c in ["sudo-hosts-add", "sudo-hosts-del"] {
+        let n = std::fs::read_to_string(b.p(&format!("stub/shared/{c}"))).unwrap_or_default();
+        assert_eq!(n.trim(), "1", "{c}");
+    }
+    // the bed secrets were read by name (`get … --out`), no SSM parameter was created or deleted
+    let ssm: Vec<String> = b
+        .calls()
+        .iter()
+        .filter(|c| c["tool"] == "ssm")
+        .map(|c| c["argv"][0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ssm, vec!["get", "get", "get"], "{ssm:?}");
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert_eq!(s["label"], LABEL_NVSTX);
+    assert_eq!(s["arm"], "nvstx");
+    assert!(s["comparison_note"].as_str().unwrap().contains("to itself"));
+    nvstx_clean(&b, "nvfull");
+    product_shapes(&b, true);
+}
+
+/// DENY: the nv-stx arm's listener rows. A wildcard lb bind, a TCP row of storage (unix sockets only), and a PD row
+/// on the SF address stop at `listener.*`; the teardown still completes and removes both directories and the hosts
+/// line.
+#[test]
+fn deny_nvstx_listener_rows_outside_the_arm() {
+    let cases: Vec<(&str, Value, &str, &str)> = vec![
+        (
+            "nvwild",
+            json!({"nvstx_wildcard": true}),
+            "listener.wildcard",
+            "0.0.0.0:9000",
+        ),
+        (
+            "nvsttcp",
+            json!({"nvstx_extra": {"bind": "127.0.0.1:9100", "role": "storage"}}),
+            "listener.extra",
+            "127.0.0.1:9100",
+        ),
+        (
+            "nvpdsf",
+            json!({"nvstx_extra": {"bind": "10.99.98.2:2379", "role": "pd"}}),
+            "listener.extra",
+            "10.99.98.2:2379",
+        ),
+    ];
+    std::thread::scope(|s| {
+        for (name, modes, want, named) in cases {
+            s.spawn(move || {
+                let b = stops_at(name, json!({"arm": "nvstx", "modes": modes}), want);
+                assert!(
+                    b.stop_detail().contains(named),
+                    "{name}: {}",
+                    b.stop_detail()
+                );
+                nvstx_clean(&b, name);
+            });
+        }
+    });
+}
+
+/// DENY: a TiKV binary that is not local_meta's arm64 pin stops at the gate, before any host command.
+#[test]
+fn deny_an_nvstx_meta_binary_that_is_not_the_pin() {
+    let b = Bed::new("nvpin", json!({"arm": "nvstx", "nvstx_pin_bad": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert_eq!(b.stop().as_deref(), Some("gate.pin"));
+    assert!(
+        b.stop_detail().contains("tikv_arm64"),
+        "{}",
+        b.stop_detail()
+    );
+    assert_eq!(b.host_calls(), 0, "{:?}", b.calls());
+    assert_eq!(b.ledger()["teardown"], "complete");
 }
