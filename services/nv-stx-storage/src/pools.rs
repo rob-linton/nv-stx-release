@@ -688,6 +688,11 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
             match spool::start_stage_export(mount, sources, spool::EXPORT_INTERVAL) {
                 Ok(ex) => {
                     tracing::info!(file = ?spool::spool_dir(mount).join(spool::STAGE_FILE), "storage: stage meters to the spool");
+                    // PR-3: the log lines follow the stage lines into the spool (stderr until now)
+                    match spool::attach_log(mount) {
+                        Ok(()) => tracing::info!(file = ?spool::spool_dir(mount).join(spool::LOG_FILE), "storage: log lines to the spool"),
+                        Err(e) => tracing::warn!(error = %e, "storage: the log spool cannot be opened; log lines stay on stderr"),
+                    }
                     Some(ex)
                 }
                 Err(e) => {

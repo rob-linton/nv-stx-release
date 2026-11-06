@@ -13,10 +13,8 @@
 //!   opened is a warning and the lb serves without it; a write error is logged and ends the writer only.
 //! - The lines carry stage names and counters at system scope only (SEAM-18 INV-TEL-09).
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -25,6 +23,7 @@ use std::time::{Duration, Instant};
 use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_telemetry::stage::{RunLabel, Stage, StageLine, StageMeter};
 
+use crate::bed_log::SpoolFile;
 use crate::config::{LbConfigError, field};
 
 /// The config key.
@@ -64,61 +63,6 @@ pub(crate) fn admit(path: &Path, trust_domain: &str) -> Result<PathBuf, LbConfig
     Ok(path.to_path_buf())
 }
 
-/// The stage lines' file: appended, rotated once at its cap.
-struct SpoolFile {
-    path: PathBuf,
-    file: File,
-    len: u64,
-    cap: u64,
-}
-
-impl SpoolFile {
-    fn open_file(path: &Path) -> io::Result<File> {
-        OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-            .open(path)
-    }
-
-    fn open(dir: &Path, cap: u64) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        if !fs::symlink_metadata(dir)?.is_dir() {
-            return Err(io::Error::other(
-                "the spool directory is a symlink or not a directory",
-            ));
-        }
-        let path = dir.join(STAGE_FILE);
-        let file = Self::open_file(&path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            path,
-            file,
-            len,
-            cap,
-        })
-    }
-
-    /// Appends `bytes`, first rotating the file to `.1` if they would take it past the cap.
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let n = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        if self.len > 0 && self.len.saturating_add(n) > self.cap {
-            let mut old = self.path.clone().into_os_string();
-            old.push(".1");
-            fs::rename(&self.path, old)?;
-            self.file = Self::open_file(&self.path)?;
-            self.len = 0;
-        }
-        self.file.write_all(bytes)?;
-        self.len = self.len.saturating_add(n);
-        Ok(())
-    }
-}
-
 /// The stop signal: `true` once a stop is requested.
 type Stop = Arc<(Mutex<bool>, Condvar)>;
 
@@ -144,7 +88,7 @@ impl StageSpool {
         interval: Duration,
         cap: u64,
     ) -> io::Result<Self> {
-        let mut file = SpoolFile::open(dir, cap)?;
+        let mut file = SpoolFile::open(dir, STAGE_FILE, cap)?;
         let run = RunLabel::new(RUN).map_err(|_| io::Error::other("invalid run label"))?;
         let stop: Stop = Arc::new((Mutex::new(false), Condvar::new()));
         let signal = Arc::clone(&stop);
@@ -213,6 +157,7 @@ impl Drop for StageSpool {
 mod tests {
     use super::*;
     use nv_stx_telemetry::stage::parse_line;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
     fn temp(tag: &str) -> PathBuf {

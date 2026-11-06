@@ -47,7 +47,10 @@ fn a_bed_build_writes_its_events_to_stderr_under_the_env_filter() {
     assert_eq!(o.status.code(), Some(64), "{o:?}");
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        err.contains(USAGE_EVENT) && err.contains("ERROR"),
+        err.contains(USAGE_EVENT)
+            && err.contains("\"sev\":\"ERROR\"")
+            // WP-D0-11 PR-3: the line is an nvstx.log.v1 record (SEAM-18 §3.4)
+            && err.starts_with("{\"schema\":\"nvstx.log.v1\""),
         "stderr: {err}"
     );
     assert!(o.stdout.is_empty(), "stdout: {o:?}");
