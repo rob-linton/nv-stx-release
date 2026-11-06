@@ -23,7 +23,8 @@ generic = []
 # no dependency. Its seals: the sealed constructor `PlatformProber::bed_probe_root` is compiled only under it (and
 # `cfg(test)`), `xtask dist` refuses it in every artifact graph (`[mint.dev-only]` key and `forbidden_feature`), and
 # `src/main.rs` refuses it in a release build (`compile_error!` without debug_assertions). Without it both flags are a
-# usage error (exit 64).
+# usage error (exit 64). WP-D0-05 PR-1 adds `--state-root <dir>` (the node identity's directory instead of
+# /var/lib/nv-stx/agent) under the same seals.
 bed-probe-root = []
 
 [dependencies]
@@ -44,7 +45,18 @@ nv-stx-topology = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-admission = { workspace = true }
 nv-stx-types = { workspace = true }
-nv-stx-errors = { workspace = true }
+# WP-D0-05 PR-1: `serde` for the SEAM-20 §3.21 problem document `agent.mgmt` renders
+nv-stx-errors = { workspace = true, features = ["serde"] }
+# WP-D0-05 PR-1, the `agent.mgmt` listener (SEAM-12 0x0001, `tls.mgmt`): tokio `net`, `io-util`, `time` and `sync` (the
+# TCP listener, the head read, the deadlines, the pre-auth semaphore; the runtime itself is nv-stx-runtime's), tokio-rustls
+# (TLS over nv-stx-net's `server_config(tls.mgmt, ..)`, aws-lc-rs provider; it adds no provider of its own), rustls (the
+# `ServerConfig` and `CertifiedKey` types), aws-lc-rs `SystemRandom` (the `rq_` request IDs) and serde_json (the
+# problem body). All [library] and already in the workspace graph through nv-stx-lb and nv-stx-identity; no openssl
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+aws-lc-rs = { workspace = true }
+serde_json = { workspace = true }
 # SEAM-01 0.48 (nv-stx ruling, 3 November 2026; INV-WS-61): the one NVJ1 codec (host journal) and the core updater's
 # step-journal reader (SEAM-19 §3.18.3, §3.20). It holds the file I/O, so the agent no longer names rustix
 nv-stx-journal = { workspace = true }
@@ -56,8 +68,6 @@ tracing = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
-# SEAM-19 0.36: the footprint report's schema-agreement test serialises the report and reads the schema file
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

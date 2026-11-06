@@ -16,7 +16,13 @@ nv-stx-mgmt-api = { workspace = true, features = ["client"] }
 nv-stx-identity = { workspace = true }
 nv-stx-config = { workspace = true }
 nv-stx-types = { workspace = true }
-nv-stx-errors = { workspace = true }
+# WP-D0-05 PR-1: `serde` to read the SEAM-20 §3.21 problem document of a refused request (its kind gives the exit code)
+nv-stx-errors = { workspace = true, features = ["serde"] }
+# WP-D0-05 PR-1, the remote client: rustls (a blocking `ClientConnection` over std TCP, configured only by SEAM-13's
+# `mgmt_client_config`, aws-lc-rs provider) and serde_json (the problem body). Both [library] and already in the graph
+# through nv-stx-identity and nv-stx-mgmt-api; no tokio, no openssl
+rustls = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

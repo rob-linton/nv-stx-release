@@ -173,6 +173,63 @@ pub struct MgmtPin {
     pub fingerprint: NodeFingerprint,
 }
 
+/// DER of the `commonName` attribute type (2.5.4.3) as it appears inside a `Name`.
+const OID_COMMON_NAME: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+
+/// The one `commonName` of a DER `Name` body (webpki's `TrustAnchor::subject`), a UTF8String or PrintableString in
+/// short-form length. `None` if there is none, more than one, or another encoding.
+fn subject_common_name(subject: &[u8]) -> Option<&str> {
+    let at = subject
+        .windows(OID_COMMON_NAME.len())
+        .position(|w| w == OID_COMMON_NAME)?;
+    let rest = subject.get(at.checked_add(OID_COMMON_NAME.len())?..)?;
+    let (&tag, rest) = rest.split_first()?;
+    if tag != 0x0C && tag != 0x13 {
+        return None;
+    }
+    let (&len, rest) = rest.split_first()?;
+    if len >= 0x80 {
+        return None;
+    }
+    let value = rest.get(..usize::from(len))?;
+    let after = rest.get(usize::from(len)..)?;
+    if after
+        .windows(OID_COMMON_NAME.len())
+        .any(|w| w == OID_COMMON_NAME)
+    {
+        return None;
+    }
+    core::str::from_utf8(value).ok()
+}
+
+impl MgmtPin {
+    /// The pin named by an operator's copy of a node's `MK` certificate (the file `nv-stxctl --ca-file` reads, which
+    /// the agent writes at start): the `NodeId` of its subject `CN=mk.<node_id>` (§3.12, `MK` column) and the
+    /// fingerprint over that `NodeId` and the certificate's public key. The file is the trust anchor the operator
+    /// chose; a live chain is then checked against this pin by [`MgmtPinVerifier`] exactly as against an entered one,
+    /// so a certificate naming another node or key yields a pin no other card's chain satisfies.
+    ///
+    /// # Errors
+    /// [`TlsConfigError::ChainShape`] for a certificate that does not parse, has no single `mk.<node_id>` common name,
+    /// or whose public key cannot be fingerprinted.
+    pub fn from_mk_certificate(mk: &CertificateDer<'_>) -> Result<Self, TlsConfigError> {
+        let anchor =
+            webpki::anchor_from_trusted_cert(mk).map_err(|_| TlsConfigError::ChainShape)?;
+        let node_id = subject_common_name(anchor.subject.as_ref())
+            .and_then(|cn| cn.strip_prefix("mk."))
+            .and_then(|text| NodeId::parse_text(text).ok())
+            .ok_or(TlsConfigError::ChainShape)?;
+        let spki =
+            spki_der(anchor.subject_public_key_info.as_ref()).ok_or(TlsConfigError::ChainShape)?;
+        let fingerprint = NodeFingerprint::compute(node_id.as_bytes(), &spki)
+            .map_err(|_| TlsConfigError::ChainShape)?;
+        Ok(Self {
+            node_id,
+            fingerprint,
+        })
+    }
+}
+
 /// The `mgmt-tls-v1` server-certificate verifier (SEAM-13 §3.13 item 2; INV-ID-54). First failure wins:
 /// (a) the chain is exactly `[leaf, MK certificate]`; (b) the fingerprint over the pinned `NodeId` and certificate 2's
 /// public key equals the pin; (c) webpki verifies the leaf under that key alone (ECDSA P-256 SHA-256, EKU serverAuth

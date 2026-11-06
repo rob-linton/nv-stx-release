@@ -1,0 +1,244 @@
+//! The remote client against a real `mgmt` chain (SEAM-13's issuance and key store) served by a rustls server thread
+//! built here, independent of this module's client code.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use nv_stx_identity::cert::{IssueTime, MgmtSan, issue_mgmt_chain};
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::node::{MK_KEY_NAME, activate};
+use nv_stx_identity::tls::mgmt::{mgmt_certified_key, mgmt_crypto_provider};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::{ServerConfig, ServerConnection};
+
+use super::*;
+
+#[derive(Debug)]
+struct Fixed(Arc<CertifiedKey>);
+impl ResolvesServerCert for Fixed {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+fn tmp(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "nvstxctl-remote-{}-{tag}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+/// PEM of one DER certificate (test-side encoder, checked by the parser the client uses).
+fn pem(der: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::new();
+    for c in der.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            s.push(if i <= c.len() {
+                A[((n >> (18 - 6 * i)) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    let body: Vec<&str> = s
+        .as_bytes()
+        .chunks(64)
+        .map(|l| std::str::from_utf8(l).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        body.join("\n")
+    )
+}
+
+/// A card: its server config and its MK certificate written to `<dir>/mgmt-ca.pem`.
+fn card(dir: &Path) -> (Arc<ServerConfig>, PathBuf) {
+    let store = Arc::new(FileKeyStore::create(dir.join("keys")).unwrap());
+    let id = activate(store.as_ref()).unwrap();
+    let node = nv_stx_types::id::NodeId::from_bytes(id.node_id).unwrap();
+    let now = rustls::pki_types::UnixTime::now().as_secs();
+    let sans = [MgmtSan::Ip("127.0.0.1".parse().unwrap())];
+    let chain = issue_mgmt_chain(
+        store.as_ref(),
+        MK_KEY_NAME,
+        "mtk-1",
+        &node,
+        &sans,
+        IssueTime(now),
+    )
+    .unwrap();
+    let ca = dir.join("mgmt-ca.pem");
+    std::fs::write(&ca, pem(chain.chain[1].as_ref())).unwrap();
+    let keys: Arc<dyn ServiceKeyStore + Send + Sync> = store;
+    let ck = mgmt_certified_key(chain.chain, keys, "mtk-1").unwrap();
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(mgmt_crypto_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Fixed(Arc::new(ck))));
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    (Arc::new(cfg), ca)
+}
+
+const PROBLEM: &str = "{\"type\":\"urn:nv-stx:problem:unauthenticated\",\"title\":\"Unauthenticated\",\"status\":401,\
+\"code\":\"unauthenticated\",\"detail_code\":\"AUZ_TOKEN_INVALID\",\"detail\":\"The token is not valid.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// Serves one connection: reads the head, answers the 401 problem, closes.
+fn serve_one(cfg: Arc<ServerConfig>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (tcp, _) = l.accept().unwrap();
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if tls.read(&mut b).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(b[0]);
+        }
+        let resp = format!(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/problem+json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{PROBLEM}",
+            PROBLEM.len()
+        );
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    port
+}
+
+fn remote(port: u16, ca: PathBuf) -> Remote {
+    Remote {
+        host: "127.0.0.1".into(),
+        port,
+        ca_file: ca,
+        path: "/v1/health",
+    }
+}
+
+/// ALLOW: the card's own CA file verifies the connection; the 401 problem is printed and exits 3 (`unauthenticated`).
+/// DENY: another card's CA file refuses the handshake (13), and nothing reaches stdout.
+#[test]
+fn pinned_by_the_ca_file_both_halves() {
+    let (da, db) = (tmp("a"), tmp("b"));
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
+    let (cfg_a, ca_a) = card(&da);
+    let (_cfg_b, ca_b) = card(&db);
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(
+        &remote(serve_one(Arc::clone(&cfg_a)), ca_a),
+        &mut out,
+        &mut err,
+    );
+    let (out_s, err_s) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+    assert_eq!(code, 3, "{err_s}");
+    assert!(out_s.contains("AUZ_TOKEN_INVALID"), "{out_s}");
+    assert!(err_s.contains("fingerprint nvfp1:"), "{err_s}");
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&remote(serve_one(cfg_a), ca_b), &mut out, &mut err);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(code, 13, "{err_s}");
+    assert!(out.is_empty());
+    assert!(err_s.contains("no verified connection"), "{err_s}");
+    let _ = std::fs::remove_dir_all(da);
+    let _ = std::fs::remove_dir_all(db);
+}
+
+#[test]
+fn argv_and_endpoints() {
+    let ok = parse_argv(&[
+        "--endpoint",
+        "https://127.0.0.1:7443",
+        "--ca-file",
+        "/c.pem",
+        "health",
+        "show",
+    ])
+    .unwrap();
+    assert_eq!(
+        (ok.host.as_str(), ok.port, ok.path),
+        ("127.0.0.1", 7443, "/v1/health")
+    );
+    assert_eq!(
+        parse_endpoint("https://[::1]:7443/"),
+        Some(("::1".into(), 7443))
+    );
+    assert_eq!(
+        parse_endpoint("https://node.example"),
+        Some(("node.example".into(), 443))
+    );
+    for bad in [
+        "http://h:1",
+        "https://",
+        "https://h:0",
+        "https://h:x",
+        "https://h/v1",
+        "https://u@h:1",
+    ] {
+        assert_eq!(parse_endpoint(bad), None, "{bad}");
+    }
+    for bad in [
+        &["health", "show"][..],
+        &["--endpoint", "https://h:1", "health", "show"],
+        &[
+            "--endpoint",
+            "https://h:1",
+            "--ca-file",
+            "/c",
+            "node",
+            "show",
+        ],
+        &[
+            "--endpoint",
+            "https://h:1",
+            "--endpoint",
+            "https://h:2",
+            "--ca-file",
+            "/c",
+            "health",
+            "show",
+        ],
+        &["--insecure", "health", "show"],
+    ] {
+        assert!(parse_argv(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// DENY: a CA file that is absent, holds two certificates or holds no MK certificate names no pin (exit 2).
+#[test]
+fn a_bad_ca_file_names_no_pin() {
+    let d = tmp("bad");
+    std::fs::create_dir_all(&d).unwrap();
+    let (_cfg, ca) = card(&d);
+    let one = std::fs::read_to_string(&ca).unwrap();
+    let two = d.join("two.pem");
+    std::fs::write(&two, format!("{one}{one}")).unwrap();
+    let junk = d.join("junk.pem");
+    std::fs::write(&junk, pem(&[0x30, 0x03, 0x02, 0x01, 0x00])).unwrap();
+    for f in [d.join("absent.pem"), two, junk] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(&remote(1, f.clone()), &mut out, &mut err),
+            EXIT_USAGE,
+            "{f:?}"
+        );
+    }
+    assert!(load_pin(&remote(1, ca)).is_ok());
+    let _ = std::fs::remove_dir_all(d);
+}

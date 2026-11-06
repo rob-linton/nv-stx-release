@@ -56,3 +56,46 @@ pub(crate) mod layout;
 #[cfg(test)]
 pub(crate) mod old_reader;
 pub(crate) mod store;
+
+use std::io;
+use std::path::Path;
+
+use nv_stx_journal::frame::{Decoded, JOURNAL_HEADER, decode};
+use nv_stx_journal::header::header_payload;
+
+/// The `NodeId` bytes the agent's journal under `state_root` was written for (`state_root/journal`, the
+/// [`store::Store::open_agent`] layout), read before the journal is opened, because opening it needs them: the node of
+/// the first `log-` segment whose leading frame is a `JournalHeader` that re-encodes byte for byte from that node and
+/// its seq (`nv_stx_journal::header::header_payload`, the one codec). `None` when no segment exists: a node never
+/// activated.
+///
+/// # Errors
+/// An I/O error reading the directories; `InvalidData` when segments exist but none starts with such a header. That is
+/// damage, never a fresh node (SEAM-19 INV-DEP-09: recovery never resets state).
+pub(crate) fn recorded_node(state_root: &Path) -> io::Result<Option<[u8; 16]>> {
+    let a = layout::analyse(&state_root.join("journal"), &state_root.join("audit"))?;
+    if a.logs.is_empty() && a.snapshots.is_empty() {
+        return Ok(None);
+    }
+    for log in &a.logs {
+        if let Decoded::Ok(f, _) = decode(&log.bytes) {
+            if f.record_type != JOURNAL_HEADER {
+                continue;
+            }
+            // map(3) {1: format, 2: bytes(16) node, 3: seq}: the node starts after `a3 01 <fmt> 02 50`
+            let node = f
+                .payload
+                .get(5..21)
+                .and_then(|b| <[u8; 16]>::try_from(b).ok());
+            if let Some(node) = node
+                && header_payload(&node, f.seq) == f.payload
+            {
+                return Ok(Some(node));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "journal segments exist but none starts with a JournalHeader",
+    ))
+}

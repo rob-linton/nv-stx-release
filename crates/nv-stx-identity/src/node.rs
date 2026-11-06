@@ -295,6 +295,16 @@ impl std::error::Error for ActivationError {}
 pub fn activate(
     store: &impl crate::keystore::ServiceKeyStore,
 ) -> Result<ActivatedIdentity, ActivationError> {
+    activate_as(store, draw_node_id()?)
+}
+
+/// Draws the 16 `NodeId` bytes of an activation from the system CSPRNG (§3.5 step 1; an all-zero draw is retried).
+/// [`activate`] is `activate_as(store, draw_node_id()?)`; the two halves exist so the agent can open its host journal,
+/// whose segment headers carry the `NodeId`, before `MK` exists.
+///
+/// # Errors
+/// [`ActivationError::Random`] if the CSPRNG fails.
+pub fn draw_node_id() -> Result<[u8; 16], ActivationError> {
     use aws_lc_rs::rand::{SecureRandom, SystemRandom};
     let rng = SystemRandom::new();
     let mut node_id = [0u8; 16];
@@ -302,6 +312,22 @@ pub fn activate(
     while node_id == [0u8; 16] {
         rng.fill(&mut node_id)
             .map_err(|_| ActivationError::Random)?;
+    }
+    Ok(node_id)
+}
+
+/// The second half of [`activate`]: creates `MK` once for `node_id` (from [`draw_node_id`], or the `NodeId` a journal
+/// opened for an activation that crashed before `MK` existed) and returns the public identity.
+///
+/// # Errors
+/// [`ActivationError::AlreadyActivated`] when `MK` exists (left unchanged); [`ActivationError::Random`] for an all-zero
+/// `node_id`; the key store's error.
+pub fn activate_as(
+    store: &impl crate::keystore::ServiceKeyStore,
+    node_id: [u8; 16],
+) -> Result<ActivatedIdentity, ActivationError> {
+    if node_id == [0u8; 16] {
+        return Err(ActivationError::Random);
     }
     // SEAM-13 INV-ID-13: one MK and one NodeId per card; the key store's no-replace create is the guard.
     let mk_spki_der = match store.generate(MK_KEY_NAME) {
