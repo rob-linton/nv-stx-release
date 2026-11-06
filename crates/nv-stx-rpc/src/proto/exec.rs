@@ -152,7 +152,7 @@ pub struct PinnedGenerations {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "target_identity::Kind", tags = "1, 2")]
+    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3")]
     pub kind: Option<target_identity::Kind>,
 }
 
@@ -167,7 +167,24 @@ pub mod target_identity {
         /// A PUT.
         #[prost(message, tag = "2")]
         Put(super::PutTarget),
+        /// A DELETE of one resolved generation (the pilot's unary key DELETE, XO ruling R2).
+        #[prost(message, tag = "3")]
+        Delete(super::DeleteTarget),
     }
+}
+
+/// A DELETE target: the version the DELETE token binds (XO ruling R2, 6 November 2026).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct DeleteTarget {
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// 16-byte `InternalGenerationId`: the generation the lb resolved as current and the token binds.
+    #[prost(bytes = "vec", tag = "3")]
+    pub generation: Vec<u8>,
 }
 
 /// A read target.

@@ -99,8 +99,15 @@ message TargetIdentity {
   oneof kind {
     ReadTarget read = 1;
     PutTarget put = 2;
+    DeleteTarget delete = 3;                  // the pilot's unary key DELETE (XO ruling R2, 6 November 2026)
   }
-  reserved 3 to 7;                            // part, complete, copy, delete, metadata (§3.10, §3.15)
+  reserved 4 to 7;                            // part, complete, copy, metadata (§3.10, §3.15)
+}
+
+message DeleteTarget {
+  bytes bucket = 1;                           // 16-byte BucketId
+  bytes key = 2;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
+  bytes generation = 3;                       // 16-byte InternalGenerationId the DELETE token binds (resolved current)
 }
 
 message ReadTarget {

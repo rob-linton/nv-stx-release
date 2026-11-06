@@ -327,6 +327,9 @@ pub enum TargetKind {
     Read,
     /// `TargetIdentity::Put`.
     Put,
+    /// `TargetIdentity::Delete`: unary, no `Accepted` and no stream events; its `Completed` names no `Accepted`
+    /// commit (XO ruling R2).
+    Delete,
 }
 
 /// A structurally valid request body, borrowed from its envelope.
@@ -663,6 +666,13 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&p.generation, "target.generation")?;
             Ok(TargetKind::Put)
         }
+        Some(px::target_identity::Kind::Delete(t)) => {
+            id(&t.bucket, "target.bucket")?;
+            key(&t.key, "target.key")?;
+            // the generation the token binds; absent reads as empty in proto3, so absence is refused
+            id(&t.generation, "target.generation")?;
+            Ok(TargetKind::Delete)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -730,8 +740,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
             MAX_RELEASE_TOKEN,
             "transport.release_token",
         ),
-        TargetKind::Put if p.release_token.is_empty() => Ok(()),
-        TargetKind::Put => Err(ExecError::Unexpected {
+        TargetKind::Put | TargetKind::Delete if p.release_token.is_empty() => Ok(()),
+        TargetKind::Put | TargetKind::Delete => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -772,6 +782,8 @@ pub fn validate_accepted(
             // internal generation and length still pin the version (the lb renders the ETag ResolveRead gave it)
             bounded(&h.etag, 0, MAX_ETAG, "head.etag")?;
         }
+        // a DELETE is unary: its only answer is the terminal response
+        TargetKind::Delete => return Err(ExecError::BodyMismatch),
     }
     validate_grants(&a.windows)?;
     // Every Accepted of a local_ipc plan carries the payload-channel token for its namespace (SEAM-09 §3.13)
@@ -979,6 +991,21 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             }
         }
         (Some(px::outcome::Kind::ReadDone(_)), TargetKind::Read) => {}
+        // XO ruling R2: the removed generation, the DELETE's own commit, public version "null", no ETag; there is no
+        // Accepted to compare the commit with
+        (Some(px::outcome::Kind::Committed(o)), TargetKind::Delete) => {
+            id(&o.internal_generation, "internal_generation")?;
+            id(&o.commit_id, "commit_id")?;
+            if !o.etag.is_empty() {
+                return Err(ExecError::Unexpected { field: "etag" });
+            }
+            bounded(
+                &o.public_version_id,
+                0,
+                MAX_PUBLIC_VERSION_ID,
+                "public_version_id",
+            )?;
+        }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
     }

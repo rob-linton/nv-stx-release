@@ -383,7 +383,8 @@ def cases():
         ("ext-set", "envelope", envelope(18, dispatch(), ext=b"\x01"), "Unexpected"),
         ("reserve-other-namespace", "envelope", envelope(16, reserve_credits(ns=bytes([0x23] * 16)), method=1),
          "NamespaceMismatch"),
-        ("target-unknown-variant", "envelope", envelope(18, dispatch(tgt=ld(3, b""))), "UnknownVariant"),
+        # field 4 (part) is still reserved; field 3 is the pilot's DeleteTarget (XO ruling R2)
+        ("target-unknown-variant", "envelope", envelope(18, dispatch(tgt=ld(4, b""))), "UnknownVariant"),
         ("rdma-plan-no-substitute", "envelope", envelope(18, dispatch(pl=plan(False, kind=2, protection=2))),
          "TransportUnsupported"),
         ("authorization-in-evidence", "envelope",
