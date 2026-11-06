@@ -134,20 +134,9 @@ use nv_stx_types::version::{ObjectIdentity, ObjectVersionIdentity, PublicVersion
 
 use super::{AcceptedDecision, AuthenticatedNamespaceAuthority, SEAL};
 
-/// The SEAM-07 §3.9 operation codes the issuer admits (K2). The registry is SEAM-07's (`nv_stx_s3::op`); the kernel
-/// has no `nv-stx-s3` edge, so CT-AUZ-68 compares these with `S3OperationId::code()` through a dev-dependency.
-pub mod op {
-    use nv_stx_types::context::OperationCode;
-
-    /// SEAM-07 §3.9 `PutObject`.
-    pub const PUT_OBJECT: OperationCode = OperationCode(20);
-    /// SEAM-07 §3.9 `GetObject`.
-    pub const GET_OBJECT: OperationCode = OperationCode(21);
-    /// SEAM-07 §3.9 `HeadObject`.
-    pub const HEAD_OBJECT: OperationCode = OperationCode(22);
-    /// SEAM-07 §3.9 `DeleteObject`.
-    pub const DELETE_OBJECT: OperationCode = OperationCode(23);
-}
+/// The SEAM-07 §3.9 operation codes the issuer admits (K2); defined ungated in [`super::op`] so the storage worker
+/// binds a claim's operation to the same constants.
+pub use super::op;
 
 /// Which object target a kind needs (K1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

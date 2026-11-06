@@ -18,6 +18,7 @@
 //!
 //! - [`health`]: whether every stage of a path has a live worker, on a watch channel that changes only on a change;
 //!   [`stage`] replaces a panicked worker after a backoff, up to a cap.
+//! - [`multipart`]: PILOT multipart S1, the Create, Abort and part-commit transactions (SEAM-05 §3.17).
 //!
 //! The CP-014 store and SEAM-03 commit functions plug into [`write`] and [`read`] in WP-D0-13 S2b-2.
 
@@ -32,6 +33,7 @@ pub mod export;
 pub mod failstop;
 pub mod get;
 pub mod health;
+pub mod multipart;
 pub mod publication;
 pub mod put;
 pub mod read;

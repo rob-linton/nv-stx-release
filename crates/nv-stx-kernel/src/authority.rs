@@ -53,6 +53,31 @@ pub(crate) const SEAL: nv_stx_types::MintToken = nv_stx_mint_seal::token();
 #[cfg(feature = "capabilities")]
 pub mod capability;
 
+/// The SEAM-07 §3.9 operation codes the issuer admits (K2) and the storage worker binds a claim's operation to. The
+/// registry is SEAM-07's (`nv_stx_s3::op`); the kernel has no `nv-stx-s3` edge, so CT-AUZ-68 compares these with
+/// `S3OperationId::code()` through a dev-dependency. Ungated, so the storage worker (which never mints a capability)
+/// reads the same constants the lb's issuer does; `capability::op` re-exports this module.
+pub mod op {
+    use nv_stx_types::context::OperationCode;
+
+    /// SEAM-07 §3.9 `PutObject`.
+    pub const PUT_OBJECT: OperationCode = OperationCode(20);
+    /// SEAM-07 §3.9 `GetObject`.
+    pub const GET_OBJECT: OperationCode = OperationCode(21);
+    /// SEAM-07 §3.9 `HeadObject`.
+    pub const HEAD_OBJECT: OperationCode = OperationCode(22);
+    /// SEAM-07 §3.9 `DeleteObject`.
+    pub const DELETE_OBJECT: OperationCode = OperationCode(23);
+    /// SEAM-07 §3.9 `CreateMultipartUpload` (pilot multipart; nv-stx-lb's issue rows land with L).
+    pub const CREATE_MULTIPART_UPLOAD: OperationCode = OperationCode(30);
+    /// SEAM-07 §3.9 `UploadPart`.
+    pub const UPLOAD_PART: OperationCode = OperationCode(31);
+    /// SEAM-07 §3.9 `CompleteMultipartUpload`.
+    pub const COMPLETE_MULTIPART_UPLOAD: OperationCode = OperationCode(33);
+    /// SEAM-07 §3.9 `AbortMultipartUpload`.
+    pub const ABORT_MULTIPART_UPLOAD: OperationCode = OperationCode(34);
+}
+
 /// What authentication and the credential binding established for one request: the namespace the credential and the
 /// endpoint both belong to, the principal, and the namespace's current profile, policy generation and epoch.
 #[derive(Clone, Debug)]

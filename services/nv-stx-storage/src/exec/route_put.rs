@@ -13,6 +13,10 @@
 //!   channel;
 //! - no audit evidence is required (`AuditEvidence { required: false }`) until X10b;
 //! - [`MdPublisher::reconcile`] reads nothing, so an ambiguous publication stays unresolved (`IO_COMMIT_AMBIGUOUS`).
+//!
+//! PILOT multipart (S1): an admitted UploadPart runs this same loop. `PutExec` holds the part's binding, checks that the
+//! permit names the part, and commits through [`MdPublisher`]'s `commit_part` instead of publishing; its `Completed`
+//! is `PartStaged`. An ambiguous part commit is not reconciled either (unresolved `IO_COMMIT_AMBIGUOUS`).
 
 use std::time::Instant;
 
@@ -23,6 +27,7 @@ use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
 use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_metadata::crc32c::crc32c;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
+use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
 use nv_stx_rpc::exec::server::Timeouts;
 use nv_stx_rpc::proto;
@@ -88,6 +93,10 @@ pub(crate) struct MdPublisher<'a, Md>(pub(crate) &'a Md);
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
         publication::publish(self.0, req).await
+    }
+
+    async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
+        multipart::commit_part(self.0, req).await
     }
 
     async fn reconcile(

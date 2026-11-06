@@ -412,6 +412,36 @@ impl WorkerPut {
         Ok(c)
     }
 
+    /// Pilot multipart: the part-commit transaction committed; returns the terminal `Completed` (`PartStaged`). As
+    /// [`Self::committed`]: only from `ReadyToPublish`, and its commit ID must be the stream's.
+    pub fn part_staged(
+        &mut self,
+        staged: px::PartStaged,
+        audit: px::AuditEvidence,
+    ) -> Result<px::Completed, NotNow> {
+        if self.state != PutState::ReadyToPublish || staged.commit_id != self.commit_id {
+            return Err(NotNow {
+                input: "part_staged",
+                state: self.state,
+            });
+        }
+        let c = px::Completed {
+            outcome: Some(px::Outcome {
+                kind: Some(px::outcome::Kind::PartStaged(staged)),
+            }),
+            audit: Some(audit),
+        };
+        // SEAM-08 INV-RPC-06: part success only through the permit gate, with a Completed the lb accepts
+        exec::validate_completed(&c, exec::TargetKind::Part, &self.commit_id).map_err(|_| {
+            NotNow {
+                input: "part_staged (invalid outcome or audit)",
+                state: self.state,
+            }
+        })?;
+        self.state = PutState::Committed;
+        Ok(c)
+    }
+
     /// The publication guard failed, or `Reconcile` fenced the commit first.
     pub fn fenced(&mut self) -> PutStep {
         if self.state == PutState::Committed {

@@ -40,12 +40,13 @@ use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz, dm, err, io, md};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutRequest};
+use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_rpc::exec::server::{
     AbandonReason, PermitFailure, PutState, PutStep, Timeouts, WorkerPut,
 };
-use nv_stx_rpc::exec::{ExecError, TargetKind, validate_completed};
+use nv_stx_rpc::exec::{ExecError, TargetKind, validate_completed, validate_permit_part};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
@@ -55,7 +56,7 @@ use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     BucketId, CommitId, CommitKind, IdEntropy, InternalGenerationId, ManifestId, ManifestKind,
-    RecordId, RecordKind, StagingLeaseKind,
+    RecordId, RecordKind, StagingLeaseKind, UploadId,
 };
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::version::ObjectIdentity;
@@ -78,6 +79,12 @@ pub(crate) const PERMIT_MISMATCH_INTERIM: ErrorCode = dm::DM_MALFORMED_ENCODING;
 pub(crate) trait Publish {
     /// SEAM-05 W6-W7 for one PUT (`nv_stx_object_io::pipeline::publication::publish`).
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError>;
+    /// PILOT multipart: an UploadPart's commit in place of the publication
+    /// (`nv_stx_object_io::pipeline::multipart::commit_part`). A port without it refuses every part.
+    async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
+        let _ = req;
+        Err(code(err::ERR_UNSUPPORTED))
+    }
     /// One snapshot read of `commit_id`'s PublicationMarker and, when it says committed, of the version at
     /// (`put.bucket`, `put.key`, `put.generation`), within `ctx`'s deadline and scope (§7.2 step 5a).
     async fn reconcile(
@@ -351,10 +358,23 @@ fn ms(session: &ExecSession, at: Instant) -> u64 {
     session.now_ns(at) / 1_000_000
 }
 
-/// One admitted PUT (D9-3 plan §7.1). Not `Clone`: one admission, one execution.
+/// PILOT multipart: what makes a streamed candidate an UploadPart instead of a PUT. Everything up to the verified,
+/// matched permit is the PUT's; then the permit must name this part ([`validate_permit_part`]) and the candidate is
+/// committed as a part ([`Publish::commit_part`]) instead of published.
+#[derive(Clone, Debug)]
+struct PartBinding {
+    upload_id: UploadId,
+    part_number: u16,
+    /// The part target as the permit is checked against it (its upload, number and generation).
+    wire: px::PartTarget,
+}
+
+/// One admitted PUT or UploadPart (D9-3 plan §7.1). Not `Clone`: one admission, one execution.
 pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     ctx: Arc<RequestContext>,
     req: PutRequest,
+    /// `Some` for an UploadPart (pilot multipart); `None` for a PUT.
+    part: Option<PartBinding>,
     /// The admitted token bytes, the only bytes the re-run verifies (D9-3 plan §21.2).
     token: Vec<u8>,
     /// PILOT (D9-4): the admitted token's guard digest, which admission matched against the carried guard set; the
@@ -408,12 +428,18 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         mut entropy: E,
         at: Instant,
     ) -> Result<Self, PutRefused> {
-        let AdmittedTarget::Put {
-            generation,
-            declared_len,
-        } = admitted.target
-        else {
-            return Err(internal(PutCheck::Engine));
+        let (generation, declared_len, part) = match admitted.target {
+            AdmittedTarget::Put {
+                generation,
+                declared_len,
+            } => (generation, declared_len, None),
+            AdmittedTarget::Part {
+                generation,
+                declared_len,
+                upload_id,
+                part_number,
+            } => (generation, declared_len, Some((upload_id, part_number))),
+            _ => return Err(internal(PutCheck::Engine)),
         };
         let pass = admitted
             .stage_pass
@@ -424,7 +450,20 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             (Some(b), Some(ObjectTarget::Unresolved { key, .. })) => (b.bucket, key.clone()),
             _ => return Err(internal(PutCheck::Engine)),
         };
-        // SEAM-05 INV-IO-54: the PUT generation is adopted from PutTarget.generation; storage mints none
+        let part = part.map(|(upload_id, part_number)| PartBinding {
+            upload_id,
+            part_number,
+            wire: px::PartTarget {
+                bucket: bucket.as_bytes().to_vec(),
+                key: key.as_bytes().to_vec(),
+                upload_id: upload_id.as_bytes().to_vec(),
+                part_number: u32::from(part_number),
+                declared_len: Some(declared_len),
+                generation: generation.as_bytes().to_vec(),
+            },
+        });
+        // SEAM-05 INV-IO-54: the PUT generation is adopted from PutTarget.generation; storage mints none. A part's is
+        // PartTarget.generation, which its marker names and no version is published under
         let req = PutRequest {
             bucket,
             key,
@@ -465,6 +504,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         Ok(Self {
             ctx,
             req,
+            part,
             token: admitted.token,
             guard_digest,
             pass: Some(pass),
@@ -701,6 +741,19 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 return Ok(None);
             }
         }
+        // 1b. SEAM-08 INV-RPC-06: the permit names this stream's own target. A PUT takes only a Put permit; a part only
+        // a Part permit naming its upload, part number and generation (pilot multipart), checked before part success
+        let target = match &self.part {
+            None => match p.target.as_ref().and_then(|t| t.kind.as_ref()) {
+                Some(px::permit_target::Kind::Put(_)) => Ok(()),
+                _ => Err(ExecError::PermitBinding { field: "target" }),
+            },
+            Some(part) => validate_permit_part(p, &part.wire),
+        };
+        if let Err(e) = target {
+            let r = permit_refusal(e);
+            return Err(self.abandon(r));
+        }
         // 2. SEAM-05 INV-IO-19: G12, the engine's own length and digest, a second, independent match (D3)
         let verdict = match (
             self.ready.as_ref(),
@@ -824,15 +877,23 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             return PutAnswer::Ignored;
         }
         // D9: evidence that could never make a valid Completed is refused before anything is published
-        let probe = px::Completed {
-            outcome: Some(px::Outcome {
-                kind: Some(px::outcome::Kind::Committed(
+        let (kind, probe) = match &self.part {
+            None => (
+                TargetKind::Put,
+                px::outcome::Kind::Committed(
                     self.committed_outcome(self.req.generation, &prepared.etag),
-                )),
-            }),
+                ),
+            ),
+            Some(part) => (
+                TargetKind::Part,
+                px::outcome::Kind::PartStaged(self.part_outcome(part, 1, &prepared.etag)),
+            ),
+        };
+        let probe = px::Completed {
+            outcome: Some(px::Outcome { kind: Some(probe) }),
             audit: Some(audit.clone()),
         };
-        if validate_completed(&probe, TargetKind::Put, self.commit_id.as_bytes()).is_err() {
+        if validate_completed(&probe, kind, self.commit_id.as_bytes()).is_err() {
             let r = internal(PutCheck::Audit);
             return PutAnswer::Refused(self.abandon(r));
         }
@@ -840,6 +901,28 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let r = internal(PutCheck::Order);
             return PutAnswer::Refused(self.abandon(r));
         };
+        if let Some(part) = self.part.clone() {
+            let staged = PublishRequest {
+                ctx: &self.ctx,
+                put: &self.req,
+                verdict: &prepared.verdict,
+                commit_id: self.commit_id,
+                manifest_id: self.manifest_id,
+                receipts: ready.receipts(),
+                etag: prepared.etag.clone(),
+                committed_at_ns,
+                placement_generation: self.placement,
+            };
+            let req = PartCommitRequest {
+                staged: &staged,
+                upload_id: part.upload_id,
+                part_number: part.part_number,
+            };
+            // §21.3 F2: from here until the outcome is known, only part_staged() or fenced() reaches WorkerPut
+            self.outcome = Outcome::Publishing;
+            let committed = publisher.commit_part(&req).await;
+            return self.part_committed(&part, committed, &prepared.etag, audit);
+        }
         let req = PublishRequest {
             ctx: &self.ctx,
             put: &self.req,
@@ -927,6 +1010,58 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             public_version_id: b"null".to_vec(),
             etag: etag.to_vec(),
             commit_id: self.commit_id.as_bytes().to_vec(),
+        }
+    }
+
+    /// PILOT multipart: the `PartStaged` of this stream's part at `part_generation`, under the stream's commit.
+    fn part_outcome(
+        &self,
+        part: &PartBinding,
+        part_generation: u64,
+        etag: &[u8],
+    ) -> px::PartStaged {
+        px::PartStaged {
+            upload_id: part.upload_id.as_bytes().to_vec(),
+            part_number: u32::from(part.part_number),
+            part_generation,
+            etag: etag.to_vec(),
+            commit_id: self.commit_id.as_bytes().to_vec(),
+        }
+    }
+
+    /// PILOT multipart, steps 5 and 6 for a part: the part commit's outcome. There is no part reconcile in the pilot:
+    /// an undetermined commit is answered with the unresolved `IO_COMMIT_AMBIGUOUS` (a failure for the lb; the client
+    /// retries the part, which then commits generation g+1), never as a success.
+    fn part_committed(
+        &mut self,
+        part: &PartBinding,
+        committed: Result<PartOutcome, NvStxError>,
+        etag: &[u8],
+        audit: px::AuditEvidence,
+    ) -> PutAnswer {
+        match committed {
+            Ok(o) => {
+                let staged = self.part_outcome(part, o.part_generation, etag);
+                // SEAM-05 INV-IO-01: part success only after its commit, through WorkerPut's gate
+                match self.worker.part_staged(staged, audit) {
+                    Ok(c) => {
+                        self.outcome = Outcome::Resolved;
+                        PutAnswer::Completed(Box::new(c))
+                    }
+                    // unreachable after the evidence check; the part stands, so the outcome stays open
+                    Err(_) => PutAnswer::Refused(internal(PutCheck::Audit)),
+                }
+            }
+            // SEAM-05 INV-IO-21: an unknown outcome is never a success, and never a definite failure either
+            Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
+                PutAnswer::Refused(self.unresolved())
+            }
+            // a definite failure with nothing committed: a missing, aborted or other key's upload is the concealed
+            // ERR_CONCEALED_NOT_FOUND (kind not_found, so FAILED 23 with its code)
+            Err(e) => {
+                let r = refusal(PutCheck::Publish, engine_status(&e), e, false);
+                PutAnswer::Refused(self.abandon(r))
+            }
         }
     }
 

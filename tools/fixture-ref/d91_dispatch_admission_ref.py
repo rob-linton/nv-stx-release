@@ -61,6 +61,8 @@ TENANT, NS_A, NS_B, BUCKET = ident(0x01), ident(0x02), ident(0x03), ident(0x14)
 OBJECT_KEY = b"k"
 GEN, GEN2 = ident(0x30), ident(0x31)
 OP_GET, OP_OTHER, OP_PUT, OP_DELETE = 21, 22, 20, 23
+# SEAM-07 §3.9 CreateMultipartUpload, UploadPart, AbortMultipartUpload (pilot multipart)
+OP_CREATE_MPU, OP_UPLOAD_PART, OP_ABORT_MPU = 30, 31, 34
 WORKER_NODE, WORKER_OTHER_NODE = ident(0x05), ident(0x06)
 POLICY, POLICY_OTHER = 4, 5
 CAP_ID, CAP_ID2 = ident(0x63), ident(0x64)
@@ -138,6 +140,13 @@ def render():
                                      ns=NS_B).hex(),
         # PILOT (XO ruling R2): namespace A's DELETE token for the resolved generation GEN
         "token-delete-a=" + token(kind="ObjectDelete", ops=OPS["DELETE"], op=OP_DELETE).hex(),
+        # PILOT multipart: namespace A's stage tokens for UploadPart, Create and Abort, each bound to its own operation
+        "token-part-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
+                                      op=OP_UPLOAD_PART).hex(),
+        "token-create-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
+                                        op=OP_CREATE_MPU).hex(),
+        "token-abort-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
+                                       op=OP_ABORT_MPU).hex(),
     ]
     return "\n".join(lines) + "\n"
 

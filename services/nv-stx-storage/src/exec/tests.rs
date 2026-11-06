@@ -2064,6 +2064,262 @@ fn deny_pilot_delete_with_a_read_or_put_token() {
 }
 
 // =====================================================================================================================
+// PILOT multipart S1: UploadPart and the unary Create/Abort admissions (ObjectStage tokens, the XO's ruling)
+// =====================================================================================================================
+
+const UPLOAD: u8 = 0x55;
+
+fn multipart_dispatch(
+    n: u8,
+    token: &str,
+    grant: u64,
+    kind: px::target_identity::Kind,
+) -> proto::Envelope {
+    // the lb's claim names the operation the target is (UploadPart 31, Create 30, Abort 34; the tokens' operations)
+    let operation = match &kind {
+        px::target_identity::Kind::Part(_) => 31,
+        px::target_identity::Kind::Upload(u) if u.op == px::UPLOAD_OP_CREATE => 30,
+        px::target_identity::Kind::Upload(_) => 34,
+        _ => 20,
+    };
+    multipart_dispatch_as(n, token, grant, kind, operation)
+}
+
+/// [`multipart_dispatch`] with the claim's operation given, for a token or claim presented as another operation.
+fn multipart_dispatch_as(
+    n: u8,
+    token: &str,
+    grant: u64,
+    kind: px::target_identity::Kind,
+    operation: u16,
+) -> proto::Envelope {
+    let mut claim = lb_put_claim(n);
+    claim.operation = OperationCode(operation);
+    let mut d = dispatch(&claim, v(token), grant, true);
+    d.target = Some(px::TargetIdentity { kind: Some(kind) });
+    wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)
+}
+
+/// An UploadPart of part 2 of `UPLOAD` in namespace `n`, `PartTarget.generation` = `raw(GEN)`.
+fn part_with(n: u8, token: &str, declared_len: Option<u64>, grant: u64) -> proto::Envelope {
+    multipart_dispatch(
+        n,
+        token,
+        grant,
+        px::target_identity::Kind::Part(px::PartTarget {
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            upload_id: raw(UPLOAD).to_vec(),
+            part_number: 2,
+            declared_len,
+            generation: raw(GEN).to_vec(),
+        }),
+    )
+}
+
+/// A Create (`op` 1) or Abort (`op` 2) of `UPLOAD` in namespace `n`, `UploadTarget.generation` = `raw(GEN)`.
+fn upload_with(n: u8, token: &str, op: u32, grant: u64) -> proto::Envelope {
+    multipart_dispatch(
+        n,
+        token,
+        grant,
+        px::target_identity::Kind::Upload(px::UploadTarget {
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            upload_id: raw(UPLOAD).to_vec(),
+            op,
+            generation: raw(GEN).to_vec(),
+        }),
+    )
+}
+
+/// PRESERVE: a part with its declared length and the UploadPart stage token for `PartTarget.generation` is admitted on
+/// a Write grant, with the head's pass (it streams like a PUT) and no W1 version read.
+#[test]
+fn pilot_part_admitted_with_a_stage_token() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let a = admitted(fx.admit(&part_with(A, "token-part-stage-a", Some(3), g), fx.at(1)));
+    assert_eq!(
+        a.target,
+        AdmittedTarget::Part {
+            generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+            declared_len: 3,
+            upload_id: UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+            part_number: 2,
+        }
+    );
+    assert!(a.stage_pass.is_some());
+}
+
+/// DENY Put0 for a part: no declared length is `METHOD_UNSUPPORTED` before any live read, and the grant stays
+/// unspent; a GET token or a part past the token's range is refused at step 5.
+#[test]
+fn deny_pilot_part_without_declared_len_or_with_a_wrong_token() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let reads = fx.reads();
+    deny(
+        fx.admit(&part_with(A, "token-part-stage-a", None, g), fx.at(1)),
+        AdmitCheck::Put,
+        RpcStatus::MethodUnsupported,
+        err::ERR_UNSUPPORTED,
+    );
+    assert_eq!(fx.reads(), reads, "row Put0 reads no live authority");
+    deny_capability(fx.admit(&part_with(A, "token-get-a", Some(3), g), fx.at(2)));
+    deny_capability(fx.admit(&part_with(A, "token-part-stage-a", Some(1025), g), fx.at(3)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // PRESERVE on the same session: the unspent grant still admits the part
+    admitted(fx.admit(&part_with(A, "token-part-stage-a", Some(3), g), fx.at(4)));
+}
+
+/// The claim's operation binds the multipart target (review MED-1; XO: required before multipart is done). Put, Part,
+/// Create and Abort all carry STAGE ops, so only the operation tells their tokens apart.
+/// DENY: an UploadPart claim and token presented as an Abort or a Create; a PutObject claim and token presented as an
+/// Abort or a part (the review's case); an Abort claim with the UploadPart token (d3: the token binds 31); each refused
+/// at the binding with the grant unspent. PRESERVE: on the same session the matching pair is still admitted.
+#[test]
+fn deny_pilot_multipart_token_presented_for_another_operation() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let upload = |op: u32| {
+        px::target_identity::Kind::Upload(px::UploadTarget {
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            upload_id: raw(UPLOAD).to_vec(),
+            op,
+            generation: raw(GEN).to_vec(),
+        })
+    };
+    let part = px::target_identity::Kind::Part(px::PartTarget {
+        bucket: raw(BUCKET).to_vec(),
+        key: KEY.to_vec(),
+        upload_id: raw(UPLOAD).to_vec(),
+        part_number: 2,
+        declared_len: Some(3),
+        generation: raw(GEN).to_vec(),
+    });
+    let cases = [
+        (
+            "UploadPart as Abort",
+            "token-part-stage-a",
+            upload(px::UPLOAD_OP_ABORT),
+            31,
+        ),
+        (
+            "UploadPart as Create",
+            "token-part-stage-a",
+            upload(px::UPLOAD_OP_CREATE),
+            31,
+        ),
+        (
+            "PutObject as Abort",
+            "token-put-stage-a",
+            upload(px::UPLOAD_OP_ABORT),
+            20,
+        ),
+        ("PutObject as a part", "token-put-stage-a", part.clone(), 20),
+        (
+            "Abort claim, UploadPart token",
+            "token-part-stage-a",
+            upload(px::UPLOAD_OP_ABORT),
+            34,
+        ),
+    ];
+    for (i, (what, token, kind, operation)) in cases.into_iter().enumerate() {
+        let at = fx.at(u64::try_from(i).unwrap() + 1);
+        match fx.admit(&multipart_dispatch_as(A, token, g, kind, operation), at) {
+            Err(r) => assert_eq!(r.status, RpcStatus::CapabilityInvalid, "{what}"),
+            Ok(_) => panic!("DENY {what}: admitted"),
+        }
+    }
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // PRESERVE: the matching pairs on the same session and grant
+    admitted(fx.admit(
+        &upload_with(A, "token-abort-stage-a", px::UPLOAD_OP_ABORT, g),
+        fx.at(9),
+    ));
+}
+
+/// PRESERVE: a Create and an Abort with the stage token are admitted (range [0, 0), ops STAGE, Write grant) with
+/// their upload and operation.
+#[test]
+fn pilot_upload_create_and_abort_admitted() {
+    for (op, want, token) in [
+        (
+            px::UPLOAD_OP_CREATE,
+            UploadOp::Create,
+            "token-create-stage-a",
+        ),
+        (px::UPLOAD_OP_ABORT, UploadOp::Abort, "token-abort-stage-a"),
+    ] {
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let a = admitted(fx.admit(&upload_with(A, token, op, g), fx.at(1)));
+        assert_eq!(
+            a.target,
+            AdmittedTarget::Upload {
+                generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+                upload_id: UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+                op: want,
+            }
+        );
+    }
+}
+
+/// DENY: a GET or DELETE token never authorizes a Create or Abort (step 5, ops), and a Read grant never pays for one.
+#[test]
+fn deny_pilot_upload_with_a_read_or_delete_token_or_a_read_grant() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    deny_capability(fx.admit(
+        &upload_with(A, "token-get-a", px::UPLOAD_OP_CREATE, g),
+        fx.at(1),
+    ));
+    deny_capability(fx.admit(
+        &upload_with(A, "token-delete-a", px::UPLOAD_OP_ABORT, g),
+        fx.at(2),
+    ));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    let mut fx = Fx::std();
+    let read = fx.reserve(A, 1, fx.t0);
+    deny_credit(fx.admit(
+        &upload_with(A, "token-create-stage-a", px::UPLOAD_OP_CREATE, read),
+        fx.at(1),
+    ));
+}
+
+/// DENY: CompleteMultipartUpload is S2's; until then it is `METHOD_UNSUPPORTED` before any live read.
+#[test]
+fn deny_pilot_complete_is_method_unsupported() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let reads = fx.reads();
+    let complete = multipart_dispatch(
+        A,
+        "token-put-stage-a",
+        g,
+        px::target_identity::Kind::Complete(px::CompleteTarget {
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            upload_id: raw(UPLOAD).to_vec(),
+            generation: raw(GEN).to_vec(),
+            parts: vec![px::CompletedPart {
+                part_number: 1,
+                etag: b"\"e\"".to_vec(),
+            }],
+        }),
+    );
+    deny(
+        fx.admit(&complete, fx.at(1)),
+        AdmitCheck::Put,
+        RpcStatus::MethodUnsupported,
+        err::ERR_UNSUPPORTED,
+    );
+    assert_eq!(fx.reads(), reads);
+}
+
+// =====================================================================================================================
 // D9 E3: the bed's CP-019-backed view (plan-d9-e3 §3), over CP-019's in-memory store of real encoded records and the
 // sealed skeleton fixture (SEAM-03 OD-MD-29; SEAM-01 INV-WS-40: `LbAdapterFixture::for_test` in cfg(test) code only)
 // =====================================================================================================================

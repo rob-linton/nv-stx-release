@@ -38,6 +38,7 @@ use nv_stx_errors::{Effect, ErrorKind, NvStxError, ReconcileRef, io};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
+use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_rpc::exec::server::{PutState, Timeouts};
 use nv_stx_rpc::exec::{CANCEL_CLIENT_ABORT, DIGEST_SHA256};
@@ -1907,4 +1908,201 @@ fn put_permit_interim_code_kind_and_retry() {
     );
     let e = NvStxError::builder(PERMIT_MISMATCH_INTERIM).build();
     assert_eq!(e.kind(), ErrorKind::PayloadInvalid);
+}
+
+// =====================================================================================================================
+// PILOT multipart S1: an UploadPart through PutExec (admitted by the real `admit`, the real permit MAC and re-run)
+// =====================================================================================================================
+
+/// The `Publish` double of a part stream: it records every part commit and answers as scripted; `publish` is never
+/// a part's step, so it fails loudly.
+struct PartPub {
+    answer: Result<u64, ErrorCode>,
+    ambiguous: bool,
+    parts: RefCell<Vec<PartSeen>>,
+}
+
+/// One part commit the double saw: upload, part number, commit, generation and ETag.
+type PartSeen = (UploadId, u16, CommitId, InternalGenerationId, Vec<u8>);
+
+impl PartPub {
+    fn new(answer: Result<u64, ErrorCode>) -> Self {
+        Self {
+            answer,
+            ambiguous: false,
+            parts: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Publish for PartPub {
+    async fn publish(&self, _req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        panic!("a part is never published")
+    }
+    async fn reconcile(
+        &self,
+        _ctx: &RequestContext,
+        _put: &PutRequest,
+        _commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError> {
+        panic!("a part is never reconciled in the pilot")
+    }
+    async fn commit_part(&self, req: &PartCommitRequest<'_>) -> Result<PartOutcome, NvStxError> {
+        self.parts.borrow_mut().push((
+            req.upload_id,
+            req.part_number,
+            req.staged.commit_id,
+            req.staged.put.generation,
+            req.staged.etag.clone(),
+        ));
+        if self.ambiguous {
+            return Err(ambiguous(req.staged.commit_id));
+        }
+        match self.answer {
+            Ok(part_generation) => Ok(PartOutcome {
+                part_generation,
+                commit_ts: 7,
+            }),
+            Err(c) => Err(NvStxError::builder(c).build()),
+        }
+    }
+}
+
+/// Admits part 2 of `UPLOAD` (3 bytes, the UploadPart stage token and claim) and accepts it.
+fn open_part<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
+    let g = reserve_write(fx, A, 1);
+    let a = admitted(fx.admit(&part_with(A, "token-part-stage-a", Some(3), g), fx.at(1)));
+    accept(fx, a, store, Seq(0xC1))
+}
+
+/// "abc"'s permit with `target` in place of the Put target, signed with the session's permit key.
+fn permit_for(target: px::permit_target::Kind) -> px::FinalValidationPermit {
+    let mut p = permit_abc();
+    p.target = Some(px::PermitTarget { kind: Some(target) });
+    sign_permit(&mut p, &permit_key()).unwrap();
+    p
+}
+
+fn part_permit(part_number: u32) -> px::FinalValidationPermit {
+    permit_for(px::permit_target::Kind::Part(px::PermitPart {
+        commit_id: vec![0xC1; 16],
+        upload_id: raw(UPLOAD).to_vec(),
+        part_number,
+        generation: raw(GEN).to_vec(),
+    }))
+}
+
+fn run_part(fx: &Fx, put: &mut Put<'_>, p: &px::FinalValidationPermit, pb: &PartPub) -> PutAnswer {
+    block_on(put.permit(
+        &fx.s,
+        fx.source(),
+        p,
+        audit_ok(),
+        LAST_MODIFIED_NS,
+        pb,
+        fx.at(3),
+    ))
+}
+
+/// ALLOW: a part streams like a PUT; with its own Part permit it is committed through `commit_part` (never
+/// published), and `Completed` is `PartStaged` (its upload, number, the committed part generation, the PUT ETag rule,
+/// the Accepted commit), which the lb's `validate_completed` accepts for a part.
+#[test]
+fn pilot_part_commits_through_commit_part_and_answers_part_staged() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open_part(&mut fx, &store);
+    let accepted = put.accepted();
+    send(&fx, &mut put, b"abc");
+    let pb = PartPub::new(Ok(2));
+    let c = completed(run_part(&fx, &mut put, &part_permit(2), &pb));
+    let Some(px::outcome::Kind::PartStaged(s)) = c.outcome.as_ref().and_then(|o| o.kind.as_ref())
+    else {
+        panic!("not PartStaged: {c:?}");
+    };
+    assert_eq!(s.upload_id, raw(UPLOAD).to_vec());
+    assert_eq!(s.part_number, 2);
+    assert_eq!(s.part_generation, 2);
+    assert_eq!(s.etag, pv("etag-abc"));
+    assert_eq!(s.commit_id, accepted.commit_id);
+    nv_stx_rpc::exec::validate_completed(&c, TargetKind::Part, &accepted.commit_id).unwrap();
+    assert_eq!(put.state(), PutState::Committed);
+    let parts = pb.parts.borrow();
+    assert_eq!(parts.len(), 1);
+    let (u, n, commit, g, etag) = &parts[0];
+    assert_eq!(u.as_bytes(), &raw(UPLOAD));
+    assert_eq!(*n, 2);
+    assert_eq!(commit.as_bytes().to_vec(), accepted.commit_id);
+    assert_eq!(g.as_bytes(), &raw(GEN));
+    assert_eq!(*etag, pv("etag-abc"));
+}
+
+/// DENY (INV-RPC-06): a part takes only its own Part permit. A Put permit, or a Part permit naming another part
+/// number, is refused as a permit binding failure (15), and nothing is committed. PRESERVE: a PUT still refuses a Part
+/// permit the same way, and still publishes with its own.
+#[test]
+fn deny_pilot_part_with_a_put_permit_or_another_parts_permit() {
+    for p in [permit_abc(), part_permit(3)] {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open_part(&mut fx, &store);
+        send(&fx, &mut put, b"abc");
+        let pb = PartPub::new(Ok(1));
+        refused(
+            run_part(&fx, &mut put, &p, &pb),
+            PutCheck::Binding,
+            RpcStatus::PermitMismatch,
+            PERMIT_MISMATCH_INTERIM,
+        );
+        assert!(pb.parts.borrow().is_empty());
+        assert_eq!(put.state(), PutState::Abandoned);
+    }
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let publisher = Pub::new(Then::Commit);
+    refused(
+        run(&fx, &mut put, &part_permit(2), &publisher),
+        PutCheck::Binding,
+        RpcStatus::PermitMismatch,
+        PERMIT_MISMATCH_INTERIM,
+    );
+    nothing_published(&put, &publisher);
+    let mut fx = Fx::std();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+}
+
+/// DENY: a part whose upload is gone (absent, aborted, another key's) is the concealed `ERR_CONCEALED_NOT_FOUND`,
+/// FAILED 23 with that code; an ambiguous part commit is never a success (unresolved `IO_COMMIT_AMBIGUOUS`, pilot: no
+/// reconcile).
+#[test]
+fn deny_pilot_part_upload_missing_or_commit_ambiguous() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let mut put = open_part(&mut fx, &store);
+    send(&fx, &mut put, b"abc");
+    let pb = PartPub::new(Err(err::ERR_CONCEALED_NOT_FOUND));
+    refused(
+        run_part(&fx, &mut put, &part_permit(2), &pb),
+        PutCheck::Publish,
+        RpcStatus::Failed,
+        err::ERR_CONCEALED_NOT_FOUND,
+    );
+    assert_eq!(put.outcome(), Outcome::Resolved);
+
+    let mut fx = Fx::std();
+    let mut put = open_part(&mut fx, &store);
+    send(&fx, &mut put, b"abc");
+    let mut pb = PartPub::new(Ok(1));
+    pb.ambiguous = true;
+    refused(
+        run_part(&fx, &mut put, &part_permit(2), &pb),
+        PutCheck::Reconcile,
+        RpcStatus::OutcomeUnknown,
+        io::IO_COMMIT_AMBIGUOUS,
+    );
+    assert_eq!(put.outcome(), Outcome::Publishing);
 }
