@@ -253,7 +253,7 @@ fn capture_in(
         buf
     });
     // One reap, under the slot's lock when there is one (R2): `try_wait` that clears the slot when the child is gone.
-    let mut reap = |child: &mut Child, kill: bool| -> Option<std::process::ExitStatus> {
+    let reap = |child: &mut Child, kill: bool| -> Option<std::process::ExitStatus> {
         let mut g = slot.and_then(|s| s.lock().ok());
         if kill {
             // SEAM-19 INV-DEP-68: (L2, 0.49) the bound: the whole group, so no `devlink` child outlives it.
@@ -4858,7 +4858,7 @@ mod tests {
             }
             env.unit_stop_limit = Duration::from_secs(1);
             let mut d = fx.def(&["true"], 20);
-            d.stop_units = vec!["u".into()];
+            d.stop_units = vec!["nv-stx-fx.service".into()];
             let r = run_bounded(d, env, Duration::from_secs(40));
             assert_eq!(
                 r.sources.get("units").map(String::as_str),
@@ -4866,7 +4866,7 @@ mod tests {
                 "harness: the platform-unit read still works ({name}): {r:?}"
             );
             assert_eq!(
-                r.units_stopped.get("u").map(String::as_str),
+                r.units_stopped.get("nv-stx-fx.service").map(String::as_str),
                 Some(want_unit),
                 "{name}: {r:?}"
             );
@@ -5053,11 +5053,7 @@ mod tests {
         fx: &Fx,
         steps: Vec<(f64, Option<&'static str>)>,
     ) -> std::thread::JoinHandle<Option<Vec<f64>>> {
-        let (swapped, asic, psi) = (
-            fx.dir.join("swapped"),
-            fx.dir.join(ASIC0),
-            fx.dir.join(PSI),
-        );
+        let (swapped, asic, psi) = (fx.dir.join("swapped"), fx.dir.join(ASIC0), fx.dir.join(PSI));
         std::thread::spawn(move || {
             let t = Instant::now();
             while !swapped.exists() {
@@ -5099,7 +5095,9 @@ mod tests {
             let d0 = fx.dir.display();
             let w = fx.script(
                 "w-wedge",
-                &format!("rm -f '{d0}/{PSI}'; mkfifo '{d0}/{PSI}'; touch '{d0}/swapped'; sleep 5.4"),
+                &format!(
+                    "rm -f '{d0}/{PSI}'; mkfifo '{d0}/{PSI}'; touch '{d0}/swapped'; sleep 5.4"
+                ),
             );
             let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 30);
             let tl = timeline(&fx, steps);
@@ -5218,6 +5216,9 @@ mod tests {
             "{r:?}"
         );
         let s = r.thermal.and_then(|t| t.max_sweep_s).unwrap_or(f64::MAX);
-        assert!(s < 0.5, "harness: a fast sweep, so the first publication is near 1.4 s: {s}");
+        assert!(
+            s < 0.5,
+            "harness: a fast sweep, so the first publication is near 1.4 s: {s}"
+        );
     }
 }
