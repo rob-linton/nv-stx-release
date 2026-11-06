@@ -1458,9 +1458,12 @@ out['t0_other'] = [m.t0_beside(four, 'x86_64', b)['t0'] is None for b in ('t1-10
 # the table against the committed T0 fio JSON (per namespace: all four identical; all four at once)
 ev = os.path.join(os.path.dirname(m.__file__), '..', '..', '..', '..', 'evidence', 'runs', 'd36-t0-20261102')
 bw = lambda f, rw: round(json.load(open(f))['jobs'][0][rw]['bw_bytes'] / 1e9, 3)
+# T0's storage instance per arch, from its README's bed table (the evidence files are named by arch)
+t0inst = {'x86_64': 'i4i.16xlarge', 'arm64': 'i8g.16xlarge'}
 out['t0_table_ok'] = all(
-    {bw(f, rw) for f in glob.glob(os.path.join(ev, f'storage-{a}--storage--fio-{rw}-nvme*.stdout'))} == {m.T0_RAW[a][1][k]}
-    and bw(os.path.join(ev, f'storage-{a}--storage--fio-{rw}-all.stdout'), rw) == m.T0_RAW[a][4][k]
+    {bw(f, rw) for f in glob.glob(os.path.join(ev, f'storage-{a}--storage--fio-{rw}-nvme*.stdout'))}
+    == {m.T0_RAW[t0inst[a]][1][k]}
+    and bw(os.path.join(ev, f'storage-{a}--storage--fio-{rw}-all.stdout'), rw) == m.T0_RAW[t0inst[a]][4][k]
     for a in ('x86_64', 'arm64') for k, rw in enumerate(('write', 'read')))
 print(json.dumps(out))
 "#;
