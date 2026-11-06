@@ -17,7 +17,7 @@ use core::num::NonZeroU64;
 
 use aws_lc_rs::digest;
 use nv_stx_errors::{NvStxError, auz, err, md};
-use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_root};
+use nv_stx_format::manifest::{AuthTagPolicy, Entries, verify_part, verify_root};
 use nv_stx_metadata::authority::{
     ManifestPageKey, MdError, NamespaceKey, ObjectHeadKey, ObjectVersionKey, PolicyStripeKey,
     RecordDirectoryKey, STRIPES, StripeScope, VersionReleaseRowKey,
@@ -134,7 +134,9 @@ where
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: not nv-stx-lb, an unknown or stale endpoint, a context scope other than the
     ///   endpoint's, or an unassigned member (uniform, before any read).
     /// - `ERR_FEATURE_DISABLED`: a selector other than `Current`, a `Folder` context guard (before any read); a
-    ///   manifest of more than one page or an assembly page (OD-MD-29).
+    ///   manifest of more than one page, an assembly's parts included (OD-MD-29). A one-page assembly (multipart) root
+    ///   resolves, its holders those of its parts' records, each part root verified through its entry (SEAM-04
+    ///   `verify_part`); a part root that fails that check is `MD_VALUE_MALFORMED`.
     /// - `AUZ_TIME_UNTRUSTED`: no trusted time.
     /// - `AUZ_POLICY_CHANGED`: the context's policy generation or a guard differs from the store (OD-MD-32, closed in
     ///   draft on SEAM-14 §3.11); the LB refreshes and re-evaluates once.
@@ -355,12 +357,39 @@ where
         {
             return Err(malformed());
         }
-        // a multipart assembly page is outside the skeleton subset
-        if p.assembly {
-            return Err(disabled());
-        }
-        let Entries::Leaf(entries) = p.entries else {
-            return Err(malformed());
+        let entries = match (&p.entries, p.assembly) {
+            (Entries::Leaf(entries), false) => entries.clone(),
+            // PILOT multipart (the b1 GET 501): an assembled object's holders are its parts' record holders. The plan
+            // stays the one page of the object; storage's GET descends the parts itself under its own snapshot
+            (Entries::Part(parts), true) => {
+                let mut leaves = Vec::new();
+                for (index, part) in parts.iter().enumerate() {
+                    let bytes = read_record::<ManifestPageBody, _>(
+                        snap,
+                        ManifestPageKey {
+                            manifest: ManifestId::from_bytes(part.part_manifest_id)
+                                .map_err(|_| malformed())?,
+                            page: 0,
+                        }
+                        .encode_in(scope)?,
+                    )
+                    .await?
+                    .ok_or_else(malformed)?;
+                    // SEAM-04 INV-PF-33: a part root is reached only through its assembly entry, and is checked against
+                    // the entry's digest, the assembly's owner and the entry's range before it is interpreted
+                    let part_page =
+                        verify_part(&p, index, bytes.as_bytes(), AuthTagPolicy::Absent, &sha256)
+                            .map_err(|_| malformed())?;
+                    match part_page.entries {
+                        Entries::Leaf(es) => leaves.extend(es),
+                        // a part of more than one page is outside the skeleton subset, as is the object's own
+                        _ => return Err(disabled()),
+                    }
+                }
+                leaves
+            }
+            // SEAM-04 INV-PF-33: the ASSEMBLY flag and the entry kind disagree
+            _ => return Err(malformed()),
         };
         // M4: per node, the stored bytes of the page's Protected records on it
         let mut by_node: Vec<(NodeId, u64)> = Vec::new();
