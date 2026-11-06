@@ -363,6 +363,8 @@ fn uploads_need_an_unrestricted_node_admin() {
     assert_eq!(get(&h, &admin, &id).0, 200);
 }
 
+/// The fixture key is trusted only through a fixture-class policy, which only a `bed-probe-root` build honours.
+#[cfg(feature = "bed-probe-root")]
 #[test]
 fn a_signed_artifact_is_verified_and_staged_inert() {
     let d = tmp("signed");
@@ -390,6 +392,8 @@ fn a_signed_artifact_is_verified_and_staged_inert() {
     );
 }
 
+/// Steps 4 and 1 run only after trust is admitted, so this needs the fixture policy: a `bed-probe-root` build.
+#[cfg(feature = "bed-probe-root")]
 #[test]
 fn refused_artifacts_stage_nothing() {
     let d = tmp("refused");
@@ -458,6 +462,65 @@ fn refused_artifacts_stage_nothing() {
     );
     assert_eq!(v["state"], "verified", "{v}");
     assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+}
+
+/// SEAM-19 INV-DEP-52 (review HIGH): no card accepts a fixture policy. DENY: a default (release-shaped) build given
+/// `policy-fixture.json` drops it, so the fixture-signed artifact is refused at step 10 `DEP_SIGNATURE_REQUIRED` and
+/// nothing is staged; ALLOW: a `bed-probe-root` build honours it from its state root and stages the artifact. A
+/// tampered release statement is refused at step 10 in both builds.
+#[test]
+fn a_fixture_policy_is_honoured_only_in_a_bed_build() {
+    let d = tmp("fixture-policy");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    let signed = fixture("valid-signed-fixture.nvx");
+    let v = upload(
+        &h,
+        &admin,
+        "ik_fixture_policy_01",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, signed.len()),
+        &signed,
+    );
+    if cfg!(feature = "bed-probe-root") {
+        assert_eq!(v["state"], "verified", "{v}");
+        assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+    } else {
+        assert_eq!(
+            (
+                v["state"].as_str(),
+                v["failure"]["code"].as_str(),
+                v["failure"]["step"].as_u64()
+            ),
+            (Some("failed"), Some("DEP_SIGNATURE_REQUIRED"), Some(10)),
+            "{v}"
+        );
+        assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    }
+    let tampered = fixture("tampered-release-statement.nvx");
+    let v = upload(
+        &h,
+        &admin,
+        "ik_fixture_tampered1",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, tampered.len()),
+        &tampered,
+    );
+    let want = if cfg!(feature = "bed-probe-root") {
+        "DEP_SIGNER_NOT_TRUSTED"
+    } else {
+        "DEP_SIGNATURE_REQUIRED"
+    };
+    assert_eq!(
+        (
+            v["state"].as_str(),
+            v["failure"]["code"].as_str(),
+            v["failure"]["step"].as_u64()
+        ),
+        (Some("failed"), Some(want), Some(10)),
+        "{v}"
+    );
+    // the tampered bytes staged nothing (the signed artifact's tree is the only entry in a bed build)
+    let n = usize::from(cfg!(feature = "bed-probe-root"));
+    assert_eq!(staged(&d.0).len(), n, "{:?}", staged(&d.0));
 }
 
 #[test]

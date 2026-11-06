@@ -139,6 +139,13 @@ struct Upload {
 }
 
 /// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
+/// Whether the agent may verify under `policy`: never a `fixture`-class policy, except in a build with the sealed
+/// test feature `bed-probe-root`, whose bed reads the policy from its state root.
+fn admissible_policy(policy: &TrustPolicy) -> bool {
+    // SEAM-19 INV-DEP-52: no card accepts a fixture policy; dropped, production verification refuses at step 10
+    cfg!(feature = "bed-probe-root") || policy.acceptable_on_card()
+}
+
 fn ensure_dir(d: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o750).create(d) {
         Ok(()) => Ok(()),
@@ -615,7 +622,8 @@ impl PackageHost {
         // a missing or unreadable trust policy verifies with none: production then refuses DEP_SIGNATURE_REQUIRED
         let trust = fs::read(&self.trust_path)
             .ok()
-            .and_then(|b| TrustPolicy::from_json(&b).ok());
+            .and_then(|b| TrustPolicy::from_json(&b).ok())
+            .filter(admissible_policy);
         let artifact = File::open(self.dir_of(id).join(ARTIFACT_FILE))
             .map_err(|_| internal("the uploaded artifact could not be read"))?;
         let tmp = self.staged.join(format!(".tmp-{id}"));
