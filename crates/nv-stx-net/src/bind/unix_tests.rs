@@ -183,7 +183,8 @@ fn ct_net_48_refuses_a_missing_or_unsafe_mode() {
     bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("PRESERVE");
 }
 
-/// DENY: a group this process is not in is refused by the kernel (EPERM) and the socket it bound is removed.
+/// DENY: a group this process is not in is refused by the kernel (EPERM, or EINVAL where the gid is not mapped into
+/// the test's user namespace, as on the arm runner) and the socket it bound is removed.
 /// PRESERVE: the same path then binds with the own group.
 #[test]
 fn ct_net_48_refuses_a_group_the_process_is_not_in() {

@@ -12,7 +12,7 @@
 //!    `EAGAIN`), is a live listener and refused; only a socket whose probe gets `ECONNREFUSED` is stale and unlinked;
 //! 4. `socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC)`, `bind`;
 //! 5. `chownat(path, keep uid, gid, AT_SYMLINK_NOFOLLOW)` when a group is asked for; the kernel's `EPERM` (this
-//!    process is not in the group) refuses, with no `CAP_CHOWN` anywhere (SEAM-19 §3.3: the agent is a supplementary
+//!    process is not in the group) or `EINVAL` (the gid is not mapped into this user namespace) refuses, with no `CAP_CHOWN` anywhere (SEAM-19 §3.3: the agent is a supplementary
 //!    member of `nvstx-admin` and `nvstx-recovery` for exactly this);
 //! 6. `chmod(path, spec mode)`;
 //! 7. `lstat` verify: a socket, owned by the euid, of the asked group (or unchanged), with exactly the spec's mode;
@@ -129,7 +129,8 @@ const PERM: u32 = 0o7777;
 ///   path holds anything but a socket (left untouched);
 /// - [`NetError::SocketInUse`]: a socket at the path still accepts connections, or `bind` found the path taken
 ///   (`EADDRINUSE`, a race with another binder since step 3) (`NET_BIND_PORT_IN_USE`);
-/// - [`NetError::SocketGroupDenied`]: the kernel refused the group (`EPERM`: this process is not a member);
+/// - [`NetError::SocketGroupDenied`]: the kernel refused the group (`EPERM`: this process is not a member; `EINVAL`:
+///   the gid is not mapped into this process's user namespace);
 /// - [`NetError::SocketVerifyFailed`]: the socket's owner, group, type or mode after `chmod` is not the one asked for;
 /// - [`NetError::SocketIo`]: an OS call failed, or this process's uids could not be read.
 pub fn bind_unix(
@@ -236,6 +237,7 @@ pub fn bind_unix(
     let finish = || -> Result<(), NetError> {
         if let Some(g) = group {
             // SEAM-12 INV-NET-40: the kernel is the membership oracle; EPERM means this process is not in the group
+            // and EINVAL means the gid is not mapped into this user namespace (chown_common), so not ours either
             rustix::fs::chownat(
                 CWD,
                 &path,
@@ -244,7 +246,7 @@ pub fn bind_unix(
                 AtFlags::SYMLINK_NOFOLLOW,
             )
             .map_err(|e| {
-                if e == Errno::PERM {
+                if e == Errno::PERM || e == Errno::INVAL {
                     NetError::SocketGroupDenied
                 } else {
                     errno("chown", e)
