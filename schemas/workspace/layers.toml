@@ -163,7 +163,8 @@ allowed-literals = [
                    "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal"]                    # 0.48: NVJ1 codec, host and updater journals (INV-WS-61)
 "nv-stx-helper" = ["nv-stx-runtime", "nv-stx-config", "nv-stx-package", "nv-stx-types", "nv-stx-errors",
-                   "nv-stx-journal"]                    # 0.48: the core updater's step-journal writer (INV-WS-61)
+                   "nv-stx-journal",                    # 0.48: the core updater's step-journal writer (INV-WS-61)
+                   "nv-stx-net"]                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
                   # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
 "nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",

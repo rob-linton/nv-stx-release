@@ -15,6 +15,7 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod bom;
 pub mod bootstrap;
+pub mod core_layout;
 pub mod devmode;
 pub mod effective;
 pub mod ip_accounting;
@@ -22,5 +23,6 @@ pub mod layering;
 pub mod preset;
 pub mod readiness;
 pub(crate) mod strict_json;
+pub mod supervision;
 pub mod updater_journal;
 pub mod upgrade_record;

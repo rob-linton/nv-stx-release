@@ -5,12 +5,13 @@ x-nv-stx-seam-version = "1.0"
 # Meanings: SEAM-19 §6 and the §3.15 verification steps. Kind and retry: SEAM-20 §3.6 DEP rows (SEAM-19 §6 gives
 # free-text retry and no kind, so only the codes §3.6 classifies are registered here). Ordinals 1-19 follow SEAM-19 §6
 # table order of the classified codes; a code classified later takes the next free ordinal (SEAM-20 §3.6; 20-25 since
-# SEAM-20 0.20). The
+# SEAM-20 0.20; 26, DEP_HELPER_REFUSED, since 0.25). The
 # retired-before-first-use DEP_JOURNAL_UNAVAILABLE and DEP_STATE_BUDGET_EXHAUSTED are never registered (host-journal
 # persistence failures are SEAM-17's MGT_LOCAL_PERSIST_FAILED). Default effect `none` for every code but one: a
 # verification or readiness refusal happens before any side effect (SEAM-19 INV-DEP-13). The exceptions since 0.20
 # are the core-upgrade codes: DEP_ACTIVATION_UNCERTAIN is `unknown`, and the two post-boundary codes (ordinals 23
-# and 24) allow `partial`. Names, ordinals and kinds are append-only
+# and 24) allow `partial`; since 0.25 DEP_HELPER_REFUSED (ordinal 26) allows `partial` too, because a `prepare`
+# refusal may follow accounts it created. Names, ordinals and kinds are append-only
 # (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
 # crates/nv-stx-errors/src/generated/dep.rs; never edit the generated file by hand.
 
@@ -346,3 +347,17 @@ message        = "This card's platform is not in the qualified bill of materials
 status         = "active"
 since          = "0.20"
 source         = "SEAM-19 §3.27 BOM preflight, §6, CT-DEP-43; SEAM-20 §3.6"
+
+[[code]]
+name           = "DEP_HELPER_REFUSED"
+ordinal        = 26
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+effect_allowed = ["partial"]
+message_id     = "dep.helper_refused"
+message        = "The root helper refused the request or the card's state; an operator must correct it before retrying."
+status         = "active"
+since          = "0.25"
+source         = "SEAM-19 §6, §3.6 prepare rules (0.30), INV-DEP-66, CT-DEP-80; SEAM-20 §3.6"
