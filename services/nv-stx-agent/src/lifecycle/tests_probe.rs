@@ -458,14 +458,17 @@ fn the_snapshot_names_every_missing_fact_at_once() {
     );
     let _ = std::fs::remove_dir_all(empty);
 
-    // the production prober is the same code over `/`: its card facts are absent on any host
+    // the production prober is the same code over `/`: the part number and DOCA have no source of the BOM's form, so
+    // they are absent on any host (the other card facts depend on the host's sysfs: the tests below pin them)
     let prod = snapshot(&PlatformProber::production()).unwrap_err();
-    assert!(
-        prod.facts
-            .iter()
-            .any(|(n, why)| *n == "card.psid" && *why == ProbeError::Absent),
-        "{prod}"
-    );
+    for fact in ["card.part_number", "doca.release"] {
+        assert!(
+            prod.facts
+                .iter()
+                .any(|(n, why)| *n == fact && *why == ProbeError::Absent),
+            "{fact}: {prod}"
+        );
+    }
 }
 
 const CARD_NAMES: [&str; 7] = [
@@ -598,6 +601,245 @@ fn the_card_facts_grammar_fails_closed() {
     );
     let e = snapshot(&injected(&r)).unwrap_err();
     assert_eq!(e.facts.len(), 7, "{e}");
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// fsp01's OS files plus the committed card-facts probe root (`tests/data/card-facts-fsp01/`, copied from the
+/// redacted unprivileged capture of 6 November 2026), under a fresh temp root.
+fn fsp01_card_root(tag: &str) -> PathBuf {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        let entries = std::fs::read_dir(from).unwrap_or_else(|e| {
+            panic!(
+                "harness: fixture {} unreadable (NO DATA): {e}",
+                from.display()
+            )
+        });
+        for e in entries {
+            let e = e.unwrap();
+            let dst = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &dst);
+            } else {
+                std::fs::copy(e.path(), dst).unwrap();
+            }
+        }
+    }
+    let r = root(tag);
+    fsp01_like(&r);
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/card-facts-fsp01/sys"),
+        &r.join("sys"),
+    );
+    for f in [
+        "sys/class/infiniband/mlx5_3/fw_ver",
+        "sys/class/net/pf0hpf/phys_port_name",
+        "sys/devices/virtual/dmi/id/bios_version",
+    ] {
+        assert!(
+            r.join(f).is_file(),
+            "harness: fixture {f} not copied (NO DATA)"
+        );
+    }
+    r
+}
+
+/// The production card prober (no injection bit, in every build) under a fixture root.
+fn card_prober(r: &Path) -> PlatformProber {
+    PlatformProber::uninjected_for_test(r)
+}
+
+/// EX-D0-02: on fsp01's captured sysfs the five card facts with a plain-file source come out in exactly the r2 BOM's
+/// form (the oracle is the committed BOM, never the probe or the fixture), and the part number and DOCA stay absent
+/// even though DMI `product_sku` is there: its form is not the BOM's, and none is normalised. The snapshot then names
+/// exactly those two (exit 78).
+#[test]
+fn ex_d0_02_fsp01s_sysfs_gives_the_bom_form_of_five_card_facts() {
+    let r = fsp01_card_root("cf-fsp01");
+    let p = card_prober(&r);
+    let bom = oracle::read();
+    assert_eq!(p.card("psid").unwrap(), bom.psid);
+    assert_eq!(p.card("firmware").unwrap(), bom.firmware);
+    assert_eq!(p.card("generation").unwrap(), bom.generation);
+    assert_eq!(p.card("execution_mode").unwrap(), bom.execution_mode);
+    assert_eq!(p.card("bsp").unwrap(), bom.bsp);
+    assert_eq!(
+        (
+            bom.psid.as_str(),
+            bom.firmware.as_str(),
+            bom.generation.as_str(),
+            bom.execution_mode.as_str(),
+            bom.bsp.as_str()
+        ),
+        ("MT_0000000884", "32.50.1002", "bf3", "dpu", "4.16.0.14075"),
+        "harness: r2 BOM card facts"
+    );
+    let sku = std::fs::read_to_string(r.join("sys/devices/virtual/dmi/id/product_sku")).unwrap();
+    assert_ne!(
+        sku.trim_end(),
+        bom.part_number,
+        "harness: the DMI SKU form differs from the BOM's"
+    );
+    assert_eq!(p.card("part_number"), Err(ProbeError::Absent));
+    assert_eq!(p.card("doca"), Err(ProbeError::Absent));
+    let e = snapshot(&p).unwrap_err();
+    assert_eq!(
+        e.facts,
+        [
+            ("card.part_number", ProbeError::Absent),
+            ("doca.release", ProbeError::Absent)
+        ],
+        "{e}"
+    );
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02: with the host-PF representors removed the execution mode is absent, never `nic` or any default; a VF
+/// representor or an uplink is not a host PF; PRESERVE, one host-PF representor gives `dpu` again.
+#[test]
+fn ex_d0_02_without_host_pf_representors_the_execution_mode_is_absent() {
+    let r = fsp01_card_root("cf-norep");
+    for dev in ["pf0hpf", "pf1hpf"] {
+        std::fs::remove_dir_all(r.join("sys/class/net").join(dev)).unwrap();
+    }
+    let p = card_prober(&r);
+    assert_eq!(p.card("execution_mode"), Err(ProbeError::Absent));
+    // the other facts do not depend on the representors
+    assert_eq!(p.card("psid").unwrap(), "MT_0000000884");
+    for name in [
+        &b"c1pf0vf0\n"[..],
+        b"pf0vf0\n",
+        b"cpf0\n",
+        b"c1pf\n",
+        b"c1pf0 \n",
+    ] {
+        put(&r, "sys/class/net/x/phys_port_name", name);
+        assert_eq!(
+            p.card("execution_mode"),
+            Err(ProbeError::Absent),
+            "{}",
+            String::from_utf8_lossy(name)
+        );
+    }
+    put(&r, "sys/class/net/x/phys_port_name", b"c1pf0\n");
+    assert_eq!(p.card("execution_mode").unwrap(), "dpu");
+    std::fs::remove_dir_all(r.join("sys/class/net")).unwrap();
+    assert_eq!(p.card("execution_mode"), Err(ProbeError::Absent));
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02: two functions disagreeing on `fw_ver` make the firmware unreadable, never "first wins"; so does a
+/// function without the attribute. PRESERVE: the agreeing fixture gives the value.
+#[test]
+fn ex_d0_02_functions_disagreeing_on_fw_ver_are_unreadable() {
+    let r = fsp01_card_root("cf-fw");
+    let p = card_prober(&r);
+    assert_eq!(p.card("firmware").unwrap(), "32.50.1002");
+    put(&r, "sys/class/infiniband/mlx5_3/fw_ver", b"32.50.1000\n");
+    assert_eq!(p.card("firmware"), Err(ProbeError::Unreadable));
+    let e = snapshot(&p).unwrap_err();
+    assert!(
+        e.facts.contains(&("firmware", ProbeError::Unreadable)),
+        "{e}"
+    );
+    // the other attributes still agree
+    assert_eq!(p.card("psid").unwrap(), "MT_0000000884");
+    std::fs::remove_file(r.join("sys/class/infiniband/mlx5_3/fw_ver")).unwrap();
+    assert_eq!(p.card("firmware"), Err(ProbeError::Unreadable));
+    std::fs::remove_dir_all(r.join("sys/class/infiniband")).unwrap();
+    assert_eq!(p.card("firmware"), Err(ProbeError::Absent));
+    assert_eq!(p.card("psid"), Err(ProbeError::Absent));
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02: the generation needs a listed `hca_type` on every function and a DMI `product_name` of the same
+/// generation; a disagreement either way is unreadable.
+#[test]
+fn ex_d0_02_the_generation_needs_hca_type_and_dmi_to_agree() {
+    let r = fsp01_card_root("cf-gen");
+    let p = card_prober(&r);
+    assert_eq!(p.card("generation").unwrap(), "bf3");
+    put(
+        &r,
+        "sys/devices/virtual/dmi/id/product_name",
+        b"BlueField-2 DPU\n",
+    );
+    assert_eq!(p.card("generation"), Err(ProbeError::Unreadable));
+    put(
+        &r,
+        "sys/devices/virtual/dmi/id/product_name",
+        b"BlueField-3 DPU\n",
+    );
+    put(&r, "sys/class/infiniband/mlx5_1/hca_type", b"MT41686\n");
+    assert_eq!(p.card("generation"), Err(ProbeError::Unreadable));
+    for d in 0..4 {
+        put(
+            &r,
+            &format!("sys/class/infiniband/mlx5_{d}/hca_type"),
+            b"MT41686\n",
+        );
+    }
+    // agreed, but not a listed device ID: never mapped by guess
+    assert_eq!(p.card("generation"), Err(ProbeError::Unreadable));
+    for d in 0..4 {
+        put(
+            &r,
+            &format!("sys/class/infiniband/mlx5_{d}/hca_type"),
+            b"MT41692\n",
+        );
+    }
+    assert_eq!(p.card("generation").unwrap(), "bf3");
+    std::fs::remove_file(r.join("sys/devices/virtual/dmi/id/product_name")).unwrap();
+    assert_eq!(p.card("generation"), Err(ProbeError::Absent));
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02 bounds and the existing symlink policy: a class directory over its entry cap is unreadable; a device
+/// symlink leaving the probe root is refused (its target is never read), and one inside the root, as sysfs links
+/// into `/sys/devices`, is followed.
+#[test]
+fn ex_d0_02_class_directories_are_bounded_and_stay_below_the_root() {
+    let r = fsp01_card_root("cf-bound");
+    let p = card_prober(&r);
+    for i in 0..1025 {
+        std::fs::create_dir_all(r.join(format!("sys/class/net/veth{i}"))).unwrap();
+    }
+    assert_eq!(p.card("execution_mode"), Err(ProbeError::Unreadable));
+
+    let outside = root("cf-outside");
+    put(&outside, "mlx5_9/board_id", b"MT_9999999999\n");
+    let ib = r.join("sys/class/infiniband");
+    std::os::unix::fs::symlink(outside.join("mlx5_9"), ib.join("mlx5_9")).unwrap();
+    assert_eq!(p.card("psid"), Err(ProbeError::Unreadable));
+    std::fs::remove_file(ib.join("mlx5_9")).unwrap();
+    let dev = r.join("sys/devices/pci0000:00/mlx5_9");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("board_id"), b"MT_0000000884\n").unwrap();
+    std::os::unix::fs::symlink(&dev, ib.join("mlx5_9")).unwrap();
+    assert_eq!(p.card("psid").unwrap(), "MT_0000000884");
+    let _ = std::fs::remove_dir_all(r);
+    let _ = std::fs::remove_dir_all(outside);
+}
+
+/// The bed file wins in the `bed-probe-root` build only: on one root holding both fsp01's sysfs and a card-facts file
+/// with a different firmware, the injected prober reads the file (all seven, so the snapshot completes) and the
+/// uninjected one reads sysfs.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn ex_d0_02_the_bed_file_wins_only_for_the_injected_prober() {
+    let r = fsp01_card_root("cf-bed");
+    let bom = oracle::read();
+    let text =
+        card_facts_text(&bom).replace(&format!("firmware={}", bom.firmware), "firmware=99.99.9999");
+    assert!(
+        text.contains("firmware=99.99.9999\n"),
+        "harness: file firmware"
+    );
+    put(&r, "nv-stx-test/card-facts", text.as_bytes());
+    assert_eq!(injected(&r).card("firmware").unwrap(), "99.99.9999");
+    assert_eq!(snapshot(&injected(&r)).unwrap().firmware, "99.99.9999");
+    assert_eq!(card_prober(&r).card("firmware").unwrap(), bom.firmware);
+    assert_eq!(card_prober(&r).card("part_number"), Err(ProbeError::Absent));
     let _ = std::fs::remove_dir_all(r);
 }
 
