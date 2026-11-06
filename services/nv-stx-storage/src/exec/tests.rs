@@ -2243,6 +2243,43 @@ fn deny_pilot_multipart_token_presented_for_another_operation() {
     ));
 }
 
+/// The claim's operation binds a PUT and a DELETE too (S2 review MED-1, XO GO 6 November 2026). DENY: an UploadPart
+/// (31) or Create (30) claim with its own STAGE-and-PUBLISH token, whose kind, ops, object, generation and range all fit
+/// a PutTarget, is refused at the binding with the grant unspent; so is a DELETE whose claim names another operation
+/// than DeleteObject (23). PRESERVE: on the same session and grant the PutObject pair (claim 20) is admitted.
+#[test]
+fn deny_pilot_put_or_delete_with_a_claim_of_another_operation() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    for (i, (token, operation)) in [("token-part-stage-a", 31), ("token-create-stage-a", 30)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut claim = lb_put_claim(A);
+        claim.operation = OperationCode(operation);
+        let env = put_with(A, &claim, v(token), GEN, Some(3), g);
+        match fx.admit(&env, fx.at(u64::try_from(i).unwrap() + 1)) {
+            Err(r) => assert_eq!(r.status, RpcStatus::CapabilityInvalid, "{token}"),
+            Ok(_) => panic!("DENY {token} on a PutTarget: admitted"),
+        }
+    }
+    let mut d = delete_with(A, "token-delete-a", g);
+    if let Some(Body::Dispatch(dispatch)) = d.body.as_mut() {
+        let mut claim = lb_claim(A);
+        claim.operation = OperationCode(20);
+        claim.access = AccessClass::Delete;
+        dispatch.context = claim.to_cbe_vec();
+    } else {
+        panic!("a Dispatch");
+    }
+    match fx.admit(&d, fx.at(3)) {
+        Err(r) => assert_eq!(r.status, RpcStatus::CapabilityInvalid),
+        Ok(_) => panic!("DENY a PutObject claim on a DeleteTarget: admitted"),
+    }
+    assert_eq!(fx.s.dedupe_len(), 0);
+    admitted(fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(4)));
+}
+
 /// PRESERVE: a Create and an Abort with the stage token are admitted (range [0, 0), ops STAGE, Write grant) with
 /// their upload and operation.
 #[test]

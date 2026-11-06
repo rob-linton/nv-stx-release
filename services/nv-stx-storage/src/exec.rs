@@ -854,10 +854,13 @@ pub(crate) fn admit(
         )
     })?;
     // b1: PILOT multipart. Put, Part, Create and Abort all carry STAGE ops, so the ops alone no longer tell their tokens
-    // apart: the claim's operation must be the one the target names (UploadPart 31; Create 30, Abort 34; Complete 33).
-    // d3 then ties the token's binding to the same operation, so a token minted for one never admits another
+    // apart: the claim's operation must be the one the target names (PutObject 20, DeleteObject 23; UploadPart 31;
+    // Create 30, Abort 34; Complete 33). d3 then ties the token's binding to the same operation, so a token minted for
+    // one never admits another (a Read target is GET 21 or HEAD 22, both read-only, and is left to the token's kind)
     // SEAM-14 INV-AUZ-31: the token binds the operation; storage refuses one presented for another
     let expected_operation = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Put(_)) => Some(authority::op::PUT_OBJECT),
+        Some(px::target_identity::Kind::Delete(_)) => Some(authority::op::DELETE_OBJECT),
         Some(px::target_identity::Kind::Part(_)) => Some(authority::op::UPLOAD_PART),
         Some(px::target_identity::Kind::Complete(_)) => {
             Some(authority::op::COMPLETE_MULTIPART_UPLOAD)
