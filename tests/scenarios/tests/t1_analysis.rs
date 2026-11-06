@@ -1492,7 +1492,18 @@ print(json.dumps(out))
     );
     assert_eq!(r["base"]["write"]["1M"]["aggregate_over_sum"], 0.75);
     assert!(v(&r["gap"]).starts_with("neither"), "{r}");
+    // printed with the measured figures: 1M 3.7 / 4.0 = 92.5 %, spread 0.00 %; 4M 3.2 / 4.005 = 79.9 %, spread 0.25 %
+    assert!(
+        v(&r["gap"]).contains("1M aggregate 92.5 % of the sum, device spread 0.00 %")
+            && v(&r["gap"]).contains("4M aggregate 79.9 % of the sum, device spread 0.25 %"),
+        "{r}"
+    );
     assert!(v(&r["uneven"]).starts_with("neither"), "{r}");
+    // 1M: 3.0 / 3.9 = 76.9 %, spread 0.1 / 2.0 = 5.00 %
+    assert!(
+        v(&r["uneven"]).contains("1M aggregate 76.9 % of the sum, device spread 5.00 %"),
+        "{r}"
+    );
     assert!(v(&r["missing"]).starts_with("NoData") && v(&r["missing"]).contains("4M-m1-read"));
     assert!(v(&r["red"]["write"]).contains("red (A6.1)"), "{r}");
     assert_eq!(r["t0_other"], json!([true, true, true]), "{r}");
