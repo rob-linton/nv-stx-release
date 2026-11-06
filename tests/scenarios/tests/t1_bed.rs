@@ -340,6 +340,36 @@ fn background_rows_combine_both_hosts_and_fail_closed() {
     );
 }
 
+/// The post-populate settle wait (T1-37 r4: MinIO's first GET run lost every window to a transient background, and
+/// A3.13 never pairs a re-run's windows). It is quiet only when both hosts bracket the last span and their summed
+/// non-arm CPU, computed the §6 way, is at most the bound. A busy host, an unbracketed span and an empty host are not
+/// quiet, and a half-written sampler line is skipped, never parsed.
+#[test]
+fn the_settle_wait_is_quiet_only_on_a_measured_span_under_the_bound() {
+    let r = py("from t1_bed import settled, jsonl_lines\n\
+         def h(t0, n, busy_per_s, ours_per_s):\n\
+         \x20   return [{'t': t0 + i, 'busy': int(i * busy_per_s * 100), 'steal': 0, 'total': 100 * (i + 1), 'nic': {},\n\
+         \x20            'pids': {'7': int(i * ours_per_s * 100)}, 'clk_tck': 100} for i in range(n)]\n\
+         quiet = {'storage': h(0, 40, 2.3, 2.0), 'client': h(0.5, 40, 0.1, 0.0)}\n\
+         busy = {'storage': h(0, 40, 2.9, 2.0), 'client': h(0.5, 40, 0.1, 0.0)}\n\
+         short = {'storage': h(0, 10, 0.0, 0.0), 'client': h(0, 10, 0.0, 0.0)}\n\
+         text = '\\n'.join(json.dumps(x) for x in h(0, 3, 1, 0)) + '\\n{\"t\": 3, \"bu'\n\
+         print(json.dumps({'quiet': settled(quiet, 30, 0.5), 'busy': settled(busy, 30, 0.5),\n\
+         \x20   'short': settled(short, 30, 0.5), 'empty': settled({'storage': [], 'client': h(0, 40, 0, 0)}, 30, 0.5),\n\
+         \x20   'lines': len(jsonl_lines(text))}))");
+    // storage 0.3 + client 0.1 = 0.4 CPU-s/s outside the arm: quiet
+    assert_eq!(r["quiet"][0], json!(true), "{r}");
+    assert!((r["quiet"][1].as_f64().unwrap() - 0.4).abs() < 0.02, "{r}");
+    // storage 0.9 + client 0.1 = 1.0 > 0.5: not quiet, with its figure
+    assert_eq!(r["busy"][0], json!(false), "{r}");
+    assert!((r["busy"][1].as_f64().unwrap() - 1.0).abs() < 0.02, "{r}");
+    // 9 s of samples cannot bracket a 30 s span, and a host with no samples is unmeasured: never quiet
+    assert_eq!(r["short"], json!([false, null]));
+    assert_eq!(r["empty"], json!([false, null]));
+    // the line being written is skipped
+    assert_eq!(r["lines"], json!(3));
+}
+
 /// No host address reaches a record: every file under the outbox has the known addresses replaced by role tokens,
 /// and the pass fails (exit 3) if any is left (it cannot be, here; the PRESERVE half is loopback, which is kept).
 #[test]

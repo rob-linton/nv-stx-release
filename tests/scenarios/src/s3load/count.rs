@@ -78,12 +78,21 @@ pub fn check_get(
     Ok(())
 }
 
+/// How many transport error texts a tally keeps (the first ones, in completion order).
+pub const TRANSPORT_SAMPLE: usize = 4;
+/// The longest transport error text kept, in characters.
+pub const TRANSPORT_TEXT_MAX: usize = 240;
+
 /// Credited bytes and objects, and refusals by reason.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tally {
     pub credited_bytes: u64,
     pub credited_objects: u64,
     pub refused: BTreeMap<String, u64>,
+    /// The first [`TRANSPORT_SAMPLE`] texts of the `transport` refusals, a read-back's included. A `transport` count
+    /// alone cannot say why the request got no complete response (T1-37 r4's one refused PUT, D36 T1-37 plan §2.2).
+    /// It is record-only: the count in `refused` stays the figure, and nothing is decided on the text.
+    pub transport_errors: Vec<String>,
 }
 
 impl Tally {
@@ -94,6 +103,16 @@ impl Tally {
 
     pub fn refuse(&mut self, r: &Refusal) {
         *self.refused.entry(r.label()).or_default() += 1;
+        let mut cur = r;
+        while let Refusal::ReadbackFailed(inner) = cur {
+            cur = inner;
+        }
+        if let Refusal::Transport(text) = cur
+            && self.transport_errors.len() < TRANSPORT_SAMPLE
+        {
+            self.transport_errors
+                .push(text.chars().take(TRANSPORT_TEXT_MAX).collect());
+        }
     }
 
     pub fn refused_total(&self) -> u64 {
@@ -161,5 +180,32 @@ mod tests {
             (128, 2, 2)
         );
         assert_eq!(t.refused.get("readback-digest-mismatch"), Some(&1));
+        // no transport refusal, no text
+        assert!(t.transport_errors.is_empty());
+    }
+
+    #[test]
+    fn transport_refusals_keep_their_first_texts_bounded() {
+        let mut t = Tally::default();
+        t.refuse(&Refusal::Status(503)); // a status refusal has no transport text
+        t.refuse(&Refusal::Transport(
+            "read response: connection reset".into(),
+        ));
+        t.refuse(&Refusal::ReadbackFailed(Box::new(Refusal::Transport(
+            "x".repeat(TRANSPORT_TEXT_MAX + 50),
+        ))));
+        for i in 0..5 {
+            t.refuse(&Refusal::Transport(format!("timeout {i}")));
+        }
+        assert_eq!(t.refused.get("transport"), Some(&6), "every one is counted");
+        assert_eq!(t.refused.get("readback-transport"), Some(&1));
+        assert_eq!(
+            t.transport_errors.len(),
+            TRANSPORT_SAMPLE,
+            "the texts are capped"
+        );
+        assert_eq!(t.transport_errors[0], "read response: connection reset");
+        assert_eq!(t.transport_errors[1].chars().count(), TRANSPORT_TEXT_MAX);
+        assert_eq!(t.transport_errors[2], "timeout 0");
     }
 }
