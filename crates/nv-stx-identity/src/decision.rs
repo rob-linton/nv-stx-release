@@ -13,10 +13,13 @@ pub mod signer;
 #[cfg(feature = "bed-files")]
 pub mod signers;
 
+/// The raw, unguarded signer: bed and test fixtures only (a product build signs through `signer::AdmissionSigner`).
+#[cfg(feature = "bed-files")]
+pub use codec::sign_decision;
 pub use codec::{
     AdmissionDecision, DecisionClaim, DecisionCommon, DecisionError, DecisionKind, DecisionMode,
     MemberKey, NamespaceScope, Separation, ServiceScope, ServiceTerms, VerifiedDecision,
-    VerifyContext, sign_decision, verify_decision,
+    VerifyContext, verify_decision,
 };
 
 use crate::evidence::{IdCode, IdentityTypes};

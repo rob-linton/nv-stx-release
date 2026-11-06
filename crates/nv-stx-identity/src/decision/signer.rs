@@ -7,13 +7,15 @@
 //! - Only device decisions (kind 1) are signed here; service decisions are outside the prototype.
 //! - Every refusal returns before any signature work, so a refused request yields no bytes.
 //!
-//! `services/nv-stx-verifier` (DEV-3) is the product home; this module is what it will call.
+//! `services/nv-stx-verifier` (DEV-3) is the product home; this module is what it will call. The raw
+//! `codec::sign_decision` exists only under `bed-files` (bed and test fixtures), so a product build has no other way
+//! to sign a decision.
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::EcdsaKeyPair;
 
 use super::SelfApprovalGuard;
-use super::codec::{AdmissionDecision, DecisionError, sign_decision};
+use super::codec::{AdmissionDecision, DecisionError, sign_unchecked};
 use crate::evidence::{IdCode, IdentityTypes};
 
 /// Why the signer produced no decision.
@@ -89,7 +91,7 @@ impl<T: IdentityTypes<NodeId = [u8; 16]>> AdmissionSigner<T> {
         self.guard
             .check_device_decision(&d.common.node_id, requester, verdict_origin)
             .map_err(|_| SignRefusal::SelfApproval)?;
-        sign_decision(d, |tbs| {
+        sign_unchecked(d, |tbs| {
             self.key
                 .sign(&self.rng, tbs)
                 .ok()

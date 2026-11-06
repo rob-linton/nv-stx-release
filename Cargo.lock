@@ -2392,6 +2392,7 @@ dependencies = [
  "nv-stx-config",
  "nv-stx-dcbor",
  "nv-stx-errors",
+ "nv-stx-identity",
  "nv-stx-net",
  "nv-stx-types",
  "rcgen",
