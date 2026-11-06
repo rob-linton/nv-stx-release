@@ -437,24 +437,62 @@ pub(crate) fn spawn(path: &Path, id: StorageId, script: Script) -> std::thread::
     rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
     let path: PathBuf = path.to_path_buf();
     std::thread::spawn(move || {
-        let start = Instant::now();
-        let sock = loop {
-            match listener.accept() {
-                Ok(s) => break s,
-                Err(_) if start.elapsed() < Duration::from_secs(30) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => return Report::default(),
-            }
+        let Some(sock) = accept_within(&listener) else {
+            return Report::default();
         };
-        rustix::net::sockopt::set_socket_timeout(
-            &sock,
-            rustix::net::sockopt::Timeout::Recv,
-            Some(Duration::from_secs(30)),
-        )
-        .expect("timeout");
         serve(&sock, &path, &id, &script)
     })
+}
+
+/// [`spawn`], then the next connection with `then` once the first has ended: a session lost after READY and the one
+/// the lb forms in its place. The second report is the default if the lb never connects again within 30 s.
+#[allow(
+    dead_code,
+    reason = "only lb_ready's re-established session test serves a second connection"
+)]
+pub(crate) fn spawn_then(
+    path: &Path,
+    id: StorageId,
+    first: Script,
+    then: Script,
+) -> std::thread::JoinHandle<(Report, Report)> {
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("socket dir");
+    let _ = std::fs::remove_file(path);
+    let listener = SeqpacketListener::bind(path, 0o600).expect("bind");
+    rustix::io::ioctl_fionbio(&listener, true).expect("non-blocking listener");
+    let path: PathBuf = path.to_path_buf();
+    std::thread::spawn(move || {
+        let Some(sock) = accept_within(&listener) else {
+            return (Report::default(), Report::default());
+        };
+        let one = serve(&sock, &path, &id, &first);
+        drop(sock);
+        let Some(sock) = accept_within(&listener) else {
+            return (one, Report::default());
+        };
+        (one, serve(&sock, &path, &id, &then))
+    })
+}
+
+/// The next connection, with a 30 s receive timeout; `None` after 30 s without one.
+fn accept_within(listener: &SeqpacketListener) -> Option<SeqpacketSocket> {
+    let start = Instant::now();
+    let sock = loop {
+        match listener.accept() {
+            Ok(s) => break s,
+            Err(_) if start.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    };
+    rustix::net::sockopt::set_socket_timeout(
+        &sock,
+        rustix::net::sockopt::Timeout::Recv,
+        Some(Duration::from_secs(30)),
+    )
+    .expect("timeout");
+    Some(sock)
 }
 
 /// The real storage's usage check on the lb's chain (`cert::verify_chain_to_bundle` with `KeyUsage::client_auth()`),

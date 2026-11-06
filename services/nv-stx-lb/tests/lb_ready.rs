@@ -91,6 +91,10 @@ enum Storage {
     /// (P5-3d-2) The in-process acceptor answering META from the storage double.
     #[cfg(feature = "provider-cp-021")]
     Meta(Arc<double::Double>),
+    /// The first session closes at once after its handshake (lost after READY); the next connection is served like
+    /// [`Storage::Meta`]. The report is the second session's.
+    #[cfg(feature = "provider-cp-021")]
+    LostThenMeta(Arc<double::Double>),
 }
 
 /// One bed: its files, config, notification socket and storage side.
@@ -199,6 +203,19 @@ fn case_with(tag: &str, storage: Storage, port: u16, endpoints: bool) -> Case {
                 d.respond(seen.method, &seen.namespace, &seen.body)
             }));
             (Some(acceptor::spawn(&sock, st, s)), None)
+        }
+        #[cfg(feature = "provider-cp-021")]
+        Storage::LostThenMeta(d) => {
+            let first = Script::conformant(&st);
+            let mut then = Script::meta(&st, Vec::new());
+            then.policy_state = true;
+            then.responder = Some(Arc::new(move |seen: &acceptor::MetaSeen, _| {
+                d.respond(seen.method, &seen.namespace, &seen.body)
+            }));
+            let both = acceptor::spawn_then(&sock, st, first, then);
+            let second =
+                std::thread::spawn(move || both.join().expect("harness: the acceptor thread").1);
+            (Some(second), None)
         }
         Storage::Watch => {
             std::fs::create_dir_all(sock.parent().expect("parent")).expect("dir");
@@ -591,7 +608,10 @@ fn no_storage_is_75_never_ready_and_nothing_listens() {
     assert_eq!(code, want);
 }
 
-/// L3 DENY: the session lost after READY is 75 (never READY without a session), and no STOPPING=1.
+/// L3 DENY: in the zero-plugin build (no S3 front end, the not-ready 503 only), the session lost after READY is 75
+/// (never READY without a session), and no STOPPING=1. With CP-021 the lb re-establishes it instead and keeps serving
+/// (`a_session_lost_after_ready_is_re_established_and_the_lb_still_serves`).
+#[cfg(not(feature = "provider-cp-021"))]
 #[test]
 fn a_session_lost_after_ready_is_75() {
     let mut c = case(
@@ -611,6 +631,75 @@ fn a_session_lost_after_ready_is_75() {
         "no STOPPING=1 for a lost session"
     );
     assert_eq!(c.storage_report().finish_verified, Some(true));
+}
+
+/// XO order, 6 November 2026 (S1.13 on b1: a 20 s TiKV stall timed the lb's storage session out, the lb exited and S3
+/// refused connections until a restart): a storage session lost after READY is re-established in its place and the lb
+/// keeps serving. Storage closes the first session at once after its handshake; the lb never exits, requests in the
+/// gap are refused with a 5xx (never a success), and `HEAD /own` is then 200 over the re-established session. A stop
+/// still ends the lb with 0.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn a_session_lost_after_ready_is_re_established_and_the_lb_still_serves() {
+    use double::{Cred, CredState, Double, READ_POLICY_STATE};
+    let d = Arc::new(Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![(NAMESPACE, b"own".to_vec(), OWNER)],
+    ));
+    let mut c = case("l17", Storage::LostThenMeta(Arc::clone(&d)), free_port());
+    let mut lb = c.spawn();
+    if unmapped_in("l17") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(c.ready(&mut lb, START_WAIT), "READY=1 first");
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut gap = Vec::new();
+    loop {
+        assert!(
+            matches!(lb.0.try_wait(), Ok(None)),
+            "the lb never exits for a lost session (gap: {gap:?})"
+        );
+        let r = exchange(
+            &c,
+            ServerName::try_from(NAME).expect("name"),
+            &signed_request("HEAD", "/own", SECRET),
+        );
+        let status = r.response.map_or_else(
+            |e| format!("no response: {e}"),
+            |r| split(&r).0.lines().next().unwrap_or_default().to_owned(),
+        );
+        if status.starts_with("HTTP/1.1 200 ") {
+            break;
+        }
+        gap.push(status);
+        assert!(
+            Instant::now() < end,
+            "never served again within 20 s: {gap:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    eprintln!("lb_ready: l17: answers before the session was re-established: {gap:?}");
+    assert!(
+        gap.iter().all(|s| s.starts_with("HTTP/1.1 5")),
+        "a request in the gap is refused with a 5xx, never a success or a reset: {gap:?}"
+    );
+    assert!(
+        d.calls(READ_POLICY_STATE) >= 2,
+        "served over the re-established session: authorized over its policy reads"
+    );
+    sigterm(&lb);
+    assert_eq!(
+        exit(&mut lb, Duration::from_secs(10)),
+        0,
+        "a stop still ends the lb"
+    );
+    let _ = c.storage_report();
 }
 
 /// L4 DENY: a bad admission file is 78 before anything connects: no HELLO, so no session and no bind; never READY.

@@ -249,6 +249,11 @@ impl Client {
         let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
         (Client { commands, features }, Box::new(queue))
     }
+
+    /// Whether `other` is a handle on the same session task.
+    pub(crate) fn same(&self, other: &Client) -> bool {
+        self.commands.same_channel(&other.commands)
+    }
 }
 
 /// One of the lb's open streams: its frames, in order.
