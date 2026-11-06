@@ -126,7 +126,7 @@ fn remote(port: u16, ca: PathBuf) -> Remote {
         port,
         ca_file: ca,
         token_file: None,
-        path: "/v1/health",
+        command: Command::HealthShow,
     }
 }
 
@@ -173,8 +173,8 @@ fn argv_and_endpoints() {
     ])
     .unwrap();
     assert_eq!(
-        (ok.host.as_str(), ok.port, ok.path),
-        ("127.0.0.1", 7443, "/v1/health")
+        (ok.host.as_str(), ok.port, &ok.command),
+        ("127.0.0.1", 7443, &Command::HealthShow)
     );
     assert_eq!(
         parse_endpoint("https://[::1]:7443/"),
@@ -345,5 +345,111 @@ fn the_token_file_is_0600_and_becomes_the_bearer() {
     ])
     .unwrap();
     assert_eq!(ok.token_file.as_deref(), Some(Path::new("/t")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+const PU: &str = "pu_00000000000000000000000001";
+
+/// The `plugins` grammar (SEAM-17 §3.24.1): upload with and without `--resume`, uploads show and delete. DENY: a
+/// missing file or ID, an ID that is not `pu_…`, `--resume` outside upload, an unknown verb.
+#[test]
+fn the_plugins_upload_grammar() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["plugins", "upload", "a.nvx"]),
+        Ok(Command::Upload {
+            file: PathBuf::from("a.nvx"),
+            resume: None
+        })
+    );
+    assert_eq!(
+        parse(&["plugins", "upload", "a.nvx", "--resume", PU]),
+        Ok(Command::Upload {
+            file: PathBuf::from("a.nvx"),
+            resume: Some(PU.to_owned())
+        })
+    );
+    assert_eq!(
+        parse(&["--resume", PU, "plugins", "upload", "a.nvx"]),
+        parse(&["plugins", "upload", "a.nvx", "--resume", PU])
+    );
+    assert_eq!(
+        parse(&["plugins", "uploads", "show", PU]),
+        Ok(Command::UploadShow(PU.to_owned()))
+    );
+    assert_eq!(
+        parse(&["plugins", "uploads", "delete", PU]),
+        Ok(Command::UploadDelete(PU.to_owned()))
+    );
+    for bad in [
+        &["plugins", "upload"][..],
+        &["plugins", "upload", "a.nvx", "b.nvx"],
+        &["plugins", "upload", "a.nvx", "--resume", "pu_x"],
+        &["plugins", "upload", "a.nvx", "--resume"],
+        &["plugins", "uploads", "show"],
+        &[
+            "plugins",
+            "uploads",
+            "show",
+            "bk_00000000000000000000000001",
+        ],
+        &["plugins", "uploads", "delete", "../x"],
+        &["plugins", "uploads", "show", PU, "--resume", PU],
+        &["health", "show", "--resume", PU],
+        &["plugins", "uploads", "list"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/formats/fixtures/artifact")
+}
+
+/// The reservation is read from the artifact (container §2, §3). The oracle is the fixture's `.expect.json`, written
+/// by the reference generator (`tools/fixture-ref/nvx.py`), not by this reader.
+#[test]
+fn the_reservation_comes_from_the_artifact() {
+    let path = fixtures().join("generic-x86-64-signed-fixture.nvx");
+    let expect: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixtures().join("generic-x86-64-signed-fixture.expect.json")).unwrap(),
+    )
+    .unwrap();
+    let (_, r) = upload::read_artifact(&path).unwrap();
+    assert_eq!(
+        r.expected_digest.to_string(),
+        expect["runs"][0]["expected_digest"].as_str().unwrap()
+    );
+    assert_eq!(
+        (
+            r.release.package_id.as_str(),
+            r.release.version.as_str(),
+            r.release.release_id.as_str(),
+            r.artifact_kind.as_str()
+        ),
+        ("nv-stx-fixture", "0.3.0", "fixture-0.3.0", "core")
+    );
+    assert_eq!(r.total_size, std::fs::metadata(&path).unwrap().len());
+    assert_eq!(r.expires_in_s, None);
+
+    // DENY: what the reader cannot read is refused before any connection
+    let d = tmp("artifact");
+    std::fs::create_dir_all(&d).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut swapped = bytes.clone();
+    swapped[0..10].copy_from_slice(b"nvx-layouT");
+    for (name, content) in [
+        ("empty.nvx", Vec::new()),
+        ("short.nvx", bytes[..700].to_vec()),
+        ("renamed.nvx", swapped),
+        ("text.nvx", b"not a tar file".repeat(64)),
+    ] {
+        let p = d.join(name);
+        std::fs::write(&p, content).unwrap();
+        assert!(upload::read_artifact(&p).is_err(), "{name}");
+    }
+    assert!(upload::read_artifact(&d).is_err(), "a directory");
+    assert!(upload::read_artifact(&d.join("absent.nvx")).is_err());
     let _ = std::fs::remove_dir_all(d);
 }

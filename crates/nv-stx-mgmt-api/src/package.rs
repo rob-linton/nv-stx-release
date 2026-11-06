@@ -5,10 +5,16 @@
 //! flattened `ResourceMeta`, and has no `bound_to` yet (the binding is the reserving principal, kept by the host).
 //! `failure` is the inspectable outcome of a failed verification. `ReleaseIdentity.package_id` is the manifest's
 //! `name`.
+//!
+//! S1.7 PR-3 adds the pure client half: [`UploadClient`] (the request bytes), [`missing_chunks`] (the resume plan from
+//! the server's `received`) and the digest-derived idempotency keys, shared by `nv-stxctl plugins upload` and the
+//! agent's router tests.
 
+use nv_stx_types::id::PackageUploadId;
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use serde::{Deserialize, Serialize};
 
+use crate::health::{RequestError, request_head};
 use crate::meta::Rfc3339Millis;
 
 /// The uploads collection (SEAM-17 §3.14.2).
@@ -112,12 +118,292 @@ pub struct UploadSession {
     pub failure: Option<UploadFailure>,
 }
 
+/// The requests an upload client sends (S1.7 PR-3; one definition for `nv-stxctl plugins upload` and the agent's router
+/// tests, as [`crate::health::get_request`] is for `health show`). Pure: the bytes only, no I/O. Every request carries
+/// `Connection: close`, so each one goes on its own connection.
+#[derive(Clone, Copy, Debug)]
+pub struct UploadClient<'a> {
+    /// The `Host` header value.
+    pub host_header: &'a str,
+    /// The session's access token, sent as `Authorization: Bearer`.
+    pub bearer: Option<&'a str>,
+    /// The `User-Agent` header value.
+    pub user_agent: &'a str,
+}
+
+impl UploadClient<'_> {
+    fn head(
+        &self,
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<String, RequestError> {
+        request_head(
+            method,
+            path,
+            self.host_header,
+            self.bearer,
+            self.user_agent,
+            extra,
+        )
+    }
+
+    /// `POST` [`UPLOADS_PATH`] with the reservation's JSON text `body`, under `idempotency_key`; the body follows the
+    /// head in the returned bytes.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn reserve(&self, idempotency_key: &str, body: &str) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = body.len().to_string();
+        let head = self.head(
+            "POST",
+            UPLOADS_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )?;
+        Ok(head + body)
+    }
+
+    /// The head of `PUT .../{upload_id}/chunks/{offset}` for a chunk of `len` bytes whose SHA-256 is `chunk_sha256`;
+    /// the caller sends the chunk's bytes after it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed upload ID.
+    pub fn chunk_head(
+        &self,
+        upload_id: &str,
+        offset: u64,
+        chunk_sha256: &[u8; 32],
+        len: u64,
+    ) -> Result<String, RequestError> {
+        let path = format!("{}/chunks/{offset}", session_path(upload_id)?);
+        let (digest, len) = (hex(chunk_sha256), len.to_string());
+        self.head(
+            "PUT",
+            &path,
+            &[
+                (CHUNK_SHA256_HEADER, &digest),
+                ("Content-Type", "application/octet-stream"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// `GET .../{upload_id}`.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed upload ID.
+    pub fn session(&self, upload_id: &str) -> Result<String, RequestError> {
+        self.head("GET", &session_path(upload_id)?, &[])
+    }
+
+    /// `POST .../{upload_id}/complete` under `idempotency_key`, with an empty body.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, a malformed upload ID or key.
+    pub fn complete(&self, upload_id: &str, idempotency_key: &str) -> Result<String, RequestError> {
+        let path = format!("{}/complete", session_path(upload_id)?);
+        let key = idempotency(idempotency_key)?;
+        self.head(
+            "POST",
+            &path,
+            &[("Idempotency-Key", key), ("Content-Length", "0")],
+        )
+    }
+
+    /// `DELETE .../{upload_id}`, with an empty body.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed upload ID.
+    pub fn delete(&self, upload_id: &str) -> Result<String, RequestError> {
+        self.head(
+            "DELETE",
+            &session_path(upload_id)?,
+            &[("Content-Length", "0")],
+        )
+    }
+}
+
+/// `UPLOADS_PATH/{upload_id}`, for the canonical SEAM-02 text of a `PackageUploadId` only (nothing else reaches a
+/// request line).
+fn session_path(upload_id: &str) -> Result<String, RequestError> {
+    PackageUploadId::parse_text(upload_id).map_err(|_| RequestError::UploadId)?;
+    Ok(format!("{UPLOADS_PATH}/{upload_id}"))
+}
+
+/// A SEAM-20 §3.14 `Idempotency-Key`: 16-128 bytes of `[A-Za-z0-9._~-]`.
+fn idempotency(key: &str) -> Result<&str, RequestError> {
+    let ok = (16..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'));
+    ok.then_some(key).ok_or(RequestError::IdempotencyKey)
+}
+
+/// Lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0x0f])
+        .filter_map(|n| char::from_digit(u32::from(n), 16))
+        .collect()
+}
+
+/// The reservation's `Idempotency-Key` for the artifact `digest`: `ik_nvstxctl_r_` and the digest's first 32 hex
+/// digits. A retried client run replays the same reservation instead of opening a second session.
+pub fn reserve_idempotency_key(digest: &ArtifactDigest) -> String {
+    format!(
+        "ik_nvstxctl_r_{}",
+        hex(digest.as_bytes().get(..16).unwrap_or_default())
+    )
+}
+
+/// The completion's `Idempotency-Key` for the artifact `digest`: `ik_nvstxctl_c_` and the digest's first 32 hex digits.
+pub fn complete_idempotency_key(digest: &ArtifactDigest) -> String {
+    format!(
+        "ik_nvstxctl_c_{}",
+        hex(digest.as_bytes().get(..16).unwrap_or_default())
+    )
+}
+
+/// The ranges of `0..total_size` that `received` does not cover, ascending, each at most `max_chunk_bytes` long (a
+/// bound of 0 is read as 1). A client plans a resume from the server's `received`, never from its own state.
+pub fn missing_chunks(
+    total_size: u64,
+    received: &[ByteRange],
+    max_chunk_bytes: u32,
+) -> Vec<ByteRange> {
+    let step = u64::from(max_chunk_bytes.max(1));
+    let mut have: Vec<ByteRange> = received.to_vec();
+    have.sort_by_key(|r| r.start);
+    let mut gaps = Vec::new();
+    let mut split = |start: u64, end: u64| {
+        let mut at = start;
+        while at < end {
+            let next = at.saturating_add(step).min(end);
+            gaps.push(ByteRange {
+                start: at,
+                end: next,
+            });
+            at = next;
+        }
+    };
+    let mut at = 0u64;
+    for r in have {
+        let (start, end) = (r.start.min(total_size), r.end.min(total_size));
+        if start > at {
+            split(at, start);
+        }
+        at = at.max(end);
+    }
+    split(at, total_size);
+    gaps
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
     use serde_json::json;
+
+    fn r(start: u64, end: u64) -> ByteRange {
+        ByteRange { start, end }
+    }
+
+    #[test]
+    fn missing_chunks_are_the_gaps_split_at_the_bound() {
+        // empty: the whole artifact, split
+        assert_eq!(missing_chunks(10, &[], 4), vec![r(0, 4), r(4, 8), r(8, 10)]);
+        // partial: only the gaps, in order, whatever order the ranges came in
+        assert_eq!(
+            missing_chunks(10, &[r(6, 8), r(2, 4)], 4),
+            vec![r(0, 2), r(4, 6), r(8, 10)]
+        );
+        // full: nothing
+        assert!(missing_chunks(10, &[r(0, 10)], 4).is_empty());
+        assert!(missing_chunks(0, &[], 4).is_empty());
+        // a gap longer than the bound splits exactly at it
+        assert_eq!(missing_chunks(9, &[r(0, 1)], 4), vec![r(1, 5), r(5, 9)]);
+        // a bound of 0 never loops
+        assert_eq!(missing_chunks(2, &[], 0), vec![r(0, 1), r(1, 2)]);
+    }
+
+    #[test]
+    fn the_client_requests_are_the_route_bytes() {
+        let c = UploadClient {
+            host_header: "node:7443",
+            bearer: Some("nvx1a_abc"),
+            user_agent: "t/1",
+        };
+        let id = "pu_00000000000000000000000001";
+        let body = r#"{"total_size":1}"#;
+        let req = c.reserve("ik_nvstxctl_r_0123456789abcdef", body).unwrap();
+        assert!(
+            req.starts_with("POST /v1/system/plugin-packages/uploads HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(req.contains("\r\nIdempotency-Key: ik_nvstxctl_r_0123456789abcdef\r\n"));
+        assert!(req.contains("\r\nContent-Length: 16\r\n"));
+        assert!(req.ends_with(&format!("\r\n\r\n{body}")));
+        let head = c.chunk_head(id, 5, &[0xab; 32], 3).unwrap();
+        assert!(head.starts_with(&format!("PUT {UPLOADS_PATH}/{id}/chunks/5 HTTP/1.1\r\n")));
+        assert!(head.contains(&format!("\r\nnv-stx-chunk-sha256: {}\r\n", "ab".repeat(32))));
+        assert!(head.contains("\r\nContent-Length: 3\r\n") && head.ends_with("\r\n\r\n"));
+        assert!(
+            c.session(id)
+                .unwrap()
+                .starts_with(&format!("GET {UPLOADS_PATH}/{id} HTTP/1.1\r\n"))
+        );
+        assert!(
+            c.complete(id, "ik_complete_0123456789")
+                .unwrap()
+                .starts_with(&format!("POST {UPLOADS_PATH}/{id}/complete HTTP/1.1\r\n"))
+        );
+        assert!(
+            c.delete(id)
+                .unwrap()
+                .starts_with(&format!("DELETE {UPLOADS_PATH}/{id} HTTP/1.1\r\n"))
+        );
+        // refusals: an ID that is not a pu_ text, a key outside SEAM-20's shape, a token that could end the header
+        for bad in [
+            "",
+            "pu_x",
+            "bk_00000000000000000000000001",
+            "pu_00000000000000000000000001/../x",
+            "pu_00000000000000000000000000",
+        ] {
+            assert_eq!(c.session(bad), Err(RequestError::UploadId), "{bad:?}");
+        }
+        for bad in ["short", "ik_has space_0123456", &"k".repeat(129)] {
+            assert_eq!(
+                c.complete(id, bad),
+                Err(RequestError::IdempotencyKey),
+                "{bad:?}"
+            );
+        }
+        let evil = UploadClient {
+            bearer: Some("a\r\nX: 1"),
+            ..c
+        };
+        assert_eq!(evil.delete(id), Err(RequestError::Token));
+        let d: ArtifactDigest =
+            "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            reserve_idempotency_key(&d),
+            "ik_nvstxctl_r_00112233445566778899aabbccddeeff"
+        );
+        assert_eq!(
+            complete_idempotency_key(&d),
+            "ik_nvstxctl_c_00112233445566778899aabbccddeeff"
+        );
+    }
 
     const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 

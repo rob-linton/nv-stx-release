@@ -840,3 +840,192 @@ fn an_idle_agent_wakes_only_for_the_watchdog() {
     let st = wait_exit(&mut child, Duration::from_secs(5));
     assert_eq!(st.code(), Some(0), "{st:?}");
 }
+
+/// EX-D0-02 card dry read, argv half (every build): `--probe-facts` with any other argument is 64.
+#[test]
+fn probe_facts_with_another_argument_exits_64() {
+    healthy();
+    for bad in [
+        &["--probe-facts", "extra"][..],
+        &["--probe-facts", "--probe-facts"],
+        &["--probe-facts", "--version"],
+        &["--probe-facts", "--config", "/x"],
+        &["--config", "/x", "--probe-facts"],
+    ] {
+        let (code, err) = run(bad, &[]);
+        assert_eq!(code, 64, "{bad:?}: {err}");
+        assert!(err.contains("exit 64"), "{bad:?}: {err}");
+    }
+}
+
+/// `--probe-facts` over a probe root: (exit code, stdout, stderr). A hang or a signal death is a harness failure.
+#[cfg(all(feature = "bed-probe-root", not(feature = "generic")))]
+fn probe_facts(root: &Path) -> (i32, String, String) {
+    let mut child = Command::new(BIN)
+        .args(["--probe-facts", "--probe-root", root.to_str().unwrap()])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("harness: cannot exec {BIN} (NO DATA): {e}"));
+    let status = wait_exit(&mut child, Duration::from_secs(20));
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    let err = stderr_of(&mut child);
+    let code = status.code().unwrap_or_else(|| {
+        panic!(
+            "harness: the agent died of signal {:?} nobody sent (NO DATA): {err}",
+            status.signal()
+        )
+    });
+    (code, out, err)
+}
+
+/// The bed's probe root (fsp01's OS files, and a card-facts file holding r2's VPD part number) plus the committed
+/// fsp01 sysfs and DOCA fixture (`tests/data/card-facts-fsp01/{sys,opt}`).
+#[cfg(all(feature = "bed-probe-root", not(feature = "generic")))]
+fn fsp01_probe_bed(tag: &str) -> bed::Bed {
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap_or_else(|e| {
+            panic!(
+                "harness: fixture {} unreadable (NO DATA): {e}",
+                from.display()
+            )
+        }) {
+            let e = e.unwrap();
+            let dst = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &dst);
+            } else {
+                std::fs::copy(e.path(), dst).unwrap();
+            }
+        }
+    }
+    let b = bed::new(tag);
+    for top in ["sys", "opt"] {
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/card-facts-fsp01")
+                .join(top),
+            &b.probe.join(top),
+        );
+    }
+    assert!(
+        b.probe.join("opt/mellanox/doca/VERSION").is_file()
+            && b.probe
+                .join("sys/class/net/pf0hpf/phys_port_name")
+                .is_file(),
+        "harness: fixture not copied (NO DATA)"
+    );
+    b
+}
+
+/// EX-D0-02 card dry read (bed build): `--probe-facts --probe-root <fsp01 fixture>` prints one line per fact in probe
+/// order, all seven card facts with fsp01's values read from the fixture's sysfs and DOCA files (oracle: the committed
+/// r3 BOM, whose part number is the DMI form; the bed's card-facts file holding r2's VPD form is never read), and
+/// exits 0. It writes nothing: the bed's state root is never created.
+#[cfg(all(feature = "bed-probe-root", not(feature = "generic")))]
+#[test]
+fn probe_facts_prints_the_fsp01_card_facts_and_exits_0() {
+    healthy();
+    let b = fsp01_probe_bed("pf-fsp01");
+    let r3 = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw"),
+    )
+    .unwrap_or_else(|e| panic!("harness: the fsp01 r3 BOM is not readable (NO DATA): {e}"));
+    let r3_field = |key: &str| {
+        let needle = format!("\"{key}\": \"");
+        let at = r3
+            .find(&needle)
+            .unwrap_or_else(|| panic!("harness: `{key}` not in r3 (NO DATA)"))
+            + needle.len();
+        r3[at..r3[at..].find('"').unwrap() + at].to_owned()
+    };
+    let (code, out, err) = probe_facts(&b.probe);
+    assert_eq!(code, 0, "{out}{err}");
+    let keys: Vec<&str> = out
+        .lines()
+        .map(|l| l.split_once('=').map_or(l, |(k, _)| k))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "triple",
+            "os",
+            "os.kernel",
+            "os.glibc",
+            "os.systemd",
+            "os.cgroup_mode",
+            "cpu_features",
+            "card.part_number",
+            "card.psid",
+            "card.generation",
+            "card.execution_mode",
+            "firmware",
+            "os.bsp",
+            "doca.release",
+        ],
+        "{out}"
+    );
+    for (key, bom_key) in [
+        ("card.part_number", "part_number"),
+        ("card.psid", "psid"),
+        ("card.generation", "generation"),
+        ("card.execution_mode", "execution_mode"),
+        ("firmware", "firmware"),
+        ("os.bsp", "bsp"),
+        // the first `"release"` in the record is `doca.release`
+        ("doca.release", "release"),
+        ("os.kernel", "kernel"),
+    ] {
+        let want = format!("{key}={}", r3_field(bom_key));
+        assert!(out.lines().any(|l| l == want), "{want}: {out}");
+    }
+    assert!(
+        out.lines()
+            .any(|l| l == "card.part_number=900-9D3B6-00CV-AA0"),
+        "harness: r3 part number: {out}"
+    );
+    assert!(
+        !out.contains("900-9D3B6-00CV-A_Ax"),
+        "the card-facts file is never read: {out}"
+    );
+    assert!(
+        out.bytes()
+            .all(|c| c == b'\n' || (b' '..=b'~').contains(&c))
+    );
+    assert!(!b.state.exists(), "--probe-facts wrote a state root");
+}
+
+/// EX-D0-02 card dry read DENY (bed build): with fsp01's host-PF representors removed the report says
+/// `card.execution_mode absent` and the agent exits 78 naming it on stderr, never a default mode.
+#[cfg(all(feature = "bed-probe-root", not(feature = "generic")))]
+#[test]
+fn probe_facts_without_host_pf_representors_exits_78_naming_the_execution_mode() {
+    healthy();
+    let b = fsp01_probe_bed("pf-norep");
+    for dev in ["pf0hpf", "pf1hpf"] {
+        std::fs::remove_dir_all(b.probe.join("sys/class/net").join(dev)).unwrap();
+    }
+    let (code, out, err) = probe_facts(&b.probe);
+    assert_eq!(code, 78, "{out}{err}");
+    assert!(
+        out.lines().any(|l| l == "card.execution_mode absent"),
+        "{out}"
+    );
+    assert!(
+        out.lines().any(|l| l == "card.psid=MT_0000000884"),
+        "the other facts still print: {out}"
+    );
+    assert!(err.contains("exit 78"), "{err}");
+    assert!(err.contains("card.execution_mode (absent)"), "{err}");
+    assert!(!b.state.exists(), "--probe-facts wrote a state root");
+}

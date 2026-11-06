@@ -20,6 +20,8 @@ nv-stx-provider-sdk = { workspace = true }
 # the `Exact` rational (confined to this crate, dependency-policy.toml)
 nv-stx-billing = { workspace = true }
 num-bigint = { workspace = true }
+# SEAM-02 IDs of the billing model (BillingAccountId, RatePlanVersionId, ...); parsed, never minted (no mint feature)
+nv-stx-types = { workspace = true }
 
 [lints]
 workspace = true

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_runtime::service::{RuntimeSpec, build_runtime};
 
-use super::serve::{Command, ServeArgs, parse_args, poll_once, watchdog_alive};
+use super::serve::{Command, ProbeFactsArgs, ServeArgs, parse_args, poll_once, watchdog_alive};
 
 fn args(a: &[&str]) -> Vec<OsString> {
     a.iter().map(OsString::from).collect()
@@ -53,6 +53,59 @@ fn argv_is_exactly_config_or_version() {
     }
     let e = parse_args(args(&["--nope"])).unwrap_err();
     assert!(e.to_string().starts_with("usage: nv-stx-agent"), "{e}");
+}
+
+/// EX-D0-02 card dry read: `--probe-facts` alone is the read-only report; with any other argument (a second
+/// `--probe-facts`, `--version`, `--config`, a stray word, `--preset-dir` or `--state-root`) it is a usage error (64).
+#[test]
+fn probe_facts_is_alone_or_a_usage_error() {
+    assert_eq!(
+        parse_args(args(&["--probe-facts"])),
+        Ok(Command::ProbeFacts(ProbeFactsArgs::default()))
+    );
+    for bad in [
+        &["--probe-facts", "--probe-facts"][..],
+        &["--probe-facts", "--version"],
+        &["--version", "--probe-facts"],
+        &["--probe-facts", "--config", "/a"],
+        &["--config", "/a", "--probe-facts"],
+        &["--probe-facts", "extra"],
+        &["--probe-facts", "--preset-dir", "/s"],
+        &["--probe-facts", "--state-root", "/t"],
+        &["--probe-facts="],
+    ] {
+        assert!(parse_args(args(bad)).is_err(), "{bad:?}");
+    }
+    let e = parse_args(args(&["--probe-facts", "x"])).unwrap_err();
+    assert!(e.to_string().starts_with("usage: nv-stx-agent"), "{e}");
+}
+
+/// `--probe-facts --probe-root <dir>`: accepted once with a non-empty value in the `bed-probe-root` build only.
+#[test]
+fn probe_facts_takes_the_probe_root_only_in_the_feature_build() {
+    let r = parse_args(args(&["--probe-facts", "--probe-root", "/r"]));
+    #[cfg(feature = "bed-probe-root")]
+    {
+        assert_eq!(
+            r,
+            Ok(Command::ProbeFacts(ProbeFactsArgs {
+                probe_root: Some(PathBuf::from("/r"))
+            }))
+        );
+        assert_eq!(
+            parse_args(args(&["--probe-root", "/r", "--probe-facts"])),
+            r
+        );
+        for bad in [
+            &["--probe-facts", "--probe-root"][..],
+            &["--probe-facts", "--probe-root", ""],
+            &["--probe-facts", "--probe-root", "/r", "--probe-root", "/q"],
+        ] {
+            assert!(parse_args(args(bad)).is_err(), "{bad:?}");
+        }
+    }
+    #[cfg(not(feature = "bed-probe-root"))]
+    assert!(r.is_err(), "{r:?}");
 }
 
 /// DENY (default build): the test-only flags do not exist without the sealed feature, so either is a usage error.

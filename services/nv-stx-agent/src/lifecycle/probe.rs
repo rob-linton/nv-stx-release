@@ -26,9 +26,27 @@
 //! - `cpu_features`: the `flags` (x86_64) or `Features` (aarch64) line of `/proc/cpuinfo`, the flags every processor
 //!   reports, mapped to the manifest's feature names by the table beside [`normalise_cpu_features`]; an unlisted flag
 //!   is ignored, and no cpuinfo is no features;
-//! - card part number, PSID, generation, execution mode, firmware, BSP and DOCA: no ruled unprivileged source, so
-//!   [`ProbeError::Absent`], and every node exits 78 naming them. Only the sealed test feature `bed-probe-root` reads
-//!   them from a fixture file below an injected root ([`PlatformProber::bed_probe_root`], SEAM-01 §3.5).
+//! - the card facts (EX-D0-02, the XO's ruling of 6 November 2026: the card's own interfaces, unprivileged, plain
+//!   files only, below the root), each in the fsp01 BOM's exact form or not at all:
+//!   - PSID: `board_id` of every `/sys/class/infiniband/mlx5_*` function (`MT_0000000884`);
+//!   - firmware: `fw_ver` of every such function (`32.50.1002`);
+//!   - generation: `hca_type` of every such function through [`GENERATIONS`] (`MT41692` is `bf3`), cross-checked
+//!     with the DMI `product_name`'s first word (`BlueField-3`);
+//!   - BSP: the DMI `bios_version` (`4.16.0.14075`);
+//!   - execution mode: `dpu` when some `/sys/class/net/*/phys_port_name` is a host-PF representor `c<N>pf<M>`
+//!     (this Arm is the eswitch manager of a host), else absent, never `nic` by default;
+//!   - part number: the DMI `product_sku` (`900-9D3B6-00CV-AA0`; the XO's ruling (b) of 7 November 2026: the
+//!     unprivileged DMI form is the compared one, mlxconfig's VPD form `900-9D3B6-00CV-A_Ax` is never read or
+//!     derived), one value of at most [`MAX_FACT`] printable-ASCII bytes;
+//!   - DOCA: the content of the DOCA install's root-owned 0644 `/opt/mellanox/doca/VERSION` (`3.5.0098`), at most
+//!     [`MAX_FACT`] bytes and exactly `<digits>(.<digits>)+`, else unreadable, never normalised (the dpkg
+//!     `doca-runtime` version `1-3.5.0098-1.26.07…` is not read);
+//!
+//!   both trimmed of one trailing newline only, an empty value unreadable, a missing file absent.
+//!
+//!   The functions must agree: a disagreement is [`ProbeError::Unreadable`], never "first wins". In a build with the
+//!   sealed test feature `bed-probe-root` the injected prober reads all seven from a fixture file below its root
+//!   instead ([`PlatformProber::bed_probe_root`], SEAM-01 §3.5), and that file wins there only.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -85,6 +103,19 @@ impl std::error::Error for MissingFacts {}
 const MAX_SMALL: u64 = 4 << 10;
 const MAX_TABLE: u64 = 4 << 20;
 const MAX_LIBC: u64 = 16 << 20;
+/// The most entries a sysfs class directory (`/sys/class/infiniband`, `/sys/class/net`) may hold; more is unreadable.
+const MAX_CLASS_ENTRIES: usize = 1024;
+/// The longest part number or DOCA release, in bytes (after one trailing newline is removed); longer is unreadable.
+const MAX_FACT: usize = 64;
+/// The DOCA install's release file (root-owned 0644 on fsp01, content `3.5.0098`).
+const DOCA_VERSION_FILE: &str = "/opt/mellanox/doca/VERSION";
+
+/// `hca_type` → (the DMI `product_name`'s first word, the BOM `card.generation`). The device ID is NVIDIA's: "`bf-dev`
+/// is 41686 for BlueField-2 or 41692 for BlueField-3" (BSP 4.16.0 "Updating Platform Firmware",
+/// `vendor/nvidia/docs/networking-docs.nvidia.com/bsp/4.16.0/updating-platform-firmware.md` L76); the generation code
+/// is the BOM's (`bf3`, `nv_stx_config::bom::Dimension::CardGeneration`). An `hca_type` not listed is unreadable,
+/// never mapped by guess.
+const GENERATIONS: &[(&str, &str, &str)] = &[("MT41692", "BlueField-3", "bf3")];
 
 /// The test-only card-facts file below an injected root (SEAM-19 §3.27, `bed-probe-root` scope).
 #[cfg(feature = "bed-probe-root")]
@@ -131,8 +162,9 @@ impl PlatformProber {
     }
 
     /// TEST-ONLY: the same root as [`Self::bed_probe_root`] without the injection bit, the DENY half of the card-facts
-    /// pair (the two differ in that one bit only).
-    #[cfg(test)]
+    /// pair (the two differ in that one bit only). In a `bed-probe-root` build it is also `--probe-facts --probe-root`'s
+    /// prober: the production sources below a fixture root, never the card-facts file.
+    #[cfg(any(test, feature = "bed-probe-root"))]
     pub(crate) fn uninjected_for_test(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
@@ -358,15 +390,130 @@ impl PlatformProber {
             .ok_or(ProbeError::Unreadable)
     }
 
-    /// One card fact. No production source is ruled, so it is absent; in a build with the sealed `bed-probe-root`
-    /// feature the injected prober reads it from the test-only card-facts file below its root.
-    fn card(&self, key: &'static str) -> Result<String, ProbeError> {
+    /// One card fact from the card's own sysfs and DOCA files below the root (module doc, "the card facts"). In a
+    /// build with the sealed `bed-probe-root` feature the injected prober reads it from the test-only card-facts file
+    /// below its root instead, and that file wins there only.
+    pub(crate) fn card(&self, key: &'static str) -> Result<String, ProbeError> {
         #[cfg(feature = "bed-probe-root")]
         if self.injected {
             return self.test_card_fact(key);
         }
-        let _ = (key, self.injected);
-        Err(ProbeError::Absent)
+        let _ = self.injected;
+        match key {
+            "psid" => self.ib_attr("board_id"),
+            "firmware" => self.ib_attr("fw_ver"),
+            "generation" => self.generation(),
+            "execution_mode" => self.execution_mode(),
+            "bsp" => self.dmi("bios_version"),
+            "part_number" => self.part_number(),
+            "doca" => self.doca_release(),
+            _ => Err(ProbeError::Absent),
+        }
+    }
+
+    /// The part number: the DMI `product_sku`, as it is (module doc). Never mlxconfig's VPD form, never derived.
+    fn part_number(&self) -> Result<String, ProbeError> {
+        let t = self.read_text("/sys/devices/virtual/dmi/id/product_sku", MAX_SMALL)?;
+        bounded_fact(&t)
+    }
+
+    /// The DOCA release: the content of [`DOCA_VERSION_FILE`], exactly `<digits>(.<digits>)+`.
+    fn doca_release(&self) -> Result<String, ProbeError> {
+        let v = bounded_fact(&self.read_text(DOCA_VERSION_FILE, MAX_SMALL)?)?;
+        // SEAM-19 INV-DEP-12: a release outside the dotted-digits form (`3.5.0098-1`, `v3.5`) is unreadable, never
+        // cut or normalised into one, so the BOM's exact-string preflight never matches a value the file does not hold
+        if is_dotted_release(&v) {
+            Ok(v)
+        } else {
+            Err(ProbeError::Unreadable)
+        }
+    }
+
+    /// The names in the sysfs class directory `abs` (starting with `prefix`), sorted. No directory, or no matching
+    /// name, is absent; more than [`MAX_CLASS_ENTRIES`] entries is unreadable. The directory is opened through
+    /// [`Self::resolve`], the same symlink policy as every other read.
+    fn class_entries(&self, abs: &str, prefix: &str) -> Result<BTreeSet<String>, ProbeError> {
+        let dir = self.resolve(abs)?;
+        let entries = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => ProbeError::Absent,
+            _ => ProbeError::Unreadable,
+        })?;
+        let mut names = BTreeSet::new();
+        for (i, entry) in entries.enumerate() {
+            if i >= MAX_CLASS_ENTRIES {
+                return Err(ProbeError::Unreadable);
+            }
+            let name = entry.map_err(|_| ProbeError::Unreadable)?.file_name();
+            // a name that is not UTF-8 is no device of ours (`mlx5_*`, a netdev name)
+            if let Some(name) = name.to_str().filter(|n| n.starts_with(prefix)) {
+                names.insert(name.to_owned());
+            }
+        }
+        if names.is_empty() {
+            return Err(ProbeError::Absent);
+        }
+        Ok(names)
+    }
+
+    /// The one value of the sysfs attribute `attr` that every `/sys/class/infiniband/mlx5_*` function reports. No such
+    /// function is absent; a function without the attribute, or two functions that disagree, is unreadable.
+    fn ib_attr(&self, attr: &str) -> Result<String, ProbeError> {
+        let mut values = BTreeSet::new();
+        for dev in self.class_entries("/sys/class/infiniband", "mlx5_")? {
+            let t = self
+                .read_text(&format!("/sys/class/infiniband/{dev}/{attr}"), MAX_SMALL)
+                .map_err(|e| match e {
+                    // a function that does not report the attribute cannot be said to agree
+                    ProbeError::Absent => ProbeError::Unreadable,
+                    other => other,
+                })?;
+            values.insert(one_token(t.strip_suffix('\n').unwrap_or(&t))?);
+        }
+        // SEAM-19 INV-DEP-12: the card's functions must agree; two values are unreadable, never "first wins", so a
+        // target or BOM check never passes on one function's value while another reports a different one
+        single(values).map_err(|e| match e {
+            ProbeError::Ambiguous => ProbeError::Unreadable,
+            other => other,
+        })
+    }
+
+    /// The DMI attribute `attr` (`/sys/devices/virtual/dmi/id/`, the target of `/sys/class/dmi/id`), one token.
+    fn dmi(&self, attr: &str) -> Result<String, ProbeError> {
+        let t = self.read_text(&format!("/sys/devices/virtual/dmi/id/{attr}"), MAX_SMALL)?;
+        one_token(t.strip_suffix('\n').unwrap_or(&t))
+    }
+
+    /// The card generation: the agreed `hca_type` through [`GENERATIONS`], cross-checked with the DMI `product_name`.
+    fn generation(&self) -> Result<String, ProbeError> {
+        let hca = self.ib_attr("hca_type")?;
+        let &(_, dmi_word, code) = GENERATIONS
+            .iter()
+            .find(|(h, _, _)| *h == hca)
+            .ok_or(ProbeError::Unreadable)?;
+        let t = self.read_text("/sys/devices/virtual/dmi/id/product_name", MAX_SMALL)?;
+        // SEAM-19 INV-DEP-12: the device ID and DMI must name the same generation; a disagreement is unreadable,
+        // never one source preferred over the other
+        if t.split_ascii_whitespace().next() != Some(dmi_word) {
+            return Err(ProbeError::Unreadable);
+        }
+        Ok(code.to_owned())
+    }
+
+    /// `dpu` when some `/sys/class/net/*/phys_port_name` is a host-PF representor (`c<N>pf<M>`): this Arm is the
+    /// eswitch manager of a host, which is DPU mode. None is absent, never another mode by default. A netdev whose
+    /// port name cannot be read (the kernel refuses `phys_port_name` with EOPNOTSUPP on a netdev that has none) counts
+    /// as no representor: that can only make the fact absent, never give it a value.
+    fn execution_mode(&self) -> Result<String, ProbeError> {
+        let representor = self.class_entries("/sys/class/net", "")?.iter().any(|dev| {
+            self.read_text(&format!("/sys/class/net/{dev}/phys_port_name"), MAX_SMALL)
+                .is_ok_and(|t| is_host_pf_port_name(t.strip_suffix('\n').unwrap_or(&t)))
+        });
+        if representor {
+            Ok("dpu".to_owned())
+        } else {
+            // SEAM-19 INV-DEP-12: no host-PF representor is no execution mode, never `nic` or any other default
+            Err(ProbeError::Absent)
+        }
     }
 
     /// The DOCA release; `none` in the test fixture means "no DOCA" (explicitly, never by absence).
@@ -557,6 +704,11 @@ pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts
     snapshot_for(p, deployment_profile())
 }
 
+/// [`snapshot`] with every fact it probed ([`report_for`] for this build's profile): the `--probe-facts` report.
+pub(crate) fn report(p: &PlatformProber) -> (Vec<FactLine>, Result<ProbeSnapshot, MissingFacts>) {
+    report_for(p, deployment_profile())
+}
+
 /// The card facts of a snapshot; all empty (and no DOCA) on a generic host, which has no card (SEAM-19 §3.28.1).
 #[derive(Default)]
 struct CardSnap {
@@ -579,8 +731,37 @@ pub(crate) fn snapshot_for(
     p: &PlatformProber,
     deployment_profile: DeploymentProfile,
 ) -> Result<ProbeSnapshot, MissingFacts> {
-    let mut missing: Vec<(&'static str, ProbeError)> = Vec::new();
-    let m = &mut missing;
+    report_for(p, deployment_profile).1
+}
+
+/// One probed fact as the snapshot read it: its name (the BOM record path where it has one) and its value in text
+/// form, or why it has none.
+pub(crate) type FactLine = (&'static str, Result<String, ProbeError>);
+
+/// [`snapshot_for`] plus every fact it probed, in probe order, from the SAME reads (one read per source, so the lines
+/// and the snapshot never disagree). The text form of a list fact (`cpu_features`) is its names joined by `,`, and of
+/// an optional one (`doca.release`, the host facts) its value or `none`.
+pub(crate) fn report_for(
+    p: &PlatformProber,
+    deployment_profile: DeploymentProfile,
+) -> (Vec<FactLine>, Result<ProbeSnapshot, MissingFacts>) {
+    let mut taken = Taken::default();
+    let snapshot = snapshot_taking(p, deployment_profile, &mut taken);
+    (taken.lines, snapshot)
+}
+
+/// The facts recorded while a snapshot is taken: every one in probe order, and the missing ones.
+#[derive(Default)]
+struct Taken {
+    lines: Vec<FactLine>,
+    missing: Vec<(&'static str, ProbeError)>,
+}
+
+fn snapshot_taking(
+    p: &PlatformProber,
+    deployment_profile: DeploymentProfile,
+    m: &mut Taken,
+) -> Result<ProbeSnapshot, MissingFacts> {
     let triple = take(m, "triple", p.triple());
     let host_class = match deployment_profile {
         DeploymentProfile::Bluefield => None,
@@ -665,7 +846,7 @@ pub(crate) fn snapshot_for(
             Some(instance_type),
             Some(cpu_model),
             Some(cpu_features),
-        ) if missing.is_empty() => Ok(ProbeSnapshot {
+        ) if m.missing.is_empty() => Ok(ProbeSnapshot {
             deployment_profile,
             host_class,
             triple,
@@ -685,20 +866,46 @@ pub(crate) fn snapshot_for(
             instance_type,
             cpu_model,
         }),
-        _ => Err(MissingFacts { facts: missing }),
+        _ => Err(MissingFacts {
+            facts: m.missing.clone(),
+        }),
     }
 }
 
-/// The value, or `None` with the fact recorded as missing (never a default in its place).
-fn take<T>(
-    missing: &mut Vec<(&'static str, ProbeError)>,
-    name: &'static str,
-    r: Result<T, ProbeError>,
-) -> Option<T> {
+/// A fact value's text form in a [`FactLine`].
+trait Shown {
+    fn shown(&self) -> String;
+}
+
+impl Shown for String {
+    fn shown(&self) -> String {
+        self.clone()
+    }
+}
+
+impl Shown for Option<String> {
+    fn shown(&self) -> String {
+        self.clone().unwrap_or_else(|| "none".to_owned())
+    }
+}
+
+impl Shown for Vec<String> {
+    fn shown(&self) -> String {
+        self.join(",")
+    }
+}
+
+/// The value, or `None` with the fact recorded as missing (never a default in its place); either way the outcome is
+/// recorded as the fact's line.
+fn take<T: Shown>(m: &mut Taken, name: &'static str, r: Result<T, ProbeError>) -> Option<T> {
     match r {
-        Ok(v) => Some(v),
+        Ok(v) => {
+            m.lines.push((name, Ok(v.shown())));
+            Some(v)
+        }
         Err(e) => {
-            missing.push((name, e));
+            m.lines.push((name, Err(e)));
+            m.missing.push((name, e));
             None
         }
     }
@@ -739,6 +946,41 @@ fn one_token(s: &str) -> Result<String, ProbeError> {
     } else {
         Err(ProbeError::Unreadable)
     }
+}
+
+/// A part number or DOCA release as its file holds it: one trailing newline removed (nothing else), then non-empty,
+/// at most [`MAX_FACT`] bytes, printable ASCII only; else unreadable (never an empty fact, never trimmed further).
+fn bounded_fact(t: &str) -> Result<String, ProbeError> {
+    let v = t.strip_suffix('\n').unwrap_or(t);
+    if !v.is_empty() && v.len() <= MAX_FACT && v.bytes().all(|c| (b' '..=b'~').contains(&c)) {
+        Ok(v.to_owned())
+    } else {
+        Err(ProbeError::Unreadable)
+    }
+}
+
+/// Exactly `^[0-9]+(\.[0-9]+)+$`: two or more non-empty digit runs joined by single dots.
+fn is_dotted_release(v: &str) -> bool {
+    let mut parts = v.split('.');
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let first = parts.next().is_some_and(all_digits);
+    let mut rest = 0usize;
+    for p in parts {
+        if !all_digits(p) {
+            return false;
+        }
+        rest += 1;
+    }
+    first && rest >= 1
+}
+
+/// A host-PF representor's `phys_port_name`, exactly `c<N>pf<M>` (`c1pf0`); a VF or SF representor (`c1pf0vf0`,
+/// `pf0sf0`) or an uplink (`p0`) is not one.
+fn is_host_pf_port_name(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    name.strip_prefix('c')
+        .and_then(|rest| rest.split_once("pf"))
+        .is_some_and(|(n, m)| digits(n) && digits(m))
 }
 
 /// An os-release(5) value: double-quoted (with `\$`, `\"`, `\\` and `` \` `` escapes), single-quoted (literal), or

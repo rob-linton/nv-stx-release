@@ -55,6 +55,41 @@ fn ct_dep_43_bom_digest_is_the_canonical_digest_never_the_file_sha() {
     assert_eq!(bom.card_slug, "bf3-b3220");
 }
 
+/// `bom-digest.py --check` on the committed r3 record (the independent oracle; run 7 November 2026, `bom_digest ok
+/// c2bd9cec…626a`).
+const R3_DIGEST: &str = "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a";
+
+/// r3 (EX-D0-02, the XO's rulings (a) and (b) of 7 November 2026) is r2 with `card.part_number` in the DMI form: its
+/// digest is the tool's, it loads bound to its own digest with that part number, and r2 and r3 never stand in for each
+/// other (DENY: each loaded under the other's digest is a reference mismatch).
+#[test]
+fn ct_dep_43_r3_is_bound_by_its_own_digest_with_the_dmi_part_number() {
+    let text = std::fs::read_to_string(format!(
+        "{}/../../evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap_or_else(|e| panic!("harness: the committed fsp01 BOM r3 is unreadable (NO DATA): {e}"));
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(digest_of(&v).unwrap(), R3_DIGEST);
+    assert_eq!(v["bom_digest"], json!(R3_DIGEST));
+    let r3 = load_bound(&text, R3_DIGEST).unwrap();
+    assert_eq!(r3.facts.part_number, "900-9D3B6-00CV-AA0");
+    let r2 = load_bound(&r2_text(), R2_DIGEST).unwrap();
+    assert_eq!(r2.facts.part_number, "900-9D3B6-00CV-A_Ax");
+    // everything else the preflight reads is r2's
+    let mut same = r3.clone();
+    same.facts.part_number = r2.facts.part_number.clone();
+    assert_eq!(same, r2);
+    assert!(matches!(
+        load_bound(&text, R2_DIGEST),
+        Err(BoundBomError::ReferenceMismatch { .. })
+    ));
+    assert!(matches!(
+        load_bound(&r2_text(), R3_DIGEST),
+        Err(BoundBomError::ReferenceMismatch { .. })
+    ));
+}
+
 #[test]
 fn ct_dep_43_bound_bom_refusals() {
     let text = r2_text();

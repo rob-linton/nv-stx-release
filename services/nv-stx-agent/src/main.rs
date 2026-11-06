@@ -5,6 +5,10 @@
 //! §3.16). `--config <path>` runs the service main (`lifecycle::serve`, WP-D0-04 tasks 1 and 2): `node.toml`, the
 //! preset's BOM preflight over one probe snapshot, the watchdog, `READY=1` and a clean stop on `SIGTERM`. SEAM-19
 //! §3.12 steps 3-10 (journal, identity, trust and mode, Binder, roles, console channel, reconcile) are later slices.
+//! `--probe-facts` (EX-D0-02, the card dry read) is read-only: it takes the same probe snapshot with no `node.toml`,
+//! preset, socket, journal, watchdog or file write, prints one `<fact>=<value>` (or `<fact> absent|unreadable|
+//! ambiguous`) line per fact to stdout, and exits 0 when every required fact has a value, else 78. In a
+//! `bed-probe-root` build `--probe-root <dir>` points it at a fixture root, read through the production sources.
 #![forbid(unsafe_code)]
 
 // The sealed test feature `bed-probe-root` (`--probe-root`, `--preset-dir`, the test-only card-facts file; SEAM-01

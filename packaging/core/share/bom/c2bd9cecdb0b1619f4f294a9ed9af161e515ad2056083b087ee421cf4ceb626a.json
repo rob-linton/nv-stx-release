@@ -1,0 +1,107 @@
+{
+  "schema": "nv-stx.platform-bom.v1",
+  "bom_digest": "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
+  "status": "proposed",
+  "profile": "dev-bf3-b3220-doca-3_5_0098",
+  "labels": ["single-card", "no-bf4", "data-disk-nvme-of-host-exported", "clock-set-from-host"],
+  "card": {
+    "model": "NVIDIA BlueField-3 B3220 P-Series FHHL DPU; 200GbE / NDR200; dual-port QSFP112; PCIe Gen5 x16",
+    "slug": "bf3-b3220",
+    "part_number": "900-9D3B6-00CV-AA0",
+    "psid": "MT_0000000884",
+    "generation": "bf3",
+    "execution_mode": "dpu",
+    "mode_detail": "INTERNAL_CPU_MODEL=EMBEDDED_CPU; LINK_TYPE_P1=ETH; LINK_TYPE_P2=ETH; NVME_EMULATION_ENABLE=False; PCI_SWITCH_EMULATION_ENABLE=False",
+    "arm_cores": 16,
+    "arm_core_model": "Cortex-A78AE r0p1",
+    "cpu_flags": "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp uscat ilrcpc flagm paca pacg",
+    "usable_ram_mib": 31989
+  },
+  "firmware": "32.50.1002",
+  "bmc_firmware": "BF-23.04-3",
+  "os": {
+    "bfb": "bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod",
+    "bsp": "4.16.0.14075",
+    "distribution": "Ubuntu 24.04.4",
+    "kernel": "6.8.0-1030-bluefield",
+    "glibc": "2.39",
+    "page_size_bytes": 4096,
+    "systemd": "255",
+    "cgroup_mode": "cgroup2fs",
+    "memlock_login_shell_kib": 4094592,
+    "systemd_default_limit_memlock_bytes": 8388608,
+    "hugepages_total": 0,
+    "thp": "madvise",
+    "secure_boot": "enabled",
+    "lsm": "lockdown,capability,landlock,yama,apparmor",
+    "apparmor_restrict_unprivileged_userns": 1
+  },
+  "doca": {
+    "release": "3.5.0098",
+    "runtime_package": "doca-runtime 1-3.5.0098-1.26.07.0.7.7.bf.4.16.0.14075",
+    "libraries_pinned": ["libdoca_common", "libdoca_dma", "libdoca_erasure_coding", "libdoca_compress", "libdoca_aes_gcm", "libdoca_rdma"],
+    "vendor_pins_profile": "dev-bf3-b3220-doca-3_5_0098",
+    "rdma_core": "2607.0.8",
+    "mlnx_ofed_kernel_modules": "2607.0.100"
+  },
+  "storage": [
+    {
+      "device": "nvme0",
+      "model": "KIOXIA BG4 KBG40ZPZ128G",
+      "firmware": "AEGA0103",
+      "capacity": "128 GB",
+      "role": "boot",
+      "owner": "dpu-pcie",
+      "qualification_eligible": false
+    },
+    {
+      "device": "nvme1n1",
+      "model": "host 1 TB NVMe, exported over NVMe-oF/RDMA",
+      "capacity": "1 TB",
+      "role": "development-data",
+      "mount": "/mnt/kingston1tb",
+      "filesystem": "xfs (reflink=1, bsize=4096)",
+      "owner": { "host-exported": { "transport": "nvme-of-rdma" } },
+      "qualification_eligible": false
+    },
+    {
+      "device": "mmcblk0",
+      "model": "on-card eMMC",
+      "capacity": "38.8 GB",
+      "role": "unused",
+      "owner": "unknown",
+      "qualification_eligible": false
+    }
+  ],
+  "fabric": [
+    { "port": "p0", "link_type": "ethernet", "state": "up", "peer": "unknown", "rdma_device": "mlx5_0", "bridge": "ovsbr1" },
+    { "port": "p1", "link_type": "ethernet", "state": "up", "peer": "unknown", "rdma_device": "mlx5_1", "bridge": "ovsbr2" },
+    { "port": "oob_net0", "link_type": "ethernet", "state": "up", "peer": "lab-management", "rdma_device": "none", "bridge": "none" },
+    { "port": "enp3s0f0s0", "link_type": "sf", "state": "up", "peer": "host (NVMe-oF path)", "rdma_device": "mlx5_2", "bridge": "none" }
+  ],
+  "platform_services": [
+    "NetworkManager", "acpid", "containerd", "cron", "dbus", "dmsd", "dnsmasq", "fwupd", "getty@tty1", "irqbalance",
+    "kubelet", "lldpd", "mlx_ipmid", "multipathd", "ntpsec", "ovs-vswitchd", "ovsdb-server", "polkit", "rasdaemon",
+    "rdma-ndd", "rpcbind", "rsyslog", "serial-getty@hvc0", "serial-getty@ttyAMA0", "serial-getty@ttyAMA1",
+    "set_emu_param", "ssh", "systemd-journald", "systemd-logind", "systemd-networkd", "systemd-resolved",
+    "systemd-udevd", "udisks2", "user@1000", "watchdog", "wpa_supplicant"
+  ],
+  "nv_stx_revision": null,
+  "toolchain": {
+    "rust": "1.98.1",
+    "cargo_lock_sha256": "082693730329c9d8ef48a281a11ec32fdb3d1ff1e72486df4a80e9ecabdd7ccc",
+    "repository_revision": "52b14be2576d536d2954f0a336e90093cc995bda",
+    "cpu_baseline": "neon",
+    "builder_glibc": "2.35"
+  },
+  "third_party": [],
+  "debugger": null,
+  "providers": [],
+  "limits": {
+    "abort": null,
+    "published": [
+      { "part": "BF3 B3220 ASIC", "value": "not published publicly (NVOnline-only product specification)", "observed": "card hwmon mlx5 asic crit 91 C, highest 101 C; BMC 26.04 bluefield_temp Critical High 96 C, Warning High 91 C, platform not stated" },
+      { "part": "boot SSD KIOXIA BG4 KBG40ZPZ128G", "value": "0-85 C operating (composite)", "observed": "card hwmon nvme crit 85.85 C" }
+    ]
+  }
+}
