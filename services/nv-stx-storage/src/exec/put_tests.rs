@@ -1431,11 +1431,12 @@ mod bed_rerun {
         ))
     }
 
-    /// DENY (E3: `guard_digest` fails closed): the re-run over a fresh view of the PUT's own scope refuses with 12 +
-    /// `AUZ_DEPENDENCY_UNAVAILABLE` and publishes nothing; the permit read exactly one new snapshot. PRESERVE: the
-    /// same stream over the map double publishes (`put_abc_publishes_with_the_oracle_permit`).
+    /// PRESERVE (D9-4 pilot, `PilotView`): the re-run reads exactly one fresh view of the PUT's own scope per permit
+    /// and, with step 6 over the admitted guard digest, no writer fence and no W1 read, publishes once. (Before the
+    /// pilot, E3's fail-closed `guard_digest` refused this with 12.) A failed view read still refuses 12
+    /// (`deny_a_failed_bed_view_read_at_the_permit_is_12`).
     #[test]
-    fn deny_the_bed_rerun_reads_a_fresh_view_and_refuses_12() {
+    fn the_bed_rerun_reads_a_fresh_view_and_publishes_under_the_pilot_view() {
         let stand_ins = bed_view::fixture();
         let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
         let mut fx = Fx::std();
@@ -1444,19 +1445,15 @@ mod bed_rerun {
         let mut put = open(&mut fx, &store, 3);
         send(&fx, &mut put, b"abc");
         assert_eq!(reads.store().snapshots(), 0);
-        let r = refused(
-            permit_over(&fx, &mut put, &reads, &publisher),
-            PutCheck::Publication,
-            RpcStatus::AuthorityUnavailable,
-            auz::AUZ_DEPENDENCY_UNAVAILABLE,
-        );
-        assert_eq!(r.status.to_wire(), 12);
+        let c = completed(permit_over(&fx, &mut put, &reads, &publisher));
+        assert_eq!(committed_put(&c).etag, pv("etag-abc"));
         assert_eq!(
             reads.store().snapshots(),
             1,
             "one fresh snapshot per permit"
         );
-        nothing_published(&put, &publisher);
+        assert_eq!(publisher.count(), 1);
+        assert_eq!(put.state(), PutState::Committed);
     }
 
     /// DENY (E3: `ReadFailed` maps to 12): a store that is down fails the permit's view read; the re-run refuses with
@@ -1488,7 +1485,7 @@ mod bed_rerun {
 
         use super::*;
 
-        use nv_stx_errors::{auz, dm};
+        use nv_stx_errors::dm;
         use nv_stx_metadata::crc32c::crc32c;
         use nv_stx_rpc::exec::{TargetKind, validate_accepted};
         use nv_stx_rpc::proto::exec::stream_event::Event;
@@ -1562,29 +1559,30 @@ mod bed_rerun {
             (r, scope)
         }
 
-        /// The arm's framing: `Accepted` carries the four grants and a `payload_bind` that `validate_accepted` takes;
-        /// the inline window is written, released and re-granted at `seq + CREDITS`; the permit reaches the re-run
-        /// over a fresh bed view, which refuses 12 while E3's guard digest fails closed, and nothing is published.
+        /// PRESERVE, the arm end to end: `Accepted` carries the four grants and a `payload_bind` that
+        /// `validate_accepted` takes; two inline windows ("ab", "c") are written, each released and re-granted at
+        /// `seq + CREDITS`; the permit's re-run over a fresh bed view (`PilotView`) passes and the PUT publishes once,
+        /// answered with `Completed` and the oracle's ETag.
         #[test]
-        fn route_put_frames_the_stream_and_reaches_the_rerun() {
+        fn route_put_serves_a_two_window_put_to_completed() {
             let mut s = Script::default();
+            let mut second = window(b"c", crc32c(b"c"));
+            if let Some(Event::WindowPosted(w)) = second.event.as_mut() {
+                w.seq = 1;
+                w.logical_offset = 2;
+            }
             s.inbox.extend([
-                window(b"abc", crc32c(b"abc")),
+                window(b"ab", crc32c(b"ab")),
+                second,
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
                 ev(Event::FinalValidationPermit(permit_abc())),
             ]);
             let publisher = Pub::new(Then::Commit);
             let (r, scope) = serve(&mut s, &publisher);
-            let f = r.unwrap_err();
-            assert_eq!(
-                (f.status, f.error.code()),
-                (
-                    RpcStatus::AuthorityUnavailable,
-                    auz::AUZ_DEPENDENCY_UNAVAILABLE
-                )
-            );
-            assert_eq!(publisher.count(), 0);
-            assert_eq!(s.sent.len(), 3, "{:?}", s.sent);
+            let c = r.unwrap();
+            assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
+            assert_eq!(s.sent.len(), 5, "{:?}", s.sent);
             let Some(Event::Accepted(a)) = &s.sent[0].event else {
                 panic!("not Accepted: {:?}", s.sent[0]);
             };
@@ -1593,19 +1591,21 @@ mod bed_rerun {
                 (0..CREDITS).collect::<Vec<_>>()
             );
             validate_accepted(a, TargetKind::Put, &scope).unwrap();
-            assert_eq!(
-                s.sent[1].event,
-                Some(Event::WindowReleased(px::WindowReleased { seq: 0 }))
-            );
-            assert_eq!(
-                s.sent[2].event,
-                Some(Event::WindowGrant(px::WindowGrant {
-                    grants: vec![px::WindowGrantEntry {
-                        window_seq: CREDITS,
-                        remote_window: Vec::new(),
-                    }],
-                }))
-            );
+            for (i, seq) in [(1, 0), (3, 1)] {
+                assert_eq!(
+                    s.sent[i].event,
+                    Some(Event::WindowReleased(px::WindowReleased { seq }))
+                );
+                assert_eq!(
+                    s.sent[i + 1].event,
+                    Some(Event::WindowGrant(px::WindowGrant {
+                        grants: vec![px::WindowGrantEntry {
+                            window_seq: seq + CREDITS,
+                            remote_window: Vec::new(),
+                        }],
+                    }))
+                );
+            }
         }
 
         /// DENY: an inline window whose CRC-32C does not match its bytes is refused with 16 + `DM_MALFORMED_ENCODING`

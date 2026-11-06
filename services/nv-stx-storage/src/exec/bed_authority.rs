@@ -203,3 +203,82 @@ impl ExecAuthority for ExecView {
         Err(ReadFailed)
     }
 }
+
+/// PILOT (D9-4, fleet goal 1; the XO's INTEGRATE FIRST order of 6 November 2026): the one place the bed relaxes
+/// [`ExecView`]'s three fail-closed reads, so the first PUT and GET can run. Remove it when the real reads land.
+/// - `guard_digest` is the digest of the `PolicyGuardSet` the `Dispatch` carried (SEAM-08 0.14 `policy_guards`; the
+///   lb's kernel bound that digest into the token). Missing: refused, as [`ExecView`] refuses. What is relaxed is
+///   only the per-pair re-read of each guard's generation from metadata.
+/// - `writer_fence` is "no fence held" (the bed has no SEAM-06 writer locks). A token that binds a fence still fails.
+/// - `version_at` is "no version at this generation": the lb mints a fresh random `PutTarget.generation` per PUT,
+///   and the publication transaction's own guards are left to refuse a reused one.
+///
+/// Everything else is the wrapped view's.
+pub(crate) struct PilotView<'a> {
+    view: &'a ExecView,
+    carried_guards: Option<[u8; 16]>,
+}
+
+impl<'a> PilotView<'a> {
+    /// `view` with the guard digest of the carried set `carried_guards` (at admission, the `Dispatch`'s carried set;
+    /// at a PUT's permit re-run, the admitted token's own digest).
+    pub(crate) fn new(view: &'a ExecView, carried_guards: Option<[u8; 16]>) -> Self {
+        Self {
+            view,
+            carried_guards,
+        }
+    }
+}
+
+impl LiveAuthority for PilotView<'_> {
+    fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        self.view.admission(service)
+    }
+
+    fn namespace(&self, scope: &NamespaceScope) -> Option<LiveNamespace> {
+        self.view.namespace(scope)
+    }
+
+    fn endpoint(&self, scope: &NamespaceScope, endpoint: EndpointId) -> Option<EndpointGeneration> {
+        self.view.endpoint(scope, endpoint)
+    }
+
+    fn bucket(&self, scope: &NamespaceScope, bucket: BucketId) -> Option<BucketContext> {
+        self.view.bucket(scope, bucket)
+    }
+}
+
+impl ExecAuthority for PilotView<'_> {
+    fn guard_digest(
+        &self,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+    ) -> Result<[u8; 16], ReadFailed> {
+        // PILOT: the carried set's digest, only for the view's own scope and an answered bucket
+        if self.view.bucket(scope, bucket).is_none() {
+            return Err(ReadFailed);
+        }
+        self.carried_guards.ok_or(ReadFailed)
+    }
+
+    fn writer_fence(
+        &self,
+        _: &NamespaceScope,
+        _: BucketId,
+        _: &ObjectKey,
+    ) -> Result<Option<FencingCounter>, ReadFailed> {
+        // PILOT: the bed holds no writer locks
+        Ok(None)
+    }
+
+    fn version_at(
+        &self,
+        _: &NamespaceScope,
+        _: BucketId,
+        _: &ObjectKey,
+        _: InternalGenerationId,
+    ) -> Result<Option<CommitId>, ReadFailed> {
+        // PILOT: no W1 point read yet; the lb's generation is fresh per PUT
+        Ok(None)
+    }
+}
