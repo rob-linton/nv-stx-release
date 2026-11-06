@@ -1112,6 +1112,40 @@ async fn preserve_a_whole_object_reads_back_in_order_from_one_snapshot() {
     );
 }
 
+/// PRESERVE: a whole GET dropped part-way, with a record at its digest thread, returns that record's lease to the
+/// pool: the thread ends with the session and drops what it holds (SEAM-05 INV-IO-39). The read path itself may keep
+/// one window it already emitted, held in the dropped stream's slot until the slot is reused (measured before the
+/// digest thread existed: 1 after each such drop, never more), so the bound is 1; a leaking thread would hold one more
+/// lease per GET. The next GET then reads in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_get_dropped_mid_stream_returns_the_digest_threads_lease() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 3);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    for _ in 0..8 {
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let first = s.next().await.unwrap().unwrap();
+        assert_eq!(first.view(), &bytes[..first.view().len()]);
+        drop(first);
+        drop(s);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while w.pool.stats().in_use > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leases still held after the GET was dropped: {}",
+                w.pool.stats().in_use
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+}
+
 /// PRESERVE: the read stage's workers read side by side. Every store read blocks its thread for 50 ms without
 /// yielding (CP-014's shape); four whole GETs of three records each run at once, and the two read workers have two
 /// reads in flight together while every GET still reads back exactly its own bytes. Before the read moved off the

@@ -908,6 +908,27 @@ impl<P, D, O, E> ReadStream<P, D, O, E> {
             return Some(out.v);
         }
     }
+
+    /// [`recv`](Self::recv) without waiting: the stream's next window if it has already arrived, else `None` (also
+    /// after the last window or the failure). The same credit and isolation rules as `recv`.
+    pub fn try_recv(&mut self) -> Option<Result<O, E>> {
+        if self.finished {
+            return None;
+        }
+        let rx = self.rx.as_mut()?;
+        loop {
+            let out = rx.try_recv().ok()?;
+            self.credits.add_permits(1);
+            if out.generation != self.generation {
+                // isolation: never another stream's window
+                continue;
+            }
+            if out.end {
+                self.finished = true;
+            }
+            return Some(out.v);
+        }
+    }
 }
 
 impl<P, D, O, E> Drop for ReadStream<P, D, O, E> {

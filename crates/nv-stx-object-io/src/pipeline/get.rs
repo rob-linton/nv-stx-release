@@ -787,6 +787,9 @@ impl<M: SnapshotSource> GetEngine<M> {
             received: 0,
             readahead: self.readahead,
             digest: None,
+            hasher: None,
+            hashing: None,
+            pending: None,
             check: PayloadCheck::RecordCrcs,
             emitted: 0,
             ended: false,
@@ -821,16 +824,19 @@ impl<M: SnapshotSource> GetEngine<M> {
                 len: p.len,
             })
             .collect();
-        if let Some(want) = plan.digest {
-            session.digest = Some((Context::new(&SHA256), want));
-            session.check = PayloadCheck::DigestPending;
-        }
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
         let stream = self.path.open(plan.meta.generation).map_err(|r| match r {
             ReadRefused::Backpressure => GetError::Backpressure,
             _ => GetError::Internal,
         })?;
         session.stream = Some(stream);
+        if let Some(want) = plan.digest {
+            // the digest is hashed on the GET's own thread; without one (the OS refused it) it is hashed in place, the
+            // same check either way
+            session.hasher = Hasher::start();
+            session.digest = Some((Context::new(&SHA256), want));
+            session.check = PayloadCheck::DigestPending;
+        }
         Ok(session)
     }
 
@@ -1107,9 +1113,160 @@ pub struct GetSession {
     received: usize,
     readahead: usize,
     digest: Option<(Context, [u8; 32])>,
+    /// The whole-object digest off the consumer's thread: present for a whole GET with a recorded digest, when its
+    /// thread could be started. `digest` then keeps the wanted value and its context goes unused.
+    hasher: Option<Hasher>,
+    /// A record is with the hasher and not yet back: `Some(last)`.
+    hashing: Option<bool>,
+    /// A failure received while a hashed record was still to be handed out: it follows that record.
+    pending: Option<GetError>,
     check: PayloadCheck,
     emitted: u64,
     ended: bool,
+}
+
+/// The whole-object SHA-256 of one GET on its own thread (XO ruling of 6 November 2026, option (c)): it hashes record
+/// k+1 while the consumer sends record k. One thread and two capacity-1 channels per GET, nothing per record (D36
+/// rule (a)). Each record moves to the hasher and back, so a lease is never shared; the last record comes back with
+/// the digest, and the session withholds it unless the digest matches (SEAM-05 INV-IO-12). A session that holds a
+/// record at the hasher holds one lease more than its read-ahead (the pool's sizing, nv-stx-storage `GET_POOL`).
+///
+/// The two capacity-1 channels are one slot each way under a mutex: a condvar wakes the thread, a [`tokio::sync::Notify`]
+/// wakes the session. Neither allocates per record, which a queue's growing block list could.
+struct Hasher {
+    slot: Arc<HashSlot>,
+}
+
+struct HashSlot {
+    state: std::sync::Mutex<HashState>,
+    /// Wakes the thread: a record is in `inbox`, or the slot closed.
+    to_thread: std::sync::Condvar,
+    /// Wakes the session: a record is in `outbox`, or the slot closed.
+    back: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct HashState {
+    /// The record to hash, and whether it is the object's last.
+    inbox: Option<(VerifiedLease, bool)>,
+    /// The hashed record, with the whole-object digest after the last.
+    outbox: Option<(VerifiedLease, Option<[u8; 32]>)>,
+    /// Either side has gone: the session ended or was dropped, or the thread ended.
+    closed: bool,
+}
+
+impl HashSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.to_thread.notify_one();
+        self.back.notify_one();
+    }
+}
+
+/// Closes the slot when the thread ends, however it ends, so a session waiting for a record is woken to fail.
+struct ThreadEnd(Arc<HashSlot>);
+
+impl Drop for ThreadEnd {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl Hasher {
+    /// The hasher's thread, or `None` when the OS refuses one (the caller then hashes in place).
+    fn start() -> Option<Self> {
+        let slot = Arc::new(HashSlot {
+            state: std::sync::Mutex::new(HashState::default()),
+            to_thread: std::sync::Condvar::new(),
+            back: tokio::sync::Notify::new(),
+        });
+        let end = ThreadEnd(Arc::clone(&slot));
+        std::thread::Builder::new()
+            .name("get-sha256".into())
+            .spawn(move || {
+                let slot = &end.0;
+                let mut ctx = Some(Context::new(&SHA256));
+                // ends when the session closes the slot (the GET ended or was dropped); a record still in the slot is
+                // dropped with it, so its lease returns to the pool (SEAM-05 INV-IO-39)
+                loop {
+                    let (v, last) = {
+                        let mut g = slot.lock();
+                        loop {
+                            if g.closed {
+                                return;
+                            }
+                            if let Some(item) = g.inbox.take() {
+                                break item;
+                            }
+                            g = slot
+                                .to_thread
+                                .wait(g)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
+                    let mut digest = None;
+                    if let Some(c) = ctx.as_mut() {
+                        c.update(v.view());
+                    }
+                    if last && let Some(c) = ctx.take() {
+                        digest = <[u8; 32]>::try_from(c.finish().as_ref()).ok();
+                    }
+                    {
+                        let mut g = slot.lock();
+                        if g.closed {
+                            return;
+                        }
+                        g.outbox = Some((v, digest));
+                    }
+                    slot.back.notify_one();
+                }
+            })
+            .ok()?;
+        Some(Self { slot })
+    }
+
+    /// Hands a record to the thread; `Err` gives it back when the thread has gone.
+    fn give(&self, v: VerifiedLease, last: bool) -> Result<(), VerifiedLease> {
+        {
+            let mut g = self.slot.lock();
+            if g.closed {
+                return Err(v);
+            }
+            g.inbox = Some((v, last));
+        }
+        self.slot.to_thread.notify_one();
+        Ok(())
+    }
+
+    /// The hashed record back, with the digest after the last; `None` when the thread has gone without it.
+    async fn back(&self) -> Option<(VerifiedLease, Option<[u8; 32]>)> {
+        loop {
+            // created before the check: a notify between the check and the await is kept as a permit
+            let notified = self.slot.back.notified();
+            {
+                let mut g = self.slot.lock();
+                if let Some(item) = g.outbox.take() {
+                    return Some(item);
+                }
+                if g.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for Hasher {
+    fn drop(&mut self) {
+        self.slot.close();
+    }
 }
 
 impl std::fmt::Debug for GetSession {
@@ -1154,16 +1311,12 @@ impl GetSession {
         }))
     }
 
-    async fn next_item(&mut self) -> Option<Result<VerifiedLease, GetError>> {
-        if self.ended {
-            return None;
-        }
+    /// plan M5: submit only while the stream holds a credit, so a submit never waits for a recv of ours.
+    async fn fill(&mut self) -> Result<(), GetError> {
         let total = self.windows.len();
         let Some(stream) = self.stream.as_mut() else {
-            self.ended = true;
-            return None;
+            return Ok(());
         };
-        // plan M5: submit only while the stream holds a credit, so a submit never waits for a recv of ours
         while self.submitted < total
             && self.submitted.saturating_sub(self.received) < self.readahead
         {
@@ -1173,18 +1326,121 @@ impl GetSession {
             let last = self.submitted.saturating_add(1) == total;
             match stream.submit(w, last).await {
                 Ok(()) => {}
-                // an earlier window failed and ended the stream: its failure is the stream's last item, received below
+                // an earlier window failed and ended the stream: its failure is the stream's last item, received next
                 Err(ReadRefused::Ended) => break,
-                Err(r) => {
-                    self.ended = true;
-                    return Some(Err(match r {
-                        ReadRefused::Backpressure => GetError::Backpressure,
-                        _ => GetError::Internal,
-                    }));
-                }
+                Err(ReadRefused::Backpressure) => return Err(GetError::Backpressure),
+                Err(_) => return Err(GetError::Internal),
             }
             self.submitted = self.submitted.saturating_add(1);
         }
+        Ok(())
+    }
+
+    /// Receives the next record and hands it to the hasher: `Ok(false)` when there is none (the stream ended, or
+    /// without `wait` none is ready yet).
+    async fn feed(&mut self, wait: bool) -> Result<bool, GetError> {
+        let total = self.windows.len();
+        let (Some(stream), Some(hasher)) = (self.stream.as_mut(), self.hasher.as_ref()) else {
+            return Ok(false);
+        };
+        let item = if wait {
+            stream.recv().await
+        } else {
+            stream.try_recv()
+        };
+        let Some(item) = item else {
+            return Ok(false);
+        };
+        let v = item?;
+        self.received = self.received.saturating_add(1);
+        let last = self.received == total;
+        // the thread has gone: the record is dropped here and its lease returns to the pool
+        hasher.give(v, last).map_err(|_| GetError::Internal)?;
+        self.hashing = Some(last);
+        Ok(true)
+    }
+
+    /// [`Self::next_item`] with the digest on the hasher's thread: record k+1 is hashed while the consumer sends k.
+    ///
+    /// Windows are submitted only here, at the start of a call, when the consumer has had the record handed out last:
+    /// a stream then holds at most its read-ahead, one record at the hasher and the one its consumer holds (the pool's
+    /// `readahead + 2`; `+ 1` for a consumer that drops each record before it asks for the next).
+    async fn next_hashed(&mut self) -> Option<Result<VerifiedLease, GetError>> {
+        if self.pending.is_none()
+            && let Err(e) = self.fill().await
+        {
+            self.pending = Some(e);
+        }
+        if self.hashing.is_none() {
+            // a failure that followed the record handed out last
+            if let Some(e) = self.pending.take() {
+                self.ended = true;
+                return Some(Err(e));
+            }
+            match self.feed(true).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.ended = true;
+                    // the read path ended before the last window: never a short object presented as complete
+                    return (self.received < self.windows.len()).then_some(Err(GetError::Internal));
+                }
+                Err(e) => {
+                    self.ended = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+        let last = self.hashing.take().unwrap_or(false);
+        let back = match self.hasher.as_ref() {
+            Some(h) => h.back().await,
+            None => None,
+        };
+        let Some((v, digest)) = back else {
+            self.ended = true;
+            return Some(Err(GetError::Internal));
+        };
+        if last {
+            self.ended = true;
+            // the thread's work is done: it ends now, not when the session is dropped
+            self.hasher = None;
+            let want = self.digest.take().map(|(_, want)| want);
+            // SEAM-05 INV-IO-12: the last chunk is withheld until the whole object matches its recorded digest
+            if digest.is_none() || digest != want {
+                return Some(Err(reported(
+                    GetError::Integrity(Integrity::PayloadDigest),
+                    &self.meta.generation,
+                    None,
+                )));
+            }
+            self.check = PayloadCheck::DigestVerified;
+        } else if self.pending.is_none() {
+            // the next record goes to the hasher before this one goes out, so the two overlap; one not ready yet is
+            // waited for on the next call
+            match self.feed(false).await {
+                Ok(_) => {}
+                Err(e) => self.pending = Some(e),
+            }
+        }
+        self.emitted = self.emitted.saturating_add(v.buf().len());
+        Some(Ok(v))
+    }
+
+    async fn next_item(&mut self) -> Option<Result<VerifiedLease, GetError>> {
+        if self.ended {
+            return None;
+        }
+        if self.hasher.is_some() {
+            return self.next_hashed().await;
+        }
+        let total = self.windows.len();
+        if let Err(e) = self.fill().await {
+            self.ended = true;
+            return Some(Err(e));
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            self.ended = true;
+            return None;
+        };
         let Some(item) = stream.recv().await else {
             self.ended = true;
             // the read path ended before the last window: never a short object presented as complete

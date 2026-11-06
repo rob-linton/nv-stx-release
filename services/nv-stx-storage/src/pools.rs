@@ -56,7 +56,7 @@ pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
 /// sends: b1, 6 November 2026, 64 MiB GET at c1 cold, 235 and 213 MiB/s at 2 → 257 and 264 MiB/s at 4 (with the read
 /// stage reading side by side, #835; evidence/verification/2026/get-readahead-4.json). It sizes the pool: see
 /// [`GET_POOL_BYTES`].
-pub(crate) const GET_READAHEAD: usize = 4;
+pub(crate) const GET_READAHEAD: usize = 3;
 
 /// The GET engine's read path.
 pub(crate) const GET_READ: ReadConfig = ReadConfig {
@@ -71,10 +71,10 @@ pub(crate) const GET_READ: ReadConfig = ReadConfig {
     respawn: DEFAULT_RESPAWN,
 };
 
-/// The GET engine's lease pool: `max_streams × (readahead + 1)` slots (each stream's windows in flight plus the one
-/// lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: 160 slots, [`GET_POOL_BYTES`] = 640 MiB (384 MiB
-/// at readahead 2). Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a stream and
-/// never waits. No ResourcePreset budget exists yet for it.
+/// The GET engine's lease pool: `max_streams × (readahead + 2)` slots (each stream's windows in flight, the record at
+/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: 160 slots,
+/// [`GET_POOL_BYTES`] = 640 MiB. Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
+/// stream and never waits. No ResourcePreset budget exists yet for it.
 pub(crate) const GET_POOL: PoolConfig = PoolConfig {
     slots: 160,
     slot_bytes: GET_SLOT_BYTES,
@@ -85,7 +85,7 @@ pub(crate) const GET_POOL: PoolConfig = PoolConfig {
 pub(crate) const GET_POOL_BYTES: u64 = GET_POOL.slots as u64 * GET_POOL.slot_bytes;
 
 const _: () = assert!(
-    GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 1)
+    GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 2)
         && GET_POOL_BYTES == 640 << 20
 );
 

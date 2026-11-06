@@ -347,7 +347,7 @@ fn kernel_segment_ids_are_fresh_and_never_zero() {
 fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_SLOT_BYTES, 4 << 20);
     assert_eq!(GET_POOL.slot_bytes, EngineLimits::DEFAULT.record_size);
-    assert_eq!(GET_READAHEAD, 4);
+    assert_eq!(GET_READAHEAD, 3);
     assert_eq!(GET_READ.readahead, GET_READAHEAD);
     assert_eq!(GET_POOL.slots, 160);
     assert_eq!(GET_POOL_BYTES, 640 << 20);
