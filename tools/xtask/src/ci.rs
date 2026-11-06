@@ -1179,15 +1179,15 @@ mod tests {
             got.contains(&"check-allow-all"),
             "SEAM-14 INV-AUZ-48 gates every train"
         );
-        // XO, 7 November 2026: check-seams gates every train and every member's pre-flight (INV-WS-30 reached main
-        // through #933 because no train step ran it)
+        // XO, 7 November 2026: check-seams gates every train's union (and the member pre-flight when the train runs it,
+        // TRAIN_PREFLIGHT=on); INV-WS-30 reached main through #933 because no train step ran it
         assert!(
             got.contains(&"check-seams"),
             "check-seams is a pilot merge gate"
         );
         assert!(
             PREFLIGHT_STEPS.contains(&"check-seams"),
-            "check-seams runs in every member's pre-flight"
+            "check-seams is in the static pre-flight set"
         );
         for gone in [
             "check-layers",
