@@ -1,8 +1,10 @@
 //! `rating-v1` (SEAM-25 §3.16.2).
 //!
 //! - [`rate`] is the §3.16.1 run over `RatingInputs`: aligned contiguous segments, closed usage plus linked
-//!   corrections (step 2), allowances consumed in interval order (step 3), `PerUnit`, `Graduated` and `Volume` pricing
-//!   with the tier position carried across segments (step 4), one exact amount per (meter, segment, tier) rounded once
+//!   corrections (step 2), allowances consumed in interval order on priced intervals only (step 3), `PerUnit`,
+//!   `Graduated` and `Volume` pricing with the tier position carried across segments, `Volume`'s tier index k taken
+//!   under the last segment's version and each segment priced at its own version's tier min(k, highest) (step 4;
+//!   SEAM-25 owner ruling, nv-stx3, 7 November 2026), one exact amount per (meter, segment, tier) rounded once
 //!   with that version's line rounding (steps 5-6), the first segment's recurring fees (step 7), money adjustments
 //!   (step 8), exact totals and no partial result (step 9).
 //! - [`rate_flat`] is the single-segment flat form of the first slice.
@@ -354,16 +356,18 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
         for (&(_, t), &qi) in q.range((m, i64::MIN)..=(m, i64::MAX)) {
             // a negative net interval is a reconciliation discrepancy, never a negative charge (INV-BIL-39)
             let qi = qi.0.max(0);
-            // step 3: the allowance is consumed in interval order
-            let take = qi.min(left);
-            left = left.checked_sub(take).ok_or(BilError::ArithmeticOverflow)?;
-            let mut rest = qi.checked_sub(take).ok_or(BilError::ArithmeticOverflow)?;
             let Some(seg) = segment_of(t) else {
                 return Err(invalid("an interval outside every segment"));
             };
+            // Per the SEAM-25 owner ruling (nv-stx3, 7 November 2026, #969 follow-up), usage under a version without a
+            // price component for the meter consumes neither the allowance nor tier position
             let Some(pricing) = priced.get(seg).and_then(|p| p.get(&m)) else {
-                continue; // unpriced in this segment: not charged and not counted toward tiers
+                continue;
             };
+            // step 3: the allowance is consumed in interval order, on priced intervals only
+            let take = qi.min(left);
+            left = left.checked_sub(take).ok_or(BilError::ArithmeticOverflow)?;
+            let mut rest = qi.checked_sub(take).ok_or(BilError::ArithmeticOverflow)?;
             if rest == 0 {
                 continue;
             }
@@ -405,7 +409,9 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
             }
         }
         if volume {
-            // step 4, Volume: the tier of the period total under the last segment's version that prices the meter
+            // step 4, Volume (owner ruling, #969 follow-up): the last pricing segment's version picks tier index k from
+            // the period total; each segment's quantity is priced at its own version's tier-k price, one line per
+            // (meter, segment, tier); a version with fewer tiers prices at its highest tier
             let total: i128 = acc
                 .values()
                 .try_fold(0i128, |a, v| a.checked_add(*v))
@@ -426,7 +432,17 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
                     }
                 }
                 let k = chosen.ok_or(invalid("the period total exceeds every Volume tier"))?;
-                acc = BTreeMap::from([((seg, k), total)]);
+                let mut per_segment: BTreeMap<(usize, usize), i128> = BTreeMap::new();
+                for ((s, _), qty) in acc {
+                    let Some(Pricing::Volume(tiers_s)) = priced.get(s).and_then(|p| p.get(&m))
+                    else {
+                        return Err(invalid("no Volume segment"));
+                    };
+                    let k_s = k.min(tiers_s.len().saturating_sub(1));
+                    let e = per_segment.entry((s, k_s)).or_insert(0);
+                    *e = e.checked_add(qty).ok_or(BilError::ArithmeticOverflow)?;
+                }
+                acc = per_segment;
             }
         }
         // steps 5-6: one exact amount per (meter, segment, tier), rounded once with that version's line rounding
