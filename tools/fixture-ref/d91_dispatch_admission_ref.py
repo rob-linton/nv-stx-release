@@ -54,13 +54,13 @@ def ident(n):
 ROLE_STORAGE = 3                      # SEAM-02 §3.7 ServiceRole::Storage
 KEY_ID = 77
 KEY = bytes([0x5A]) * 32              # published test vector only
-OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2}
-KIND = {"ObjectRead": 1, "ObjectStage": 2}
+OPS = {"READ": 1 << 0, "STAGE": 1 << 1, "PUBLISH": 1 << 2, "DELETE": 1 << 5}
+KIND = {"ObjectRead": 1, "ObjectStage": 2, "ObjectDelete": 5}
 
 TENANT, NS_A, NS_B, BUCKET = ident(0x01), ident(0x02), ident(0x03), ident(0x14)
 OBJECT_KEY = b"k"
 GEN, GEN2 = ident(0x30), ident(0x31)
-OP_GET, OP_OTHER, OP_PUT = 21, 22, 20
+OP_GET, OP_OTHER, OP_PUT, OP_DELETE = 21, 22, 20, 23
 WORKER_NODE, WORKER_OTHER_NODE = ident(0x05), ident(0x06)
 POLICY, POLICY_OTHER = 4, 5
 CAP_ID, CAP_ID2 = ident(0x63), ident(0x64)
@@ -136,6 +136,8 @@ def render():
         # D9-3a (plan D36-D9-3 §13.1): namespace B's PUT token, presented in envelope A
         "token-put-stage-b=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
                                      ns=NS_B).hex(),
+        # PILOT (XO ruling R2): namespace A's DELETE token for the resolved generation GEN
+        "token-delete-a=" + token(kind="ObjectDelete", ops=OPS["DELETE"], op=OP_DELETE).hex(),
     ]
     return "\n".join(lines) + "\n"
 

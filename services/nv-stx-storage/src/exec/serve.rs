@@ -22,6 +22,8 @@ use nv_stx_encoded_store::store::{StoreOps, StoreScope};
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck};
 use nv_stx_rpc::exec::TargetKind;
@@ -31,13 +33,17 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{AdmissionRef, RequestContext};
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{AllocationId, BucketId, InstanceId, NamespaceId, NodeId};
+use nv_stx_types::id::{
+    AllocationId, BucketId, CommitKind, InstanceId, InternalGenerationId, NamespaceId, NodeId,
+};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
 use tokio::runtime::Handle;
 
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
+use super::entropy::OsEntropy;
+use super::put::engine_status;
 use super::route_put::{MdPublisher, PutArgs, StreamIo, route_put};
 use super::{
     Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
@@ -503,6 +509,70 @@ impl SessionExec {
             }
         }
     }
+
+    /// PILOT (XO ruling R2): the unary key DELETE. object-io's `delete_current` removes the head and its version rows in
+    /// one transaction, only on an unversioned bucket and only while the head still names `generation`, under a fresh
+    /// storage-minted `CommitId`. Refusals: a versioned bucket `ERR_UNSUPPORTED` (8); another generation current
+    /// `IO_PUBLISH_CONFLICT` (the lb re-resolves); no head `IO_NOT_FOUND` (the lb answers 204).
+    fn delete(
+        &mut self,
+        a: &Admitted,
+        t: &px::DeleteTarget,
+        generation: InternalGenerationId,
+    ) -> proto::ResponseEnvelope {
+        let (Some(bucket), Ok(key)) = (
+            <[u8; 16]>::try_from(t.bucket.as_slice())
+                .ok()
+                .and_then(|b| BucketId::from_bytes(b).ok()),
+            ObjectKey::from_wire_bytes(&t.key),
+        ) else {
+            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = DeleteRequest {
+            ctx: &a.ctx,
+            bucket,
+            key: &key,
+            generation,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(delete_current(self.host.meta.authority(), &req))
+        {
+            Ok(o) => {
+                tracing::info!("exec: DELETE committed (pilot)");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                            internal_generation: o.generation.as_bytes().to_vec(),
+                            // an unversioned bucket's DELETE names no version (S3: no x-amz-version-id)
+                            public_version_id: Vec::new(),
+                            etag: Vec::new(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = if e.code() == err::ERR_UNSUPPORTED {
+                    RpcStatus::MethodUnsupported
+                } else {
+                    engine_status(&e)
+                };
+                tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
+                failure(status, &e)
+            }
+        }
+    }
 }
 
 fn event(e: px::stream_event::Event) -> px::StreamEvent {
@@ -553,11 +623,11 @@ impl ExecConn for SessionExec {
         let bucket_wire = match target {
             Some(px::target_identity::Kind::Read(t)) => &t.bucket,
             Some(px::target_identity::Kind::Put(t)) => &t.bucket,
-            // PILOT: the DELETE arm is nv-stx6's follow-up (#759) and the multipart arms (#754's Part, Complete and
-            // Upload) are nv-stx6's S1/S2; until they land these targets are unsupported here
+            Some(px::target_identity::Kind::Delete(t)) => &t.bucket,
+            // PILOT: the multipart arms (#754's Part, Complete and Upload) are nv-stx6's S1/S2; until they land these
+            // targets are unsupported here
             Some(
-                px::target_identity::Kind::Delete(_)
-                | px::target_identity::Kind::Part(_)
+                px::target_identity::Kind::Part(_)
                 | px::target_identity::Kind::Complete(_)
                 | px::target_identity::Kind::Upload(_),
             ) => {
@@ -595,6 +665,9 @@ impl ExecConn for SessionExec {
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
                 self.put(admitted, scope, io)
+            }
+            (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {
+                self.delete(&admitted, t, generation)
             }
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }

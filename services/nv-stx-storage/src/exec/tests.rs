@@ -2014,6 +2014,56 @@ fn ct_io_59_w1_preserve_duplicate_attaches() {
 }
 
 // =====================================================================================================================
+// PILOT (XO ruling R2): the unary key DELETE's admission
+// =====================================================================================================================
+
+/// A DELETE in namespace `n` of `KEY`'s resolved generation `raw(GEN)`, presenting `token` and spending `grant`.
+fn delete_with(n: u8, token: &str, grant: u64) -> proto::Envelope {
+    let mut claim = lb_claim(n);
+    // the DELETE token's operation (DELETE_OBJECT) and access class
+    claim.operation = OperationCode(23);
+    claim.access = AccessClass::Delete;
+    let mut d = dispatch(&claim, v(token), grant, true);
+    d.target = Some(px::TargetIdentity {
+        kind: Some(px::target_identity::Kind::Delete(px::DeleteTarget {
+            bucket: raw(BUCKET).to_vec(),
+            key: KEY.to_vec(),
+            generation: raw(GEN).to_vec(),
+        })),
+    });
+    wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)
+}
+
+/// PRESERVE: namespace A's DELETE token (kind ObjectDelete, ops DELETE) for the target's generation is admitted on a
+/// Write grant, and the admitted target is that generation.
+#[test]
+fn pilot_delete_admitted_with_its_delete_token() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let a = admitted(fx.admit(&delete_with(A, "token-delete-a", g), fx.at(1)));
+    assert_eq!(
+        a.target,
+        AdmittedTarget::Delete {
+            generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
+        }
+    );
+    assert!(a.stage_pass.is_none());
+}
+
+/// DENY (SEAM-14 step 5, ops): a GET token for the same object and generation never authorizes a DELETE, and a PUT
+/// token neither; each is refused concealed as a bad capability and spends no grant.
+#[test]
+fn deny_pilot_delete_with_a_read_or_put_token() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    deny_capability(fx.admit(&delete_with(A, "token-get-a", g), fx.at(1)));
+    deny_capability(fx.admit(&delete_with(A, "token-put-stage-a", g), fx.at(2)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // PRESERVE on the same session: the unspent grant still admits the DELETE token
+    admitted(fx.admit(&delete_with(A, "token-delete-a", g), fx.at(3)));
+}
+
+// =====================================================================================================================
 // D9 E3: the bed's CP-019-backed view (plan-d9-e3 §3), over CP-019's in-memory store of real encoded records and the
 // sealed skeleton fixture (SEAM-03 OD-MD-29; SEAM-01 INV-WS-40: `LbAdapterFixture::for_test` in cfg(test) code only)
 // =====================================================================================================================

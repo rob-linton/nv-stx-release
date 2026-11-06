@@ -285,7 +285,7 @@ fn abandoned(reason: AbandonReason) -> PutRefused {
 }
 
 /// The status of an engine or publication error, by its SEAM-20 effect and kind.
-fn engine_status(e: &NvStxError) -> RpcStatus {
+pub(crate) fn engine_status(e: &NvStxError) -> RpcStatus {
     if e.effect() == Effect::Unknown {
         return RpcStatus::OutcomeUnknown;
     }
