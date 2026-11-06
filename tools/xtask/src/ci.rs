@@ -190,6 +190,7 @@ pub const STEPS: &[&str] = &[
     "check-layers",
     "check-seams",
     "check-unsafe",
+    "check-allow-all",
     "cargo deny fetch (advisory database)",
     "check-deps",
     "check-schemas",
@@ -208,8 +209,9 @@ pub const STEPS: &[&str] = &[
 ];
 
 /// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
-/// (x86 on the train, aarch64 on its leg), check-secrets, and the aws-lc-rs-only dependency guards (check-deps and
-/// cargo deny, with the advisory database they read). In [`STEPS`] order.
+/// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
+/// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
+/// evaluator in any build; XO GO, 6 November 2026). In [`STEPS`] order.
 pub const PILOT_STEPS: &[&str] = &[
     "fmt",
     "clippy",
@@ -218,6 +220,7 @@ pub const PILOT_STEPS: &[&str] = &[
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
     "zero-provider build",
+    "check-allow-all",
     "cargo deny fetch (advisory database)",
     "check-deps",
     "check-secrets",
@@ -629,6 +632,8 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("check-layers", || crate::layers::run(root))?;
     r.step("check-seams", || crate::seams::run(root, false))?;
     r.step("check-unsafe", || crate::unsafe_check::run(root))?;
+    // SEAM-14 INV-AUZ-48: no evaluator but the core's and CP-018's, no allow-all name, no escape-hatch feature
+    r.step("check-allow-all", || crate::allow_all::run(root))?;
     // SEAM-01 INV-WS-28: the one locked fetch of the advisory database, before check-deps reads it (§3.14): on a fresh
     // builder check-deps otherwise finds no database, and on a warm one a stale one. A failed fetch fails the run.
     // The name keeps the `cargo deny` prefix, so the network-off aarch64 leg records it NO DATA (offcard_build.py).
@@ -998,8 +1003,9 @@ mod tests {
     }
 
     /// CT-WS-67 PRESERVE: no selection is every step (what `--all` runs), and `STEPS` is the 23 steps in the order a
-    /// real train run printed them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`, and the agent card bed tests, just after the feature-package tests. The
-    /// fixture is a recorded run and stays as recorded.
+    /// real train run printed them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`,
+    /// the agent card bed tests, just after the feature-package tests, and `check-allow-all` (WP-D0-17 task 5), just
+    /// after `check-unsafe`. The fixture is a recorded run and stays as recorded.
     #[test]
     fn ct_ws_67_no_selection_runs_every_step_in_order() {
         assert_eq!(selection(&[], false).expect("no selection"), None);
@@ -1016,8 +1022,13 @@ mod tests {
             .position(|n| *n == "test (feature packages, all features)")
             .expect("the feature-package tests in the recorded run");
         want.insert(at + 1, "test (agent card bed, bed-probe-root)");
+        let at = want
+            .iter()
+            .position(|n| *n == "check-unsafe")
+            .expect("check-unsafe in the recorded run");
+        want.insert(at + 1, "check-allow-all");
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 25);
+        assert_eq!(STEPS.len(), 26);
         let r = Runner {
             select: &None,
             results: Vec::new(),
@@ -1147,9 +1158,9 @@ mod tests {
         assert_eq!(scoped_test_args(&None), s(DEFAULT_TEST_ARGS));
     }
 
-    /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets and the dependency guards, in `STEPS`
-    /// order, and none of the seam, schema, layering, unsafe, codegen, coverage or evidence checks; `--all` is every
-    /// step; `--only` and `--preflight` keep their meaning; `--all` with either is refused.
+    /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets, check-allow-all and the dependency
+    /// guards, in `STEPS` order, and none of the seam, schema, layering, unsafe, codegen, coverage or evidence checks;
+    /// `--all` is every step; `--only` and `--preflight` keep their meaning; `--all` with either is refused.
     #[test]
     fn pilot_default_is_builds_tests_secrets_and_dependency_guards() {
         let got = resolve(&[], false, false)
@@ -1160,6 +1171,10 @@ mod tests {
             assert!(got.contains(c), "{c} is a build or test step and must run");
         }
         assert!(got.contains(&"check-secrets"));
+        assert!(
+            got.contains(&"check-allow-all"),
+            "SEAM-14 INV-AUZ-48 gates every train"
+        );
         for gone in [
             "check-layers",
             "check-seams",

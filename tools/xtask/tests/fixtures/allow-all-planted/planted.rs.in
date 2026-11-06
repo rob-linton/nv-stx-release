@@ -1,0 +1,17 @@
+// WP-D0-17 task 5 falsification fixture (CT-AUZ-45): read as text by `cargo xtask check-allow-all`'s tests, never
+// compiled or a workspace member. `check-allow-all` must find each planted item; a scan that cannot is NO DATA.
+
+use nv_stx_auth::decision::{AuthorizationEvaluator, AuthzDecision, AuthzRequest};
+
+/// An evaluator that allows everything: exactly what no nv-stx build may contain.
+pub struct AllowAll;
+
+impl AuthorizationEvaluator for AllowAll {
+    fn evaluate(&self, _req: &AuthzRequest<'_>) -> AuthzDecision {
+        allow_all()
+    }
+}
+
+fn allow_all() -> AuthzDecision {
+    unimplemented!()
+}

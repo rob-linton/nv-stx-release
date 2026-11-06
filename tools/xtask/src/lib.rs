@@ -8,6 +8,7 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-01-workspace-crates.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
+pub mod allow_all;
 pub mod audit_kinds;
 pub mod benchmark;
 pub mod ci;
@@ -59,6 +60,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   check-deps [--base REF]           classes, lockfile-without-manifest, no C/C++ outside the shim trees and header-only interface files, no direct ring,
                                     fuzz-deny scope (§3.14; no publication-age rule since SEAM-01 0.4)
   check-schemas [--verbose]         schema names and headers vs seam-catalogue.toml (§3.18)
+  check-allow-all                   no foreign AuthorizationEvaluator, allow-all identifier or escape-hatch feature
+                                    in product source (SEAM-14 INV-AUZ-48/53, CT-AUZ-45; INV-WS-15)
   check-secrets [PATH]              deny-pattern scan of committed evidence (default evidence/), and the
                                     identifier scan of the tracked text files under evidence/ (or PATH);
                                     with no PATH also the credential scan of every path changed against
@@ -160,6 +163,7 @@ pub fn run(args: &[String]) -> Result<bool> {
             )
         }
         Some("check-schemas") => schemas::run(&root, has("--verbose")),
+        Some("check-allow-all") => allow_all::run(&root),
         Some("check-secrets") => match args.get(1) {
             Some(path) => secrets::run(&root, Some(path)),
             None => secrets::run_gate(&root, "origin/main"),
