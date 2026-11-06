@@ -1143,7 +1143,8 @@ fn deny_m2_pages_other_than_this_manifests_one_inline_root_leaf() {
         p.root = false;
     }
     check(page_1, md::MD_VALUE_MALFORMED, "page_number 1");
-    // an assembly (multipart) root page is outside the skeleton subset (OD-MD-29)
+    // an assembly (multipart) root naming a part root that is not stored: malformed state (the resolving case is
+    // `preserve_an_assembled_object_resolves_through_its_parts`)
     let mut assembly = object(a());
     {
         let p = assembly.page.as_mut().unwrap();
@@ -1155,7 +1156,11 @@ fn deny_m2_pages_other_than_this_manifests_one_inline_root_leaf() {
             part_root_sha256: [0x37; 32],
         }]);
     }
-    check(assembly, err::ERR_FEATURE_DISABLED, "assembly page");
+    check(
+        assembly,
+        md::MD_VALUE_MALFORMED,
+        "assembly page, part root absent",
+    );
     // the version names its root page, but no ManifestPage 0x20 row is stored
     let mut no_page = object(a());
     no_page.page_stored = false;
@@ -1169,6 +1174,140 @@ fn deny_m2_pages_other_than_this_manifests_one_inline_root_leaf() {
     // PRESERVE pair: the untouched page answers
     let ad = adapter(&fx, store_with(&[object(a())]));
     assert!(ask(&ad, &lb(), &req()).is_ok());
+}
+
+/// One part's root leaf page (as a part commit writes it): `record`, `len` bytes, owned by `owner`.
+fn part_page(owner: &NamespaceScope, manifest: [u8; 16], record: [u8; 16], len: u64) -> Vec<u8> {
+    encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: false,
+            manifest_id: manifest,
+            page_number: 0,
+            logical_start: 0,
+            logical_end: len,
+            object_logical_length: len,
+            tenant_id: *owner.tenant.as_bytes(),
+            namespace_id: *owner.namespace.as_bytes(),
+            entries: Entries::Leaf(vec![LeafEntry {
+                logical_offset: 0,
+                logical_length: len,
+                record_id: record,
+                record_logical_offset: 0,
+                record_logical_length: len,
+                record_kind: 1,
+            }]),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .unwrap()
+}
+
+/// The multipart object as `complete_upload` (nv-stx-object-io, S2) writes it: an ASSEMBLY root naming two part
+/// manifests by ID, object range and the SHA-256 of each part's page 0, over the object's two records. `parts` are the
+/// stored part pages (the entries' digests are taken from `named`, the pages the assembly was built over).
+fn assembled(
+    named: &[Vec<u8>; 2],
+    parts: &[Option<Vec<u8>>; 2],
+) -> (Obj, Vec<(ManifestId, Vec<u8>)>) {
+    const PART_1: [u8; 16] = [0x41; 16];
+    const PART_2: [u8; 16] = [0x42; 16];
+    let mut o = object(a());
+    {
+        let p = o.page.as_mut().unwrap();
+        p.assembly = true;
+        p.entries = Entries::Part(vec![
+            PartEntry {
+                part_manifest_id: PART_1,
+                logical_start: 0,
+                logical_end: 2_500,
+                part_root_sha256: sha(&named[0]),
+            },
+            PartEntry {
+                part_manifest_id: PART_2,
+                logical_start: 2_500,
+                logical_end: 4_000,
+                part_root_sha256: sha(&named[1]),
+            },
+        ]);
+    }
+    let stored = [PART_1, PART_2]
+        .into_iter()
+        .zip(parts.iter())
+        .filter_map(|(m, b)| b.clone().map(|b| (ManifestId::from_bytes(m).unwrap(), b)))
+        .collect();
+    (o, stored)
+}
+
+/// The store holding `o` and the part pages `parts` under namespace A.
+fn store_with_parts(o: Obj, parts: Vec<(ManifestId, Vec<u8>)>) -> MemPolicyStore {
+    let mut m = store_with(&[o]);
+    for (manifest, bytes) in parts {
+        put(
+            &mut m,
+            &a(),
+            ManifestPageKey { manifest, page: 0 }
+                .encode_in(&a())
+                .unwrap(),
+            &ManifestPageBody::new(bytes).unwrap(),
+        );
+    }
+    m
+}
+
+/// PILOT multipart (the b1 GET 501): an assembled object resolves. PRESERVE: its plan is the object's one page, and
+/// its candidates are the holders of its parts' records, exactly those of the same two records under a plain leaf root.
+/// DENY (SEAM-04 INV-PF-33): a part page that is not the one the assembly names (another valid page at the part's key,
+/// so its digest differs), a part page of another namespace named by its own digest, and an absent part page are each
+/// malformed state, and none answers a plan.
+#[test]
+fn preserve_an_assembled_object_resolves_through_its_parts() {
+    let fx = fixture();
+    let p1 = part_page(&a(), [0x41; 16], RECORD_1, 2_500);
+    let p2 = part_page(&a(), [0x42; 16], RECORD_2, 1_500);
+    let named = [p1.clone(), p2.clone()];
+    let plain = ask(&adapter(&fx, store_with(&[object(a())])), &lb(), &req()).unwrap();
+    let (o, parts) = assembled(&named, &[Some(p1.clone()), Some(p2.clone())]);
+    let plan = ask(&adapter(&fx, store_with_parts(o, parts)), &lb(), &req()).unwrap();
+    assert_eq!(
+        plan.pages, plain.pages,
+        "one page, the parts' record holders"
+    );
+    assert_eq!(plan.logical_length, 4_000);
+    assert_eq!(plan.confidence, 100);
+    assert!(!plan.pages[0].candidates.is_empty());
+
+    // a valid part page at part 2's key that the assembly does not name (another record)
+    let forged = part_page(&a(), [0x42; 16], RECORD_1, 1_500);
+    // part 2 written as namespace B's page, and named by its own digest
+    let foreign = part_page(&b(), [0x42; 16], RECORD_2, 1_500);
+    for (what, named, stored) in [
+        (
+            "forged part page",
+            [p1.clone(), p2.clone()],
+            [Some(p1.clone()), Some(forged)],
+        ),
+        (
+            "foreign part page",
+            [p1.clone(), foreign.clone()],
+            [Some(p1.clone()), Some(foreign)],
+        ),
+        (
+            "absent part page",
+            [p1.clone(), p2.clone()],
+            [Some(p1.clone()), None],
+        ),
+    ] {
+        let (o, parts) = assembled(&named, &stored);
+        let ad = adapter(&fx, store_with_parts(o, parts));
+        assert_eq!(
+            ask(&ad, &lb(), &req()),
+            Err(md::MD_VALUE_MALFORMED),
+            "{what}"
+        );
+    }
 }
 
 /// M4: candidates are ordered by stored bytes descending, ties by node ID ascending, and capped at 4. Instance IDs run
