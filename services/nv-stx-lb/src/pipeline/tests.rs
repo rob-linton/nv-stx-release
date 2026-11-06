@@ -2085,10 +2085,12 @@ fn the_authority_and_acceptance_refusals_map_to_their_codes() {
 
 /// SEAM-18 INV-TEL-45 (nv-stx3 LOW): every META envelope of one request carries the lb's root trace: the trace ID is
 /// the request's `RequestId` bytes (the envelope's `ids.request_id`, whose `rq_` text is the response's
-/// `x-amz-request-id`), namespace scope, a zero parent span, no flags, version 1. Decoded by hand from the 32 bytes
-/// the acceptor received (SEAM-18 `trace-context.v1` layout), not by the lb's encoder.
+/// `x-amz-request-id`), namespace scope, the lb's own non-zero root span as the parent (the last 8 RequestId bytes), no
+/// flags, version 1. Decoded by hand from the 32 bytes the acceptor received (SEAM-18 `trace-context.v1` layout), not
+/// by the lb's encoder; then through `TraceContext::decode`, the decoder storage's span line uses, whose parent must be
+/// the `span_id` of the lb's own span line (bed builds), so storage's span names the lb's span as its parent.
 #[test]
-fn root_trace_is_the_request_id_with_namespace_scope_no_parent_no_flags() {
+fn root_trace_is_the_request_id_with_namespace_scope_the_lb_span_as_parent_no_flags() {
     let (a, d) = one("p-trace", world(), get_own());
     assert_authorized(&a, "the owner GET");
     let header = a
@@ -2118,9 +2120,44 @@ fn root_trace_is_the_request_id_with_namespace_scope_no_parent_no_flags() {
         assert_eq!(trace[2], 3, "namespace scope");
         assert_eq!(trace[3], 0, "reserved");
         assert_eq!(&trace[4..20], rid.as_slice(), "trace_id = RequestId bytes");
-        assert_eq!(&trace[20..28], &[0u8; 8], "no parent span");
+        assert_eq!(
+            &trace[20..28],
+            &rid[8..16],
+            "parent span = the lb's root span"
+        );
+        assert_ne!(&trace[20..28], &[0u8; 8], "the parent span is never zero");
         assert_eq!(&trace[28..32], &[0u8; 4], "sample rate 0");
+        let decoded = nv_stx_telemetry::TraceContext::decode(trace).unwrap();
+        assert_eq!(decoded.trace_id.as_slice(), rid.as_slice());
+        let rq = RequestId::from_bytes(rid.as_slice().try_into().unwrap()).unwrap();
+        assert_eq!(decoded.parent_span_id, root_span_id(&rq));
+        #[cfg(feature = "bed-file-identity")]
+        {
+            let hex: String = decoded
+                .parent_span_id
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let span = crate::bed_spans::line(&rq, "GetObject", 1, 2, 200, None);
+            assert!(
+                span.contains(&format!(
+                    "\"span_id\":\"{hex}\",\"parent_span_id\":\"0000000000000000\""
+                )),
+                "storage's parent is the lb span's own id: {span}"
+            );
+        }
     }
+}
+
+/// The root span ID is the RequestId's last 8 bytes, and an all-zero tail still gives a non-zero span ID (W3C).
+#[test]
+fn root_span_id_is_the_request_tail_and_never_zero() {
+    let mut b = [0u8; 16];
+    b[0] = 7;
+    let zero_tail = RequestId::from_bytes(b).unwrap();
+    assert_eq!(root_span_id(&zero_tail), [0, 0, 0, 0, 0, 0, 0, 1]);
+    let r = RequestId::from_bytes([3; 16]).unwrap();
+    assert_eq!(root_span_id(&r), [3; 8]);
 }
 
 /// K2 condition (2) (plan revision 5; nv-stx, SEAM-01), as 3b (pilot goal 1) adds the call: the lb issues a capability
