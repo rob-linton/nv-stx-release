@@ -199,6 +199,7 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
         "A2.2",
         "nvstx-local-start",
         "nvstx-local-object",
+        "warp-nvstx",
     ];
     for id in all {
         assert!(err.contains(&format!("{id} (")), "{id} not named: {err}");
