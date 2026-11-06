@@ -20,8 +20,11 @@
 //! - **Node realm only.** The store holds the node realm's accounts and nothing else (SEAM-14 INV-AUZ-04): a lookup in
 //!   another realm finds nothing, and the first administrator must be in the node realm (S4 gate S4-7).
 //!
-//! Left to S4c: the audit, operation and idempotency records in the same batch (S4 gate S4-2), the routes, and the
-//! wiring into the service.
+//! - **Audit (WP-D0-11).** The consume batch also carries the J1 `mgt.session.bootstrap_consumed` record
+//!   ([`crate::mgmt::claim_audit`]): the consumed claim, the administrator and the audit record are one batch. A record
+//!   that cannot be built writes nothing and the consume is `Unavailable`.
+//!
+//! Left to S4c: the operation and idempotency records in the same batch (S4 gate S4-2).
 // The fold reads untrusted on-disk bytes (through the codec): no panic, truncation or overflow (SEAM-01 §3.11).
 #![deny(
     clippy::indexing_slicing,
@@ -30,6 +33,7 @@
 )]
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use nv_stx_auth::local::{
     CredentialState, LocalCredentialRecord, LocalCredentialStore, LoginName, PhcString, Recorded,
@@ -225,6 +229,9 @@ fn append(
 pub(crate) struct JournalBootstrapStore {
     inner: Arc<Mutex<Inner>>,
     node: NodeId,
+    /// The audit records' clock: the start-up wall clock in Unix ms plus the monotonic time since `origin`.
+    wall_origin_ms: u64,
+    origin: Instant,
 }
 
 impl JournalBootstrapStore {
@@ -239,6 +246,7 @@ impl JournalBootstrapStore {
         journal: Arc<Mutex<dyn Journal>>,
         node: NodeId,
         node_realm: RealmId,
+        wall_origin_ms: u64,
     ) -> Result<Self, StoreError> {
         let (fold, damaged) = {
             let j = journal.lock().map_err(|_| StoreError::Unavailable)?;
@@ -263,7 +271,29 @@ impl JournalBootstrapStore {
                 node_realm,
             })),
             node,
+            wall_origin_ms,
+            origin: Instant::now(),
         })
+    }
+
+    /// Now, in Unix nanoseconds on the audit clock; `None` past `i64`.
+    fn now_unix_ns(&self) -> Option<i64> {
+        let mono = u64::try_from(self.origin.elapsed().as_millis()).ok()?;
+        crate::mgmt::claim_audit::unix_ns(self.wall_origin_ms.checked_add(mono)?)
+    }
+
+    /// Appends the J1 record of `e` as its own batch (a refusal, which changes no state).
+    ///
+    /// # Errors
+    /// `Unavailable` when the record cannot be built or the handle is damaged; the journal's persistence error.
+    pub(crate) fn append_audit(
+        &self,
+        e: crate::mgmt::claim_audit::ClaimEvent,
+    ) -> Result<(), StoreError> {
+        let at = self.now_unix_ns().ok_or(StoreError::Unavailable)?;
+        let rec = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
+            .map_err(|_| StoreError::Unavailable)?;
+        self.with(|inner, j| append(inner, j, &[rec]))
     }
 
     /// The node realm persisted in `journal`, read before any handle exists so the agent reuses it at every start and
@@ -397,6 +427,7 @@ impl BootstrapStore for JournalBootstrapStore {
         expected_rev: u64,
         admin: FirstAdmin,
     ) -> Result<CommitOutcome, StoreError> {
+        let at = self.now_unix_ns();
         self.with(|inner, j| {
             // SEAM-14 INV-AUZ-04: the first administrator is the node realm's; another realm is a caller error, never
             // a closed bootstrap, and nothing is written (S4 gate S4-7)
@@ -441,13 +472,26 @@ impl BootstrapStore for JournalBootstrapStore {
                 codec::encode_node_activation(&claim).map_err(|_| StoreError::Unavailable)?;
             let account_bytes =
                 codec::encode_account(&account).map_err(|_| StoreError::Unavailable)?;
-            // the consumed claim and the administrator in one batch: both durable or neither
+            // SEAM-18 OD-TEL-23: the consume's J1 audit record, built before anything is written
+            let audit = crate::mgmt::claim_audit::record(
+                *self.node.as_bytes(),
+                at.ok_or(StoreError::Unavailable)?,
+                crate::mgmt::claim_audit::ClaimEvent::Consumed {
+                    claim_id: *claim.claim.claim_id.as_bytes(),
+                },
+            )
+            .map_err(|e| {
+                tracing::warn!(error = %e, "node claim: the consume's audit record could not be built");
+                StoreError::Unavailable
+            })?;
+            // the consumed claim, the administrator and the audit record in one batch: all durable or none
             append(
                 inner,
                 j,
                 &[
                     (CLAIM_RECORD_TYPE, PAYLOAD_VERSION, claim_bytes),
                     (ACCOUNT_RECORD_TYPE, PAYLOAD_VERSION, account_bytes),
+                    audit,
                 ],
             )?;
             inner.fold.claim = Some(claim);
@@ -616,6 +660,8 @@ impl FoldOwner for BootstrapFold {
 )]
 mod tests {
     use super::*;
+    /// The audit clock's start-up wall time in the tests (2026-10-26).
+    const WALL_MS: u64 = 1_793_000_000_000;
     use std::fs::{self, OpenOptions};
     use std::io;
     use std::path::{Path, PathBuf};
@@ -764,7 +810,7 @@ mod tests {
         Arc::new(Mutex::new(Store::open_settled(d, NODE_BYTES).unwrap()))
     }
     fn handle(j: &SharedStore) -> JournalBootstrapStore {
-        JournalBootstrapStore::open(j.clone(), node(), realm()).unwrap()
+        JournalBootstrapStore::open(j.clone(), node(), realm(), WALL_MS).unwrap()
     }
     fn frame_count(j: &SharedStore) -> usize {
         j.lock().unwrap().frames().len()
@@ -920,7 +966,7 @@ mod tests {
     }
 
     fn fake_handle(fake: &Arc<Mutex<FakeJournal>>) -> JournalBootstrapStore {
-        JournalBootstrapStore::open(fake.clone(), node(), realm()).unwrap()
+        JournalBootstrapStore::open(fake.clone(), node(), realm(), WALL_MS).unwrap()
     }
     /// A fake journal holding an open claim written through a handle.
     fn fake_with_open_claim() -> (Arc<Mutex<FakeJournal>>, JournalBootstrapStore) {
@@ -1154,7 +1200,7 @@ mod tests {
         let j = open_store(&d.0);
         let persisted = JournalBootstrapStore::persisted_node_realm(&dynj(&j));
         assert_eq!(persisted, Ok(Some(realm())));
-        let h = JournalBootstrapStore::open(dynj(&j), node(), realm()).unwrap();
+        let h = JournalBootstrapStore::open(dynj(&j), node(), realm(), WALL_MS).unwrap();
         assert_eq!(h.claim(), Ok(Some(open_claim(1))));
         // PRESERVE: a lost claim record beside the node's accounts still names their realm
         let acct = account(
@@ -1526,28 +1572,39 @@ mod tests {
             let d = tmp("torn");
             let j = open_store(&d.0);
             create_and_consume(&handle(&j));
-            let (claim_frame, account_frame) = {
+            let (claim_frame, account_frame, audit_frame) = {
                 let s = j.lock().unwrap();
                 let f = s.frames();
-                (f[f.len() - 2].clone(), f[f.len() - 1].clone())
+                (
+                    f[f.len() - 3].clone(),
+                    f[f.len() - 2].clone(),
+                    f[f.len() - 1].clone(),
+                )
             };
-            // the consume is one batch of two frames
+            // the consume is one batch of three frames: the claim, the account and its J1 audit record (WP-D0-11)
             assert_eq!(
                 (claim_frame.record_type, claim_frame.flags),
                 (CLAIM_RECORD_TYPE, FLAG_BATCH_START)
             );
             assert_eq!(
                 (account_frame.record_type, account_frame.flags),
-                (ACCOUNT_RECORD_TYPE, FLAG_BATCH_END)
+                (ACCOUNT_RECORD_TYPE, 0)
+            );
+            assert_eq!(
+                (audit_frame.record_type, audit_frame.flags),
+                (
+                    crate::journal::store::AUDIT_RECORD,
+                    nv_stx_journal::frame::FLAG_AUDIT | FLAG_BATCH_END
+                )
             );
             drop(j);
             let log = last_log(&d.0);
             let len = fs::metadata(&log).unwrap().len();
             let cut = if cut_at_boundary {
-                // the 0x8023 frame complete, no batch_end
-                32 + account_frame.payload.len() as u64
+                // the 0x8023 and 0x8060 frames complete, no batch_end (the audit frame gone)
+                32 + audit_frame.payload.len() as u64
             } else {
-                4 // mid-second-frame
+                4 // mid-third-frame
             };
             OpenOptions::new()
                 .write(true)
@@ -1596,7 +1653,11 @@ mod tests {
             h.commit_consume(consumed(&c, principal(1)), 1, admin(realm())),
             Ok(CommitOutcome::Committed)
         );
-        assert_eq!(frame_count(&j), n + 2);
+        assert_eq!(
+            frame_count(&j),
+            n + 3,
+            "the claim, the account and the audit record"
+        );
         assert_eq!(h.lookup(other_realm(), &name("admin1")), Ok(None));
         assert_eq!(
             h.lookup(realm(), &name("admin1"))
@@ -1611,7 +1672,7 @@ mod tests {
     #[test]
     fn opening_with_another_node_realm_than_the_claims_latches_every_method() {
         let (_d, j) = journal_of("realm-open", &[vec![claim_rec(open_claim(1), realm())]]);
-        let other = JournalBootstrapStore::open(j.clone(), node(), other_realm()).unwrap();
+        let other = JournalBootstrapStore::open(j.clone(), node(), other_realm(), WALL_MS).unwrap();
         assert_latched(&other, "another node realm");
         drop(other);
         // PRESERVE: the claim's own realm

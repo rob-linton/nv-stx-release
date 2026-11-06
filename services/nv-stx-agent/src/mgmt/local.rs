@@ -15,10 +15,13 @@
 //! - **Order on the claim route** (CT-MGT-77): head refusals for every peer, then a non-root peer gets 403
 //!   `MGT_LOCAL_ONLY_OPERATION` before its body is read, then everything else for uid 0 only.
 //!
-//! Residuals of this slice (in the PR body): the `0x0040` operation, `0x0042` idempotency record and `0x0100` audit
-//! record are not in the consume batch yet (S4c-2 codecs; the J1 writer), so a retry with the same key is not replayed
-//! and `secret_not_replayed`/409 are not served; the refusal audit and its folding; `claim-info`; the socket group
-//! `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2).
+//! - **Audit** (WP-D0-11, [`super::claim_audit`]): the consume batch carries its J1 `mgt.session.bootstrap_consumed`
+//!   record, and a non-root peer's refusal writes `mgt.local_only.refused`, folded per uid, after the answer.
+//!
+//! Residuals of this slice (in the PR body): the `0x0040` operation and `0x0042` idempotency record are not in the
+//! consume batch yet (S4c-2 codecs), so a retry with the same key is not replayed and `secret_not_replayed`/409 are not
+//! served; `claim-info`; the socket group `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2); a clean
+//! stop does not write the refusal fold's outstanding counts yet.
 
 use std::collections::HashMap;
 use std::io;
@@ -90,6 +93,8 @@ pub(crate) struct ClaimHost {
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
     wall_origin_ms: u64,
+    /// The local-only refusals' fold (SEAM-18 §3.7, [`super::claim_audit::RefusalFold`]).
+    refusals: Mutex<super::claim_audit::RefusalFold>,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -144,8 +149,8 @@ impl ClaimHost {
             Ok(None) => RealmId::generate(&mut entropy()).map_err(|_| HostError::Entropy)?,
             Err(_) => return Err(HostError::Store),
         };
-        let store =
-            JournalBootstrapStore::open(journal, node, realm).map_err(|_| HostError::Store)?;
+        let store = JournalBootstrapStore::open(journal, node, realm, wall_origin_ms)
+            .map_err(|_| HostError::Store)?;
         let bootstrap = Bootstrap::new(store.clone(), realm);
         let created = match (store.claim(), store.has_node_admin()) {
             (Ok(None), Ok(false)) => {
@@ -186,6 +191,7 @@ impl ClaimHost {
                 packages: None,
                 origin: Instant::now(),
                 wall_origin_ms,
+                refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
             },
             created,
         ))
@@ -203,6 +209,26 @@ impl ClaimHost {
     /// Milliseconds on the session clock (monotonic from start).
     pub(crate) fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Folds a local-only refusal of `uid` and writes its J1 record when it opens a window (SEAM-18 §3.7). Called
+    /// after the answer was written, so the refusal's answer never waits on the journal.
+    pub(crate) fn refused(&self, uid: u32) {
+        let now = self.now_ms();
+        let Some(suppressed) = self.refusals.lock().ok().and_then(|mut f| f.note(uid, now)) else {
+            return;
+        };
+        if let Err(e) = self
+            .store
+            .append_audit(super::claim_audit::ClaimEvent::Refused { uid, suppressed })
+        {
+            tracing::warn!(
+                f.uid = uid,
+                f.suppressed = suppressed,
+                error = ?e,
+                "local-only refusal: the J1 audit record was not written"
+            );
+        }
     }
 
     fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
@@ -249,7 +275,7 @@ impl ClaimHost {
             ..
         } = &event
         {
-            // the audit record of the consume (mgt.session.bootstrap_consumed) is owed with the J1 writer
+            // its J1 mgt.session.bootstrap_consumed record was committed in the consume batch
             tracing::info!(
                 f.claim_id = %claim_id.to_text(),
                 f.principal_id = %principal_id.to_text(),
@@ -569,6 +595,9 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
         Err(_) => Err(Refusal::Close),
     };
+    // a local-only refusal is audited (folded per uid, SEAM-18 §3.7), after its answer
+    let local_only = uid != 0
+        && matches!(&outcome, Err(Refusal::Problem { code, .. }) if *code == mgt::MGT_LOCAL_ONLY_OPERATION);
     let bytes = match outcome {
         Ok(body) => serde_json::to_vec(&body)
             .ok()
@@ -584,6 +613,10 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = s.write_all(&b).await;
     }
     let _ = s.shutdown().await;
+    if local_only {
+        let host = Arc::clone(host);
+        let _ = tokio::task::spawn_blocking(move || host.refused(uid)).await;
+    }
 }
 
 /// A claim request that passed every refusal before the handler.
@@ -622,7 +655,7 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S, uid: u32) -> Result<Claim
     if target != LOCAL_CLAIM_PATH {
         return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
     }
-    // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route; audit and folding are owed
+    // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route; `respond` audits the refusal
     if uid != 0 {
         return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
     }

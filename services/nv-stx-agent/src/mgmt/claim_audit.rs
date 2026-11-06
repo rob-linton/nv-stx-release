@@ -1,0 +1,239 @@
+//! The J1 records of the local claim route, `POST /local/v1/node/claim` (WP-D0-11 (S1.11), the claim and management
+//! audit of the routes on main; SEAM-18 OD-TEL-23, the agent's interim J1 admission):
+//!
+//! - **`mgt.session.bootstrap_consumed`** (0x00070001): the claim was consumed and the first node administrator
+//!   created. Written by [`crate::bootstrap_store::JournalBootstrapStore`] in the consume batch, beside the consumed
+//!   `0x8023` claim and the `0x8060` account, so the activation of the first administrator and its audit record are
+//!   committed together, by one `fdatasync`, or not at all. Actor node-root (only the uid-0 path of the route reaches
+//!   the consume, SEAM-17 OD-MGT-13); target the claim; no details (SEAM-14's `MgtBootstrapConsumed` is owed).
+//! - **`mgt.local_only.refused`** (0x00070003): a non-root peer refused with `MGT_LOCAL_ONLY_OPERATION`, folded per
+//!   uid (SEAM-18 §3.7 "Refusal folding", [`RefusalFold`]): at most one record per uid per 60 s window, written at the
+//!   window's first refusal after the answer, carrying in `suppressed` the earlier window's folded count. Actor the
+//!   refused `local_peer`.
+//!
+//! Both: stream and target scope `Node(<this node>)`, J1; source the agent; claim class RuntimeObserved; `action` 2,
+//! the SEAM-17 MGT code of `local.node.claim`; route registry version 1. The event ID is drawn from the OS CSPRNG
+//! (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
+#![deny(clippy::arithmetic_side_effects)]
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use aws_lc_rs::rand::SystemRandom;
+use nv_stx_mgmt_api::auth::LOCAL_CLAIM_PATH;
+use nv_stx_telemetry::audit::kinds::{MGT_LOCAL_ONLY_REFUSED, MGT_SESSION_BOOTSTRAP_CONSUMED};
+use nv_stx_telemetry::audit::proto::{
+    self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
+    audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
+};
+use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
+use nv_stx_types::id::AuditEventId;
+
+use crate::journal::store::AUDIT_RECORD;
+use crate::mgmt::core_audit::CoreAuditError;
+use crate::mgmt::listener::OsEntropy;
+
+/// `action`: the SEAM-17 MGT operation code of `local.node.claim` (§3.2 "MGT operation codes").
+pub(crate) const ACTION_LOCAL_NODE_CLAIM: u32 = 2;
+/// The operation name of that row.
+const OPERATION: &str = "local.node.claim";
+/// The route registry's version.
+const ROUTE_REGISTRY_VERSION: u32 = 1;
+/// The source's `service`, the agent's `svc`.
+const SOURCE_SERVICE: &str = "agent";
+/// A fold window (SEAM-18 §3.7).
+pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
+/// Keys the fold table holds; a refusal from any other uid folds into the one overflow key.
+pub(crate) const FOLD_KEYS: usize = 1024;
+
+/// What an event records.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ClaimEvent {
+    /// Claim `claim_id` consumed (the first administrator created).
+    Consumed {
+        /// The claim's 16 ID bytes.
+        claim_id: [u8; 16],
+    },
+    /// A peer of `uid` (never 0) refused, with `suppressed` refusals folded into this record.
+    Refused {
+        /// The peer's uid.
+        uid: u32,
+        /// The earlier window's folded count.
+        suppressed: u32,
+    },
+}
+
+/// The event `e` on `node` at `occurred_unix_ns`, unencoded.
+pub(crate) fn event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    e: ClaimEvent,
+) -> AuditEvent {
+    let scope = TelemetryScope {
+        kind: proto::ScopeKind::Node as i32,
+        node_id: node.to_vec(),
+        ..Default::default()
+    };
+    let (kind_code, actor, target, outcome, details) = match e {
+        ClaimEvent::Consumed { claim_id } => (
+            MGT_SESSION_BOOTSTRAP_CONSUMED,
+            ActorForm::NodeRoot(proto::NodeRootActor::default()),
+            proto::AuditTarget {
+                scope: Some(scope.clone()),
+                resource_kind: "node_claim".into(),
+                resource_id: claim_id.to_vec(),
+            },
+            Outcome::Succeeded(proto::Succeeded {}),
+            None,
+        ),
+        ClaimEvent::Refused { uid, suppressed } => (
+            MGT_LOCAL_ONLY_REFUSED,
+            ActorForm::LocalPeer(proto::LocalPeerActor {
+                uid,
+                ..Default::default()
+            }),
+            proto::AuditTarget {
+                scope: Some(scope.clone()),
+                resource_kind: "route".into(),
+                resource_id: vec![],
+            },
+            Outcome::Denied(proto::Denied {
+                reason: "MGT_LOCAL_ONLY_OPERATION".into(),
+            }),
+            Some(proto::AuditDetails {
+                details: Some(Details::MgtLocalOnlyRefused(proto::MgtLocalOnlyRefused {
+                    common: Some(proto::MgtCommon {
+                        origin: proto::MgtOrigin::LocalSocket as i32,
+                        operation_name: OPERATION.into(),
+                        route_registry_version: ROUTE_REGISTRY_VERSION,
+                        accepted_async: false,
+                    }),
+                    route: LOCAL_CLAIM_PATH.into(),
+                    transport: proto::LocalOnlyTransport::LocalSocket as i32,
+                    suppressed,
+                })),
+            }),
+        ),
+    };
+    AuditEvent {
+        schema_version: SCHEMA_VERSION,
+        event_id: event_id.to_vec(),
+        kind_code,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(scope),
+            stream_kind: proto::StreamKind::J1 as i32,
+            partition: vec![],
+        }),
+        occurred_unix_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: node.to_vec(),
+                service: SOURCE_SERVICE.into(),
+                boot_epoch: 0,
+            })),
+        }),
+        actor: Some(proto::Actor { actor: Some(actor) }),
+        target: Some(target),
+        action: ACTION_LOCAL_NODE_CLAIM,
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(outcome),
+        }),
+        claim_class: proto::ClaimClass::RuntimeObserved as i32,
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        details,
+        ..Default::default()
+    }
+}
+
+/// The journal record (`0x0100`, schema version, the event's exact SEAM-18 bytes) of `e` on `node` at
+/// `occurred_unix_ns`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`]: no ID from the CSPRNG, or an event the codec refuses.
+pub(crate) fn record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    e: ClaimEvent,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let bytes =
+        encode(&event(*id.as_bytes(), node, occurred_unix_ns, e)).map_err(CoreAuditError::Codec)?;
+    let version = u16::try_from(SCHEMA_VERSION)
+        .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
+    Ok((AUDIT_RECORD, version, bytes))
+}
+
+/// `unix_ms` as Unix nanoseconds, `None` past `i64`.
+pub(crate) fn unix_ns(unix_ms: u64) -> Option<i64> {
+    i64::try_from(unix_ms).ok()?.checked_mul(1_000_000)
+}
+
+/// One key's window: its start and the refusals after the first.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    start_ms: u64,
+    folded: u32,
+}
+
+/// The local socket's refusal fold (SEAM-18 §3.7): per uid, at most one record per [`FOLD_WINDOW_MS`]; at most
+/// [`FOLD_KEYS`] uids, then one overflow key, so the socket writes at most `FOLD_KEYS + 1` records per window.
+#[derive(Debug, Default)]
+pub(crate) struct RefusalFold {
+    keys: HashMap<u32, Window>,
+    spill: Option<Window>,
+}
+
+impl RefusalFold {
+    /// Notes a refusal of `uid` at `now_ms` (monotonic). `Some(suppressed)` when it opens a window, so a record is
+    /// written carrying the earlier window's folded count; `None` when it folds into the open window.
+    pub(crate) fn note(&mut self, uid: u32, now_ms: u64) -> Option<u32> {
+        if !self.keys.contains_key(&uid) && self.keys.len() >= FOLD_KEYS {
+            // a window with nothing folded holds nothing to lose: its key's place is free once it has closed
+            self.keys
+                .retain(|_, w| w.folded > 0 || now_ms.saturating_sub(w.start_ms) < FOLD_WINDOW_MS);
+        }
+        let fresh = Window {
+            start_ms: now_ms,
+            folded: 0,
+        };
+        let w = if self.keys.contains_key(&uid) || self.keys.len() < FOLD_KEYS {
+            match self.keys.entry(uid) {
+                Entry::Occupied(o) => o.into_mut(),
+                Entry::Vacant(v) => {
+                    // a new key: its first window opens with this refusal
+                    v.insert(fresh);
+                    return Some(0);
+                }
+            }
+        } else {
+            if self.spill.is_none() {
+                self.spill = Some(fresh);
+                return Some(0);
+            }
+            let Some(w) = self.spill.as_mut() else {
+                return Some(0);
+            };
+            w
+        };
+        if now_ms.saturating_sub(w.start_ms) >= FOLD_WINDOW_MS {
+            let suppressed = w.folded;
+            *w = fresh;
+            Some(suppressed)
+        } else {
+            w.folded = w.folded.saturating_add(1);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
