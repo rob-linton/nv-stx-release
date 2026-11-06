@@ -613,6 +613,13 @@ pub fn validate_plan(p: &RunPlan, target: Target) -> Result<(), Vec<String>> {
     if p.guard.run_id != p.run_id {
         e.push("guard.run_id differs from run_id".to_owned());
     }
+    // SEAM-19 INV-DEP-68: a card plan names its critical-temperature margin (D40), refused here before anything
+    // reaches the card (the guard refuses it too).
+    e.extend(
+        crate::guard::thermal_definition_errors(&p.guard)
+            .into_iter()
+            .map(|m| format!("guard.{m}")),
+    );
     // SEAM-19 INV-DEP-59: the guard profile matches the target class; a card run never uses the host profile and a
     // generic-host run never the card one (SEAM-01 §3.22 levels).
     match (p.level, p.guard.guard_profile) {
@@ -1614,6 +1621,38 @@ fn cleanup(t: &mut dyn Transport, scratch: &str) {
 
 /// Streams `card-guard run` with heartbeats until it prints its result line.
 fn run_guarded(plan: &RunPlan, t: &mut dyn Transport, scratch: &str) -> Option<GuardResult> {
+    run_guarded_with(plan, t, scratch, guard_outer(plan))
+}
+
+/// SEAM-19 INV-DEP-68 (#703 review HIGH): the runner's outer wall-clock limit on one guarded stream, beyond
+/// card-guard's own maximum duration and grace: the pre-workload phase (captures, the 3 s smart-log baseline wait),
+/// the post-loop phase (the 4 s sampler wait, the IP readings) and [`RUNNER_STOP_UNIT_S`] for each stop unit, whose
+/// `systemctl stop` card-guard runs serially, each bounded at 25 s (its `POST_UNIT_STOP`, #703 re-review).
+pub const RUNNER_OUTER_SLACK_S: u64 = 60;
+/// The outer limit's allowance per stop unit.
+pub const RUNNER_STOP_UNIT_S: u64 = 30;
+
+fn guard_outer(plan: &RunPlan) -> Duration {
+    let units = u64::try_from(plan.guard.stop_units.len()).unwrap_or(u64::MAX);
+    Duration::from_secs(
+        plan.guard
+            .max_duration_s
+            .saturating_add(plan.guard.grace_s)
+            .saturating_add(RUNNER_OUTER_SLACK_S)
+            .saturating_add(RUNNER_STOP_UNIT_S.saturating_mul(units)),
+    )
+}
+
+/// [`run_guarded`] with its outer limit given. At `outer` the driver's own transport client is cut: a stream that
+/// has not produced a result line then ends without one (NO DATA through the lost-stream path, never a pass), and a
+/// guard process kept alive after its result (a reader wedged in the kernel) can no longer hold the run open. The
+/// timer stays armed through `wait()`.
+fn run_guarded_with(
+    plan: &RunPlan,
+    t: &mut dyn Transport,
+    scratch: &str,
+    outer: Duration,
+) -> Option<GuardResult> {
     let script = format!("cd {scratch} && exec ./card-guard run --def def.json\n");
     let s = t.stream(&script).ok()?;
     let Session {
@@ -1622,13 +1661,31 @@ fn run_guarded(plan: &RunPlan, t: &mut dyn Transport, scratch: &str) -> Option<G
         wait,
         cut,
     } = s;
-    if let Some(after) = plan.cut_stream_after_s {
-        // Qualification (M0 F08): kill our own SSH client mid-run; the card must end the workload on its own.
-        let d = Duration::from_secs_f64(after.max(0.0));
-        std::thread::spawn(move || {
-            std::thread::sleep(d);
-            cut();
-        });
+    let ended = Arc::new(AtomicBool::new(false));
+    match plan
+        .cut_stream_after_s
+        .map(|a| Duration::from_secs_f64(a.max(0.0)))
+    {
+        Some(d) if d <= outer => {
+            // Qualification (M0 F08): kill our own SSH client mid-run; the card must end the workload on its own.
+            std::thread::spawn(move || {
+                std::thread::sleep(d);
+                cut();
+            });
+        }
+        _ => {
+            let ended = ended.clone();
+            std::thread::spawn(move || {
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < outer {
+                    if ended.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                cut();
+            });
+        }
     }
     let stop = Arc::new(AtomicBool::new(false));
     let stop_hb = stop.clone();
@@ -1660,6 +1717,7 @@ fn run_guarded(plan: &RunPlan, t: &mut dyn Transport, scratch: &str) -> Option<G
     stop.store(true, Ordering::SeqCst);
     let _ = hb.join();
     let _ = wait();
+    ended.store(true, Ordering::SeqCst);
     result
 }
 
@@ -1868,14 +1926,16 @@ pub fn run_set(
     out
 }
 
-/// The guard sources whose rules a run needs (D25's aborts and the D31-D34 drive rules): each must read `ok`.
-/// `cooling`, `cpufreq` and `temperatures` may be `not-exposed`/`cannot-signal` on a card that has none (fsp01's B3220).
-pub const REQUIRED_GUARD_SOURCES: [&str; 5] = [
+/// The guard sources whose rules a run needs (D25's aborts, the D31-D34 drive rules and, on a card, D40's critical
+/// rule, SEAM-19 INV-DEP-68): each must read `ok`. `cooling` and `cpufreq` may be `not-exposed`/`cannot-signal` on a
+/// card that has none (fsp01's B3220).
+pub const REQUIRED_GUARD_SOURCES: [&str; 6] = [
     "kernel-log",
     "nvme-smart-log",
     "pressure",
     "devlink",
     "units",
+    "temperatures",
 ];
 
 /// The `host` profile's required sources (SEAM-19 §3.28.3): the card set without `devlink`, which guards nothing on a
@@ -1884,7 +1944,8 @@ pub const HOST_REQUIRED_GUARD_SOURCES: [&str; 4] =
     ["kernel-log", "nvme-smart-log", "pressure", "units"];
 
 /// The required guard sources of a profile.
-// SEAM-19 INV-DEP-59: the card set is unchanged (devlink stays required); the host set is separate.
+// SEAM-19 INV-DEP-59: the card set keeps devlink required; the host set is separate. INV-DEP-68 adds `temperatures`
+// to the card set only (D40's critical rule is the card's).
 pub fn required_guard_sources(profile: GuardProfile) -> &'static [&'static str] {
     match profile {
         GuardProfile::Card => &REQUIRED_GUARD_SOURCES,
@@ -2175,12 +2236,174 @@ mod tests {
             "guard": {"schema": crate::guard::RUN_DEFINITION, "run_id": "m0-ws-version-1",
                       "workload": ["./nv-stx-agent", "--version"], "out_dir": "unused", "max_duration_s": 60,
                       "mem_floor_kib": 1048576, "root_free_floor_pct": 10.0, "on_throttle": "label",
-                      "heartbeat_timeout_s": 2, "grace_s": 0},
+                      "heartbeat_timeout_s": 2, "grace_s": 0, "thermal_margin_c": 2.0,
+                      "thermal_required": crate::guard::default_thermal_required()},
             "assertions": [{"kind": "exit-code", "id": "a-exit", "equals": 0},
                            {"kind": "stdout-contains", "id": "a-version", "text": "nv-stx-agent"}],
             "heartbeat_every_s": 0.05
         }))
         .unwrap()
+    }
+
+    /// A stream whose stdout ends only when the driver cuts its own client (or never yields anything else), with an
+    /// optional result line first.
+    struct Hung {
+        cuts: Arc<Mutex<u32>>,
+        line: Option<String>,
+    }
+    impl Transport for Hung {
+        fn run_script(&mut self, _: &str) -> std::io::Result<ScriptOutput> {
+            Err(std::io::Error::other("not used"))
+        }
+        fn stream(&mut self, _: &str) -> std::io::Result<Session> {
+            use std::io::Write as _;
+            let (r, mut w) = std::io::pipe()?;
+            if let Some(l) = &self.line {
+                w.write_all(format!("{l}\n").as_bytes())?;
+            }
+            let cuts = self.cuts.clone();
+            let w = Mutex::new(Some(w));
+            Ok(Session {
+                stdin: Box::new(std::io::sink()),
+                stdout: Box::new(std::io::BufReader::new(r)),
+                wait: Box::new(|| Some(0)),
+                cut: Box::new(move || {
+                    *cuts.lock().unwrap() += 1;
+                    drop(w.lock().unwrap().take());
+                }),
+            })
+        }
+    }
+
+    /// #703 review MED (check-gaps 39): the runner's plan check refuses a card plan without the D40 classes, or with
+    /// one of the card's classes dropped, before anything reaches the card; the fsp01 plan passes.
+    #[test]
+    fn ct_dep_88_a_card_plan_names_its_thermal_classes() {
+        assert!(
+            validate_plan(&plan(), Target::OffCardDryRun).is_ok(),
+            "PRESERVE"
+        );
+        let mut p = plan();
+        p.guard.thermal_required.clear();
+        let e = validate_plan(&p, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter()
+                .any(|m| m.starts_with("guard.thermal_required missing")),
+            "DENY: {e:?}"
+        );
+        let mut p = plan();
+        p.guard
+            .thermal_required
+            .retain(|q| q.sensor != "mlx5:*:asic");
+        let e = validate_plan(&p, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter().any(|m| m.contains("`mlx5:*:asic`")),
+            "DENY: the ASIC class dropped: {e:?}"
+        );
+    }
+
+    /// #703 review HIGH (H3): a guarded stream that never yields a result is cut at the runner's outer limit and
+    /// ends with no result (the lost-stream NO DATA path), never waiting forever; a stream that yields its result in
+    /// time is never cut. The limit covers max duration + grace + slack + a per-stop-unit allowance.
+    #[test]
+    fn ct_dep_88_the_runner_cuts_a_guard_stream_at_its_outer_limit() {
+        let p = plan();
+        let cuts = Arc::new(Mutex::new(0));
+        let mut t = Hung {
+            cuts: cuts.clone(),
+            line: None,
+        };
+        let t0 = std::time::Instant::now();
+        let r = run_guarded_with(&p, &mut t, "/s", Duration::from_millis(800));
+        assert!(r.is_none(), "DENY: no result: {r:?}");
+        assert_eq!(*cuts.lock().unwrap(), 1);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(800) && t0.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            t0.elapsed()
+        );
+        let cuts = Arc::new(Mutex::new(0));
+        let mut t = Hung {
+            cuts: cuts.clone(),
+            line: Some(guard_line(r#"{"kind":"Completed","exit_code":0}"#, &[])),
+        };
+        let r = run_guarded_with(&p, &mut t, "/s", Duration::from_millis(800));
+        assert!(r.is_some(), "PRESERVE: the result arrives");
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(
+            *cuts.lock().unwrap(),
+            0,
+            "PRESERVE: never cut after its end"
+        );
+        let mut q = plan();
+        q.guard.max_duration_s = 100;
+        q.guard.grace_s = 7;
+        q.guard.stop_units = vec!["nv-stx-a.service".into(), "nv-stx-b.service".into()];
+        assert_eq!(
+            guard_outer(&q),
+            Duration::from_secs(100 + 7 + RUNNER_OUTER_SLACK_S + 2 * RUNNER_STOP_UNIT_S)
+        );
+    }
+
+    /// D40 (operator decision, 5 November 2026; SEAM-19 INV-DEP-68): a card plan without its critical-temperature
+    /// margin, or with a negative one, is refused before anything reaches the card; the watch's source is required.
+    #[test]
+    fn ct_dep_88_a_card_plan_names_its_thermal_margin() {
+        assert!(
+            validate_plan(&plan(), Target::OffCardDryRun).is_ok(),
+            "PRESERVE"
+        );
+        let mut p = plan();
+        p.guard.thermal_margin_c = None;
+        let e = validate_plan(&p, Target::OffCardDryRun).unwrap_err();
+        assert!(
+            e.iter().any(|m| m.contains("thermal_margin_c")),
+            "DENY: {e:?}"
+        );
+        p.guard.thermal_margin_c = Some(-5.0);
+        assert!(
+            validate_plan(&p, Target::OffCardDryRun).is_err(),
+            "DENY: negative"
+        );
+        // The live watch is a required card source; the host profile's list is unchanged.
+        assert!(REQUIRED_GUARD_SOURCES.contains(&"temperatures"));
+        assert!(!HOST_REQUIRED_GUARD_SOURCES.contains(&"temperatures"));
+        // Behaviour, from literal source maps (not from the constant): a card guard that read the five pre-D40
+        // sources but not `temperatures` is unhealthy; with it, healthy; a host guard needs no temperatures.
+        let five: std::collections::BTreeMap<String, String> = [
+            "kernel-log",
+            "nvme-smart-log",
+            "pressure",
+            "devlink",
+            "units",
+        ]
+        .iter()
+        .map(|s| ((*s).to_owned(), "ok".to_owned()))
+        .collect();
+        let healthy = |d: &RunDefinition, s: &std::collections::BTreeMap<String, String>| {
+            matches!(guard_sources_probe(d, s).result, ProbeResult::Healthy {})
+        };
+        let card = plan().guard;
+        assert!(
+            !healthy(&card, &five),
+            "DENY: a card run without the critical watch"
+        );
+        let mut six = five.clone();
+        six.insert("temperatures".into(), "ok".into());
+        assert!(healthy(&card, &six), "PRESERVE: with it");
+        six.insert("temperatures".into(), "not-exposed".into());
+        assert!(
+            !healthy(&card, &six),
+            "DENY: not-exposed is not ok on a card"
+        );
+        let mut host = plan().guard;
+        host.guard_profile = GuardProfile::Host;
+        let mut h = five.clone();
+        h.remove("devlink");
+        assert!(
+            healthy(&host, &h),
+            "PRESERVE: the host set has no temperatures"
+        );
     }
 
     fn healthy_probes() -> Vec<u8> {

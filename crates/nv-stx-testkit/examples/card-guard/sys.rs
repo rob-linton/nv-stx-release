@@ -32,7 +32,8 @@ impl Root {
     }
 }
 
-/// Temperatures in milli-degrees C, information only (D25): every hwmon `tempN_input` and thermal zone.
+/// Temperatures in milli-degrees C, recorded in each sample (D25): every hwmon `tempN_input` and thermal zone. The D40
+/// critical rule reads [`thermal_readings`] instead (keyed, with each sensor's own crit and warning point).
 pub(crate) fn temps(r: &Root) -> BTreeMap<String, i64> {
     let mut out = BTreeMap::new();
     for h in r.entries("/sys/class/hwmon") {
@@ -63,6 +64,130 @@ pub(crate) fn temps(r: &Root) -> BTreeMap<String, i64> {
         {
             out.insert(z, v);
         }
+    }
+    out
+}
+
+fn read_mc(r: &Root, abs: &str) -> Option<i64> {
+    r.read(abs).and_then(|s| s.parse::<i64>().ok())
+}
+
+/// The basename of a sysfs `device` link (`nvme0`, `0000:03:00.0`, `thermal_zone0`), `-` when there is none.
+fn device_name(r: &Root, abs: &str) -> String {
+    fs::read_link(r.at(abs))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "-".to_owned())
+}
+
+/// One pass over every temperature sensor (#703 review HIGH): each input file is read once, and the pass yields both
+/// the sample's `temps_mc` (the [`temps`] keys) and the D40 readings, each stamped with `clock()` taken immediately
+/// before its own input read. A reading's stamp is therefore the start of the read that produced it: a read that
+/// completes late never looks fresh.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Sweep {
+    pub(crate) temps: BTreeMap<String, i64>,
+    pub(crate) readings: Vec<(nv_stx_testkit::guard::ThermalReading, f64)>,
+}
+
+/// D40 input: a reading at or below 0 m°C is no reading (#703 LOW-3: the 0 K NVMe-oF controller, a sensor that
+/// reports 0 while failing), so a watched one goes stale instead of looking fresh and cool.
+fn read_input_mc(r: &Root, abs: &str) -> (Option<i64>, Option<i64>) {
+    let raw = read_mc(r, abs);
+    (raw, raw.filter(|v| *v > 0))
+}
+
+/// Every sensor with its own thresholds, for the D40 critical rule (operator decision, 5 November 2026): each hwmon
+/// `temp<n>_input` keyed `<name>:<device>:<label>` (never the hwmon index, which can change across boots), with
+/// `temp<n>_crit`, `temp<n>_crit_alarm` and `temp<n>_max`; each thermal zone with its lowest `critical` trip point and
+/// its lowest `hot`/`passive` one. An unreadable input, or one at or below 0, is `None` (the caller decides whether
+/// that is a stale sensor).
+pub(crate) fn thermal_readings(r: &Root) -> Vec<nv_stx_testkit::guard::ThermalReading> {
+    sweep(r, &|| 0.0)
+        .readings
+        .into_iter()
+        .map(|(x, _)| x)
+        .collect()
+}
+
+/// [`Sweep`]: the reader thread's one pass; `clock` is card-guard's monotonic seconds.
+pub(crate) fn sweep(r: &Root, clock: &dyn Fn() -> f64) -> Sweep {
+    use nv_stx_testkit::guard::ThermalReading;
+    let mut out = Sweep::default();
+    for h in r.entries("/sys/class/hwmon") {
+        let base = format!("/sys/class/hwmon/{h}");
+        let raw_name = r.read(&format!("{base}/name"));
+        let name = raw_name.clone().unwrap_or_else(|| "-".to_owned());
+        let dev = device_name(r, &format!("{base}/device"));
+        for f in r.entries(&base) {
+            let Some(n) = f
+                .strip_prefix("temp")
+                .and_then(|s| s.strip_suffix("_input"))
+            else {
+                continue;
+            };
+            let label = r
+                .read(&format!("{base}/temp{n}_label"))
+                .unwrap_or_else(|| format!("temp{n}"));
+            let at = clock();
+            let (raw, input) = read_input_mc(r, &format!("{base}/{f}"));
+            if let Some(v) = raw {
+                out.temps.insert(
+                    format!("{h}/{}/{label}", raw_name.as_deref().unwrap_or_default()),
+                    v,
+                );
+            }
+            out.readings.push((
+                ThermalReading {
+                    key: format!("{name}:{dev}:{label}"),
+                    input_mc: input,
+                    crit_mc: read_mc(r, &format!("{base}/temp{n}_crit")),
+                    crit_alarm: read_mc(r, &format!("{base}/temp{n}_crit_alarm")).map(|v| v != 0),
+                    warn_mc: read_mc(r, &format!("{base}/temp{n}_max")),
+                },
+                at,
+            ));
+        }
+    }
+    for z in r.entries("/sys/class/thermal") {
+        if !z.starts_with("thermal_zone") {
+            continue;
+        }
+        let base = format!("/sys/class/thermal/{z}");
+        let (mut crit, mut warn): (Option<i64>, Option<i64>) = (None, None);
+        for t in r.entries(&base) {
+            let Some(k) = t
+                .strip_prefix("trip_point_")
+                .and_then(|s| s.strip_suffix("_type"))
+            else {
+                continue;
+            };
+            let kind = r.read(&format!("{base}/{t}")).unwrap_or_default();
+            let Some(v) = read_mc(r, &format!("{base}/trip_point_{k}_temp")) else {
+                continue;
+            };
+            let slot = match kind.as_str() {
+                "critical" => &mut crit,
+                "hot" | "passive" => &mut warn,
+                _ => continue,
+            };
+            *slot = Some(slot.map_or(v, |c| c.min(v)));
+        }
+        let at = clock();
+        let (raw, input) = read_input_mc(r, &format!("{base}/temp"));
+        if let Some(v) = raw {
+            out.temps.insert(z.clone(), v);
+        }
+        out.readings.push((
+            ThermalReading {
+                key: z.clone(),
+                input_mc: input,
+                crit_mc: crit,
+                crit_alarm: None,
+                warn_mc: warn,
+            },
+            at,
+        ));
     }
     out
 }
