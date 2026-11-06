@@ -162,3 +162,106 @@ fn ex_d0_02_plans_name_steps_and_markers_the_script_prints() {
         }
     }
 }
+
+/// gen.py's card-ready mode, end to end with stand-in artifacts: it finds the committed r2 BOM from its own directory
+/// (it looked under `tests/` until 7 November 2026, so every window run would have stopped with FileNotFoundError),
+/// writes the eight plans with the window values, and binds the BOM by the committed file's digest. A record naming
+/// another revision is still refused.
+#[test]
+fn ex_d0_02_gen_writes_card_ready_plans_bound_to_the_committed_bom() {
+    let hex = nv_stx_testkit::runner::sha256_hex;
+    let tmp = std::env::temp_dir().join(format!("ex02-gen-{}", std::process::id()));
+    let (cg, core, out) = (tmp.join("cg"), tmp.join("core"), tmp.join("out"));
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::create_dir_all(&core).unwrap();
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    std::fs::write(cg.join("card-guard"), b"stand-in card-guard").unwrap();
+    std::fs::write(core.join("nv-stx-core_0.1.0_arm64.deb"), b"stand-in deb").unwrap();
+    let cg_rec = serde_json::json!({"artifact": "card-guard", "target": "aarch64-unknown-linux-gnu",
+        "source": {"dirty": false, "revision": rev}, "binary": {"sha256": hex(b"stand-in card-guard")},
+        "toolchain": {"rustc": "rustc 1.98.1 (stand-in)"}});
+    std::fs::write(cg.join("build-record.v1.json"), cg_rec.to_string()).unwrap();
+    let core_rec = |r: &str| {
+        serde_json::json!({"source_revision": r,
+            "deb": {"file": "nv-stx-core_0.1.0_arm64.deb", "sha256": hex(b"stand-in deb")}})
+        .to_string()
+    };
+    let run_gen = |args: &[&str]| {
+        std::process::Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(dir().join("gen.py"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let (cg_s, core_s, out_s) = (
+        cg.to_string_lossy().into_owned(),
+        core.to_string_lossy().into_owned(),
+        out.to_string_lossy().into_owned(),
+    );
+    let argv = [
+        "--card-guard-dir",
+        &cg_s,
+        "--core-dir",
+        &core_s,
+        "--source-revision",
+        rev,
+        "--builder-host",
+        "aarch64-builder",
+        "--dest-host",
+        "192.0.2.1",
+        "--dest-port",
+        "22",
+        "--restore-go",
+        "operator-standing-order-20261106-1701",
+        "--out",
+        &out_s,
+    ];
+    std::fs::write(core.join("package-core.json"), core_rec(rev)).unwrap();
+    let o = run_gen(&argv);
+    assert!(
+        o.status.success(),
+        "gen.py card-ready failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let bom = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw"),
+    )
+    .unwrap();
+    let mut n = 0;
+    for e in std::fs::read_dir(&out).unwrap() {
+        let p = e.unwrap().path();
+        let plan: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        n += 1;
+        assert_eq!(plan["source_revision"], rev, "{}", p.display());
+        let w = plan["guard"]["workload"].to_string();
+        assert!(
+            !w.contains("-AT-WINDOW"),
+            "{}: a placeholder is left: {w}",
+            p.display()
+        );
+        for b in plan["provenance"]["binaries"].as_array().unwrap() {
+            if b["name"] == "bom-r2.json" {
+                assert_eq!(b["sha256"], hex(&bom), "{}", p.display());
+            }
+        }
+    }
+    assert_eq!(n, STEPS.len(), "one card-ready plan per step");
+    // DENY: the .deb's record names another revision
+    std::fs::write(
+        core.join("package-core.json"),
+        core_rec("f".repeat(40).as_str()),
+    )
+    .unwrap();
+    let o = run_gen(&argv);
+    assert!(
+        !o.status.success()
+            && String::from_utf8_lossy(&o.stderr)
+                .contains("the .deb's revision is not --source-revision"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
