@@ -1263,3 +1263,83 @@ fn a_dispatch_with_the_deepest_guard_set_that_fits_is_sent_whole() {
     assert_eq!(r.lb_session_error, None);
     assert_eq!(held, Held::Stopped);
 }
+
+/// Fills the lb's side of the pair until a 60,000-byte packet no longer fits; returns how many went in.
+fn fill(sock: &Sock) -> usize {
+    let mut n = 0;
+    while sock
+        .inner()
+        .try_send(&[7u8; 60_000])
+        .expect("harness: try_send")
+    {
+        n += 1;
+        assert!(n < 1_000, "harness: the socket never filled");
+    }
+    n
+}
+
+/// Reads `n` packets from storage's side.
+fn drain(st: &SeqpacketSocket, n: usize) {
+    let mut buf = vec![0u8; 65_536];
+    for _ in 0..n {
+        st.recv(&mut buf).expect("harness: drain");
+    }
+}
+
+#[test]
+fn a_send_to_a_full_socket_waits_while_storage_progresses_then_goes_through() {
+    // XO, 6 November 2026: a storage that stalls (a record sync) and then drains keeps its session. The peer reads
+    // nothing for ~3.2 s, past one SEND_TIMEOUT slice and past this socket's 1.5 s idle budget, but sends the lb a
+    // packet every 400 ms (progress), then drains
+    let (lb, st) = pair("sendprog");
+    let got = rt().block_on(async {
+        let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("the reader");
+        sock.send_idle = Duration::from_millis(1_500);
+        let queued = fill(&sock);
+        let peer = std::thread::spawn(move || {
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(400));
+                st.send(&[1u8; 8]).expect("harness: storage's packet");
+            }
+            drain(&st, queued + 1);
+        });
+        let t = Instant::now();
+        let sent = sock.send(Zeroizing::new(vec![9u8; 60_000])).await;
+        let took = t.elapsed();
+        peer.join().expect("harness: the peer");
+        (sent, took)
+    });
+    let (sent, took) = got;
+    assert!(
+        sent.is_ok(),
+        "the send went through once storage drained: {sent:?}"
+    );
+    assert!(
+        took > SEND_TIMEOUT && took > Duration::from_millis(1_500),
+        "it outlived one slice and the idle budget, so progress kept it waiting: {took:?}"
+    );
+}
+
+#[test]
+fn a_send_to_a_peer_that_never_reads_or_sends_fails_after_the_idle_budget() {
+    let (lb, st) = pair("sendidle");
+    let got = rt().block_on(async {
+        let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("the reader");
+        sock.send_idle = Duration::from_millis(1_500);
+        fill(&sock);
+        let t = Instant::now();
+        let sent = sock.send(Zeroizing::new(vec![9u8; 60_000])).await;
+        (sent, t.elapsed())
+    });
+    let (sent, took) = got;
+    // DENY: no progress for the budget is a failed send (the session ends), never an endless wait
+    assert!(
+        matches!(&sent, Err(SeqpacketError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+        "{sent:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(1_500) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    drop(st);
+}

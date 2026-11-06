@@ -26,7 +26,7 @@ use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -338,18 +338,26 @@ enum Rx {
 /// blocking, and tokio 1.53's `AsyncFd` registration is `unsafe` (this crate is `forbid(unsafe_code)`), so one thread
 /// per session does the blocking `recv` and hands each packet to the runtime over a bounded channel; no runtime thread
 /// ever blocks in `recv`. A send is tried first without blocking, on the session's own task; only when the socket is
-/// full does it move to tokio's blocking pool, bounded by `SO_SNDTIMEO`.
+/// full does it move to tokio's blocking pool, one `SO_SNDTIMEO` slice at a time, while storage makes progress.
 struct Sock {
     sock: Arc<SeqpacketSocket>,
     rx: tokio::sync::mpsc::Receiver<Rx>,
     /// The receive buffer the reader uses: one byte over a full frame at the session's current limits.
     want: Arc<AtomicUsize>,
+    /// Storage's progress as the lb sees it: the packets the reader has received from it.
+    progress: Arc<AtomicU64>,
+    /// How long a send to a full socket waits with no [`progress`](Self::progress) before it fails ([`SEND_IDLE`]).
+    send_idle: Duration,
 }
 
 /// The reader's receive timeout: how often a blocked `recv` re-checks whether the session is still listening.
 const READ_SLICE: Duration = Duration::from_secs(1);
-/// A send to a peer that does not read never blocks a pool thread longer than this.
+/// One blocking send attempt on a full socket: no pool thread blocks longer than this at a time.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+/// A send to a full socket fails only after this long with no progress from storage (XO, 6 November 2026: the 1 s
+/// send bound tore sessions down during storage's record syncs, 104 `why="send"` losses in one b1 run). SEAM-08 §3.18
+/// gives an exec stream 60 s idle.
+const SEND_IDLE: Duration = Duration::from_secs(60);
 /// Packets queued between the reader and the session.
 const RX_QUEUE: usize = 16;
 
@@ -360,12 +368,19 @@ impl Sock {
         set_socket_timeout(&s, Timeout::Send, Some(SEND_TIMEOUT))?;
         let sock = Arc::new(s);
         let want = Arc::new(AtomicUsize::new(buf_len));
+        let progress = Arc::new(AtomicU64::new(0));
         let (tx, rx) = tokio::sync::mpsc::channel(RX_QUEUE);
-        let (s2, w2) = (Arc::clone(&sock), Arc::clone(&want));
+        let (s2, w2, p2) = (Arc::clone(&sock), Arc::clone(&want), Arc::clone(&progress));
         std::thread::Builder::new()
             .name("lb-storage-rx".into())
-            .spawn(move || reader(&s2, &w2, &tx))?;
-        Ok(Sock { sock, rx, want })
+            .spawn(move || reader(&s2, &w2, &p2, &tx))?;
+        Ok(Sock {
+            sock,
+            rx,
+            want,
+            progress,
+            send_idle: SEND_IDLE,
+        })
     }
 
     fn inner(&self) -> &SeqpacketSocket {
@@ -387,18 +402,45 @@ impl Sock {
     /// Sends one packet. Storage normally has room, so the send is a non-blocking syscall on the session's task. A
     /// round trip through the blocking pool for every frame (two cross-thread wake-ups each) paced a single-stream
     /// PUT at about 45 MiB/s. Only a full socket waits on a pool thread, so no runtime thread ever blocks in `send`.
+    ///
+    /// A full socket is retried one [`SEND_TIMEOUT`] slice at a time, and the send fails only after
+    /// [`send_idle`](Self::send_idle) with no packet from storage: a storage that stalls (a record sync) and then
+    /// drains keeps its session, and one that stops altogether is still found out.
     async fn send(&self, packet: Zeroizing<Vec<u8>>) -> Result<(), SeqpacketError> {
         if self.sock.try_send(&packet)? {
             return Ok(());
         }
-        let s = Arc::clone(&self.sock);
-        tokio::task::spawn_blocking(move || s.send(&packet))
-            .await
-            .unwrap_or_else(|_| {
-                Err(SeqpacketError::Io(std::io::Error::other(
-                    "the send task did not finish",
-                )))
-            })
+        let packet = Arc::new(packet);
+        let mut seen = self.progress.load(Ordering::Acquire);
+        let mut idle_since = Instant::now();
+        loop {
+            let (s, p) = (Arc::clone(&self.sock), Arc::clone(&packet));
+            let sent = tokio::task::spawn_blocking(move || s.send(&p))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(SeqpacketError::Io(std::io::Error::other(
+                        "the send task did not finish",
+                    )))
+                });
+            match sent {
+                // the slice ran out with the socket still full
+                Err(SeqpacketError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    let now = self.progress.load(Ordering::Acquire);
+                    if now != seen {
+                        seen = now;
+                        idle_since = Instant::now();
+                    } else if idle_since.elapsed() >= self.send_idle {
+                        return Err(SeqpacketError::Io(e));
+                    }
+                }
+                other => return other,
+            }
+        }
     }
 }
 
@@ -406,7 +448,12 @@ impl Sock {
 /// for the session. A reset does not stop it, so the frames storage sent before it closed still arrive after the
 /// `Reset` (storage lane, #576). Once the session has closed its end of the channel, the reader discards what is still
 /// queued (bounded), so storage reads the lb's last frame rather than a reset, then stops.
-fn reader(sock: &SeqpacketSocket, want: &AtomicUsize, tx: &tokio::sync::mpsc::Sender<Rx>) {
+fn reader(
+    sock: &SeqpacketSocket,
+    want: &AtomicUsize,
+    progress: &AtomicU64,
+    tx: &tokio::sync::mpsc::Sender<Rx>,
+) {
     let mut buf = Zeroizing::new(Vec::new());
     let mut discarded = 0usize;
     loop {
@@ -417,6 +464,8 @@ fn reader(sock: &SeqpacketSocket, want: &AtomicUsize, tx: &tokio::sync::mpsc::Se
         }
         let ev = match sock.recv(&mut buf[..]) {
             Ok(k) => {
+                // storage is alive and sending: a blocked send keeps waiting (Sock::send)
+                progress.fetch_add(1, Ordering::Release);
                 let p = Zeroizing::new(buf.get(..k).unwrap_or_default().to_vec());
                 if let Some(b) = buf.get_mut(..k) {
                     // SEAM-08 INV-RPC-19: no frame (a HELLO_ACK carries the permit key) stays in the reader's buffer
