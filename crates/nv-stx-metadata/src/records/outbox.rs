@@ -1,10 +1,12 @@
-//! SEAM-03 §3.6.6 / §3.6.11 (WP-D0-11 (e)): the bodies v1 of OutboxEvent `0x70` (`schema_id` 0x030F) and
-//! OutboxPartitionHead `0x71` (0x0310), the hand-written prost mirror of `schemas/records/md/outbox.v1.proto`.
+//! SEAM-03 §3.6.6 / §3.6.11 (WP-D0-11 (e)): the bodies v1 of OutboxEvent `0x70` (`schema_id` 0x030F),
+//! OutboxPartitionHead `0x71` (0x0310) and OutboxConsumer `0x72` (0x0311, slice 2c), the hand-written prost mirror of
+//! `schemas/records/md/outbox.v1.proto`.
 //!
 //! Decoding and encoding use [`super::publication::decode_body`] / [`super::publication::encode_body`]: wire decode,
 //! the canonical re-encode check (R4), then [`Body::check`] (R1, R2). Every refusal is `MD_VALUE_MALFORMED`. The
 //! event's `id`, `partition` and `commit_order` repeat its key; the key/body equality is the writer's
-//! ([`crate::authority::GuardedTxn::emit`] builds both from one draft).
+//! ([`crate::authority::GuardedTxn::emit`] builds both from one draft). A consumer's `consumer_id` repeats its key's
+//! (the partition is only in the key); its writer builds both from one name.
 
 use core::fmt;
 
@@ -16,8 +18,17 @@ use crate::outbox::EventClass;
 pub const OUTBOX_EVENT_SCHEMA_ID: u16 = 0x030F;
 /// `schema_id` of the OutboxPartitionHead body.
 pub const OUTBOX_HEAD_SCHEMA_ID: u16 = 0x0310;
-/// `schema_version` of both outbox bodies.
+/// `schema_id` of the OutboxConsumer body.
+pub const OUTBOX_CONSUMER_SCHEMA_ID: u16 = 0x0311;
+/// `schema_version` of the outbox bodies.
 pub const OUTBOX_SCHEMA_VERSION: u16 = 1;
+/// `outbox.v1.proto`: a consumer ID is 1..=64 bytes of printable ASCII.
+pub const MAX_CONSUMER_ID_LEN: usize = 64;
+
+/// Whether `id` is a well-formed consumer ID: 1..=64 bytes of printable ASCII, no space.
+pub fn consumer_id_ok(id: &str) -> bool {
+    (1..=MAX_CONSUMER_ID_LEN).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic())
+}
 /// §3.6.6: an event's `data` is at most 16 KiB.
 pub const MAX_OUTBOX_DATA_LEN: usize = 16 * 1024;
 
@@ -133,5 +144,60 @@ impl Body for OutboxPartitionHead {
                 "outbox head last_event_id is not a 16-byte non-zero id",
             ),
         }
+    }
+}
+
+/// OutboxConsumer body, family `0x72`, keyed `(consumer_id:esc, partition:u16)` (§3.6.6; WP-D0-11 (e) slice 2c): a
+/// consumer's cursor in one partition.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct OutboxConsumer {
+    /// 1..=64 B printable ASCII, equal to the key's `consumer_id` (e.g. `audit-sealer`).
+    #[prost(string, tag = "1")]
+    pub consumer_id: String,
+    #[prost(bool, tag = "2")]
+    pub mandatory: bool,
+    /// §3.6.6 registry names, sorted, no duplicates; empty = every class the consumer is authorized for.
+    #[prost(string, repeated, tag = "3")]
+    pub class_filter: Vec<String>,
+    /// At most `0xFFFF`; 0 = not applicable.
+    #[prost(uint32, tag = "4")]
+    pub max_evidence_version: u32,
+    /// The last `commit_order` consumed in this partition; 0 = nothing consumed.
+    #[prost(uint64, tag = "5")]
+    pub acked_order: u64,
+    /// At least 1: a consumer instance writes only under the fence it holds.
+    #[prost(uint64, tag = "6")]
+    pub consumer_fence: u64,
+    /// Advisory wall clock of the last write.
+    #[prost(int64, tag = "7")]
+    pub updated_ns: i64,
+}
+
+impl Body for OutboxConsumer {
+    const SCHEMA_ID: u16 = OUTBOX_CONSUMER_SCHEMA_ID;
+    fn check(&self) -> Result<(), MdCodecError> {
+        // SEAM-03 INV-MD-38: the outbox.v1.proto field rules (R1, R2)
+        if !consumer_id_ok(&self.consumer_id) {
+            return Err(bad(
+                "outbox consumer_id is not 1..=64 printable ASCII bytes",
+            ));
+        }
+        let mut prev: Option<&str> = None;
+        for c in &self.class_filter {
+            if EventClass::parse(c).is_none() {
+                return Err(bad("outbox class_filter names an unregistered class"));
+            }
+            if prev.is_some_and(|p| p >= c.as_str()) {
+                return Err(bad("outbox class_filter is not sorted without duplicates"));
+            }
+            prev = Some(c);
+        }
+        if self.max_evidence_version > u32::from(u16::MAX) {
+            return Err(bad("outbox max_evidence_version is not a u16"));
+        }
+        if self.consumer_fence == 0 {
+            return Err(bad("outbox consumer_fence is 0"));
+        }
+        Ok(())
     }
 }
