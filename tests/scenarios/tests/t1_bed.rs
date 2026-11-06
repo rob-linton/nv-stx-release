@@ -3523,10 +3523,11 @@ print(json.dumps(out))
 /// bed lacked `pins.tsv`).
 /// - **The kit:** every file `minio-baseline.sh` reads beside itself (`$HERE/<name>`) is shipped to the bed's tools
 ///   directory. The oracle is the script's own text.
-/// - **DENY:** in a two-arm session whose MinIO arm cannot start (minio-baseline's record write fails), the tier raises
-///   `Unpaired` before any nv-stx call, so the session closes as NoData instead of running the nv-stx arm alone.
-/// - **PRESERVE:** a MinIO-only session records MinIO's NoData and goes on; a two-arm session whose MinIO starts goes
-///   on to the nv-stx arm.
+/// - **DENY:** in a two-arm session whose MinIO arm cannot start (minio-baseline's record write fails), or starts but
+///   fails its object check (B3 NoData, pilot review HIGH), the tier raises `Unpaired` before any nv-stx call, so the
+///   session closes as NoData instead of running the nv-stx arm alone.
+/// - **PRESERVE:** a MinIO-only session records MinIO's NoData and goes on; a two-arm session whose MinIO starts and
+///   passes its object check goes on to the nv-stx arm.
 /// - **analysis-src:** the closing analysis refuses a `src` outside `evidence/` (r3's analysis exited 2), so precheck
 ///   refuses it first; an `evidence/` path and the default pass.
 #[test]
@@ -3553,12 +3554,16 @@ ms = r.local_tools['minio-baseline.sh']
 beside = sorted(set(re.findall(r'\$HERE/([A-Za-z0-9_.-]+)', open(ms).read())))
 out['beside'] = {n: n in r.local_tools and os.path.isfile(r.local_tools[n]) and r.tool(n) == os.path.join(d, 'tools', n)
                  for n in beside}
-for key, arms, rc in (('paired_fails', ['minio', 'nvstx'], 3), ('minio_only_fails', ['minio'], 3),
-                      ('paired_starts', ['minio', 'nvstx'], 0)):
+for key, arms, rc, check in (('paired_fails', ['minio', 'nvstx'], 3, True),
+                             ('minio_only_fails', ['minio'], 3, True),
+                             ('paired_check_red', ['minio', 'nvstx'], 0, False),
+                             ('paired_starts', ['minio', 'nvstx'], 0, True)):
     t = T(rc)
     s = t1_bed.Session('rehearsal', cfg(arms), transport=t, clock=lambda: 0.0)
     r = t1_bed_run.Run(s)
     r.bg, r.cuts, r.iface, r.skew = [], [], {'st': 'lo', 'cl': 'lo'}, 0.0
+    # the object check (B3) is stubbed: green, or red (MinIO up, but no figure it could be paired with)
+    r.object_check = lambda arm, r=r, ok=check: r.object_ok.__setitem__(arm, (ok, 'stub'))
     try:
         r.tier(1, [('put', 64 << 20, 32)], 10)
         res = 'returned'
@@ -3577,6 +3582,11 @@ print(json.dumps(out))
         "no nv-stx call: {r}"
     );
     assert_eq!(r["minio_only_fails"], json!(["returned", false, []]));
+    assert_eq!(
+        r["paired_check_red"],
+        json!(["Unpaired", false, []]),
+        "MinIO up but its object check red: still no pair, so no nv-stx arm: {r}"
+    );
     assert_eq!(
         r["paired_starts"][0], "returned",
         "MinIO started: the nv-stx arm is next: {r}"
