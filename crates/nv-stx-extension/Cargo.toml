@@ -19,6 +19,9 @@ nv-stx-extension-api = { workspace = true }
 # `RequestContext` in the `HookDispatcher`/`ProcessingAuthority` impls (`zero_plugin`; SEAM-16 §3.15.1, §3.20.2)
 nv-stx-types = { workspace = true }
 prost = { workspace = true }
+# HMAC-SHA256 and the constant-time compare of the broker's `https-webhook-v1` signature (SEAM-16 §3.24, OD-EXT-22;
+# `broker::webhook`), the workspace's one crypto library (SEAM-01 dependency policy [library])
+aws-lc-rs = { workspace = true }
 # Worker sandbox (SEAM-16 §3.21): raw syscalls only in the allowlisted `sandbox::spawn` module (libc), safe wrappers
 # for SO_PASSCRED/SCM_CREDENTIALS, pidfd, waitid, rlimits and prctl (rustix; no new crate).
 libc = { workspace = true }
@@ -85,6 +88,8 @@ rustix = { workspace = true, features = ["net"] }
 # the test-only counting allocator (SEAM-01 0.18, CT-WS-56): the empty-plan path's zero-allocation proof
 # (CT-EXT-43, WP-M0-15 T5-02) in `tests/ct_ext_43_empty_plan_alloc.rs` and the `hook_overhead` M3 harness
 nv-stx-alloc-count = { workspace = true }
+# tests/ct_ext_webhook_v1.rs: the signer's refusal code is registered in the SEAM-20 registry
+nv-stx-errors = { workspace = true }
 
 [lints]
 workspace = true

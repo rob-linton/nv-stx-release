@@ -345,6 +345,7 @@ version = "0.1.0"
 name = "nv-stx-extension"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "libc",
  "nv-stx-extension-api",
  "nv-stx-types",
