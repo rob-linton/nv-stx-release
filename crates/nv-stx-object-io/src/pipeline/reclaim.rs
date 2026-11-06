@@ -490,7 +490,10 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                     "io.reclaim: a segment keeps a record that is not dead"
                 );
                 all_dead = false;
-                if orphans.is_none() {
+                // a record with a row that is not dead pins the segment whatever the rest are: stop reading it (review
+                // MED: reading on would put every row of a busy namespace in one 30 s plan); only an orphan not yet due
+                // reads on, so its row-less neighbours' clocks start on this pass too
+                if orphans.is_none() || row.is_some() {
                     break;
                 }
             }
