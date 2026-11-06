@@ -33,13 +33,13 @@
       "stage": "M1",
       "state": "implemented-unqualified",
       "operations": ["auth.sessions.create", "auth.sessions.delete_current", "me.get"],
-      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_auz_38_unknown_user_and_wrong_password_are_one_answer_after_one_hash", "ct_auz_46_another_nodes_token_is_refused_by_audience", "ct_auz_12_an_s3_signature_is_not_a_management_credential", "logout_revokes_only_the_presented_session", "authenticator_for_cluster_is_unavailable_and_never_the_node_realm", "product_realm_login_fails_closed_and_node_login_still_works", "login_refuses_malformed_requests_before_any_hash"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_auz_38_unknown_user_and_wrong_password_are_one_answer_after_one_hash", "ct_auz_46_another_nodes_token_is_refused_by_audience", "ct_auz_12_an_s3_signature_is_not_a_management_credential", "logout_revokes_only_the_presented_session", "authenticator_for_cluster_is_unavailable_and_never_the_node_realm", "product_realm_login_fails_closed_and_node_login_still_works", "login_refuses_malformed_requests_before_any_hash", "the_cluster_listener_refuses_node_credentials_and_agent_mgmt_still_logs_in", "the_cluster_listener_accepts_no_0rtt_and_issues_no_ticket"],
       "owner": {
         "seam": "SEAM-17",
         "provider": null
       },
       "requirement_refs": ["ADMIN §3 L96", "SEAM-17 §3.10.1", "SEAM-14 §3.4", "SEAM-14 §3.7"],
-      "notes": "Node-realm local-account login, logout and GET /v1/me on agent.mgmt (deny tests: wrong password, other node's token, S3 signature, revoked session, cluster authority; allow: the claimed admin's login). Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster authority."
+      "notes": "Node-realm local-account login, logout and GET /v1/me on agent.mgmt (deny tests: wrong password, other node's token, S3 signature, revoked session, cluster authority; allow: the claimed admin's login). The agent.mgmt.cluster listener (SEAM-12 0x0007, 7445) is bound when node.toml sets [management] cluster_bind (off by default); with no product realm on the host every request there fails closed with 503 AUZ_DEPENDENCY_UNAVAILABLE and a node token is answered as an unknown one (real-TLS deny and allow tests). Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster-authority login (CP-023 product realm, SEAM-17 OD-MGT-19)."
     },
     {
       "feature_id": "API-B04",
