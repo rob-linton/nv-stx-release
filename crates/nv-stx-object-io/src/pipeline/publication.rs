@@ -47,7 +47,7 @@ use nv_stx_metadata::authority::{
     ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, RecordDirectoryKey, ScopePurpose,
     TxnOptions, VersionReleaseRowKey, Versioned,
 };
-use nv_stx_metadata::records::policy_state::BucketRecord;
+use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
     ObjectVersionOrder, PublicVersionKind, PublicationMarker, ReleaseStateCode, Representation,
@@ -893,6 +893,29 @@ pub(crate) fn version_absent(
     }
 }
 
+/// The bucket still takes writes: its BucketRecord, when present, is `Active`. A `Deleting` (or later) bucket is the
+/// concealed not-found, as SEAM-03 §3.16 answers it to nv-stx-lb (only an `Active` record answers its context), so a
+/// write whose lb decision came before a DeleteBucket commit never publishes into the deleted bucket (cp-019
+/// `bucket_admin.rs`'s recorded race). Read on every attempt, never locked: locking the bucket's one record would
+/// serialize every write in it (#836). Residuals: a write whose commit overlaps DeleteBucket's commit is not caught (a
+/// plain read is not validated at commit); an absent record passes, since no writer removes a BucketRecord today (the
+/// `Tombstoned` reclaim, SEAM-03 §3.20, must refuse it when it comes) and the PUT path's callers predate this read.
+pub(crate) async fn bucket_accepts_writes<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: nv_stx_types::id::BucketId,
+) -> Result<(), NvStxError> {
+    match txn.get::<BucketRecord>(&BucketRecordKey { bucket }).await? {
+        Some(b) if b.record.state != BucketState::Active as i32 => {
+            tracing::debug!(
+                origin = ORIGIN,
+                "io.publish: the bucket is no longer Active; the write is refused as not found"
+            );
+            Err(refuse(err::ERR_CONCEALED_NOT_FOUND))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
 async fn attempt<T: GuardedTxn>(
     txn: &mut T,
@@ -902,6 +925,7 @@ async fn attempt<T: GuardedTxn>(
     manifest: &StagedManifest,
     metering: Metering,
 ) -> Result<(PublicationSet, Option<LifecycleDelta>), NvStxError> {
+    bucket_accepts_writes(txn, head_key.bucket).await?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition

@@ -961,6 +961,29 @@ fn deny_untiled_length_publishes_nothing() {
     assert_eq!(counts(&md), (0, 0, 0, 0));
 }
 
+/// DeleteBucket committed after the lb's decision (cp-019 `bucket_admin.rs`'s recorded race): the bucket's record is
+/// `Deleting`. DENY: the PUT is the concealed not-found, as an absent bucket, and publishes nothing (no commit, no
+/// marker, only the bucket's own row). PRESERVE: the same PUT on the `Active` bucket publishes.
+#[test]
+fn deleting_bucket_refuses_the_put_as_not_found() {
+    use crate::pipeline::multipart::tests::seed_bucket_in;
+    use nv_stx_metadata::records::policy_state::{BucketState, Versioning};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Deleting);
+    let c = Case::new(0x11, 0x61, &[10]);
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
+    let (_, commits, markers, rows) = counts(&md);
+    assert_eq!((commits, markers, rows), (0, 0, 1), "nothing published");
+
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Active);
+    let out = run(&md, &ctx, &c).unwrap();
+    assert_eq!(out.generation, c.req(&ctx).put.generation);
+    assert_eq!(md.0.lock().unwrap().markers.len(), 1);
+}
+
 /// D1b DENY (#624 review S1): the engine's own values out of bounds are wiring faults, `ERR_INTERNAL`, each refused
 /// before any transaction opens: an ETag of 65 bytes, and receipts whose logical lengths overflow u64. PRESERVE: each
 /// case's neighbour one field away publishes (an ETag of exactly 64 bytes), so neither refusal is vacuous.
