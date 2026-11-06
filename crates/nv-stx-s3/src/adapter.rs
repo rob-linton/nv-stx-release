@@ -340,6 +340,12 @@ pub enum SuccessOutcome<'a> {
         /// The XML document.
         document: Vec<u8>,
     },
+    /// `ListObjectVersions` (WP-D3-02 task 7): `200` with the page's `ListVersionsResult` document (§3.12, §3.13),
+    /// built and checked by CP-021's `versions::versions_document`; this arm only frames it.
+    ListObjectVersions {
+        /// The XML document.
+        document: Vec<u8>,
+    },
     /// `ListMultipartUploads` (pilot): `200` with the page's `ListMultipartUploadsResult` document (§3.15), built and
     /// checked by CP-021's `mpl_list::uploads_document`; this arm only frames it.
     ListMultipartUploads {

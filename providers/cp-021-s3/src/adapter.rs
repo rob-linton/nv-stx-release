@@ -217,6 +217,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
         Op::ListObjectsV2 => S3OperationId::ListObjectsV2,
+        Op::ListObjectVersions => S3OperationId::ListObjectVersions,
         Op::PutObject => S3OperationId::PutObject,
         Op::CopyObject => S3OperationId::CopyObject,
         Op::GetObject => S3OperationId::GetObject,
@@ -1702,6 +1703,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 body: Vec::new(),
             },
             SuccessOutcome::ListObjectsV2 { document }
+            | SuccessOutcome::ListObjectVersions { document }
             | SuccessOutcome::ListMultipartUploads { document }
             | SuccessOutcome::ListParts { document } => {
                 headers.push(("Content-Type", "application/xml".to_owned()));
