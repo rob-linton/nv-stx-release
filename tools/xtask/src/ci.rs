@@ -6,8 +6,9 @@
 //!
 //! PROCESS: pilot (operator decision, 6 November 2026; plan-10x-pilot-speed A1): with no flag, `ci` runs
 //! [`PILOT_STEPS`] only: the builds, the tests, check-secrets, and the dependency guards that enforce the standing
-//! aws-lc-rs-only ruling (check-deps, cargo deny). The seam, schema, layering, unsafe, codegen, coverage and evidence
-//! checks are no longer merge gates; `--all` or `--only <step>` still runs them.
+//! aws-lc-rs-only ruling (check-deps, cargo deny), plus check-seams (XO, 7 November 2026: #933 put an INV-WS-30 tag on
+//! main that no train step saw). The schema, layering, unsafe, codegen, coverage and evidence checks are no longer
+//! merge gates; `--all` or `--only <step>` still runs them.
 
 use crate::deps::FUZZ_DENY;
 use crate::evidence::manifests_counted;
@@ -220,6 +221,7 @@ pub const PILOT_STEPS: &[&str] = &[
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
     "zero-provider build",
+    "check-seams",
     "check-allow-all",
     "cargo deny fetch (advisory database)",
     "check-deps",
@@ -237,6 +239,7 @@ pub const PILOT_STEPS: &[&str] = &[
 /// only the static steps of [`PILOT_STEPS`].
 pub const PREFLIGHT_STEPS: &[&str] = &[
     "fmt",
+    "check-seams",
     "check-allow-all",
     "check-secrets",
     "cargo deny",
@@ -1049,7 +1052,7 @@ mod tests {
         let mut got = pf.clone();
         got.sort_unstable();
         assert_eq!(got, want);
-        assert_eq!(pf.len(), 6, "the pilot's six static steps");
+        assert_eq!(pf.len(), 7, "the pilot's seven static steps");
         assert!(pf.iter().all(|n| PILOT_STEPS.contains(n)), "{pf:?}");
         for c in COMPILE_STEPS {
             assert!(!pf.contains(c), "{c} compiles and is not a static step");
@@ -1176,9 +1179,18 @@ mod tests {
             got.contains(&"check-allow-all"),
             "SEAM-14 INV-AUZ-48 gates every train"
         );
+        // XO, 7 November 2026: check-seams gates every train and every member's pre-flight (INV-WS-30 reached main
+        // through #933 because no train step ran it)
+        assert!(
+            got.contains(&"check-seams"),
+            "check-seams is a pilot merge gate"
+        );
+        assert!(
+            PREFLIGHT_STEPS.contains(&"check-seams"),
+            "check-seams runs in every member's pre-flight"
+        );
         for gone in [
             "check-layers",
-            "check-seams",
             "check-unsafe",
             "check-schemas",
             "codegen --check",
