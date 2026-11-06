@@ -1443,11 +1443,18 @@ out['missing'] = m.h2_verdict(media(fix, drop=['4M-m1-read']))['read']['verdict'
 out['one'] = m.h2_verdict(media(fix, n=1))
 out['pair'] = m.h2_verdict(media(fix, full=False))
 out['none'] = m.h2_verdict({})
-# T0 beside: x86_64, one drive, 2.07 / 2.3 = 0.9 and 2.61 / 2.899 = 0.9003; aarch64 is T0's arm64 bed
+# a red stage step (a stage-A file left behind) keeps its run figures, but A6.1 leaves it no figure: H2 is NoData
+out['red'] = m.h2_verdict(dict(media(fix), red='a stage-A file is still there after the run'))
+# T0 beside: the T1-37 x86_64 bed (T1-37 r3 wrote `t1-37-x86_64`) is i4i.16xlarge in §1, T0's x86 storage; one
+# drive, 2.07 / 2.3 = 0.9 and 2.61 / 2.899 = 0.9003; aarch64 is T0's arm64 storage, i8g.16xlarge
 one = {'drives': ['nvme1n1'], 'write_gb_per_s': 2.07, 'read_gb_per_s': 2.61}
-out['t0_x86'] = m.t0_beside(one, 'x86_64')
-out['t0_two'] = m.t0_beside(dict(one, drives=['nvme1n1', 'nvme2n1']), 'x86_64')
-out['t0_arm'] = m.t0_beside({'drives': ['a', 'b', 'c', 'd'], 'write_gb_per_s': 13.698, 'read_gb_per_s': None}, 'aarch64')
+out['t0_x86'] = m.t0_beside(one, 'x86_64', 't1-37-x86_64')
+out['t0_two'] = m.t0_beside(dict(one, drives=['nvme1n1', 'nvme2n1']), 'x86_64', 'T1-37')
+out['t0_arm'] = m.t0_beside({'drives': ['a', 'b', 'c', 'd'], 'write_gb_per_s': 13.698, 'read_gb_per_s': None},
+                            'aarch64', 'T1-37')
+# DENY: another storage instance type (T1-100 is i7ie.24xlarge in §1) or a rehearsal has no T0 figure
+four = {'drives': ['a', 'b', 'c', 'd'], 'write_gb_per_s': 14.0, 'read_gb_per_s': 20.0}
+out['t0_other'] = [m.t0_beside(four, 'x86_64', b)['t0'] is None for b in ('t1-100-x86_64', 'rehearsal', 'T1-370')]
 # the table against the committed T0 fio JSON (per namespace: all four identical; all four at once)
 ev = os.path.join(os.path.dirname(m.__file__), '..', '..', '..', '..', 'evidence', 'runs', 'd36-t0-20261102')
 bw = lambda f, rw: round(json.load(open(f))['jobs'][0][rw]['bw_bytes'] / 1e9, 3)
@@ -1484,7 +1491,9 @@ print(json.dumps(out))
     assert!(v(&r["gap"]).starts_with("neither"), "{r}");
     assert!(v(&r["uneven"]).starts_with("neither"), "{r}");
     assert!(v(&r["missing"]).starts_with("NoData") && v(&r["missing"]).contains("4M-m1-read"));
-    for k in ["one", "pair", "none"] {
+    assert!(v(&r["red"]["write"]).contains("red (A6.1)"), "{r}");
+    assert_eq!(r["t0_other"], json!([true, true, true]), "{r}");
+    for k in ["one", "pair", "none", "red"] {
         for rw in ["write", "read"] {
             assert!(v(&r[k][rw]).starts_with("NoData"), "{k}: {r}");
         }
