@@ -1190,6 +1190,7 @@ Source: [SEAM-19 §12](SEAM-19-deployment-runtime.md#12-open-decisions). Skill: 
 | OD-DEP-34 | How the core `.nvx` exposes the core executables to the §3.15 step 9 ELF checks while its payload is the `.deb` | (a) the three binaries as `.nvx` entrypoints plus the `.deb`, each `data.tar` executable checked byte-identical to its verified entrypoint before install | DEV-0 (WP-D0-02 slice B) | open |
 | OD-DEP-35 | The form of manifest `target.bsp` entries against the node's BOM `os.bsp` release (§3.15 "Version facts") | (a) exact match to the node's `os.bsp` release, as today | M0 freeze | open |
 | OD-DEP-36 | Where nv-stx-lb's S1 audit spool lives (an lb card may have no data NVMe; the storage spool moved to the data NVMe) | (b) forwarded to a storage spool where the lb shares a node with storage, else (a) a bounded boot-SSD spool with an operator exception; recommended, not decided | D9-4's lb-side audit, or M1 | open |
+| OD-DEP-37 | The bounded way out after a host-journal compaction is refused with `Budget` (§3.20 **Compaction (0.44)**) | (a) chunked compaction under the transient bound; (b) a recovery-tier or operator action is the alternative | DEV-0 (before WP-D0-05 S4c-2d, the product caller of `compact()`, lands) | open |
 
 ### SEAM-20 ERR: Error taxonomy, retries and idempotency
 

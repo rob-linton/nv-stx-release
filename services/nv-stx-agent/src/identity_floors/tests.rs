@@ -776,3 +776,130 @@ fn an_mk_swapped_under_an_open_handle_latches_advance() {
         assert_eq!(frames_of(j), before);
     });
 }
+
+// ---- CT-DEP-86: the 0x8013 fold owner (SEAM-19 0.44; plan §8.10.2) ----
+
+/// Every file of the card's journal directory and its `audit/` directory, the lock aside.
+fn journal_files(card: &Card) -> Vec<(String, Vec<u8>)> {
+    let jdir = card.jdir();
+    let mut v = Vec::new();
+    for dir in [jdir.clone(), crate::journal::store::audit_dir_of(&jdir)] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd {
+            let p = e.unwrap().path();
+            if p.file_name().unwrap() != "journal.lock" {
+                v.push((p.to_string_lossy().into_owned(), fs::read(&p).unwrap()));
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
+fn floors_frames(st: &Store) -> Vec<Frame> {
+    st.frames()
+        .iter()
+        .filter(|f| f.record_type == RECORD_TYPE)
+        .cloned()
+        .collect()
+}
+
+/// V1 (CT-DEP-86, G1/G2). DENY: a journal whose last `0x8013` lowers a floor (the trust-bundle generation, a role's
+/// admission generation, or an older record replayed) is refused by `check`, both directories unchanged, writable.
+#[test]
+fn ct_dep_86_a_floors_fold_never_lowers_a_floor() {
+    type Lower = fn(&mut IdentityFloors);
+    let cases: [(&str, Lower); 2] = [
+        ("trust bundle generation", |f| {
+            f.trust_bundle_generation = Some(TrustBundleGeneration::new(2).unwrap());
+        }),
+        ("role admission", |f| {
+            f.set_role(ServiceRole::Storage, AdmissionGeneration::new(1).unwrap());
+        }),
+    ];
+    for (what, lower) in cases {
+        let (card, _) = Card::activated("v1-floors");
+        let high = card.with(card.keys(), |_, s| {
+            s.advance(|f| {
+                f.trust_bundle_generation = Some(TrustBundleGeneration::new(3).unwrap());
+                f.set_role(ServiceRole::Storage, AdmissionGeneration::new(2).unwrap());
+                Ok(())
+            })
+            .unwrap()
+        });
+        let mut low = high.clone();
+        lower(&mut low);
+        card.raw_append(RECORD_TYPE, low.encode(&card.mac()).unwrap());
+        let before = journal_files(&card);
+        let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+        let r = st.compact(&[&IdentityFloorsFold::new(card.keys())]);
+        assert!(matches!(r, Err(PersistError::Invalid)), "{what}: {r:?}");
+        assert_eq!(journal_files(&card), before, "{what}: nothing written");
+        assert!(st.read_only().is_none(), "{what}: writable");
+    }
+    // an older, validly sealed record replayed after a newer one
+    let (card, _) = Card::activated("v1-old");
+    let old = card.load().unwrap();
+    card.with(card.keys(), |_, s| {
+        s.advance(|f| {
+            f.set_role(ServiceRole::Agent, AdmissionGeneration::new(5).unwrap());
+            Ok(())
+        })
+        .unwrap();
+    });
+    card.raw_append(RECORD_TYPE, old.encode(&card.mac()).unwrap());
+    let before = journal_files(&card);
+    let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    let r = st.compact(&[&IdentityFloorsFold::new(card.keys())]);
+    assert!(matches!(r, Err(PersistError::Invalid)), "replay: {r:?}");
+    assert_eq!(journal_files(&card), before);
+}
+
+/// V6 (CT-DEP-86, F2) and T15. PRESERVE: five `0x8013` frames fold to the last one, verbatim (type, version, seq,
+/// payload); the floors a handle loads, and `last_folded_seq`, are equal before, after the compaction and after a
+/// reopen.
+#[test]
+fn ct_dep_86_same_key_floors_fold_to_the_last() {
+    let (card, _) = Card::activated("v6");
+    card.with(card.keys(), |_, s| {
+        for g in 2..=5u64 {
+            s.advance(|f| {
+                f.trust_bundle_generation = Some(TrustBundleGeneration::new(g).unwrap());
+                Ok(())
+            })
+            .unwrap();
+        }
+    });
+    let want = card.load().unwrap();
+    let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    let pre = floors_frames(&st);
+    assert_eq!(pre.len(), 5, "harness: five floors frames");
+    let seen = last_folded_seq(st.frames());
+    st.compact(&[&IdentityFloorsFold::new(card.keys())])
+        .unwrap()
+        .expect("compacted");
+    let after = floors_frames(&st);
+    assert_eq!(after.len(), 1);
+    let last = pre.last().unwrap();
+    assert_eq!(
+        (
+            after[0].record_type,
+            after[0].payload_version,
+            after[0].seq,
+            &after[0].payload
+        ),
+        (
+            last.record_type,
+            last.payload_version,
+            last.seq,
+            &last.payload
+        )
+    );
+    assert_eq!(last_folded_seq(st.frames()), seen);
+    drop(st);
+    assert_eq!(card.load().unwrap(), want, "after a reopen");
+    card.with(card.keys(), |j, s| {
+        assert_eq!(last_folded_seq(j.lock().unwrap().store.frames()), seen);
+        assert_eq!(s.load().unwrap(), want);
+    });
+}

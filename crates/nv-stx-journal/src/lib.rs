@@ -8,6 +8,7 @@
 //! - [`frame`], [`crc32c`]: the record frame and its checksum.
 //! - [`recover`]: the host journal's recovery scan over its segments.
 //! - [`header`]: the `JournalHeader` payload.
+//! - [`tombstone`]: the `CompactionTombstone` payload (SEAM-19 0.44).
 //! - [`updater`]: the updater step journal's reader and its writer, sharing one scan.
 //!
 //! SEAM-19 INV-DEP-09: a mutation whose record cannot be persisted is rejected, and read-only diagnosis remains.
@@ -24,4 +25,5 @@ pub mod crc32c;
 pub mod frame;
 pub mod header;
 pub mod recover;
+pub mod tombstone;
 pub mod updater;
