@@ -24,6 +24,7 @@ pub mod identifiers;
 pub mod layers;
 pub mod package_core;
 pub mod schemas;
+pub mod seam_freeze;
 pub mod seam_migrate;
 pub mod seam_stamp;
 pub mod seams;
@@ -46,6 +47,9 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     --patch writes a `git apply -p1` patch of the stamped view, --derived-edits
                                     lists hand edits of derived regions since BASE-REV (exit 1 when any);
                                     exit 3 = bad input (§3.21, 0.57)
+  seam-freeze [--patch PATH]        WP-M0-23, once: the D20 interim prefix on every open decide-by-M0 OD (§12,
+                                    the schedule, registry §9), the header split into existing and planned schema
+                                    paths, one 1.0 changelog fragment per seam (then run seam-stamp)
   seam-changelog [--seam SEAM-NN]... [--check] [--migrate [--patch PATH] [--verify SHA [--allow-extra FRAGMENT]...]]
                                     the generated Changelog blocks only; --migrate turns the hand-written
                                     Changelog sections into fragments (once), --verify checks the text against
@@ -136,6 +140,7 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("check-seams") => seams::run(&root, has("--od-report")),
         Some("seam-status") => seams::run_status(&root),
         Some("seam-stamp") => seam_stamp::run_stamp(&root, args.get(1..).unwrap_or_default()),
+        Some("seam-freeze") => seam_freeze::run(&root, args.get(1..).unwrap_or_default()),
         Some("seam-changelog") => {
             seam_stamp::run_changelog(&root, args.get(1..).unwrap_or_default())
         }
