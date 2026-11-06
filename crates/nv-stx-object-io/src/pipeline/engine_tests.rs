@@ -81,17 +81,38 @@ fn deny_a_foreign_bucket_answers_like_an_absent_object() {
     assert!(bind_bucket(Some(&bucket(4)), &get.bucket).is_ok());
 }
 
-/// DENY: one byte above the inline bound is unsupported, never truncated; a length near u64::MAX never wraps.
+/// DENY (PILOT chunked PUT): above one inline page, a narrower configuration is unsupported, never truncated; at the
+/// full width a PUT above 5 GiB is `EntityTooLarge` and one of more than 509 × 16 records is unsupported; a length
+/// near u64::MAX never wraps. PRESERVE: one byte above the page at the full width is planned as 17 records.
 #[test]
 fn deny_an_object_above_the_inline_bound() {
     let b = bucket(3);
+    let narrow = EngineLimits {
+        record_size: 4096,
+        max_inline_records: 15,
+    };
     assert_eq!(
-        code(plan_put(Some(&b), &put(3, 4096 * 16 + 1), &L)),
+        code(plan_put(Some(&b), &put(3, 4096 * 15 + 1), &narrow)),
+        err::ERR_UNSUPPORTED
+    );
+    let p = plan_put(Some(&b), &put(3, 4096 * 16 + 1), &L).unwrap();
+    assert_eq!((p.count, p.last_len), (17, 1));
+    assert_eq!(
+        code(plan_put(Some(&b), &put(3, 4096 * 509 * 16 + 1), &L)),
         err::ERR_UNSUPPORTED
     );
     assert_eq!(
+        code(plan_put(
+            Some(&b),
+            &put(3, (5 << 30) + 1),
+            &EngineLimits::DEFAULT
+        )),
+        s3::S3_ENTITY_TOO_LARGE
+    );
+    assert!(plan_put(Some(&b), &put(3, 5 << 30), &EngineLimits::DEFAULT).is_ok());
+    assert_eq!(
         code(plan_put(Some(&b), &put(3, u64::MAX), &L)),
-        err::ERR_UNSUPPORTED
+        s3::S3_ENTITY_TOO_LARGE
     );
     let huge = EngineLimits {
         record_size: u64::MAX,
