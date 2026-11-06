@@ -1356,11 +1356,13 @@ print(json.dumps(res))
     assert!(arg("--now-ms").parse::<u64>().is_ok(), "{r}");
     // the fixture member's signing key stays inside the run's scratch PKI (removed with the scratch)
     assert_eq!(arg("--member-key"), format!("{pki}/member.key"));
+    // the lb's topology labels go to every arm (a P5-3c-2 bed lb refuses an lb-values.json without them, 78)
     assert_eq!(
         w["env"],
         json!({"NVSTX_STORAGE_ADMISSION_RESULT": format!("{pki}/storage-admission.cose"),
                "NVSTX_STORAGE_ADMISSION_SIGNERS": format!("{pki}/signers.cbor"),
-               "NVSTX_STORAGE_TOPOLOGY": "bed,bed,storage-0"})
+               "NVSTX_STORAGE_TOPOLOGY": "bed,bed,storage-0",
+               "NVSTX_LB_TOPOLOGY": "bed,bed,lb-0"})
     );
     // both roles (a D9-1b storage and a P5-3c-1 lb): one signers file, a decision per role bound to its own leaf
     let both = &r["both"];
@@ -1385,7 +1387,8 @@ print(json.dumps(res))
                "NVSTX_STORAGE_ADMISSION_SIGNERS": format!("{bp}/signers.cbor"),
                "NVSTX_STORAGE_TOPOLOGY": "bed,bed,storage-0",
                "NVSTX_LB_ADMISSION_RESULT": format!("{bp}/lb-admission.cose"),
-               "NVSTX_LB_ADMISSION_SIGNERS": format!("{bp}/signers.cbor")})
+               "NVSTX_LB_ADMISSION_SIGNERS": format!("{bp}/signers.cbor"),
+               "NVSTX_LB_TOPOLOGY": "bed,bed,lb-0"})
     );
     assert!(
         r["bad_roles"]
@@ -1395,7 +1398,11 @@ print(json.dumps(res))
         "{r}"
     );
     assert_eq!(r["without"]["ran"], false, "{r}");
-    assert_eq!(r["without"]["env"], json!({}), "{r}");
+    assert_eq!(
+        r["without"]["env"],
+        json!({"NVSTX_LB_TOPOLOGY": "bed,bed,lb-0"}),
+        "{r}"
+    );
     assert!(
         r["fail"].as_str().unwrap().contains(
             "the admission tool exited 1: bed-admission-fixtures: the member key is unreadable"
