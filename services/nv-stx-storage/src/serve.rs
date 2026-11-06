@@ -435,6 +435,14 @@ async fn start_and_serve(
         node.development_epoch = node.epoch.get(),
         "storage: node mode from the pilot constant (no supervisor channel)"
     );
+    // SEAM-06 OD-LK-08: storage hosts the node's time evaluator, in reporting mode (WP-D0-13 5/5a). No TimePolicy
+    // record or route exists yet, so no source is configured and it reports Unqualified; it gates nothing, since no
+    // time-dependent feature exists on the raw path
+    let time = nv_stx_locks::Evaluator::new(None, node.development_epoch_active());
+    tracing::info!(
+        time = %time.status_text(),
+        "storage: trusted-time evaluator (reporting mode; gates nothing yet)"
+    );
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
@@ -584,7 +592,7 @@ async fn start_and_serve(
     #[cfg(not(feature = "bed-file-identity"))]
     let base = "local startup only: no nvrpc/1 acceptor in this build (D9-1a)";
     // the node mode storage runs under is visible in STATUS (pilot shortcut 7b.3 (1))
-    let base = format!("{base}; {}", node.status_text());
+    let base = format!("{base}; {}; {}", node.status_text(), time.status_text());
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
     // D9 E2b: the open pass starts only now, after READY=1, on the read runtime; the step-8 loop never waits for it
     #[cfg(feature = "bed-config-source")]

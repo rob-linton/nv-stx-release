@@ -38,6 +38,12 @@ impl NodeState {
     pub(crate) fn status_text(self) -> String {
         format!("mode={} epoch={}", self.mode.as_str(), self.epoch.get())
     }
+
+    /// Whether the node's development-mode epoch is active (SEAM-06 §3.15.6: only then may the time evaluator admit
+    /// `development_test_clock`): the node is in `Development`, never in any other mode.
+    pub(crate) fn development_epoch_active(self) -> bool {
+        self.mode == NodeMode::Development
+    }
 }
 
 #[cfg(test)]
@@ -51,5 +57,37 @@ mod tests {
         assert_eq!(n.mode, NodeMode::Production);
         assert_eq!(n.epoch, DevelopmentEpoch::FIRST);
         assert_eq!(n.status_text(), "mode=production epoch=1");
+    }
+
+    /// WP-D0-13 5a: the pilot node never admits the test clock, so storage's evaluator reports `Unqualified`; a
+    /// development node would admit it.
+    #[test]
+    fn only_a_development_node_admits_the_test_clock() {
+        use nv_stx_locks::{Evaluator, SourceKind, TimeSource, TimeState};
+        let tc = [TimeSource {
+            id: "tc".to_owned(),
+            kind: SourceKind::DevelopmentTestClock,
+        }];
+        let pilot = at_start();
+        assert!(!pilot.development_epoch_active());
+        let e = Evaluator::new(Some(&tc), pilot.development_epoch_active());
+        assert_eq!(e.state(), TimeState::Unqualified);
+        assert!(
+            e.status_text()
+                .starts_with("time=unqualified test_clock=false")
+        );
+        for mode in [
+            NodeMode::EnteringDevelopment,
+            NodeMode::Disabling,
+            NodeMode::ProductionIneligible,
+        ] {
+            assert!(!NodeState { mode, ..pilot }.development_epoch_active());
+        }
+        let dev = NodeState {
+            mode: NodeMode::Development,
+            epoch: DevelopmentEpoch::new(2).unwrap_or(DevelopmentEpoch::FIRST),
+        };
+        assert!(dev.development_epoch_active());
+        assert!(Evaluator::new(Some(&tc), dev.development_epoch_active()).test_clock());
     }
 }
