@@ -2,5 +2,8 @@
 //!
 //! - [`buffers`]: the host-memory buffer broker, the authority and lifetime ledger for every pooled host slot
 //!   (SEAM-09 L77, §3.4-§3.6; WP-D0-13 S1.2).
+//! - [`metering`]: the metering capture point of a publication transaction, disabled by default (SEAM-25 §3.8,
+//!   §3.22.4; WP-D0-13 task 8).
 
 pub mod buffers;
+pub mod metering;
