@@ -230,10 +230,12 @@ pub(crate) struct ExecPool<T = ExecClient> {
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// One place in the pool: its current session and the relays in flight on that place.
+/// One place in the pool: its current session, the relays in flight on that place, and whether its session is lost
+/// (set by `main` when the session ends after READY, cleared when [`ExecPool::replace`] fills the place again).
 struct Member<T> {
     now: std::sync::RwLock<std::sync::Arc<T>>,
     load: std::sync::atomic::AtomicUsize,
+    lost: std::sync::atomic::AtomicBool,
 }
 
 impl<T> Member<T> {
@@ -295,6 +297,7 @@ impl<T> ExecPool<T> {
                 .map(|m| Member {
                     now: std::sync::RwLock::new(std::sync::Arc::new(m)),
                     load: std::sync::atomic::AtomicUsize::new(0),
+                    lost: std::sync::atomic::AtomicBool::new(false),
                 })
                 .collect(),
             next: std::sync::Arc::default(),
@@ -311,6 +314,21 @@ impl<T> ExecPool<T> {
             .now
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = std::sync::Arc::new(m);
+        member
+            .lost
+            .store(false, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// Marks place `i`'s session lost (#830 review MED-2): [`ExecPool::pick`] passes it over until
+    /// [`ExecPool::replace`] fills the place again. `false` when there is no place `i`.
+    pub(crate) fn mark_lost(&self, i: usize) -> bool {
+        let Some(member) = self.members.get(i) else {
+            return false;
+        };
+        member
+            .lost
+            .store(true, std::sync::atomic::Ordering::Release);
         true
     }
 
@@ -319,20 +337,27 @@ impl<T> ExecPool<T> {
         self.members.len()
     }
 
-    /// The member with the fewest relays in flight, counted as one more until the returned [`Picked`] drops.
+    /// The member with the fewest relays in flight, counted as one more until the returned [`Picked`] drops. A place
+    /// whose session is lost is passed over while any other place is live (#830 review MED-2: the gap's requests go to
+    /// the live sessions, never a 503 from the lost one); only when every place is lost is one picked, and its relay
+    /// fails (the 503 a request then deserves).
     pub(crate) fn pick(&self) -> Picked<'_, T> {
         use std::sync::atomic::Ordering;
         let n = self.members.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         loop {
+            let any_live = self.members.iter().any(|m| !m.lost.load(Ordering::Acquire));
             let mut best = start;
             let mut best_load = usize::MAX;
             for k in 0..n {
                 let i = (start + k) % n;
-                let l = self
-                    .members
-                    .get(i)
-                    .map_or(usize::MAX, |m| m.load.load(Ordering::Acquire));
+                let l = self.members.get(i).map_or(usize::MAX, |m| {
+                    if any_live && m.lost.load(Ordering::Acquire) {
+                        usize::MAX
+                    } else {
+                        m.load.load(Ordering::Acquire)
+                    }
+                });
                 if l < best_load {
                     best = i;
                     best_load = l;
@@ -1284,6 +1309,42 @@ mod pool_tests {
         assert_eq!(
             now, want,
             "three picks in flight: one per place, the new member in the lost one's place"
+        );
+    }
+
+    /// #830 review MED-2: with one of three places lost, requests in the gap are served by the two live places, even
+    /// when the lost one has the fewest relays in flight; once replaced it is picked again. With every place lost a
+    /// pick still returns one (its relay fails: the 503 the request then deserves).
+    #[test]
+    fn a_lost_place_is_passed_over_until_replaced() {
+        let pool = ExecPool::new(vec![10_u32, 11, 12]).unwrap();
+        let pipeline = pool.clone();
+        assert!(pool.mark_lost(1));
+        assert!(!pool.mark_lost(3), "no place 3");
+        // one at a time (each dropped): the lost place is idle, yet never chosen
+        for _ in 0..9 {
+            assert_ne!(*pipeline.pick(), 11, "the lost place is passed over");
+        }
+        // concurrently: the live places share the load
+        let held: Vec<_> = (0..4).map(|_| pipeline.pick()).collect();
+        assert!(held.iter().all(|p| **p != 11));
+        drop(held);
+        assert!(pool.replace(1, 21));
+        let picks: Vec<_> = (0..3).map(|_| pipeline.pick()).collect();
+        let mut now: Vec<u32> = picks.iter().map(|p| **p).collect();
+        now.sort_unstable();
+        assert_eq!(
+            now,
+            vec![10, 12, 21],
+            "the replaced place takes relays again"
+        );
+        drop(picks);
+        for i in 0..3 {
+            assert!(pool.mark_lost(i));
+        }
+        assert!(
+            [10, 21, 12].contains(&*pipeline.pick()),
+            "every place lost: one is still picked"
         );
     }
 }

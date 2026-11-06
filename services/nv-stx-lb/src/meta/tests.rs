@@ -1594,3 +1594,34 @@ fn meta_calls_take_the_sessions_in_turn() {
         "the lost session is never picked again"
     );
 }
+
+/// #830 review MED-2: a place marked lost is passed over until it is replaced, so the gap's META calls go to the live
+/// sessions; when every place is lost a call still gets a session (its failure is the 503 the request then deserves).
+#[test]
+fn a_lost_meta_place_is_passed_over_until_replaced() {
+    let features = nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1);
+    let (a, _ga) = Client::stalled(features);
+    let (b, _gb) = Client::stalled(features);
+    let (c, _gc) = Client::stalled(features);
+    let m = MetaClient::over(vec![a.clone(), b.clone(), c.clone()]).expect("three sessions");
+    let pipeline = m.clone();
+    assert!(m.mark_lost(1));
+    assert!(!m.mark_lost(3), "no place 3");
+    let gap: Vec<Client> = (0..9).map(|_| pipeline.session()).collect();
+    assert!(
+        !gap.iter().any(|s| s.same(&b)),
+        "the lost place is never picked while others are live"
+    );
+    assert!(gap.iter().any(|s| s.same(&a)) && gap.iter().any(|s| s.same(&c)));
+    // replaced: the new session takes its turns again
+    let (d, _gd) = Client::stalled(features);
+    assert!(m.replace(1, d.clone()));
+    let after: Vec<Client> = (0..3).map(|_| pipeline.session()).collect();
+    assert_eq!(after.iter().filter(|s| s.same(&d)).count(), 1);
+    // every place lost: a call still gets one of them
+    for i in 0..3 {
+        assert!(m.mark_lost(i));
+    }
+    let s = pipeline.session();
+    assert!(s.same(&a) || s.same(&d) || s.same(&c));
+}

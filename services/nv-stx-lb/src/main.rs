@@ -60,6 +60,11 @@ const EXIT_CONFIG: u8 = 78;
 /// The wait between attempts to re-establish a storage session lost after READY.
 #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
 const SESSION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a storage session lost after READY may take to re-establish (#830 review MED-1). Past it (a rotated storage
+/// certificate, a storage that stays down) the lb withdraws READY (`STOPPING=1`) and exits 75, so its supervisor
+/// restarts it and READY is earned again, never READY and failing indefinitely. Every attempt is cut at this deadline.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const SESSION_REESTABLISH_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 // The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
 // services exit through nv-stx-runtime, which has no exit API yet).
@@ -320,8 +325,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let mut stop_watch = stop_rx.clone();
             // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
             // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place,
-            // retried each second until it forms or a stop arrives; requests on it fail meanwhile and the other
-            // sessions keep serving. A stop still ends the lb (exit 0).
+            // retried each second until it forms, a stop arrives or SESSION_REESTABLISH_BUDGET is spent (then READY is
+            // withdrawn and the lb exits 75); its place is passed over meanwhile and the other sessions keep serving.
+            // A stop still ends the lb (exit 0).
             let supervise = async move {
                 loop {
                     let (i, held) = std::future::poll_fn(|cx| {
@@ -341,30 +347,51 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     })
                     .await;
                     let lost = match held {
-                        session::Held::Stopped => break session::Held::Stopped,
-                        session::Held::Lost(e) if *stop_watch.borrow() => break session::Held::Lost(e),
+                        session::Held::Stopped => break (session::Held::Stopped, false),
+                        session::Held::Lost(e) if *stop_watch.borrow() => {
+                            break (session::Held::Lost(e), false);
+                        }
                         session::Held::Lost(e) => e,
                     };
                     lost.log("ready");
+                    // #830 review MED-2: the lost place is passed over until it is replaced, so the gap's requests go
+                    // to the live sessions
+                    pool_places.mark_lost(i);
+                    meta_places.mark_lost(i);
                     tracing::warn!(
                         session = i,
                         "storage session lost after READY: lb.s3 keeps serving and the session is re-established"
                     );
+                    // #830 review MED-1: bounded by SESSION_REESTABLISH_BUDGET; Err(true) is the budget spent,
+                    // Err(false) a stop
+                    let deadline = tokio::time::Instant::now() + SESSION_REESTABLISH_BUDGET;
                     let again = loop {
                         tokio::select! {
                             r = session::establish(me, ins, params) => match r {
-                                Ok(r) => break Some(r),
+                                Ok(r) => break Ok(r),
                                 Err(e) => e.log("re-establish"),
                             },
-                            _ = stop_watch.wait_for(|s| *s) => break None,
+                            _ = stop_watch.wait_for(|s| *s) => break Err(false),
+                            () = tokio::time::sleep_until(deadline) => break Err(true),
                         }
                         tokio::select! {
                             () = tokio::time::sleep(SESSION_RETRY) => {}
-                            _ = stop_watch.wait_for(|s| *s) => break None,
+                            _ = stop_watch.wait_for(|s| *s) => break Err(false),
+                            () = tokio::time::sleep_until(deadline) => break Err(true),
                         }
                     };
-                    let Some(r) = again else {
-                        break session::Held::Stopped;
+                    let r = match again {
+                        Ok(r) => r,
+                        Err(false) => break (session::Held::Stopped, false),
+                        Err(true) => {
+                            tracing::error!(
+                                session = i,
+                                budget_s = SESSION_REESTABLISH_BUDGET.as_secs(),
+                                "storage session not re-established within its budget: READY withdrawn (STOPPING=1), \
+                                 exit 75 for a supervisor restart"
+                            );
+                            break (session::Held::Lost(session::SessionError::Timeout), true);
+                        }
                     };
                     let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                     pool_places.replace(i, pipeline::exec::ExecClient::new(c.clone(), e));
@@ -381,13 +408,18 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             tokio::pin!(supervise, serving, stop_all);
             let mut stopping = false;
-            loop {
+            let (h, withdraw) = loop {
                 tokio::select! {
                     h = &mut supervise => break h,
                     never = &mut serving => match never {},
                     () = &mut stop_all, if !stopping => stopping = true,
                 }
+            };
+            if withdraw {
+                // per SEAM-19 §3.12, no READY without a session: STOPPING=1 withdraws it before the exit (75)
+                notify_stopping(&notifier);
             }
+            h
         };
         #[cfg(not(feature = "provider-cp-021"))]
         let held = {

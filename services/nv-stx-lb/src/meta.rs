@@ -312,7 +312,19 @@ impl From<OpenError> for MetaError {
 #[derive(Clone, Debug)]
 pub(crate) struct MetaClient {
     sessions: std::sync::Arc<[std::sync::RwLock<Client>]>,
+    /// Per place: its session is lost (set by `main` after READY, cleared by [`MetaClient::replace`]).
+    lost: std::sync::Arc<[std::sync::atomic::AtomicBool]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The place for turn `turn` of `n`: the turn's own place, or the next one whose session is not lost (#830 review
+/// MED-2). Only when every place is lost is the turn's own place used (its call fails: the 503 it then deserves).
+fn live_place(turn: usize, n: usize, lost: impl Fn(usize) -> bool) -> usize {
+    let n = n.max(1);
+    (0..n)
+        .map(|k| (turn.wrapping_add(k)) % n)
+        .find(|&i| !lost(i))
+        .unwrap_or(turn % n)
 }
 
 impl MetaClient {
@@ -328,9 +340,23 @@ impl MetaClient {
             return None;
         }
         Some(MetaClient {
+            lost: sessions
+                .iter()
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
             sessions: sessions.into_iter().map(std::sync::RwLock::new).collect(),
             next: std::sync::Arc::default(),
         })
+    }
+
+    /// Marks place `i`'s session lost: calls pass it over until [`MetaClient::replace`] fills it again. `false` when
+    /// there is no place `i`.
+    pub(crate) fn mark_lost(&self, i: usize) -> bool {
+        let Some(l) = self.lost.get(i) else {
+            return false;
+        };
+        l.store(true, std::sync::atomic::Ordering::Release);
+        true
     }
 
     /// Puts `session` in place `i` (a re-established session in a lost one's place). `false` when there is no place
@@ -342,15 +368,22 @@ impl MetaClient {
         *place
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+        if let Some(l) = self.lost.get(i) {
+            l.store(false, std::sync::atomic::Ordering::Release);
+        }
         true
     }
 
-    /// The session for the next call, in turn (a handle: cloning a [`Client`] is cheap).
+    /// The session for the next call, in turn, passing over lost places (a handle: cloning a [`Client`] is cheap).
     fn session(&self) -> Client {
-        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let n = self.sessions.len().max(1);
+        let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let i = live_place(turn, self.sessions.len(), |p| {
+            self.lost
+                .get(p)
+                .is_some_and(|l| l.load(std::sync::atomic::Ordering::Acquire))
+        });
         self.sessions
-            .get(i % n)
+            .get(i)
             .unwrap_or_else(|| unreachable!("at least one session"))
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
