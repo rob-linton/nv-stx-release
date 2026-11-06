@@ -49,6 +49,7 @@ use nv_stx_types::id::{CommitId, IdEntropy};
 
 use super::bed_authority::ExecReads;
 use super::entropy::OsEntropy;
+use super::failpoint::{self, Failpoints, W6};
 use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
@@ -129,14 +130,23 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// the lb's `ResolveRead` read. With a [`Reclaimer`] and the request's capability, a committed unversioned overwrite
 /// hands the version it took out of the head to CP-017 after the commit (WP-D0-13 task 6; no read is added to the
 /// commit transaction, and a crash before the handoff leaves that version's records `Protected`, the named residual).
+/// With [`Failpoints`], a key armed at a W6 failpoint leaves its commit undetermined (bed evidence only).
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
+    pub(crate) Option<&'a Failpoints>,
 );
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        let fp = self.2.and_then(|f| f.at(&req.put.key));
+        if let Some(p @ W6::BeforeCommit) = fp {
+            return Err(failpoint::ambiguous(p, req.commit_id));
+        }
         let out = publication::publish(self.0, req).await?;
+        if let Some(p @ W6::AfterCommitBeforeReply) = fp {
+            return Err(failpoint::ambiguous(p, req.commit_id));
+        }
         if let (Some((reclaimer, cap)), Some(generation)) = (self.1, out.superseded) {
             reclaimer.superseded(
                 req.ctx,
