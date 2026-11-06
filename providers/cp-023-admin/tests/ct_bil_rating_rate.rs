@@ -411,10 +411,19 @@ fn step_1_and_pricing_refusals() {
     };
     for (what, f) in [
         (
-            "duplicate correction",
+            "one correction ID twice for one interval",
             Box::new(move |i: &mut RatingInputs| {
                 i.corrections = vec![correction(1, 1), correction(2, 1)];
             }) as Box<dyn Fn(&mut RatingInputs)>,
+        ),
+        (
+            "one correction ID on two meters",
+            Box::new(move |i: &mut RatingInputs| {
+                let mut other = correction(1, 1);
+                other.meter = MeterOrdinal(0x0001);
+                other.interval_start_ms = p0 + h;
+                i.corrections = vec![correction(1, 1), other];
+            }),
         ),
         (
             "duplicate entitlement",
@@ -440,6 +449,13 @@ fn step_1_and_pricing_refusals() {
     let mut distinct = base.clone();
     distinct.corrections = vec![correction(1, 1), correction(2, 2)];
     assert!(rate(&distinct).is_ok());
+    // one correction over two intervals of one meter is accepted and priced: 5000 + 1000 in hour 0 at 0.01 and 2000
+    // in hour 1 at 0.01 per 1000 requests: 0.06 + 0.02 = 0.08
+    let mut spanning = base.clone();
+    let mut later = correction(2000, 1);
+    later.interval_start_ms = p0 + h;
+    spanning.corrections = vec![correction(1000, 1), later];
+    assert_eq!(rate(&spanning).unwrap().total.amount(), "0.08");
     for (what, f) in [
         (
             "gap between segments",

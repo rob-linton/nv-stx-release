@@ -338,14 +338,22 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
     let unique = |n: usize, set: usize, what| {
         if n == set { Ok(()) } else { Err(invalid(what)) }
     };
+    // Per the SEAM-25 owner ruling on #984 (nv-stx3, 7 November 2026), one UsageCorrection spans first..through
+    // interval of one meter (§3.12.3), so its rows share an ID: (id, interval) is unique and one ID names one meter
+    let mut correction_meter = BTreeMap::new();
+    for x in &i.corrections {
+        if *correction_meter.entry(x.id).or_insert(x.meter) != x.meter {
+            return Err(invalid("a correction ID names two meters"));
+        }
+    }
     unique(
         i.corrections.len(),
         i.corrections
             .iter()
-            .map(|x| x.id)
+            .map(|x| (x.id, x.interval_start_ms))
             .collect::<BTreeSet<_>>()
             .len(),
-        "a correction ID appears twice",
+        "a correction ID appears twice for one interval",
     )?;
     unique(
         i.entitlements.len(),
