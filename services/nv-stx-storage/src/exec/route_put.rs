@@ -12,7 +12,8 @@
 //! Pilot deviations, agreed with nv-stx5 (the loop) and nv-stx8 (the lb) on 6 November 2026:
 //! - the payload rides inline in `WindowPosted.window` (at most [`MAX_WINDOW`] bytes), not on a SEAM-09 payload
 //!   channel;
-//! - no audit evidence is required (`AuditEvidence { required: false }`) until X10b;
+//! - the loop passes `AuditEvidence { required: false }`; a PUT publication replaces it with the T1 `AuditRef` of the
+//!   `audit.required` outbox event its own transaction wrote (WP-D0-11 (e) slice 1); an UploadPart keeps it;
 //! - [`MdPublisher::reconcile`] settles an ambiguous publication by its `CommitId` within the request deadline (D9
 //!   S1.13, object-io `reconcile`); only a store that stays unavailable to the deadline leaves `IO_COMMIT_AMBIGUOUS`.
 //!

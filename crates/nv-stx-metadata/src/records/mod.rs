@@ -14,3 +14,5 @@ pub mod credential;
 pub mod multipart;
 // The NamespaceFence 0x0F body, SEAM-06 §3.17 `namespace-fence.v1` (WP-D0-13 task 5).
 pub mod namespace_fence;
+// The outbox bodies: OutboxEvent 0x70 and OutboxPartitionHead 0x71 (SEAM-03 §3.6.6, §3.6.11; WP-D0-11 (e)).
+pub mod outbox;

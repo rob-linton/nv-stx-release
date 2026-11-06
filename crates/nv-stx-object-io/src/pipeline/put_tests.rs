@@ -481,6 +481,8 @@ fn publish_req<'a>(
         committed_at_ns: 1,
         placement_generation: 1,
         chunks: &[],
+        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
     }
 }
 
@@ -983,6 +985,8 @@ async fn preserve_complete_then_get_round_trip() {
             committed_at_ns: now_ns as i64,
             placement_generation: 7,
             chunks: &[],
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         };
         commit_part(
             &md,
@@ -1200,6 +1204,8 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             committed_at_ns: 1,
             placement_generation: 1,
             chunks: &chunks,
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         },
     )
     .await
@@ -1356,6 +1362,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         committed_at_ns: 1,
         placement_generation: 1,
         chunks: &chunks,
+        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
     };
     let page = |md: &Mem, c: &ChunkIds| {
         read::<ManifestPageBody>(
@@ -1434,6 +1442,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             committed_at_ns: 1,
             placement_generation: 1,
             chunks: &restart_chunks,
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         },
     ))
     .unwrap();
@@ -1483,6 +1493,8 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
         &md,
         &PublishRequest {
             chunks: &chunks,
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             ..publish_req(&ctx, &put, &ready, &v)
         },
     )
@@ -1519,6 +1531,8 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             committed_at_ns: 2,
             placement_generation: 1,
             chunks: &chunks2,
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         },
     )
     .await
@@ -1605,6 +1619,8 @@ fn deny_chunk_identities_that_do_not_fit() {
             &md,
             &PublishRequest {
                 chunks: &chunks,
+                audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+                outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
                 ..publish_req(&ctx, &put, &ready, &v)
             },
         ))
@@ -1618,6 +1634,8 @@ fn deny_chunk_identities_that_do_not_fit() {
         &md,
         &PublishRequest {
             chunks: &two,
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             ..publish_req(&ctx, &put, &ready, &v)
         },
     ))
@@ -1634,6 +1652,8 @@ fn deny_chunk_identities_that_do_not_fit() {
         &Mem::default(),
         &PublishRequest {
             chunks: &two,
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             ..publish_req(&ctx, &small, &r, &v)
         },
     ))

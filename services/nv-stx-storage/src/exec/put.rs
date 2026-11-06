@@ -57,8 +57,9 @@ use nv_stx_types::context::{ObjectTarget, RequestContext};
 use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    BucketId, CommitId, CommitKind, IdEntropy, InternalGenerationId, ManifestId, ManifestKind,
-    RecordId, RecordKind, StagingLeaseId, StagingLeaseKind, UploadId,
+    AuditEventId, AuditEventKind, BucketId, CommitId, CommitKind, IdEntropy, InternalGenerationId,
+    ManifestId, ManifestKind, OutboxEventKind, RecordId, RecordKind, StagingLeaseId,
+    StagingLeaseKind, UploadId,
 };
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::version::ObjectIdentity;
@@ -994,6 +995,15 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 }
             }
         }
+        // WP-D0-11 (e): the IDs of the publication's T1 audit record and of the outbox event carrying it (SEAM-02 0x00A3,
+        // 0x0022: the storage kernel's), drawn before anything is published
+        let (Ok(audit_event_id), Ok(outbox_event_id)) = (
+            ids::mint::<Storage, AuditEventKind>(&mut self.entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
+        ) else {
+            let r = internal(PutCheck::Engine);
+            return PutAnswer::Refused(self.abandon(r));
+        };
         let Some(ready) = self.ready.as_ref() else {
             let r = internal(PutCheck::Order);
             return PutAnswer::Refused(self.abandon(r));
@@ -1010,6 +1020,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 committed_at_ns,
                 placement_generation: self.placement,
                 chunks: &[],
+                audit_event_id,
+                outbox_event_id,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1034,6 +1046,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             committed_at_ns,
             placement_generation: self.placement,
             chunks: &chunks,
+            audit_event_id,
+            outbox_event_id,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
@@ -1042,6 +1056,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let published = publisher.publish(&req).await;
         match published {
             Ok(o) if o.commit_id == self.commit_id && o.generation == self.req.generation => {
+                // WP-D0-11 (e): the Completed names the publication's T1 audit record (MVP §12 L854)
+                let audit = o
+                    .audit
+                    .and_then(|at| t1_evidence(&self.ctx, audit_event_id, at))
+                    .unwrap_or(audit);
                 self.complete(o.generation, &prepared.etag, audit)
             }
             // §21.3 F5: an outcome that is not this stream's is never this stream's success; the outcome stays open
@@ -1217,4 +1236,38 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             self.outcome = Outcome::Resolved;
         }
     }
+}
+
+/// The SEAM-08 audit evidence of a publication whose T1 `io.object.published` record sits at `at` in the namespace
+/// outbox (WP-D0-11 (e)): `required`, with the SEAM-18 T1 `AuditRef` (namespace stream, the outbox partition twice,
+/// the event's ID). `None` when the reference cannot be encoded (never a fabricated one: the caller keeps its own).
+fn t1_evidence(
+    ctx: &RequestContext,
+    event: AuditEventId,
+    at: nv_stx_metadata::authority::OutboxPosition,
+) -> Option<px::AuditEvidence> {
+    use nv_stx_telemetry::audit::proto;
+    let ns = ctx.scope();
+    let r = proto::AuditRef {
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(proto::TelemetryScope {
+                kind: proto::ScopeKind::Namespace as i32,
+                tenant_id: ns.tenant.as_bytes().to_vec(),
+                namespace_id: ns.namespace.as_bytes().to_vec(),
+                ..Default::default()
+            }),
+            stream_kind: proto::StreamKind::T1 as i32,
+            partition: at.partition.to_be_bytes().to_vec(),
+        }),
+        event_id: event.as_bytes().to_vec(),
+        position: Some(proto::audit_ref::Position::Outbox(proto::OutboxPosition {
+            partition: u32::from(at.partition),
+            commit_order: at.commit_order,
+        })),
+    };
+    let persisted = nv_stx_telemetry::audit::encode_audit_ref(&r).ok()?;
+    Some(px::AuditEvidence {
+        required: true,
+        persisted,
+    })
 }

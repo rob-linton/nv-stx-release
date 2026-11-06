@@ -297,6 +297,10 @@ impl Publish for Pub {
             commit_id,
             commit_ts: 7,
             superseded: None,
+            audit: Some(nv_stx_metadata::authority::OutboxPosition {
+                partition: 3,
+                commit_order: 1,
+            }),
         };
         match self.then {
             Then::Commit => {
@@ -571,6 +575,22 @@ fn put_abc_publishes_with_the_oracle_permit() {
     let c = completed(run(&fx, &mut put, &p, &publisher));
     let o = committed_put(&c);
     assert_eq!(o.internal_generation, raw(GEN).to_vec());
+    // WP-D0-11 (e): the Completed names the publication's T1 audit record, at the outbox position the publication
+    // returned, as a SEAM-18 AuditRef its own codec reads back
+    let audit = c.audit.as_ref().unwrap();
+    assert!(audit.required);
+    let r = nv_stx_telemetry::audit::decode_audit_ref(&audit.persisted).unwrap();
+    let stream = r.stream.as_ref().unwrap();
+    assert_eq!(
+        stream.stream_kind,
+        nv_stx_telemetry::audit::proto::StreamKind::T1 as i32
+    );
+    assert_eq!(stream.partition, vec![0, 3]);
+    assert!(matches!(
+        r.position,
+        Some(nv_stx_telemetry::audit::proto::audit_ref::Position::Outbox(ref at))
+            if at.partition == 3 && at.commit_order == 1
+    ));
     assert_eq!(o.commit_id, accepted.commit_id);
     assert_eq!(o.public_version_id, b"null".to_vec());
     assert_eq!(o.etag, pv("etag-abc"));
