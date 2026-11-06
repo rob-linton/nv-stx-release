@@ -944,6 +944,23 @@ fn deny_capability(r: Result<Admission, Refused>) -> Refused {
     )
 }
 
+/// D9-4c (the lb's exec pool; keys, both halves): two sessions, each with its own capability key. The token minted for
+/// session A is admitted on A (PRESERVE) and refused on B (DENY), so a pooled lb's token works only on the session it
+/// was minted for.
+#[test]
+fn a_pooled_sessions_token_is_admitted_only_on_its_own_session() {
+    let mut a = Fx::from(spec());
+    let ga = a.reserve(A, 1, a.t0);
+    let ok = admitted(a.admit(&get(A, "token-get-a", ga), a.at(1)));
+    assert_eq!(ok.capability.header().capability_id.as_bytes(), &raw(CAP));
+    let mut b = Fx::from(Spec {
+        key: SessionCapKey::new(77, [0x5B; 32]),
+        ..spec()
+    });
+    let gb = b.reserve(A, 1, b.t0);
+    deny_capability(b.admit(&get(A, "token-get-a", gb), b.at(1)));
+}
+
 fn flip_tag(env: &mut proto::Envelope) {
     let token = &mut dmut(env).capability;
     let last = token.len() - 1;

@@ -472,19 +472,21 @@ fn a_second_hello_is_refused() {
 }
 
 #[test]
-fn a_ninth_session_is_closed_at_once() {
+fn a_session_beyond_the_cap_is_closed_at_once() {
+    // storage's `acceptor::MAX_SESSIONS` (D9-4c: 40, for the lb's exec pool of 32)
+    const CAP: usize = 40;
     with_storage("nine", |rpc, _, _| {
-        // eight connections that never send HELLO hold the eight session slots (each until its 5 s deadline)
-        let held: Vec<_> = (0..8).map(|_| support::lb::Conn::open(rpc)).collect();
+        // CAP connections that never send HELLO hold every session slot (each until its 5 s deadline)
+        let held: Vec<_> = (0..CAP).map(|_| support::lb::Conn::open(rpc)).collect();
         std::thread::sleep(Duration::from_millis(500));
-        let ninth = support::lb::Conn::open(rpc);
+        let extra = support::lb::Conn::open(rpc);
         let t0 = Instant::now();
-        assert!(matches!(ninth.recv(Duration::from_secs(3)), Got::Closed));
+        assert!(matches!(extra.recv(Duration::from_secs(3)), Got::Closed));
         assert!(
             t0.elapsed() < Duration::from_secs(2),
-            "the ninth was not closed at once"
+            "the connection beyond the cap was not closed at once"
         );
-        // PRESERVE pair: once the eight time out (SESSION_ERROR 9), a slot frees for the final handshake
+        // PRESERVE pair: once the held ones time out (SESSION_ERROR 9), a slot frees for the final handshake
         for c in &held {
             c.expect_session_error(
                 DEADLINE_EXCEEDED,

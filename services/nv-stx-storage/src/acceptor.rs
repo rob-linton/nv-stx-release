@@ -68,8 +68,9 @@ use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
 
 use crate::config::{IdentityFiles, KeyFileFacts, TopologyValues, check_key_facts};
 
-/// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once.
-pub(crate) const MAX_SESSIONS: usize = 8;
+/// At most this many concurrent sessions (plan §3 step 1); a further connection is closed at once. D9-4c PILOT: 40, so
+/// the lb's exec pool of up to 32 sessions (T1-37's concurrent tiers) fits with room to spare.
+pub(crate) const MAX_SESSIONS: usize = 40;
 /// The key name of storage's file-backed service key in its one-key store.
 const KEY_NAME: &str = "storage-service";
 /// SEAM-13 §3.15a: until a `TrustBundle` exists both sides send and sign with trust-bundle generation 1.

@@ -24,8 +24,9 @@ use nv_stx_types::scope::NamespaceScope;
 
 /// SEAM-08 `credits.grant_ttl_ms` default (L840).
 pub(crate) const GRANT_TTL: Duration = Duration::from_millis(2_000);
-/// The worker-wide bound on live grants until SEAM-21 §3.14 credit policy replaces it (plan §10).
-pub(crate) const MAX_LIVE_GRANTS: usize = 64;
+/// The worker-wide bound on live grants until SEAM-21 §3.14 credit policy replaces it (plan §10). D9-4c PILOT: 128, for
+/// the lb's exec pool of up to 32 sessions.
+pub(crate) const MAX_LIVE_GRANTS: usize = 128;
 
 /// One session's handle into the shared table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
