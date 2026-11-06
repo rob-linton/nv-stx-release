@@ -160,11 +160,15 @@ fn segment(n: u8, records: &[RecordId], clean: bool) -> ScannedSegment {
             .iter()
             .map(|r| ScannedRecord {
                 record_id: *r,
-                staging_lease: StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+                staging_lease: lease(0x41),
             })
             .collect(),
         clean,
     }
+}
+
+fn lease(n: u8) -> StagingLeaseId {
+    StagingLeaseId::from_bytes([n; 16]).unwrap()
 }
 
 fn store_scope(ops: StoreOps) -> StoreScope {
@@ -337,11 +341,12 @@ fn the_sweep_reclaims_only_a_segment_whose_every_record_is_dead() {
         &read,
         RETIRED_AT + DELAY - 1,
         DELAY,
+        None,
     ))
     .unwrap();
     assert!(early.is_empty(), "nothing before the reclamation delay");
     let due = RETIRED_AT + DELAY;
-    let plan = block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY)).unwrap();
+    let plan = block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY, None)).unwrap();
     assert_eq!(
         plan,
         vec![DeadSegment {
@@ -350,9 +355,15 @@ fn the_sweep_reclaims_only_a_segment_whose_every_record_is_dead() {
                 segment_generation: 1
             },
             records: vec![record_of(0x41)],
+            leases: vec![lease(0x41)],
         }]
     );
-    assert!(block_on(apply_sweep(&md, &store, &scope, &rc, &plan[0], due, DELAY)).unwrap());
+    assert!(
+        block_on(apply_sweep(
+            &md, &store, &scope, &rc, &plan[0], due, DELAY, None
+        ))
+        .unwrap()
+    );
     assert_eq!(
         *store.reclaimed.lock().unwrap(),
         vec![(plan[0].segment, vec![record_of(0x41)])]
@@ -378,7 +389,7 @@ fn a_row_back_to_protected_or_a_store_refusal_keeps_the_segment() {
     let scope = maintenance(&ctx);
     let (read, rc) = (store_scope(StoreOps::READ), store_scope(StoreOps::RECLAIM));
     let due = RETIRED_AT + DELAY;
-    let plan = block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY)).unwrap();
+    let plan = block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY, None)).unwrap();
     assert_eq!(plan.len(), 1);
     // between the plan and the apply, the row returns to Protected
     let key = RecordDirectoryKey {
@@ -399,7 +410,12 @@ fn a_row_back_to_protected_or_a_store_refusal_keeps_the_segment() {
             .rows
             .insert(key.clone(), (body, 9))
             .unwrap();
-    assert!(!block_on(apply_sweep(&md, &store, &scope, &rc, &plan[0], due, DELAY)).unwrap());
+    assert!(
+        !block_on(apply_sweep(
+            &md, &store, &scope, &rc, &plan[0], due, DELAY, None
+        ))
+        .unwrap()
+    );
     assert!(store.reclaimed.lock().unwrap().is_empty());
     // retiring again, but the store refuses (the segment gained a record after the scan)
     md.0.lock().unwrap().rows.insert(key, saved);
@@ -410,9 +426,306 @@ fn a_row_back_to_protected_or_a_store_refusal_keeps_the_segment() {
     };
     assert!(
         !block_on(apply_sweep(
-            &md, &refusing, &scope, &rc, &plan[0], due, DELAY
+            &md, &refusing, &scope, &rc, &plan[0], due, DELAY, None
         ))
         .unwrap()
     );
     assert!(refusing.reclaimed.lock().unwrap().is_empty());
+}
+
+// ---- PR-2: orphans (records with no RecordDirectory row) ----------------------------------------------------------
+
+const GRACE: u64 = 700;
+
+fn with_leases(n: u8, records: &[(RecordId, StagingLeaseId)]) -> ScannedSegment {
+    ScannedSegment {
+        segment: SegmentRef {
+            segment_id: [n; 16],
+            segment_generation: 1,
+        },
+        records: records
+            .iter()
+            .map(|(r, l)| ScannedRecord {
+                record_id: *r,
+                staging_lease: *l,
+            })
+            .collect(),
+        clean: true,
+    }
+}
+
+fn orphan(n: u8) -> RecordId {
+    RecordId::from_bytes([n; 16]).unwrap()
+}
+
+/// ALLOW: a row-less record on a lease no live request holds is taken once it has been seen absent for the grace,
+/// counted from the sweep's own first sighting (never before it); in a segment with a dead `Retiring` record too, the
+/// segment goes, naming every record and lease.
+#[test]
+fn an_orphan_on_no_live_lease_is_reclaimed_after_its_grace() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let store = FakeStore {
+        segments: vec![with_leases(
+            5,
+            &[(record_of(0x41), lease(0x41)), (orphan(0x07), lease(0x51))],
+        )],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    // first sighting long after the write: the grace still starts now
+    let first = RETIRED_AT + DELAY + 10_000;
+    let plan = |t| block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o))).unwrap();
+    assert!(
+        plan(first).is_empty(),
+        "the first sighting starts the grace"
+    );
+    assert!(
+        plan(first + GRACE - 1).is_empty(),
+        "nothing before the grace"
+    );
+    let p = plan(first + GRACE);
+    assert_eq!(
+        p,
+        vec![DeadSegment {
+            segment: SegmentRef {
+                segment_id: [5; 16],
+                segment_generation: 1
+            },
+            records: vec![record_of(0x41), orphan(0x07)],
+            leases: vec![lease(0x41), lease(0x51)],
+        }]
+    );
+    assert!(
+        block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &p[0],
+            first + GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+    );
+    assert_eq!(store.reclaimed.lock().unwrap().len(), 1);
+}
+
+/// DENY (the XO's safety condition 1): a row-less record on a live upload's lease, far older than the grace, is never
+/// reclaimed: not proposed while the lease is held, and refused at the unlink when the lease is taken between the plan
+/// and the apply. Once the request ends (the hold drops), the same record goes.
+#[test]
+fn an_orphan_on_a_live_uploads_lease_is_never_reclaimed() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let store = FakeStore {
+        segments: vec![with_leases(6, &[(orphan(0x08), lease(0x52))])],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let plan = |t| block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o))).unwrap();
+    {
+        let _upload = live.hold(lease(0x52));
+        assert!(plan(1).is_empty());
+        assert!(
+            plan(1 + 100 * GRACE).is_empty(),
+            "a live lease keeps it at any age"
+        );
+    }
+    let p = plan(2 + 100 * GRACE);
+    assert_eq!(p.len(), 1, "the request ended: the orphan is taken");
+    {
+        let _again = live.hold(lease(0x52));
+        assert!(
+            !block_on(apply_sweep(
+                &md,
+                &store,
+                &scope,
+                &rc,
+                &p[0],
+                2 + 100 * GRACE,
+                DELAY,
+                Some(o)
+            ))
+            .unwrap(),
+            "the lease is rechecked at the unlink"
+        );
+        assert!(store.reclaimed.lock().unwrap().is_empty());
+    }
+    assert!(
+        block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &p[0],
+            2 + 100 * GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+    );
+    // without the orphan arm, PR-1's sweep never takes a row-less record
+    assert!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            3 + 100 * GRACE,
+            DELAY,
+            None
+        ))
+        .unwrap()
+        .is_empty()
+    );
+}
+
+/// The XO's safety condition 2: the clock lives in memory. A new clock (a restart) starts every grace again from its
+/// own first sighting, and a record seen with a row (it committed) leaves the clock, so a later absence starts afresh.
+#[test]
+fn the_orphan_clock_restarts_with_the_process() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let store = FakeStore {
+        segments: vec![with_leases(7, &[(orphan(0x09), lease(0x53))])],
+        ..FakeStore::default()
+    };
+    let (scope, read) = (maintenance(&ctx), store_scope(StoreOps::READ));
+    let live = LiveLeases::default();
+    let before = OrphanClock::default();
+    let o = Orphans {
+        live: &live,
+        clock: &before,
+        grace_ms: GRACE,
+    };
+    assert!(
+        block_on(plan_sweep(&md, &store, &scope, &read, 10, DELAY, Some(o)))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(before.first(orphan(0x09)), Some(10));
+    // restart: a fresh clock, sighted at 10 + GRACE, waits a full grace from there
+    let after = OrphanClock::default();
+    let o = Orphans {
+        live: &live,
+        clock: &after,
+        grace_ms: GRACE,
+    };
+    let t = 10 + GRACE;
+    assert!(
+        block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o)))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            t + GRACE - 1,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            t + GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+/// The XO's safety condition 3: a row-less record whose request commits between the plan and the apply (its row now
+/// exists, `Protected`) keeps its segment; nothing is unlinked.
+#[test]
+fn an_orphan_that_commits_between_the_plan_and_the_apply_keeps_its_segment() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let store = FakeStore {
+        segments: vec![with_leases(8, &[(record_of(0x44), lease(0x54))])],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    assert!(
+        block_on(plan_sweep(&md, &store, &scope, &read, 1, DELAY, Some(o)))
+            .unwrap()
+            .is_empty()
+    );
+    let p = block_on(plan_sweep(
+        &md,
+        &store,
+        &scope,
+        &read,
+        1 + GRACE,
+        DELAY,
+        Some(o),
+    ))
+    .unwrap();
+    assert_eq!(p.len(), 1);
+    put(&md, &ctx, 0x44);
+    assert_eq!(
+        state(&md, &ctx, record_of(0x44)),
+        ProtectionState::Protected
+    );
+    assert!(
+        !block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &p[0],
+            1 + GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+    );
+    assert!(store.reclaimed.lock().unwrap().is_empty());
 }

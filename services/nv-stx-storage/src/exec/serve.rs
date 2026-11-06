@@ -579,6 +579,8 @@ impl SessionExec {
         // SEAM-04 INV-PF-21: the kernel's RECLAIM scope, same allocation and capability; release_stream names exact
         // segment generations under it, and only for a PUT abandoned before its publication began
         let reclaim = data.store_scope(&a.ctx, cap, StoreOps::RECLAIM);
+        // WP-D0-13 task 6 PR-2: the namespace goes on CP-017's sweep before any record, so its orphans are found
+        self.host.reclaim.note(&a.ctx, cap);
         let publisher = MdPublisher(self.host.meta.authority(), Some((&*self.host.reclaim, cap)));
         let args = PutArgs {
             session: &self.session,
@@ -593,6 +595,7 @@ impl SessionExec {
             rt: &self.host.rt,
             keys: &self.host.keys,
             meters: &self.host.put_meters,
+            live: Some(self.host.reclaim.live()),
         };
         match route_put(args, io) {
             Ok(c) => {

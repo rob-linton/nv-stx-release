@@ -225,6 +225,9 @@ struct Pub {
     seen: RefCell<Vec<Seen>>,
     reads: RefCell<Vec<Read>>,
     committed: RefCell<Vec<CommitId>>,
+    /// (WP-D0-13 task 6 PR-2) When set, whether each publication's lease was held live while it ran.
+    live: Option<std::rc::Rc<nv_stx_object_io::pipeline::reclaim::LiveLeases>>,
+    live_at_publish: RefCell<Vec<bool>>,
 }
 
 fn other_commit() -> CommitId {
@@ -249,6 +252,8 @@ impl Pub {
             seen: RefCell::new(Vec::new()),
             reads: RefCell::new(Vec::new()),
             committed: RefCell::new(Vec::new()),
+            live: None,
+            live_at_publish: RefCell::new(Vec::new()),
         }
     }
 
@@ -263,6 +268,13 @@ impl Pub {
 
 impl Publish for Pub {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        if let Some(live) = &self.live {
+            self.live_at_publish.borrow_mut().extend(
+                req.receipts
+                    .iter()
+                    .map(|r| live.is_live(r.staging_lease_id)),
+            );
+        }
         self.seen.borrow_mut().push(Seen {
             generation: req.put.generation,
             commit: req.commit_id,
@@ -1655,7 +1667,7 @@ mod bed_rerun {
             publisher: &Pub,
             bucket: Option<BucketContext>,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
-            serve_metered(script, publisher, bucket, &PutMeters::default())
+            serve_metered(script, publisher, bucket, &PutMeters::default(), None)
         }
 
         /// [`serve_on`] recording on `meters`.
@@ -1664,6 +1676,7 @@ mod bed_rerun {
             publisher: &Pub,
             bucket: Option<BucketContext>,
             meters: &PutMeters,
+            live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
@@ -1699,6 +1712,7 @@ mod bed_rerun {
                     rt: rt.handle(),
                     keys: &KeyProviderHandle::Absent,
                     meters,
+                    live,
                 },
                 script,
                 Seq(0xC1),
@@ -1714,6 +1728,40 @@ mod bed_rerun {
             ]);
         }
 
+        /// WP-D0-13 task 6 PR-2 (SEAM-05 INV-IO-23): the request holds its staging lease live while it writes and
+        /// publishes, so CP-017 never takes its records as orphans, and releases it when it returns, committed or
+        /// refused, so an abandoned request's records become orphans after the grace.
+        #[test]
+        fn a_put_holds_its_staging_lease_live_until_it_returns() {
+            let live = std::rc::Rc::new(nv_stx_object_io::pipeline::reclaim::LiveLeases::default());
+            for commits in [true, false] {
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let mut publisher = Pub::new(if commits {
+                    Then::Commit
+                } else {
+                    Then::Fail(io::IO_PUBLISH_CONFLICT)
+                });
+                publisher.live = Some(live.clone());
+                let (r, _) =
+                    serve_metered(&mut s, &publisher, None, &PutMeters::default(), Some(&live));
+                assert_eq!(r.is_ok(), commits);
+                let at = publisher.live_at_publish.borrow().clone();
+                assert!(
+                    !at.is_empty() && at.iter().all(|l| *l),
+                    "live while publishing"
+                );
+                let seen = publisher.seen.borrow();
+                for lease in &seen[0].leases {
+                    assert!(
+                        !live
+                            .is_live(nv_stx_types::id::StagingLeaseId::from_bytes(*lease).unwrap()),
+                        "released when the request returned"
+                    );
+                }
+            }
+        }
+
         /// WP-D0-11 PR-2a: a completed PUT records its window on `Stage::Stage` and its body on `Stage::Publish`; a
         /// refused one records no publish.
         #[test]
@@ -1722,7 +1770,7 @@ mod bed_rerun {
             let mut s = Script::default();
             three_byte_put(&mut s);
             let publisher = Pub::new(Then::Commit);
-            let (r, _) = serve_metered(&mut s, &publisher, None, &meters);
+            let (r, _) = serve_metered(&mut s, &publisher, None, &meters, None);
             assert!(r.is_ok());
             let (stage, publish) = (meters.stage.snapshot(), meters.publish.snapshot());
             assert_eq!((stage.bytes, stage.ops), (3, 1));
@@ -1736,7 +1784,7 @@ mod bed_rerun {
                 window(b"abc", crc32c(b"abc")),
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
             ]);
-            let (r, _) = serve_metered(&mut s, &publisher, None, &refused);
+            let (r, _) = serve_metered(&mut s, &publisher, None, &refused, None);
             assert!(r.is_err());
             assert_eq!(refused.publish.snapshot().ops, 0);
         }

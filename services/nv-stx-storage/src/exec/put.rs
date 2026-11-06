@@ -404,6 +404,8 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Set when publication is called and never cleared: after it, metadata may reference the records, so the stream's
     /// segments are kept whatever the outcome.
     publish_began: bool,
+    /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
+    lease: StagingLeaseId,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -542,6 +544,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             stream: ingest.stream(),
             written: Vec::new(),
             publish_began: false,
+            lease,
             ingest: Some(ingest),
             ready: None,
             entropy,
@@ -550,6 +553,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     }
 
     /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
+    /// The staging lease this request's records carry; no record is written before `accept` returns.
+    pub(crate) fn staging_lease(&self) -> StagingLeaseId {
+        self.lease
+    }
+
     pub(crate) fn accepted(&self) -> px::Accepted {
         px::Accepted {
             exec: Some(self.exec.clone()),
