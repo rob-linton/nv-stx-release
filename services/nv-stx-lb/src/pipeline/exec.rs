@@ -355,8 +355,9 @@ impl ExecClient {
         let now = Instant::now();
         // SEAM-20 INV-ERR-19: the forwarded budget is what is left of the request's deadline after this hop's reserve.
         // A body stream has no total limit while it progresses (SEAM-20 §3.13, SEAM-08 §3.18): its Dispatch forwards the
-        // largest budget a wire carries, so storage's context (staging, publication) is not cut at the request's 30 s,
-        // and both ends bound each step by the idle limit instead (BODY_IDLE here)
+        // largest budget a wire carries, so storage's context (staging, publication) is not cut at the request's 30 s.
+        // The lb bounds each body step by BODY_IDLE; storage has no per-step idle timer yet, so its context still ends
+        // MAX_WIRE_BUDGET (900 s) after the Dispatch (D9-4e review MED-1, open)
         let parent = if stream {
             Deadline::after(now, MAX_WIRE_BUDGET)
         } else {
