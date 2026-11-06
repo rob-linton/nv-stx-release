@@ -27,6 +27,39 @@ HERE = os.path.abspath(__file__)
 MIB = 1 << 20
 CARD_SF, HOST_SF, PORT, IFACE = "10.99.98.2", "10.99.98.1", 9000, "enp3s0f0s0"
 MGMT = ["10.99.100.2", "10.99.1.2"]
+FSP01_FILTER = """-P INPUT ACCEPT
+-P FORWARD DROP
+-P OUTPUT ACCEPT
+-N DOCKER
+-N DOCKER-BRIDGE
+-N DOCKER-CT
+-N DOCKER-FORWARD
+-N DOCKER-INTERNAL
+-N DOCKER-USER
+-N LIBVIRT_FWI
+-N LIBVIRT_FWO
+-N LIBVIRT_FWX
+-N LIBVIRT_INP
+-A INPUT -j LIBVIRT_INP
+-A INPUT -i wg0 -j ACCEPT
+-A FORWARD -j DOCKER-USER
+-A FORWARD -j DOCKER-FORWARD
+-A FORWARD -j LIBVIRT_FWX
+-A FORWARD -j LIBVIRT_FWI
+-A FORWARD -j LIBVIRT_FWO
+-A DOCKER ! -i docker0 -o docker0 -j DROP
+-A DOCKER-BRIDGE -o docker0 -j DOCKER
+-A DOCKER-CT -o docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A DOCKER-FORWARD -j DOCKER-CT
+-A DOCKER-FORWARD -j DOCKER-INTERNAL
+-A DOCKER-FORWARD -j DOCKER-BRIDGE
+-A DOCKER-FORWARD -i docker0 -j ACCEPT
+-A LIBVIRT_FWI -d 192.168.122.0/24 -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A LIBVIRT_FWI -o virbr0 -j REJECT --reject-with icmp-port-unreachable
+-A LIBVIRT_FWO -s 192.168.122.0/24 -i virbr0 -j ACCEPT
+-A LIBVIRT_FWO -i virbr0 -j REJECT --reject-with icmp-port-unreachable
+-A LIBVIRT_FWX -i virbr0 -o virbr0 -j ACCEPT
+"""
 FPR = "SHA256:" + "A" * 43
 OVERHEAD = 1.05
 SOURCES = ["kernel-log", "nvme-smart-log", "pressure", "devlink", "units", "temperatures"]
@@ -139,7 +172,7 @@ def build(d, opts):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
                                   "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip"]),
-                        ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep"])):
+                        ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
         os.makedirs(os.path.join(stub, host, "home"), exist_ok=True)
@@ -220,7 +253,13 @@ def build(d, opts):
     parity = o.get("config", {}).get("parity", 2)
     exe(os.path.join(stage, "minio-baseline.sh"), f"#!/bin/sh\necho '{{\"standardSCParity\":{parity}}}'\n")
     fr = os.path.join(stub, "fsp01", "root")
-    write(os.path.join(fr, "proc", "sys", "net", "ipv4", "ip_forward"), "0\n")
+    write(os.path.join(fr, "proc", "sys", "net", "ipv4", "ip_forward"), o.get("host_ip_forward", "0") + "\n")
+    write(os.path.join(fr, "proc", "sys", "net", "ipv6", "conf", "all", "forwarding"),
+          o.get("host_ip6_forward", "0") + "\n")
+    # what `sudo -n iptables -S` prints on fsp01 (the stub sudo below reads it); the default's FORWARD side is the shape
+    # read on fsp01 on 6 Nov 2026 (docker + libvirt chains, policy DROP, every ACCEPT bound to docker0 or virbr0), plus
+    # an INPUT ACCEPT that the FORWARD walk must not judge
+    write(os.path.join(sh, "iptables-forward.txt"), o.get("host_forward_rules", FSP01_FILTER) + o.get("host_forward_extra", ""))
     write(os.path.join(fr, "proc", "self", "limits"), LIMITS.format(soft=1024, hard=o.get("host_nofile_hard",
                                                                                            1048576)))
     kh = os.path.join(fr, "sys", "class", "nvme", "nvme0")
@@ -259,7 +298,8 @@ def build(d, opts):
            "binary": {"sha256": "0" * 64 if o.get("record_bad") else sha256(os.path.join(b, "card-guard"))}}
     write(os.path.join(d, "card-guard.record.json"), json.dumps(rec))
     q4 = "Operator answers, terminal /blockers, 2026-11-05 18:33"
-    reg = {"with-row": f"| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; {q4} | teardown | - |\n",
+    row_extra = o.get("row_extra", "")
+    reg = {"with-row": f"| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; {q4}{row_extra} | teardown | - |\n",
            "no-row": "| 2026-11-05 | nv-stx2 | R07-S2 (R07, q1) | another session | teardown | - |\n",
            "no-q4": "| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; no ruling | teardown | - |\n"}
     write(os.path.join(d, "register.md"), "# register\n\n" + reg[o.get("register", "with-row")])
@@ -356,6 +396,11 @@ def tool(host, name, argv):
             return 0
         if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
             return tool(host, a[0], a[1:])
+        if host == "fsp01" and a == ["iptables", "-S"] and not m.get("iptables_unread"):
+            bump("sudo-iptables")
+            with open(os.path.join(shared(), "iptables-forward.txt")) as f:
+                sys.stdout.write(f.read())
+            return 0
         if a[:1] == ["grep"] and a[-1].endswith("/boot/grub/grub.cfg"):
             # the root-only file is readable to sudo alone: open it for this one read, then close it again
             os.chmod(a[-1], 0o600)
@@ -533,6 +578,10 @@ def curl(host, argv, m):
                     pid = ln.split("pid=", 1)[1].split(",", 1)[0] if "pid=" in ln else ""
                     if len(cols) >= 4 and cols[3] == f"{ip_}:{port}" and pid and os.path.exists(f"/proc/{pid}"):
                         live_row = True
+        if host == "fsp01" and ip_ in m.get("unreachable_from_host", []):  # no link: the connect times out
+            print(f"curl: (28) Failed to connect to {ip_} port {port} after 3002 ms: Timeout was reached",
+                  file=sys.stderr)
+            return 28
         if ip_ in m.get("open", []) or live_row:
             if "-v" in argv:  # curl -v's connect line names the address without its brackets
                 print(f"* Connected to {ip_.strip('[]')} ({ip_.strip('[]')}) port {port}", file=sys.stderr)
