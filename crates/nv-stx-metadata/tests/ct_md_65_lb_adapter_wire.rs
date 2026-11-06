@@ -871,3 +871,69 @@ fn the_signing_key_is_never_rendered() {
         "{shown}"
     );
 }
+
+#[test]
+fn list_objects_request_and_answer_round_trip_and_refuse_out_of_shape() {
+    use nv_stx_metadata::lb_adapter::wire::{
+        decode_list_objects, decode_list_objects_answer, encode_list_objects,
+        encode_list_objects_answer,
+    };
+    use nv_stx_metadata::lb_adapter::{ListEntry, ListObjects, ListObjectsAnswer};
+    let req = ListObjects {
+        ctx: ctx(),
+        bucket: bucket(),
+        prefix: b"photos/".to_vec(),
+        delimiter: b"/".to_vec(),
+        start_after: b"photos/a".to_vec(),
+        continuation: Some(vec![7; 40]),
+        max_keys: 1_000,
+        encoding_url: true,
+    };
+    let bytes = encode_list_objects(&req).unwrap();
+    assert_eq!(decode_list_objects(&bytes).unwrap(), req);
+    // the key bytes are customer data: never in Debug
+    assert!(!format!("{req:?}").contains("photos"));
+    // DENY: max_keys above 1,000, an empty token, a prefix that is not UTF-8
+    for bad in [
+        ListObjects {
+            max_keys: 1_001,
+            ..req.clone()
+        },
+        ListObjects {
+            continuation: Some(Vec::new()),
+            ..req.clone()
+        },
+        ListObjects {
+            prefix: vec![0xFF],
+            ..req.clone()
+        },
+    ] {
+        assert!(encode_list_objects(&bad).is_err());
+    }
+    let ans = ListObjectsAnswer {
+        entries: vec![ListEntry {
+            key: b"photos/a.jpg".to_vec(),
+            logical_length: 5,
+            etag: b"\"5d41402abc4b2a76b9719d911017c592\"".to_vec(),
+            last_modified_ms: 1_700_000_000_000,
+        }],
+        common_prefixes: vec![b"photos/2026/".to_vec()],
+        is_truncated: true,
+        next_continuation: Some(vec![9; 40]),
+    };
+    let bytes = encode_list_objects_answer(&ans).unwrap();
+    assert_eq!(decode_list_objects_answer(&bytes).unwrap(), ans);
+    // DENY: a token without truncation, truncation without a token
+    for bad in [
+        ListObjectsAnswer {
+            is_truncated: false,
+            ..ans.clone()
+        },
+        ListObjectsAnswer {
+            next_continuation: None,
+            ..ans.clone()
+        },
+    ] {
+        assert!(encode_list_objects_answer(&bad).is_err());
+    }
+}

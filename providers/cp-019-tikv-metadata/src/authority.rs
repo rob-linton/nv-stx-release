@@ -556,6 +556,27 @@ impl PolicySnapshot for TikvPolicySnapshot {
             .await
             .map_err(|e| map_client_error(&e, None))
     }
+
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        // SEAM-03 INV-MD-19: a bounded forward range at the snapshot's timestamp (INV-MD-07); a store failure is its
+        // class, never a short answer
+        let pairs = self
+            .snap
+            .scan(start..end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(pairs
+            .map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            })
+            .collect())
+    }
 }
 
 impl PolicyStateStore for TikvAuthority {

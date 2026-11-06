@@ -1176,8 +1176,13 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
+    // method 10 (ListObjects, XO ruling R1) is served: a body of another method is its malformed request, before any read
+    match run(a.serve_meta(&lb(), 10, &req)) {
+        Err(ServeMetaError::Failed(e)) => assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE),
+        other => panic!("method 10: {other:?}"),
+    }
     // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code
-    for m in [0, 5, 10, u16::MAX] {
+    for m in [0, 5, 11, u16::MAX] {
         assert!(
             matches!(
                 run(a.serve_meta(&lb(), m, &req)),
@@ -1820,6 +1825,15 @@ mod policy_state {
         async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
             self.1.lock().unwrap().push(key.clone());
             Ok(self.0.get(&key).cloned())
+        }
+
+        async fn scan(
+            &mut self,
+            start: Vec<u8>,
+            end: Vec<u8>,
+            limit: u32,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+            Ok(crate::test_doubles::mem_scan(&self.0, start, end, limit))
         }
     }
 

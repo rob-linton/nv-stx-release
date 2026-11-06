@@ -389,6 +389,116 @@ fn deny_a_resolve_read_scope_other_than_its_verified_contexts() {
     assert_eq!(held, Held::Stopped);
 }
 
+/// A ListObjects request on the golden ResolveRead's verified context, and the header that binds its namespace.
+fn list_request(max_keys: u16) -> (ListObjects, MetaHeader) {
+    let rr = wire::decode_resolve_read(&md_golden("resolve-read")).expect("golden rr");
+    let mut h = header(NS, 3);
+    h.scope.tenant = rr.ctx.scope.tenant.as_bytes().to_vec();
+    h.scope.namespace = rr.ctx.scope.namespace.as_bytes().to_vec();
+    let req = ListObjects {
+        ctx: rr.ctx,
+        bucket: rr.bucket,
+        prefix: b"photos/".to_vec(),
+        delimiter: b"/".to_vec(),
+        start_after: Vec::new(),
+        continuation: None,
+        max_keys,
+        encoding_url: false,
+    };
+    (req, h)
+}
+
+/// An OK META response carrying `answer` (SEAM-03's encoder, nv-stx-rpc's prost mirror), leaked for the acceptor.
+fn list_response(answer: &ListObjectsAnswer) -> &'static [u8] {
+    let body = wire::encode_list_objects_answer(answer).expect("an answer in shape");
+    let r = proto::ResponseEnvelope {
+        status: RpcStatus::Ok.to_wire(),
+        error: None,
+        required: None,
+        body: Some(proto::response_envelope::Body::ListObjectsAnswer(body)),
+    };
+    Box::leak(r.encode_to_vec().into_boxed_slice())
+}
+
+fn two_item_page() -> ListObjectsAnswer {
+    ListObjectsAnswer {
+        entries: vec![nv_stx_metadata::lb_adapter::ListEntry {
+            key: b"photos/a.jpg".to_vec(),
+            logical_length: 5,
+            etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
+            last_modified_ms: 1_000,
+        }],
+        common_prefixes: vec![b"photos/2026/".to_vec()],
+        is_truncated: true,
+        next_continuation: Some(vec![0x5A; 120]),
+    }
+}
+
+#[test]
+fn preserve_list_objects_sends_method_10_and_decodes_the_page() {
+    // PRESERVE: the request goes out as C2 method 10 with SEAM-03's body bytes, and storage's page (with its opaque
+    // continuation token) comes back decoded and unchanged.
+    let (req, h) = list_request(2);
+    let want = two_item_page();
+    let answer = list_response(&want);
+    let req2 = req.clone();
+    let (got, held, r) = with_meta(
+        "m-list",
+        |s| Script::meta(s, vec![Answer::Envelope(answer)]),
+        async move |m| m.list_objects(&h, &req2).await,
+    );
+    assert_eq!(got, Ok(want));
+    assert_eq!(held, Held::Stopped);
+    assert_eq!(r.meta.len(), 1);
+    assert_eq!((r.meta[0].method, r.meta[0].refused), (10, None));
+    assert_eq!(
+        r.meta[0].body,
+        wire::encode_list_objects(&req).expect("request")
+    );
+}
+
+#[test]
+fn deny_a_list_page_beyond_max_keys_or_a_foreign_scope() {
+    // DENY, each alone: (a) the envelope would bind another namespace than the verified context's (INV-RPC-01):
+    // refused, nothing sent; (b) storage answers more items than max-keys asked for: refused as malformed, never
+    // rendered. PRESERVE: the same page against max-keys 2 is served (the PRESERVE test above).
+    let (req, own) = list_request(1);
+    let mut other_ns = own.clone();
+    other_ns.scope.namespace[0] ^= 1;
+    let answer = list_response(&two_item_page());
+    let (got, held, r) = with_meta(
+        "m-list-deny",
+        |s| Script::meta(s, vec![Answer::Envelope(answer)]),
+        async move |m| {
+            let a = m.list_objects(&other_ns, &req).await.err();
+            let b = m.list_objects(&own, &req).await.err();
+            (a, b)
+        },
+    );
+    assert!(
+        matches!(
+            got.0,
+            Some(MetaError::Refused {
+                status: RpcStatus::NamespaceMismatch,
+                ..
+            })
+        ),
+        "{:?}",
+        got.0
+    );
+    assert!(
+        matches!(got.1, Some(MetaError::Malformed { .. })),
+        "{:?}",
+        got.1
+    );
+    assert_eq!(
+        r.meta.len(),
+        1,
+        "only the correctly scoped request was sent"
+    );
+    assert_eq!(held, Held::Stopped);
+}
+
 #[test]
 fn a_signature_failure_refetch_goes_over_c2_and_carries_the_peers_code() {
     // "No recency oracle" (SEAM-14 §3.8): after a signature failure on a cached grant, refetch_with makes a fresh C2 read

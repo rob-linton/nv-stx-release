@@ -1,0 +1,356 @@
+//! SEAM-03 §3.10 ListObjectsV2 over ObjectHead `0x10` (C2 `ListObjects`, SEAM-08 method 10; XO ruling R1, 6 November
+//! 2026), the pure half: [`HeadScan`] builds every bound of one bucket's head range with the typed key builder, and
+//! [`PageBuilder`] turns scanned heads into one page (entries, common prefixes and the resume position of the next
+//! page) with no I/O. CP-019 drives it over one read-only snapshot and seals the kind-1 token (`crate::token`).
+//!
+//! Order (§3.10 steps 1-6): start = max(prefix start, the token's resume or `start-after` + `0x00`), end =
+//! strinc(prefix start); heads whose current version is not an object (a delete marker, or none) are skipped; a
+//! delimiter emits each common prefix once and seeks past it, never enumerating its descendants; the page stops at
+//! `max-keys` items (common prefixes count), at the answer's byte budget or at the scan budget.
+
+use nv_stx_errors::{err, md};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::BucketId;
+
+use crate::authority::{FAMILY_OBJECT_HEAD, MdError};
+use crate::key::{self, KeyBuf, KeyRange, esc_into};
+use crate::lb_adapter::{LIST_TOKEN_MAX, ListEntry};
+use crate::records::publication::{EntryKind, ObjectHead};
+use crate::token::{ListSubKind, ResumeFlags};
+
+/// Heads read per scan call (§3.10 step 3).
+pub const SCAN_BATCH: u32 = 256;
+/// Heads one page may examine before it stops truncated ([ARCH] MVP §13 L993; INV-MD-08).
+pub const SCAN_BUDGET: u32 = 10_000;
+/// The encoded `ListObjectsAnswer` bound: it must fit the default 64 KiB nvrpc/1 frame body with its envelope
+/// (SEAM-08 `DEFAULT_MAX_FRAME_BODY`).
+pub const ANSWER_MAX: usize = 48 * 1024;
+/// What the entries and common prefixes of one answer may take: [`ANSWER_MAX`] less the token and the fixed fields.
+pub const ITEMS_BUDGET: usize = ANSWER_MAX - LIST_TOKEN_MAX - 64;
+/// The proto overhead of one encoded entry beyond its key and ETag bytes (tags, lengths, two varints).
+const ENTRY_OVERHEAD: usize = 40;
+/// The proto overhead of one encoded common prefix beyond its bytes.
+const PREFIX_OVERHEAD: usize = 4;
+
+fn malformed() -> MdError {
+    MdError::builder(md::MD_VALUE_MALFORMED).build()
+}
+
+fn token_invalid() -> MdError {
+    MdError::builder(md::MD_TOKEN_INVALID).build()
+}
+
+/// The ObjectHead range of one bucket under one namespace. Every bound it gives extends the bucket's head header
+/// `H` = family header `0x10` + bucket (INV-MD-07); it is built only from the scope the adapter derived from the
+/// verified endpoint and the request's bucket, never from a caller-supplied range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadScan {
+    /// The family header: scope header + `0x10`. A token's `resume` is the position after it (§3.10 payload).
+    family: Vec<u8>,
+    /// `H`: the family header + the bucket.
+    h: Vec<u8>,
+}
+
+impl HeadScan {
+    /// The heads of `bucket` under `ns`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero ID.
+    pub fn new(ns: &NamespaceScope, bucket: &BucketId) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-06: the one typed key builder; the header is the scope's, never a request field
+        let mut k = KeyBuf::namespace(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            FAMILY_OBJECT_HEAD,
+        )?;
+        let family = k.as_bytes().to_vec();
+        k.id(bucket.as_bytes())?;
+        Ok(Self {
+            family,
+            h: k.as_bytes().to_vec(),
+        })
+    }
+
+    /// The heads whose key starts with `prefix` (the whole bucket for an empty prefix).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` from the codec.
+    pub fn range(&self, prefix: &[u8]) -> Result<KeyRange, MdError> {
+        Ok(key::prefix_range(&self.h, prefix)?)
+    }
+
+    /// The first position strictly after object key `k` (`start-after`).
+    #[must_use]
+    pub fn after_key(&self, k: &[u8]) -> Vec<u8> {
+        key::start_after_last(&self.h, k)
+    }
+
+    /// The object key of the scanned head key `raw`: inside `H`, one terminated component, nothing after it.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a key outside `H` or not a head key (a scan never returns one: a store fault).
+    pub fn key_of(&self, raw: &[u8]) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-07: a scanned key outside the requested bucket's header is a fault, never listed
+        let rest = raw.strip_prefix(self.h.as_slice()).ok_or_else(malformed)?;
+        let (_, mut r) = key::read_header(raw).map_err(|_| malformed())?;
+        r.id().map_err(|_| malformed())?;
+        let k = r.esc().map_err(|_| malformed())?;
+        r.finish().map_err(|_| malformed())?;
+        if rest.is_empty() || k.is_empty() {
+            return Err(malformed());
+        }
+        Ok(k)
+    }
+
+    /// The position after common prefix `cp` (the delimiter skip, [ARCH] MVP §13 L993).
+    fn after_prefix(&self, cp: &[u8]) -> Result<Vec<u8>, MdError> {
+        Ok(key::delimiter_skip(&self.h, cp)?)
+    }
+
+    /// The token's `resume` for head key `raw` (exclusive) or common prefix `cp` (after-common-prefix): the bytes
+    /// after the family header (§3.10 payload).
+    fn resume_of(&self, pos: &[u8]) -> Result<Vec<u8>, MdError> {
+        pos.strip_prefix(self.family.as_slice())
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())
+    }
+
+    /// The scan start a token's `resume` and flags give.
+    ///
+    /// # Errors
+    /// `MD_TOKEN_INVALID` for a position outside `H`, or flags other than exactly one of exclusive and
+    /// after-common-prefix (this module never seals anything else).
+    pub fn resume_start(&self, resume: &[u8], flags: ResumeFlags) -> Result<Vec<u8>, MdError> {
+        let mut pos = self.family.clone();
+        pos.extend_from_slice(resume);
+        // SEAM-03 INV-MD-02: the token can only move within the request's bucket, never select a scope (INV-MD-27)
+        if !pos.starts_with(&self.h) || pos.len() <= self.h.len() {
+            return Err(token_invalid());
+        }
+        match (flags.exclusive, flags.after_common_prefix) {
+            (true, false) => {
+                pos.push(0x00);
+                Ok(pos)
+            }
+            (false, true) => key::strinc(&pos).map_err(|_| token_invalid()),
+            _ => Err(token_invalid()),
+        }
+    }
+}
+
+/// The canonical query a kind-1 token is bound to (§3.10 `query_fingerprint` input; CP-019 hashes it): the list kind,
+/// the flags byte (bit 0 `encoding-type=url`; `fetch-owner` is always false, since `true` is refused before any read),
+/// then `prefix` and `delimiter`, each u16-length-prefixed. `continuation-token`, `max-keys` and `start-after` are
+/// excluded (SEAM-07 §3.13).
+#[must_use]
+pub fn query_fingerprint_input(prefix: &[u8], delimiter: &[u8], encoding_url: bool) -> Vec<u8> {
+    let mut v = Vec::with_capacity(
+        prefix
+            .len()
+            .saturating_add(delimiter.len())
+            .saturating_add(6),
+    );
+    v.push(ListSubKind::ListObjectsV2 as u8);
+    v.push(u8::from(encoding_url));
+    for part in [prefix, delimiter] {
+        // both are at most 1,024 bytes (the request's shape check)
+        let n = u16::try_from(part.len()).unwrap_or(u16::MAX);
+        v.extend_from_slice(&n.to_be_bytes());
+        v.extend_from_slice(part);
+    }
+    v
+}
+
+/// A listable head's summary, or `None` when its current version is not an object.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for an object head without its summary or with a negative time.
+pub fn visible(head: &ObjectHead) -> Result<Option<(u64, Vec<u8>, u64)>, MdError> {
+    // Per SEAM-03 §3.10 step 3, a head whose current is a delete marker, or empty (deleted), is skipped
+    if head.current.is_empty() || head.current_kind != EntryKind::Object as i32 {
+        return Ok(None);
+    }
+    let s = head.summary.as_ref().ok_or_else(malformed)?;
+    let ns = u64::try_from(s.last_modified_ns).map_err(|_| malformed())?;
+    let ms = ns.checked_div(1_000_000).ok_or_else(malformed)?;
+    Ok(Some((s.logical_length, s.etag.clone(), ms)))
+}
+
+/// What the scan does after one head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Read the next head.
+    Next,
+    /// A common prefix was emitted: continue from this position, past every key it covers.
+    Seek(Vec<u8>),
+    /// The page is full and another item exists: stop, truncated, resuming after the last emitted item.
+    Full,
+    /// The scan budget is spent: stop, truncated, resuming after the last examined head.
+    Budget,
+}
+
+/// The finished page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    pub entries: Vec<ListEntry>,
+    pub common_prefixes: Vec<Vec<u8>>,
+    /// The next page's start, `Some` exactly when the page is truncated: the token's `resume` and flags.
+    pub resume: Option<(Vec<u8>, ResumeFlags)>,
+}
+
+/// One page under construction.
+#[derive(Debug)]
+pub struct PageBuilder<'a> {
+    scan: &'a HeadScan,
+    prefix: &'a [u8],
+    delimiter: &'a [u8],
+    max: usize,
+    bytes: usize,
+    examined: u32,
+    entries: Vec<ListEntry>,
+    prefixes: Vec<Vec<u8>>,
+    /// After the last emitted item.
+    last_emitted: Option<(Vec<u8>, ResumeFlags)>,
+    /// After the last examined head (an emitted prefix included).
+    last_examined: Option<(Vec<u8>, ResumeFlags)>,
+}
+
+const EXCLUSIVE: ResumeFlags = ResumeFlags {
+    exclusive: true,
+    after_common_prefix: false,
+};
+const AFTER_PREFIX: ResumeFlags = ResumeFlags {
+    exclusive: false,
+    after_common_prefix: true,
+};
+
+impl<'a> PageBuilder<'a> {
+    /// A page of at most `max_keys` items (1..=1,000; the caller answers 0 without a scan).
+    #[must_use]
+    pub fn new(scan: &'a HeadScan, prefix: &'a [u8], delimiter: &'a [u8], max_keys: u16) -> Self {
+        Self {
+            scan,
+            prefix,
+            delimiter,
+            max: usize::from(max_keys),
+            bytes: 0,
+            examined: 0,
+            entries: Vec::new(),
+            prefixes: Vec::new(),
+            last_emitted: None,
+            last_examined: None,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.entries.len().saturating_add(self.prefixes.len())
+    }
+
+    /// Whether an item costing `cost` bytes no longer fits; the first item always fits.
+    fn full(&self, cost: usize) -> bool {
+        self.count() > 0
+            && (self.count() >= self.max || self.bytes.saturating_add(cost) > ITEMS_BUDGET)
+    }
+
+    /// One scanned head: `raw` its key, `head` its summary from [`visible`].
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for a head key outside the bucket; `ERR_INTERNAL` if a position cannot be expressed.
+    pub fn offer(
+        &mut self,
+        raw: &[u8],
+        head: Option<(u64, Vec<u8>, u64)>,
+    ) -> Result<Step, MdError> {
+        self.examined = self.examined.saturating_add(1);
+        let spent = self.examined >= SCAN_BUDGET;
+        let Some((logical_length, etag, last_modified_ms)) = head else {
+            self.last_examined = Some((self.scan.resume_of(raw)?, EXCLUSIVE));
+            return Ok(if spent { Step::Budget } else { Step::Next });
+        };
+        let key = self.scan.key_of(raw)?;
+        if let Some(cp) = self.common_prefix(&key) {
+            if self.full(cp.len().saturating_add(PREFIX_OVERHEAD)) {
+                return Ok(Step::Full);
+            }
+            let mut pos = self.scan.h.clone();
+            esc_into(&mut pos, &cp, false);
+            let at = (self.scan.resume_of(&pos)?, AFTER_PREFIX);
+            let skip = self.scan.after_prefix(&cp)?;
+            self.bytes = self
+                .bytes
+                .saturating_add(cp.len())
+                .saturating_add(PREFIX_OVERHEAD);
+            self.prefixes.push(cp);
+            self.last_emitted = Some(at.clone());
+            self.last_examined = Some(at);
+            return Ok(if spent {
+                Step::Budget
+            } else {
+                Step::Seek(skip)
+            });
+        }
+        let cost = key
+            .len()
+            .saturating_add(etag.len())
+            .saturating_add(ENTRY_OVERHEAD);
+        if self.full(cost) {
+            return Ok(Step::Full);
+        }
+        let at = (self.scan.resume_of(raw)?, EXCLUSIVE);
+        self.bytes = self.bytes.saturating_add(cost);
+        self.entries.push(ListEntry {
+            key,
+            logical_length,
+            etag,
+            last_modified_ms,
+        });
+        self.last_emitted = Some(at.clone());
+        self.last_examined = Some(at);
+        Ok(if spent { Step::Budget } else { Step::Next })
+    }
+
+    /// `key`'s common prefix: the request prefix plus everything up to and including the first delimiter after it.
+    fn common_prefix(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if self.delimiter.is_empty() {
+            return None;
+        }
+        let rest = key.strip_prefix(self.prefix)?;
+        let i = rest
+            .windows(self.delimiter.len())
+            .position(|w| w == self.delimiter)?;
+        let end = self
+            .prefix
+            .len()
+            .checked_add(i)?
+            .checked_add(self.delimiter.len())?;
+        key.get(..end).map(<[u8]>::to_vec)
+    }
+
+    /// The page, after the scan stopped on `step` ([`Step::Full`] or [`Step::Budget`]), or reached the range's end
+    /// (`None`).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` for a truncated page with no position to resume from (never reached: a stop follows an item).
+    pub fn finish(self, step: Option<&Step>) -> Result<Page, MdError> {
+        let resume = match step {
+            None | Some(Step::Next | Step::Seek(_)) => None,
+            Some(Step::Full) => Some(
+                self.last_emitted
+                    .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())?,
+            ),
+            Some(Step::Budget) => Some(
+                self.last_examined
+                    .ok_or_else(|| MdError::builder(err::ERR_INTERNAL).build())?,
+            ),
+        };
+        Ok(Page {
+            entries: self.entries,
+            common_prefixes: self.prefixes,
+            resume,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "list_tests.rs"]
+mod tests;

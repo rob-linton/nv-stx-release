@@ -561,7 +561,7 @@ pub(crate) fn s3_message(
     template
 }
 
-fn xml_text(s: &str, out: &mut String) {
+pub(crate) fn xml_text(s: &str, out: &mut String) {
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -993,6 +993,14 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     status: 200,
                     headers,
                     body,
+                }
+            }
+            SuccessOutcome::ListObjectsV2 { document } => {
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: document,
                 }
             }
         }

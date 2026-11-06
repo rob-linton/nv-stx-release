@@ -17,6 +17,7 @@ pub mod crc32c;
 pub mod error;
 pub mod families;
 pub mod key;
+pub mod list;
 pub mod outbox;
 pub mod read_plan;
 pub mod records;

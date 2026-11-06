@@ -7,7 +7,8 @@
 //! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
-//! 3. the op gate: only GetObject and PutObject go further, every other operation is 501 before any lookup (D3);
+//! 3. the op gate: only GetObject, PutObject and ListObjectsV2 go further, every other operation is 501 before any
+//!    lookup (D3); a ListObjectsV2 query is parsed here, before any lookup (SEAM-07 §3.13);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
@@ -21,7 +22,8 @@
 //!    an `Inactive` membership (field 9; SEAM-14 §3.8 check 4, after the signature) and authorization binds the
 //!    `PrincipalMirror(p)` pair at exactly the grant's generation (field 10);
 //! 8. (pilot goal 1) with an authority, [`relay`] mints the request context, issues the capability for the session's
-//!    storage worker and relays the GET or PUT over [`exec`]; with no EXEC client the request is the not-ready 503.
+//!    storage worker and relays the GET or PUT over [`exec`]; with no EXEC client the request is the not-ready 503. A
+//!    ListObjectsV2 is never relayed: [`list`] answers it with one C2 `ListObjects` page (XO ruling R1).
 //!
 //! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
 
@@ -49,6 +51,7 @@ pub(crate) mod clock;
 pub(crate) mod connection;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
+mod list;
 mod relay;
 pub(crate) mod render;
 
@@ -65,7 +68,13 @@ pub(crate) use endpoint::EndpointDirectory;
 /// CP-021's `parse_head` classifies, a signed request is authenticated and normalized, and an operation is here iff
 /// `normalize` answers it (every other one is `S3_OPERATION_UNSUPPORTED`, SEAM-07 §3.9.1). Operations outside that
 /// subset are refused 501 by `parse_head` and never reach this gate.
-pub(crate) const SERVED: [S3OperationId; 2] = [S3OperationId::GetObject, S3OperationId::PutObject];
+/// ListObjectsV2 is served too (XO ruling R1): its oracle is CP-021's `list_v2_args`, since `normalize` keeps object
+/// operations only and LIST never reaches the relay.
+pub(crate) const SERVED: [S3OperationId; 3] = [
+    S3OperationId::GetObject,
+    S3OperationId::PutObject,
+    S3OperationId::ListObjectsV2,
+];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
 pub(crate) struct Pipeline<C = BoottimeClock> {
@@ -154,6 +163,8 @@ pub(crate) enum Stage {
     Authorized,
     /// The relay to storage refused or failed it.
     Relay,
+    /// The C2 `ListObjects` page was refused, or CP-021 refused to render it.
+    List,
     /// Served: storage committed the PUT or returned the GET's bytes.
     Served,
 }
@@ -170,6 +181,7 @@ impl Stage {
             Stage::Authz => "authz",
             Stage::Authorized => "authorized",
             Stage::Relay => "relay",
+            Stage::List => "list",
             Stage::Served => "served",
         }
     }
@@ -327,6 +339,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::OpGate,
             );
         }
+        // Per SEAM-07 §3.13, the ListObjectsV2 query (an over-long token included) is refused before any metadata call
+        let list_args = if p.op() == S3OperationId::ListObjectsV2 {
+            match nv_stx_cp_021_s3::list::list_v2_args(&p) {
+                Ok(a) => Some(a),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -366,18 +387,20 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::Authz,
             );
         };
-        let Some(key) = p.key() else {
-            tracing::error!("a served object operation without a key passed parse_head");
+        // a bucket operation (LIST) carries no key; an object operation exactly one
+        let key = p.key();
+        if key.is_some() == list_args.is_some() {
+            tracing::error!("a served operation's key does not match its kind after parse_head");
             return fail(
                 S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
                 Stage::Authz,
             );
-        };
+        }
         let parts = authz::DecideParts {
             endpoint: &ep.binding,
             cluster: self.cluster,
             op: p.op(),
-            key: Some(key),
+            key,
             evidence: ev,
             grant: verified.grant,
             restriction: verified.restriction.as_ref(),
@@ -427,6 +450,28 @@ impl<C: MonotonicClock> Pipeline<C> {
                 self.probe
                     .authorities
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // 8a. ListObjectsV2: one C2 page, read-only, no capability (XO ruling R1); never relayed
+                if let Some(args) = list_args.as_ref() {
+                    let l = list::List {
+                        scope: *authority.scope(),
+                        bucket_name: bucket,
+                        args,
+                        ev,
+                        decided: &decided,
+                        header: &header,
+                    };
+                    return match self.list(l).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                        },
+                        Err(e) => fail(e, Stage::List),
+                    };
+                }
                 // 8. The relay (pilot goal 1)
                 let Some(exec) = self.exec.as_ref() else {
                     // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success

@@ -1,6 +1,7 @@
 //! The lb's C2 META client (WP-D0-16 P5-3d-1; plan `PLANS/implementation/notes/WP-D0-16-P5-3d-s3-pipeline.md` §3
-//! P5-3d-1): `LookupCredential` (method 4), `ReadPolicyState` (method 8, only with feature bit 15 negotiated) and
-//! `ResolveRead` (method 1), each one unary stream on the storage session ([`crate::session::streams`]).
+//! P5-3d-1): `LookupCredential` (method 4), `ReadPolicyState` (method 8, only with feature bit 15 negotiated),
+//! `ResolveRead` (method 1) and `ListObjects` (method 10), each one unary stream on the storage session
+//! ([`crate::session::streams`]).
 //!
 //! Each call, in order, through the owners' code and never a second copy of it:
 //! 1. the body: SEAM-03's `nv_stx_metadata::lb_adapter::wire::encode_*` (its shape check first);
@@ -25,7 +26,8 @@ use nv_stx_errors::map::rpc::{Call, DecodedStatus, decode_missing, decode_status
 use nv_stx_errors::{Deadline, ErrorCode, HopReserve, NvStxError, auz, err, md};
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CredentialAnswer, LbReadPlan, LookupCredential, PolicyStateAnswer, ReadPolicyState, ResolveRead,
+    CredentialAnswer, LbReadPlan, ListObjects, ListObjectsAnswer, LookupCredential,
+    PolicyStateAnswer, ReadPolicyState, ResolveRead,
 };
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -143,7 +145,26 @@ impl MetaError {
             other => other.credential_code(),
         }
     }
+
+    /// The SEAM-20 code of a C2 `ListObjects` that failed this way: the codes only `ListObjects` answers
+    /// ([`LIST_PEER_CODES`]: a token that does not open, a guard that moved since the decision, no trusted time) pass
+    /// through; the rest as [`MetaError::policy_code`] (the acceptance, folder and availability codes it shares).
+    pub(crate) fn list_code(&self) -> ErrorCode {
+        match self {
+            MetaError::Peer { error, .. } if LIST_PEER_CODES.contains(&error.code) => error.code,
+            other => other.policy_code(),
+        }
+    }
 }
+
+/// The codes a `ListObjects` answers non-`OK` with beyond [`POLICY_PEER_CODES`] (CP-019 `lb_adapter_list`): every
+/// continuation-token failure (SEAM-07 §3.13, rendered 400 `InvalidArgument`), a policy guard that no longer matches the
+/// decision, and a store without trusted time.
+pub(crate) const LIST_PEER_CODES: [ErrorCode; 3] = [
+    md::MD_TOKEN_INVALID,
+    auz::AUZ_POLICY_CHANGED,
+    auz::AUZ_TIME_UNTRUSTED,
+];
 
 /// (P5-3d-2) The codes a `ReadPolicyState` may answer non-`OK` with (SEAM-03 §3.16 skeleton item (d), §6): the
 /// assignment refusal (the lb rereads its endpoint view and retries once), the concealed unknown-key refusal (refresh
@@ -348,6 +369,56 @@ impl MetaClient {
                 malformed("the LbReadPlan is outside its SEAM-03 shape or window"),
             )
         })
+    }
+
+    /// C2 `ListObjects` (method 10, XO ruling R1 of 6 November 2026; read-only, no capability): one ListObjectsV2 page.
+    /// The continuation token travels both ways as opaque bytes (SEAM-07 INV-S3-12: CP-019 seals and opens it).
+    ///
+    /// # Errors
+    /// [`MetaError`].
+    pub(crate) async fn list_objects(
+        &self,
+        h: &MetaHeader,
+        req: &ListObjects,
+    ) -> Result<ListObjectsAnswer, MetaError> {
+        // SEAM-08 INV-RPC-01: the stream binds the namespace of the verified context it carries
+        let s = &req.ctx.scope;
+        if h.scope.namespace.as_slice() != s.namespace.as_bytes().as_slice()
+            || h.scope.tenant.as_slice() != s.tenant.as_bytes().as_slice()
+        {
+            return Err(refused(
+                RpcStatus::NamespaceMismatch,
+                "the envelope scope is not the verified context's namespace",
+            ));
+        }
+        let body = wire::encode_list_objects(req).map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ListObjects request is outside its SEAM-03 shape",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::LIST_OBJECTS,
+                proto::envelope::Body::ListObjects(body),
+            )
+            .await?;
+        let a = wire::decode_list_objects_answer(&bytes).map_err(|_| {
+            fail(
+                method::LIST_OBJECTS,
+                malformed("the ListObjectsAnswer is outside its SEAM-03 shape"),
+            )
+        })?;
+        // SEAM-07 INV-S3-12: a page larger than the request's max-keys is never rendered
+        let items = a.entries.len().saturating_add(a.common_prefixes.len());
+        if items > usize::from(req.max_keys) {
+            return Err(fail(
+                method::LIST_OBJECTS,
+                malformed("the ListObjectsAnswer holds more items than max-keys"),
+            ));
+        }
+        Ok(a)
     }
 
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps

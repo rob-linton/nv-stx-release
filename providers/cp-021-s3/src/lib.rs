@@ -13,6 +13,8 @@
 //!   (SEAM-07 §3.6). It consumes the hashes `ingest` computes and never hashes body bytes itself.
 //! - `adapter` (C2, SEAM-07 §3.9): `Cp021Adapter`, the `nv_stx_s3::adapter::S3ProtocolAdapter` the lb holds, which
 //!   composes the modules above, and the Q7 rendering of stored user metadata.
+//! - `list` (SEAM-07 §3.13): ListObjectsV2's query values and its `ListBucketResult` document; the page comes from
+//!   CP-019 over C2 `ListObjects`.
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -24,5 +26,6 @@
 pub mod adapter;
 pub mod http;
 pub mod ingest;
+pub mod list;
 pub mod op;
 pub mod sigv4;

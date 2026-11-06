@@ -38,9 +38,10 @@ use core::num::{NonZeroU16, NonZeroU64};
 
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, LookupCredential, MembershipFact, NamespaceAuthorityView, PageSummary,
-    PolicyStateAnswer, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject,
-    SigningKey, USER_METADATA_MAX, UserMetadataEntry, release_state_code, release_state_from_code,
+    LbVerifiedContext, ListEntry, ListObjects, ListObjectsAnswer, LookupCredential, MembershipFact,
+    NamespaceAuthorityView, PageSummary, PolicyStateAnswer, ReadAudit, ReadPlanToken,
+    ReadPolicyState, ResolveRead, ShapeReject, SigningKey, USER_METADATA_MAX, UserMetadataEntry,
+    release_state_code, release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -250,6 +251,86 @@ pub mod pb {
         }
     }
 
+    /// `ListObjectsRequest` (C2 method 10). Prefixes and keys are customer data: `Debug` shows only lengths.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ListObjectsRequest {
+        #[prost(message, optional, tag = "1")]
+        pub ctx: Option<LbVerifiedContext>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub bucket: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub prefix: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        pub delimiter: Vec<u8>,
+        #[prost(bytes = "vec", tag = "5")]
+        pub start_after: Vec<u8>,
+        #[prost(bytes = "vec", optional, tag = "6")]
+        pub continuation: Option<Vec<u8>>,
+        #[prost(uint32, tag = "7")]
+        pub max_keys: u32,
+        #[prost(bool, tag = "8")]
+        pub encoding_url: bool,
+    }
+
+    impl core::fmt::Debug for ListObjectsRequest {
+        // SEAM-02 INV-DM-34: names are never rendered; only their lengths
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ListObjectsRequest")
+                .field("prefix_len", &self.prefix.len())
+                .field("max_keys", &self.max_keys)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `ListEntry`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ListEntry {
+        #[prost(bytes = "vec", tag = "1")]
+        pub key: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub logical_length: u64,
+        #[prost(bytes = "vec", tag = "3")]
+        pub etag: Vec<u8>,
+        #[prost(uint64, tag = "4")]
+        pub last_modified_ms: u64,
+    }
+
+    impl core::fmt::Debug for ListEntry {
+        // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ListEntry")
+                .field("key_len", &self.key.len())
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `ListObjectsAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ListObjectsAnswer {
+        #[prost(message, repeated, tag = "1")]
+        pub entries: Vec<ListEntry>,
+        #[prost(bytes = "vec", repeated, tag = "2")]
+        pub common_prefixes: Vec<Vec<u8>>,
+        #[prost(bool, tag = "3")]
+        pub is_truncated: bool,
+        #[prost(bytes = "vec", optional, tag = "4")]
+        pub next_continuation: Option<Vec<u8>>,
+    }
+
+    impl core::fmt::Debug for ListObjectsAnswer {
+        // SEAM-02 INV-DM-34: names are never rendered; only counts
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ListObjectsAnswer")
+                .field("entries", &self.entries.len())
+                .field("common_prefixes", &self.common_prefixes.len())
+                .field("is_truncated", &self.is_truncated)
+                .finish_non_exhaustive()
+        }
+    }
+
     /// `InstanceRef`, wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef` (mirrored, not imported).
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct InstanceRef {
@@ -358,6 +439,8 @@ pub mod pb {
 const OP_CRED: &str = "LookupCredential";
 const OP_POLICY: &str = "ReadPolicyState";
 const OP_RESOLVE: &str = "ResolveRead";
+const OP_LIST: &str = "ListObjects";
+const OP_LIST_ANSWER: &str = "ListObjectsAnswer";
 
 fn reject(op: &'static str, why: &'static str) -> ShapeReject {
     ShapeReject::shape(op, why)
@@ -824,40 +907,136 @@ fn ctx_to_pb(c: &LbVerifiedContext) -> pb::LbVerifiedContext {
     }
 }
 
-fn ctx_from_pb(c: &pb::LbVerifiedContext) -> Result<LbVerifiedContext, ShapeReject> {
+fn ctx_from_pb(
+    c: &pb::LbVerifiedContext,
+    op: &'static str,
+) -> Result<LbVerifiedContext, ShapeReject> {
     Ok(LbVerifiedContext {
         endpoint: id(
             &c.endpoint,
             EndpointId::from_bytes,
-            OP_RESOLVE,
+            op,
             "ctx endpoint is not a 16-byte non-zero id",
         )?,
         endpoint_generation: generation(
             c.endpoint_generation,
             EndpointGeneration::new,
-            OP_RESOLVE,
+            op,
             "ctx endpoint_generation is 0",
         )?,
-        scope: cbe::<NamespaceScope>(&c.scope, OP_RESOLVE, "ctx scope is not a NamespaceScope")?,
+        scope: cbe::<NamespaceScope>(&c.scope, op, "ctx scope is not a NamespaceScope")?,
         principal: id(
             &c.principal,
             PrincipalId::from_bytes,
-            OP_RESOLVE,
+            op,
             "ctx principal is not a 16-byte non-zero id",
         )?,
-        credential: cbe(
-            &c.credential,
-            OP_RESOLVE,
-            "ctx credential is not a CredentialRef",
-        )?,
+        credential: cbe(&c.credential, op, "ctx credential is not a CredentialRef")?,
         policy_generation: generation(
             c.policy_generation,
             PolicyGeneration::new,
-            OP_RESOLVE,
+            op,
             "ctx policy_generation is 0",
         )?,
-        guards: cbe::<PolicyGuardSet>(&c.guards, OP_RESOLVE, "ctx guards is not a PolicyGuardSet")?,
+        guards: cbe::<PolicyGuardSet>(&c.guards, op, "ctx guards is not a PolicyGuardSet")?,
     })
+}
+
+// --- ListObjects (C2 method 10; XO ruling R1, 6 November 2026) ---------------------------------------------------------
+
+/// Encodes a `ListObjectsRequest` after its shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_list_objects(r: &ListObjects) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::ListObjectsRequest {
+        ctx: Some(ctx_to_pb(&r.ctx)),
+        bucket: r.bucket.as_bytes().to_vec(),
+        prefix: r.prefix.clone(),
+        delimiter: r.delimiter.clone(),
+        start_after: r.start_after.clone(),
+        continuation: r.continuation.clone(),
+        max_keys: u32::from(r.max_keys),
+        encoding_url: r.encoding_url,
+    }))
+}
+
+/// Decodes a `ListObjectsRequest` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_list_objects(bytes: &[u8]) -> Result<ListObjects, ShapeReject> {
+    let w: pb::ListObjectsRequest = wire(bytes, OP_LIST)?;
+    let ctx = w
+        .ctx
+        .as_ref()
+        .ok_or_else(|| reject(OP_LIST, "ctx is absent"))?;
+    let r = ListObjects {
+        ctx: ctx_from_pb(ctx, OP_LIST)?,
+        bucket: id(
+            &w.bucket,
+            BucketId::from_bytes,
+            OP_LIST,
+            "bucket is not a 16-byte non-zero id",
+        )?,
+        prefix: w.prefix,
+        delimiter: w.delimiter,
+        start_after: w.start_after,
+        continuation: w.continuation,
+        max_keys: u16::try_from(w.max_keys).map_err(|_| reject(OP_LIST, "max_keys above 1,000"))?,
+        encoding_url: w.encoding_url,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+/// Encodes a `ListObjectsAnswer` after its shape check.
+///
+/// # Errors
+/// The answer's [`ShapeReject`].
+pub fn encode_list_objects_answer(a: &ListObjectsAnswer) -> Result<Vec<u8>, ShapeReject> {
+    a.check_shape()?;
+    Ok(encode(&pb::ListObjectsAnswer {
+        entries: a
+            .entries
+            .iter()
+            .map(|e| pb::ListEntry {
+                key: e.key.clone(),
+                logical_length: e.logical_length,
+                etag: e.etag.clone(),
+                last_modified_ms: e.last_modified_ms,
+            })
+            .collect(),
+        common_prefixes: a.common_prefixes.clone(),
+        is_truncated: a.is_truncated,
+        next_continuation: a.next_continuation.clone(),
+    }))
+}
+
+/// Decodes a `ListObjectsAnswer` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire or shape violation.
+pub fn decode_list_objects_answer(bytes: &[u8]) -> Result<ListObjectsAnswer, ShapeReject> {
+    let w: pb::ListObjectsAnswer = wire(bytes, OP_LIST_ANSWER)?;
+    let a = ListObjectsAnswer {
+        entries: w
+            .entries
+            .into_iter()
+            .map(|e| ListEntry {
+                key: e.key,
+                logical_length: e.logical_length,
+                etag: e.etag,
+                last_modified_ms: e.last_modified_ms,
+            })
+            .collect(),
+        common_prefixes: w.common_prefixes,
+        is_truncated: w.is_truncated,
+        next_continuation: w.next_continuation,
+    };
+    a.check_shape()?;
+    Ok(a)
 }
 
 /// Encodes a `ResolveReadRequest` after the §3.16 shape check.
@@ -887,7 +1066,7 @@ pub fn decode_resolve_read(bytes: &[u8]) -> Result<ResolveRead, ShapeReject> {
         .as_ref()
         .ok_or_else(|| reject(OP_RESOLVE, "ctx is absent"))?;
     let r = ResolveRead {
-        ctx: ctx_from_pb(ctx)?,
+        ctx: ctx_from_pb(ctx, OP_RESOLVE)?,
         bucket: id(
             &w.bucket,
             BucketId::from_bytes,

@@ -56,6 +56,7 @@ fn request_bounds_at_their_edges() {
         (method::RESOLVE_READ, Req::ResolveRead, MAX_RESOLVE_READ),
         (method::LOOKUP_CREDENTIAL, Req::LookupCredential, MAX_LOOKUP_CREDENTIAL),
         (method::READ_POLICY_STATE, Req::ReadPolicyState, MAX_READ_POLICY_STATE),
+        (method::LIST_OBJECTS, Req::ListObjects, MAX_LIST_OBJECTS),
     ];
     for (m, body, max) in cases {
         // PRESERVE at the bound; DENY one byte over it, and empty.
@@ -144,6 +145,7 @@ fn response_bounds_and_a_foreign_body_put_back() {
         (method::RESOLVE_READ, Resp::LbReadPlan, MAX_LB_READ_PLAN),
         (method::LOOKUP_CREDENTIAL, Resp::CredentialAnswer, MAX_CREDENTIAL_ANSWER),
         (method::READ_POLICY_STATE, Resp::PolicyStateAnswer, MAX_POLICY_STATE_ANSWER),
+        (method::LIST_OBJECTS, Resp::ListObjectsAnswer, MAX_LIST_OBJECTS_ANSWER),
     ];
     let resp = |b| ResponseEnvelope {
         status: 0,
@@ -162,6 +164,21 @@ fn response_bounds_and_a_foreign_body_put_back() {
             "{m}"
         );
     }
+    // An empty LIST page is zero proto bytes and is taken; an empty body of any other method is refused.
+    assert_eq!(
+        take_response_body(
+            &mut resp(Resp::ListObjectsAnswer(vec![])),
+            method::LIST_OBJECTS
+        )
+        .map(|b| b.len())
+        .map_err(ExecError::name),
+        Ok(0)
+    );
+    assert_eq!(
+        take_response_body(&mut resp(Resp::LbReadPlan(vec![])), method::RESOLVE_READ)
+            .map_err(ExecError::name),
+        Err("Length")
+    );
     // A body for another method is refused and left in place.
     let mut r = resp(Resp::LbReadPlan(vec![1; 4]));
     assert_eq!(
