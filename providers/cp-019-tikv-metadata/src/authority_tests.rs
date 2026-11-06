@@ -874,16 +874,109 @@ fn get_many_answers_in_key_order_with_absences_and_repeats() {
     assert!(in_key_order(&[], Vec::new()).is_empty());
 }
 
-/// D37 review M1: one `get_many` batch's largest possible answer stays under the response cap of the client CP-019
-/// actually builds (`client_config` starts from `tikv_client::Config::default()` and never raises the cap), so a large
-/// assembly's part pages never trip tikv-client's decoding limit. The cap is read from the client, not restated.
+/// D37 (#962 review M1, #965's regression): every batch `batch_lens` makes has a largest possible answer under the
+/// response cap of the client CP-019 actually builds (`client_config` starts from `tikv_client::Config::default()` and
+/// never raises the cap; the cap is read from the client, not restated), and the batches cover the keys in order.
 #[test]
-fn get_many_chunk_answer_fits_the_client_response_cap() {
+fn batch_lens_keep_every_answer_under_the_client_cap() {
     let cap = tikv_client::Config::default().grpc_max_decoding_message_size;
+    assert!(BATCH_ANSWER_BUDGET < cap);
+    for key_len in [1, 60, nv_stx_metadata::key::MAX_KEY_LEN] {
+        for max_value in [
+            1,
+            DIRECTORY_VALUE_MAX,
+            PAGE_VALUE_MAX,
+            nv_stx_metadata::value::MAX_VALUE_LEN,
+        ] {
+            let keys = vec![vec![0x5A; key_len]; 3000];
+            let lens = batch_lens(&keys, max_value);
+            assert_eq!(lens.iter().sum::<usize>(), keys.len());
+            for n in lens {
+                assert!((1..=MAX_BATCH_KEYS).contains(&n));
+                let answer = n * (key_len + max_value + 64);
+                assert!(
+                    answer < cap,
+                    "{n} keys of {key_len} B at {max_value} B answer {answer} B"
+                );
+            }
+        }
+    }
+    assert!(batch_lens(&[], PAGE_VALUE_MAX).is_empty());
+}
+
+/// D37: with the keys the read plan really asks, a part-page read takes about 120 keys a batch (a 448-part assembly in
+/// 4 round trips, not #965's 10 or the original 448) and a directory-row read the full 1,024 (896 rows in 1).
+#[test]
+fn batch_lens_size_page_and_directory_reads_by_their_own_values() {
+    let a = scope(1, 2);
+    let page_keys: Vec<Vec<u8>> = (1..=448u16)
+        .map(|i| {
+            let mut id = [0x33; 16];
+            id[..2].copy_from_slice(&i.to_be_bytes());
+            ManifestPageKey {
+                manifest: ManifestId::from_bytes(id).unwrap(),
+                page: 0,
+            }
+            .encode(&a)
+            .unwrap()
+        })
+        .collect();
+    let pages = batch_lens(&page_keys, PAGE_VALUE_MAX);
     assert!(
-        GET_MANY_CHUNK_MAX_ANSWER < cap,
-        "{GET_MANY_CHUNK} keys can answer {GET_MANY_CHUNK_MAX_ANSWER} B, over tikv-client's {cap} B response cap"
+        (100..=130).contains(&pages[0]),
+        "part-page batch {}",
+        pages[0]
     );
-    // a 448-part assembly (the D37 object) still reads its part pages in 10 batches, not 448 round trips
-    assert_eq!(448usize.div_ceil(GET_MANY_CHUNK), 10);
+    assert_eq!(pages.len(), 4);
+    let dir_keys: Vec<Vec<u8>> = (1..=896u16)
+        .map(|i| {
+            let mut id = [0x44; 16];
+            id[..2].copy_from_slice(&i.to_be_bytes());
+            RecordDirectoryKey {
+                record: RecordId::from_bytes(id).unwrap(),
+            }
+            .encode(&a)
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(batch_lens(&dir_keys, DIRECTORY_VALUE_MAX), vec![896]);
+}
+
+/// D37: `DIRECTORY_VALUE_MAX` holds the largest RecordDirectory value R11 admits (8 placements, a key reference, a
+/// 64-byte fingerprint, every integer at its widest varint), encoded by the store's own value encoder, with room to
+/// spare for a larger value header.
+#[test]
+fn directory_value_max_holds_a_maximal_entry() {
+    let a = scope(1, 2);
+    let mut e = directory_entry(0x61);
+    let mut p = e.placements[0].clone();
+    p.placement_generation = u64::MAX;
+    p.allocation_generation = u64::MAX;
+    p.writer_epoch = u64::MAX;
+    p.flush_profile = 0xFFFF;
+    p.qualification = 0xFFFF;
+    e.placements = vec![p; 8];
+    e.logical_length = u64::MAX;
+    e.stored_length = u64::MAX;
+    e.live_generation = u64::MAX;
+    e.protection_state = ProtectionState::Retired as i32;
+    e.retiring_since_ts = Some(u64::MAX);
+    e.pin_count_hint = u32::MAX;
+    e.key_ref = vec![0x4B; 96];
+    e.fingerprint = vec![0x46; 64];
+    e.protection_receipt_generation = u64::MAX;
+    e.payload_crc32c = u32::MAX;
+    let key = RecordDirectoryKey {
+        record: RecordId::from_bytes([0x61; 16]).unwrap(),
+    }
+    .encode(&a)
+    .unwrap();
+    let stored = stored_record(&a, &key, &e, 0);
+    // the store's own decoder admits it (a maximal entry, not an invalid one)
+    decode_record::<RecordDirectoryEntry>(&key, &stored).unwrap();
+    assert!(
+        stored.len() + 1024 <= DIRECTORY_VALUE_MAX,
+        "a maximal directory value is {} B",
+        stored.len()
+    );
 }
