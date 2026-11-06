@@ -1,0 +1,194 @@
+//! The J1 records of a node management session (WP-D0-11 (S1.11), the login and logout audit; SEAM-14 §3.21's
+//! `mgt.session.created` 0x00070004 and `mgt.session.revoked` 0x00070005, registered code-first): a session issued by a
+//! password login on `agent.mgmt` (`POST /v1/auth/sessions`) and revoked by its logout (`DELETE
+//! /v1/auth/sessions/current`), written by the agent through the journal's audit-only door before the answer (SEAM-18
+//! OD-TEL-23; management audit before acknowledgement).
+//!
+//! - Stream and target: `Node(<this node>)`, J1; the target is the session (`node_session`, its 16 ID bytes).
+//! - Actor: the session's principal, `local` realm, with the session ID; claim class RuntimeObserved; no details
+//!   (SEAM-14's members are owed).
+//! - `action`: the route's SEAM-17 MGT audit_code, 8 `auth.sessions.create` or 9 `auth.sessions.delete_current`.
+//! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
+
+use aws_lc_rs::rand::SystemRandom;
+use nv_stx_telemetry::audit::kinds::{MGT_SESSION_CREATED, MGT_SESSION_REVOKED};
+use nv_stx_telemetry::audit::proto::{
+    self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_outcome::Outcome,
+    audit_source::Source, mode_stamp::Mode,
+};
+use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
+use nv_stx_types::id::AuditEventId;
+
+use crate::journal::store::AUDIT_RECORD;
+use crate::mgmt::core_audit::CoreAuditError;
+use crate::mgmt::listener::OsEntropy;
+
+/// `action` of a login: SEAM-17's MGT audit_code 8, `auth.sessions.create`.
+pub(crate) const ACTION_SESSION_CREATE: u32 = 8;
+/// `action` of a logout: SEAM-17's MGT audit_code 9, `auth.sessions.delete_current`.
+pub(crate) const ACTION_SESSION_DELETE_CURRENT: u32 = 9;
+/// The source's `service`, the agent's `svc`.
+const SOURCE_SERVICE: &str = "agent";
+
+/// What an event records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionEvent {
+    /// A password login issued the session.
+    Created,
+    /// Its holder logged out.
+    Revoked,
+}
+
+/// The event `e` of session `session_id`, held by `principal`, on `node` at `occurred_unix_ns`, unencoded.
+pub(crate) fn event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    principal: [u8; 16],
+    session_id: [u8; 16],
+    e: SessionEvent,
+) -> AuditEvent {
+    let scope = TelemetryScope {
+        kind: proto::ScopeKind::Node as i32,
+        node_id: node.to_vec(),
+        ..Default::default()
+    };
+    let (kind_code, action) = match e {
+        SessionEvent::Created => (MGT_SESSION_CREATED, ACTION_SESSION_CREATE),
+        SessionEvent::Revoked => (MGT_SESSION_REVOKED, ACTION_SESSION_DELETE_CURRENT),
+    };
+    AuditEvent {
+        schema_version: SCHEMA_VERSION,
+        event_id: event_id.to_vec(),
+        kind_code,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(scope.clone()),
+            stream_kind: proto::StreamKind::J1 as i32,
+            partition: vec![],
+        }),
+        occurred_unix_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: node.to_vec(),
+                service: SOURCE_SERVICE.into(),
+                boot_epoch: 0,
+            })),
+        }),
+        actor: Some(proto::Actor {
+            actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                principal_id: principal.to_vec(),
+                realm: "local".into(),
+                session_id: session_id.to_vec(),
+                ..Default::default()
+            })),
+        }),
+        target: Some(proto::AuditTarget {
+            scope: Some(scope),
+            resource_kind: "node_session".into(),
+            resource_id: session_id.to_vec(),
+        }),
+        action,
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+        }),
+        claim_class: proto::ClaimClass::RuntimeObserved as i32,
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        ..Default::default()
+    }
+}
+
+/// The journal record (`0x0100`, schema version, the event's exact SEAM-18 bytes) of `e`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`]: no ID from the CSPRNG, or an event the codec refuses.
+pub(crate) fn record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    principal: [u8; 16],
+    session_id: [u8; 16],
+    e: SessionEvent,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let ev = event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        principal,
+        session_id,
+        e,
+    );
+    let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
+    let version = u16::try_from(SCHEMA_VERSION)
+        .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
+    Ok((AUDIT_RECORD, version, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference's bytes of `case` (tools/fixture-ref/telemetry/audit_ref.py, an independent encoder).
+    fn vector(case: &str) -> Vec<u8> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../schemas/telemetry/fixtures/audit/audit-event.v1.vectors.txt"
+        );
+        let text = std::fs::read_to_string(path).expect("harness: the SEAM-18 vectors");
+        let block = text
+            .split(&format!("== {case}\n"))
+            .nth(1)
+            .and_then(|b| b.split("\n\n").next())
+            .expect("harness: the case");
+        let hex: String = block
+            .lines()
+            .filter_map(|l| l.strip_prefix("hex: "))
+            .collect();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("harness: hex"))
+            .collect()
+    }
+
+    fn id(prefix: [u8; 2], last: u8) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[..2].copy_from_slice(&prefix);
+        b[15] = last;
+        b
+    }
+
+    /// Each event is byte-identical to the reference golden built from the same inputs.
+    #[test]
+    fn session_events_match_the_reference_goldens() {
+        const T0: i64 = 1_793_000_000_123_456_789;
+        for (n, e, case) in [
+            (30u8, SessionEvent::Created, "kind-mgt-session-created"),
+            (31, SessionEvent::Revoked, "kind-mgt-session-revoked"),
+        ] {
+            let mut eid = [0u8; 16];
+            eid[0] = 0xA0;
+            eid[1] = n;
+            eid[15] = n;
+            let ev = event(
+                eid,
+                id(*b"nd", 1),
+                T0 + i64::from(n),
+                id(*b"pr", 7),
+                id(*b"se", 8),
+                e,
+            );
+            assert_eq!(
+                encode(&ev).expect("the codec admits it"),
+                vector(case),
+                "{case}"
+            );
+        }
+    }
+}

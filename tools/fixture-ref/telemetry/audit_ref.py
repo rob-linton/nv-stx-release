@@ -580,6 +580,7 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 # WP-D0-11 residual (1): an upload session's terminal J1 records (no details); action 4 = package.upload (SEAM-17 MGT
 # audit_code, XO ruling (a))
 PACKAGE_UPLOAD = 4
+K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
@@ -707,6 +708,16 @@ def goldens():
         ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}}, action=PACKAGE_UPLOAD,
                   outcome=outcome, request_id=b"", claim_class=3,
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "package_upload", "resource_id": UPLOAD})
+        g[name] = ev
+    # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
+    # before the answer; the session's principal (with the session) as the actor, the session as the target, action
+    # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
+    for n, kind, name, action in ((30, K_SESSION_CREATED, "kind-mgt-session-created", 8),
+                                  (31, K_SESSION_REVOKED, "kind-mgt-session-revoked", 9)):
+        ev = base(n, kind)
+        ev.update(source=agent, action=action, request_id=b"", claim_class=3,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
         g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)

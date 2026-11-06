@@ -236,3 +236,27 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.14.2 (upload sessions)"
+
+# Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
+# code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
+# revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the
+# route's SEAM-17 MGT audit_code (8 `auth.sessions.create`, 9 `auth.sessions.delete_current`); the actor is the
+# session's principal, the target the session; claim class RuntimeObserved. `mgt.session.login_failed` and
+# `login_throttled` stay requested until a fold bounds them (SEAM-18 §3.7).
+[[kind]]
+code           = 0x00070004
+name           = "mgt.session.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#MgtSessionCreated (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.21"
+
+[[kind]]
+code           = 0x00070005
+name           = "mgt.session.revoked"
+stream         = "node"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#MgtSessionRevoked (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.21"
