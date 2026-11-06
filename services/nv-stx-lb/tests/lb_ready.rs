@@ -39,10 +39,28 @@ mod fixtures;
 #[path = "../src/session/acceptor.rs"]
 mod acceptor;
 
+/// P5-3d-2: the storage double answering the front end's META requests (SEAM-03's own encoders), shared by path.
+#[cfg(feature = "provider-cp-021")]
+#[path = "../src/pipeline/double.rs"]
+mod double;
+
 use acceptor::{After, Fault, Report, Script, StorageId};
 
 /// The SNI name in the fixture `lb.s3` leaf's SAN (`fixtures::service_id`).
 const NAME: &str = "lb.bed.invalid";
+/// P5-3d-2: the endpoint fixture binds [`NAME`] to this tenant and namespace (the front end's bed directory, OD-MD-29).
+#[cfg(feature = "provider-cp-021")]
+const TENANT: [u8; 16] = [0x11; 16];
+#[cfg(feature = "provider-cp-021")]
+const NAMESPACE: [u8; 16] = [0x22; 16];
+#[cfg(feature = "provider-cp-021")]
+const OWNER: [u8; 16] = [0x51; 16];
+#[cfg(feature = "provider-cp-021")]
+const REGION: &str = "us-east-1";
+#[cfg(feature = "provider-cp-021")]
+const OWNER_KEY: &str = "AKIDBEDOWNER0000001";
+#[cfg(feature = "provider-cp-021")]
+const SECRET: &str = "bed-owner-secret-key-0001";
 /// The lb's start budget (P5-3c-2 `START_BUDGET`, a constant) plus a margin.
 const START_WAIT: Duration = Duration::from_secs(30);
 
@@ -70,6 +88,9 @@ enum Storage {
     Acceptor(Fault, After),
     /// A bare listener that never accepts: whether anything connected is read after the run.
     Watch,
+    /// (P5-3d-2) The in-process acceptor answering META from the storage double.
+    #[cfg(feature = "provider-cp-021")]
+    Meta(Arc<double::Double>),
 }
 
 /// One bed: its files, config, notification socket and storage side.
@@ -98,7 +119,29 @@ fn now_ms() -> u64 {
     .expect("ms")
 }
 
+/// A bed for `tag`. In a CP-021 build it carries the front end's endpoint fixture, binding [`NAME`] (P5-3d-2).
 fn case(tag: &str, storage: Storage, port: u16) -> Case {
+    case_with(tag, storage, port, cfg!(feature = "provider-cp-021"))
+}
+
+/// The front end's bed endpoint directory (`nv-stx.lb-endpoints.v1`, `src/pipeline/endpoint.rs`): [`NAME`] bound to
+/// [`NAMESPACE`] of [`TENANT`].
+#[cfg(feature = "provider-cp-021")]
+fn endpoint_file() -> String {
+    use nv_stx_types::id::{EndpointId, NamespaceId, NamespaceProfileId, TenantId};
+    format!(
+        "schema = \"nv-stx.lb-endpoints.v1\"\n\n[[endpoint]]\nalias = \"{NAME}\"\nendpoint = \"{}\"\ngeneration = 1\n\
+         tenant = \"{}\"\nnamespace = \"{}\"\nsigning_region = \"{REGION}\"\nstate = \"active\"\nprofile_id = \"{}\"\n\
+         profile_version = 1\npolicy_generation = 4\nnamespace_epoch = 2\nstorage_format_version = 1\n",
+        EndpointId::from_bytes([0x31; 16]).expect("id"),
+        TenantId::from_bytes(TENANT).expect("id"),
+        NamespaceId::from_bytes(NAMESPACE).expect("id"),
+        NamespaceProfileId::from_bytes([0x33; 16]).expect("id"),
+    )
+}
+
+/// [`case`], with or without the endpoint fixture.
+fn case_with(tag: &str, storage: Storage, port: u16, endpoints: bool) -> Case {
     let dir = std::env::temp_dir().join(format!("nvlb-ready-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("harness: scratch");
@@ -124,6 +167,19 @@ fn case(tag: &str, storage: Storage, port: u16) -> Case {
         "topology": { "site": "bed", "rack": "bed", "server": tag }
     });
     values["identity"] = bed.identity_json();
+    // a zero-plugin build has no S3 front end, and its config takes no endpoints key
+    #[cfg(feature = "provider-cp-021")]
+    if endpoints {
+        let p = fixtures::write(
+            &bed.dir,
+            "endpoints.toml",
+            endpoint_file().as_bytes(),
+            0o644,
+        );
+        values["identity"]["files"]["endpoints"] = json!(p.to_str().expect("utf-8"));
+    }
+    #[cfg(not(feature = "provider-cp-021"))]
+    let _ = endpoints;
     let sock = dir.join("run/storage/rpc.sock");
     let (storage, watch) = match storage {
         Storage::None => (None, None),
@@ -131,6 +187,15 @@ fn case(tag: &str, storage: Storage, port: u16) -> Case {
             let mut s = Script::conformant(&st);
             s.fault = fault;
             s.after = after;
+            (Some(acceptor::spawn(&sock, st, s)), None)
+        }
+        #[cfg(feature = "provider-cp-021")]
+        Storage::Meta(d) => {
+            let mut s = Script::meta(&st, Vec::new());
+            s.policy_state = true;
+            s.responder = Some(Arc::new(move |seen: &acceptor::MetaSeen, _| {
+                d.respond(seen.method, &seen.namespace, &seen.body)
+            }));
             (Some(acceptor::spawn(&sock, st, s)), None)
         }
         Storage::Watch => {
@@ -361,6 +426,30 @@ fn expected_503(head: bool, id: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The answer to an unsigned request on `lb.s3`, by build: the zero-plugin build's not-ready 503, exactly; with CP-021
+/// (P5-3d-2), the S3 front end's refusal of a request with no `Authorization` (SEAM-07 §3.23, OD-S3-07): 403
+/// `AccessDenied`, the same id in the header and `<RequestId>`, then a close (a head that failed `parse_head` never keeps
+/// the connection), and no body for HEAD.
+fn assert_unsigned_answer(response: &[u8], head: bool, id: &str) {
+    if !cfg!(feature = "provider-cp-021") {
+        assert_eq!(response, expected_503(head, id));
+        return;
+    }
+    let text = String::from_utf8(response.to_vec()).expect("ascii");
+    let (h, body) = text.split_once("\r\n\r\n").expect("a head");
+    assert!(h.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{h}");
+    assert!(h.contains("\r\nConnection: close"), "{h}");
+    if head {
+        assert!(body.is_empty(), "HEAD: no body: {text}");
+        return;
+    }
+    assert!(body.contains("<Code>AccessDenied</Code>"), "{body}");
+    assert!(
+        body.contains(&format!("<RequestId>{id}</RequestId>")),
+        "{body}"
+    );
+}
+
 /// Which branch case `case` takes, printed for the run log (run with `--nocapture`: libtest hides a passing test's
 /// stderr): `true` for an unmapped user namespace (the fail-closed branch), `false` for the READY branch. A run whose
 /// lines are all "unmapped" is NO DATA for READY.
@@ -385,7 +474,8 @@ fn unmapped_branch(c: &Case, lb: &mut Lb) {
 /// L1 and L6-L7 PRESERVE/DENY: READY=1 after all three conditions; then a TLS client with the SAN name as SNI gets the
 /// not-ready 503 (TLS 1.3, ALPN http/1.1, the exact document, a clean close_notify), each with its own minted
 /// `x-amz-request-id`, equal to its `<RequestId>`, and no `x-amz-id-2`; HEAD gets no body; an unread body still gets
-/// the whole 503; no SNI and an unknown SNI get access_denied; SIGTERM: STOPPING=1, GOAWAY, exit 0.
+/// the whole 503; no SNI and an unknown SNI get access_denied; SIGTERM: STOPPING=1, GOAWAY, exit 0. With CP-021 (P5-3d-2)
+/// the same unsigned requests reach the S3 front end and get its 403 `AccessDenied` instead ([`assert_unsigned_answer`]).
 #[test]
 fn ready_then_the_503_then_sigterm_stops_cleanly() {
     let mut c = case(
@@ -416,7 +506,7 @@ fn ready_then_the_503_then_sigterm_stops_cleanly() {
     // the binary's own 503 against INV-S3-40 (SEAM-07): a minted id in the header and the same text in <RequestId>;
     // and §3.22 (0.4): no x-amz-id-2, an empty <HostId/>
     let get_id = request_id(&get);
-    assert_eq!(get, expected_503(false, &get_id));
+    assert_unsigned_answer(&get, false, &get_id);
     let head = exchange(
         &c,
         ServerName::try_from(NAME).expect("name"),
@@ -424,7 +514,7 @@ fn ready_then_the_503_then_sigterm_stops_cleanly() {
     );
     let head = head.response.expect("503 then close_notify");
     let head_id = request_id(&head);
-    assert_eq!(head, expected_503(true, &head_id));
+    assert_unsigned_answer(&head, true, &head_id);
     let mut put =
         b"PUT /bucket/key HTTP/1.1\r\nHost: lb.bed.invalid\r\nContent-Length: 1048576\r\n\r\n"
             .to_vec();
@@ -434,7 +524,7 @@ fn ready_then_the_503_then_sigterm_stops_cleanly() {
         .response
         .expect("an unread body: the whole 503, then close_notify");
     let put_id = request_id(&put);
-    assert_eq!(put, expected_503(false, &put_id));
+    assert_unsigned_answer(&put, false, &put_id);
     // one id per response
     assert!(
         get_id != head_id && head_id != put_id && get_id != put_id,
@@ -616,4 +706,193 @@ fn sigterm_before_the_session_forms_is_stopping_then_0() {
         c.storage_report().accepted,
         "harness: the lb reached storage's socket"
     );
+}
+
+/// `x-amz-date` of the host clock now (the bed clock reads the same clock, SEAM-06 OD-LK-25).
+#[cfg(feature = "provider-cp-021")]
+fn amz_date() -> String {
+    let s = i64::try_from(now_ms() / 1000).expect("s");
+    // days since the epoch to (year, month, day) (H. Hinnant's civil_from_days)
+    let z = s.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let t = s.rem_euclid(86_400);
+    format!(
+        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
+        t / 3600,
+        t / 60 % 60,
+        t % 60
+    )
+}
+
+/// `GET /own/k` with `Connection: close`, signed for [`OWNER_KEY`] with `secret` by the independent client signer
+/// (`nv_stx_scenarios::sigv4`), never by CP-021.
+#[cfg(feature = "provider-cp-021")]
+fn signed_get(secret: &str) -> Vec<u8> {
+    use nv_stx_scenarios::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
+    let headers: Vec<(String, String)> = vec![
+        ("host".into(), NAME.into()),
+        ("connection".into(), "close".into()),
+    ];
+    let date = amz_date();
+    let s = sign(
+        &Request {
+            method: "GET",
+            path: "/own/k",
+            query: "",
+            headers: &headers,
+            payload: Payload::Unsigned,
+        },
+        &SigningParams {
+            region: REGION,
+            service: "s3",
+            amz_date: &date,
+            uri_mode: UriMode::S3,
+            content_sha256_header: true,
+            omit_session_token: false,
+        },
+        &Credentials::new(OWNER_KEY, secret),
+    )
+    .expect("signed");
+    let mut b = b"GET /own/k HTTP/1.1\r\n".to_vec();
+    for (n, v) in headers.iter().chain(s.added_headers.iter()) {
+        b.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
+    }
+    b.extend_from_slice(format!("Authorization: {}\r\n\r\n", s.authorization_header).as_bytes());
+    b
+}
+
+/// A response's head and body as text.
+#[cfg(feature = "provider-cp-021")]
+fn split(response: &[u8]) -> (String, String) {
+    let text = String::from_utf8(response.to_vec()).expect("ascii");
+    let (h, b) = text.split_once("\r\n\r\n").expect("a head");
+    (h.to_owned(), b.to_owned())
+}
+
+/// P5-3d-2 (CT-S3-50, real binary; XO condition 3 PRESERVE): the dev bed starts with the bed clock
+/// (`clock="system-bed"`, SEAM-06 OD-LK-25) and serves `lb.s3` through the S3 front end. On one bed and one double:
+/// - DENY: the request signed with the wrong secret is 403 `SignatureDoesNotMatch`, and it never reaches
+///   `ReadPolicyState`;
+/// - PRESERVE: the bucket owner's signed request is authenticated (one `LookupCredential`) and authorized (one
+///   `ReadPolicyState`), and gets the authorized stage's 503: `ServiceUnavailable` with SEAM-20's registered
+///   `DEP_NOT_READY` message, the same id in the header and `<RequestId>`.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn cp021_a_signed_request_is_authorized_by_the_real_binary() {
+    use double::{Cred, CredState, Double, LOOKUP_CREDENTIAL, READ_POLICY_STATE};
+    let d = Arc::new(Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![(NAMESPACE, b"own".to_vec(), OWNER)],
+    ));
+    let c = case("l10", Storage::Meta(Arc::clone(&d)), free_port());
+    let mut lb = c.spawn();
+    if unmapped_in("l10") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    // DENY
+    let bad = exchange(
+        &c,
+        ServerName::try_from(NAME).expect("name"),
+        &signed_get("not-the-secret"),
+    );
+    let (h, b) = split(&bad.response.expect("a response then close_notify"));
+    assert!(h.starts_with("HTTP/1.1 403 Forbidden\r\n"), "DENY: {h}");
+    assert!(
+        b.contains("<Code>SignatureDoesNotMatch</Code>"),
+        "DENY: {b}"
+    );
+    assert_eq!(
+        d.calls(READ_POLICY_STATE),
+        0,
+        "DENY: a bad signature never reaches authorization"
+    );
+    // PRESERVE
+    let lookups = d.calls(LOOKUP_CREDENTIAL);
+    let good = exchange(
+        &c,
+        ServerName::try_from(NAME).expect("name"),
+        &signed_get(SECRET),
+    );
+    let good = good.response.expect("a response then close_notify");
+    let id = request_id(&good);
+    let (h, b) = split(&good);
+    assert!(
+        h.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "PRESERVE: {h}"
+    );
+    let message = nv_stx_errors::registry::lookup(nv_stx_errors::dep::DEP_NOT_READY)
+        .expect("registered")
+        .message();
+    assert!(
+        b.contains("<Code>ServiceUnavailable</Code>")
+            && b.contains(&format!("<Message>{message}</Message>"))
+            && b.contains(&format!("<RequestId>{id}</RequestId>")),
+        "PRESERVE: the authorized stage's 503: {b}"
+    );
+    assert!(
+        d.calls(LOOKUP_CREDENTIAL) <= lookups + 1,
+        "at most one lookup (the grant may be cached from the DENY)"
+    );
+    // P5-3d-3a: one authorized request is exactly two policy reads (bucket-ID discovery, then the decision's keys)
+    assert_eq!(
+        d.calls(READ_POLICY_STATE),
+        2,
+        "PRESERVE: authorized once, over its two reads"
+    );
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+}
+
+/// P5-3d-2 (SEAM-07 0.7 §3.2 interim, SEAM-03 OD-MD-29): with no endpoint fixture the front end's directory is empty,
+/// so an SNI the leaf covers is a post-handshake 421, never a default namespace (DENY); the same bed with the fixture
+/// reaches the front end (PRESERVE: `ready_then_the_503_then_sigterm_stops_cleanly`'s 403).
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn cp021_without_the_endpoint_fixture_every_request_is_421() {
+    let c = case_with(
+        "l11",
+        Storage::Acceptor(Fault::None, After::HoldUntilEof),
+        free_port(),
+        false,
+    );
+    let mut lb = c.spawn();
+    if unmapped_in("l11") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    let r = exchange(
+        &c,
+        ServerName::try_from(NAME).expect("name"),
+        &signed_get(SECRET),
+    );
+    let r = r.response.expect("a response then close_notify");
+    let id = request_id(&r);
+    let (h, b) = split(&r);
+    assert!(h.starts_with("HTTP/1.1 421 "), "DENY: {h}");
+    assert!(h.contains("\r\nConnection: close"), "{h}");
+    assert!(b.contains(&format!("<RequestId>{id}</RequestId>")), "{b}");
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
 }

@@ -323,6 +323,11 @@ impl PolicyStateStore for MemPolicyStore {
 }
 
 impl SecretOpener for &LbAdapterFixture {
+    fn holds_ring(&self, scope: NamespaceScope) -> bool {
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) forwarded to the fixture's own ring, never a default
+        self.opener.holds_ring(scope)
+    }
+
     fn open(
         &self,
         scope: NamespaceScope,
@@ -365,6 +370,14 @@ impl GuardStandIns for &LbAdapterFixture {
             .iter()
             .find(|(s, _)| s == scope)
             .map(|(_, v)| v.clone())
+    }
+    fn endpoints_of(&self, scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        // SEAM-03 INV-MD-02: only the asked scope's rows
+        self.endpoints
+            .iter()
+            .filter(|(_, _, s)| s == scope)
+            .map(|(e, g, _)| (*e, *g))
+            .collect()
     }
 }
 

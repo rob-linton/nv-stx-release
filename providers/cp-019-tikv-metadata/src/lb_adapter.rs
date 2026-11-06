@@ -22,6 +22,9 @@
 
 use core::future::Future;
 use core::num::{NonZeroU16, NonZeroU64};
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::token_seal::{RingKey, TokenRootRing, TokenSealer};
 use nv_stx_auth::AuthError;
@@ -66,6 +69,12 @@ use nv_stx_types::{
 #[path = "lb_adapter_resolve.rs"]
 mod resolve;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
+
+/// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a bed-only read beside the adapter, sharing its value
+/// path; not an adapter operation.
+#[cfg(feature = "bed-config-source")]
+#[path = "exec_reads.rs"]
+pub mod exec_reads;
 use zeroize::Zeroizing;
 
 /// An endpoint's namespace at its current generation (SEAM-12 §3.8 EndpointRecord; SEAM-03 §3.16 acceptance rule).
@@ -187,6 +196,11 @@ pub trait GuardStandIns: seal::Sealed + Send + Sync {
     /// The eight namespace-authority facts with no record body yet (SEAM-03 0.25 §3.16, OD-MD-36), looked up by the
     /// endpoint's own `scope`; `None` when no value is held, which `ReadPolicyState` refuses (never a default).
     fn namespace_authority(&self, scope: &NamespaceScope) -> Option<NamespaceAuthorityStandIn>;
+    /// The endpoints of `scope`'s namespace at their current generation (SEAM-03 0.30 §3.16 item (g), OD-MD-29 item
+    /// (1)), for storage's exec reads. None by default: a source that holds no endpoint rows answers no endpoint.
+    fn endpoints_of(&self, _scope: &NamespaceScope) -> Vec<(EndpointId, EndpointGeneration)> {
+        Vec::new()
+    }
 }
 
 /// The stand-in part of a [`NamespaceAuthorityView`] (SEAM-03 0.25, OD-MD-36): every field but `policy_generation`,
@@ -273,10 +287,204 @@ pub struct AdapterPorts<E, S, P, G, O, K, R, H> {
 }
 
 /// The adapter server over its ports. It holds one long-lived [`TokenSealer`], so the per-key seal counters
-/// (SEAM-03 §3.10) count every token this server seals.
+/// (SEAM-03 §3.10) count every token this server seals, and (SEAM-14 0.28) one [`IntegrityAlarm`] and the ring-outage
+/// transition flag.
 pub struct LbAdapter<E, S, P, G, O, K, R, H> {
     ports: AdapterPorts<E, S, P, G, O, K, R, H>,
     sealer: TokenSealer,
+    alarm: IntegrityAlarm,
+    /// True while the last `LookupCredential` found no `s3-credential-seal` ring held: the outage warning is written
+    /// once per transition into that state, never once per request.
+    ring_missing: AtomicBool,
+}
+
+/// Most credential records the integrity alarm remembers (nv-stx3's interim ruling as SEAM-18 owner, 5 November 2026).
+pub const INTEGRITY_ALARM_KEYS: usize = 1_024;
+
+/// Why one credential record was refused as an integrity fault (SEAM-14 0.28 §3.8, the placement rule's second class).
+/// A typed internal reason: it reaches the log only, and every caller sees the unknown-key answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegrityReason {
+    /// `derive` step 7: the held ring's member did not open the sealed secret (`AuthError::SealIntegrity`).
+    Aead,
+    /// The stored `0x08` value does not decode (`MD_VALUE_MALFORMED`).
+    Malformed,
+    /// The stored `0x08` value's owner stamp is another namespace's (`MD_OWNERSHIP_MISMATCH`, INV-MD-05).
+    ForeignOwner,
+}
+
+impl IntegrityReason {
+    /// How many reasons there are: the length of the per-reason counter array (SEAM-14 0.29). The reason set is open
+    /// (nv-stx3's ruling as SEAM-18 owner for 0.16, pending: registered in the row, append-only), so
+    /// [`IntegrityAlarm`]'s exhaustive counter match makes a new reason fail to compile until this grows.
+    pub const COUNT: usize = 3;
+
+    /// The `reason` field value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aead => "aead",
+            Self::Malformed => "malformed",
+            Self::ForeignOwner => "foreign_owner",
+        }
+    }
+}
+
+/// What one alarm is deduplicated by (SEAM-14 0.29: the record and the reason). A record that decoded names its
+/// credential and generation; one that did not decode has neither, so it is deduplicated by the read scope and the
+/// access key ID it was read under (kept in memory, never written to the event). A record faulting for a second reason
+/// is a second key, so its event is never suppressed by the first.
+#[derive(Clone, PartialEq, Eq)]
+enum AlarmKey {
+    Credential(CredentialId, CredentialGeneration, IntegrityReason),
+    StoredKey(NamespaceScope, Vec<u8>, IntegrityReason),
+}
+
+impl AlarmKey {
+    /// The reason, read from the key so the event's reason and the deduplication key can never disagree.
+    fn reason(&self) -> IntegrityReason {
+        match self {
+            Self::Credential(_, _, r) | Self::StoredKey(_, _, r) => *r,
+        }
+    }
+}
+
+/// SEAM-18 0.16's `record_fingerprint` (pending, nv-stx3): the first 8 bytes of SHA-256 over the stored `0x08` record's
+/// metadata key bytes, as 16 lowercase hex characters. An operator-only locator: it names one stored key without the
+/// access key ID. CPU-only (one SHA-256 over a key of about 60 bytes; no I/O, no wait).
+fn record_fingerprint(stored_key: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, stored_key);
+    digest
+        .as_ref()
+        .iter()
+        .take(8)
+        .fold(String::with_capacity(16), |mut s, b| {
+            // writing to a String cannot fail
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// The per-record integrity alarm (SEAM-14 0.28, 0.29; nv-stx3's interim ruling as SEAM-18 owner, 5 November 2026): one
+/// `tracing::error!` per record and reason per process, plus an occurrence count of every fault per reason. It never
+/// changes an answer.
+pub struct IntegrityAlarm {
+    /// The keys already alarmed, least recently seen first, at most [`INTEGRITY_ALARM_KEYS`].
+    seen: Mutex<VecDeque<AlarmKey>>,
+    /// Every fault, deduplicated or not, one counter per [`IntegrityReason`] (the SEAM-18 counter's `reason` label);
+    /// the SEAM-18 counter is wired to them once its row exists.
+    faults: [AtomicU64; IntegrityReason::COUNT],
+}
+
+impl Default for IntegrityAlarm {
+    fn default() -> Self {
+        Self {
+            seen: Mutex::new(VecDeque::with_capacity(INTEGRITY_ALARM_KEYS)),
+            faults: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl IntegrityAlarm {
+    /// Every fault counted so far, all reasons together (the in-process occurrence counters; read by tests until
+    /// SEAM-18's row exists).
+    pub fn faults(&self) -> u64 {
+        self.faults
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    }
+
+    /// The faults counted so far for one `reason` (SEAM-14 0.29).
+    pub fn faults_for(&self, reason: IntegrityReason) -> u64 {
+        self.counter(reason).load(Ordering::Relaxed)
+    }
+
+    /// The counter of `reason`. Exhaustive with literal indices: a new reason fails to compile until it has an arm, and
+    /// an arm past [`IntegrityReason::COUNT`] is a constant out-of-bounds index, which rustc refuses.
+    fn counter(&self, reason: IntegrityReason) -> &AtomicU64 {
+        match reason {
+            IntegrityReason::Aead => &self.faults[0],
+            IntegrityReason::Malformed => &self.faults[1],
+            IntegrityReason::ForeignOwner => &self.faults[2],
+        }
+    }
+
+    /// True when `key` has not been alarmed (or was evicted): it is remembered as the most recent. A key already held
+    /// moves to the most recent place and is suppressed. A new key is never suppressed, so a full set evicts the least
+    /// recently seen key rather than silence the alarm.
+    ///
+    /// Never waits (SEAM-18 0.16 plan check: the answer must not wait on anything the unknown-key path does not also
+    /// do): when another fault holds the set, this answers true without remembering the key, so the event may repeat
+    /// but is never lost and the caller never blocks.
+    fn first_sight(&self, key: &AlarmKey) -> bool {
+        let mut seen = match self.seen.try_lock() {
+            Ok(seen) => seen,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+        };
+        if let Some(at) = seen.iter().position(|k| k == key) {
+            if let Some(k) = seen.remove(at) {
+                seen.push_back(k);
+            }
+            return false;
+        }
+        if seen.len() >= INTEGRITY_ALARM_KEYS {
+            seen.pop_front();
+        }
+        seen.push_back(key.clone());
+        true
+    }
+
+    /// Counts one fault under `key`'s reason and, on the key's first sight, writes the event. `scope` is the read
+    /// scope; the credential IDs and the reason come from `key` alone.
+    fn raise(&self, key: AlarmKey, scope: &NamespaceScope) {
+        let reason = key.reason();
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.29) one counter per reason; the event logs its own reason's count
+        let faults = self
+            .counter(reason)
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if !self.first_sight(&key) {
+            return;
+        }
+        // SEAM-14 OD-AUZ-29: interim for SEAM-18 kind auz.credential.seal_integrity_failed (owed, nv-stx3 ruling 5 Nov 2026)
+        // SEAM-14 INV-AUZ-41: IDs only, never the access key ID, the secret, the sealed bytes or the ring version. No
+        // fsync, no I/O of its own and no wait before the answer: the event goes to the installed subscriber (none in
+        // nv-stx-storage today; SEAM-18's must not block on this callsite), the counter is one atomic add
+        match &key {
+            AlarmKey::Credential(credential_id, credential_generation, _) => tracing::error!(
+                ?credential_id,
+                ?credential_generation,
+                tenant_id = ?scope.tenant,
+                namespace_id = ?scope.namespace,
+                reason = reason.as_str(),
+                faults,
+                "auz.credential: integrity fault on one credential record; answered as an unknown key"
+            ),
+            // a record that did not decode has no credential ID or generation: both fields are absent
+            AlarmKey::StoredKey(read_scope, akid, _) => {
+                // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.29) SEAM-18 0.16's operator-only locator, computed only on first
+                // sight (a repeat costs nothing) from the key this alarm deduplicates on, so the two cannot disagree.
+                // It is the stored key's hash prefix, never the access key ID. The key re-encodes exactly as
+                // read_credential encoded it; if it ever did not, the field is absent and the answer is unchanged
+                let fingerprint = S3CredentialKey {
+                    access_key_id: akid.clone(),
+                }
+                .encode_in(read_scope)
+                .ok()
+                .map(|k| record_fingerprint(&k));
+                tracing::error!(
+                    tenant_id = ?scope.tenant,
+                    namespace_id = ?scope.namespace,
+                    reason = reason.as_str(),
+                    record_fingerprint = fingerprint.as_deref(),
+                    faults,
+                    "auz.credential: integrity fault on one credential record; answered as an unknown key"
+                )
+            }
+        }
+    }
 }
 
 /// The storage instance a node's records are served by (SEAM-11 ServiceAssignment / instance records; SEAM-03 0.22
@@ -347,6 +555,9 @@ fn auth_error(e: AuthError) -> NvStxError {
         AuthError::ServiceNotAssigned => auz::AUZ_SERVICE_NOT_ASSIGNED,
         AuthError::TimeUntrusted => auz::AUZ_TIME_UNTRUSTED,
         AuthError::DependencyUnavailable => auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) a held ring that does not open one record answers exactly like an
+        // unknown key; without this arm it would be a third, key-dependent answer (ERR_INTERNAL)
+        AuthError::SealIntegrity => auz::AUZ_CREDENTIAL_UNKNOWN,
         AuthError::LoginFailed => auz::AUZ_LOGIN_FAILED,
         AuthError::InvalidInput => err::ERR_MALFORMED_MESSAGE,
         // SEAM-20 INV-ERR-01: an AuthError this adapter does not know yet fails closed as an internal error, never as
@@ -361,12 +572,19 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
         Self {
             ports,
             sealer: TokenSealer::new(),
+            alarm: IntegrityAlarm::default(),
+            ring_missing: AtomicBool::new(false),
         }
     }
 
     /// The ports the adapter was built with.
     pub fn ports(&self) -> &AdapterPorts<E, S, P, G, O, K, R, H> {
         &self.ports
+    }
+
+    /// The credential integrity alarm (its occurrence counter).
+    pub fn integrity_alarm(&self) -> &IntegrityAlarm {
+        &self.alarm
     }
 
     /// The adapter's token sealer (its seal counters).
@@ -395,6 +613,11 @@ impl RecordLookup for Prefetched {
 struct ByRef<'a, T>(&'a T);
 
 impl<T: SecretOpener> SecretOpener for ByRef<'_, T> {
+    fn holds_ring(&self, scope: NamespaceScope) -> bool {
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) forwarded, never a default, so a wrapper cannot fail open
+        self.0.holds_ring(scope)
+    }
+
     fn open(
         &self,
         scope: NamespaceScope,
@@ -430,11 +653,17 @@ where
     ///   or region is outside SEAM-07's bounds.
     /// - `AUZ_SERVICE_NOT_ASSIGNED`: the peer is not nv-stx-lb, the endpoint is unknown or not at that generation, or
     ///   the peer is not assigned to the endpoint's namespace. All three give the same answer, before any read.
+    /// - `AUZ_DEPENDENCY_UNAVAILABLE` (SEAM-14 0.28): no `s3-credential-seal` ring is held for the endpoint's scope.
+    ///   One answer for every key, after the role, endpoint and assignment checks and before any read.
     /// - `AUZ_CREDENTIAL_UNKNOWN`: the access key is unknown in that namespace, whether it exists elsewhere or nowhere.
+    ///   (0.28) Also, with the same bytes, a fault confined to one record: a stored `0x08` value that is malformed or
+    ///   foreign-owned, or a sealed secret the held ring does not open. Those raise the integrity alarm (one
+    ///   `tracing::error!` per record and reason per process, [`IntegrityAlarm`]), never cache anything, and never
+    ///   answer 503.
     /// - `AUZ_CREDENTIAL_REVOKED`, `AUZ_TIME_UNTRUSTED`: from the credential authority.
     /// - the store's failure class (`MD_QUORUM_UNAVAILABLE`, …), never an answer and never "unknown".
-    /// - `AUZ_DEPENDENCY_UNAVAILABLE`: a stored `0x08` value that is malformed or foreign-owned (fail closed, logged
-    ///   with the endpoint and the code only), or a secret that does not open.
+    /// - `AUZ_DEPENDENCY_UNAVAILABLE`: a held ring that lacks the member the record's `key_id` names (the
+    ///   generation-skew residual, SEAM-14 §3.8).
     pub async fn lookup_credential(
         &self,
         peer: &ServiceInstanceRef,
@@ -459,14 +688,38 @@ where
         if !self.ports.assignments.is_assigned(peer, &scope) {
             return Err(not_assigned());
         }
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28, the host gate of derive's step 3a, option (r2)) no s3-credential-seal ring
+        // held for the endpoint's scope answers every key 503 alike, before any read: no per-key TiKV read, decode or
+        // timing difference, and no read load from a probe storm during an outage. derive's own step 3a stays as
+        // defence in depth. Both this answer and derive's trusted-time check are key-independent
+        if !self.ports.opener.holds_ring(scope) {
+            if !self.ring_missing.swap(true, Ordering::Relaxed) {
+                // once per transition into the no-ring state, never once per request
+                tracing::warn!(
+                    endpoint = ?req.endpoint,
+                    reason = "ring_not_held",
+                    "auz.credential: no s3-credential-seal ring held; every key answers 503 until re-delivery"
+                );
+            }
+            return Err(error(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+        }
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.29) the healthy path only reads the flag and writes it on the transition out
+        // of the no-ring state, so a held ring costs no shared write per request. The flag is adapter-wide: once
+        // namespace rings exist, the transition must be keyed by scope (owed with them, §3.8 host gate)
+        if self.ring_missing.load(Ordering::Relaxed) {
+            self.ring_missing.store(false, Ordering::Relaxed);
+        }
         // a key ID outside the record form names no record: no read, and the authority answers it as unknown
         let akid = core::str::from_utf8(&req.access_key_id)
             .ok()
             .filter(|a| is_record_access_key_id(a));
         let record = match akid {
-            Some(a) => self.read_credential(&scope, a, &req.endpoint).await?,
+            Some(a) => self.read_credential(&scope, a).await?,
             None => None,
         };
+        let held = record
+            .as_ref()
+            .map(|r| (r.credential_id, r.credential_generation));
         let authority = RecordCredentialAuthority::new(
             Prefetched { scope, record },
             ByRef(&self.ports.opener),
@@ -474,7 +727,21 @@ where
         );
         let derived = authority
             .derive(scope, &req.access_key_id, req.date, &req.region, peer)
-            .map_err(auth_error)?;
+            .map_err(|e| {
+                if e == AuthError::SealIntegrity {
+                    // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28, nv-stx's option (i)) the operator's alarm; the caller still
+                    // gets exactly the unknown-key answer, and nothing is cached, so a repaired record works next time
+                    // (0.29) the key is (record, reason); derive returns SealIntegrity only for a record it read, so
+                    // the StoredKey arm is defence in depth
+                    let reason = IntegrityReason::Aead;
+                    let key = match held {
+                        Some((id, generation)) => AlarmKey::Credential(id, generation, reason),
+                        None => AlarmKey::StoredKey(scope, req.access_key_id.clone(), reason),
+                    };
+                    self.alarm.raise(key, &scope);
+                }
+                auth_error(e)
+            })?;
         let answer = CredentialAnswer {
             // borrowed from the authority's Zeroizing key; no by-value temporary of the key (nv-stx review on #493)
             k_signing: SigningKey::from_bytes(&derived.k_signing),
@@ -504,12 +771,12 @@ where
         encode_answer(&answer)
     }
 
-    /// The `0x08` record of `akid` under `scope`, read in one snapshot, as SEAM-14's record (§3.6.11 R17).
+    /// The `0x08` record of `akid` under `scope`, read in one snapshot, as SEAM-14's record (§3.6.11 R17). A stored
+    /// value that is malformed or foreign-owned raises the integrity alarm and is answered as no record (0.28).
     async fn read_credential(
         &self,
         scope: &NamespaceScope,
         akid: &str,
-        endpoint: &EndpointId,
     ) -> Result<Option<S3CredentialRecord>, NvStxError> {
         let key = S3CredentialKey {
             access_key_id: akid.as_bytes().to_vec(),
@@ -524,14 +791,21 @@ where
             Err(e)
                 if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH =>
             {
-                // SEAM-03 INV-MD-05: malformed or foreign-owned credential state fails closed; the record names the
-                // endpoint and the code, never the key ID or any secret byte
-                tracing::error!(
-                    endpoint = ?endpoint,
-                    code = ?e.code(),
-                    "md.lb_adapter: credential record refused on malformed stored state"
+                // SEAM-03 INV-MD-05: malformed or foreign-owned credential state fails closed: never used as a record
+                let reason = if e.code() == md::MD_OWNERSHIP_MISMATCH {
+                    IntegrityReason::ForeignOwner
+                } else {
+                    IntegrityReason::Malformed
+                };
+                // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28, T8 site 2) a fault confined to one record answers exactly like
+                // an unknown key: the alarm is raised (IDs and the reason only, never the key ID or a secret byte),
+                // and the record is answered as absent, so derive gives the unknown key's answer for every input.
+                // (0.29) Deduplicated per (read scope, stored key, reason); the event carries record_fingerprint
+                self.alarm.raise(
+                    AlarmKey::StoredKey(*scope, akid.as_bytes().to_vec(), reason),
+                    scope,
                 );
-                Err(error(auz::AUZ_DEPENDENCY_UNAVAILABLE))
+                Ok(None)
             }
             // the store's failure class, never an answer and never "unknown"
             Err(e) => Err(e),

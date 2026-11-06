@@ -3173,12 +3173,12 @@ mod tests {
 
     const ASIC0: &str = "sys/class/hwmon/hwmon2/temp1_input";
 
-    /// CT-DEP-86 (SEAM-19 INV-DEP-68; operator decision, 5 November 2026 (D40), margin 2 °C, q5): the ASIC reaching
+    /// CT-DEP-88 (SEAM-19 INV-DEP-68; operator decision, 5 November 2026 (D40), margin 2 °C, q5): the ASIC reaching
     /// crit − 2 = 89 °C mid-run kills the workload's group at once (a TERM-ignoring workload with a 20 s grace dies in
     /// well under that), records the reading and leaves the re-entry marker; 88 °C (crit − 3) completes with the series
     /// and headroom recorded.
     #[test]
-    fn ct_dep_86_the_cut_terminates_at_once_and_one_degree_below_completes() {
+    fn ct_dep_88_the_cut_terminates_at_once_and_one_degree_below_completes() {
         let fx = Fx::new("d40-cut", 70_000);
         let w = heat(&fx, ASIC0, "89000", "trap '' TERM; sleep 30; sleep 30");
         let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 60);
@@ -3275,7 +3275,7 @@ mod tests {
     /// A different margin moves the cut (D40: the margin is the definition's): with 3 °C the ASIC at 87 °C runs on and
     /// 88 °C (which margin 2 lets run) terminates.
     #[test]
-    fn ct_dep_86_the_margin_moves_the_cut() {
+    fn ct_dep_88_the_margin_moves_the_cut() {
         let fx = Fx::new("d40-m3", 70_000);
         let w = heat(&fx, ASIC0, "87000", "sleep 3");
         let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 60);
@@ -3300,7 +3300,7 @@ mod tests {
     /// A crit alarm terminates in label mode too (the rule is not a throttle signal); a watched sensor that goes
     /// unread aborts as a stale source; the excluded NVMe-oF controller going unread does not.
     #[test]
-    fn ct_dep_86_crit_alarm_and_stale_sensor() {
+    fn ct_dep_88_crit_alarm_and_stale_sensor() {
         let fx = Fx::new("d40-alarm", 70_000);
         let w = heat(
             &fx,
@@ -3375,7 +3375,7 @@ mod tests {
     /// The start refusals, each paired with the healthy start: a watched sensor without its crit, no rules (the
     /// NVMe-oF controller is then watched and has none), no margin, a reading already at the cut, a pending marker.
     #[test]
-    fn ct_dep_86_refusals_at_start() {
+    fn ct_dep_88_refusals_at_start() {
         let fx = Fx::new("d40-start", 70_000);
         let ok = fx.def(&["sleep", "1"], 30);
         let r = run(&ok, &fx.env(), hb());
@@ -3464,7 +3464,7 @@ mod tests {
     /// point for `thermal_reentry_s` (2 s in the fixture); still hot, it gives up and keeps the marker; a closed stdin
     /// ends it; with no marker it has nothing to do.
     #[test]
-    fn ct_dep_86_thermal_clear_waits_out_the_reentry() {
+    fn ct_dep_88_thermal_clear_waits_out_the_reentry() {
         let fx = Fx::new("d40-clear", 70_000);
         let d = fx.def(&["sleep", "1"], 30);
         let c = thermal_clear(&d, &fx.env(), hb());
@@ -3557,11 +3557,11 @@ mod tests {
         }
     }
 
-    /// CT-DEP-86 (#703 review HIGH; XO, 5 November 2026): a watched read that never returns ends the run
+    /// CT-DEP-88 (#703 review HIGH; XO, 5 November 2026): a watched read that never returns ends the run
     /// `source-stale` (`temperatures`) within 4 s of the swap, and the workload's group is gone. The swap is 1 s after
     /// the workload starts, so `duration_s` (from the workload start) stays under 5 s.
     #[test]
-    fn ct_dep_86_a_sensor_read_that_never_returns_ends_source_stale() {
+    fn ct_dep_88_a_sensor_read_that_never_returns_ends_source_stale() {
         let fx = Fx::new("d40-fifo", 70_000);
         let w = fifo_swap(&fx, "sleep 30");
         let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 20);
@@ -3573,10 +3573,10 @@ mod tests {
         assert!(r.survivors.is_empty(), "{r:?}");
     }
 
-    /// CT-DEP-86 (#703 review HIGH, nv-stx's probe slice 1105-201131-d21d3d): a sensor fed only every 8 s (each read
+    /// CT-DEP-88 (#703 review HIGH, nv-stx's probe slice 1105-201131-d21d3d): a sensor fed only every 8 s (each read
     /// completes, late) ends `source-stale` within 4 s of the swap, never `MaxDuration` (20 s) with a reset clock.
     #[test]
-    fn ct_dep_86_an_eight_second_sensor_feed_ends_source_stale() {
+    fn ct_dep_88_an_eight_second_sensor_feed_ends_source_stale() {
         let fx = Fx::new("d40-feed", 70_000);
         let d0 = fx.dir.display();
         let w = fifo_swap(
@@ -3596,7 +3596,7 @@ mod tests {
     /// good value comes from a read that started about 3.3 s earlier, so it is stale. A clock taken at completion, or
     /// when the loop sees the value, would let it run to `MaxDuration`.
     #[test]
-    fn ct_dep_86_freshness_is_the_start_of_the_read() {
+    fn ct_dep_88_freshness_is_the_start_of_the_read() {
         let fx = Fx::new("d40-start-stamp", 70_000);
         let d0 = fx.dir.display();
         let w = fifo_swap(
@@ -3615,7 +3615,7 @@ mod tests {
     /// The sweep's stamp is the start of each read (#703; XO): an input that answers only after about 1 s still carries
     /// the instant its read began, and the value it delivered. Deterministic: one sweep, no loop timing involved.
     #[test]
-    fn ct_dep_86_a_sweep_stamps_each_reading_at_the_start_of_its_read() {
+    fn ct_dep_88_a_sweep_stamps_each_reading_at_the_start_of_its_read() {
         let fx = Fx::new("d40-sweep-stamp", 70_000);
         let fifo = fx.dir.join(ASIC0);
         fs::remove_file(&fifo).unwrap();
@@ -3658,7 +3658,7 @@ mod tests {
 
     /// #703 LOW-3: a watched reading at or below 0 m°C mid-run is unread (stale), never a fresh cool reading.
     #[test]
-    fn ct_dep_86_a_reading_at_or_below_zero_is_unread() {
+    fn ct_dep_88_a_reading_at_or_below_zero_is_unread() {
         let fx = Fx::new("d40-zero", 70_000);
         let w = heat(&fx, ASIC0, "0", "sleep 30");
         let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 12);
@@ -3671,7 +3671,7 @@ mod tests {
     /// at 79 °C, its crit dropping from 91 to 80 °C, trips at the new cut 78 °C. The existing tests are the PRESERVE
     /// half (an unchanged crit keeps the start cut).
     #[test]
-    fn ct_dep_86_a_crit_lowered_mid_run_moves_the_cut() {
+    fn ct_dep_88_a_crit_lowered_mid_run_moves_the_cut() {
         let fx = Fx::new("d40-crit-drop", 79_000);
         let w = heat(&fx, "sys/class/hwmon/hwmon2/temp1_crit", "80000", "sleep 6");
         let d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 30);
@@ -3696,10 +3696,10 @@ mod tests {
         );
     }
 
-    /// CT-DEP-86 (#703 review MED; XO, 5 November 2026): a definition whose rules leave nothing watched, or that
+    /// CT-DEP-88 (#703 review MED; XO, 5 November 2026): a definition whose rules leave nothing watched, or that
     /// covers the ASICs by the ACPI zones, refuses the start before the workload; the fsp01 rules start (PRESERVE).
     #[test]
-    fn ct_dep_86_an_empty_or_misdirected_watch_set_refuses_the_start() {
+    fn ct_dep_88_an_empty_or_misdirected_watch_set_refuses_the_start() {
         let fx = Fx::new("d40-watchset", 70_000);
         let w = fx.script("w-ran2", &format!("touch '{}/ran'", fx.dir.display()));
         let mut ok = fx.def(&["true"], 30);
@@ -3775,7 +3775,7 @@ mod tests {
     /// `result.json` and reports the end, while the loop is still wedged. A card definition without the classes D40
     /// must watch never starts (M1).
     #[test]
-    fn ct_dep_86_a_wedged_control_loop_ends_guard_stalled() {
+    fn ct_dep_88_a_wedged_control_loop_ends_guard_stalled() {
         let fx = Fx::new("d40-stall", 70_000);
         let mut env = fx.env();
         let d0 = fx.dir.display();
@@ -3883,7 +3883,7 @@ mod tests {
     /// stopping a slow unit (4 s) must not end the run before the dead man has written the re-entry hold, stopped the
     /// unit and reported: in production returning from `run_with` ends the process.
     #[test]
-    fn ct_dep_86_a_stall_that_comes_back_keeps_the_dead_mans_work() {
+    fn ct_dep_88_a_stall_that_comes_back_keeps_the_dead_mans_work() {
         let fx = Fx::new("d40-stall-back", 70_000);
         let mut env = fx.env();
         let d0 = fx.dir.display();
@@ -3994,7 +3994,7 @@ mod tests {
     /// back 4.1 s) never delays the thermal kill: the ASIC written to its cut 0.5 s in is killed within 1 s on the
     /// workload's own clock (the last `alive` stamp after `heated_at`), and the end is `thermal-abort` with its trip.
     #[test]
-    fn ct_dep_86_a_slow_capture_never_delays_the_thermal_kill() {
+    fn ct_dep_88_a_slow_capture_never_delays_the_thermal_kill() {
         let fx = Fx::new("d40-slow-cap-trip", 70_000);
         let mut env = fx.env();
         env.devlink = slow_from_second(&fx, "devlink-slow", "1.8", DEVLINK_OK);
@@ -4043,7 +4043,7 @@ mod tests {
     /// to its cut 50 ms after the first tick's sample line lands (so the next tick is about 0.95 s away) and is killed
     /// within 0.7 s on its own clock (sweep ≤ 250 ms plus one pass).
     #[test]
-    fn ct_dep_86_the_temperatures_are_judged_every_pass() {
+    fn ct_dep_88_the_temperatures_are_judged_every_pass() {
         let fx = Fx::new("d40-every-pass", 70_000);
         let d0 = fx.dir.display();
         let w = fx.script(
@@ -4086,7 +4086,7 @@ mod tests {
     /// 1.5 s `systemctl show` on `units` (one thread per kind: the slow one never ages the other); PRESERVE: 0.5 s
     /// captures complete, and the longest capture is recorded.
     #[test]
-    fn ct_dep_86_a_capture_over_its_budget_is_stale() {
+    fn ct_dep_88_a_capture_over_its_budget_is_stale() {
         let stale = |source: &str| EndReason::Aborted {
             trigger: "source-stale".into(),
             source: source.into(),
@@ -4134,7 +4134,7 @@ mod tests {
     /// confirmed stopped") and the temperatures are still judged while it stops: a unit whose stop heats the ASIC to
     /// its cut and then hangs ends the run `thermal-abort` with its trip and marker, `units_stopped` `timeout`.
     #[test]
-    fn ct_dep_86_a_unit_stop_is_bounded_and_still_watched() {
+    fn ct_dep_88_a_unit_stop_is_bounded_and_still_watched() {
         let fx = Fx::new("d40-unit-stop", 70_000);
         let mut env = fx.env();
         let d0 = fx.dir.display();
@@ -4185,7 +4185,7 @@ mod tests {
     /// replaces the ASIC input with a FIFO (the reader blocks) and takes 4 s turns a completed run into `source-stale`;
     /// PRESERVE: a cool stop of 3 s (many polls) leaves `Completed` and `stopped`.
     #[test]
-    fn ct_dep_86_a_stale_sensor_during_the_unit_stops_never_counts() {
+    fn ct_dep_88_a_stale_sensor_during_the_unit_stops_never_counts() {
         let fx = Fx::new("d40-stop-stale", 70_000);
         let mut env = fx.env();
         let d0 = fx.dir.display();
@@ -4236,7 +4236,7 @@ mod tests {
     /// maximum duration (never counted: the runner's guard probe makes it NO DATA) whose stop unit freezes the reader
     /// for 4 s keeps `MaxDuration`, its own cause, and writes no marker.
     #[test]
-    fn ct_dep_86_a_stale_sensor_after_an_end_that_never_counts_keeps_its_cause() {
+    fn ct_dep_88_a_stale_sensor_after_an_end_that_never_counts_keeps_its_cause() {
         let fx = Fx::new("d40-stop-stale-max", 70_000);
         let mut env = fx.env();
         let d0 = fx.dir.display();
@@ -4263,7 +4263,7 @@ mod tests {
     /// `Completed` end becomes `source-stale` (no stop units, so only the grace can see it), with no re-entry hold.
     /// PRESERVE: the same child exiting by itself after 2 s with the sensor fresh leaves `Completed`.
     #[test]
-    fn ct_dep_86_a_stale_sensor_during_the_grace_never_counts() {
+    fn ct_dep_88_a_stale_sensor_during_the_grace_never_counts() {
         let fx = Fx::new("d40-grace-stale", 70_000);
         let d0 = fx.dir.display();
         let w = fx.script(
@@ -4325,7 +4325,7 @@ mod tests {
     /// - PRESERVE, a 3 s IP reading with the input untouched stays `Completed` (the main thread's own pause is no
     ///   blind sensor).
     #[test]
-    fn ct_dep_86_a_blind_stretch_in_the_ip_readings_never_counts() {
+    fn ct_dep_88_a_blind_stretch_in_the_ip_readings_never_counts() {
         // `workload` runs after `ran` is touched; `first_delay` holds the reader's first sweep back.
         let case_with = |name: &str, body: &str, workload: &str, first_delay: Duration| {
             let fx = Fx::new(name, 70_000);
@@ -4437,7 +4437,7 @@ mod tests {
     /// PRESERVE (#703 plan check HIGH-1): the first smart-log document arriving 2.5 s after start (inside the 3 s
     /// baseline wait) delays the workload, and the first thermal tick must not count that wait as staleness.
     #[test]
-    fn ct_dep_86_a_slow_smart_baseline_is_no_stale_sensor() {
+    fn ct_dep_88_a_slow_smart_baseline_is_no_stale_sensor() {
         let fx = Fx::new("d40-slow-smart", 70_000);
         let mut env = fx.env();
         env.nvme_loop = fx.script(
@@ -4462,7 +4462,7 @@ mod tests {
     /// every 0.8 s) keeps every watched sensor inside the 2 s rule, the run completes, and the result records the
     /// longest sweep.
     #[test]
-    fn ct_dep_86_a_slow_but_healthy_sweep_completes() {
+    fn ct_dep_88_a_slow_but_healthy_sweep_completes() {
         let fx = Fx::new("d40-slow-sweep", 70_000);
         let d0 = fx.dir.display();
         let w = fifo_swap(
@@ -4488,10 +4488,10 @@ mod tests {
 
     /// #703 SEC LOW-2: the watch goes on through the SIGTERM grace: a TERM-ignoring workload at its maximum duration
     /// that heats the ASIC to its cut one second into an 8 s grace is killed at once, and the run ends `thermal-abort`
-    /// with its trip and marker; the cool case (`ct_dep_86_a_long_post_loop_phase_keeps_the_real_end`) still ends
+    /// with its trip and marker; the cool case (`ct_dep_88_a_long_post_loop_phase_keeps_the_real_end`) still ends
     /// `MaxDuration`.
     #[test]
-    fn ct_dep_86_a_trip_during_the_grace_kills_at_once() {
+    fn ct_dep_88_a_trip_during_the_grace_kills_at_once() {
         let fx = Fx::new("d40-grace-trip", 70_000);
         let d0 = fx.dir.display();
         let w = fx.script(
@@ -4523,7 +4523,7 @@ mod tests {
     /// #703 SEC MED-3: `thermal-clear` needs every required class watched and present: with the modules' inputs gone
     /// it refuses and keeps the marker; with them back it clears (PRESERVE: the existing clear test).
     #[test]
-    fn ct_dep_86_thermal_clear_needs_the_required_classes() {
+    fn ct_dep_88_thermal_clear_needs_the_required_classes() {
         let fx = Fx::new("d40-clear-req", 70_000);
         let d = fx.def(&["sleep", "1"], 30);
         fs::create_dir_all(marker(&fx).parent().unwrap()).unwrap();
@@ -4555,7 +4555,7 @@ mod tests {
     /// TERM-ignoring workload at its maximum duration with an 8 s grace still ends `MaxDuration`, and a thermal trip
     /// whose stop unit takes 6 s still ends `thermal-abort` with its trip.
     #[test]
-    fn ct_dep_86_a_long_post_loop_phase_keeps_the_real_end() {
+    fn ct_dep_88_a_long_post_loop_phase_keeps_the_real_end() {
         let fx = Fx::new("d40-post", 70_000);
         let w = fx.script("w-term", "trap '' TERM; sleep 30; sleep 30");
         let mut d = fx.def(&w.iter().map(String::as_str).collect::<Vec<_>>(), 3);

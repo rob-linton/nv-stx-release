@@ -43,6 +43,12 @@ pub(crate) struct Limits {
     /// receive-buffer use before the SigV4 verdict", 0.5: [`HELD_BELOW`]). Internal, not a configuration key; the
     /// wiring tests lower it.
     pub(crate) held_below: usize,
+    /// (P5-3d-2) A keep-alive connection's wait between a complete response and the next request's first byte, then
+    /// close (SEAM-07 §3.3 "Idle keep-alive between requests": 60 s).
+    pub(crate) idle: Duration,
+    /// (P5-3d-2) The requests one connection serves before it closes (SEAM-07 0.7 §3.3 "Requests per connection",
+    /// interim: 100).
+    pub(crate) requests_per_connection: usize,
 }
 
 impl Limits {
@@ -60,6 +66,8 @@ impl Limits {
             drain: Duration::from_secs(2),
             drain_bytes: 256 * 1024,
             held_below: HELD_BELOW,
+            idle: Duration::from_secs(60),
+            requests_per_connection: 100,
         }
     }
 }

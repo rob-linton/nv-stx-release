@@ -757,7 +757,7 @@ fn generic_plans_match_phase0_fit_line() {
     }
 }
 
-/// D40 (operator decision, 5 November 2026; SEAM-19 INV-DEP-68, CT-DEP-86): the generators' shared file holds the XO's
+/// D40 (operator decision, 5 November 2026; SEAM-19 INV-DEP-68, CT-DEP-88): the generators' shared file holds the XO's
 /// rulings exactly as the testkit's `default_thermal_rules` (a second source written independently), and every
 /// committed card-guard definition under `tests/benchmarks/` carries that margin and those rules, each with its
 /// reason; no host definition carries them. A card definition without them would refuse its start on fsp01.

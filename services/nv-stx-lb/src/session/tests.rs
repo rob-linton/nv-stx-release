@@ -109,6 +109,7 @@ pub(crate) fn case(tag: &str) -> (Case, StorageId) {
         s3_key: bed.s3_key.clone(),
         admission_result: bed.admission_result.clone(),
         admission_signers: bed.admission_signers.clone(),
+        endpoints: None,
     };
     let me = admission::load(&files, mapped, now_ms).expect("harness: the lb's own bed identity");
     let topology = Topology {

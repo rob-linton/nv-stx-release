@@ -8,7 +8,7 @@
 | Date | 4 November 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-network-topology/SKILL.md` |
 | nv-stx services and tools involved | **nv-stx-lb** (binds the S3 front-end, trusted PROXY and HAProxy readiness listeners; terminates client TLS; performs graceful drain; its card hosts the CP-020 publisher process `nv-stx-provider@cp-020`, which binds the rack telemetry listeners). **nv-stx-storage** (binds the remote mTLS RPC, local IPC, compatibility relay and RDMA connection endpoints; hosts TiKV/PD members and the CP-019 adapter on its card; serves cuObject client RDMA). **nv-stx-kms** (binds the PQ key-service listener and the KMS peer listener on dedicated cards, a private local socket in colocated development; dials an optional external HSM/KMS; never touches the fabric). **nv-stx-agent** with the built-in management host (binds the node and cluster management HTTPS listeners and local control sockets on the configured management interface only; dials the console channel, the verifier and the cluster management endpoint after explicit enrollment; collects device evidence, by default including BF3 SPDM evidence from the BMC Redfish service; serves the `RouteClass::LocalOnly` routes to uid 0 on its local sockets (development enable/disable only on the root-only `agent.admin.local`, the others on `agent.mgmt.local`; SEAM-17 §3.10.4); connects to each role service's supervisor socket (OD-NET-21 (1a)); is the host end of the `nvpv/1` channel to the CP-023 and authentication provider processes; relays KMS administration on KMS cards; renders and reconciles HAProxy configuration; serves node `/network-config`; owns the bind rules at activation). **nv-stx-console** (headless console and PDK console backend: serves the console API including `/v1/system/registered-devices/{device_id}/channel` that cards dial outbound; is the only component that reaches marketplace/registry sources; a client of rack telemetry endpoints; dials a card's `agent.mgmt` only when SEAM-23 `transport.direct` is explicitly enabled, E-24). **nv-stx-verifier** (serves evidence submission from nodes and KMS members on the management plane; issues challenges and returns signed scoped admission results; serves the revocation feed and trust bundle to admitted services over `nvid/1`; dials a BMC only if SEAM-13 OD-ID-05 (OD-NET-19) selects verifier-side collection; never on a data plane). **Extension host and isolated plugin workers** (workers get no listener and default-deny egress; connectors reach external services only through brokered egress grants). **`nv-stx-provider@<cp>` provider processes** (CP-020 binds the rack telemetry, node-collector, checkpoint and baseline-view listeners in its publisher, collector and baseline roles; CP-023 serves cluster-authority handlers behind the nv-stx-agent router over `nvpv/1` and dials each node's `agent.mgmt` for E-21 and E-23 with its own `svc` leaf `plugin-worker/q/cp-023` (SEAM-13 §3.13.1); each provider's `nvpv/1` socket to its host is `ext.provider.local`; a provider hosted by nv-stx-lb or nv-stx-storage that serves `nv-stx.mgmt-handler.v1` (CP-005, CP-020) also has `ext.provider.mgmt.local`, to which only nv-stx-agent connects). **nv-stxctl** (local socket and remote management client; renders network checks and firewall expectations). **nv-stx-plugin** and **pdk-mcp** (PDK tools reach the card only through the PDK console channel; pdk-mcp uses stdio or an authenticated local connection to the PDK backend). Third parties: HAProxy (the `nv-stx-frontend` unit when it runs on a qualified BlueField, SEAM-19 §3.2), TiKV/PD, standard S3 and cuObject/NIXL clients, browsers, NVIDIA platform software that owns the eSwitch/OVS/SF/VF and BMC/RShim channels, external HSM/KMS, identity providers, telemetry/backup/notification destinations, operator DNS/PKI/firewall/VIP infrastructure |
-| Owning crates | `crates/nv-stx-net/` (sole owner: network plane model, interface binding rules, listener and egress registries, namespace endpoint registry types and validation, ingress-group network projection, HAProxy render and lint, readiness evaluation, pre-authentication connection/handshake gates, listener TLS policy table, firewall-expectation generator, development-card fixtures) |
+| Owning crates | `crates/nv-stx-net/` (sole owner: network plane model, interface binding rules, listener and egress registries, namespace endpoint registry types and validation, ingress-group network projection, HAProxy render and lint, readiness evaluation, pre-authentication connection/handshake gates, listener TLS policy table, firewall-expectation generator, development-card fixtures); `crates/nv-stx-peer-seal/` (the §3.19 sealed peer credential `PeerCred` and its seal `NetSeal` only, L0, `no_std`, no dependencies, confined to `nv-stx-net`; specified here but declared `seams-owned = []`, so it carries no `SEAM_VERSION`; 0.8) |
 | Consuming crates/services | `services/nv-stx-agent/` (activation binder, frontend reconciler driver, node `/network-config`), `services/nv-stx-lb/` (S3, PROXY, readiness and telemetry listeners; drain), `services/nv-stx-storage/` (RPC, payload and RDMA endpoints), `services/nv-stx-kms/`, `services/nv-stx-console/`, `services/nv-stx-verifier/`, `crates/nv-stx-rpc/` (ALPN `nvrpc/1`, listener IDs), `crates/nv-stx-transport/` (local socket and compat-relay binding, fabric plane facts), `crates/nv-stx-identity/` (certificate resolver keyed by endpoint and listener), `crates/nv-stx-s3/` and `providers/cp-021-s3/` (pre-auth gate primitive; CP-021 consumes SEAM-07's `EndpointAliasBinding` projection, §3.8.6), `crates/nv-stx-telemetry/` and `providers/cp-020-rack-telemetry/` (publisher endpoints), `crates/nv-stx-topology/` and `providers/cp-013-placement/` (member identity, rack keys), `crates/nv-stx-metadata/` and `providers/cp-019-tikv-metadata/` (endpoint and ingress-group record storage), `crates/nv-stx-kms-client/`, `crates/nv-stx-kms-proto/`, `crates/nv-stx-console-proto/`, `crates/nv-stx-extension/` (worker socket and egress broker), `crates/nv-stx-extension-api/` (`nvpv/1` provider channel over `ext.provider.local` and `ext.provider.mgmt.local`), `crates/nv-stx-mgmt-api/` (route schemas), `crates/nv-stx-config/` (config file loading), `crates/nv-stx-errors/`, `crates/nv-stx-testkit/`, `providers/cp-015-nvidia-transport/`, `providers/cp-023-admin/`, the CP-001 plugin (through the SDK egress broker) and the CP-005/CP-006/CP-022 provider crates (egress), `tools/nv-stxctl/`, `tools/nv-stx-plugin/`, `tools/pdk-mcp/`. `nv-stx-net` and `crates/nv-stx-admission/` do not depend on each other (SEAM-01 OD-WS-19 (a)): the service binaries map SEAM-21 `PreAuthBudgets` values into NET's gate-side limit types at configuration time (§3.7) |
 | Machine-readable schemas | `schemas/config/net-listeners.v1.toml` (listener registry, canonical), `schemas/config/net-egress.v1.toml` (egress registry), `schemas/config/net-planes.v1.schema.json` (node plane bindings and overrides), `schemas/config/net-tls-policy.v1.toml` (per-listener TLS policy, ALPN registry), `schemas/config/net-preauth.v1.schema.json` (budget classes), `schemas/config/haproxy-frontend.v1.schema.json` (render model) with golden configs in `schemas/config/fixtures/haproxy/`, `schemas/config/net-readiness.v1.schema.json` (readiness response), `schemas/config/firewall-expectations.v1.schema.json`, `schemas/records/endpoint.v1.proto` and `schemas/records/ingress-group.v1.proto` (value schemas; key bytes in SEAM-03; the latter carries only `IngressGroupNet`, stored inside SEAM-11's `schemas/records/top/ingress-desired-state.v1.schema.json` record), `schemas/errors/net.v1.toml` (registered since 0.4), `schemas/config/fixtures/devcard-fsp01.v1.toml` (the others to be created); NET contributes `nvstx_net_*` rows to SEAM-18's `schemas/telemetry/metrics.v1.yaml` and `net.*` rows to `schemas/telemetry/audit-kinds.v1.yaml` (no NET fragment file, SEAM-18 §3.6, §3.11) |
 | Architecture sources | MVP §1 (L10, L16, L34, L46, L48); §2 (L64-L68); §3 (L80-L173, L185-L204, L212-L214, L218, L223, L232-L234, L268, L278, L280); §4 (L296, L328); §6 (L397, L413, L424, L446-L450, L464); §7 (L504, L508); §9 (L611); §10 (L647, L665, L682, L714, L730); §12 (L816-L973); §15 (L1019-L1035, L1077); §16 (L1101, L1118-L1119, L1135, L1141-L1193); §17 (L1201); §18 (L1225, L1235-L1236, L1253-L1254, L1305-L1315, L1340); §19 (L1386, L1394-L1400); §20 (L1416-L1420, L1526, L1536); §21 (L1554-L1585); §22 (L1600, L1625-L1638); §23 (L1682-L1686, L1696, L1704, L1740); ADMIN §1.1 (L26, L34, L40-L46), §1.2 (L50-L54), §1.3 (L62-L74), §3 (L98), §4 (L138), §5 (L165), §5.2 (L198), §9.2 (L282, L285), §9.3 (L295-L304), §9.4 (L320-L322), §9.5 (L332-L342), §9.6 (L350), §9.7 (L366-L368); DIST L15, L53-L61, L80-L88, L113-L123, L146-L148; PDE L62, L72-L78, L117, L139-L155; PCFG L13, L56, L77, L109-L111, L197; MKT L21, L31, L84, L117, L174, L184-L186, L220, L355, L388, L432, L464, L469, L545-L547, L616-L618, L673-L675, L756-L771; CPD L19, L27, L39, L45, L55, L59-L61, L97, L121, L127, L160-L161, L173, L183, L242, L261, L287; COV L36, L51, L56, L63, L69, L81, L85, L121, L141-L144, L157, L222; CONF L19, L50, L56, L69, L152, L177-L183, L233-L237, L266, L301, L353, L497, L615; NVI L29, L49, L61, L85, L101, L119, L130, L142-L154; FPC L15, L48; CHECK L29, L64-L66, L86, L99, L222-L224, L251; FUTURE-AI-DATA-CENTER-PLAN §3 L50 |
@@ -255,7 +255,7 @@ facts in each row are [ARCH] where the notes and §3.6 cite the architecture, ot
 | 0x0003 | `agent.recovery.local` | nv-stx-agent | Local | `AF_UNIX` stream | `agent/recovery.sock` (SEAM-19 §3.9 layout; OD-NET-21 (2)) | Independently provisioned recovery identity (ADMIN §9.4 L320) | Host enabled | `local` | M1 (DEV-0 skeleton) |
 | 0x0004 | `cp020.telemetry.checkpoint` (named `agent.telemetry.checkpoint` before 31 Oct 2026; ID unchanged) | `nv-stx-provider@cp-020` in its baseline role on nodes assigned that role; never nv-stx-agent (OD-NET-08) | Control | TCP, TLS 1.3 mTLS, `nvtel-ckpt/1` | 7448 | Producer service identities | CP-020 installed and node assigned SEAM-11 `DeploymentRole::TelemetryBaseline` (SEAM-11 §3.8) | `service-mtls` | DEV-3 |
 | 0x0005 | `svc.supervisor` | Each role service (nv-stx-lb, nv-stx-storage, nv-stx-kms) binds; nv-stx-agent connects (OD-NET-21 (1a)) | Local | `AF_UNIX` seqpacket | `supervisor/<role>/supervisor.sock` (SEAM-19 §3.7 layout) | `SO_PEERCRED` uid check both ways plus the per-launch instance token (SEAM-17 §3.21.1, SEAM-19 §3.7) | A role service is installed on the node | `local` | DEV-0 |
-| 0x0006 | `agent.admin.local` | nv-stx-agent | Local | `AF_UNIX` stream | `agent/admin.sock`, mode 0600 (SEAM-19 OD-DEP-13) | `SO_PEERCRED` uid 0 only; carries only `POST /local/v1/development/enable` and `POST /local/v1/development/disable` (SEAM-17 §3.1, §3.10.4; SEAM-19 OD-DEP-13), which no remote API, console channel, `/dev/v1` or MCP can invoke (ADMIN §9.5 L332); the other `LocalOnly` routes are on 0x0002 | Host enabled | `local` | DEV-0 |
+| 0x0006 | `agent.admin.local` | nv-stx-agent | Local | `AF_UNIX` stream | `agent/admin.sock`, mode 0600 (SEAM-19 OD-DEP-13; owner, group and mode in §3.3.1) | `SO_PEERCRED` uid 0 only; carries only `POST /local/v1/development/enable` and `POST /local/v1/development/disable` (SEAM-17 §3.1, §3.10.4; SEAM-19 OD-DEP-13), which no remote API, console channel, `/dev/v1` or MCP can invoke (ADMIN §9.5 L332); the other `LocalOnly` routes are on 0x0002 | Host enabled | `local` | DEV-0 |
 | 0x0007 | `agent.mgmt.cluster` | nv-stx-agent (router; CP-023 handlers run in `nv-stx-provider@cp-023` behind `nvpv/1`) | Management | TCP, TLS 1.3 (OD-NET-18), `h2`, `http/1.1` | 7445 | Management sessions with audience `nv-stx-mgmt:cluster:<cluster_id>` (SEAM-17 §3.1 rule 2); client `svc` leaf `agent` chained to a `svc` issuing CA of the current trust bundle, accepted only for inventory, readiness and membership reports of the caller's own `node_id` (E-20; SEAM-13 §3.13.1 rule 2; any other role or qualifier is `ID_ROLE_MISMATCH`). Server certificate per SEAM-13 OD-ID-23 (default (c)): the hosting node's `svc` leaf `agent` with SAN DNS `mgmt.{cluster_zone}` and the node's management address, or an operator-installed certificate for that name when the operator configures one; never a per-node `MK` pin (OD-NET-13) | CP-023 installed, cluster association present and node selected to host the cluster management authority per SEAM-17 OD-MGT-19 (default (a)); the SEAM-11 `DeploymentRole` that records the selection is requested (SEAM-11 `DeploymentRole::Management` is implicit on every enabled node and does not select it) | `mgmt` | DEV-0 |
 | 0x0010 | `lb.s3` | nv-stx-lb (CP-021) | Frontend | TCP, TLS (S3 policy), `http/1.1`; `h2` per OD-S3-04 | 443 | Server: endpoint certificate selected by SNI; client: SigV4 (SEAM-07) | lb role assigned, CP-021 installed, ≥1 endpoint `Active` for this member | `s3` | DEV-0 |
 | 0x0011 | `lb.s3.proxied` | nv-stx-lb (CP-021) | Frontend | TCP, PROXY protocol v2 header then TLS; same ALPN as `lb.s3` | 8443 | TCP source must be an approved frontend address; then as `lb.s3` | Ingress group `proxy_protocol = v2` | `s3` | DEV-1 |
@@ -377,6 +377,7 @@ pub struct ListenerSpec {
     pub transport: ListenerTransport,
     pub default_port: Option<u16>,
     pub default_socket: Option<&'static str>,   // relative to the DEP runtime directory
+    pub socket_mode: Option<u32>,                // §3.3.1 (0.8); None: the unix Binder refuses
     pub tls_policy: Option<TlsPolicyId>,         // §3.6
     pub preauth: PreAuthClass,                   // §3.7
     pub enabled_when: EnableCondition,
@@ -391,6 +392,22 @@ pub static LISTENERS: &[ListenerSpec] = &[ /* src/generated/registry.rs, from sc
 names a namespace endpoint, whose NET identity is `(EndpointId, EndpointGeneration)` (§3.8, SEAM-02); SEAM-24
 `DestinationProfile.endpoint` names a backup destination reached under an E-11 grant, whose NET type is
 `Destination` under an `EgressGrantId` (§3.5). Those two seams should use those types rather than `EndpointRef` (§11).
+
+#### 3.3.1 Local socket owner, group and mode (0.8)
+
+[PROPOSED] (nv-stx's ruling M5, 5 November 2026) The registry is the one source of a local socket's mode:
+`ListenerSpec::socket_mode`, read by the unix `Binder` (§3.4 u1). The values restate SEAM-19 §3.9, the owner of
+`/run/nv-stx/` paths, accounts and groups; CT-NET-49 holds this table, SEAM-19 §3.9, the agent unit's `User=` and
+`RuntimeDirectoryMode=` and the `sysusers.d` membership lines to one another. The owner is the binding service's
+account; the agent reaches each group as a supplementary member (SEAM-19 §3.3), never by `CAP_CHOWN`. A `Local` row
+not listed here has `socket_mode = None` until its binder adopts the unix `Binder`, and the `Binder` refuses it (fail
+closed). The column sits in this sub-table, not in the §3.3 table, whose ten columns other seams' tests parse.
+
+| ID | Socket (under `/run/nv-stx/`) | Owner | Group | Mode |
+|---|---|---|---|---|
+| 0x0002 | `agent/mgmt.sock` | `nvstx-agent` | `nvstx-admin` | 0660 |
+| 0x0003 | `agent/recovery.sock` | `nvstx-agent` | `nvstx-recovery` | 0660 |
+| 0x0006 | `agent/admin.sock` | `nvstx-agent` | the agent's own (no group given) | 0600 |
 
 ### 3.4 Bind procedure and listening sockets per state
 
@@ -421,11 +438,52 @@ bind(spec, node_cfg, overrides) -> Result<BoundListener, NetError>
 Unix sockets [PROPOSED]: created under the DEP runtime directory with the DEP mode/owner; a stale socket file is
 removed only if it is a socket owned by the service user and a connect attempt fails.
 
-Planned work, not yet contract (0.7; WP-D0-05 S4c-2, nv-stx ruling Q-B of 5 November 2026): S4c-2 adds the unix half
-of the `Binder` (`bind_unix(ListenerId)` at the SEAM-19 §3.9 mode and group, the stale-socket rule above) and an
-`accept` that yields the peer's `SO_PEERCRED` credentials as a sealed `PeerCred`, held in a new L0 crate
-`nv-stx-peer-seal` owned by this seam. The crate's text (this section, SEAM-01 §3.2 and its layers and confinement
-rows) lands with the crate in S4c-2; until then nothing here describes it as present.
+(0.8) The unix half of the `Binder`, `bind::bind_unix(spec, plan, runtime_dir, group)`, makes steps 7-9 exact for a
+`Unix` plan of a `UnixStream` listener [PROPOSED] (nv-stx's ruling, 5 November 2026; INV-NET-40, CT-NET-48). No peer
+can connect before the owner, group and mode are final:
+
+```text
+u1. Mode := spec.socket_mode (§3.3.1). None, a bit outside 0o777, an "other" bit, a group bit with group = None,
+    or group = Some(4294967295) (chown's "unchanged") -> NET_BIND_SOCKET_UNSAFE.
+u2. Every directory from runtime_dir down to the socket's own, by lstat: refused first under an unmapped view
+    (SEAM-13 INV-ID-58: euid == overflow owns nothing, a root-owned ancestor included); else a directory, not a
+    symlink, owned by this process's euid (SEAM-13 proc_ids::owner_rule) or, above the socket's own directory, by
+    root, and writable by
+    neither its group nor others (0o022 clear); the socket's own directory is this process's; else
+    NET_BIND_SOCKET_UNSAFE. The plan's path is relative and runtime_dir absolute, both in plain form (no `.` or `..`
+    component, no repeated or trailing `/`: a trailing `/` makes lstat follow a final symlink), and the directories
+    above runtime_dir (SEAM-19's /run, /) are trusted, not checked. Each directory's verdict, u3's verdict on an
+    existing inode and u7's verify are pure functions of the lstat answer, each with a table test (CT-NET-48).
+u3. An existing path, by lstat (connect would follow a symlink): anything but a socket inode owned by this process
+    is refused and left untouched (NET_BIND_SOCKET_UNSAFE); a socket that accepts a nonblocking probe connect, or
+    answers EAGAIN (a live listener with a full backlog), is live (NET_BIND_PORT_IN_USE, never stolen); only a probe
+    answered ECONNREFUSED makes it stale, and it is unlinked.
+u4. socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC), bind; EADDRINUSE (another binder won the race since u3) ->
+    NET_BIND_PORT_IN_USE. The kernel answers EADDRINUSE for any inode at the path, so a non-socket appearing in
+    that window reads as in use as well; nothing is unlinked, and u2 leaves only this euid or root able to write
+    there. Untested: the window cannot be hit deterministically without privilege.
+u5. With group = Some(gid): chownat(path, uid unchanged, gid, AT_SYMLINK_NOFOLLOW). The kernel is the membership
+    oracle: EPERM (this process is not in the group; there is no CAP_CHOWN) -> NET_BIND_SOCKET_UNSAFE.
+u6. chmod(path, mode).
+u7. lstat verify: a socket, owner euid, group gid (or unchanged), permission bits == mode; else
+    NET_BIND_SOCKET_UNSAFE. A failure in u5-u7 unlinks the socket u4 created.
+u8. listen. Any other OS failure in u1-u8 -> NET_BIND_SOCKET_FAILED.
+```
+
+The swap race between u4 and u5-u7 is closed by u2: u6's chmod follows a symlink, so nobody but this process or
+root may be able to replace the path or a directory above it, which needs group writes closed as well as other
+writes (a member of a 0o775 directory's group could swap the socket for a symlink and have chmod change its target).
+This is a TOCTOU rule, and it must never be relaxed to 0o002 (nv-stx's ruling, 5 November 2026); a root-owned
+ancestor passes only when it is closed to group and other writes too, with no exception for sticky directories.
+One binder per path: two binders of one listener at once can unlink each other's socket between u4 and u8, so the
+role's single instance or its lock is the caller's duty. u7 reads permission bits only; an ACL on the directory is
+its owner's (this process's or root's) to set, and none is shipped. The group comes from SEAM-19 §3.9 through `bind::read_group_gid(name)`, a pure `/etc/group` reader that
+fails closed on a missing, duplicate or malformed entry and refuses gid 0 and 4294967295 (chown's "unchanged"); there
+is no NSS lookup. The unix half is Linux only (`#[cfg(target_os = "linux")]`, SEAM-01 §3.15): `SO_PEERCRED` and the
+`socket(2)` flags are Linux interfaces. Each accepted
+connection carries the kernel's `SO_PEERCRED` answer as the sealed `nv_stx_peer_seal::PeerCred` (§3.19,
+INV-NET-39), which SEAM-14 §3.19 S4-1 consumes. Seqpacket rows (0x0005, 0x0021) keep their binders until they adopt
+this one.
 
 Listening sockets per deployment state (the conformance inventory, CT-NET-32):
 
@@ -852,6 +910,23 @@ is the only producer of that projection; CP-021 and nv-stx-lb consume it from `n
 no same-layer edge to `nv-stx-net` (SEAM-01 §3.3). It is not SEAM-02's `EndpointBinding`, the
 `(EndpointId, EndpointGeneration)` pair carried in `RequestContext.endpoint`; a resolved alias supplies that pair as
 `(endpoint_id, generation)`.
+
+**Bed interim (0.10, WP-D0-16 P5-3d-2; SEAM-03 OD-MD-29)** [PROPOSED]. Until the endpoint subscription and
+`project()` exist, nv-stx-lb's endpoint view on the bed comes from the `identity.files.endpoints` fixture
+(`nv-stx.lb-endpoints.v1`, `services/nv-stx-lb/src/pipeline/endpoint.rs`).
+- **Where it loads:** only in a `bed-file-identity` build, and the load is refused unless the admission-signers trust
+  domain is `dev-<id>`.
+- **What it holds:** an lb-local stand-in, not an `EndpointAliasBinding`, so `project()` stays the only producer of
+  that projection. It carries a subset of §3.8.1's fields: alias, endpoint id and generation, tenant, namespace,
+  signing region, state and the non-zero advisory envelope generations. It has no `styles`, `security_profile`,
+  `exposure`, `tls_identity` or port.
+- **Lookup:** an SNI equal to an alias, or one label under it, selects the binding. No match is a post-handshake
+  `421` (`NET_MISDIRECTED`) and never a default namespace (INV-NET-25). The handshake still completes for an SNI the
+  `lb.s3` leaf covers, because the certificate resolver and the fixture do not yet share one source (SEAM-07 0.7
+  §3.2 interim).
+- **The launcher:** it must write the same endpoint id, generation and scope as storage's CP-019 bed file (lane
+  nv-stx2, P5-3d-5).
+- **Production:** it waits for the subscription.
 
 [PROPOSED] nv-stx does not operate DNS. The management host publishes the expected records in `N/endpoints/{id}`
 status so the operator can publish them:
@@ -1449,6 +1524,8 @@ crates/nv-stx-net/
   src/plane.rs      NetworkPlane, NodeNetworkConfig, PlaneBinding, PlaneCollapse, validation (pure)
   src/registry.rs   ListenerId, ListenerRef, ListenerSpec, ServiceKind, ProviderUnit, EnableCondition; re-exports the generated LISTENERS (pure)
   src/bind.rs       Binder, BoundListener (netlink address check; the only listen() path)
+  src/bind/unix.rs  (0.8) the unix half, cfg(target_os = "linux"): bind_unix, UnixListenerHandle (accept -> (UnixStream, PeerCred)),
+                    group_gid (pure /etc/group parser) and read_group_gid; rustix `net` + `fs`, no unsafe (§3.4 u1-u8)
   src/tls.rs        TlsPolicyId, ServerIdentity, CertResolver, NodeCertSource, server_config (rustls config builders;
                     tls.mgmt and tls.s3 since 0.5), per-configuration ticket rotator, TlsConfigError
   src/tls/bed_file.rs  BedFileResolver, BedFileError (feature `bed-file-identity` only, unix; INV-NET-37)
@@ -1483,6 +1560,53 @@ The module is the crate's one reader of the process's uids (`/proc/self/status` 
 files. `ProcessIds`, `parse` and `owner_rule` are pure, and `current()` reads the two `/proc` files. The bed-file resolver's key-owner check (§3.6) uses it and maps every
 refusal onto `KeyOwner` or `KeyOwnerUnknown`. SEAM-01 CT-WS-64 (`check-layers`) allows the raw `/proc` and `Uid:`
 literals only in `src/proc_ids.rs`.
+
+[PROPOSED] (0.8; nv-stx's rulings P3/Q-B and Q2, 5 November 2026) `crates/nv-stx-peer-seal` is this seam's second
+crate: L0, `#![no_std]`, `#![forbid(unsafe_code)]`, no dependencies, `seams-owned = []` and `seams-consumed =
+["SEAM-12"]` like `nv-stx-mint-seal` (so no second `SEAM_VERSION`). It holds one type, the sealed peer credential
+SEAM-14's `ClaimProof::LocalRoot` is built from (SEAM-14 §3.19 S4-1, CT-AUZ-69), and the seal its constructor takes:
+
+```rust
+// crates/nv-stx-peer-seal/src/lib.rs (0.8); re-exported as nv_stx_net::bind::PeerCred
+#[derive(Debug, PartialEq, Eq)]                  // no Default, no Clone/Copy: one credential per accepted connection
+pub struct PeerCred { uid: u32, gid: u32, pid: i32 }   // private fields; pid is the kernel's pid_t
+#[non_exhaustive]
+pub struct NetSeal(());                          // private field, no Default; never re-exported by nv-stx-net
+impl NetSeal { pub const fn new() -> NetSeal; }
+impl PeerCred {
+    pub const fn from_socket_peer(seal: NetSeal, uid: u32, gid: u32, pid: i32) -> PeerCred;   // nv-stx-net's accept only
+    pub const fn uid(&self) -> u32; pub const fn gid(&self) -> u32; pub const fn pid(&self) -> i32;
+    pub const fn is_root(&self) -> bool;
+}
+```
+
+Three fences make `from_socket_peer` nv-stx-net's alone (INV-NET-39). The constructor takes a `NetSeal`, which
+nv-stx-net never re-exports, returns or stores, so a package without a dependency on this crate cannot name it: rustc
+refuses the path whatever the call site looks like, a macro pasting `$a::$b` included. SEAM-01's
+`dependency-policy.toml` `[first-party.confined]` lets only nv-stx-net depend on the crate; a later consumer the row
+adds for the `PeerCred` type (S4c-2b's nv-stx-auth, which may not depend on nv-stx-net) can name the crate but not
+the seal: `check-layers` refuses the name `NetSeal` outside nv-stx-net and nv-stx-peer-seal (any call needs the
+name; no identifier-pasting crate is in the graph), and refuses the constructor by every textual route (SEAM-01
+`NET_ONLY_CONSTRUCTORS`, CT-WS-72). The seal has two locks, a private field and `#[non_exhaustive]`; either alone
+stops a literal, so a falsifying mutant removes both. Neither stops the public `NetSeal::new()`: what seals it is
+that only a package with an edge can name the crate, which rustc enforces while nv-stx-net is the only dependent and
+CT-WS-72's name rule enforces after the confinement row grows. Limits: `unsafe` code could forge a seal (`transmute`,
+`zeroed`), which SEAM-01's unsafe allowlist confines; and the call-site scan alone misses a macro that pastes both
+the type and the function (`$a::$b(..)`), the gap the seal and its name rule close. Inside nv-stx-net the gate draws
+no line: CT-WS-72 exempts the whole crate, so "only `bind/unix.rs`'s accept builds a `PeerCred`" is held by review,
+not by `check-layers`. [PROPOSED] (0.8) Limit, until the hypothesis below is tested: a `bind_unix` caller shares the
+host pid namespace. rustix 1.1.5's `socket_peercred` reads the kernel's `ucred` into a `Pid(NonZeroI32)`, and the
+kernel reports pid 0 for a peer outside the receiver's pid namespace, so in a receiver in a child pid namespace that
+read would be undefined behaviour (a hypothesis, not reproduced; the call site's `// HYPOTHESIS` note; nothing
+security-relevant reads `pid`). This applies to every caller,
+not only the agent. SEAM-19's deployment rule (no `PrivatePIDs=` on a binder's unit) is owed by its owner. `PeerCred` is neither `Clone` nor `Copy` (nv-stx7's #670 review MED-2): S4-1's `node-root` proof is the
+`SO_PEERCRED` check of this request's peer, so a credential is never duplicated. Not duplicating it does not yet tie it
+to its connection: `accept` returns a `(UnixStream, PeerCred)` pair the caller can split, and `listener()` hands out a
+listener whose own accepts carry no credential. Binding each proof to the live connection it was read from (a type
+that owns the stream and its credential, the proof taken only through it) is a condition on S4c-2b, which adds the
+proof (`from_peer`); nothing in 0.8 builds a proof. The type is unrelated to
+`nv_stx_transport::local_ipc::peer::PeerCred`, whose public fields make it unfit as proof. The test constructor `PeerCred::for_test` behind `[mint.dev-only]` arrives
+with its first grantee (WP-D0-05 S4c-2b, nv-stx-auth), not here.
 
 ```rust
 // crates/nv-stx-net/src/tls.rs (0.5)
@@ -1585,6 +1709,8 @@ profile. Every statement not listed applies to both profiles unchanged, and noth
 | INV-NET-36 | Only uid 0 on the card reaches the `RouteClass::LocalOnly` routes, and only over the two local sockets as SEAM-17 §3.10.4 places them: `POST /local/v1/development/enable` and `/disable` only on `agent.admin.local`; node claim, claim-info, development status, audit external evidence and recovery policy only on `agent.mgmt.local` for a uid-0 peer mapped to `node-root`; no TCP listener, console channel, `/dev/v1` call or MCP tool reaches them; nv-stx-lb, nv-stx-storage and nv-stx-kms bind no management or administration listener of their own | [ARCH] local-only development mode change (ADMIN §9.5 L332); route placement (SEAM-17 §3.1, §3.10.4, OD-MGT-13; SEAM-19 OD-DEP-13) and listener rule [PROPOSED] (SEAM-17 OD-MGT-14, SEAM-22) | CT-NET-32, CT-NET-45 |
 | INV-NET-37 | A file-backed endpoint certificate resolver (`tls::bed_file`) exists only in a build with the `bed-file-identity` feature, which no package's `default` or `generic` feature set reaches and no normal or build dependency enables; it loads only a private regular key file of its own uid whose key is provably the leaf's, keeps the key only in memory, and never prints it (`Debug` shows the names only) | [PROPOSED] (XO ruling of 3 November 2026: a file-backed `CertResolver` for the bed and development profile only; SEAM-19 §3.10, no development posture as a configuration key) | CT-NET-46 |
 | INV-NET-38 | The `tls.mgmt` server serves its node identity with or without SNI, requires ALPN `h2` or `http/1.1` (a ClientHello without either gets no certificate), fails the handshake when the identity source has no certificate, and never resumes (no tickets, no session cache) | [PROPOSED] (SEAM-12 owner rulings, 3 November 2026) | CT-NET-47 |
+| INV-NET-39 | (0.8) A local connection's peer credential reaches a consumer only as the sealed `nv_stx_peer_seal::PeerCred`, built by nv-stx-net's unix accept from the kernel's `SO_PEERCRED` answer for that connection; no other package can call `PeerCred::from_socket_peer` (it takes a `NetSeal` only nv-stx-net can name) or depends on the crate (SEAM-01 `[first-party.confined]`, CT-WS-72), so a `PeerCred` is never a number someone chose | [PROPOSED] (nv-stx's rulings P3/Q-B, 5 November 2026; SEAM-14 §3.19 S4-1) | CT-NET-48, SEAM-01 CT-WS-72 |
+| INV-NET-40 | (0.8) A local socket becomes reachable (`listen`) only after its owner, group and mode are final and verified: the mode is the §3.3.1 registry value (none, an "other" bit, or a group bit without a group is refused), the socket's directory is ours, and it and every directory above it up to the runtime directory are not symlinks and are writable by neither group nor others, the group is set by the kernel's own membership check (no `CAP_CHOWN`), a non-socket or foreign path is left untouched, and a live socket is never stolen (§3.4 u1-u8) | [PROPOSED] (nv-stx's ruling, 5 November 2026; SEAM-19 §3.3, §3.9) | CT-NET-48, CT-NET-49 |
 
 ## 5 Versioning and compatibility
 
@@ -1605,7 +1731,9 @@ profile. Every statement not listed applies to both profiles unchanged, and noth
 
 `NET_*` codes for SEAM-20 (domain `0x0C`, fragment `schemas/errors/net.v1.toml`, SEAM-20 §3.4) [PROPOSED]. Since
 0.4 every live row gives a SEAM-20 §3.3 `Kind` and a §3.10 `RetryClass` name (`Retry`), so the fragment registers
-the 25 live codes (SEAM-20 0.15 accepts them as written, §3.6). Ordinals are this table's order, 1-26; ordinal 7 is
+the 25 live codes of 0.4 (SEAM-20 0.15 accepts them as written, §3.6), 27 since 0.8. Ordinals are this table's order, 1-26 (0.8 appends
+27 and 28, the unix `Binder`'s codes, at the next free ordinals SEAM-20 §3.6 names; a refusal after `bind` unlinks the
+socket it created, so effect stays `none`); ordinal 7 is
 the retired row and is a `[[reserved]]` ordinal in the fragment, never a code. A raising site may choose only the
 listed retry class (`retry_allowed` is that class alone). Effect is `none` for every code: each refusal happens
 before a socket is bound, a handshake completes, a request is dispatched, a connection is dialled or a desired
@@ -1641,6 +1769,8 @@ tenant (SEAM-20 INV-ERR-05); the operator-visible details named under "Surface" 
 | `NET_EGRESS_REDIRECT_DENIED` | Redirect outside the grant | `permission_denied` | `no` | Request fails, audited; not retryable |
 | `NET_FABRIC_MTU_MISMATCH` | Observed MTU below declared requirement | `dependency_unavailable` | `after_change` | Plane not admitted; profile reports it; NET never sets the MTU (INV-NET-02), the network owner does |
 | `NET_TELEMETRY_UDP_UNAVAILABLE` | WebTransport datagrams unavailable | `dependency_unavailable` | `backoff` | Degraded: console shows fast channel unavailable; 1 Hz continues (MVP §16 L1189) |
+| `NET_BIND_SOCKET_UNSAFE` | (0.8) A local socket's mode, directory, path, group or post-`chmod` state is refused (§3.4 u1-u3, u5, u7), or its SEAM-19 group name does not resolve | `permission_denied` | `after_change` | Listener absent, nothing left at the path; the operator fixes the directory, the group membership or the registry row (operator audience names which) |
+| `NET_BIND_SOCKET_FAILED` | (0.8) An OS call creating, binding, listening on or accepting a local socket failed | `dependency_unavailable` | `backoff` | Listener absent (or the one connection dropped); the service retries with backoff, never a tight restart loop |
 
 Audit kinds and metrics [PROPOSED]: NET contributes rows to SEAM-18's single registries, never a NET fragment file
 (SEAM-18 §3.6, §3.11). Audit kinds are `net.*` rows of `schemas/telemetry/audit-kinds.v1.yaml` in the
@@ -1789,6 +1919,11 @@ link as the development S3 front end.
 | CT-NET-45 | `agent.admin.local` accepts only uid 0 and only `POST /local/v1/development/enable` and `/disable`; `agent.mgmt.local` serves node claim, claim-info, development status, audit external evidence and recovery policy only to a uid-0 peer (`node-root`) and rejects them from any other uid, and has no development enable/disable; every `LocalOnly` path on any TCP listener, a console frame, a `/dev/v1` call or an MCP tool is rejected (`MGT_LOCAL_ONLY_OPERATION`, kind `permission_denied`, SEAM-17 §3.10.4); `svc.supervisor` rejects a wrong uid or instance token; nv-stx-kms binds no administration listener (ADMIN §9.5 L332) | real-card |
 | CT-NET-46 | Bed-file resolver (INV-NET-37): loads an issued chain and key and serves only its configured names (case-folded, whole); refuses an empty or wildcard or invalid name set, a missing, oversized or certificate-less chain, a key file that is a symlink or grants group/other access, a file without a PEM private key, an unusable key and a key that is not the leaf's; `Debug` equals the names only; every Cargo manifest of the repository shows the feature in no `default`/`generic` closure and no normal or build dependency, forwarded only by nv-stx-lb's `bed-file-identity`. (0.6) The key owner through SEAM-13's `proc_ids` (CT-ID-68): the effective uid (second `Uid:` field) owns its key and another uid is `KeyOwner`; an unmapped view (euid = overflow uid) is `KeyOwnerUnknown` even for a key that reads as owned by that uid; a missing or malformed `Uid:` line and an empty overflow uid are `KeyOwnerUnknown` | unit (0.5; the key-owner part 0.6) |
 | CT-NET-47 | `tls.mgmt` server (INV-NET-38): the configuration has no tickets, no session cache, early data 0, ALPN `h2`/`http/1.1` and the row's groups; with SEAM-13's pinned client and no SNI the production `server_config` completes TLS 1.3 with `h2`, a second connection is a full handshake that succeeds under the pin, and no ALPN or an empty identity source gets `access_denied` | unit (0.5; the handshake half in `nv-stx-identity`'s `ct_id_63_mgmt_tls.rs`) |
+| CT-NET-48 | Unix `Binder` and sealed peer credential (INV-NET-39, INV-NET-40), on a real kernel, unprivileged. PRESERVE: 0660 with a member group (the process's primary gid) and 0600 without a group bind with exactly that owner, group and mode (read back with `std::fs`), and an accepted connection's `PeerCred` equals the process's uid (`proc_ids`), gid (a file it created) and pid. DENY, each with a binding sibling in the same directory: no mode, an "other" bit, a group bit without a group, a non-`Unix` plan or a seqpacket spec; a group the process is not in (`EPERM`; the socket is removed); gid 4294967295 (`chown`'s "unchanged", refused before anything is created); a live socket (still reachable after) and a live socket with a full backlog (refused at once, no hang); a regular file, a directory, a symlink to a live or a stale socket (all left untouched); a symlinked, other-writable (0777, 0757 above), group-writable (0775, 0770), root-owned or missing directory, a symlinked runtime directory, a `..` or absolute path. Under an unmapped view
+(`euid == overflow`, SEAM-13 INV-ID-58) the three verdict tables (directory, existing inode, verify) each refuse an
+inode owned by the overflow uid, and the directory table refuses a root-owned ancestor too (unmapped is refused
+first). A stale socket is replaced. `group_gid` refuses a missing, duplicate, gid-0 or gid-4294967295 name and any malformed line | unit (0.8; `nv-stx-net` `bind::unix_tests`) |
+| CT-NET-49 | §3.3.1 against its independent sources (INV-NET-40): for every row, SEAM-19 §3.9's line for the same socket names the same owner, group and mode; the owner is the binding service's `User=` in its packaged unit, whose `RuntimeDirectoryMode=` has neither a group nor an "other" write bit; and the `sysusers.d` file makes that user a member (`m`) of every group the table names (documents and packaging only, never the code). Then both halves against the real `Binder`: PRESERVE, every row binds in a socket directory at the shipped `RuntimeDirectoryMode=` under a 0755 runtime directory; DENY, a 0775 socket directory and a 0757 runtime directory above it are refused and leave nothing | unit (0.8; `nv-stx-net` `tests/ct_net_49_local_socket_modes.rs`) |
 
 ## 11 Related seams
 

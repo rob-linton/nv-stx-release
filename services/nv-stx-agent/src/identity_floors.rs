@@ -54,6 +54,7 @@ use nv_stx_journal::frame::Frame;
 use nv_stx_types::id::NodeId;
 
 use crate::bootstrap_store::Journal;
+use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistError;
 
 /// SEAM-19 host-journal record type `0x8050 DevelopmentModeTransition`.
@@ -99,8 +100,8 @@ fn sync(inner: &mut Inner, j: &dyn Journal) -> Result<(), FloorError> {
     if matches!(inner.state, State::Latched(_)) {
         return Ok(());
     }
-    // SEAM-13 INV-ID-12: frames only grow within one Store (seq +1 per frame, no compaction yet, journal store.rs);
-    // whoever adds compaction or snapshots must revisit this key
+    // SEAM-13 INV-ID-12: the key survives compaction (SEAM-19 0.44): the fold keeps the max-seq 0x8013 frame and never
+    // drops a 0x8050, so the last folded seq is unchanged; a frame another handle appended still moves it
     let last = last_folded_seq(j.frames());
     if last == inner.seen {
         return Ok(());
@@ -363,6 +364,60 @@ impl FloorStore for JournalFloorStore {
                 }
                 Err(err)
             }
+        }
+    }
+}
+
+/// The `0x8013 IdentityFloors` fold owner (SEAM-19 0.44 compaction folding; SEAM-13 §3.3; plan §8.10.2): a pure value
+/// holding the key store only (MED-2: never a lock or a journal handle; L2: the MAC key is derived inside `check`,
+/// never held across calls).
+pub(crate) struct IdentityFloorsFold {
+    keys: Keys,
+}
+
+impl IdentityFloorsFold {
+    /// The owner over the card's key store.
+    pub(crate) fn new(keys: Keys) -> Self {
+        IdentityFloorsFold { keys }
+    }
+}
+
+impl FoldOwner for IdentityFloorsFold {
+    fn record_types(&self) -> &'static [u16] {
+        &[RECORD_TYPE]
+    }
+
+    /// One key for every floors record: the card has one floors value, and the last record is the whole of it.
+    fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError> {
+        if f.record_type != RECORD_TYPE {
+            return Err(FoldError::Undecodable("not an IdentityFloors frame"));
+        }
+        Ok(Some(FoldKey(Vec::new())))
+    }
+
+    /// Every earlier record may go beside the last: `check` proves the last is the fold of them all.
+    fn may_drop(&self, _superseded: &Frame, _kept: &Frame) -> Result<bool, FoldError> {
+        Ok(true)
+    }
+
+    /// The open-time fold (MAC, MK and `check_step` over every record, then `check_mode`) over `full` must reach the
+    /// same floors as over `folded`: a history whose last record lowers a floor or replays an older one fails the
+    /// first fold, so it is never compacted into a clean-looking single record.
+    fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
+        if full.is_empty() {
+            return Ok(());
+        }
+        let own = |v: &[&Frame]| v.iter().map(|f| (*f).clone()).collect::<Vec<Frame>>();
+        // SEAM-13 INV-ID-12: a fold that would hide a lowered or replayed floor is refused, never written
+        let whole = fold_inner(&own(full), false, &self.keys)
+            .map_err(|_| FoldError::Refused("the floors history does not fold"))?;
+        let kept = fold_inner(&own(folded), false, &self.keys)
+            .map_err(|_| FoldError::Refused("the folded floors do not fold"))?;
+        match (whole, kept) {
+            (State::Ready(a), State::Ready(b)) if a == b => Ok(()),
+            _ => Err(FoldError::Refused(
+                "the folded floors differ from the history's",
+            )),
         }
     }
 }

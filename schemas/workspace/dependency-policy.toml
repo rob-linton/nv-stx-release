@@ -328,6 +328,11 @@ nv-stx-kernel-buffers = ["nv-stx-kernel"]
 # agent.mgmt.local (SEAM-17 §3.10.5) and its client in nv-stxctl. Only these three may name it; it arrives elsewhere only
 # transitively (CP-019's hyper). Its class is [library] above.
 httparse      = ["nv-stx-agent", "nv-stx-mgmt-api", "nv-stxctl"]
+# SEAM-12 0.8 (SEAM-01 0.68, INV-NET-39): the sealed peer credential. Only nv-stx-net (its one constructor's caller,
+# the unix Binder's accept) names it in a manifest; nv-stx-net's dependents reach the type through its re-export. A
+# consumer that may not depend on nv-stx-net (S4c-2b's nv-stx-auth, SEAM-01 §3.3) adds its own name here in its own
+# slice (nv-stx ruling Q2, 5 November 2026); the call-site rule is check-layers' CT-WS-72.
+nv-stx-peer-seal = ["nv-stx-net"]
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart

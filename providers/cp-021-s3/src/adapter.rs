@@ -697,6 +697,19 @@ impl S3ProtocolAdapter for Cp021Adapter {
     ) -> Result<VerifiedRequestEvidence, S3Error> {
         let head = raw(req);
         let auth = parse_authorization(&head).map_err(sig)?;
+        // SEAM-07 INV-S3-02: the key looked up is the one the signature names: the Authorization this call parses must
+        // agree with the scope `parse_head` classified (access key, date, region), else the grant would be fetched for
+        // one key and checked against another's header; a disagreement is a defect, never a lookup (#673 SECURITY
+        // low-2, P5-3d-2)
+        if auth.access_key_id != req.access_key_id().as_str().as_bytes()
+            || &auth.date != req.date().as_bytes()
+            || auth.region != req.region().as_str().as_bytes()
+        {
+            tracing::error!(
+                "s3: the Authorization scope verify parsed differs from the one parse_head classified"
+            );
+            return Err(fail(err::ERR_INTERNAL));
+        }
         let grant = keys
             .signing_key(
                 &conn.endpoint,

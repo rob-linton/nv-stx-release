@@ -2,7 +2,8 @@
 ; x-nv-stx-seam-version: 0.28
 ;
 ; DEP's own host-journal payloads (SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02 §3.16b),
-; framed by the journal with its record_type and payload_version. Codec: nv_stx_config::upgrade_record (0x8041).
+; framed by the journal with its record_type and payload_version. Codecs: nv_stx_config::upgrade_record (0x8041),
+; nv_stx_config::updater_journal (0x8042), nv_stx_journal::tombstone (0x8002, 0.44).
 ; Golden vectors: crates/nv-stx-config/tests/vectors/core-upgrade-v1.txt, from tools/fixture-ref/core_upgrade_ref.py.
 
 ; record_type 0x8001 JournalHeader (SEAM-19 §3.20, 0.46): the first frame of every segment of all three NVJ1 families.
@@ -72,3 +73,17 @@ updater-step-v1 = {
 ; SEAM-19 §3.18.3 step table (append-only, never 0): 1 accepted, 2 installing (the unsafe boundary, durable before the
 ; package manager starts), 3 installed, 4 restart_requested, 5 failed
 updater-step = 1..5
+
+; record_type 0x8002 CompactionTombstone, payload_version 1 (SEAM-19 §3.20 Compaction (0.44)): written only by
+; compaction, as a snapshot tombstone run (flags bit0|bit2, frame seq = last_seq) and as the log- marker (frame 1 of
+; the marker segment log-<S+1>, flags 0, frame seq S+2, {1: 0x8002, 2: 1, 3: S, 4: the sum of the snapshot runs'
+; dropped}). Codec: nv_stx_journal::tombstone (hand-encoded, shortest-form uints, keys 1-4 in order). Unknown keys and
+; payload versions are refused. Rules CDDL cannot state: first_seq >= 1, first_seq <= last_seq,
+; 1 <= dropped <= last_seq - first_seq + 1.
+compaction-tombstone-v1 = {
+  1 => uint .le 65535,            ; family: the dropped run's record type (0x8001 for covered headers and markers;
+                                  ; 0x8002 in the log- marker)
+  2 => uint .ge 1,                ; first_seq (1 in the marker)
+  3 => uint,                      ; last_seq (S in the marker)
+  4 => uint .ge 1,                ; dropped: seqs of [first_seq, last_seq] held by no kept or audit- frame
+}

@@ -8,6 +8,7 @@
 [layers]                  # every first-party package and its layer (SEAM-01 §3.2)
 L0  = ["nv-stx-errors", "nv-stx-types",
        "nv-stx-mint-seal",   # SEAM-02 0.27: the MintToken; confined to nv-stx-types and nv-stx-kernel (dependency-policy)
+       "nv-stx-peer-seal",   # SEAM-12 0.8: the sealed PeerCred; confined to nv-stx-net (dependency-policy, CT-WS-72)
        "nv-stx-buffer-seal"]   # 0.69 (CT-WS-66; SEAM-09 INV-TR-45): the BufferSeal; confined to nv-stx-transport and nv-stx-kernel-buffers
 L1  = ["nv-stx-format", "nv-stx-rpc", "nv-stx-kms-proto", "nv-stx-console-proto", "nv-stx-mgmt-api",
        "nv-stx-telemetry", "nv-stx-config", "nv-stx-billing",
@@ -112,8 +113,9 @@ allowed-literals = [
                           # entry or another feature of the owner (check-layers); `xtask dist` refuses them (INV-WS-15)
 "nv-stx-metadata/test-doubles" = ["nv-stx-cp-019-tikv-metadata"]   # MetadataScope::for_test, CP-019's real-TiKV test
 # 0.39: AuthenticatedNamespaceAuthority::for_test, the walking skeleton's tests (D36 S2b-2 B1); 0.49: and
-# AuthenticatedPeer::for_test (D36 D9-0/D9-1). A sealed kernel feature is exempt from [kernel-features] (INV-WS-09),
-# because this table's rule is stricter
+# AuthenticatedPeer::for_test (D36 D9-0/D9-1); 0.78: and nv_stx_kernel::authority::AcceptedDecision::for_test, for the
+# kernel's own CT-AUZ-68 issuer tests (D36 P5-3d-3a; the grantees are unchanged). A sealed kernel feature is exempt
+# from [kernel-features] (INV-WS-09), because this table's rule is stricter
 "nv-stx-kernel/test-doubles"   = ["nv-stx-storage", "nv-stx-object-io"]
 # 0.42: LbAdapterFixture::for_test, the LB adapter's skeleton stand-ins (SEAM-03 §3.16 (c), OD-MD-29; D36 D12 part 2b).
 # Only nv-stx-storage's tests (the skeleton harness, D9's exec-server tests); object-io never links a provider
@@ -193,7 +195,7 @@ allowed-literals = [
 [kernel-features]         # SEAM-01 §3.5: kernel features each artifact package may enable
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)
 "nv-stx-kms"     = []
-"nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer (SEAM-01 0.64; SEAM-14 §3.15 "Issuer")
+"nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
 "nv-stx-storage" = ["object", "keys", "buffers"]
 
 [core-only]               # INV-WS-09: artifacts of the core-only package

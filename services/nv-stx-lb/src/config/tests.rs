@@ -527,3 +527,187 @@ fn the_cli_takes_exactly_one_config() {
         );
     }
 }
+
+/// P5-3d-2: the envelope's `release` is carried as its 32 bytes (CP-021's adapter digest), and the optional
+/// `identity.files.endpoints` path: absent is `None`, an absolute path is kept, a relative one is refused by name.
+#[test]
+fn the_release_digest_and_the_endpoints_path_are_carried() {
+    let cfg = parse_mapped(&file(values("release"), ROLE)).expect("valid");
+    assert_eq!(cfg.release, [0xcd; 32], "the envelope's release bytes");
+    #[cfg(feature = "bed-file-identity")]
+    {
+        assert_eq!(cfg.identity.endpoints, None, "PRESERVE: optional");
+        let mut v = values("endpoints-abs");
+        v["identity"]["files"]["endpoints"] = json!("/etc/nvstx-bed/endpoints.toml");
+        let cfg = parse_mapped(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            cfg.identity.endpoints,
+            Some(PathBuf::from("/etc/nvstx-bed/endpoints.toml"))
+        );
+        let mut v = values("endpoints-rel");
+        v["identity"]["files"]["endpoints"] = json!("endpoints.toml");
+        assert_eq!(
+            refused(v),
+            LbConfigError::Field {
+                key: "identity.files.endpoints",
+                rule: "must be an absolute path"
+            },
+            "DENY: a relative path"
+        );
+    }
+}
+
+/// A test-only subscriber recording every event as `LEVEL message field=value;...` (the message is the `message`
+/// field). It sees the events of the thread it is the default on: the start path's load checks and its `block_on`.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[derive(Clone, Default)]
+struct StartLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+struct Fields(String);
+
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+        self.0.push_str(&format!("{}={v:?};", f.name()));
+    }
+}
+
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+impl tracing::Subscriber for StartLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut f = Fields(format!("{} ", e.metadata().level()));
+        e.record(&mut f);
+        self.0.lock().expect("log").push(f.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// SEAM-06 OD-LK-25 through the lb's real start path (`start_client`, what `main` runs once the configuration is
+/// valid; XO condition 3 of 5 November 2026). The configuration is parsed with the mapped uid view so that both halves
+/// reach the bed clock in every environment (an unmapped namespace would refuse the key files first).
+///
+/// - DENY: a non-dev trust domain with `bed-file-identity` refuses the bed clock: exit 78, one ERROR naming OD-LK-25,
+///   the refused domain and `DEP_CONFIG_INVALID`; no `clock="system-bed"` producer is built and `lb.s3` is never bound,
+///   so no request can be served on it. The trust domain is set through `Start::trust_domain`, because the
+///   admission-signers decoder refuses every non-dev domain before the clock is reached (SEAM-13 INV-ID-56).
+/// - PRESERVE: the bed's own dev domain admits the producer (`clock="system-bed"` logged) and the start goes on to the
+///   storage session, which no storage answers here: exit 75 after the shortened budget, never 78.
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+#[test]
+fn od_lk_25_the_bed_clock_is_refused_outside_a_dev_trust_domain_on_the_start_path() {
+    let d = scratch("bed-clock");
+    let now = crate::admission::system_now_ms().expect("clock");
+    let bed = crate::admission::fixtures::Bed::new(&d.join("bed"), now);
+    let mut v = values("bed-clock");
+    v["identity"] = bed.identity_json();
+    let cfg = parse_mapped(&file(v, ROLE)).expect("harness: a valid bed config");
+    let start_with = |trust_domain: Option<&'static str>| {
+        let start = crate::Start {
+            session: crate::session::tests::params(300),
+            trust_domain,
+            ..Default::default()
+        };
+        let log = StartLog::default();
+        let code = tracing::subscriber::with_default(log.clone(), || {
+            // harness: a callsite another test thread hit first, with no subscriber in place, keeps a cached
+            // "never" interest (seen: the producer's INFO missing in one run, the admission INFO in another);
+            // recompute every callsite's interest with this scoped subscriber in place
+            tracing::callsite::rebuild_interest_cache();
+            crate::start_client(&cfg, &start)
+        });
+        let lines = log.0.lock().expect("log").clone();
+        (code, lines)
+    };
+    let refusal = |l: &String| {
+        l.starts_with("ERROR ")
+            && l.contains("od=\"OD-LK-25\"")
+            && l.contains("rule=\"DEP_CONFIG_INVALID\"")
+            && l.contains("trust_domain=\"prod-x\"")
+    };
+    // the producer's own INFO (the admission check logs the same clock name for its own load-time read)
+    let producer = |l: &String| {
+        l.starts_with("INFO ")
+            && l.contains("od=\"OD-LK-25\"")
+            && l.contains("clock=\"system-bed\"")
+    };
+    // harness: the capture saw the start path up to the bed clock (else a DENY "never built" would hold vacuously)
+    let reached = |lines: &[String]| {
+        lines
+            .iter()
+            .any(|l| l.contains("admission decision verified at load"))
+    };
+    let bound = |l: &String| l.contains("lb.s3 bound");
+    // harness: both paths once, unmeasured, so that every callsite on them is registered (a first registration on a
+    // parallel test thread that ends after the rebuild above would keep its "never"); the measured runs then rebuild
+    // the interests with every callsite in place
+    let _ = start_with(Some("prod-x"));
+    let _ = start_with(None);
+
+    // DENY
+    let (code, lines) = start_with(Some("prod-x"));
+    assert_eq!(code, crate::EXIT_CONFIG, "DENY: exit 78; {lines:#?}");
+    assert!(
+        reached(&lines),
+        "harness: NO DATA, the capture missed the start path; {lines:#?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| refusal(l)).count(),
+        1,
+        "DENY: one ERROR naming OD-LK-25, the domain and the rule; {lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("rule=\"DEP_CONFIG_INVALID\"")
+                && l.contains("configuration refused")),
+        "DENY: the start refusal carries the rule; {lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(producer),
+        "DENY: the system-bed producer is never built; {lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(bound),
+        "DENY: lb.s3 is never bound; {lines:#?}"
+    );
+    // the variant and its rule, from the producer itself
+    let node = nv_stx_types::id::NodeId::from_bytes([0x5A; 16]).expect("node id");
+    let e = crate::pipeline::BedClock::admit("prod-x", node).expect_err("refused");
+    assert_eq!(
+        e,
+        LbConfigError::BedClock {
+            trust_domain: "prod-x".to_owned()
+        }
+    );
+    assert_eq!(e.rule(), "DEP_CONFIG_INVALID");
+
+    // PRESERVE
+    let (code, lines) = start_with(None);
+    assert_eq!(
+        code, 75,
+        "PRESERVE: the start goes on to the session; {lines:#?}"
+    );
+    assert!(
+        reached(&lines),
+        "harness: NO DATA, the capture missed the start path; {lines:#?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|l| producer(l)).count(),
+        1,
+        "PRESERVE: the producer is built once, logged system-bed; {lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(refusal),
+        "PRESERVE: no refusal; {lines:#?}"
+    );
+}

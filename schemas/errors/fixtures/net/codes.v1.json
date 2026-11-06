@@ -26,6 +26,8 @@
     "NET_EGRESS_DENIED": "0x0C000017 permission_denied no none",
     "NET_EGRESS_REDIRECT_DENIED": "0x0C000018 permission_denied no none",
     "NET_FABRIC_MTU_MISMATCH": "0x0C000019 dependency_unavailable after_change none",
-    "NET_TELEMETRY_UDP_UNAVAILABLE": "0x0C00001A dependency_unavailable backoff none"
+    "NET_TELEMETRY_UDP_UNAVAILABLE": "0x0C00001A dependency_unavailable backoff none",
+    "NET_BIND_SOCKET_UNSAFE": "0x0C00001B permission_denied after_change none",
+    "NET_BIND_SOCKET_FAILED": "0x0C00001C dependency_unavailable backoff none"
   }
 }

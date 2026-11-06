@@ -24,6 +24,7 @@ fn lb_s3() -> ListenerSpec {
         },
         default_port: Some(443),
         default_socket: None,
+        socket_mode: None,
         tls_policy: Some("tls.s3"),
         preauth: PreAuthClass::S3,
         enabled_when: EnableCondition::ProviderInstalled("cp-021"),
@@ -39,6 +40,8 @@ fn storage_rpc_local() -> ListenerSpec {
         transport: ListenerTransport::UnixSeqpacket,
         default_port: None,
         default_socket: Some("storage/rpc.sock"),
+        // seqpacket: its binder is nv-stx-storage's own until it adopts bind_unix (§3.3.1 states no mode for it yet)
+        socket_mode: None,
         tls_policy: None,
         preauth: PreAuthClass::Local,
         enabled_when: EnableCondition::RoleAssigned(DeploymentRole::Storage),

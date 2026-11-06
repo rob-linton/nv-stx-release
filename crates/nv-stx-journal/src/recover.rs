@@ -20,12 +20,14 @@ use crate::frame::{
     AUDIT_RECORD, CRITICAL, Decoded, FLAG_AUDIT, FLAG_BATCH_END, FLAG_BATCH_START, Frame,
     JOURNAL_HEADER, decode,
 };
+use crate::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE};
+use crate::tombstone::{self, RECORD_TYPE as TOMBSTONE_TYPE, Tombstone};
 
-/// The append-only §3.20 record-type registry this version knows.
+/// The append-only §3.20 record-type registry this version knows (SEAM-19 0.44 adds `0x8002` `CompactionTombstone`).
 const KNOWN_TYPES: &[u16] = &[
-    0x8001, 0x8010, 0x8011, 0x8012, 0x8013, 0x8020, 0x8021, 0x0022, 0x8023, 0x8030, 0x0031, 0x8032,
-    0x8033, 0x0040, 0x8041, 0x0042, 0x0043, 0x8050, 0x0051, 0x8060, 0x0061, 0x8070, 0x8080, 0x8081,
-    0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x0100,
+    0x8001, 0x8002, 0x8010, 0x8011, 0x8012, 0x8013, 0x8020, 0x8021, 0x0022, 0x8023, 0x8030, 0x0031,
+    0x8032, 0x8033, 0x0040, 0x8041, 0x0042, 0x0043, 0x8050, 0x0051, 0x8060, 0x0061, 0x8070, 0x8080,
+    0x8081, 0x8090, 0x80A0, 0x80A1, 0x80A2, 0x80A3, 0x00A4, 0x00A5, 0x0100,
 ];
 
 /// Why the journal is read-only.
@@ -248,6 +250,128 @@ pub fn scan(segments: &[&[u8]]) -> Recovery {
     }
 }
 
+/// What a valid snapshot holds besides its header (SEAM-19 §3.20, 0.44).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotScan {
+    /// The kept frames, in seq order, as stored (flags exactly `snapshot`).
+    pub kept: Vec<Frame>,
+    /// The tombstone runs, in seq order.
+    pub tombstones: Vec<Tombstone>,
+}
+
+/// Which snapshot rule a frame breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotRule {
+    /// The bytes are not a valid frame (a renamed snapshot has no torn tail).
+    Frame,
+    /// Frame 0 is not a `JournalHeader` with flags exactly `snapshot` and seq S, or a later frame is a header.
+    Header,
+    /// A kept frame's flags are not exactly `snapshot`, or a tombstone's not exactly `snapshot | tombstone`, or the
+    /// tombstone bit is on a type other than `0x8002`.
+    Flags,
+    /// A `0x0100` frame: audit records live in `audit-` files.
+    AuditRecord,
+    /// Seqs after frame 0 are not strictly increasing.
+    Order,
+    /// A seq, or a run's range, lies above S.
+    Range,
+    /// A tombstone whose payload does not decode, whose seq is not its `last_seq`, or whose family is repeated or not
+    /// a record family.
+    Tombstone,
+    /// A critical record type this version does not know.
+    UnknownCritical,
+}
+
+/// Why a snapshot is refused: the rule and the byte offset of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotInvalid {
+    /// Byte offset of the frame in the file.
+    pub offset: usize,
+    /// The rule it breaks.
+    pub rule: SnapshotRule,
+}
+
+/// Scans `snapshot-<s>` (SEAM-19 §3.20, 0.44): frame 0 is a `JournalHeader` at seq `s` (outside the record order),
+/// every later frame is a kept frame (flags exactly `snapshot`) or a `0x8002` tombstone (flags `snapshot | tombstone`,
+/// seq equal to its `last_seq`), in strictly increasing seq order, all ≤ `s`, with no `0x0100` and no further header.
+/// Any decode failure is refused: a renamed snapshot is complete. Coverage against the `audit-` files is the store's.
+///
+/// # Errors
+/// [`SnapshotInvalid`] naming the first frame that breaks a rule.
+pub fn scan_snapshot(bytes: &[u8], s: u64) -> Result<SnapshotScan, SnapshotInvalid> {
+    let mut kept = Vec::new();
+    let mut tombstones: Vec<Tombstone> = Vec::new();
+    let mut off = 0usize;
+    let mut last: Option<u64> = None;
+    let mut first = true;
+    let no = |offset: usize, rule: SnapshotRule| Err(SnapshotInvalid { offset, rule });
+    if bytes.is_empty() {
+        return no(0, SnapshotRule::Header);
+    }
+    while off < bytes.len() {
+        let rest = bytes.get(off..).unwrap_or_default();
+        let (f, len) = match decode(rest) {
+            Decoded::Ok(f, len) => (f, len),
+            _ => return no(off, SnapshotRule::Frame),
+        };
+        if first {
+            // SEAM-19 INV-DEP-09: frame 0 is the snapshot's own header at seq S, outside the record order
+            if f.record_type != JOURNAL_HEADER || f.flags != FLAG_SNAPSHOT || f.seq != s {
+                return no(off, SnapshotRule::Header);
+            }
+            first = false;
+            off = off.saturating_add(len);
+            continue;
+        }
+        if f.record_type == JOURNAL_HEADER {
+            return no(off, SnapshotRule::Header);
+        }
+        // SEAM-18 INV-TEL-05: audit records are moved to `audit-`, never kept in a snapshot
+        if f.record_type == AUDIT_RECORD {
+            return no(off, SnapshotRule::AuditRecord);
+        }
+        if f.record_type & CRITICAL != 0 && !KNOWN_TYPES.contains(&f.record_type) {
+            return no(off, SnapshotRule::UnknownCritical);
+        }
+        let is_tomb = f.record_type == TOMBSTONE_TYPE;
+        let want = if is_tomb {
+            FLAG_SNAPSHOT | FLAG_TOMBSTONE
+        } else {
+            FLAG_SNAPSHOT
+        };
+        if f.flags != want {
+            return no(off, SnapshotRule::Flags);
+        }
+        if is_tomb {
+            let Ok(t) = tombstone::decode(&f.payload) else {
+                return no(off, SnapshotRule::Tombstone);
+            };
+            // a run stands for dropped frames of one record family: never an audit record or a tombstone
+            if f.payload_version != tombstone::PAYLOAD_VERSION
+                || t.last_seq != f.seq
+                || t.family == AUDIT_RECORD
+                || t.family == TOMBSTONE_TYPE
+                || tombstones.iter().any(|x| x.family == t.family)
+            {
+                return no(off, SnapshotRule::Tombstone);
+            }
+            tombstones.push(t);
+        }
+        if last.is_some_and(|p| f.seq <= p) {
+            return no(off, SnapshotRule::Order);
+        }
+        if f.seq > s || f.seq == 0 {
+            return no(off, SnapshotRule::Range);
+        }
+        last = Some(f.seq);
+        if !is_tomb {
+            kept.push(f);
+        }
+        off = off.saturating_add(len);
+    }
+    Ok(SnapshotScan { kept, tombstones })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -256,7 +380,217 @@ pub fn scan(segments: &[&[u8]]) -> Recovery {
 )]
 mod tests {
     use super::*;
-    use crate::frame::FLAG_SNAPSHOT;
+    use crate::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE};
+    use crate::tombstone::{self, RECORD_TYPE as TOMBSTONE};
+
+    fn tomb(seq: u64, t: Tombstone) -> Frame {
+        Frame {
+            flags: FLAG_SNAPSHOT | FLAG_TOMBSTONE,
+            seq,
+            record_type: TOMBSTONE,
+            payload_version: 1,
+            payload: tombstone::encode(&t),
+        }
+    }
+
+    /// A valid snapshot at S = 12: the header, kept frames 3, 4, 7 and 11, and two runs (0x8001: 1, 6, 10; 0x8013: 2,
+    /// 5, 8, 9 with last 9, its frame at seq 9).
+    fn snapshot_frames() -> Vec<Frame> {
+        let kept = |seq: u64, ty: u16| f(seq, ty, FLAG_SNAPSHOT);
+        vec![
+            f(12, JOURNAL_HEADER, FLAG_SNAPSHOT),
+            kept(3, 0x8021),
+            kept(4, 0x8050),
+            kept(7, 0x8013),
+            tomb(
+                9,
+                Tombstone {
+                    family: 0x8013,
+                    first_seq: 2,
+                    last_seq: 9,
+                    dropped: 4,
+                },
+            ),
+            tomb(
+                10,
+                Tombstone {
+                    family: JOURNAL_HEADER,
+                    first_seq: 1,
+                    last_seq: 10,
+                    dropped: 3,
+                },
+            ),
+            kept(11, 0x0061),
+        ]
+    }
+
+    /// CT-DEP-10 / CT-DEP-86 (T12, V10). PRESERVE: the valid snapshot gives its kept frames and runs. DENY, each
+    /// against that twin, naming the frame's offset: a kept frame without bit0 or with a batch flag, a `0x0100`, a
+    /// second header, a seq out of order or above S, a header at another seq, a final frame cut short, the tombstone
+    /// bit on another type, a `0x8002` without it, a tombstone whose seq is not its `last_seq`, a repeated family, and
+    /// an unknown critical type.
+    #[test]
+    fn ct_dep_10_snapshot_scan_rules() {
+        let good = snapshot_frames();
+        let r = scan_snapshot(&seg(&good), 12).unwrap();
+        assert_eq!(
+            r.kept,
+            vec![
+                good[1].clone(),
+                good[2].clone(),
+                good[3].clone(),
+                good[6].clone()
+            ]
+        );
+        assert_eq!(r.tombstones.len(), 2);
+        assert_eq!(r.tombstones[0].family, 0x8013);
+        let at = |frames: &[Frame], k: usize| seg(&frames[..k]).len();
+        let deny = |what: &str, frames: Vec<Frame>, k: usize, rule: SnapshotRule| {
+            assert_eq!(
+                scan_snapshot(&seg(&frames), 12),
+                Err(SnapshotInvalid {
+                    offset: at(&frames, k),
+                    rule
+                }),
+                "{what}"
+            );
+        };
+        let with = |k: usize, g: &dyn Fn(&mut Frame)| {
+            let mut v = snapshot_frames();
+            g(&mut v[k]);
+            v
+        };
+        deny("no bit0", with(1, &|x| x.flags = 0), 1, SnapshotRule::Flags);
+        deny(
+            "a batch flag",
+            with(2, &|x| x.flags |= FLAG_BATCH_START),
+            2,
+            SnapshotRule::Flags,
+        );
+        deny(
+            "an audit record",
+            with(3, &|x| {
+                x.record_type = AUDIT_RECORD;
+                x.flags |= FLAG_AUDIT;
+            }),
+            3,
+            SnapshotRule::AuditRecord,
+        );
+        deny(
+            "a second header",
+            with(3, &|x| x.record_type = JOURNAL_HEADER),
+            3,
+            SnapshotRule::Header,
+        );
+        deny(
+            "seq out of order",
+            with(3, &|x| x.seq = 4),
+            3,
+            SnapshotRule::Order,
+        );
+        deny(
+            "seq above S",
+            with(6, &|x| x.seq = 13),
+            6,
+            SnapshotRule::Range,
+        );
+        deny(
+            "header at another seq",
+            with(0, &|x| x.seq = 11),
+            0,
+            SnapshotRule::Header,
+        );
+        deny(
+            "header without bit0",
+            with(0, &|x| x.flags = 0),
+            0,
+            SnapshotRule::Header,
+        );
+        deny(
+            "tombstone bit on 0x8013",
+            with(3, &|x| x.flags |= FLAG_TOMBSTONE),
+            3,
+            SnapshotRule::Flags,
+        );
+        deny(
+            "0x8002 without the tombstone bit",
+            with(4, &|x| x.flags = FLAG_SNAPSHOT),
+            4,
+            SnapshotRule::Flags,
+        );
+        deny(
+            "tombstone seq is not its last_seq",
+            with(4, &|x| x.seq = 8),
+            4,
+            SnapshotRule::Tombstone,
+        );
+        deny(
+            "an undecodable tombstone",
+            with(4, &|x| x.payload = vec![0xA0]),
+            4,
+            SnapshotRule::Tombstone,
+        );
+        deny(
+            "a repeated family",
+            with(5, &|x| {
+                x.payload = tombstone::encode(&Tombstone {
+                    family: 0x8013,
+                    first_seq: 10,
+                    last_seq: 10,
+                    dropped: 1,
+                });
+            }),
+            5,
+            SnapshotRule::Tombstone,
+        );
+        deny(
+            "an unknown critical type",
+            with(2, &|x| x.record_type = 0x8FFF),
+            2,
+            SnapshotRule::UnknownCritical,
+        );
+        // a cut at the end: a renamed snapshot has no torn tail
+        let mut b = seg(&good);
+        b.truncate(b.len() - 1);
+        assert_eq!(
+            scan_snapshot(&b, 12),
+            Err(SnapshotInvalid {
+                offset: at(&good, 6),
+                rule: SnapshotRule::Frame
+            })
+        );
+        assert!(
+            matches!(
+                scan_snapshot(&[], 12),
+                Err(SnapshotInvalid {
+                    offset: 0,
+                    rule: SnapshotRule::Header
+                })
+            ),
+            "an empty snapshot"
+        );
+    }
+
+    /// SEAM-19 0.44: `0x8002` is a known critical type, so the scan keeps it (the store decides where it is legal);
+    /// before 0.44 it was unknown and made the journal read-only (the frozen oracle's case).
+    #[test]
+    fn the_0x8002_tombstone_type_is_known() {
+        let marker = Frame {
+            flags: 0,
+            seq: 2,
+            record_type: TOMBSTONE,
+            payload_version: 1,
+            payload: tombstone::encode(&Tombstone {
+                family: TOMBSTONE,
+                first_seq: 1,
+                last_seq: 1,
+                dropped: 1,
+            }),
+        };
+        let frames = vec![f(1, JOURNAL_HEADER, NONE), marker, f(3, 0x8013, BOTH)];
+        let r = run(&[seg(&frames)]);
+        assert_eq!((r.state, r.frames), (State::Writable, frames));
+    }
 
     const NONE: u16 = 0;
     const START: u16 = FLAG_BATCH_START;

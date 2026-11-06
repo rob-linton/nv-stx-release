@@ -346,6 +346,11 @@ fn a_missing_pool_root_is_not_created_at_start() {
         status.ends_with("data=not_ready (pools_not_open)"),
         "{status}"
     );
+    // pilot shortcut 7b.3 (1): the node mode is the never-entered constant, reported with no supervisor channel
+    assert!(
+        status.contains("; mode=production epoch=1; data="),
+        "{status}"
+    );
     assert!(
         std::fs::symlink_metadata(pool.join("nv-stx")).is_err(),
         "storage start created the pool root"

@@ -28,8 +28,11 @@
 //! registered (X9). `PROTOCOL_VIOLATION` closes the session in SEAM-08 §6.1; whether a bad claim ends the session is
 //! D9-4's (it owns the session), so `admit` only reports it.
 //!
-//! Not wired in D9-1 (plan §4): every build has `AuthoritySource = None` until a CP-019-backed authority exists (X8),
-//! the production peer constructor arrives with D9-4, and an admitted `Dispatch` has no engine yet.
+//! The authority is passed per call (D9 E3), never kept on the session. Since D9 E3 the bed build has a CP-019-backed
+//! one (X8): `bed_authority::ExecReads` reads one snapshot per `Dispatch` into an `ExecView` (`bed-config-source`
+//! only). Its guard digest and writer fence still fail closed (see `bed_authority`), so step 6 refuses every token
+//! until the carried guard set and SEAM-03's `WriterLock` exist. Not wired yet: the session (E4) passes the view, the
+//! production peer constructor arrives with D9-4, and an admitted `Dispatch` has no engine yet.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -56,6 +59,8 @@ use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::version::ObjectIdentity;
 use nv_stx_types::{Cbe, DomainError};
 
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod bed_authority;
 mod credits;
 mod currency;
 #[cfg(test)]
@@ -73,8 +78,9 @@ pub(crate) const SEEN_ENTRIES: usize = 2_048;
 pub(crate) struct ReadFailed;
 
 /// The receiver's current authority for exec admission (plan §2.1): the kernel's `LiveAuthority` reads plus the two
-/// SEAM-14 step 6 reads the token binds. nv-stx-storage implements it over CP-019 (X8); until then no product code
-/// builds one, and [`AuthoritySource`] is `None`.
+/// SEAM-14 step 6 reads the token binds. nv-stx-storage implements it over CP-019 (X8) in the bed build:
+/// `bed_authority::ExecView` (D9 E3), whose step 6 reads still fail closed. Every other build has none, and
+/// [`AuthoritySource`] is `None`.
 pub(crate) trait ExecAuthority: LiveAuthority + Send + Sync {
     /// The SEAM-14 §3.12 guard digest of the bucket's current guard set, in a scope that owns it.
     fn guard_digest(
@@ -100,10 +106,11 @@ pub(crate) trait ExecAuthority: LiveAuthority + Send + Sync {
     ) -> Result<Option<CommitId>, ReadFailed>;
 }
 
-/// The worker's authority source. `None` refuses every `Dispatch` before anything is decoded (plan §2.1): a
-/// `LiveAuthority` answering `None` cannot stand for "down", because `revalidate` reads that as the concealed
-/// "not yours".
-pub(crate) type AuthoritySource = Option<Arc<dyn ExecAuthority>>;
+/// One call's authority (D9 E3): the view read for this `Dispatch` or `ReserveCredits`, passed per call and never kept
+/// on the session, so a failed read can never fall back to an earlier call's view. `None` refuses before anything is
+/// decoded (plan §2.1): a `LiveAuthority` answering `None` cannot stand for "down", because `revalidate` reads that as
+/// the concealed "not yours".
+pub(crate) type AuthoritySource<'a> = Option<&'a dyn ExecAuthority>;
 
 /// This worker as the token's holder and the context's issuer.
 #[derive(Clone, Copy, Debug)]
@@ -364,7 +371,6 @@ pub(crate) struct ExecSession {
     peer: AuthenticatedPeer,
     cap_key: SessionCapKey,
     local: LocalExec,
-    authority: AuthoritySource,
     credits: Arc<WorkerCredits>,
     session: Option<SessionId>,
     seen: SeenTable,
@@ -394,7 +400,6 @@ impl ExecSession {
         peer: AuthenticatedPeer,
         cap_key: SessionCapKey,
         local: LocalExec,
-        authority: AuthoritySource,
         credits: Arc<WorkerCredits>,
         epoch: Instant,
         limits: ExecLimits,
@@ -404,7 +409,6 @@ impl ExecSession {
             peer,
             cap_key,
             local,
-            authority,
             credits,
             session,
             seen: SeenTable::new(limits.seen_entries),
@@ -423,11 +427,12 @@ impl ExecSession {
     /// `ReserveCredits` (SEAM-08 §3.9) on this session, after the same rows 0 and 1 as a `Dispatch`.
     pub(crate) fn reserve_credits(
         &mut self,
+        authority: AuthoritySource<'_>,
         env: &proto::Envelope,
         r: &px::ReserveCredits,
         now: Instant,
     ) -> Result<px::CreditGrant, Refused> {
-        if self.authority.is_none() {
+        if authority.is_none() {
             return Err(refused(
                 AdmitCheck::Authority,
                 RpcStatus::AuthorityUnavailable,
@@ -535,6 +540,7 @@ fn revalidate_refusal(e: DomainError) -> Refused {
 /// SEAM-14 step 4 first sight of a token that reached step 4 (a consequence of SEAM-14's step order; plan §7).
 pub(crate) fn admit(
     s: &mut ExecSession,
+    authority: AuthoritySource<'_>,
     env: &proto::Envelope,
     d: &px::Dispatch,
     kind: TargetKind,
@@ -542,7 +548,7 @@ pub(crate) fn admit(
 ) -> Result<Admission, Refused> {
     // 0: no authority, no admission; refused before anything is decoded (SEAM-08 §6.1 status 12: fail closed)
     // SEAM-14 INV-AUZ-48: nothing stands in for a missing authority; with none, every Dispatch is refused
-    let Some(source) = s.authority.clone() else {
+    let Some(source) = authority else {
         return Err(refused(
             AdmitCheck::Authority,
             RpcStatus::AuthorityUnavailable,
@@ -652,7 +658,7 @@ pub(crate) fn admit(
         ops,
     };
     let currency = currency::Currency {
-        authority: &*source,
+        authority: source,
         local_admission: s.local.service.admission,
         revoked: &s.revoked,
     };
@@ -664,7 +670,7 @@ pub(crate) fn admit(
     }
     // SEAM-02 INV-DM-09: (d) a claim is re-validated and a fresh context minted, never converted
     let budget = RemainingBudget::from_millis(env.budget_ms).ok_or_else(structure)?;
-    let live_authority: &dyn LiveAuthority = &*source;
+    let live_authority: &dyn LiveAuthority = source;
     let ctx = authority::revalidate(
         &claim,
         &s.peer,

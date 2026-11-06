@@ -71,6 +71,7 @@ pub(crate) fn lb_s3_spec() -> ListenerSpec {
         },
         default_port: Some(LB_S3_DEFAULT_PORT),
         default_socket: None,
+        socket_mode: None,
         tls_policy: Some("tls.s3"),
         preauth: PreAuthClass::S3,
         enabled_when: EnableCondition::ProviderInstalled("cp-021"),
@@ -328,12 +329,22 @@ pub(crate) fn refuse(tcp: tokio::net::TcpStream) {
     drop(tcp);
 }
 
+/// The S3 front end a listener hands its connections to (P5-3d-2): CP-021's pipeline in a build with it, nothing in a
+/// zero-plugin build (whose connections keep #608's not-ready 503, SEAM-07 §3.26).
+#[cfg(feature = "provider-cp-021")]
+pub(crate) type FrontEnd = Arc<crate::pipeline::Pipeline>;
+/// The S3 front end a listener hands its connections to: none without CP-021.
+#[cfg(not(feature = "provider-cp-021"))]
+pub(crate) type FrontEnd = Infallible;
+
 /// The accept loop of `lb.s3`. It never returns: the caller drops it (closing the listener and every connection, whose
-/// tasks the `JoinSet` owns) when the session ends or a stop signal arrives.
+/// tasks the `JoinSet` owns) when the session ends or a stop signal arrives. With `front`, each connection is the S3
+/// front end's ([`crate::pipeline::connection`]); without it, #608's not-ready 503 ([`respond::connection`]).
 pub(crate) async fn run(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     limits: Limits,
+    front: Option<FrontEnd>,
 ) -> Infallible {
     let gate = gate::Gate::new(limits);
     let mut tasks = JoinSet::new();
@@ -346,11 +357,31 @@ pub(crate) async fn run(
                     Ok(permit) => {
                         let acceptor = acceptor.clone();
                         let gate = Arc::clone(&gate);
+                        #[cfg_attr(
+                            not(feature = "provider-cp-021"),
+                            allow(
+                                clippy::clone_on_copy,
+                                reason = "without CP-021 FrontEnd is Infallible (always None); with it, an Arc"
+                            )
+                        )]
+                        let front = front.clone();
                         tasks.spawn(async move {
                             let entropy = respond::Entropy::new();
-                            respond::connection(tcp, acceptor, gate, limits, permit, entropy)
+                            match front {
+                                #[cfg(feature = "provider-cp-021")]
+                                Some(p) => crate::pipeline::connection::connection(
+                                    tcp, peer, acceptor, gate, limits, permit, entropy, p,
+                                )
                                 .await
-                                .log();
+                                .log(),
+                                #[cfg(not(feature = "provider-cp-021"))]
+                                Some(never) => match never {},
+                                None => respond::connection(
+                                    tcp, acceptor, gate, limits, permit, entropy,
+                                )
+                                .await
+                                .log(),
+                            }
                         });
                     }
                     Err(r) => {
@@ -368,8 +399,9 @@ pub(crate) async fn run(
     }
 }
 
+// The S3 front end's TLS tests (`pipeline/tests.rs`) reuse this module's fixture acceptor and client.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod held_tests;

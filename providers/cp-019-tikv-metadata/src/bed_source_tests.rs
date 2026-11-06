@@ -481,6 +481,14 @@ fn the_namespace_authority_stand_in_is_explicit_and_checked_at_load() {
         namespace: scope().namespace,
     };
     assert_eq!(src.namespace_authority(&other), None);
+    // D9 E3 (exec reads): PRESERVE the scope's endpoint rows at their generation; DENY another tenant's same
+    // namespace ID
+    let eid = EndpointId::from_bytes([0x45; 16]).unwrap();
+    assert_eq!(
+        src.endpoints_of(&scope()),
+        vec![(eid, EndpointGeneration::new(7).unwrap())]
+    );
+    assert!(src.endpoints_of(&other).is_empty());
     let provider = format!(
         "0002{}{}{}",
         "61".repeat(16),
@@ -1812,6 +1820,9 @@ fn the_shared_arc_ports_answer_as_the_by_value_source() {
     assert_eq!(arc.tenant_mirror(&other), None);
     assert_eq!(arc.namespace_owner(&other), None);
     assert_eq!(arc.namespace_authority(&other), None);
+    assert!(arc.endpoints_of(&other).is_empty());
+    assert_eq!(arc.endpoints_of(&s), by_value.endpoints_of(&s));
+    assert_eq!(arc.endpoints_of(&s), vec![(e, g7)]);
     assert!(arc.open(other, cid, &sealed).is_err());
     // DENY: an unknown endpoint generation, ring key and node
     assert_eq!(
