@@ -1621,6 +1621,73 @@ fn an_occupied_port_is_78_and_a_free_one_binds() {
     });
 }
 
+/// WP-D0-04 task 5: an absent address is waited for, not exited on. The bind is tried again on the same address every
+/// pause (the start path's is SEAM-20's `after_change` floor, 30 s); the wait is reported once; the socket is bound
+/// when the address appears, and listens only when asked. A port in use still fails at once (78), and a stop during
+/// the wait is a clean `None`.
+#[test]
+fn an_absent_address_is_waited_for_and_binds_when_it_appears() {
+    assert!(BIND_POLL >= Duration::from_secs(30));
+    rt().block_on(async {
+        let addr: SocketAddr = "192.0.2.1:9443".parse().expect("addr");
+        let pause = Duration::from_millis(100);
+        // the address "appears" on the third try: the first two are EADDRNOTAVAIL from the real bind
+        let mut tries = Vec::new();
+        let mut reported = 0;
+        let started = Instant::now();
+        let sock = bind_when_present(
+            addr,
+            |a| {
+                tries.push(a);
+                if tries.len() < 3 {
+                    bind_socket(a)
+                } else {
+                    bind_socket((Ipv4Addr::LOCALHOST, 0).into())
+                }
+            },
+            || reported += 1,
+            pause,
+            std::future::pending(),
+        )
+        .await
+        .expect("no other error")
+        .expect("bound, not stopped");
+        // only ever the configured address, the wait reported once, one pause between tries
+        assert_eq!(tries, vec![addr; 3]);
+        assert_eq!(reported, 1);
+        assert!(started.elapsed() >= pause * 2);
+        // bound, not listening: nothing accepts until listen
+        let local = sock.local_addr().expect("bound");
+        assert!(TcpStream::connect(local).await.is_err());
+        let l = listen(sock).expect("listens");
+        let (s, c) = tokio::join!(l.accept(), TcpStream::connect(local));
+        assert!(s.is_ok() && c.is_ok());
+
+        // a port in use is not waited out
+        let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("harness: bind");
+        let taken = held.local_addr().expect("addr");
+        let e = bind_when_present(taken, bind_socket, || {}, pause, std::future::pending())
+            .await
+            .expect_err("the port is taken");
+        assert_eq!((e, e.exit_code()), (BindError::InUse, 78));
+        // the start path's probe waits only on absence: a taken port goes on to the session and the bind proper
+        assert_eq!(address_present(taken), Ok(()));
+        assert_eq!(address_present(addr), Err(BindError::AddressAbsent));
+
+        // a stop while waiting: None, nothing bound
+        let r = bind_when_present(
+            addr,
+            bind_socket,
+            || {},
+            pause,
+            tokio::time::sleep(Duration::from_millis(250)),
+        )
+        .await
+        .expect("no other error");
+        assert!(r.is_none());
+    });
+}
+
 /// The SEAM-12 §3.3 row 0x0010 (L260) and the §3.7 `s3` row, read from the seam document: the restated spec and the
 /// backlog must not drift from them.
 #[test]

@@ -215,44 +215,80 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 return EXIT_SOFTWARE;
             }
         };
-        let established = tokio::select! {
-            r = session::establish(&id, &inputs, &start.session) => r,
-            () = stopped(&mut signals) => {
-                notify_stopping(&notifier);
-                tracing::info!("stop signal before the storage session formed");
-                return EXIT_OK;
+        let waiting = || {
+            if let Err(e) = notifier.status("lb.s3 waiting for its address (NET_BIND_ADDRESS_ABSENT)") {
+                tracing::warn!(error = %e, "STATUS= cannot be sent");
             }
         };
-        // §0 (b): no READY without a Ready storage session
-        let ready = match established {
-            Ok(r) => r,
-            Err(e) => {
-                e.log("start");
-                return e.exit_code();
-            }
-        };
-        let n = ready.negotiated();
-        tracing::info!(
-            features = ?n.features,
-            major = n.major,
-            max_frame_body = n.limits.max_frame_body,
-            cap_key_id = ready.cap_key_id(),
-            permit_key_generation = ?ready.permit_key_generation(),
-            "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
-        );
         // D9-4c PILOT: the exec path's further sessions, each its own HELLO and keys, all before READY
         #[cfg(feature = "provider-cp-021")]
         let mut more = Vec::new();
-        #[cfg(feature = "provider-cp-021")]
-        for _ in 1..cfg.exec_sessions {
-            match session::establish(&id, &inputs, &start.session).await {
-                Ok(r) => more.push(r),
+        let ready = loop {
+            let established = tokio::select! {
+                r = session::establish(&id, &inputs, &start.session) => r,
+                () = stopped(&mut signals) => {
+                    notify_stopping(&notifier);
+                    tracing::info!("stop signal before the storage session formed");
+                    return EXIT_OK;
+                }
+            };
+            // §0 (b): no READY without a Ready storage session
+            let ready = match established {
+                Ok(r) => r,
                 Err(e) => {
-                    e.log("start (exec pool)");
+                    e.log("start");
+                    return e.exit_code();
+                }
+            };
+            let n = ready.negotiated();
+            tracing::info!(
+                features = ?n.features,
+                major = n.major,
+                max_frame_body = n.limits.max_frame_body,
+                cap_key_id = ready.cap_key_id(),
+                permit_key_generation = ?ready.permit_key_generation(),
+                "storage session ready (HELLO, HELLO_ACK, HELLO_FINISH)"
+            );
+            #[cfg(feature = "provider-cp-021")]
+            for _ in 1..cfg.exec_sessions {
+                match session::establish(&id, &inputs, &start.session).await {
+                    Ok(r) => more.push(r),
+                    Err(e) => {
+                        e.log("start (exec pool)");
+                        return e.exit_code();
+                    }
+                }
+            }
+            if serve::address_present(listener.addr).is_ok() {
+                break ready;
+            }
+            // WP-D0-04 task 5: lb.s3's address is absent. Waited for (READY withheld, STATUS= says why, a try every
+            // 30 s), never exited on or bound elsewhere. The sessions are closed first, since nothing drives them
+            // until READY and they would idle out, and formed afresh once the address is there
+            drop(ready);
+            #[cfg(feature = "provider-cp-021")]
+            more.clear();
+            match serve::bind_when_present(
+                listener.addr,
+                serve::address_present,
+                waiting,
+                serve::BIND_POLL,
+                stopped(&mut signals),
+            )
+            .await
+            {
+                Ok(Some(())) => {}
+                Ok(None) => {
+                    notify_stopping(&notifier);
+                    tracing::info!("stop signal while lb.s3 waited for its address");
+                    return EXIT_OK;
+                }
+                Err(e) => {
+                    e.log(listener.addr);
                     return e.exit_code();
                 }
             }
-        }
+        };
         // §0 (c): no READY without lb.s3 bound; the session is dropped (closed) with a refusal
         let bound = match serve::bind(listener.addr) {
             Ok(b) => b,

@@ -9,7 +9,8 @@
 //! In order:
 //! 1. [`Inputs::load`], at load (a refusal is exit 78, before any HELLO or bind): the SNI names from the `lb.s3` leaf's
 //!    SAN, nv-stx-net's bed-file resolver, nv-stx-net's `tls.s3` configuration and the SEAM-12 §3.4 bind plan;
-//! 2. [`bind`], after the storage session is Ready (XO D-R2's interim bind, until the P4b `Binder`);
+//! 2. [`bind`], after the storage session is Ready (XO D-R2's interim bind, until the P4b `Binder`); an absent address
+//!    is first waited for with the sessions closed ([`bind_when_present`] over [`address_present`], WP-D0-04 task 5);
 //! 3. [`run`]: the accept loop, behind the interim pre-authentication gate ([`gate`]).
 
 use core::convert::Infallible;
@@ -282,7 +283,8 @@ impl BindError {
     }
 
     /// The exit status (plan P5-3d-0 "Bind errors", §6 M14): 78 for the port in use (`after_change`: never a restart
-    /// loop), an absent address (§3.4 step 5) and a privileged port; 70 for anything else.
+    /// loop), an absent address (§3.4 step 5) and a privileged port; 70 for anything else. At start an absent address
+    /// is waited out instead ([`bind_when_present`]), so its 78 is never the start path's exit.
     pub(crate) fn exit_code(self) -> u8 {
         match self {
             BindError::InUse | BindError::AddressAbsent | BindError::Denied => 78,
@@ -302,11 +304,41 @@ impl BindError {
     }
 }
 
-/// Binds `lb.s3` on the planned address (XO D-R2's interim, after the storage session is Ready).
+/// Binds `lb.s3` on the planned address and listens ([`bind_socket`], then [`listen`]).
 ///
 /// # Errors
 /// The [`BindError`] of the socket call that failed.
 pub(crate) fn bind(addr: SocketAddr) -> Result<TcpListener, BindError> {
+    listen(bind_socket(addr)?)
+}
+
+/// Listens on a socket [`bind_socket`] bound.
+///
+/// # Errors
+/// The [`BindError`] of `listen`.
+pub(crate) fn listen(sock: TcpSocket) -> Result<TcpListener, BindError> {
+    sock.listen(ACCEPT_BACKLOG)
+        .map_err(|e| BindError::from_io(&e))
+}
+
+/// Whether the planned address is on this host now: a probe socket is bound and dropped, never listened on (WP-D0-04
+/// task 5). Only `AddressAbsent` is an error; any other refusal is left to the bind proper, which reports it as
+/// before.
+///
+/// # Errors
+/// [`BindError::AddressAbsent`].
+pub(crate) fn address_present(addr: SocketAddr) -> Result<(), BindError> {
+    match bind_socket(addr) {
+        Err(BindError::AddressAbsent) => Err(BindError::AddressAbsent),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// Creates the `lb.s3` socket and binds it to the planned address, without listening.
+///
+/// # Errors
+/// The [`BindError`] of the socket call that failed.
+pub(crate) fn bind_socket(addr: SocketAddr) -> Result<TcpSocket, BindError> {
     let e = |e: std::io::Error| BindError::from_io(&e);
     // SEAM-12 INV-NET-05: interim (XO D-R2): the plan is nv-stx-net's plan_bind; this socket is created here until the
     // P4b Binder, which adds §3.4 step 5 (the address on the named interface) and step 9 (the inventory and audit)
@@ -319,7 +351,65 @@ pub(crate) fn bind(addr: SocketAddr) -> Result<TcpListener, BindError> {
     sock.set_reuseaddr(true).map_err(e)?;
     // SEAM-12 OD-NET-06: the port is the override or the §3.3 default (443), the recommended default; never another
     sock.bind(addr).map_err(e)?;
-    sock.listen(ACCEPT_BACKLOG).map_err(e)
+    Ok(sock)
+}
+
+/// The pause between two tries of an absent address ([`bind_when_present`]): SEAM-20 §3.10's `after_change` floor,
+/// "Poll ≥ 30 s", never a tight loop.
+pub(crate) const BIND_POLL: Duration = Duration::from_secs(30);
+
+/// Runs `try_bind` (the start path's [`address_present`]), waiting while the address is absent (WP-D0-04 task 5).
+/// `on_absent` runs once, when the wait starts (the caller's `STATUS=`).
+///
+/// SEAM-12 §6 classes `NET_BIND_ADDRESS_ABSENT` `after_change`: an explicit, actionable failure that is retried after a
+/// network change. So the lb neither exits (a 78 is never restarted, and the address may come up later) nor binds
+/// anything else: it logs the code once, withholds READY and tries the same address again every `pause` (the caller
+/// passes [`BIND_POLL`]), until the address is there or `stop` completes. The caller closes its storage sessions before
+/// it waits and forms them afresh after, so no idle session is carried into READY.
+///
+/// # Errors
+/// Any other [`BindError`] at once (a port in use is never waited out: `after_change` on the operator's side).
+/// `Ok(None)`: `stop` completed first.
+pub(crate) async fn bind_when_present<T, S>(
+    addr: SocketAddr,
+    mut try_bind: impl FnMut(SocketAddr) -> Result<T, BindError>,
+    mut on_absent: impl FnMut(),
+    pause: Duration,
+    stop: S,
+) -> Result<Option<T>, BindError>
+where
+    S: core::future::Future<Output = ()>,
+{
+    tokio::pin!(stop);
+    let mut waiting = false;
+    loop {
+        match try_bind(addr) {
+            Ok(l) => {
+                if waiting {
+                    tracing::info!(listener = LB_S3_NAME, %addr, "lb.s3's address is present now");
+                }
+                return Ok(Some(l));
+            }
+            Err(BindError::AddressAbsent) => {
+                if !waiting {
+                    // SEAM-12 INV-NET-05: the same address only, never a wildcard or another one; no IP_FREEBIND
+                    tracing::warn!(
+                        listener = LB_S3_NAME,
+                        %addr,
+                        err.code = BindError::AddressAbsent.code().and_then(ErrorCode::name),
+                        "lb.s3's address is not on this host; waiting for it, READY withheld"
+                    );
+                    on_absent();
+                    waiting = true;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            () = &mut stop => return Ok(None),
+        }
+    }
 }
 
 /// Closes a refused connection with a TCP reset (SEAM-07 §3.3 "Refuse accept (TCP RST)"): nothing is rendered.
