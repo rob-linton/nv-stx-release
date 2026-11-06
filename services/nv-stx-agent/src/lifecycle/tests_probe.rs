@@ -3,10 +3,15 @@
 //! injection bit), and the snapshot's all-missing-named refusal (fail closed, never a default, never an empty fact).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test module; SEAM-01 §3.11
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use nv_stx_config::bom::{BomExpectation, Dimension, Mismatch};
+use nv_stx_config::bootstrap::PresetRef;
 use nv_stx_package::DeploymentProfile;
+
+use super::{EX_UNAVAILABLE, StartupError};
 
 use super::facts::ProbeSnapshot;
 use super::probe::{
@@ -46,7 +51,7 @@ fn injected(r: &Path) -> PlatformProber {
     PlatformProber::bed_probe_root(r)
 }
 
-/// The fsp01 card's OS-level files (values from the r2 BOM; layout of Ubuntu 24.04).
+/// The fsp01 card's OS-level files (values from the r2 and r3 BOMs, which agree on them; layout of Ubuntu 24.04).
 fn fsp01_like(root: &Path) {
     put(root, "proc/sys/kernel/osrelease", b"6.8.0-1030-bluefield\n");
     put(
@@ -86,7 +91,7 @@ fn fsp01_like(root: &Path) {
     );
 }
 
-/// The r2 BOM's card facts in the test-only card-facts grammar (values from the BOM, read by [`oracle`]).
+/// The r3 BOM's card facts in the test-only card-facts grammar (values from the BOM, read by [`oracle`]).
 fn card_facts_text(b: &oracle::Bom) -> String {
     format!(
         "part_number={}\npsid={}\ngeneration={}\nexecution_mode={}\nfirmware={}\nbsp={}\ndoca={}\n",
@@ -94,7 +99,8 @@ fn card_facts_text(b: &oracle::Bom) -> String {
     )
 }
 
-/// The BOM strings the probes must reproduce, read from the committed r2 record by plain text search (independent of
+/// The BOM strings the probes must reproduce, read from the committed r3 record (r2 with the part number in the DMI
+/// form the probe reads; every other string is r2's) by plain text search (independent of
 /// both the probes and nv-stx-config's parser).
 mod oracle {
     pub(super) struct Bom {
@@ -114,9 +120,9 @@ mod oracle {
     pub(super) fn read() -> Bom {
         let text = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw"),
+                .join("../../evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw"),
         )
-        .unwrap_or_else(|e| panic!("harness: the fsp01 r2 BOM is not readable (NO DATA): {e}"));
+        .unwrap_or_else(|e| panic!("harness: the fsp01 r3 BOM is not readable (NO DATA): {e}"));
         let field = |key: &str| -> String {
             let needle = format!("\"{key}\": \"");
             let at = text
@@ -148,10 +154,10 @@ fn each_probe_reads_the_fsp01_bom_form_under_the_injected_root() {
     let r = root("ok");
     fsp01_like(&r);
     let p = injected(&r);
-    // the oracle is the r2 BOM's recorded strings (bom.json.raw), never the probe code
+    // the oracle is the r3 BOM's recorded strings (bom.json.raw), never the probe code
     let bom = oracle::read();
     assert_eq!(p.kernel().unwrap(), bom.kernel);
-    assert_eq!(bom.kernel, "6.8.0-1030-bluefield", "harness: r2 BOM kernel");
+    assert_eq!(bom.kernel, "6.8.0-1030-bluefield", "harness: r3 BOM kernel");
     assert_eq!(p.glibc().unwrap(), bom.glibc);
     assert_eq!(p.systemd().unwrap(), bom.systemd);
     assert_eq!(p.cgroup_mode().unwrap(), bom.cgroup_mode);
@@ -425,9 +431,9 @@ fn a_symlink_out_of_the_probe_root_is_refused() {
     let _ = std::fs::remove_dir_all(outside);
 }
 
-/// The XO's fail-closed rule: the card facts have no ruled production source, so on a host with every OS fact readable
-/// the snapshot still refuses, naming ALL the card facts at once; on an empty root every fact is named. Never a
-/// default. `cpu_features` with no cpuinfo is no features (fail closed at step 5), so it is never named.
+/// The XO's fail-closed rule: on an empty root every fact is named at once, by the injected prober and by the
+/// production card prober (no injection bit) alike; never a default. Host-independent: no probe reads the build host's
+/// `/`. `cpu_features` with no cpuinfo is no features (fail closed at step 5), so it is never named.
 #[test]
 fn the_snapshot_names_every_missing_fact_at_once() {
     let empty = root("empty");
@@ -456,19 +462,15 @@ fn the_snapshot_names_every_missing_fact_at_once() {
         shown.contains("card.psid (absent)") && shown.contains("os.kernel (absent)"),
         "{shown}"
     );
-    let _ = std::fs::remove_dir_all(empty);
 
-    // the production prober is the same code over `/`: the part number and DOCA have no source of the BOM's form, so
-    // they are absent on any host (the other card facts depend on the host's sysfs: the tests below pin them)
-    let prod = snapshot(&PlatformProber::production()).unwrap_err();
-    for fact in ["card.part_number", "doca.release"] {
-        assert!(
-            prod.facts
-                .iter()
-                .any(|(n, why)| *n == fact && *why == ProbeError::Absent),
-            "{fact}: {prod}"
-        );
-    }
+    // the production card prober (no injection bit: every card fact from the card's own files, in every build) over
+    // the same empty root, never over the build host's `/`, whose sysfs and DMI vary by host: it too names every fact
+    // at once, all absent, and invents none
+    let e = snapshot(&PlatformProber::uninjected_for_test(&empty)).unwrap_err();
+    let uninjected: Vec<&str> = e.facts.iter().map(|(n, _)| *n).collect();
+    assert_eq!(uninjected, names, "{e}");
+    assert!(e.facts.iter().all(|(_, why)| *why == ProbeError::Absent));
+    let _ = std::fs::remove_dir_all(empty);
 }
 
 const CARD_NAMES: [&str; 7] = [
@@ -627,14 +629,20 @@ fn fsp01_card_root(tag: &str) -> PathBuf {
     }
     let r = root(tag);
     fsp01_like(&r);
-    copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/card-facts-fsp01/sys"),
-        &r.join("sys"),
-    );
+    for top in ["sys", "opt"] {
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/card-facts-fsp01")
+                .join(top),
+            &r.join(top),
+        );
+    }
     for f in [
         "sys/class/infiniband/mlx5_3/fw_ver",
         "sys/class/net/pf0hpf/phys_port_name",
         "sys/devices/virtual/dmi/id/bios_version",
+        "sys/devices/virtual/dmi/id/product_sku",
+        "opt/mellanox/doca/VERSION",
     ] {
         assert!(
             r.join(f).is_file(),
@@ -649,12 +657,52 @@ fn card_prober(r: &Path) -> PlatformProber {
     PlatformProber::uninjected_for_test(r)
 }
 
-/// EX-D0-02: on fsp01's captured sysfs the five card facts with a plain-file source come out in exactly the r2 BOM's
-/// form (the oracle is the committed BOM, never the probe or the fixture), and the part number and DOCA stay absent
-/// even though DMI `product_sku` is there: its form is not the BOM's, and none is normalised. The snapshot then names
-/// exactly those two (exit 78).
+/// The two values the redacted unprivileged fsp01 capture of 6 November 2026 recorded for the part number and DOCA
+/// (`evidence/runs/ex-d0-02-card-facts-fsp01-20261106/card-facts-unpriv.txt`), read by plain text search: the
+/// `product_sku: ` line of the `== dmi` block, and the content line `cat` printed after the listing of the DOCA
+/// install directory, the last line before `== dmi`. Independent of the probes and of the fixture files.
+mod capture {
+    pub(super) struct Facts {
+        pub(super) product_sku: String,
+        pub(super) doca_version: String,
+    }
+    pub(super) fn read() -> Facts {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../../evidence/runs/ex-d0-02-card-facts-fsp01-20261106/card-facts-unpriv.txt",
+            ),
+        )
+        .unwrap_or_else(|e| panic!("harness: the fsp01 capture is not readable (NO DATA): {e}"));
+        let lines: Vec<&str> = text.lines().collect();
+        let sku: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("product_sku: "))
+            .collect();
+        assert_eq!(sku.len(), 1, "harness: one product_sku line (NO DATA)");
+        let dmi = lines
+            .iter()
+            .position(|l| *l == "== dmi")
+            .expect("harness: no `== dmi` block (NO DATA)");
+        // the listing shows a root-owned 0644 `VERSION` of 9 bytes (8 characters and the newline)
+        assert!(
+            lines[..dmi].iter().any(|l| l.starts_with("-rw-r--r--")
+                && l.contains(" root root    9 ")
+                && l.ends_with(" VERSION")),
+            "harness: the capture lists no root-owned 0644 9-byte VERSION (NO DATA)"
+        );
+        Facts {
+            product_sku: sku[0].to_owned(),
+            doca_version: lines[dmi - 1].to_owned(),
+        }
+    }
+}
+
+/// EX-D0-02: on fsp01's captured files all seven card facts come out: the five sysfs ones in exactly the BOM's form
+/// (oracle: the committed r3 BOM, whose five are r2's), the part number as DMI `product_sku` and DOCA as the install's
+/// `VERSION` (oracle: the capture's own lines; r3 records the same DMI form, XO ruling (b) of 7 November 2026). The
+/// snapshot then completes.
 #[test]
-fn ex_d0_02_fsp01s_sysfs_gives_the_bom_form_of_five_card_facts() {
+fn ex_d0_02_fsp01s_files_give_all_seven_card_facts() {
     let r = fsp01_card_root("cf-fsp01");
     let p = card_prober(&r);
     let bom = oracle::read();
@@ -672,24 +720,234 @@ fn ex_d0_02_fsp01s_sysfs_gives_the_bom_form_of_five_card_facts() {
             bom.bsp.as_str()
         ),
         ("MT_0000000884", "32.50.1002", "bf3", "dpu", "4.16.0.14075"),
-        "harness: r2 BOM card facts"
+        "harness: r3 BOM card facts"
     );
-    let sku = std::fs::read_to_string(r.join("sys/devices/virtual/dmi/id/product_sku")).unwrap();
-    assert_ne!(
-        sku.trim_end(),
-        bom.part_number,
-        "harness: the DMI SKU form differs from the BOM's"
+    let cap = capture::read();
+    assert_eq!(
+        (cap.product_sku.as_str(), cap.doca_version.as_str()),
+        ("900-9D3B6-00CV-AA0", "3.5.0098"),
+        "harness: capture part number and DOCA"
     );
-    assert_eq!(p.card("part_number"), Err(ProbeError::Absent));
+    assert_eq!(p.card("part_number").unwrap(), cap.product_sku);
+    assert_eq!(p.card("doca").unwrap(), cap.doca_version);
+    // the capture's DOCA is the BOM's `doca.release` and its SKU the r3 BOM's `card.part_number`
+    assert_eq!(cap.doca_version, bom.doca, "harness: capture DOCA = BOM");
+    assert_eq!(
+        cap.product_sku, bom.part_number,
+        "harness: capture SKU = r3"
+    );
+    let s = snapshot(&p).unwrap();
+    assert_eq!(s.card_part_number, cap.product_sku);
+    assert_eq!(s.doca.as_deref(), Some(cap.doca_version.as_str()));
+    assert_eq!(
+        (
+            s.card_psid.as_str(),
+            s.firmware.as_str(),
+            s.card_generation.as_str(),
+            s.execution_mode.as_str(),
+            s.bsp.as_str()
+        ),
+        (
+            bom.psid.as_str(),
+            bom.firmware.as_str(),
+            bom.generation.as_str(),
+            bom.execution_mode.as_str(),
+            bom.bsp.as_str()
+        )
+    );
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02 DENY: a DOCA `VERSION` outside `<digits>(.<digits>)+` (the dpkg-style `3.5.0098-1`, a prefix, an empty
+/// segment, inner or extra whitespace, a second line, over 64 bytes) is unreadable, never cut into the release; a
+/// missing file is absent. PRESERVE: the captured content, with or without its newline, gives the release.
+#[test]
+fn ex_d0_02_a_doca_version_not_in_release_form_is_unreadable() {
+    let r = fsp01_card_root("cf-doca");
+    let p = card_prober(&r);
+    let f = "opt/mellanox/doca/VERSION";
+    assert_eq!(p.card("doca").unwrap(), "3.5.0098");
+    for bad in [
+        &b"3.5.0098-1\n"[..],
+        b"3.5.0098-1",
+        b"v3.5.0098\n",
+        b"3\n",
+        b"3..5\n",
+        b".3.5\n",
+        b"3.5.\n",
+        b"3.5.0098 \n",
+        b"3.5.0098\n\n",
+        b"3.5.0098\r\n",
+        b"\n",
+        b"",
+    ] {
+        put(&r, f, bad);
+        assert_eq!(
+            p.card("doca"),
+            Err(ProbeError::Unreadable),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    let long = format!("{}\n", ["1"; 33].join("."));
+    assert_eq!(long.len(), 66, "harness: 65-byte value");
+    put(&r, f, long.as_bytes());
+    assert_eq!(p.card("doca"), Err(ProbeError::Unreadable));
+    let at_cap = format!("{}.12\n", ["1"; 31].join("."));
+    assert_eq!(at_cap.len(), 65, "harness: 64-byte value");
+    put(&r, f, at_cap.as_bytes());
+    assert_eq!(p.card("doca").unwrap(), at_cap.trim_end());
+    put(&r, f, b"3.5.0098");
+    assert_eq!(p.card("doca").unwrap(), "3.5.0098");
+    std::fs::remove_file(r.join(f)).unwrap();
     assert_eq!(p.card("doca"), Err(ProbeError::Absent));
     let e = snapshot(&p).unwrap_err();
+    assert_eq!(e.facts, [("doca.release", ProbeError::Absent)], "{e}");
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02 DENY: no DMI `product_sku` is an absent part number, never a default and never the VPD form; an empty,
+/// over-long or non-printable one is unreadable. PRESERVE: the captured SKU gives the part number.
+#[test]
+fn ex_d0_02_without_a_product_sku_the_part_number_is_absent() {
+    let r = fsp01_card_root("cf-sku");
+    let p = card_prober(&r);
+    let f = "sys/devices/virtual/dmi/id/product_sku";
+    assert_eq!(p.card("part_number").unwrap(), "900-9D3B6-00CV-AA0");
+    for bad in [
+        &b"\n"[..],
+        b"",
+        b"900-9D3B6\t00CV-AA0\n",
+        b"900-9D3B6-00CV-AA0\n\n",
+        &[b'9'; 65][..],
+    ] {
+        put(&r, f, bad);
+        assert_eq!(
+            p.card("part_number"),
+            Err(ProbeError::Unreadable),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    put(&r, f, &[b'9'; 64]);
+    assert_eq!(p.card("part_number").unwrap(), "9".repeat(64));
+    std::fs::remove_file(r.join(f)).unwrap();
+    assert_eq!(p.card("part_number"), Err(ProbeError::Absent));
+    let e = snapshot(&p).unwrap_err();
+    assert_eq!(e.facts, [("card.part_number", ProbeError::Absent)], "{e}");
+    // the other DMI facts do not depend on it
+    assert_eq!(p.card("bsp").unwrap(), "4.16.0.14075");
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02 end to end through the presets the core package ships (`packaging/core/share`; the XO's ruling (a) of
+/// 7 November 2026). ALLOW: the production card prober's snapshot of fsp01's captured files passes the preflight
+/// against r3, which `empty-core@2` binds. DENY on the real record: `empty-core@1` still resolves, still binds r2, and
+/// r2 refuses the same snapshot with exit 69 on `card.part_number` alone (VPD form expected, DMI form found). The
+/// resolved BOMs are checked against the committed evidence records, never the shipped copies alone.
+#[test]
+fn ex_d0_02_r3_admits_the_fsp01_snapshot_and_r2_refuses_it_on_the_part_number() {
+    let r = fsp01_card_root("cf-preflight");
+    let s = snapshot(&card_prober(&r)).unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let share = repo.join("packaging/core/share");
+    let evidence = |rev: &str| {
+        BomExpectation::from_json(
+            &std::fs::read_to_string(repo.join(format!(
+                "evidence/bom/bf3-b3220-fsp01-dev-{rev}/bom.json.raw"
+            )))
+            .unwrap_or_else(|e| panic!("harness: BOM {rev} unreadable (NO DATA): {e}")),
+        )
+        .unwrap()
+    };
+    let preset = |revision: u32| PresetRef {
+        name: "empty-core".into(),
+        revision: NonZeroU32::new(revision).unwrap(),
+    };
+
+    let r3 = super::preset::resolve(&share, &preset(2)).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    assert_eq!(r3, evidence("r3"));
+    let (node, platform) = super::facts::admit(&r3, &s).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(node.part_number, "900-9D3B6-00CV-AA0");
+    assert_eq!(node.doca.as_deref(), Some("3.5.0098"));
+    assert_eq!(platform.card, "bf3-b3220");
+
+    let r2 = super::preset::resolve(&share, &preset(1)).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    assert_eq!(r2, evidence("r2"));
+    let e = super::facts::admit(&r2, &s).unwrap_err();
+    assert_eq!(e.exit_code(), EX_UNAVAILABLE, "{e}");
+    match &e {
+        StartupError::Platform(p) => assert_eq!(
+            p.mismatches,
+            [Mismatch {
+                dimension: Dimension::CardPart,
+                expected: Some("900-9D3B6-00CV-A_Ax".into()),
+                found: Some("900-9D3B6-00CV-AA0".into()),
+            }],
+            "{e}"
+        ),
+        other => panic!("expected Platform, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// `--probe-facts`'s report (`report_for`): one line per probed fact in probe order, from the same reads as the
+/// snapshot. On the fsp01 fixture every line has a value, the card ones equal the snapshot's fields, and the snapshot
+/// completes; with the host-PF representors removed exactly `card.execution_mode` is absent in both.
+#[test]
+fn the_fact_report_lists_every_fact_in_order_from_the_snapshot_reads() {
+    let r = fsp01_card_root("cf-report");
+    let (lines, s) = super::probe::report_for(&card_prober(&r), DeploymentProfile::Bluefield);
+    let s = s.unwrap();
+    let names: Vec<&str> = lines.iter().map(|(n, _)| *n).collect();
     assert_eq!(
-        e.facts,
+        names,
         [
-            ("card.part_number", ProbeError::Absent),
-            ("doca.release", ProbeError::Absent)
-        ],
-        "{e}"
+            "triple",
+            "os",
+            "os.kernel",
+            "os.glibc",
+            "os.systemd",
+            "os.cgroup_mode",
+            "cpu_features",
+            "card.part_number",
+            "card.psid",
+            "card.generation",
+            "card.execution_mode",
+            "firmware",
+            "os.bsp",
+            "doca.release",
+        ]
+    );
+    let value = |name: &str| {
+        lines
+            .iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, v)| v.clone().ok())
+            .unwrap()
+    };
+    assert_eq!(value("card.part_number"), s.card_part_number);
+    assert_eq!(value("card.psid"), s.card_psid);
+    assert_eq!(value("card.execution_mode"), s.execution_mode);
+    assert_eq!(Some(value("doca.release")), s.doca);
+    assert_eq!(value("os.kernel"), s.kernel);
+    assert_eq!(value("cpu_features"), "", "no cpuinfo: no features");
+    for dev in ["pf0hpf", "pf1hpf"] {
+        std::fs::remove_dir_all(r.join("sys/class/net").join(dev)).unwrap();
+    }
+    let (lines, s) = super::probe::report_for(&card_prober(&r), DeploymentProfile::Bluefield);
+    let missing: Vec<(&str, ProbeError)> = lines
+        .iter()
+        .filter_map(|(n, v)| v.as_ref().err().map(|e| (*n, *e)))
+        .collect();
+    assert_eq!(
+        missing,
+        [("card.execution_mode", ProbeError::Absent)],
+        "{lines:?}"
+    );
+    assert_eq!(
+        s.unwrap_err().facts,
+        [("card.execution_mode", ProbeError::Absent)]
     );
     let _ = std::fs::remove_dir_all(r);
 }
@@ -829,17 +1087,25 @@ fn ex_d0_02_class_directories_are_bounded_and_stay_below_the_root() {
 fn ex_d0_02_the_bed_file_wins_only_for_the_injected_prober() {
     let r = fsp01_card_root("cf-bed");
     let bom = oracle::read();
-    let text =
-        card_facts_text(&bom).replace(&format!("firmware={}", bom.firmware), "firmware=99.99.9999");
+    let text = card_facts_text(&bom)
+        .replace(&format!("firmware={}", bom.firmware), "firmware=99.99.9999")
+        .replace(
+            &format!("part_number={}", bom.part_number),
+            "part_number=900-TEST-FILE",
+        );
     assert!(
-        text.contains("firmware=99.99.9999\n"),
-        "harness: file firmware"
+        text.contains("firmware=99.99.9999\n") && text.contains("part_number=900-TEST-FILE\n"),
+        "harness: file firmware and part number"
     );
     put(&r, "nv-stx-test/card-facts", text.as_bytes());
     assert_eq!(injected(&r).card("firmware").unwrap(), "99.99.9999");
+    assert_eq!(injected(&r).card("part_number").unwrap(), "900-TEST-FILE");
     assert_eq!(snapshot(&injected(&r)).unwrap().firmware, "99.99.9999");
     assert_eq!(card_prober(&r).card("firmware").unwrap(), bom.firmware);
-    assert_eq!(card_prober(&r).card("part_number"), Err(ProbeError::Absent));
+    assert_eq!(
+        card_prober(&r).card("part_number").unwrap(),
+        capture::read().product_sku
+    );
     let _ = std::fs::remove_dir_all(r);
 }
 

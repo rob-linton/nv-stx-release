@@ -147,4 +147,31 @@ mod tests {
             Err(PresetFileError::Syntax(_))
         ));
     }
+
+    /// The two presets the core package ships (`packaging/core/share/presets/`), read as shipped: `empty-core@1`
+    /// still binds the fsp01 r2 BOM, and `empty-core@2` binds r3 (a revision is immutable, SEAM-19 §5, so the new BOM
+    /// is a new revision). The digests are `bom-digest.py --check`'s, never recomputed here.
+    #[test]
+    fn ct_dep_43_both_shipped_presets_bind_their_own_bom() {
+        for (id, bom) in [
+            ("empty-core@1", BOM),
+            (
+                "empty-core@2",
+                "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a",
+            ),
+        ] {
+            let text = std::fs::read_to_string(format!(
+                "{}/../../packaging/core/share/presets/{id}.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap_or_else(|e| panic!("harness: shipped preset {id} unreadable (NO DATA): {e}"));
+            assert_eq!(
+                PresetBinding::from_json(&text).unwrap(),
+                PresetBinding {
+                    id: id.into(),
+                    bom: bom.into()
+                }
+            );
+        }
+    }
 }
