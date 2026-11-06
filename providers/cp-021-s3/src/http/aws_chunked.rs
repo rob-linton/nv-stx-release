@@ -1,31 +1,63 @@
-//! The `aws-chunked` content decoder for `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` bodies (SEAM-07 §3.6.1), sans-I/O and
-//! incremental.
+//! The `aws-chunked` content decoder for the streaming payload modes (SEAM-07 §3.6.1), sans-I/O and incremental.
 //!
-//! Wire form: `hex-size;chunk-signature=<64 lowercase hex>\r\n`, then `size` bytes of data and `\r\n`, repeated; the
-//! final chunk has size 0 and is followed by `\r\n`. The decoder yields events, and the caller moves the `Data` bytes
-//! into its window slot while hashing them (`crate::ingest::IngestHasher`). The SigV4 chain (lane nv-stx7's
-//! `sigv4::ChunkChain`) checks each `ChunkStart.signature` against the chunk's hash.
+//! Wire form, per [`Mode`]:
+//! - signed chunks (`STREAMING-AWS4-HMAC-SHA256-PAYLOAD[-TRAILER]`): `hex-size;chunk-signature=<64 lowercase hex>\r\n`;
+//! - unsigned chunks (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`): `hex-size\r\n`, no extension;
+//!
+//! then `size` bytes of data and `\r\n`, repeated. The final chunk has size 0. Without a trailer it is followed by
+//! `\r\n`. With one (the `-TRAILER` modes) it is followed by exactly one `x-amz-checksum-<alg>:<base64>\r\n` line, then,
+//! for signed chunks only, `x-amz-trailer-signature:<64 lowercase hex>\r\n`, then `\r\n`. The decoder yields events,
+//! and the caller moves the `Data` bytes into its window slot while hashing them (`crate::ingest::IngestHasher`). The
+//! SigV4 chain (`sigv4::ChunkChain`) checks each `ChunkStart.signature` against the chunk's hash, and the trailer
+//! ([`Decoder::trailer`]) after [`Event::End`].
 //!
 //! Bounds:
-//! - a header line is at most 256 bytes;
+//! - a header or trailer line is at most 256 bytes;
 //! - a size is 1-16 hex digits;
 //! - a chunk larger than the remaining declared `x-amz-decoded-content-length` is refused at its header, before any of
 //!   its data is read;
 //! - a final chunk with bytes still owed is refused;
+//! - a trailer value is 1-64 base64 bytes; a second checksum line, a signature line in unsigned mode or before the
+//!   checksum, an unknown line or a missing line is refused;
 //! - bytes after the end are refused.
-//!
-//! Trailer variants are refused: they are DEV-1 (OD-S3-15).
 
 /// The longest chunk header line accepted, CRLF included.
 pub const MAX_HEADER_LINE: usize = 256;
 
 const SIG_PREFIX: &[u8] = b";chunk-signature=";
+/// The trailing header that carries the trailer signature.
+const TRAILER_SIGNATURE: &[u8] = b"x-amz-trailer-signature";
+/// The longest trailer value accepted (base64 of a SHA-256 is 44 bytes).
+const MAX_TRAILER_VALUE: usize = 64;
+
+/// The body's aws-chunked form, from its verified payload mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mode {
+    /// Each chunk header carries `;chunk-signature=` (signed modes); otherwise it carries no extension.
+    pub signed_chunks: bool,
+    /// A trailer follows the final chunk (the `-TRAILER` modes).
+    pub trailer: bool,
+}
+
+/// The parsed trailer of a `-TRAILER` body, after [`Event::End`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trailer<'d> {
+    /// The checksum header name, lowercase (`x-amz-checksum-<alg>`).
+    pub name: &'d [u8],
+    /// Its base64 value, as sent.
+    pub value: &'d [u8],
+    /// The `x-amz-trailer-signature` (64 lowercase hex), present exactly for signed chunks.
+    pub signature: Option<[u8; 64]>,
+}
 
 /// What the next consumed bytes were.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
-    /// A chunk header: its size and its declared signature (64 lowercase hex characters).
-    ChunkStart { size: u64, signature: [u8; 64] },
+    /// A chunk header: its size and, for signed chunks, its declared signature (64 lowercase hex characters).
+    ChunkStart {
+        size: u64,
+        signature: Option<[u8; 64]>,
+    },
     /// The next bytes of the current chunk's data.
     Data(&'a [u8]),
     /// The current chunk's data and its CRLF are complete.
@@ -44,7 +76,10 @@ pub enum ChunkError {
     MissingCrlf,
     /// A chunk larger than the remaining declared decoded length, or a final chunk while bytes are still owed.
     LengthMismatch,
+    /// A trailer after the final chunk of a body whose mode declares none.
     TrailerNotSupported,
+    /// A trailer that breaks the form of [`Mode`] (see the module bounds).
+    TrailerMalformed,
     TrailingBytes,
 }
 
@@ -54,18 +89,23 @@ enum State {
     Data { remaining: u64 },
     DataCrlf { got: u8 },
     FinalCrlf { got: u8 },
+    Trailer,
     Done,
 }
 
 /// The decoder for one body.
 #[derive(Debug)]
 pub struct Decoder {
+    mode: Mode,
     state: State,
     line: Vec<u8>,
     owed: u64,
     /// The `LengthMismatch` refused was a final chunk while decoded bytes were still owed (the body ended short), not
     /// a chunk overrunning the declared length.
     short: bool,
+    /// The trailer's checksum line (`name`, `value`), once read.
+    checksum: Option<(Vec<u8>, Vec<u8>)>,
+    trailer_signature: Option<[u8; 64]>,
 }
 
 fn parse_hex_u64(s: &[u8]) -> Option<u64> {
@@ -83,36 +123,71 @@ fn parse_hex_u64(s: &[u8]) -> Option<u64> {
     })
 }
 
-fn parse_header(line: &[u8]) -> Result<(u64, [u8; 64]), ChunkError> {
+fn lower_hex64(v: &[u8]) -> Option<[u8; 64]> {
+    let sig: [u8; 64] = v.try_into().ok()?;
+    sig.iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        .then_some(sig)
+}
+
+fn parse_header(line: &[u8], signed: bool) -> Result<(u64, Option<[u8; 64]>), ChunkError> {
     let body = line.strip_suffix(b"\r\n").ok_or(ChunkError::MissingCrlf)?;
-    let semi = body
-        .iter()
-        .position(|b| *b == b';')
-        .ok_or(ChunkError::BadExtension)?;
+    let Some(semi) = body.iter().position(|b| *b == b';') else {
+        // unsigned chunks carry no extension; signed chunks must carry the signature
+        if signed {
+            return Err(ChunkError::BadExtension);
+        }
+        return Ok((parse_hex_u64(body).ok_or(ChunkError::BadSize)?, None));
+    };
     let (size, ext) = body.split_at(semi);
     let size = parse_hex_u64(size).ok_or(ChunkError::BadSize)?;
+    if !signed {
+        return Err(ChunkError::BadExtension);
+    }
     let sig = ext
         .strip_prefix(SIG_PREFIX)
         .ok_or(ChunkError::BadExtension)?;
-    let signature: [u8; 64] = sig.try_into().map_err(|_| ChunkError::BadSignature)?;
-    if !signature
-        .iter()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-    {
-        return Err(ChunkError::BadSignature);
-    }
-    Ok((size, signature))
+    let signature = lower_hex64(sig).ok_or(ChunkError::BadSignature)?;
+    Ok((size, Some(signature)))
 }
 
 impl Decoder {
-    /// A decoder for a body whose declared `x-amz-decoded-content-length` is `decoded_len`.
+    /// A decoder for a `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` body (signed chunks, no trailer) whose declared
+    /// `x-amz-decoded-content-length` is `decoded_len`.
     pub fn new(decoded_len: u64) -> Self {
+        Self::with_mode(
+            decoded_len,
+            Mode {
+                signed_chunks: true,
+                trailer: false,
+            },
+        )
+    }
+
+    /// A decoder for a body of form `mode` whose declared `x-amz-decoded-content-length` is `decoded_len`.
+    pub fn with_mode(decoded_len: u64, mode: Mode) -> Self {
         Self {
+            mode,
             state: State::Header,
             line: Vec::with_capacity(MAX_HEADER_LINE),
             owed: decoded_len,
             short: false,
+            checksum: None,
+            trailer_signature: None,
         }
+    }
+
+    /// The parsed trailer, once the body is done; `None` before [`Event::End`] or for a mode without a trailer.
+    pub fn trailer(&self) -> Option<Trailer<'_>> {
+        if self.state != State::Done {
+            return None;
+        }
+        let (name, value) = self.checksum.as_ref()?;
+        Some(Trailer {
+            name,
+            value,
+            signature: self.trailer_signature,
+        })
     }
 
     /// True after `End`.
@@ -163,6 +238,7 @@ impl Decoder {
                     Ok((n, None))
                 }
             }
+            State::Trailer => self.feed_trailer(input),
             State::FinalCrlf { got } => {
                 if got == 0 && input.first().is_some_and(|b| *b != b'\r') {
                     return Err(ChunkError::TrailerNotSupported);
@@ -204,7 +280,7 @@ impl Decoder {
         if !complete {
             return Ok((take, None));
         }
-        let (size, signature) = parse_header(&self.line)?;
+        let (size, signature) = parse_header(&self.line, self.mode.signed_chunks)?;
         self.line.clear();
         // The declared decoded length bounds every chunk at its header, before any of its data is read.
         if size > self.owed {
@@ -215,12 +291,83 @@ impl Decoder {
                 self.short = true;
                 return Err(ChunkError::LengthMismatch);
             }
-            self.state = State::FinalCrlf { got: 0 };
+            self.state = if self.mode.trailer {
+                State::Trailer
+            } else {
+                State::FinalCrlf { got: 0 }
+            };
         } else {
             self.owed = self.owed.saturating_sub(size);
             self.state = State::Data { remaining: size };
         }
         Ok((take, Some(Event::ChunkStart { size, signature })))
+    }
+}
+
+impl Decoder {
+    /// One trailer line (SEAM-07 §3.6.1): the checksum line, then the signature line for signed chunks, then the blank
+    /// line that ends the body.
+    fn feed_trailer<'a>(
+        &mut self,
+        input: &'a [u8],
+    ) -> Result<(usize, Option<Event<'a>>), ChunkError> {
+        let (take, complete) = match input.iter().position(|b| *b == b'\n') {
+            Some(at) => (at.saturating_add(1), true),
+            None => (input.len(), false),
+        };
+        if self.line.len().saturating_add(take) > MAX_HEADER_LINE {
+            return Err(ChunkError::HeaderTooLong);
+        }
+        self.line
+            .extend_from_slice(input.get(..take).unwrap_or_default());
+        if !complete {
+            return Ok((take, None));
+        }
+        let line = core::mem::take(&mut self.line);
+        let body = line
+            .strip_suffix(b"\r\n")
+            .ok_or(ChunkError::TrailerMalformed)?;
+        if body.is_empty() {
+            // the blank line: the checksum line is required, and the signature line exactly for signed chunks
+            if self.checksum.is_none()
+                || self.trailer_signature.is_some() != self.mode.signed_chunks
+            {
+                return Err(ChunkError::TrailerMalformed);
+            }
+            self.state = State::Done;
+            return Ok((take, Some(Event::End)));
+        }
+        let colon = body
+            .iter()
+            .position(|b| *b == b':')
+            .ok_or(ChunkError::TrailerMalformed)?;
+        let (name, value) = body.split_at(colon);
+        let value = value.get(1..).unwrap_or_default();
+        if name == TRAILER_SIGNATURE {
+            if !self.mode.signed_chunks
+                || self.checksum.is_none()
+                || self.trailer_signature.is_some()
+            {
+                return Err(ChunkError::TrailerMalformed);
+            }
+            self.trailer_signature = Some(lower_hex64(value).ok_or(ChunkError::TrailerMalformed)?);
+        } else {
+            let name_ok = name.starts_with(b"x-amz-checksum-")
+                && name
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+            let value_ok = (1..=MAX_TRAILER_VALUE).contains(&value.len())
+                && value
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+            if !name_ok || !value_ok || self.checksum.is_some() {
+                return Err(ChunkError::TrailerMalformed);
+            }
+            self.checksum = Some((name.to_vec(), value.to_vec()));
+        }
+        self.line = line;
+        self.line.clear();
+        Ok((take, None))
     }
 }
 
@@ -270,7 +417,7 @@ mod tests {
                 let (n, ev) = d.feed(rest)?;
                 match ev {
                     Some(Event::ChunkStart { size, signature }) => {
-                        assert_eq!(&signature[..], SIG.as_bytes());
+                        assert_eq!(&signature.unwrap()[..], SIG.as_bytes());
                         sizes.push(size);
                     }
                     Some(Event::Data(b)) => data.extend_from_slice(b),
@@ -356,7 +503,7 @@ mod tests {
             d.feed(&[b'1'; MAX_HEADER_LINE + 1]),
             Err(ChunkError::HeaderTooLong)
         );
-        // A trailer after the final chunk (the DEV-1 trailer variant) is refused, not ignored.
+        // A trailer after the final chunk of a mode that declares none is refused, not ignored.
         let s = format!("0;chunk-signature={SIG}\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n");
         assert_eq!(
             run(s.as_bytes(), 0, 64).err(),
@@ -365,5 +512,140 @@ mod tests {
         // The paired positive: the final chunk with its bare CRLF ends the body.
         let ok = format!("0;chunk-signature={SIG}\r\n\r\n");
         assert!(run(ok.as_bytes(), 0, 64).unwrap().2);
+    }
+
+    /// Feed a `-TRAILER` body of form `mode` in pieces of `step`; return the decoded data and the trailer as owned
+    /// (name, value, signature).
+    fn run_trailer(
+        input: &[u8],
+        decoded: u64,
+        mode: Mode,
+        step: usize,
+    ) -> Result<(Vec<u8>, String, String, Option<String>), ChunkError> {
+        let mut d = Decoder::with_mode(decoded, mode);
+        let mut data = Vec::new();
+        for piece in input.chunks(step) {
+            let mut rest = piece;
+            while !rest.is_empty() {
+                let (n, ev) = d.feed(rest)?;
+                if let Some(Event::ChunkStart { signature, .. }) = ev {
+                    assert_eq!(signature.is_some(), mode.signed_chunks);
+                }
+                if let Some(Event::Data(b)) = ev {
+                    data.extend_from_slice(b);
+                }
+                rest = &rest[n..];
+            }
+        }
+        let t = d.trailer().ok_or(ChunkError::TrailerMalformed)?;
+        let s = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        Ok((data, s(t.name), s(t.value), t.signature.map(|g| s(&g))))
+    }
+
+    const UNSIGNED: Mode = Mode {
+        signed_chunks: false,
+        trailer: true,
+    };
+    const SIGNED: Mode = Mode {
+        signed_chunks: true,
+        trailer: true,
+    };
+
+    /// The botocore `STREAMING-UNSIGNED-PAYLOAD-TRAILER` form and the signed `-TRAILER` form decode whole and byte by
+    /// byte, and the trailer is reported as sent.
+    #[test]
+    fn the_trailer_forms_decode_and_report_the_trailer() {
+        let unsigned = "5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
+        for step in [unsigned.len(), 1, 3] {
+            let (data, name, value, sig) =
+                run_trailer(unsigned.as_bytes(), 5, UNSIGNED, step).unwrap();
+            assert_eq!(data, b"hello");
+            assert_eq!(
+                (name.as_str(), value.as_str(), sig),
+                ("x-amz-checksum-crc32", "NhCmhg==", None)
+            );
+        }
+        let signed = format!(
+            "5;chunk-signature={SIG}\r\nhello\r\n0;chunk-signature={SIG}\r\n\
+             x-amz-checksum-sha256:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=\r\n\
+             x-amz-trailer-signature:{SIG}\r\n\r\n"
+        );
+        for step in [signed.len(), 1, 7] {
+            let (data, name, _, sig) = run_trailer(signed.as_bytes(), 5, SIGNED, step).unwrap();
+            assert_eq!(data, b"hello");
+            assert_eq!(name, "x-amz-checksum-sha256");
+            assert_eq!(sig.as_deref(), Some(SIG));
+        }
+    }
+
+    /// Each trailer defect is refused; the valid forms above decode.
+    #[test]
+    fn each_trailer_defect_is_refused() {
+        let cases: [(Mode, String, ChunkError); 9] = [
+            // no checksum line
+            (UNSIGNED, "0\r\n\r\n".into(), ChunkError::TrailerMalformed),
+            // two checksum lines
+            (
+                UNSIGNED,
+                "0\r\nx-amz-checksum-crc32:AAAAAA==\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
+                    .into(),
+                ChunkError::TrailerMalformed,
+            ),
+            // a signature line in unsigned mode
+            (
+                UNSIGNED,
+                format!(
+                    "0\r\nx-amz-checksum-crc32:AAAAAA==\r\nx-amz-trailer-signature:{SIG}\r\n\r\n"
+                ),
+                ChunkError::TrailerMalformed,
+            ),
+            // a chunk extension in unsigned mode
+            (
+                UNSIGNED,
+                format!("0;chunk-signature={SIG}\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"),
+                ChunkError::BadExtension,
+            ),
+            // an unknown or upper-case trailer name
+            (
+                UNSIGNED,
+                "0\r\nX-Amz-Checksum-CRC32:AAAAAA==\r\n\r\n".into(),
+                ChunkError::TrailerMalformed,
+            ),
+            (
+                UNSIGNED,
+                "0\r\nx-amz-meta-a:AAAAAA==\r\n\r\n".into(),
+                ChunkError::TrailerMalformed,
+            ),
+            // a value outside base64
+            (
+                UNSIGNED,
+                "0\r\nx-amz-checksum-crc32:AA AA==\r\n\r\n".into(),
+                ChunkError::TrailerMalformed,
+            ),
+            // signed chunks without the trailer signature
+            (
+                SIGNED,
+                format!("0;chunk-signature={SIG}\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"),
+                ChunkError::TrailerMalformed,
+            ),
+            // the signature line before the checksum line
+            (
+                SIGNED,
+                format!(
+                    "0;chunk-signature={SIG}\r\nx-amz-trailer-signature:{SIG}\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n"
+                ),
+                ChunkError::TrailerMalformed,
+            ),
+        ];
+        for (mode, bad, want) in cases {
+            assert_eq!(
+                run_trailer(bad.as_bytes(), 0, mode, 4).err(),
+                Some(want),
+                "{bad:?}"
+            );
+        }
+        // the paired positive on the same empty payload
+        let ok = "0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n";
+        assert!(run_trailer(ok.as_bytes(), 0, UNSIGNED, 4).is_ok());
     }
 }

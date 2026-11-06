@@ -4,3 +4,4 @@
 pub mod aws_chunked;
 pub mod head;
 pub mod pct;
+pub mod te_chunked;

@@ -129,7 +129,7 @@ fn edits(data: &[u8]) {
     let applied = (&method, &path, &headers) != (&original.0, &original.1, &original.2);
     let p = pairs(&headers);
     match (applied, check(&method, &path, b"", &p)) {
-        (false, Ok(PayloadMode::Streaming)) | (true, Err(_)) => {}
+        (false, Ok(PayloadMode::Streaming { chunk_signed: true, trailer: false })) | (true, Err(_)) => {}
         (false, r) => panic!("the unedited example must verify as streaming: {r:?}"),
         (true, Ok(_)) => panic!("an edit to a signed byte still verified"),
     }
@@ -154,7 +154,7 @@ fuzz_target!(|data: &[u8]| {
     let (m, p, h) = example();
     let base = check(&m, &p, b"", &pairs(&h));
     assert!(
-        matches!(base, Ok(PayloadMode::Streaming)),
+        matches!(base, Ok(PayloadMode::Streaming { chunk_signed: true, trailer: false })),
         "harness: the AWS example no longer verifies: {base:?}"
     );
     let Some((&mode, rest)) = data.split_first() else {

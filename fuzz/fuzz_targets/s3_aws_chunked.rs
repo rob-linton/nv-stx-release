@@ -76,7 +76,7 @@ fn valid(data: &[u8]) {
         body.extend_from_slice(&payload[at..at + s]);
         body.extend_from_slice(b"\r\n");
         at += s;
-        sigs.push((s as u64, sig));
+        sigs.push((s as u64, Some(sig)));
     }
     let step = usize::from(next() % 23) + 1;
     let mut d = Decoder::new(payload.len() as u64);

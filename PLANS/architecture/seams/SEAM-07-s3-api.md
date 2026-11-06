@@ -628,17 +628,52 @@ Rules:
 | Header SigV4 | `Authorization: AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...` + `x-amz-date` + `x-amz-content-sha256` | Supported | [ARCH] SigV4 (MVP §7 L508) |
 | Presigned SigV4 | Query `X-Amz-Algorithm=AWS4-HMAC-SHA256`, `X-Amz-Credential`, `X-Amz-Date`, `X-Amz-Expires`, `X-Amz-SignedHeaders`, `X-Amz-Signature` | Supported, reusable until expiry | [ARCH] (MVP §7 L508; §18 test 9 L1305) |
 | Streaming signed payload | `x-amz-content-sha256: STREAMING-AWS4-HMAC-SHA256-PAYLOAD`, `Content-Encoding: aws-chunked`, `x-amz-decoded-content-length` | Supported | [ARCH] streaming signatures (MVP §18 L1305) |
-| Streaming with trailer | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER` + `x-amz-trailer` | Supported (current SDK default checksum path) | [ARCH] trailers (MVP §12 L954); [PROPOSED] DEV-1 priority (OD-S3-15) |
+| Streaming with trailer | `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`, `STREAMING-UNSIGNED-PAYLOAD-TRAILER` + `x-amz-trailer` | Supported (current SDK default checksum path); served since 6 November 2026 with the CRC32, CRC32C and SHA256 trailer checksums | [ARCH] trailers (MVP §12 L954); [PROPOSED] wire form below; the OD-S3-15 DEV-1 timing overridden for the trailer (XO, 2026-11-06 18:4x, pilot integrate-first) |
 | Unsigned payload | `x-amz-content-sha256: UNSIGNED-PAYLOAD` | Supported over TLS | [PROPOSED] |
 | SigV4A (ECDSA multi-region) | `AWS4-ECDSA-P256-SHA256` | Rejected `400 InvalidRequest` | [PROPOSED] |
 | SigV2 | `Authorization: AWS ...` | Rejected `400 InvalidRequest` | [PROPOSED] |
 | Anonymous | no signature | Rejected `403 AccessDenied` | [PROPOSED] (namespace-bound credentials only, MVP §6 L448; OD-S3-07) |
 
-Until their §9 stage (DEV-1), two forms "Supported" above are refused explicitly, before any credential or key lookup,
-and never verified as another form [PROPOSED, 0.2] ([ARCH] explicit unsupported, MVP §7 L530; INV-S3-22):
-presigned query authentication answers `501 NotImplemented` with `S3_PRESIGNED_NOT_IMPLEMENTED` (§3.23 ordinal 34),
-and the two trailer modes answer `501 NotImplemented` with `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` (ordinal 33). When their
-stage ships, these codes stop being raised; the ordinals stay registered and are never reused or renamed.
+Until its §9 stage (DEV-1), presigned query authentication, "Supported" above, is refused explicitly, before any
+credential or key lookup, and never verified as another form [PROPOSED, 0.2] ([ARCH] explicit unsupported, MVP §7
+L530; INV-S3-22): it answers `501 NotImplemented` with `S3_PRESIGNED_NOT_IMPLEMENTED` (§3.23 ordinal 34). When its
+stage ships, the code stops being raised; the ordinal stays registered and is never reused or renamed.
+
+The two trailer modes were refused the same way (`501 NotImplemented`, `S3_PAYLOAD_MODE_NOT_IMPLEMENTED`, ordinal 33)
+until 6 November 2026, when the XO overrode OD-S3-15's DEV-1 timing for them (XO, 2026-11-06 18:4x, pilot
+integrate-first: a stock aws-cli `put-object` sends `STREAMING-UNSIGNED-PAYLOAD-TRAILER` by default, so default PUTs
+must work). Ordinal 33 is no longer raised for them; it stays registered and is never reused or renamed. The served
+trailer form [PROPOSED], after the AWS SigV4 streaming-trailer form:
+
+- **Chunks.** `STREAMING-UNSIGNED-PAYLOAD-TRAILER`: `<hex size>\r\n<data>\r\n`, no chunk extension (one is
+  `S3_CHUNK_FRAMING_INVALID`). `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`: `<hex size>;chunk-signature=<64 lowercase
+  hex>\r\n<data>\r\n`, each chunk signed exactly as `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`'s, the final chunk of size 0
+  included.
+- **Trailer.** After the final chunk: exactly one `x-amz-checksum-<alg>:<base64>\r\n` line (lowercase name, 1-64
+  base64 bytes), then, signed mode only, `x-amz-trailer-signature:<64 lowercase hex>\r\n`, then `\r\n`. A missing,
+  repeated, reordered or unknown line, or a signature line in unsigned mode, is `S3_CHUNK_FRAMING_INVALID`.
+- **Trailer signature** (signed mode). HMAC-SHA256 under the request's `kSigning` of `AWS4-HMAC-SHA256-TRAILER\n` +
+  `<x-amz-date>\n` + `<credential scope>\n` + `<final chunk's signature, hex>\n` + `hex(SHA-256("<name>:<value>\n"))`;
+  a mismatch is `S3_CHUNK_SIGNATURE_MISMATCH` (`403 SignatureDoesNotMatch`).
+- **Headers.** `x-amz-trailer` is required in a trailer mode, exactly once, and names one served algorithm
+  (`x-amz-checksum-crc32`, `-crc32c` or `-sha256`); SHA1, CRC64NVME or a list is `501` `S3_HEADER_UNSUPPORTED`, and so
+  is `x-amz-trailer` without a trailer mode; missing or repeated in a trailer mode is `S3_CHUNK_FRAMING_INVALID`. The
+  trailer line must carry the declared name (else `S3_CHUNK_FRAMING_INVALID`). `x-amz-sdk-checksum-algorithm` is
+  accepted only when it names the same algorithm; any other value stays `501` (the OD-MD-33 interim).
+- **Checksum.** The value is canonical standard base64 (else `S3_CHUNK_FRAMING_INVALID`) of the checksum over the
+  decoded bytes (CRC-32/ISO-HDLC and CRC-32C as 4 big-endian bytes, SHA-256 as 32), compared before the permit
+  (INV-S3-20); a mismatch is `S3_CHECKSUM_MISMATCH` (`400 BadDigest`) and nothing is published. The checksum is
+  validated, never stored (SEAM-03 OD-MD-33 (a)), so a GET with `x-amz-checksum-mode: ENABLED` returns none.
+- **HTTP framing.** The aws-chunked body comes either with `Content-Length` (its wire length) or, as botocore sends
+  every trailer PUT (captured from aws-cli 1.46.3 on 6 November 2026), with `Transfer-Encoding: chunked`, `Expect:
+  100-continue` and no `Content-Length`. CP-021 removes the HTTP/1.1 chunked framing first (RFC 9112 §7.1: chunk
+  extensions ignored; a trailer field is `400` `ERR_MALFORMED_MESSAGE`, never dropped; lines at most 256 bytes) and
+  decodes the aws-chunked content inside the chunk data. The body ends at the last HTTP chunk, which the validator
+  reports through `BodyValidator::is_done` (§3.9); nothing past it is consumed, and the connection closes after the
+  response (§3.2). `Transfer-Encoding: chunked` without a streaming payload mode stays `S3_MISSING_CONTENT_LENGTH`.
+- **Permit.** The lb's permit for such a body sets SEAM-05 `TRAILER` and `CHECKSUMS` with `FRAMING`, `LENGTH` and,
+  signed, `STREAM_SIGNATURE`. One validator serves every operation that relays an aws-chunked body (PutObject, and
+  UploadPart once served), keyed on the verified payload mode.
 | STS session token | `x-amz-security-token` | Rejected `400 InvalidRequest` until FF-001 | [ARCH] STS out of MVP (MVP §7 L518; COV §6 L163); FF-001 temporary credentials will revalidate authorization through the existing request context and cache verification only within an explicit revocation policy (AI-DATA-FACTORY-FEATURE-GAPS §3.1 L67); [PROPOSED] code |
 | Browser POST policy | `POST` form upload | Rejected until FF-018 | [ARCH] FF-018 (COV §6 L180) |
 
@@ -1092,6 +1127,9 @@ pub struct S3Response { pub status: u16, pub headers: Vec<(&'static str, String)
 pub trait BodyValidator: Send {
     /// Decode the next wire bytes into `out`; `consumed` never passes the declared wire length.
     fn feed(&mut self, wire: &[u8], out: &mut [u8]) -> Result<Fed /* { consumed, produced } */, S3Error>;
+    /// The body reached the end its own framing gives (an HTTP-chunked body with no Content-Length, §3.6.1); the
+    /// relay stops reading then. Default `false`: a Content-Length body is bounded by the relay.
+    fn is_done(&self) -> bool { false }
     /// Succeeds only if the framing, the length, every chunk signature and the signed digest validated.
     fn finish(self: Box<Self>) -> Result<FinalValidation, S3Error>;
 }
@@ -1338,8 +1376,10 @@ compatibility validator here, not a security control [PROPOSED].
 **Checksums** [ARCH separate full-object/part checksums and internal chunk digests (MVP §7 L528)]:
 `x-amz-checksum-*` values are validated over decoded bytes before the permit (§3.21), stored per version
 and per part with their type (full-object or composite), and returned with `x-amz-checksum-mode`
-[PROPOSED]. A checksum mismatch is `400 BadDigest` (`Content-MD5`) or `400 InvalidRequest` with a
-checksum-specific message (`x-amz-checksum-*`) [PROPOSED; pin message text against SDKs in M0].
+[PROPOSED]. A checksum mismatch is `400 BadDigest`, for `Content-MD5` (`S3_CONTENT_MD5_MISMATCH`) and for
+`x-amz-checksum-*` (`S3_CHECKSUM_MISMATCH`, AWS's own answer; it was `400 InvalidRequest` before 6 November 2026)
+[PROPOSED]. Interim since 6 November 2026 (§3.6.1): only the aws-chunked trailer checksum (CRC32, CRC32C, SHA256) is
+served; it is validated and not stored (SEAM-03 OD-MD-33 (a)), and a header `x-amz-checksum-*` stays `501`.
 
 ### 3.12 Versioning and delete markers
 
@@ -1612,7 +1652,7 @@ matrix in M0].
 |---|---|---|---|---|
 | `AccessDenied` | 403 | Authorization denied; expired presigned URL; suspended endpoint; namespace mismatch; expected-owner mismatch; compliance retention violation; required gate rejected or indeterminate (§3.19); required writer-lock token missing (SEAM-06) | `permission_denied` \| `unauthenticated` \| `retention_protected` \| `precondition_required` \| `gate_rejected` \| `gate_indeterminate` | do not retry unchanged |
 | `AuthorizationHeaderMalformed` | 400 | Bad credential scope, wrong region/service | `invalid_argument` | fix the request |
-| `BadDigest` | 400 | `Content-MD5` mismatch | `payload_invalid` | resend the body |
+| `BadDigest` | 400 | `Content-MD5` or `x-amz-checksum-*` mismatch | `payload_invalid` | resend the body |
 | `BucketAlreadyExists` | 409 | Name owned by another principal in the namespace | `already_exists` | choose another name |
 | `BucketAlreadyOwnedByYou` | 409 | Same owner recreates | `already_exists` | none needed |
 | `BucketNotEmpty` | 409 | DeleteBucket with versions/markers/uploads | `state_conflict` | empty the bucket first |
@@ -1698,7 +1738,7 @@ SEAM-21's `PreAuthBudgets` in `nv-stx-admission` while this seam keeps the value
 | 20 | `S3_PRESIGNED_EXPIRED` | `unauthenticated` | `AccessDenied` | Presigned URL expired against `QualifiedNow.upper` (§3.6.3) |
 | 21 | `S3_CONTENT_SHA256_MISMATCH` | `payload_invalid` | `XAmzContentSHA256Mismatch` | Signed payload hash mismatch |
 | 22 | `S3_CONTENT_MD5_MISMATCH` | `payload_invalid` | `BadDigest` | `Content-MD5` mismatch |
-| 23 | `S3_CHECKSUM_MISMATCH` | `payload_invalid` | `InvalidRequest` | `x-amz-checksum-*` mismatch (§3.11) |
+| 23 | `S3_CHECKSUM_MISMATCH` | `payload_invalid` | `BadDigest` | `x-amz-checksum-*` mismatch (§3.11; `BadDigest` since 6 November 2026, was `InvalidRequest`) |
 | 24 | `S3_INCOMPLETE_BODY` | `payload_invalid` | `IncompleteBody` | Fewer bytes than declared (§3.21) |
 | 25 | `S3_BODY_PROGRESS_TIMEOUT` | `deadline_exceeded` | `RequestTimeout` | Head read or body progress deadline expired (§3.3) |
 | 26 | `S3_ENDPOINT_SUSPENDED` | `permission_denied` | `AccessDenied` | Endpoint `Suspended` (§3.5 step 5) |
@@ -1708,7 +1748,7 @@ SEAM-21's `PreAuthBudgets` in `nv-stx-admission` while this seam keeps the value
 | 30 | `S3_CUOBJECT_NOT_QUALIFIED` | `unsupported_feature` | `NotImplemented` | cuObject-selecting request before the manifest marks it qualified (OD-S3-29) |
 | 31 | `S3_PREAUTH_BUDGET_EXHAUSTED` | - | - | **Retired** before first use (ordinal kept, never reused): pre-authentication budget exhaustion, including a full SigV4 queue and the signature-failure penalty (§3.3), raises SEAM-21 `ADM_PREAUTH_BUDGET` (kind `overloaded`, S3 `SlowDown`) |
 | 32 | `S3_LIST_SCAN_BUDGET_EXHAUSTED` | `overloaded` | `SlowDown` | ListObjects v1 / ListObjectVersions hard scan budget exhausted before a visible entry (OD-S3-27) |
-| 33 | `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` | `unsupported_feature` | `NotImplemented` | A `STREAMING-*-TRAILER` payload mode before DEV-1 (§3.6.1, OD-S3-15) (0.2) |
+| 33 | `S3_PAYLOAD_MODE_NOT_IMPLEMENTED` | `unsupported_feature` | `NotImplemented` | A `STREAMING-*-TRAILER` payload mode before DEV-1 (§3.6.1, OD-S3-15) (0.2); since 6 November 2026 (§3.6.1, XO ruling) no longer raised for the trailer modes, only for trailer lines after the final chunk of a `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` body |
 | 34 | `S3_PRESIGNED_NOT_IMPLEMENTED` | `unsupported_feature` | `NotImplemented` | Presigned query authentication before DEV-1 (§3.6.1, §9) (0.2) |
 | 35 | `S3_AUTHORITY_HEADER_UNSIGNED` | `invalid_argument` | `InvalidRequest` | An `x-nv-stx-*` request header absent from `SignedHeaders`, refused at Authorization parse time before any credential or key lookup (INV-S3-25) (0.2) |
 | 36 | `S3_CHUNK_FRAMING_INVALID` | `payload_invalid` | `InvalidRequest` | Malformed `aws-chunked` framing: an over-long chunk header, a bad chunk size or extension, a chunk-signature value that is not 64 lower-case hex, a missing CRLF, bytes after the final chunk, or a decoded total over the declared length (§3.9) (0.6) |
@@ -2295,7 +2335,7 @@ reported as NO DATA, not as product passes or failures [ARCH] (MVP §18 L1284-L1
 | OD-S3-12 | Wire behaviour for pending/denied versions | HEAD 200 + header and GET 403 `InvalidObjectState`; or HEAD 403 | HEAD 200 + `x-nv-stx-processing-state`; GET/COPY/cuObject 403 `InvalidObjectState` | DEV-2 |
 | OD-S3-13 | Multi-range `Range` headers | Reject `501`; ignore and return full object | Reject with `501 NotImplemented` until the reference client matrix says otherwise | M0 |
 | OD-S3-14 | Keys containing XML 1.0-forbidden characters in unencoded listings | Reject on PUT; reject unencoded LIST page; emit as is | Accept on PUT; an unencoded listing page that would contain such a key returns `400 InvalidArgument` asking for `encoding-type=url`; listed as a manifest deviation | M0 |
-| OD-S3-15 | Checksum algorithm set and trailer support timing | Subset now, rest later | CRC32, CRC32C, SHA1, SHA256, CRC64NVME plus `STREAMING-UNSIGNED-PAYLOAD-TRAILER` by DEV-1, because current SDKs send trailer checksums by default (verify in the M0 matrix) | M0 |
+| OD-S3-15 | Checksum algorithm set and trailer support timing | Subset now, rest later | CRC32, CRC32C, SHA1, SHA256, CRC64NVME plus `STREAMING-UNSIGNED-PAYLOAD-TRAILER` by DEV-1, because current SDKs send trailer checksums by default (verify in the M0 matrix). **Trailer timing overridden** (XO, 2026-11-06 18:4x, pilot integrate-first): both trailer modes are served now with CRC32, CRC32C and SHA256 (§3.6.1), validated and not stored (SEAM-03 OD-MD-33 (a)); SHA1, CRC64NVME, header checksums and the stored set stay open | M0 (algorithm set); trailer timing: decided by the XO ruling |
 | OD-S3-16 | Wire result when the audit reserve fills (shared with SEAM-18) | `503` for audited mutations; block all | `503 ServiceUnavailable` for audited mutations; permitted reads continue | M0 with SEAM-18 |
 | OD-S3-17 | Clients without SNI (IP-literal access) | Reject; per-listener single-namespace default | Reject; direct-node access uses a registered alias | M0 |
 | OD-S3-18 | Compatibility manifest ownership and publication point; the architecture requires the manifest (MVP §7 L504) and the TLS group/wire pin in it (MVP §10 L722) but names no single owner | As in §3.25 | S3 owns format/versioning; KEY/KMS contribute TLS pins; MGT publishes through discovery; CON distributes | M0 |
