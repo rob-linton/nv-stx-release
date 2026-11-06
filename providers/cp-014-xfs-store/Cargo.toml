@@ -47,6 +47,9 @@ nv-stx-alloc-count = { workspace = true }
 # default or generic feature set, so no release build has it.
 [features]
 bed-plain-dir = []
+# D36 WP-D0-15 task 6: the torn-tail and fdatasync fault points (src/failpoints.rs). A `failpoint*` feature makes the
+# build development_only (nv-stx-package::assemble::is_development_only).
+failpoints = []
 
 [[example]]
 name = "xfs-durability-probe"

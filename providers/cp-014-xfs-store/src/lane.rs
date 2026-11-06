@@ -270,6 +270,9 @@ struct Pending {
 pub struct LaneSync {
     state: Mutex<SyncState>,
     done: Condvar,
+    /// The segment's pool, for the fault points armed on it.
+    #[cfg(feature = "failpoints")]
+    pool: [u8; 16],
 }
 
 struct SyncState {
@@ -285,8 +288,14 @@ struct SyncState {
 }
 
 impl LaneSync {
-    fn new(fd: OwnedFd, first: u64) -> Self {
+    fn new(
+        fd: OwnedFd,
+        first: u64,
+        #[cfg_attr(not(feature = "failpoints"), allow(unused_variables))] pool: [u8; 16],
+    ) -> Self {
         LaneSync {
+            #[cfg(feature = "failpoints")]
+            pool,
             state: Mutex::new(SyncState {
                 fd: Arc::new(fd),
                 written: first,
@@ -358,7 +367,7 @@ impl LaneSync {
             let target = s.written;
             let fd = Arc::clone(&s.fd);
             drop(s);
-            let r = fdatasync(&*fd);
+            let r = self.fdatasync(&fd);
             s = self.lock()?;
             s.syncing = false;
             match r {
@@ -370,6 +379,15 @@ impl LaneSync {
             }
             self.done.notify_all();
         }
+    }
+
+    /// The shared sync; in a `failpoints` build an armed `pf.lane.fdatasync` fails it (`EIO`) without running it.
+    fn fdatasync(&self, fd: &OwnedFd) -> Result<(), Errno> {
+        #[cfg(feature = "failpoints")]
+        if crate::failpoints::hit(&self.pool, crate::failpoints::Failpoint::Fdatasync) {
+            return Err(Errno::IO);
+        }
+        fdatasync(fd)
     }
 
     /// Test hook: the next `fdatasync` fails (`EINVAL`: `/dev/null` has no sync), as a device failure would.
@@ -438,11 +456,12 @@ impl Lane {
                 .source(Errno::from_io_error(&e).unwrap_or(Errno::IO))
                 .build()
         })?;
+        let pool = header.pool_id;
         Ok(Self {
             seg,
             header,
             end: first,
-            sync: Arc::new(LaneSync::new(sync_fd, first)),
+            sync: Arc::new(LaneSync::new(sync_fd, first, pool)),
             next_sequence: 1,
             poisoned: false,
             one_prefix: Vec::with_capacity(MAX_PREFIX_LEN),
@@ -614,7 +633,14 @@ impl Lane {
 
     /// Pass 2: each span as `[prefix, payload, zero padding, trailer]`.
     fn write_pending(&self, batch: &[RecordWrite<'_>]) -> Result<(), Errno> {
-        for (p, r) in self.pending.iter().zip(batch) {
+        #[cfg(feature = "failpoints")]
+        let tear =
+            crate::failpoints::hit(&self.header.pool_id, crate::failpoints::Failpoint::TornTail);
+        #[cfg(feature = "failpoints")]
+        let last = self.pending.len().saturating_sub(1);
+        for (i, (p, r)) in self.pending.iter().zip(batch).enumerate() {
+            #[cfg(not(feature = "failpoints"))]
+            let _ = i;
             let prefix = self
                 .prefixes
                 .get(p.prefix_start..p.prefix_start.saturating_add(p.prefix_len))
@@ -625,6 +651,16 @@ impl Lane {
             let pad = usize::try_from(p.span.checked_sub(body).ok_or(Errno::INVAL)?)
                 .map_err(|_| Errno::OVERFLOW)?;
             let zeros = ZEROS.get(..pad).ok_or(Errno::INVAL)?;
+            // pf.lane.torn_tail: the prefix and half the payload reach the file, the trailer never does
+            #[cfg(feature = "failpoints")]
+            if tear && i == last {
+                let half = r
+                    .payload
+                    .get(..r.payload.len().checked_div(2).unwrap_or(0))
+                    .unwrap_or(&[]);
+                write_parts_at(self.seg.as_fd(), &[prefix, half, &[], &[]], p.offset)?;
+                return Err(Errno::IO);
+            }
             write_parts_at(
                 self.seg.as_fd(),
                 &[prefix, r.payload, zeros, &p.trailer],
