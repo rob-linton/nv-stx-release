@@ -138,7 +138,7 @@ pub struct PartOutcome {
     pub commit_ts: u64,
 }
 
-fn marker(
+pub(crate) fn marker(
     bucket: BucketId,
     key: &ObjectKey,
     generation: InternalGenerationId,

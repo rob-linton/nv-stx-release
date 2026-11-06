@@ -32,7 +32,7 @@ use crate::pipeline::engine::{PutCondition, PutRequest};
 use crate::pipeline::publication::tests::{
     Mem, block_on, bucket_ctx, context, context_with, head_key, hex, read, resolve_current,
 };
-use crate::pipeline::publication::{PublishRequest, publish};
+use crate::pipeline::publication::{ChunkIds, PublishRequest, chunk_count, publish};
 
 #[derive(Default)]
 struct Written {
@@ -368,6 +368,7 @@ fn publish_req<'a>(
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,
+        chunks: &[],
     }
 }
 
@@ -794,6 +795,7 @@ async fn preserve_complete_then_get_round_trip() {
             etag: etag.clone(),
             committed_at_ns: now_ns as i64,
             placement_generation: 7,
+            chunks: &[],
         };
         commit_part(
             &md,
@@ -905,4 +907,543 @@ async fn preserve_complete_then_get_round_trip() {
         );
         assert_eq!(g.payload_check(), PayloadCheck::RecordCrcs);
     }
+}
+
+// ---------------------------------------------------------------- PILOT chunked PUT (above one inline page)
+
+/// Record IDs past the `u8` [`Counter`]'s 255: a 1 GiB PUT has 256 records.
+struct Seq(u32);
+impl RecordIds for Seq {
+    fn record_id(&mut self) -> Result<RecordId, NvStxError> {
+        self.0 += 1;
+        let mut b = [0xEE; 16];
+        b[..4].copy_from_slice(&self.0.to_be_bytes());
+        Ok(RecordId::from_bytes(b).unwrap())
+    }
+}
+
+/// `n` kernel-minted chunk identity pairs, none equal to the PUT's commit (0x61) or manifest (0x71).
+fn chunk_ids(n: usize) -> Vec<ChunkIds> {
+    chunk_ids_at(n, 0)
+}
+
+/// [`chunk_ids`] shifted by `from`, for a second attempt's fresh identities.
+fn chunk_ids_at(n: usize, from: u8) -> Vec<ChunkIds> {
+    (0..n)
+        .map(|i| ChunkIds {
+            commit_id: CommitId::from_bytes([0x90 + from + i as u8; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([0xB0 + from + i as u8; 16]).unwrap(),
+        })
+        .collect()
+}
+
+/// Python: `hashlib.sha256(bytes(i % 251 for i in range(1 << 30))).hexdigest()`, streamed (the body is [`body`]'s
+/// pattern at 1 GiB).
+const SHA256_BODY_1GIB: &str = "9cc5601236c455c6af19a76e64d2d95953a93b10eeb8b8b756a57090e1499b3e";
+
+/// PRESERVE end to end, a 1 GiB single PUT (PILOT, the XO's GO of 6 November 2026): 4 MiB records, so 256 records in
+/// 16 chunk sub-manifests of 16 records under one ASSEMBLY root. The session writes the body in 1 MiB windows (never
+/// held whole), `publish` stages each chunk in its own transaction with its own marker and then publishes the version,
+/// whose root page is the ASSEMBLY of the 16 chunk manifests and whose field 21 is the engine's whole-object SHA-256
+/// (equal to the Python literal). The GET reads it back from the same stores: whole, byte-equal, with the whole-object
+/// digest verified (`DigestVerified`); and by a range that crosses the first chunk boundary, checked by record CRCs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_chunked_put_round_trip_one_gib() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::read::ReadConfig;
+    use nv_stx_format::manifest::{AuthTagPolicy, Entries, decode_manifest_page};
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_metadata::authority::ManifestPageKey;
+    use nv_stx_metadata::records::record_directory::ManifestPageBody;
+    use nv_stx_types::generation::ExecutionGeneration;
+    use nv_stx_types::handle::ByteRange;
+
+    const MIB: u64 = 1 << 20;
+    const LEN: u64 = 1 << 30;
+    // the pattern of `body`, long enough for any piece (a 1 MiB PUT window, a 4 MiB GET record) at any offset mod 251
+    let pattern = body((4 * MIB + 251) as usize);
+    let at = |off: u64, len: u64| {
+        let s = (off % 251) as usize;
+        &pattern[s..s + len as usize]
+    };
+
+    let ctx = context();
+    let md = Mem::default();
+    let store = Arc::new(RoundTripStore::default());
+    let put = put_req(LEN);
+    let mut s = PutSession::begin(
+        &ctx,
+        store.as_ref(),
+        scope(2),
+        &put,
+        &EngineLimits::DEFAULT,
+        lease(),
+    )
+    .unwrap();
+    let mut ids = Seq(0);
+    let mut off = 0;
+    while off < LEN {
+        s.write(at(off, MIB), &mut ids).await.unwrap();
+        off += MIB;
+    }
+    let ready = s.finish().unwrap();
+    assert_eq!(ready.receipts().len(), 256);
+    assert_eq!(hex(ready.sha256()), SHA256_BODY_1GIB);
+    let v = ready
+        .verdict(commit(), [0x5A; 16], LEN, &unhex(SHA256_BODY_1GIB))
+        .unwrap();
+    let chunks = chunk_ids(chunk_count(ready.receipts().len()));
+    assert_eq!(chunks.len(), 16);
+    let manifest_id = ManifestId::from_bytes([0x71; 16]).unwrap();
+    let out = publish(
+        &md,
+        &PublishRequest {
+            ctx: &ctx,
+            put: &put,
+            verdict: &v,
+            commit_id: commit(),
+            manifest_id,
+            receipts: ready.receipts(),
+            etag: b"\"e\"".to_vec(),
+            committed_at_ns: 1,
+            placement_generation: 1,
+            chunks: &chunks,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((out.version_seq, out.generation), (1, put.generation));
+    // 16 chunk commits, each with its own marker, then the version's
+    let markers: Vec<Vec<u8>> =
+        md.0.lock()
+            .unwrap()
+            .markers
+            .iter()
+            .map(|m| m.commit_id.clone())
+            .collect();
+    assert_eq!(markers.len(), 17);
+    assert_eq!(markers[16], commit().as_bytes().to_vec());
+    // the version's root is the ASSEMBLY of the 16 chunk manifests, each covering 64 MiB
+    let root = read::<ManifestPageBody>(
+        &md,
+        &ctx,
+        &ManifestPageKey {
+            manifest: manifest_id,
+            page: 0,
+        },
+    )
+    .unwrap();
+    let page = decode_manifest_page(root.record.as_bytes(), AuthTagPolicy::Absent).unwrap();
+    assert!(page.root && page.assembly);
+    assert_eq!(page.object_logical_length, LEN);
+    let Entries::Part(parts) = &page.entries else {
+        panic!("an ASSEMBLY root holds part entries");
+    };
+    assert_eq!(parts.len(), 16);
+    for (i, (p, c)) in parts.iter().zip(&chunks).enumerate() {
+        assert_eq!(p.part_manifest_id, *c.manifest_id.as_bytes());
+        assert_eq!(
+            (p.logical_start, p.logical_end),
+            (i as u64 * 64 * MIB, (i as u64 + 1) * 64 * MIB)
+        );
+    }
+    let ver = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            generation: put.generation,
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(hex(&ver.payload_sha256), SHA256_BODY_1GIB);
+
+    let pool = HostPool::new(PoolConfig {
+        slots: 8,
+        slot_bytes: 4 * MIB,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        md.clone(),
+        Arc::clone(&store),
+        pool,
+        ReadConfig {
+            read_workers: 1,
+            verify_workers: 1,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    );
+    // whole; then records 15 and 16, across the boundary of chunks 0 and 1 (this store serves whole records only)
+    for (range, start, end, check) in [
+        (None, 0, LEN, PayloadCheck::DigestVerified),
+        (
+            ByteRange::new(60 * MIB, 68 * MIB),
+            60 * MIB,
+            68 * MIB,
+            PayloadCheck::RecordCrcs,
+        ),
+    ] {
+        let mut read_scope = scope(2);
+        read_scope.ops = StoreOps::READ;
+        read_scope.writer_epoch = None;
+        let req = GetRequest {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            version: VersionSelector::Current,
+            range,
+        };
+        let mut g = engine
+            .get(
+                Arc::clone(&ctx),
+                &req,
+                read_scope,
+                ExecutionGeneration::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g.meta().generation, put.generation);
+        assert_eq!(g.meta().logical_length, LEN);
+        // compared as it streams: the 1 GiB body is never held twice
+        let mut off = start;
+        while let Some(item) = g.next().await {
+            let item = item.unwrap();
+            let got = item.view();
+            assert!(
+                got == at(off, got.len() as u64),
+                "the GET returns exactly the PUT's bytes at {off} ({range:?})"
+            );
+            off += got.len() as u64;
+        }
+        assert_eq!(off, end, "{range:?}");
+        assert_eq!(g.payload_check(), check, "{range:?}");
+    }
+}
+
+/// DENY (PILOT chunked PUT): a crash after a chunk leaves only unreferenced staging. Twenty 4 KiB records are two
+/// chunks; the second chunk's commit is undetermined (as a crash between the chunks would leave it). The PUT ends
+/// definitely, `IO_CANDIDATE_ABANDONED`, never an unknown outcome: the version transaction never began, so no head,
+/// version or PUT marker exists, and the first chunk's page and directory rows are staged with nothing referencing
+/// them (their reclaim is CP-017's). The same holds when every chunk is staged and the version transaction then fails
+/// (conflicting past the retries): `IO_PUBLISH_CONFLICT`, both chunks staged, nothing published. PRESERVE: the same
+/// body under fresh identities then publishes on the same store.
+#[test]
+fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
+    use nv_stx_metadata::authority::{ManifestPageKey, RecordDirectoryKey};
+    use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
+
+    let b = body(4096 * 20);
+    let ctx = context();
+    let st = MemStore::default();
+    let put = put_req(b.len() as u64);
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(&b, &mut ids)).unwrap();
+    let ready = s.finish().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256())
+        .unwrap();
+    let chunks = chunk_ids(chunk_count(ready.receipts().len()));
+    assert_eq!(chunks.len(), 2);
+    let req = || PublishRequest {
+        ctx: &ctx,
+        put: &put,
+        verdict: &v,
+        commit_id: commit(),
+        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+        receipts: ready.receipts(),
+        etag: b"\"e\"".to_vec(),
+        committed_at_ns: 1,
+        placement_generation: 1,
+        chunks: &chunks,
+    };
+    let page = |md: &Mem, c: &ChunkIds| {
+        read::<ManifestPageBody>(
+            md,
+            &ctx,
+            &ManifestPageKey {
+                manifest: c.manifest_id,
+                page: 0,
+            },
+        )
+        .is_some()
+    };
+    let directory = |md: &Mem, i: usize| {
+        read::<RecordDirectoryEntry>(
+            md,
+            &ctx,
+            &RecordDirectoryKey {
+                record: ready.receipts()[i].record_id,
+            },
+        )
+        .is_some()
+    };
+    let version = |md: &Mem| {
+        read::<ObjectVersion>(
+            md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
+                generation: put.generation,
+            },
+        )
+    };
+
+    // the second chunk's commit is undetermined
+    let md = Mem::default();
+    md.0.lock().unwrap().ambiguous_on.insert(2);
+    let e = block_on(publish(&md, &req())).unwrap_err();
+    assert_eq!(e.code(), io::IO_CANDIDATE_ABANDONED);
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    assert!(version(&md).is_none());
+    {
+        let s = md.0.lock().unwrap();
+        // one marker, the first chunk's; never the PUT's
+        assert_eq!(s.markers.len(), 1);
+        assert_eq!(
+            s.markers[0].commit_id,
+            chunks[0].commit_id.as_bytes().to_vec()
+        );
+        assert_eq!(s.begins, 2, "the version transaction never began");
+    }
+    assert!(page(&md, &chunks[0]) && (0..16).all(|i| directory(&md, i)));
+    assert!(!page(&md, &chunks[1]) && (16..20).all(|i| !directory(&md, i)));
+
+    // PRESERVE on the same store: the client's restart is a new attempt (new records, commit, manifest and chunks),
+    // and the abandoned chunk's staging does not stand in its way
+    let restart_commit = CommitId::from_bytes([0x62; 16]).unwrap();
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut fresh = Counter(100);
+    block_on(s.write(&b, &mut fresh)).unwrap();
+    let again = s.finish().unwrap();
+    let v2 = again
+        .verdict(restart_commit, [0x5A; 16], b.len() as u64, again.sha256())
+        .unwrap();
+    let restart_chunks = chunk_ids_at(2, 0x10);
+    let out = block_on(publish(
+        &md,
+        &PublishRequest {
+            ctx: &ctx,
+            put: &put,
+            verdict: &v2,
+            commit_id: restart_commit,
+            manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
+            receipts: again.receipts(),
+            etag: b"\"e\"".to_vec(),
+            committed_at_ns: 1,
+            placement_generation: 1,
+            chunks: &restart_chunks,
+        },
+    ))
+    .unwrap();
+    assert_eq!(out.commit_id, restart_commit);
+    assert!(version(&md).is_some());
+
+    // every chunk staged, then the version transaction conflicts past its retries
+    let md = Mem::default();
+    md.0.lock().unwrap().conflict_on = (3..=6).collect();
+    let e = block_on(publish(&md, &req())).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    assert!(version(&md).is_none());
+    assert!(chunks.iter().all(|c| page(&md, c)) && (0..20).all(|i| directory(&md, i)));
+}
+
+/// PRESERVE (the XO's check while the chunk reclaimer is deferred, 6 November 2026): a chunked PUT that dies after its
+/// first chunk (the second chunk's commit undetermined, as a storage kill between them leaves it) leaves unreferenced
+/// staging behind; a NEW PUT of the same key (a fresh generation, commit, manifest, chunks and records, as the lb and a
+/// restarted storage mint them) still publishes over it, and a GET of the key returns exactly the new object, at the new
+/// generation, with its whole-object digest verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::read::ReadConfig;
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_types::generation::ExecutionGeneration;
+
+    let ctx = context();
+    let md = Mem::default();
+    let store = Arc::new(RoundTripStore::default());
+
+    // the failed PUT: twenty 4 KiB records, two chunks; the second chunk's commit is undetermined
+    let old = body(4096 * 20);
+    let put = put_req(old.len() as u64);
+    let mut s = PutSession::begin(&ctx, store.as_ref(), scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Seq(0);
+    s.write(&old, &mut ids).await.unwrap();
+    let ready = s.finish().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], old.len() as u64, ready.sha256())
+        .unwrap();
+    let chunks = chunk_ids(2);
+    md.0.lock().unwrap().ambiguous_on.insert(2);
+    let e = publish(
+        &md,
+        &PublishRequest {
+            chunks: &chunks,
+            ..publish_req(&ctx, &put, &ready, &v)
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_CANDIDATE_ABANDONED);
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+
+    // the new PUT of the same key: another body and length, every identity fresh
+    let new: Vec<u8> = (0..4096 * 19 + 123).map(|i| (i * 7 % 253) as u8).collect();
+    let mut put2 = put_req(new.len() as u64);
+    put2.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    let commit2 = CommitId::from_bytes([0x62; 16]).unwrap();
+    let mut s = PutSession::begin(&ctx, store.as_ref(), scope(2), &put2, &LIMITS, lease()).unwrap();
+    let mut ids2 = Seq(1000);
+    for w in new.chunks(5000) {
+        s.write(w, &mut ids2).await.unwrap();
+    }
+    let ready2 = s.finish().unwrap();
+    let v2 = ready2
+        .verdict(commit2, [0x5A; 16], new.len() as u64, ready2.sha256())
+        .unwrap();
+    let chunks2 = chunk_ids_at(2, 0x10);
+    let out = publish(
+        &md,
+        &PublishRequest {
+            ctx: &ctx,
+            put: &put2,
+            verdict: &v2,
+            commit_id: commit2,
+            manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
+            receipts: ready2.receipts(),
+            etag: b"\"e2\"".to_vec(),
+            committed_at_ns: 2,
+            placement_generation: 1,
+            chunks: &chunks2,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((out.generation, out.commit_id), (put2.generation, commit2));
+
+    let pool = HostPool::new(PoolConfig {
+        slots: 8,
+        slot_bytes: 8192,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        md.clone(),
+        Arc::clone(&store),
+        pool,
+        ReadConfig {
+            read_workers: 1,
+            verify_workers: 1,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    );
+    let mut read_scope = scope(2);
+    read_scope.ops = StoreOps::READ;
+    read_scope.writer_epoch = None;
+    let req = GetRequest {
+        bucket: put2.bucket,
+        key: put2.key.clone(),
+        version: VersionSelector::Current,
+        range: None,
+    };
+    let mut g = engine
+        .get(
+            Arc::clone(&ctx),
+            &req,
+            read_scope,
+            ExecutionGeneration::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(g.meta().generation, put2.generation);
+    assert_eq!(g.meta().logical_length, new.len() as u64);
+    let mut got = Vec::new();
+    while let Some(item) = g.next().await {
+        got.extend_from_slice(item.unwrap().view());
+    }
+    assert!(got == new, "the GET returns exactly the new object");
+    assert_eq!(g.payload_check(), PayloadCheck::DigestVerified);
+}
+
+/// DENY (PILOT chunked PUT): chunk identities that are missing, miscounted or reused are refused before any
+/// transaction; a multipart part (no chunk identities) keeps the one-page bound.
+#[test]
+fn deny_chunk_identities_that_do_not_fit() {
+    let b = body(4096 * 20);
+    let ctx = context();
+    let st = MemStore::default();
+    let put = put_req(b.len() as u64);
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(&b, &mut ids)).unwrap();
+    let ready = s.finish().unwrap();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256())
+        .unwrap();
+    let two = chunk_ids(2);
+    let mut reused = chunk_ids(2);
+    reused[1].manifest_id = reused[0].manifest_id;
+    let mut own = chunk_ids(2);
+    own[0].commit_id = commit();
+    for (chunks, want) in [
+        (Vec::new(), err::ERR_UNSUPPORTED),
+        (chunk_ids(1), err::ERR_INTERNAL),
+        (chunk_ids(3), err::ERR_INTERNAL),
+        (reused, err::ERR_INTERNAL),
+        (own, err::ERR_INTERNAL),
+    ] {
+        let md = Mem::default();
+        let e = block_on(publish(
+            &md,
+            &PublishRequest {
+                chunks: &chunks,
+                ..publish_req(&ctx, &put, &ready, &v)
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(e.code(), want, "{} chunk ids", chunks.len());
+        assert_eq!(md.0.lock().unwrap().begins, 0);
+    }
+    // PRESERVE: the right identities publish
+    let md = Mem::default();
+    block_on(publish(
+        &md,
+        &PublishRequest {
+            chunks: &two,
+            ..publish_req(&ctx, &put, &ready, &v)
+        },
+    ))
+    .unwrap();
+    // a one-page PUT given chunk identities is a wiring fault
+    let small = put_req(5000);
+    let mut s = PutSession::begin(&ctx, &st, scope(2), &small, &LIMITS, lease()).unwrap();
+    block_on(s.write(&body(5000), &mut ids)).unwrap();
+    let r = s.finish().unwrap();
+    let v = r
+        .verdict(commit(), [0x5A; 16], 5000, &unhex(SHA256_BODY_5000))
+        .unwrap();
+    let e = block_on(publish(
+        &Mem::default(),
+        &PublishRequest {
+            chunks: &two,
+            ..publish_req(&ctx, &small, &r, &v)
+        },
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
 }
