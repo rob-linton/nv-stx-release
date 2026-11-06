@@ -1350,6 +1350,17 @@ pub trait GuardedTxn {
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError>;
     /// Adds a guard; its key enters the write set (INV-MD-16).
     fn guard(&mut self, g: Guard) -> impl Future<Output = Result<(), MdError>> + Send;
+    /// Reads `k` and evaluates [`Guard::NamespaceEpoch`] `{ expected }` from one snapshot read of both keys, so the
+    /// fence costs no round trip of its own (WP-D0-13 task 5, the D36 fold). The NamespaceFence `0x0F` is never locked
+    /// (D36), exactly as the guard. The fence is checked first, so a refused fence returns no record.
+    ///
+    /// # Errors
+    /// As [`Guard::NamespaceEpoch`] (`LK_NAMESPACE_EPOCH_STALE`), then as [`GuardedTxn::get`].
+    fn get_fenced<R: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
     /// Commits, writing `marker` in the same transaction for a publication (INV-MD-60).
     fn commit(
         self,

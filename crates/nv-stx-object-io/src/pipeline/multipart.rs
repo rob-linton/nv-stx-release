@@ -733,11 +733,17 @@ pub async fn complete_upload<Md: MetadataAuthority>(
     let mut out: Option<(u64, u64, Vec<u8>)> = None;
     let commit_ts = run(md, ctx, &marker, req.commit_id, async |txn| {
         // C1: as Create, only an unversioned bucket, read and checked on every attempt but never locked (the bucket's
-        // one record would serialize every Complete in it; the future versioning writer fences these itself)
-        let b = txn
-            .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
-            .await?
-            .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+        // one record would serialize every Complete in it; the future versioning writer fences these itself).
+        // WP-D0-13 task 5: Complete publishes, so it carries the namespace fence (read with the BucketRecord, one round
+        // trip) and the empty writer-lock read
+        let b = super::publication::fenced_bucket(
+            txn,
+            ctx.fencing().namespace_epoch,
+            req.bucket,
+            req.key,
+        )
+        .await?
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
         // as Create: a bucket no longer Active is absent, so a Complete never publishes into a Deleting bucket
         if b.record.state != BucketState::Active as i32 {
             return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
@@ -745,9 +751,6 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if b.record.versioning != Versioning::Unversioned as i32 {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
-        // WP-D0-13 task 5: Complete publishes, so it carries the namespace fence and the empty writer-lock read
-        super::publication::fence_guards(txn, ctx.fencing().namespace_epoch, req.bucket, req.key)
-            .await?;
         // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort, part or Complete conflicts
         let upload = initiated_upload(txn, &upload_key, req.key).await?;
         // SEAM-05 INV-IO-24: C2, the current security requirements are rechecked, not only the initiation pin

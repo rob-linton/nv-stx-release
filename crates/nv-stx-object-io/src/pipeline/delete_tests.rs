@@ -3,8 +3,8 @@
 
 use super::*;
 
-use nv_stx_metadata::authority::{Record, RecordKey};
-use nv_stx_metadata::records::policy_state::BucketState;
+use nv_stx_metadata::authority::{BucketRecordKey, Record, RecordKey};
+use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_types::Cbe;
 
 use crate::pipeline::publication::publish;
@@ -218,6 +218,8 @@ fn a_delete_commits_under_an_active_fence_at_its_epoch() {
     delete(&md, &ctx, GEN_A).unwrap();
     let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
     assert!(head.record.current.is_empty());
+    // the D36 fold: the PUT and the DELETE read the fence with the BucketRecord, never by a round trip of its own
+    assert_eq!(md.0.lock().unwrap().separate_fence_reads, 0);
 }
 
 /// WP-D0-13 task 5, DENY (tenancy): a fence that moved to another epoch, or left Active, after the PUT refuses the

@@ -15,10 +15,10 @@
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
-    BucketRecordKey, CommitOutcome, GuardedTxn, MetadataAuthority, MetadataScope, ObjectHeadKey,
-    ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions, VersionReleaseRowKey,
+    CommitOutcome, GuardedTxn, MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectVersionKey,
+    ObjectVersionOrderKey, ScopePurpose, TxnOptions, VersionReleaseRowKey,
 };
-use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
+use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_metadata::records::publication::{
     MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder, PublicationMarker,
     VersionReleaseRow,
@@ -27,7 +27,7 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 
-use super::publication::{PUBLISH_CONFLICT_RETRIES, fence_guards};
+use super::publication::{PUBLISH_CONFLICT_RETRIES, fenced_bucket};
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -76,16 +76,14 @@ async fn attempt<T: GuardedTxn>(
     // on that lock alone, 503 for a key nobody else touched. Nothing changes a bucket's versioning today (CreateBucket
     // writes Unversioned and no other writer exists); the versioning writer, when it comes, must fence in-flight key
     // DELETEs itself rather than through this lock
-    let bucket = txn
-        .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+    // WP-D0-13 task 5: the namespace fence (read with the BucketRecord, one round trip) and the empty writer-lock
+    // read, as the PUT publication's
+    let bucket = fenced_bucket(txn, req.ctx.fencing().namespace_epoch, req.bucket, req.key)
         .await?
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
     if bucket.record.versioning != Versioning::Unversioned as i32 {
         return Err(refuse(err::ERR_UNSUPPORTED));
     }
-    // WP-D0-13 task 5: the namespace fence and the empty writer-lock read, as the PUT publication's
-    *stage = "fence";
-    fence_guards(txn, req.ctx.fencing().namespace_epoch, req.bucket, req.key).await?;
     // R2: only while the head's current generation is the bound one. No head, or no current version (a concurrent
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
     // live generation (a PUT won): IO_PUBLISH_CONFLICT, so the lb resolves again (SEAM-05 INV-IO-52: never a
