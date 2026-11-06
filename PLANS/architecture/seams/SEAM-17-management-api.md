@@ -345,6 +345,8 @@ requested by SEAM-18 0.10 §13).
   | 2 | `local.node.claim` | `POST /local/v1/node/claim` (§3.10.5) |
   | 3 | `local.node.claim_info` | `POST /local/v1/node/claim-info` (§3.10.5) |
   | 4 | `package.upload` | `POST /v1/system/plugin-packages/uploads` and its session routes (chunks, `complete`, `DELETE` of a session; §3.14.2): the `action` of the J1 `ext.package.verified` / `ext.package.rejected` / `ext.package.upload_aborted` records (SEAM-18 kinds 0x00080001-0x00080003, SEAM-16) |
+  | 8 | `auth.sessions.create` | `POST /v1/auth/sessions` |
+  | 9 | `auth.sessions.delete_current` | `DELETE /v1/auth/sessions/current` |
 
   Later rows take the next free code in the order they are added (§13). The other `LocalOnly` routes (`GET
   /local/v1/development`, `POST /local/v1/audit/external-evidence`, `POST /local/v1/recovery/policy`) get theirs

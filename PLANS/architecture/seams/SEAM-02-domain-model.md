@@ -242,7 +242,7 @@ names the seam that defines what the entity is; DM owns only the type and encodi
 | 0x000C | `sd` | `SecurityDomainId` | Encryption/dedup security domain | Kernel at namespace or bucket creation | DM |
 | 0x000D | `np` | `NamespaceProfileId` | A namespace's security-profile instance | Kernel at namespace creation | DM |
 | 0x000E | `be` | `BucketEncryptionProfileId` | A bucket's creation-time encryption profile | Kernel at bucket creation | DM |
-| 0x000F | `pr` | `PrincipalId` | Product principal (account) | CP-023 / built-in host | AUZ |
+| 0x000F | `pr` | `PrincipalId` | Product principal (account) | CP-023 / built-in host; nv-stx-storage (`Storage` issuer marker, CreateTenantPrincipal only, S1.14 task 3 pilot allocation, XO ruling 7 Nov 2026) | AUZ |
 | 0x0010 | `nd` | `NodeId` | One BlueField card running nv-stx | nv-stx-agent at first enabled core startup (activation, MVP §15 L1017; SEAM-11 §3.3, SEAM-13 §3.5) | TOP / ID |
 | 0x0011 | `cl` | `ClusterId` | Cluster | Bootstrap | TOP |
 | 0x0012 | `pl` | `PoolId` | Storage pool | Inventory | PF / TOP |
@@ -251,7 +251,7 @@ names the seam that defines what the entity is; DM owns only the type and encodi
 | 0x0015 | `ep` | `EndpointId` | Namespace endpoint alias set | NET registry | NET |
 | 0x0016 | `rq` | `RequestId` | One external request | Receiving service (kernel-linked services through `nv-stx-kernel`; `nv-stx-console` itself for each console-authority `/v1` or PDK `/dev/v1` request it receives and each SEAM-23 `ChannelRequest` it originates) | TEL / ERR |
 | 0x0017 | `op` | `OperationId` | Long-running management operation | Management host; `nv-stx-console` for console-side operations (SEAM-23 §3.22, §3.24) | MGT |
-| 0x0018 | `cr` | `CredentialId` | Credential or session | nv-stx-agent management host (node realm) / AUZ / ID | AUZ |
+| 0x0018 | `cr` | `CredentialId` | Credential or session | nv-stx-agent management host (node realm) / AUZ / ID; nv-stx-storage (`Storage` issuer marker, CreateTenantPrincipal only, S1.14 task 3 pilot allocation, XO ruling 7 Nov 2026) | AUZ |
 | 0x0019 | `ad` | `AdmissionId` | Admission result | nv-stx-verifier | ID |
 | 0x001A | `cb` | `ConsoleBindingId` | One card-side console binding | nv-stx-agent management host | MGT / CON |
 | 0x001B | `nc` | `EnrollmentClaimId` | One enrollment claim (`ec` is `EcGroupId`) | nv-stx-agent management host | MGT / ID |

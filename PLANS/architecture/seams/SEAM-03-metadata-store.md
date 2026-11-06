@@ -824,7 +824,7 @@ OutboxEvent (`0x70`) [ARCH] CloudEvents-compatible envelope with private source 
 | `touched_keys` | list of `{family: u8, tuple_digest: [u8; 32], tuple: bytes ≤ 1,100}` | Every transaction that mutates a family SEAM-24 §3.7.4 marks as backed up carries the complete list of its touched backed-up keys across its events (SEAM-24 asks for at least one event listing every key); the broker fills it from the transaction's write set, never the producer, so no backed-up key is missed; `tuple_digest` is SHA-256 of the encoded tuple. When the list would push an event past 16 KiB, the transaction emits further events of the same class carrying the rest [PROPOSED] (SEAM-24 OD-BAK-07 (a)) |
 | `data` | protobuf, ≤ 16 KiB | Namespace-private; may carry exact keys because only that namespace's authorized consumers read it |
 
-Event classes [PROPOSED; triggers from MKT §6 L202-L209, MVP §7 L572, §12 L886, §14 L1005, L1013, §15 L1067]: `object.committed`, `object.delete-marker`, `object.version-deleted`, `object.metadata-changed`, `object.acl-changed`, `object.tags-changed`, `object.retention-changed`, `object.legal-hold-changed`, `object.release-changed`, `upload.initiated`, `upload.completed`, `upload.aborted`, `bucket.config-changed`, `binding.changed`, `lock.changed`, `routing.invalidate`, `limits.changed`, `metering.evidence`, `audit.required`, `index.changed`, `namespace.fence-changed`.
+Event classes [PROPOSED; triggers from MKT §6 L202-L209, MVP §7 L572, §12 L886, §14 L1005, L1013, §15 L1067]: `object.committed`, `object.delete-marker`, `object.version-deleted`, `object.metadata-changed`, `object.acl-changed`, `object.tags-changed`, `object.retention-changed`, `object.legal-hold-changed`, `object.release-changed`, `upload.initiated`, `upload.completed`, `upload.aborted`, `bucket.config-changed`, `binding.changed`, `lock.changed`, `routing.invalidate`, `limits.changed`, `metering.evidence`, `audit.required`, `index.changed`, `namespace.fence-changed`, `gc.handoff` (ordinal 22, the last).
 
 Emitters [PROPOSED]: this list is the registry of class names, and SEAM-05 §3.28 uses these names directly. The earlier SEAM-05 labels `release.changed` and `placement.changed` (and `object.version-committed`, `object.delete-marker-committed`, `multipart.completed`, `multipart.aborted`) are retired and never emitted. Each class is emitted inside the transaction that commits its change:
 
@@ -847,6 +847,9 @@ Emitters [PROPOSED]: this list is the registry of class names, and SEAM-05 §3.2
 | `metering.evidence` | SEAM-05 (lifecycle evidence); the SEAM-25 counter-checkpoint producers: nv-stx-storage (kernel, extension broker, CP-015 counters) through the in-process broker, nv-stx-lb through `AppendMeterCheckpoint` (§3.16); payload SEAM-25 | Lifecycle evidence in the metered change's transaction; checkpoints in their own append transaction (SEAM-25 §3.9-§3.10) |
 | `audit.required` | The kernel on the SEAM-18 T1 path, inside any of the transactions above, whenever SEAM-05 E11 requires the mutation's audit capture ([ARCH] MVP §20 L1438). When it is required is not MD's rule: it is SEAM-05 §3.28's and SEAM-18 §3.6's (the event kind's namespace policy). MD stores and orders the event and reads no audit policy itself (0.30) | SEAM-18 §3.8 |
 | `index.changed` | MD index administration (§3.11) | IndexDefinition `0x51` state change |
+| `gc.handoff` (event type `nvstx.gc.handoff.v1`; ordinal 22) | SEAM-05, owner WP-D0-13 task 6 / CP-017 [PROPOSED] | The durable hand-off of bytes that became unreachable, in the transaction that made them so: the unversioned overwrite's publication transaction (in the same emit as its `audit.required` event, same partition, one head lock; kind Superseded), DELETE (with the removed version's manifest root; kind Deleted), AbortMultipartUpload (the upload id; kind Aborted) and a chunked PUT's first chunk-staging transaction (the staging lease and every chunk manifest it stages; kind StagedChunks). Partition = the object's partition, SHA-256(`bucket_id` ‖ `esc(key)`) mod `P`, as `audit.required`. Consumer: CP-017's reclaim cursor (lands in a follow-up PR; until then nothing consumes the class and the audit sealer reads past full pages that hold no audit event). Payload v1 below |
+
+`gc.handoff` payload v1 [PROPOSED] (code: object-io `pipeline::gc_handoff`): `version` 0x01; `kind` 1 Superseded, 2 Deleted, 3 Aborted or 4 StagedChunks; `bucket` 16 B; `generation` 16 B; `u16` key length and the key (1..=1,024 bytes); then the kind's fields: Deleted, the manifest root ref; Aborted, the upload id (16 B); StagedChunks, the staging lease (16 B), a `u16` count (at most 509) and that many 16 B manifest IDs.
 
 OutboxPartitionHead (`0x71`) [PROPOSED]: `next_order: u64`, `last_event_id: OutboxEventId`. OutboxConsumer (`0x72`): `consumer_id`, `mandatory: bool`, `class_filter: list<EventClass>` (empty = all classes the consumer is authorized for), `max_evidence_version: u16` (highest SEAM-25 `MeteringEvidence.schema_version` the consumer accepts; `0` = not applicable; a producer emits evidence v2 only after every registered metering consumer reports ≥ 2, SEAM-25 §5, OD-BIL-11), `acked_order: u64`, `consumer_fence: u64`, `updated_ns: i64`.
 
@@ -1167,6 +1170,7 @@ pub trait GuardedTxn {
     fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError>;
     async fn guard(&mut self, g: Guard) -> Result<(), MdError>;
     fn emit(&mut self, ev: OutboxEventDraft) -> Result<(), MdError>;   // §3.12
+    fn emit_all(&mut self, evs: Vec<OutboxEventDraft>) -> Result<(), MdError>;   // §3.12: several events of one partition in one emit
     async fn commit(self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError>;
     async fn rollback(self) -> Result<(), MdError>;
 }
@@ -1440,6 +1444,7 @@ record:
   - **Creating a mirror is a §3.13 two-step.** Step 1 writes the principal's or tenant's administrative record, which
     serialises it with step 1 of every suspend, delete or reactivate. Step 2 writes the mirror. A propagation also
     covers pending creations.
+  - **A fresh principal may start at generation 1** [PROPOSED]. A `PrincipalMirror` row created together with a freshly minted, never-reused `PrincipalId` (no prior row, no delete path yet) may start at generation 1: no capability can have bound an earlier generation (S1.14 pilot: the bed seed since #993, CreateTenantPrincipal since #1020). Once principal deletion exists, a re-create takes the current administrative generation.
   - **Every mirror write strictly advances the stored generation** (nv-stx7's SEAM-14 0.30 finding, 6 November
     2026; code `nv_stx_metadata::authority::mirror_generation_after`):
     - a change of the principal's facts in the namespace (kind, home or membership state) writes stored + 1;
@@ -1669,6 +1674,7 @@ Partitioning and ordering [PROPOSED]:
 
 - `partition = first two bytes of SHA-256(bucket_id ‖ esc(key)) mod P` for object events; namespace-level events use partition 0; `P` is fixed at namespace creation (default 16, range 1..=256). Per-key order is preserved because one key always maps to one partition.
 - `commit_order` is taken from `OutboxPartitionHead.next_order` inside the same transaction that writes the event. Aborted transactions consume no number, so each partition's sequence is gap-free and monotonic; consumers treat a gap as an error, not as loss. The head key is locked as late as possible in the transaction to keep the per-partition serialization window short (OD-MD-06).
+- `GuardedTxn::emit_all` [PROPOSED] writes several events of one partition in one emit: one head read and one head write, so the events take consecutive `commit_order` values. A second `emit` in one transaction would read the stored head again and claim the same `commit_order`, because the transaction buffers its writes until commit. An empty list, or events of more than one partition, is `MD_KEY_MALFORMED`. The unversioned overwrite emits its `audit.required` and `gc.handoff` events this way.
 - Recovery barrier: a snapshot read at a protected timestamp `T` of all `P` partition heads yields `{partition → last order}`. Because every event and its partition head are written in one transaction, the snapshot contains exactly the events committed at or before `T`, including transactions that wrote several partitions. The pinned client's snapshot read must not return until locks with start timestamps at or below `T` are resolved; this is qualified in M0.
 
 Consumer contract [PROPOSED] following [ARCH] namespace-bound subscriptions over the existing outbox with defined offsets, retry/backoff, duplicate handling, dead-letter inspection, replay, source version and delivery lag (AI-DATA-FACTORY-FEATURE-GAPS §3.4 L91): the offset is `(partition, commit_order)` and is acknowledged per partition with `ack_outbox` under the consumer's fence; duplicates are recognised by `(source, id)`; retry/backoff, dead letters and replay are Job states (`0x82`) of the consuming binding; delivery lag is `head.next_order - consumer.acked_order` per partition, exposed as `nvstx_md_outbox_lag_events`.
@@ -2385,10 +2391,7 @@ these limits:
       policy_generation}`" has no `namespace_epoch` field in `publication.v1.proto` (only `policy_generation`); the
       body is unchanged and whether it gains the field is OD-MD-37. Until then every reader treats a v1 stripe as
       epoch-unbound.
-    - Neither tool writes an OD-MD-24 mirror. Limit: no mirror rows; the bed's guard keys `PrincipalMirror` and
-      `TenantMirror` come from this file (OD-MD-29). A principal it does not list answers `MD_GUARD_KEY_UNKNOWN`
-      (never generation 1), and a namespace row without `tenant_mirror` refuses the file, so neither is ever read as
-      an absent row.
+    - The credential seed writes the credential principal's OD-MD-24 mirror row insert-if-absent at generation 1 (LocalUser, homed in the credential's tenant, active; #993); the stand-in answers only a principal with no row.
   - Evidence from a build with the feature is bed-only and never counts for T1-100 or a DoD row (C4).
   - (0.22) The file may also list `holders[] {node, instance, instance_generation}`, the holder directory of item
     (f); each node and each instance (its `InstanceId`, whatever the generation) at most once. An absent list gives

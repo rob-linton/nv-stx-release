@@ -1054,6 +1054,8 @@ parallelism (default 16); a failing key does not affect others (OD-IO-10). It ne
 
 Each row is `IoStep::R1`..`IoStep::R7` (§3.8) in traces and spans.
 
+A namespace profile may turn off the whole-object payload_sha256 check on GET (default ON); per-record CRC-32C still verifies every byte before it is sent (INV-IO-12), and the session reports DigestSkipped, never verified. [PROPOSED] (XO ruling (b) of 7 November 2026, lane nv-stx8; code PR/get-digest-switch)
+
 ```rust
 pub struct ReadPlan {
     pub generation: InternalGenerationId,

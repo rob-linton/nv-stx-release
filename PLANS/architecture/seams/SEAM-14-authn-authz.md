@@ -2869,6 +2869,11 @@ requested by SEAM-18 0.10 §13). AUZ defines its fields.
 - **Where the bytes live.** SEAM-18 holds slot 458753 in `audit-event.v1.proto`. WP-D0-05 S4c-2 creates
   `schemas/telemetry/auz-audit-details.v1.proto` with this message and its codec. That file replaces the `.json`
   file this section named before 0.19, which was never created.
+- **The node login and logout kinds** [PROPOSED] (S1.11, #1015). `mgt.session.created` (0x00070004) and
+  `mgt.session.revoked` (0x00070005) are registered code-first (SEAM-18 §3.6), and the agent writes them through the
+  journal's audit-only door before the 201/204. A login whose record fails revokes the session and answers
+  `AUZ_DEPENDENCY_UNAVAILABLE`; a logout whose record fails stays revoked and answers 503. `login_failed` and
+  `login_throttled` are still owed (they need a per-source fold).
 - **The S3 access kinds.** `s3.access.allowed`/`s3.access.denied` are registered as 0x00010001/0x00010002 (SEAM-18
   0.10). Their `details` `S3AccessAllowed`/`S3AccessDenied` (members 65537/65538) are owed with nv-stx-lb's
   admission slice, with SEAM-07, before nv-stx-lb emits those events.

@@ -871,6 +871,7 @@ internal stage that must exercise the operation on the card / public contract st
 | 52 | DeleteBucketLifecycle | `DELETE /{b}?lifecycle` | M | DEV-3 / M1-M2 | |
 | 53 | PutBucketNotificationConfiguration | `PUT /{b}?notification` | M | DEV-3 / M1-M2 | Handler-bound, CP-001; only matrix-listed fields [ARCH] (CPD §3 L99) |
 | 54 | GetBucketNotificationConfiguration | `GET /{b}?notification` | M | DEV-3 / M1-M2 | |
+| 55 | CreateTenantPrincipal | `POST /?x-nv-stx-principals` (service root) | C | DEV-0 pilot (S1.14 task 3) | An nv-stx S3-surface extension (XO ruling of 7 November 2026): SigV4, namespace owner only (OD-AUZ-30); append-only inside INV-S3-43's `0x0001`-`0x7FFF` range, not `0x8001`. Storage mints the principal and its credential; the new secret appears only in the owner-authorised 2xx body (INV-S3-39) [PROPOSED] (lane nv-stx5, #1020) |
 
 Not in the MVP manifest; answered with an explicit error, never a silent no-op [ARCH] (MVP §20 L1420;
 MVP §7 L518) [PROPOSED codes]:
@@ -2083,7 +2084,7 @@ sequenceDiagram
 | INV-S3-36 | User metadata stays ≤ 2 KiB with copy-to-replace semantics | [ARCH] (MVP §7 L526) |
 | INV-S3-37 | cuObject call/registration/SG limits and record/AEAD limits never become object or part size limits | [ARCH] (MVP §8 L582; MKT §12 L614; NVI §2 L97; CONF §5.2 L198) |
 | INV-S3-38 | A routing-cache hit never replaces authorization or head resolution, and a cache miss never produces `NoSuchKey` | [ARCH] (MVP §12 L882) |
-| INV-S3-39 | Responses, headers and logs never contain secrets, signing keys, RDMA tokens, internal generation IDs (other than as the opaque SEAM-02 encoding inside a `Versioned` `PublicVersionId`), node names or chunk locations | [PROPOSED]; [ARCH] log redaction of secrets, key material and raw RDMA/lock capabilities (MVP §16 L1089) and no hints in public responses (MVP §12 L882) |
+| INV-S3-39 | Responses, headers and logs never contain secrets, signing keys, RDMA tokens, internal generation IDs (other than as the opaque SEAM-02 encoding inside a `Versioned` `PublicVersionId`), node names or chunk locations, except the one-time issuance body of CreateTenantPrincipal: its new secret appears only in that owner-authorised 2xx body, with `Cache-Control: no-store`, and never in headers, errors, logs, audit rows, traces or the mirror row | [PROPOSED]; [ARCH] log redaction of secrets, key material and raw RDMA/lock capabilities (MVP §16 L1089) and no hints in public responses (MVP §12 L882) |
 | INV-S3-40 | Every response, including errors and `304`, carries `x-amz-request-id` = the canonical SEAM-02 `rq_` text of the request's `RequestId`, whose 16 bytes are the TEL root trace ID; no other spelling (for example hex) is emitted | [PROPOSED] |
 | INV-S3-41 | PROXY-protocol metadata is accepted only on listeners configured for approved frontends and is never namespace or authentication authority; HTTP forwarded headers are never authority | [ARCH] (MVP §12 L828, L874); [PROPOSED] its use for pre-auth source budgets (§3.3) |
 | INV-S3-42 | One protocol implementation and one set of checks serve direct endpoints, load-balanced, HTTPS, local IPC and accelerated requests | [ARCH] (MKT §6 L192; MVP §4 L288; COV §3 L91) |
