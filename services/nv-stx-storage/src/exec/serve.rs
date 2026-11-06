@@ -212,6 +212,25 @@ fn scan_allocations(root: &Path) -> Vec<Allocation> {
     out
 }
 
+/// A served GET's terminal `Completed`. `audit` is required on the wire (exec.proto `Completed.audit`, the lb's
+/// `validate_completed`). A raw GET persists no audit record: SEAM-18 has no read-audit kind, and the bed namespaces
+/// are `ReadAudit::NotRequired` (PILOT: a namespace that requires read audit is not served yet), so the evidence is
+/// "not required, none persisted".
+fn read_done(bytes_sent: u64, checksum_verified: bool) -> px::Completed {
+    px::Completed {
+        outcome: Some(px::Outcome {
+            kind: Some(px::outcome::Kind::ReadDone(px::ReadDone {
+                bytes_sent,
+                checksum_verified,
+            })),
+        }),
+        audit: Some(px::AuditEvidence {
+            required: false,
+            persisted: Vec::new(),
+        }),
+    }
+}
+
 /// The session peer row 1 checks against: the lb's verified decision namespaces (key 36). A `pool` scope expands to
 /// what `assigned` answers for the lb's own node (the bed's assignments, OD-MD-29 stand-in), never a wider set.
 fn authorized_peer(
@@ -440,15 +459,10 @@ impl SessionExec {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
         tracing::info!(bytes = sent, windows = seq, "exec: GET served (pilot)");
-        ok_with(proto::response_envelope::Body::Completed(px::Completed {
-            outcome: Some(px::Outcome {
-                kind: Some(px::outcome::Kind::ReadDone(px::ReadDone {
-                    bytes_sent: sent,
-                    checksum_verified: get.payload_check() == PayloadCheck::DigestVerified,
-                })),
-            }),
-            audit: None,
-        }))
+        ok_with(proto::response_envelope::Body::Completed(read_done(
+            sent,
+            get.payload_check() == PayloadCheck::DigestVerified,
+        )))
     }
 
     /// The PUT arm: nv-stx6's `route_put` over the open pool, publishing through the GET engine's metadata store.
@@ -642,5 +656,13 @@ mod tests {
         // DENY: an lb node with no assignment is authorized for nothing
         let none = authorized_peer(lb(), &DecisionNamespaces::Pool, |_| Vec::new());
         assert!(!none.authorizes(&ns(0x22)));
+    }
+
+    #[test]
+    fn a_get_completed_carries_audit_and_passes_the_lbs_check() {
+        // the b1 GET 500: the lb runs nv-stx-rpc's validate_completed on every Completed, and `audit` is required
+        let c = read_done(4096, true);
+        assert!(c.audit.is_some());
+        nv_stx_rpc::exec::validate_completed(&c, TargetKind::Read, &[]).unwrap();
     }
 }
