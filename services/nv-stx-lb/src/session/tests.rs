@@ -1399,26 +1399,34 @@ fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
 #[test]
 fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload() {
     // SEAM-08 INV-RPC-19: the split agreed with lane nv-stx6. DENY: a control or other non-payload frame (a RESPONSE
-    // may carry a CredentialAnswer's signing key, an Accepted the payload-channel token) is wiped when its Body goes.
-    // PRESERVE: a frame its consumer decoded as a WindowPosted keeps its bytes (object payload, never wiped per frame);
-    // either way the body is the frame after its header, moved, not copied
+    // may carry a CredentialAnswer's signing key, an Accepted the payload-channel token) is wiped by its Body's real
+    // `Drop` (streams::DROPPED holds what the drop left). PRESERVE: a frame its consumer decoded as a WindowPosted keeps
+    // its bytes (object payload, never wiped per frame); the body is the frame after its header, moved, not copied
+    let left = || {
+        streams::DROPPED
+            .with(|d| d.borrow_mut().take())
+            .expect("the drop left its frame")
+    };
     let frame: Vec<u8> = (1..=HEADER_LEN as u8 + 8).collect();
     let at = frame.as_ptr();
-    let body = streams::Body::of_frame(frame.clone(), HEADER_LEN);
-    assert_eq!(body.as_slice(), &frame[HEADER_LEN..]);
-    let wiped = body.retire();
-    assert_eq!(wiped.len(), frame.len());
-    assert!(
-        wiped.iter().all(|&b| b == 0),
-        "a non-payload frame is wiped"
-    );
-    let mut body = streams::Body::of_frame(frame.clone(), HEADER_LEN);
-    body.payload();
-    assert_eq!(body.retire(), frame, "a payload frame keeps its bytes");
-    let moved = streams::Body::of_frame(frame, HEADER_LEN);
+    let secret = frame.clone();
+    let body = streams::Body::of_frame(frame, HEADER_LEN);
+    assert_eq!(body.as_slice(), &secret[HEADER_LEN..]);
     assert_eq!(
-        moved.as_slice().as_ptr(),
+        body.as_slice().as_ptr(),
         at.wrapping_add(HEADER_LEN),
         "moved, not copied"
     );
+    drop(body);
+    let wiped = left();
+    assert_eq!(wiped.as_ptr(), at, "the frame's own buffer");
+    assert_eq!(wiped.len(), secret.len());
+    assert!(
+        wiped.iter().all(|&b| b == 0),
+        "a non-payload frame is wiped by its drop"
+    );
+    let mut body = streams::Body::of_frame(secret.clone(), HEADER_LEN);
+    body.payload();
+    drop(body);
+    assert_eq!(left(), secret, "a payload frame keeps its bytes");
 }

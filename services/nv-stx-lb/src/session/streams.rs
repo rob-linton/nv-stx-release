@@ -125,16 +125,20 @@ impl Body {
         self.payload = true;
     }
 
-    /// The bytes as the drop leaves them, for a test: wiped unless marked payload.
-    #[cfg(test)]
-    pub(crate) fn retire(mut self) -> Vec<u8> {
-        let mut frame = std::mem::take(&mut self.frame);
+    /// The one wipe rule, run by `Drop`: the frame's bytes are zeroed in place (its length kept; the reader sizes a
+    /// frame exactly, so it has no spare capacity) unless its consumer marked it payload.
+    fn release(&mut self) {
         if !self.payload {
-            // as `Drop`, over the length only so a test can read the wiped bytes
-            frame.iter_mut().for_each(|b| *b = 0);
+            self.frame.as_mut_slice().zeroize();
         }
-        frame
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The frame the last `Body` dropped on this thread left behind, exactly as `Drop` left it, so a test reads what
+    /// the real drop did (removing the wipe from `release`, or `release` from `Drop`, fails it).
+    pub(crate) static DROPPED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl From<Vec<u8>> for Body {
@@ -153,9 +157,9 @@ impl core::ops::Deref for Body {
 
 impl Drop for Body {
     fn drop(&mut self) {
-        if !self.payload {
-            self.frame.zeroize();
-        }
+        self.release();
+        #[cfg(test)]
+        DROPPED.with(|d| *d.borrow_mut() = Some(std::mem::take(&mut self.frame)));
     }
 }
 
