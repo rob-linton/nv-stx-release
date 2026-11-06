@@ -41,7 +41,8 @@ use nv_stx_identity::peer_binding::{
 use nv_stx_net::proc_ids::{self, OwnerRefusal};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
-    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, FrameHeader, FrameType, HEADER_LEN,
+    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, FrameHeader, FrameType,
+    HARD_MAX_FRAME_BODY, HEADER_LEN,
 };
 use nv_stx_rpc::hello::{self, LocalHello, Negotiated, Transport, ValidHelloAck};
 use nv_stx_rpc::machine::{Action, Session, SessionConfig, session_error_for};
@@ -387,9 +388,9 @@ impl Sock {
         &self.sock
     }
 
-    /// The reader takes a new size at its next receive, so a receive already blocked keeps the old buffer. Today the
-    /// two are equal (the lb offers `DEFAULT_MAX_FRAME_BODY`, PRE_HELLO's bound); P5-3d, if it offers a larger
-    /// `max_frame_body`, must size the reader for it before Ready, or the first large frame is `Truncated`.
+    /// The reader takes a new size at its next receive, so a receive already blocked keeps the old buffer. An exec
+    /// session agrees up to 1 MiB (SEAM-08 §3.3), and `establish_as` sizes the reader for it once Ready; storage sends
+    /// the lb nothing over 64 KiB anyway (the machine refuses it), so the first frame never needs the larger buffer.
     fn set_buf_len(&self, n: usize) {
         self.want.store(n, Ordering::Relaxed);
     }
@@ -514,10 +515,31 @@ fn reader(
     buf.zeroize();
 }
 
-/// The lb's own HELLO offer, fixed in code (agreed with storage, #576): `CORE_V1` required, and only it, so a storage
-/// build without one of the other bits still forms a session; supported `CORE_V1`, `TRANSPORT_LOCAL_OWNED`,
-/// `PERMIT_SHA256` and `META_POLICY_STATE`.
-pub(crate) fn local_hello() -> Option<LocalHello> {
+/// What a storage session carries, which sets the `max_frame_body` the lb offers for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionKind {
+    /// An exec session (it may also carry META when it is the only session).
+    Exec,
+    /// A META-only session.
+    Meta,
+}
+
+impl SessionKind {
+    /// The lb's `max_frame_body` offer: the hard cap on an exec session, so a 10,000-part CompleteMultipartUpload fits
+    /// in one REQUEST (SEAM-08 §3.3, clarified in place at 1.0, 7 November 2026); 64 KiB on a META-only session, which
+    /// never carries one.
+    fn max_frame_body(self) -> u32 {
+        match self {
+            SessionKind::Exec => HARD_MAX_FRAME_BODY,
+            SessionKind::Meta => DEFAULT_MAX_FRAME_BODY,
+        }
+    }
+}
+
+/// The lb's own HELLO offer for a `kind` session, fixed in code (agreed with storage, #576): `CORE_V1` required, and
+/// only it, so a storage build without one of the other bits still forms a session; supported `CORE_V1`,
+/// `TRANSPORT_LOCAL_OWNED`, `PERMIT_SHA256` and `META_POLICY_STATE`.
+pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
     let supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
@@ -533,7 +555,7 @@ pub(crate) fn local_hello() -> Option<LocalHello> {
         },
         offer: Offer::new(supported, required).ok()?,
         limits: Limits {
-            max_frame_body: DEFAULT_MAX_FRAME_BODY,
+            max_frame_body: kind.max_frame_body(),
             max_streams: MAX_STREAMS,
             initial_event_credits: INITIAL_EVENT_CREDITS,
         },
@@ -736,7 +758,32 @@ struct Conn {
     /// Streams the machine handed back since the stream task last looked (SEAM-08 §3.22: after a received GOAWAY, or
     /// when the drain budget or a SESSION_ERROR ended them); the stream task fails each one's caller.
     ended: Vec<(u64, streams::Ending)>,
+    /// The largest frame body the kernel takes in one packet on this socket ([`send_cap`]).
+    send_cap: u32,
 }
+
+/// Raises the socket's send buffer so one packet can carry a `max_frame_body` frame (an exec session: a 10,000-part
+/// CompleteMultipartUpload, SEAM-08 §3.3), and returns the largest frame body the kernel then takes in one packet.
+/// An AF_UNIX SOCK_SEQPACKET packet is refused (EMSGSIZE) above `SO_SNDBUF` − 32 bytes, and `SO_SNDBUF` is capped by
+/// the host's `net.core.wmem_max` (doubled), which the lb never changes: on a stock host (212,992) a packet is at most
+/// 425,952 bytes, measured 7 November 2026. A META session keeps the default buffer (212,960 bytes a packet).
+fn send_cap(s: &SeqpacketSocket, kind: SessionKind) -> u32 {
+    use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
+    if kind == SessionKind::Exec {
+        let want = HEADER_LEN.saturating_add(usize::try_from(HARD_MAX_FRAME_BODY).unwrap_or(0));
+        // the kernel caps it at wmem_max; what it granted is read back below
+        let _ = set_socket_send_buffer_size(s, want.saturating_add(UNIX_PACKET_OVERHEAD));
+    }
+    let granted = socket_send_buffer_size(s).unwrap_or(0);
+    let body = granted
+        .saturating_sub(UNIX_PACKET_OVERHEAD)
+        .saturating_sub(HEADER_LEN);
+    u32::try_from(body).unwrap_or(u32::MAX)
+}
+
+/// The bytes of `SO_SNDBUF` an AF_UNIX datagram cannot use (Linux `unix_dgram_sendmsg`: a packet over `sk_sndbuf` − 32
+/// is EMSGSIZE; 212,961 refused and 212,960 taken at the default 212,992, measured on the fleet box).
+const UNIX_PACKET_OVERHEAD: usize = 32;
 
 /// One byte over a full frame at `limits` (the helper refuses a larger packet as truncated).
 fn buffer_len(limits: DecodeLimits) -> usize {
@@ -753,11 +800,19 @@ impl Conn {
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
             ended: Vec::new(),
+            // set from the socket by `establish_as`; until then no bound beyond the session's own
+            send_cap: u32::MAX,
         }
     }
 
     fn now(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The largest frame body this session sends: the agreed `max_frame_body` (PRE_HELLO's before Ready) and the
+    /// kernel's one-packet bound ([`send_cap`]), whichever is lower.
+    fn request_cap(&self) -> u32 {
+        self.session.decode_limits().body_bound().min(self.send_cap)
     }
 
     /// Sizes the reader's receive buffer for the machine's current limits (PRE_HELLO before Ready), plus one byte.
@@ -1048,6 +1103,13 @@ pub(crate) struct Live {
     negotiated: Negotiated,
 }
 
+impl Live {
+    /// The largest REQUEST body this session sends: the agreed `max_frame_body` and the kernel's one-packet bound.
+    pub(crate) fn request_cap(&self) -> u32 {
+        self.conn.request_cap()
+    }
+}
+
 /// What the exec path takes from a Ready session before the task owns its socket (pilot, goal 1): the capability key
 /// its tokens are minted under, storage's permit key and storage's verified facts (the capability holder).
 /// Only the CP-021 exec path reads `permit_key`, `own` and `own_admission`; a zero-plugin build leaves them unread.
@@ -1195,7 +1257,7 @@ fn own_cred() -> Result<(u32, u32, u32), SessionError> {
     ))
 }
 
-/// Establishes the session within the start budget (module documentation, steps 1-5).
+/// Establishes an exec session within the start budget (module documentation, steps 1-5).
 ///
 /// # Errors
 /// The first [`SessionError`].
@@ -1203,6 +1265,19 @@ pub(crate) async fn establish(
     me: &BedIdentity,
     inputs: &Inputs,
     p: &StartParams,
+) -> Result<Ready, SessionError> {
+    establish_as(me, inputs, p, SessionKind::Exec).await
+}
+
+/// [`establish`] for a `kind` session.
+///
+/// # Errors
+/// The first [`SessionError`].
+pub(crate) async fn establish_as(
+    me: &BedIdentity,
+    inputs: &Inputs,
+    p: &StartParams,
+    kind: SessionKind,
 ) -> Result<Ready, SessionError> {
     let deadline = tokio::time::Instant::now()
         .checked_add(p.budget)
@@ -1215,8 +1290,13 @@ pub(crate) async fn establish(
     // the uid is judged before a single byte is sent
     let peer_pid = check_peer(cred, p.uids)?;
     let mut conn = Conn::new(sock, Session::new(Side::Initiator, p.session, 0));
+    conn.send_cap = send_cap(conn.sock.inner(), kind);
     conn.size_buffer();
-    match tokio::time::timeout_at(deadline, handshake(&mut conn, me, inputs, cred, peer_pid)).await
+    match tokio::time::timeout_at(
+        deadline,
+        handshake(&mut conn, me, inputs, cred, peer_pid, kind),
+    )
+    .await
     {
         Err(_) => Err(SessionError::Timeout),
         Ok(Err(e)) => Err(e),
@@ -1303,8 +1383,9 @@ async fn handshake(
     inputs: &Inputs,
     cred: PeerCred,
     peer_pid: u32,
+    kind: SessionKind,
 ) -> Result<Handshake, SessionError> {
-    let ours = local_hello().ok_or(SessionError::Local("the lb's feature offer"))?;
+    let ours = local_hello(kind).ok_or(SessionError::Local("the lb's feature offer"))?;
     let rng = SystemRandom::new();
     let mut nonce = [0u8; hello::NONCE_LEN];
     let mut instance_id = [0u8; 16];

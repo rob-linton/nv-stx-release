@@ -10,14 +10,51 @@
 //! 0x0001-0x0006.
 
 use nv_stx_types::{Cbe as _, PolicyGuardSet};
+use prost::Message as _;
 
 use crate::features::FeatureSet;
+use crate::frame::{DEFAULT_MAX_FRAME_BODY, FrameType, HARD_MAX_FRAME_BODY};
 use crate::proto;
 use crate::proto::exec as px;
 use crate::status::RpcStatus;
 
 pub mod client;
 pub mod server;
+
+/// §3.3 (clarified in place at 1.0, 7 November 2026): the body bound of every frame on a session, whatever
+/// `max_frame_body` it agreed, except the one frame below.
+pub const FRAME_BODY_MAX: u32 = DEFAULT_MAX_FRAME_BODY;
+/// The one exception: a `REQUEST` whose envelope is an EXEC `Dispatch` targeting CompleteMultipartUpload may reach
+/// the hard cap, so a 10,000-part list fits. Only a session that agreed `max_frame_body` this large carries one.
+pub const COMPLETE_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
+
+/// Whether a frame of type `t` may carry `body` under §3.3's bound ([`FRAME_BODY_MAX`], or [`COMPLETE_BODY_MAX`] for
+/// a CompleteMultipartUpload `Dispatch`). Only a `REQUEST` body over [`FRAME_BODY_MAX`] is decoded; one that does not
+/// decode is out of bound. The session's agreed `max_frame_body` still applies on top.
+pub fn body_within_bound(t: FrameType, body: &[u8]) -> bool {
+    let Ok(len) = u32::try_from(body.len()) else {
+        return false;
+    };
+    if len <= FRAME_BODY_MAX {
+        return true;
+    }
+    t == FrameType::Request
+        && len <= COMPLETE_BODY_MAX
+        && proto::Envelope::decode(body).is_ok_and(|e| is_complete_dispatch(&e))
+}
+
+/// Whether `e` is an EXEC `Dispatch` whose target is CompleteMultipartUpload.
+pub fn is_complete_dispatch(e: &proto::Envelope) -> bool {
+    let Some(proto::envelope::Body::Dispatch(d)) = &e.body else {
+        return false;
+    };
+    e.service == service::EXEC
+        && e.method == method::DISPATCH
+        && matches!(
+            d.target.as_ref().and_then(|t| t.kind.as_ref()),
+            Some(px::target_identity::Kind::Complete(_))
+        )
+}
 
 /// SEAM-02 identifier length.
 pub const ID_LEN: usize = 16;

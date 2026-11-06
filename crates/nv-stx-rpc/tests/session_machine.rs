@@ -1087,3 +1087,95 @@ fn session_error_for_table() {
         assert_eq!(session_error_for(status).code(), code, "{status:?}");
     }
 }
+
+/// A Dispatch envelope whose target is `kind` and whose `op` carries `op_len` bytes (decode only: the bound never
+/// validates the body).
+fn dispatch_with(kind: proto::exec::target_identity::Kind, op_len: usize) -> Vec<u8> {
+    proto::Envelope {
+        service: nv_stx_rpc::exec::service::EXEC,
+        method: nv_stx_rpc::exec::method::DISPATCH,
+        body: Some(proto::envelope::Body::Dispatch(proto::exec::Dispatch {
+            op: vec![7; op_len],
+            target: Some(proto::exec::TargetIdentity { kind: Some(kind) }),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+/// `n` parts, each with a quoted 32-hex ETag and a 32-byte part checksum: the longest a part the lb sends can be.
+fn complete_parts(n: u32) -> proto::exec::target_identity::Kind {
+    proto::exec::target_identity::Kind::Complete(proto::exec::CompleteTarget {
+        bucket: vec![0x66; 16],
+        key: vec![b'k'; 1024],
+        upload_id: vec![0xAB; 16],
+        generation: vec![0x5B; 16],
+        parts: (1..=n)
+            .map(|p| proto::exec::CompletedPart {
+                part_number: p,
+                etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
+                checksum_alg: 3,
+                checksum: vec![0xC5; 32],
+            })
+            .collect(),
+    })
+}
+
+/// SEAM-08 §3.3 (clarified in place at 1.0, 7 November 2026), INV-RPC-28. On a Ready session that agreed a 1 MiB
+/// `max_frame_body`: ALLOW, a CompleteMultipartUpload Dispatch of 10,000 worst-case parts (over 64 KiB) opens its
+/// stream. DENY: any other frame over 64 KiB ends the session PROTOCOL_VIOLATION (a Dispatch of another target, an
+/// EVENT); a Complete over the 1 MiB bound is out of bound too (no frame header can carry it); a Dispatch of exactly
+/// 64 KiB is taken.
+#[test]
+fn only_a_complete_dispatch_may_exceed_64_kib() {
+    use nv_stx_rpc::exec::{COMPLETE_BODY_MAX, FRAME_BODY_MAX, body_within_bound};
+    let big = || {
+        let mut s = Session::new(Side::Acceptor, CFG, 0);
+        assert!(frame(&mut s, FrameType::Hello, 0, 0, b"", 1).is_empty());
+        let mut n = negotiated(8, 4, FeatureSet::EMPTY);
+        n.limits.max_frame_body = 1 << 20;
+        s.hello_verified(n, 2).unwrap();
+        assert!(frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2).is_empty());
+        s.finish_verified(2).unwrap();
+        s
+    };
+    let fmax = usize::try_from(FRAME_BODY_MAX).unwrap();
+    let cmax = usize::try_from(COMPLETE_BODY_MAX).unwrap();
+    let complete = dispatch_with(complete_parts(10_000), 16);
+    let n = complete.len();
+    assert!(n > fmax && n < cmax, "{n}");
+    assert!(body_within_bound(FrameType::Request, &complete));
+    let mut s = big();
+    assert!(frame(&mut s, FrameType::Request, 0, 1, &complete, 3).is_empty());
+    assert_eq!(s.open_streams(), vec![1]);
+
+    let put = proto::exec::target_identity::Kind::Put(proto::exec::PutTarget::default());
+    // the same Dispatch at the bound is taken, one byte of op over it is not
+    // grow op until the envelope is exactly 64 KiB (each length prefix it crosses grows too)
+    let base = dispatch_with(put.clone(), 0).len();
+    let at = (fmax - base - 8..fmax - base)
+        .map(|l| dispatch_with(put.clone(), l))
+        .find(|e| e.len() == fmax)
+        .expect("an op length that makes the envelope exactly 64 KiB");
+    let over = dispatch_with(put, fmax);
+    assert!(body_within_bound(FrameType::Request, &at));
+    assert!(!body_within_bound(FrameType::Request, &over));
+    assert!(frame(&mut s, FrameType::Request, 0, 3, &at, 4).is_empty());
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Request, 0, 5, &over, 5),
+        RpcStatus::ProtocolViolation
+    ));
+    // an EVENT carrying the Complete's bytes is not a REQUEST
+    let mut s = big();
+    assert!(frame(&mut s, FrameType::Request, 0, 1, b"", 3).is_empty());
+    assert!(!body_within_bound(FrameType::Event, &complete));
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Event, 0, 1, &complete, 4),
+        RpcStatus::ProtocolViolation
+    ));
+    // a Complete over the 1 MiB bound
+    let huge = dispatch_with(complete_parts(1), cmax);
+    assert!(huge.len() > cmax);
+    assert!(!body_within_bound(FrameType::Request, &huge));
+}

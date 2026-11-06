@@ -302,7 +302,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             }
             #[cfg(feature = "provider-cp-021")]
             for _ in 0..meta_sessions(cfg.exec_sessions) {
-                match session::establish(&id, &inputs, &start.session).await {
+                match session::establish_as(&id, &inputs, &start.session, session::SessionKind::Meta)
+                    .await
+                {
                     Ok(r) => meta_only.push(r),
                     Err(e) => {
                         e.log("start (META sessions)");
@@ -472,9 +474,15 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                     // #830 review MED-1: bounded by SESSION_REESTABLISH_BUDGET; Err(true) is the budget spent,
                     // Err(false) a stop
                     let deadline = tokio::time::Instant::now() + SESSION_REESTABLISH_BUDGET;
+                    // a session with an exec place is re-formed as an exec session, a META-only one as META-only
+                    let kind = if exec_at.is_some() {
+                        session::SessionKind::Exec
+                    } else {
+                        session::SessionKind::Meta
+                    };
                     let again = loop {
                         tokio::select! {
-                            r = session::establish(me, ins, params) => match r {
+                            r = session::establish_as(me, ins, params, kind) => match r {
                                 Ok(r) => break Ok(r),
                                 Err(e) => e.log("re-establish"),
                             },

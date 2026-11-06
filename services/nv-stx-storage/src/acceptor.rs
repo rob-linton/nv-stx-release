@@ -45,7 +45,7 @@ use nv_stx_identity::peer_binding::{
 use nv_stx_rpc::exec::{ExecError, service};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
-    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, END_STREAM, FrameHeader, FrameType,
+    self, DecodeLimits, Disposition, END_STREAM, FrameHeader, FrameType, HARD_MAX_FRAME_BODY,
     HEADER_LEN,
 };
 use nv_stx_rpc::hello::{self, LocalHello, Transport, ValidHello};
@@ -719,8 +719,11 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
             minor: 0,
         },
         offer: Offer::new(supported, required).ok()?,
+        // SEAM-08 INV-RPC-28: the hard cap, so an lb exec session can carry a 10,000-part CompleteMultipartUpload; the
+        // §3.3 bound keeps every other frame at 64 KiB (`exec::body_within_bound`, in the machine), and an lb META
+        // session offers 64 KiB, so it agrees that
         limits: Limits {
-            max_frame_body: DEFAULT_MAX_FRAME_BODY,
+            max_frame_body: HARD_MAX_FRAME_BODY,
             max_streams: MAX_STREAMS,
             initial_event_credits: INITIAL_EVENT_CREDITS,
         },

@@ -24,7 +24,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::map::rpc::{Call, decode_missing, decode_status};
-use nv_stx_errors::{Deadline, ErrorCode, HopReserve, MAX_WIRE_BUDGET, err};
+use nv_stx_errors::{Deadline, ErrorCode, HopReserve, MAX_WIRE_BUDGET, err, s3};
 use nv_stx_rpc::exec::client::{Operation, ResolvedHead, Step};
 use nv_stx_rpc::exec::{self, method, service};
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 
 use crate::meta::MetaHeader;
 use crate::session::ExecPeer;
-use crate::session::streams::{Client, EventError, EventSent, Inbound, Stream};
+use crate::session::streams::{Client, EventError, EventSent, Inbound, OpenError, Stream};
 
 /// The most payload bytes one inline window carries: the session's 64 KiB `max_frame_body` less the `StreamEvent`
 /// framing (pilot rule agreed with storage).
@@ -188,6 +188,21 @@ fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
 
 fn internal(rule: &'static str) -> ExecFail {
     fail(err::ERR_INTERNAL, rule)
+}
+
+/// A `Dispatch` that could not open. Only a CompleteMultipartUpload grows past 64 KiB, and its list was checked
+/// against the session's cap before anything was sent, so `TooLarge` here is the backstop: `EntityTooLarge`.
+fn open_fail(e: OpenError) -> ExecFail {
+    match e {
+        OpenError::TooLarge => fail(
+            s3::S3_ENTITY_TOO_LARGE,
+            "the Dispatch is over the frame bound",
+        ),
+        _ => fail(
+            err::ERR_TRANSPORT_LOST,
+            "the Dispatch stream could not open",
+        ),
+    }
 }
 
 /// Where a streamed GET's bytes go (D9-4d): the response head, then the body in order, always one window behind
@@ -721,12 +736,13 @@ impl ExecClient {
             proto::envelope::Body::Dispatch(d),
             stream,
         )?;
-        self.session.open(envelope, close).await.map_err(|_| {
-            fail(
-                err::ERR_TRANSPORT_LOST,
-                "the Dispatch stream could not open",
-            )
-        })
+        self.session.open(envelope, close).await.map_err(open_fail)
+    }
+
+    /// The largest REQUEST envelope this client's session sends (its agreed `max_frame_body` and the kernel's packet
+    /// bound).
+    pub(crate) fn request_cap(&self) -> u32 {
+        self.session.request_cap()
     }
 
     /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
