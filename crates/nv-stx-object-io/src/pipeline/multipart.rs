@@ -775,6 +775,10 @@ async fn assemble<T: GuardedTxn>(
         .collect::<Result<Vec<_>, NvStxError>>()?;
     // one batched locking read for the whole list, not one round trip per part (Complete was linear in the parts)
     let stored = txn.get_many::<MultipartPart>(&keys, true).await?;
+    // SEAM-03 INV-MD-19: one answer per key, never a short list read as absent parts (#975 review L4)
+    if stored.len() != keys.len() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let mut parts = Vec::with_capacity(req.parts.len());
     for (listed, got) in req.parts.iter().zip(stored) {
         let Some(p) = got else {
@@ -839,6 +843,10 @@ async fn assemble<T: GuardedTxn>(
     }
     // one batched read of every part's page 0, not one round trip per part
     let pages = txn.get_many::<ManifestPageBody>(&page_keys, false).await?;
+    // SEAM-03 INV-MD-19: one answer per key, never a short list read as missing pages (#975 review L4)
+    if pages.len() != page_keys.len() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let mut entries = Vec::with_capacity(parts.len());
     let mut offset = 0u64;
     for ((p, id), got) in parts.iter().zip(ids).zip(pages) {
