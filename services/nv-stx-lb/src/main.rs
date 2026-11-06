@@ -61,7 +61,23 @@ const EXIT_CONFIG: u8 = 78;
 // The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
 // services exit through nv-stx-runtime, which has no exit API yet).
 fn main() -> std::process::ExitCode {
+    #[cfg(feature = "bed-file-identity")]
+    install_bed_log();
     std::process::ExitCode::from(run(std::env::args_os().skip(1)))
+}
+
+/// The bed's stderr log (XO ruling, 6 November 2026), bed builds only: a fmt subscriber on stderr whose env filter is
+/// `RUST_LOG`, else `info`. A product build installs no subscriber and links none (tests/bed_log.rs), so its events are
+/// still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
+#[cfg(feature = "bed-file-identity")]
+fn install_bed_log() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // Installed once, first thing; a failed install leaves the events unwritten, as in a product build
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 /// What the start may vary: the product uses [`Start::default`]; tests shorten the session's start budget.

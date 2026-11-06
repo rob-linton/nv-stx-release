@@ -35,6 +35,9 @@ provider-fabric = ["dep:nv-stx-fabric-transport"]
 # rustls-webpki (the SNI names, read from the `lb.s3` leaf's SAN). All three [library] and already in the graph
 # (tokio-rustls through CP-019, rustls-webpki through rustls and nv-stx-identity); no provider crate, so the listener
 # and its not-ready 503 build in the zero-plugin bed build too (the operator's standing order).
+# The bed's stderr log (XO ruling, 6 November 2026): it also enables tracing-subscriber, the stderr fmt subscriber with
+# an env filter (`RUST_LOG`, else `info`) that `main` installs first. A product build installs none and links none
+# (tests/bed_log.rs).
 bed-file-identity = [
   "nv-stx-net/bed-file-identity",
   "nv-stx-identity/bed-files",
@@ -45,6 +48,7 @@ bed-file-identity = [
   "dep:aws-lc-rs",
   "dep:tokio-rustls",
   "dep:rustls-webpki",
+  "dep:tracing-subscriber",
 ]
 
 [dependencies]
@@ -108,6 +112,8 @@ aws-lc-rs = { workspace = true, optional = true }
 # features off) and the leaf's SAN DNS names (webpki's `EndEntityCert::valid_dns_names`)
 tokio-rustls = { workspace = true, optional = true }
 rustls-webpki = { workspace = true, optional = true }
+# The bed's stderr log, `bed-file-identity` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
+tracing-subscriber = { workspace = true, optional = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]

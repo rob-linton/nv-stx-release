@@ -129,7 +129,10 @@ crates = [
   "schannel", "winapi-util",
   # tracing and loom entries pulled in by the stack's optional/cfg(loom) dependencies (lockfile resolution);
   # since WP-M0-09 task 1 part B3b loom 0.7.2 is also a dev-dependency of nv-stx-nvidia (SEAM-10 lifecycle models),
-  # never a normal dependency:
+  # never a normal dependency. tracing-subscriber 0.3.23 is also a direct, optional dependency of nv-stx-lb and
+  # nv-stx-storage since the XO's ruling of 6 November 2026: the bed's stderr log, in bed builds only (lb
+  # `bed-file-identity`, storage `bed-config-source`), default features off, `std`, `fmt` and `env-filter`; confined to
+  # those two packages in [first-party.confined] below:
   "tracing-subscriber", "tracing-log", "sharded-slab", "thread_local", "matchers", "nu-ansi-term", "valuable",
   "loom", "generator", "scoped-tls",
   # Deterministic CBOR and COSE_Sign1 (CBOR/COSE qualification; approved by nv-stx as option A in the SEAM-01 review
@@ -339,5 +342,9 @@ httparse      = ["nv-stx-agent", "nv-stx-mgmt-api", "nv-stxctl"]
 # slice (nv-stx ruling Q2, 5 November 2026); the call-site rule is check-layers' CT-WS-72.
 nv-stx-peer-seal = ["nv-stx-net"]
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
+# The bed's stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber, in bed builds
+# only (lb `bed-file-identity`, storage `bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it
+# transitively, under cfg(loom), as a dev-dependency of nv-stx-nvidia.
+tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart
