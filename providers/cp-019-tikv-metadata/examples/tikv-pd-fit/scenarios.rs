@@ -1752,16 +1752,17 @@ async fn s10_bed_seed_lookup_credential(
             ans.principal_kind, ans.principal_home, ans.membership
         ));
     }
-    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row. Since #993 (OD-MD-24 (a))
-    // the seed writes the principal's mirror row at generation 1 and the adapter reads it before the stand-in, so the
-    // answer is the stored row's 1, never the stand-in's 9 for the same principal (asked of the same fixture here, so
-    // a stand-in answer could not pass as the row's)
+    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row. Since #993 the seed writes
+    // the principal's mirror row at generation 1 and the adapter reads it before the stand-in, so the answer is the
+    // stored row's 1, never the stand-in's 9 for the same principal. LookupCredential's fallback is the stand-in's
+    // `principal_facts` (not `principal_mirror`), asked of the same fixture here, so its answer could not pass as the
+    // row's
     let stand_in = S9StandIns {
         a: n,
         principals: Vec::new(),
     }
-    .principal_mirror(&n, &ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?)
-    .map(NonZeroU64::get);
+    .principal_facts(&n, &ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?)
+    .map(|f| f.mirror_generation.get());
     if stand_in != Some(9) {
         return Err(format!(
             "the stand-in serves {stand_in:?} for the principal, not 9"
