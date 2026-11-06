@@ -14,6 +14,7 @@ use crate::deps::FUZZ_DENY;
 use crate::evidence::manifests_counted;
 use crate::util::{run_capture, run_status, walk};
 use anyhow::{Result, bail};
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -353,24 +354,45 @@ fn deny_fetch_args() -> [&'static str; 4] {
 
 /// True on a network-off run (`CARGO_NET_OFFLINE=true`, set by the aarch64 leg, offcard_build.py `ci_command`). Its
 /// runner fetches the advisory database with the network on just before ci, so every cargo-deny call then reads that
-/// copy with `--disable-fetch` instead of trying to fetch (which can only fail there) and is a real check, never NO DATA.
+/// copy with cargo-deny's global `--offline` (cargo-deny 0.20: `check` itself has no fetch switch) instead of trying to
+/// fetch (which can only fail there), and is a real check, never NO DATA.
 pub(crate) fn deny_offline() -> bool {
     std::env::var("CARGO_NET_OFFLINE").is_ok_and(|v| v == "true")
 }
 
-/// `check`, plus `--disable-fetch` when `offline`: the arguments that end every cargo-deny check ci runs.
-pub(crate) fn deny_check_tail(offline: bool) -> &'static [&'static str] {
+/// `deny` and its global options: `--offline` when `offline`, so no database fetch is attempted. Every cargo-deny call
+/// ci makes starts with these, before its own options and the subcommand.
+pub(crate) fn deny_head(offline: bool, global: &[&str]) -> Vec<OsString> {
+    let mut a: Vec<OsString> = vec!["deny".into()];
+    a.extend(global.iter().map(OsString::from));
     if offline {
-        &["check", "--disable-fetch"]
-    } else {
-        &["check"]
+        a.push("--offline".into());
     }
+    a
+}
+
+/// The root `cargo deny --locked [--offline] check`.
+fn deny_root_args(offline: bool) -> Vec<OsString> {
+    let mut a = deny_head(offline, &["--locked"]);
+    a.push("check".into());
+    a
+}
+
+/// A nested workspace's check against `config`.
+fn deny_nested_args(offline: bool, manifest: &str, config: &str) -> Vec<OsString> {
+    let mut a = deny_head(offline, &["--locked"]);
+    a.extend(["--manifest-path", manifest, "--config", config, "check"].map(OsString::from));
+    a
 }
 
 /// The offline replacement of the fetch step: an advisories check that may not fetch, so it fails when the runner's
-/// pre-fetched database is absent or unreadable (check-deps reads that same copy next).
-fn deny_offline_db_args() -> [&'static str; 5] {
-    ["deny", "--locked", "check", "--disable-fetch", "advisories"]
+/// pre-fetched database is absent or unreadable (cargo-deny 0.20 `--offline` with no database: "failed to get
+/// 'FETCH_HEAD' metadata"); check-deps reads that same copy next. It is a full advisories check of the root graph, so
+/// a real advisory fails this step as well as `cargo deny`: stricter, never weaker.
+fn deny_offline_db_args() -> Vec<OsString> {
+    let mut a = deny_head(true, &["--locked"]);
+    a.extend(["check", "advisories"].map(OsString::from));
+    a
 }
 
 fn cargo(root: &Path, args: &[&str], jobs: &Option<String>) -> Command {
@@ -738,8 +760,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         run_status(
             Command::new("cargo")
                 .current_dir(root)
-                .args(["deny", "--locked"])
-                .args(deny_check_tail(offline)),
+                .args(deny_root_args(offline)),
         )
     })?;
     // CT-WS-05: the root policy still fails a RUSTSEC-flagged release (since the 0.4 removal of the publication-age
@@ -754,15 +775,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         run_status(
             Command::new("cargo")
                 .current_dir(root)
-                .args([
-                    "deny",
-                    "--locked",
-                    "--manifest-path",
-                    manifest,
-                    "--config",
-                    config,
-                ])
-                .args(deny_check_tail(offline)),
+                .args(deny_nested_args(offline, manifest, config)),
         )
     };
     if root.join("plugins/Cargo.toml").exists() {
@@ -888,37 +901,59 @@ mod tests {
         assert_eq!(deny_fetch_args(), ["deny", "--locked", "fetch", "db"]);
     }
 
-    /// CT-WS-46 on the network-off aarch64 leg: every cargo-deny check ci runs (the root check, the nested plugins and
-    /// fuzz checks, the canary) and the fetch step's offline replacement read the pre-fetched database with
-    /// `--disable-fetch`, so the leg runs them for real instead of failing on a fetch; online nothing changes.
-    #[test]
-    fn ct_ws_46_offline_deny_checks_never_fetch() {
-        assert_eq!(deny_check_tail(false), ["check"]);
-        assert_eq!(deny_check_tail(true), ["check", "--disable-fetch"]);
-        assert_eq!(
-            deny_offline_db_args(),
-            ["deny", "--locked", "check", "--disable-fetch", "advisories"]
-        );
-        // an independent read of the sources: no deny call spells its own `check`, each goes through the tail
-        let body = include_str!("ci.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
-        assert_eq!(
-            body.matches("deny_check_tail(offline)").count(),
-            2,
-            "root check and the nested checks"
-        );
-        assert!(!body.contains(r#""deny", "--locked", "check"]"#));
-        let deps = include_str!("deps.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("");
+    /// Whether the installed cargo-deny's own argument parser accepts `args` (`cargo <args> --help` parses every
+    /// option and the subcommand, then prints help and exits 0; an unknown argument exits 2). Panics, NO DATA, when
+    /// cargo-deny is not installed.
+    fn deny_parses(args: &[OsString]) -> bool {
+        let out = Command::new("cargo")
+            .args(args)
+            .arg("--help")
+            .output()
+            .expect("harness: cargo runs (NO DATA)");
+        let text = String::from_utf8_lossy(&out.stderr);
         assert!(
-            deps.contains("crate::ci::deny_check_tail(offline)"),
-            "the canary"
+            !text.contains("no such command"),
+            "harness: cargo-deny is not installed (NO DATA): {text}"
         );
-        assert!(!deps.contains(r#".args(["check", "advisories"])"#));
+        out.status.success()
+    }
+
+    /// CT-WS-46 on the network-off aarch64 leg: every cargo-deny call ci makes (the root check, the nested plugins
+    /// and fuzz checks, the canary, the fetch step's offline replacement) carries the global `--offline`, and the
+    /// installed cargo-deny's own parser accepts each form, offline and online. The parser is the oracle, not this
+    /// source: the first version passed `check --disable-fetch`, which cargo-deny 0.20.2 refuses ("unexpected
+    /// argument"), and a source comparison stayed green on it.
+    #[test]
+    fn ct_ws_46_offline_deny_calls_parse_and_never_fetch() {
+        let meta = std::path::Path::new("target/xtask/deny-canary/x/metadata.json");
+        let cfg = std::path::Path::new("deny.toml");
+        for offline in [false, true] {
+            let forms = [
+                deny_root_args(offline),
+                deny_nested_args(offline, "plugins/Cargo.toml", "deny.toml"),
+                crate::deps::canary_deny_args(offline, meta, cfg),
+            ];
+            for args in forms
+                .iter()
+                .chain(offline.then(deny_offline_db_args).iter())
+            {
+                assert_eq!(args.iter().any(|a| a == "--offline"), offline, "{args:?}");
+                assert!(deny_parses(args), "cargo-deny refuses {args:?}");
+            }
+        }
+        // the oracle can fail: the first version's form is refused
+        let bad: Vec<OsString> = ["deny", "--locked", "check", "--disable-fetch"]
+            .map(OsString::from)
+            .to_vec();
+        assert!(
+            !deny_parses(&bad),
+            "the parser oracle accepted an unknown argument"
+        );
+        // PRESERVE: online, the root check is exactly the base form
+        assert_eq!(
+            deny_root_args(false),
+            ["deny", "--locked", "check"].map(OsString::from)
+        );
     }
 
     /// CT-WS-47 (SEAM-01 0.26), the preserved half: the default-feature workspace test step keeps its selection

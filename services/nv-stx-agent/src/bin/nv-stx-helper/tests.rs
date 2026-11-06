@@ -1373,7 +1373,9 @@ fn mapped_own_uid(tag: &str) -> Option<u32> {
 /// A skip is NO DATA for its pair, never evidence and never counted as that pair passing.
 fn report_skip(test: &str, reason: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stderr().lock(), "NVSTX-SKIP {test}: {reason}");
+    // one write of the whole line: stderr is unbuffered, and a split write could interleave with libtest's own lines
+    let line = format!("NVSTX-SKIP {test}: {reason}\n");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
 }
 
 #[test]

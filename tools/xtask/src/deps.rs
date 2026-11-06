@@ -1001,6 +1001,23 @@ pub fn write_canary(dir: &Path, version: &str) -> Result<std::path::PathBuf> {
     Ok(meta)
 }
 
+/// The canary's cargo-deny call: an advisories check of the synthetic `meta` graph against `config`, with the global
+/// `--offline` when `offline` (`ci::deny_head`).
+pub(crate) fn canary_deny_args(
+    offline: bool,
+    meta: &Path,
+    config: &Path,
+) -> Vec<std::ffi::OsString> {
+    let mut a = crate::ci::deny_head(offline, &["--color", "never"]);
+    a.push("--metadata-path".into());
+    a.push(meta.into());
+    a.push("--config".into());
+    a.push(config.into());
+    a.push("check".into());
+    a.push("advisories".into());
+    a
+}
+
 /// Runs the advisory canary against the root `deny.toml` (`xtask ci` step "cargo deny (advisory canary)"). With
 /// `offline` (the network-off aarch64 leg, `ci::deny_offline`) it reads the advisory database the runner fetched before
 /// ci and never fetches, so the canary still proves that copy flags the RUSTSEC release; an absent copy is a harness
@@ -1012,12 +1029,7 @@ pub fn run_canary(root: &Path, offline: bool) -> Result<bool> {
         let meta = write_canary(&base.join(version), version)?;
         let out = Command::new("cargo")
             .current_dir(root)
-            .args(["deny", "--color", "never", "--metadata-path"])
-            .arg(&meta)
-            .arg("--config")
-            .arg(root.join("deny.toml"))
-            .args(crate::ci::deny_check_tail(offline))
-            .arg("advisories")
+            .args(canary_deny_args(offline, &meta, &root.join("deny.toml")))
             .output()
             .context("spawning cargo deny")?;
         let text = format!(
