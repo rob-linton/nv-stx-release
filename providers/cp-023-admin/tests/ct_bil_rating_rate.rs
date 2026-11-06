@@ -1,6 +1,6 @@
 //! SEAM-25 §3.16.1 `rate()` over `RatingInputs`: CT-BIL-12's x86_64 half for segments, tiers, allowances,
-//! corrections, recurring fees and money adjustments; CT-BIL-13 as 120 seeded random cases over graduated and volume
-//! tiers, allowances, segment splits and rounding once per line; and the step-1 refusals. Expected values come from the
+//! corrections, recurring fees and money adjustments; CT-BIL-13 as 160 seeded random cases over graduated and volume
+//! tiers (40 changing tier mode between segments), allowances, segment splits and rounding once per line; and the step-1 refusals. Expected values come from the
 //! independent Python reference `tools/fixture-ref/bil_rating_rate.py`; the §3.16.3 example also through `rate()`,
 //! against the seam's own table.
 #![allow(
@@ -208,7 +208,7 @@ fn cases() -> Vec<(String, RatingInputs, Expected)> {
 #[test]
 fn ct_bil_12_13_rate_matches_the_reference() {
     let all = cases();
-    assert!(all.len() >= 120, "{} cases", all.len());
+    assert!(all.len() >= 160, "{} cases", all.len());
     let refused = all.iter().filter(|c| c.2.is_err()).count();
     assert!(
         refused > 0 && all.len() - refused >= 80,
@@ -503,12 +503,6 @@ fn step_1_and_pricing_refusals() {
             }),
         ),
         (
-            "mixed Volume",
-            Box::new(move |i: &mut RatingInputs| {
-                i.segments[0].rate_version.components[0].pricing = Pricing::Volume(tiers(&[None]))
-            }),
-        ),
-        (
             "beyond the last tier",
             Box::new(move |i: &mut RatingInputs| {
                 i.segments[0].rate_version.components[0].pricing =
@@ -652,5 +646,28 @@ fn the_owner_ruling_across_a_version_boundary_by_hand() {
     assert_eq!(
         run(None, Pricing::PerUnit(price("1")), [1000, 1500], 1000),
         (vec![(1, 0, 500, s("0.5"))], s("0.5"))
+    );
+
+    // Mixed tier modes (owner ruling): v1 Graduated (5 up to 1 unit, then 1), v2 Volume (6 up to 1 unit, then 2).
+    // v1's 1500 requests cross its tier: 1 × 5 + 0.5 × 1. The period total is 2500 requests (2.5 units, above v2's
+    // first bound), so k = 1 and v2's 1000 price at 2: 5 + 0.5 + 2 = 7.5 (k from v2's own 1000 would give 11.5).
+    assert_eq!(
+        run(
+            Some(Pricing::Graduated(vec![
+                tier(Some(1), "5"),
+                tier(None, "1")
+            ])),
+            Pricing::Volume(vec![tier(Some(1), "6"), tier(None, "2")]),
+            [1500, 1000],
+            0
+        ),
+        (
+            vec![
+                (0, 0, 1000, s("5")),
+                (0, 1, 500, s("0.5")),
+                (1, 1, 1000, s("2"))
+            ],
+            s("7.5")
+        )
     );
 }

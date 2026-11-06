@@ -2,9 +2,10 @@
 //!
 //! - [`rate`] is the §3.16.1 run over `RatingInputs`: aligned contiguous segments, closed usage plus linked
 //!   corrections (step 2), allowances consumed in interval order on priced intervals only (step 3), `PerUnit`,
-//!   `Graduated` and `Volume` pricing with the tier position carried across segments, `Volume`'s tier index k taken
-//!   under the last segment's version and each segment priced at its own version's tier min(k, highest) (step 4;
-//!   SEAM-25 owner ruling, nv-stx3, 7 November 2026), one exact amount per (meter, segment, tier) rounded once
+//!   `Graduated` and `Volume` pricing, each segment in its own version's mode, with the tier position (every priced
+//!   quantity of the period) carried across segments, `Volume`'s tier index k taken under the last segment's version
+//!   that prices the meter `Volume` and each `Volume` segment priced at its own version's tier min(k, highest) (step 4;
+//!   SEAM-25 owner rulings, nv-stx3, 7 November 2026), one exact amount per (meter, segment, tier) rounded once
 //!   with that version's line rounding (steps 5-6), the first segment's recurring fees (step 7), money adjustments
 //!   (step 8), exact totals and no partial result (step 9).
 //! - [`rate_flat`] is the single-segment flat form of the first slice.
@@ -69,8 +70,8 @@ pub enum RatingError {
     /// Two prices for one meter (`BIL_RATE_VERSION_INVALID`).
     DuplicatePrice(MeterOrdinal),
     /// Inputs that break a §3.16.2 step 1 or §3.15 structural rule: the period or segments not aligned, contiguous
-    /// and covering; tiers not strictly ascending with only the last unbounded; a meter priced `Volume` in one segment
-    /// and otherwise in another; a row outside the period (`BIL_RATE_VERSION_INVALID`).
+    /// and covering; tiers not strictly ascending with only the last unbounded; a row outside the period
+    /// (`BIL_RATE_VERSION_INVALID`).
     InvalidInputs(&'static str),
     /// A usage row that is not `Closed` or `ClosedWithGaps` (`BIL_INTERVAL_NOT_CLOSED`).
     IntervalNotClosed,
@@ -390,18 +391,14 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
     for m in meters {
         let row = by_ordinal(m).ok_or(RatingError::UnknownMeter(m))?;
         let basis = row.pricing_basis.base_units_per_pricing_unit;
-        let volume = priced
-            .iter()
-            .any(|p| matches!(p.get(&m), Some(Pricing::Volume(_))));
-        if volume
-            && priced
-                .iter()
-                .any(|p| matches!(p.get(&m), Some(Pricing::PerUnit(_) | Pricing::Graduated(_))))
-        {
-            return Err(invalid(
-                "a meter priced Volume in one segment and otherwise in another",
-            ));
-        }
+        let is_volume = |s: usize| {
+            matches!(
+                priced.get(s).and_then(|p| p.get(&m)),
+                Some(Pricing::Volume(_))
+            )
+        };
+        // the last segment whose version prices the meter `Volume` picks k (owner ruling on mixed tier modes)
+        let last_volume = (0..priced.len()).rev().find(|&s| is_volume(s));
         let mut left = allowance.get(&m).copied().unwrap_or(0);
         let mut position: i128 = 0; // cumulative priced base units of the period (step 4)
         let mut acc: BTreeMap<(usize, usize), i128> = BTreeMap::new(); // (segment, tier) -> base units
@@ -460,42 +457,33 @@ pub fn rate(i: &RatingInputs) -> Result<RatingResult, RatingError> {
                 }
             }
         }
-        if volume {
-            // step 4, Volume (owner ruling, #969 follow-up): the last pricing segment's version picks tier index k from
-            // the period total; each segment's quantity is priced at its own version's tier-k price, one line per
-            // (meter, segment, tier); a version with fewer tiers prices at its highest tier
-            let total: i128 = acc
-                .values()
-                .try_fold(0i128, |a, v| a.checked_add(*v))
-                .ok_or(BilError::ArithmeticOverflow)?;
-            if total > 0 {
-                let seg = priced
-                    .iter()
-                    .rposition(|p| p.contains_key(&m))
-                    .ok_or(invalid("no Volume segment"))?;
-                let Some(Pricing::Volume(tiers)) = priced.get(seg).and_then(|p| p.get(&m)) else {
-                    return Err(invalid("no Volume segment"));
-                };
-                let mut chosen = None;
-                for (k, tier) in tiers.iter().enumerate() {
-                    if bound(tier, basis)?.is_none_or(|b| total <= b) {
-                        chosen = Some(k);
-                        break;
-                    }
+        if let Some(seg) = last_volume.filter(|_| position > 0) {
+            // step 4, Volume (owner rulings, nv-stx3, 7 November 2026): the last segment whose version prices the
+            // meter `Volume` picks tier index k from the period total (`position`: every priced quantity of the period,
+            // whatever each segment's mode); each `Volume` segment's quantity is priced at its own version's tier-k
+            // price, clamped to its highest tier, one line per (meter, segment, tier). `PerUnit` and `Graduated`
+            // segments keep their own pricing (each segment in its own version's mode).
+            let Some(Pricing::Volume(tiers)) = priced.get(seg).and_then(|p| p.get(&m)) else {
+                return Err(invalid("no Volume segment"));
+            };
+            let mut chosen = None;
+            for (k, tier) in tiers.iter().enumerate() {
+                if bound(tier, basis)?.is_none_or(|b| position <= b) {
+                    chosen = Some(k);
+                    break;
                 }
-                let k = chosen.ok_or(invalid("the period total exceeds every Volume tier"))?;
-                let mut per_segment: BTreeMap<(usize, usize), i128> = BTreeMap::new();
-                for ((s, _), qty) in acc {
-                    let Some(Pricing::Volume(tiers_s)) = priced.get(s).and_then(|p| p.get(&m))
-                    else {
-                        return Err(invalid("no Volume segment"));
-                    };
-                    let k_s = k.min(tiers_s.len().saturating_sub(1));
-                    let e = per_segment.entry((s, k_s)).or_insert(0);
-                    *e = e.checked_add(qty).ok_or(BilError::ArithmeticOverflow)?;
-                }
-                acc = per_segment;
             }
+            let k = chosen.ok_or(invalid("the period total exceeds every Volume tier"))?;
+            let mut retiered: BTreeMap<(usize, usize), i128> = BTreeMap::new();
+            for ((s, t), qty) in acc {
+                let key = match priced.get(s).and_then(|p| p.get(&m)) {
+                    Some(Pricing::Volume(tiers_s)) => (s, k.min(tiers_s.len().saturating_sub(1))),
+                    _ => (s, t),
+                };
+                let e = retiered.entry(key).or_insert(0);
+                *e = e.checked_add(qty).ok_or(BilError::ArithmeticOverflow)?;
+            }
+            acc = retiered;
         }
         // steps 5-6: one exact amount per (meter, segment, tier), rounded once with that version's line rounding
         for ((seg, k), qty) in acc {
