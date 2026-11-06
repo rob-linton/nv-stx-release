@@ -689,6 +689,7 @@ fn complete_target_both_halves() {
             upload_id: vec![0xAB; 16],
             generation,
             parts,
+            continued: false,
         }))
     };
     let ok = vec![cp(1, b"\"a\""), cp(2, b"\"b\""), cp(10_000, b"\"c\"")];
@@ -784,6 +785,99 @@ fn complete_target_both_halves() {
     assert_eq!(
         validate_completed(&done(b""), TargetKind::Complete, &[]).map_err(ExecError::name),
         Err("Length")
+    );
+}
+
+/// SEAM-08 §3.3 continuation (frame-cap (b)), INV-RPC-05. ALLOW: a continued Complete whose envelope requires bit 17
+/// on a session that enabled it dispatches; its list collects across `CompleteParts` chunks to the one marked `last`.
+/// DENY: a continued Complete without bit 17 required; bit 17 required on a session without it; an empty chunk, a
+/// chunk not above the parts before it, a malformed part, a chunk after the last, and a list without its last chunk.
+#[test]
+fn a_continued_complete_needs_bit_17_and_an_ordered_list() {
+    let cp = |n: u32| CompletedPart {
+        part_number: n,
+        etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
+        checksum_alg: CHECKSUM_ALG_SHA256,
+        checksum: vec![0xC5; 32],
+    };
+    let continued = with_target(target_identity::Kind::Complete(CompleteTarget {
+        bucket: vec![0x66; 16],
+        key: b"k".to_vec(),
+        upload_id: vec![0xAB; 16],
+        generation: vec![0x5B; 16],
+        parts: vec![cp(1), cp(2)],
+        continued: true,
+    }));
+    let with_17 = negotiated().with(Feature::EXEC_COMPLETE_CONTINUATION);
+    let mut e = continued.clone();
+    e.required = Some(with_17.into());
+    assert!(matches!(
+        validate_envelope(&e, with_17),
+        Ok(ExecRequest::Dispatch(_, TargetKind::Complete))
+    ));
+    // DENY: not required (the worker would publish the first chunk alone) and required without the session's bit
+    assert_eq!(
+        validate_envelope(&continued, with_17).map_err(ExecError::name),
+        Err("Inconsistent")
+    );
+    assert_eq!(
+        validate_envelope(&e, negotiated()).map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+
+    let chunk = |parts: Vec<CompletedPart>, last: bool| CompleteParts { parts, last };
+    let mut list = CompletePartList::start(&[cp(1), cp(2)]);
+    assert_eq!(list.push(&chunk(vec![cp(3), cp(9_999)], false)), Ok(false));
+    assert_eq!(list.push(&chunk(vec![cp(10_000)], true)), Ok(true));
+    let all = list.finish().expect("the whole list");
+    assert_eq!(
+        all.iter().map(|p| p.part_number).collect::<Vec<_>>(),
+        [1, 2, 3, 9_999, 10_000]
+    );
+
+    let mut bad_etag = cp(3);
+    bad_etag.etag.clear();
+    for (what, c, name) in [
+        ("empty chunk", chunk(vec![], true), "Missing"),
+        (
+            "not above the first chunk",
+            chunk(vec![cp(2)], true),
+            "Inconsistent",
+        ),
+        (
+            "disordered in a chunk",
+            chunk(vec![cp(4), cp(3)], true),
+            "Inconsistent",
+        ),
+        ("part 10,001", chunk(vec![cp(10_001)], true), "BadCode"),
+        (
+            "an empty etag",
+            chunk(vec![bad_etag.clone()], true),
+            "Length",
+        ),
+    ] {
+        let mut list = CompletePartList::start(&[cp(1), cp(2)]);
+        assert_eq!(list.push(&c).map_err(ExecError::name), Err(name), "{what}");
+    }
+    let mut list = CompletePartList::start(&[cp(1)]);
+    assert_eq!(list.push(&chunk(vec![cp(2)], true)), Ok(true));
+    assert_eq!(
+        list.push(&chunk(vec![cp(3)], true))
+            .map_err(ExecError::name),
+        Err("Inconsistent"),
+        "a chunk after the last"
+    );
+    let mut list = CompletePartList::start(&[cp(1)]);
+    assert_eq!(list.push(&chunk(vec![cp(2)], false)), Ok(false));
+    assert_eq!(list.finish().map_err(ExecError::name), Err("Missing"));
+    // the per-event shape check carries the chunk's own rules
+    let ev = |c| StreamEvent {
+        event: Some(stream_event::Event::CompleteParts(c)),
+    };
+    assert!(validate_event(&ev(chunk(vec![cp(5)], true)), 1 << 20).is_ok());
+    assert_eq!(
+        validate_event(&ev(chunk(vec![], true)), 1 << 20).map_err(ExecError::name),
+        Err("Missing")
     );
 }
 

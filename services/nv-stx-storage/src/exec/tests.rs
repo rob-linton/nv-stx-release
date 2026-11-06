@@ -2400,6 +2400,7 @@ fn complete_target() -> px::target_identity::Kind {
             etag: b"\"e\"".to_vec(),
             ..Default::default()
         }],
+        continued: false,
     })
 }
 

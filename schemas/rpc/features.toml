@@ -114,6 +114,12 @@ first_stage = "schema M0; built with the SEAM-06 nv-stx-lb time evaluator"
 meaning = "C2 ReadTimeState (method 9)"
 
 [[feature]]
+bit = 17
+name = "exec.complete-continuation"
+first_stage = "DEV-0"
+meaning = "A CompleteMultipartUpload part list continued in CompleteParts EVENTs (§3.3)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"

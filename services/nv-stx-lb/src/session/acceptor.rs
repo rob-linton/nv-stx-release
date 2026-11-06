@@ -29,7 +29,8 @@ use nv_stx_identity::peer_binding::{
 };
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
-    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, END_STREAM, FrameHeader, FrameType, HEADER_LEN,
+    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, END_STREAM, FrameHeader, FrameType,
+    HARD_MAX_FRAME_BODY, HEADER_LEN,
 };
 use nv_stx_rpc::hello::{self, LocalHello, Transport};
 use nv_stx_rpc::machine::{Session, SessionConfig};
@@ -274,6 +275,20 @@ pub(crate) struct Script {
     /// end's tests key their answers by the envelope's namespace with it, so a namespace the lb must not bind is
     /// answered differently from the endpoint's own.
     pub(crate) responder: Option<Responder>,
+    /// Storage's exec offer as the real storage makes it (SEAM-08 §3.3): `max_frame_body` 1 MiB and feature bit 17
+    /// `exec.complete-continuation`. Off, the double offers 64 KiB and no bit 17.
+    pub(crate) exec_offer: bool,
+}
+
+impl Script {
+    /// The `max_frame_body` this script's storage offers.
+    fn max_frame_body(&self) -> u32 {
+        if self.exec_offer {
+            HARD_MAX_FRAME_BODY
+        } else {
+            DEFAULT_MAX_FRAME_BODY
+        }
+    }
 }
 
 /// (P5-3d-2) A computed META answer: the `ResponseEnvelope` bytes for one request, encoded by the test's own oracles
@@ -298,6 +313,7 @@ impl Script {
             batch: 1,
             release: None,
             responder: None,
+            exec_offer: false,
         }
     }
 
@@ -364,6 +380,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     if s.policy_state {
         supported = supported.with(Feature::META_POLICY_STATE);
     }
+    if s.exec_offer {
+        supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
+    }
     LocalHello {
         role: nv_stx_types::topology::ServiceRole::Storage,
         versions: Versions {
@@ -373,7 +392,7 @@ fn storage_hello(s: &Script) -> LocalHello {
         },
         offer: Offer::new(supported, FeatureSet::EMPTY.with(Feature::CORE_V1)).expect("offer"),
         limits: Limits {
-            max_frame_body: DEFAULT_MAX_FRAME_BODY,
+            max_frame_body: s.max_frame_body(),
             max_streams: s.max_streams,
             initial_event_credits: 16,
         },
@@ -524,7 +543,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
         accepted: true,
         ..Report::default()
     };
-    let mut buf = vec![0u8; HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize + 1];
+    let mut buf = vec![0u8; HEADER_LEN + s.max_frame_body() as usize + 1];
     match s.fault {
         Fault::Silent => {
             drain(sock, &mut buf, &mut r);
@@ -639,7 +658,7 @@ fn serve(sock: &SeqpacketSocket, path: &Path, id: &StorageId, s: &Script) -> Rep
                 }),
             }),
             authorized_namespaces_generation: 1,
-            max_frame_body: DEFAULT_MAX_FRAME_BODY,
+            max_frame_body: s.max_frame_body(),
             max_streams: s.max_streams,
             initial_event_credits: 16,
             payload_transports: vec![1],

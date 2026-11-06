@@ -12,7 +12,7 @@
 use nv_stx_types::{Cbe as _, PolicyGuardSet};
 use prost::Message as _;
 
-use crate::features::FeatureSet;
+use crate::features::{Feature, FeatureSet};
 use crate::frame::{DEFAULT_MAX_FRAME_BODY, FrameType, HARD_MAX_FRAME_BODY};
 use crate::proto;
 use crate::proto::exec as px;
@@ -412,6 +412,126 @@ fn checksum_alg(code: u32, field: &'static str) -> Result<u32> {
     }
 }
 
+/// The field names a part-list check reports: a Complete target's list or a continuation chunk's (§3.3).
+struct PartFields {
+    list: &'static str,
+    part_number: &'static str,
+    ascending: &'static str,
+    etag: &'static str,
+    checksum_alg: &'static str,
+    checksum: &'static str,
+    checksum_without_alg: &'static str,
+}
+
+const TARGET_PARTS: PartFields = PartFields {
+    list: "target.parts",
+    part_number: "target.parts.part_number",
+    ascending: "target.parts strictly ascending",
+    etag: "target.parts.etag",
+    checksum_alg: "target.parts.checksum_alg",
+    checksum: "target.parts.checksum",
+    checksum_without_alg: "target.parts.checksum without checksum_alg",
+};
+
+const CHUNK_PARTS: PartFields = PartFields {
+    list: "complete_parts.parts",
+    part_number: "complete_parts.parts.part_number",
+    ascending: "complete_parts.parts strictly ascending",
+    etag: "complete_parts.parts.etag",
+    checksum_alg: "complete_parts.parts.checksum_alg",
+    checksum: "complete_parts.parts.checksum",
+    checksum_without_alg: "complete_parts.parts.checksum without checksum_alg",
+};
+
+/// Checks a non-empty, strictly ascending run of parts whose numbers all exceed `after`; returns the last number.
+/// Ascending numbers within 1..=10,000 bound any list, however chunked, to 10,000 parts.
+fn validate_parts(parts: &[px::CompletedPart], after: u32, f: &PartFields) -> Result<u32> {
+    if parts.is_empty() {
+        return Err(ExecError::Missing { field: f.list });
+    }
+    let mut last = after;
+    for p in parts {
+        // the S3 adapter answered a disordered list InvalidPartOrder before dispatch; here it is malformed
+        if part_number(p.part_number, f.part_number)? <= last {
+            return Err(ExecError::Inconsistent { rule: f.ascending });
+        }
+        last = p.part_number;
+        bounded(&p.etag, 1, MAX_ETAG, f.etag)?;
+        // a part checksum names a served algorithm and carries its value; none carries no value
+        if checksum_alg(p.checksum_alg, f.checksum_alg)? == px::CHECKSUM_ALG_NONE {
+            if !p.checksum.is_empty() {
+                return Err(ExecError::Inconsistent {
+                    rule: f.checksum_without_alg,
+                });
+            }
+        } else {
+            bounded(&p.checksum, 4, 32, f.checksum)?;
+        }
+    }
+    Ok(last)
+}
+
+/// The §3.3 continued part list of a Complete, collected on the worker from the target's first chunk and the
+/// `CompleteParts` EVENTs that follow it, up to the one marked `last`.
+#[derive(Debug)]
+pub struct CompletePartList {
+    parts: Vec<px::CompletedPart>,
+    last_number: u32,
+    done: bool,
+}
+
+impl CompletePartList {
+    /// Starts from a Complete target that passed [`validate_envelope`] (its first chunk is checked there).
+    pub fn start(first: &[px::CompletedPart]) -> CompletePartList {
+        CompletePartList {
+            parts: first.to_vec(),
+            last_number: first.last().map_or(0, |p| p.part_number),
+            done: false,
+        }
+    }
+
+    /// The parts collected so far.
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether no part was collected (never true after [`CompletePartList::start`] from a valid target).
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Adds the next chunk and answers whether it was the last.
+    ///
+    /// # Errors
+    /// A chunk after the last, an empty chunk, a part out of order with the parts before it (in this chunk or an
+    /// earlier one) or a malformed part.
+    pub fn push(&mut self, chunk: &px::CompleteParts) -> Result<bool> {
+        if self.done {
+            return Err(ExecError::Inconsistent {
+                rule: "no CompleteParts after the last",
+            });
+        }
+        self.last_number = validate_parts(&chunk.parts, self.last_number, &CHUNK_PARTS)?;
+        self.parts.extend_from_slice(&chunk.parts);
+        self.done = chunk.last;
+        Ok(self.done)
+    }
+
+    /// The whole list, once the last chunk arrived.
+    ///
+    /// # Errors
+    /// [`ExecError::Missing`] before the last chunk.
+    pub fn finish(self) -> Result<Vec<px::CompletedPart>> {
+        if self.done {
+            Ok(self.parts)
+        } else {
+            Err(ExecError::Missing {
+                field: "complete_parts.last",
+            })
+        }
+    }
+}
+
 /// A structurally valid request body, borrowed from its envelope.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ExecRequest<'a> {
@@ -460,6 +580,19 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
             // OD-RPC-10: the storage kernel allocates the CommitId at W1; a Dispatch never carries one
             no_commit_id(ids)?;
             let kind = validate_dispatch(d, ids, scope)?;
+            // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker that cannot collect the rest of
+            // the list refuses it and never publishes the first chunk alone
+            if let Some(px::target_identity::Kind::Complete(c)) =
+                d.target.as_ref().and_then(|t| t.kind.as_ref())
+                && c.continued
+                && !e.required.is_some_and(|r| {
+                    FeatureSet::from(r).contains(Feature::EXEC_COMPLETE_CONTINUATION)
+                })
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "a continued Complete requires exec.complete-continuation",
+                });
+            }
             Ok(ExecRequest::Dispatch(d, kind))
         }
         (method::RECONCILE, Body::Reconcile(r)) => {
@@ -787,34 +920,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             key(&c.key, "target.key")?;
             id(&c.upload_id, "target.upload_id")?;
             id(&c.generation, "target.generation")?;
-            if c.parts.is_empty() {
-                return Err(ExecError::Missing {
-                    field: "target.parts",
-                });
-            }
-            let mut last = 0;
-            for p in &c.parts {
-                // the S3 adapter answered a disordered list InvalidPartOrder before dispatch; here it is malformed
-                if part_number(p.part_number, "target.parts.part_number")? <= last {
-                    return Err(ExecError::Inconsistent {
-                        rule: "target.parts strictly ascending",
-                    });
-                }
-                last = p.part_number;
-                bounded(&p.etag, 1, MAX_ETAG, "target.parts.etag")?;
-                // a part checksum names a served algorithm and carries its value; none carries no value
-                if checksum_alg(p.checksum_alg, "target.parts.checksum_alg")?
-                    == px::CHECKSUM_ALG_NONE
-                {
-                    if !p.checksum.is_empty() {
-                        return Err(ExecError::Inconsistent {
-                            rule: "target.parts.checksum without checksum_alg",
-                        });
-                    }
-                } else {
-                    bounded(&p.checksum, 4, 32, "target.parts.checksum")?;
-                }
-            }
+            validate_parts(&c.parts, 0, &TARGET_PARTS)?;
             Ok(TargetKind::Complete)
         }
         Some(px::target_identity::Kind::Upload(u)) => {
@@ -1081,6 +1187,8 @@ pub fn validate_event(e: &px::StreamEvent, window_size: u32) -> Result<()> {
                 })
         }
         Event::WindowReleased(_) | Event::StreamEnd(_) => Ok(()),
+        // the order across chunks is the worker's CompletePartList
+        Event::CompleteParts(c) => validate_parts(&c.parts, 0, &CHUNK_PARTS).map(|_| ()),
     }
 }
 

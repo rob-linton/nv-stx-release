@@ -275,9 +275,24 @@ pub struct CompleteTarget {
     /// 16-byte `InternalGenerationId` of the assembled object, lb-minted and token-bound.
     #[prost(bytes = "vec", tag = "4")]
     pub generation: Vec<u8>,
-    /// The client's ordered part list, strictly ascending.
+    /// The client's ordered part list, strictly ascending. With `continued` it is the list's first chunk.
     #[prost(message, repeated, tag = "5")]
     pub parts: Vec<CompletedPart>,
+    /// The list continues in `CompleteParts` EVENTs, the last one marked and carrying END_STREAM (§3.3). Valid only
+    /// with feature bit 17 `exec.complete-continuation` enabled on the session.
+    #[prost(bool, tag = "6")]
+    pub continued: bool,
+}
+
+/// A continuation chunk of a CompleteMultipartUpload part list (`StreamEvent` member 8, §3.3).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct CompleteParts {
+    /// The next parts, continuing the strictly ascending order of the chunks before.
+    #[prost(message, repeated, tag = "1")]
+    pub parts: Vec<CompletedPart>,
+    /// The list's last chunk.
+    #[prost(bool, tag = "2")]
+    pub last: bool,
 }
 
 /// One entry of a CompleteMultipartUpload part list.
@@ -630,7 +645,7 @@ pub struct AuditEvidence {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct StreamEvent {
     /// The event; `None` when absent or unknown to this release.
-    #[prost(oneof = "stream_event::Event", tags = "1, 2, 3, 4, 5, 7")]
+    #[prost(oneof = "stream_event::Event", tags = "1, 2, 3, 4, 5, 7, 8")]
     pub event: Option<stream_event::Event>,
 }
 
@@ -657,6 +672,9 @@ pub mod stream_event {
         /// LB: the final-validation permit.
         #[prost(message, tag = "7")]
         FinalValidationPermit(super::FinalValidationPermit),
+        /// LB: a continuation chunk of a Complete's part list (§3.3).
+        #[prost(message, tag = "8")]
+        CompleteParts(super::CompleteParts),
     }
 }
 

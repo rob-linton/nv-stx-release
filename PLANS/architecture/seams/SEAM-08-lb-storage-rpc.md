@@ -213,7 +213,16 @@ it: the receiver in the session machine (`nv_stx_rpc::exec::body_within_bound`),
   at twice the host's `net.core.wmem_max`. On a stock host (212 992) that is 425 952 bytes, measured 7 November 2026.
   nv-stx-lb raises `SO_SNDBUF` on exec sessions and reads back what the kernel granted. A part list over that sending
   cap is refused as S3 `EntityTooLarge` before any frame is sent.
-- **Follow-up:** continuation `EVENT`s of at most 64 KiB, collected to `END_STREAM`, will carry the list on any host.
+- **Continuation** (clarified in place at 1.0, 7 November 2026; XO order, frame-cap (b)): on a session that enabled
+  feature bit 17 `exec.complete-continuation`, nv-stx-lb sends a list longer than its sending cap as a first chunk in
+  the `Dispatch` (`CompleteTarget.continued` = true, field 6; the `Dispatch` does not end the stream) followed by
+  `CompleteParts` `EVENT`s (`StreamEvent` member 8: `parts` 1, `last` 2) of at most 65 536 bytes each, the one marked
+  `last` sent with `END_STREAM`. The envelope of a continued `Dispatch` requires bit 17 (INV-RPC-05), so a worker that
+  cannot collect the rest refuses it and never publishes the first chunk alone. The worker collects the chunks
+  (`nv_stx_rpc::exec::CompletePartList`: every chunk non-empty, the numbers strictly ascending across all chunks, so at
+  most 10,000 parts) before it runs the Complete; any other `EVENT`, a malformed chunk, or a stream that ends before the
+  last chunk refuses the Complete with nothing published. Without bit 17, a list over the sending cap stays
+  `EntityTooLarge`. With it, 10,000 parts with SHA-256 checksums complete on a stock host.
 
 | Offset | Size | Field | Type | Rule |
 |---|---|---|---|---|
@@ -1785,6 +1794,7 @@ Feature registry (`schemas/rpc/features.toml`) [PROPOSED]:
 | 14 | `meta.meter-checkpoint` | schema M0; built with SEAM-25 LB checkpoints (DEV-3) | C2 `AppendMeterCheckpoint` (method 7) |
 | 15 | `meta.policy-state` | schema M0; built with the SEAM-14 LB CP-018 evaluation | C2 `ReadPolicyState` (method 8) |
 | 16 | `meta.time-state` | schema M0; built with the SEAM-06 nv-stx-lb time evaluator | C2 `ReadTimeState` (method 9) |
+| 17 | `exec.complete-continuation` | DEV-0 | A CompleteMultipartUpload part list continued in `CompleteParts` EVENTs (§3.3) |
 | 64 | `conf.ext-context` | C1 (reserved) | Confidential extension context claims (CONF §1.3 L74) |
 | others | reserved | | Must be zero |
 

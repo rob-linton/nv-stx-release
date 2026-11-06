@@ -1119,6 +1119,7 @@ fn complete_parts(n: u32) -> proto::exec::target_identity::Kind {
                 checksum: vec![0xC5; 32],
             })
             .collect(),
+        continued: false,
     })
 }
 

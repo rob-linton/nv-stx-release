@@ -1085,6 +1085,7 @@ impl SessionExec {
         &mut self,
         a: &Admitted,
         t: &px::CompleteTarget,
+        list: &[px::CompletedPart],
         generation: InternalGenerationId,
         upload_id: UploadId,
     ) -> proto::ResponseEnvelope {
@@ -1104,8 +1105,7 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
-        let parts: Vec<ListedPart<'_>> = t
-            .parts
+        let parts: Vec<ListedPart<'_>> = list
             .iter()
             .map(|p| ListedPart {
                 part_number: p.part_number,
@@ -1353,10 +1353,59 @@ impl SessionExec {
                     generation,
                     upload_id,
                 },
-            ) => self.complete(&admitted, t, generation, upload_id),
+            ) => match collect_parts(t, io) {
+                Ok(parts) => self.complete(&admitted, t, &parts, generation, upload_id),
+                Err((status, c)) => code(status, c),
+            },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
     }
+}
+
+/// A Complete's whole part list (SEAM-08 §3.3): the target's own, or, when `continued`, its first chunk and the
+/// `CompleteParts` EVENTs that follow up to the one marked `last`. Validation admitted the continued target only with
+/// bit 17 required, so the lb waits for this answer. Any other event, a malformed or out-of-order chunk, or a lost
+/// stream refuses the Complete before anything is published.
+pub(crate) fn collect_parts<'t>(
+    t: &'t px::CompleteTarget,
+    io: &mut dyn StreamIo,
+) -> Result<std::borrow::Cow<'t, [px::CompletedPart]>, (RpcStatus, nv_stx_errors::ErrorCode)> {
+    use px::stream_event::Event;
+    const MALFORMED: (RpcStatus, nv_stx_errors::ErrorCode) =
+        (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+    if !t.continued {
+        return Ok(std::borrow::Cow::Borrowed(&t.parts));
+    }
+    let mut list = nv_stx_rpc::exec::CompletePartList::start(&t.parts);
+    loop {
+        let Ok(ev) = io.recv_event() else {
+            tracing::warn!(
+                collected = list.len(),
+                "storage: the stream ended before a continued Complete's last part chunk"
+            );
+            return Err((RpcStatus::Failed, err::ERR_TRANSPORT_LOST));
+        };
+        let Some(Event::CompleteParts(c)) = ev.event else {
+            tracing::warn!(
+                "storage: an event other than CompleteParts inside a continued Complete"
+            );
+            return Err(MALFORMED);
+        };
+        match list.push(&c) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    rule = e.name(),
+                    "storage: a continued Complete's part chunk is refused"
+                );
+                return Err(MALFORMED);
+            }
+        }
+    }
+    list.finish()
+        .map(std::borrow::Cow::Owned)
+        .map_err(|_| MALFORMED)
 }
 
 /// Storage's own exec identity from its verified bed decision: its service and the SEAM-14 holder digest over the
@@ -1384,8 +1433,92 @@ pub(crate) fn local_service(
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::exec::route_put::StreamClosed;
     use nv_stx_types::id::TenantId;
     use std::cell::Cell;
+
+    /// The lb's EVENTs on a Complete stream, in order; `None` for a lost stream.
+    struct Events(std::collections::VecDeque<Option<px::StreamEvent>>);
+
+    impl StreamIo for Events {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            self.0.pop_front().flatten().ok_or(StreamClosed)
+        }
+        fn send_event(&mut self, _: px::StreamEvent) -> bool {
+            true
+        }
+    }
+
+    fn cp(n: u32) -> px::CompletedPart {
+        px::CompletedPart {
+            part_number: n,
+            etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
+            checksum_alg: px::CHECKSUM_ALG_SHA256,
+            checksum: vec![0xC5; 32],
+        }
+    }
+
+    fn chunk(parts: &[u32], last: bool) -> Option<px::StreamEvent> {
+        Some(px::StreamEvent {
+            event: Some(px::stream_event::Event::CompleteParts(px::CompleteParts {
+                parts: parts.iter().map(|&n| cp(n)).collect(),
+                last,
+            })),
+        })
+    }
+
+    /// SEAM-08 §3.3 (frame-cap (b)). ALLOW: a target that is not continued gives its own list and reads no event; a
+    /// continued one gives the first chunk and every `CompleteParts` chunk to the one marked `last`, and reads nothing
+    /// after it. DENY (nothing is published): another event, a chunk not above the parts before it, and a stream lost
+    /// before the last chunk.
+    #[test]
+    fn a_continued_complete_collects_its_list_to_the_last_chunk() {
+        let mut t = px::CompleteTarget {
+            parts: vec![cp(1), cp(2)],
+            ..Default::default()
+        };
+        let mut io = Events([chunk(&[3], true)].into());
+        assert_eq!(collect_parts(&t, &mut io).unwrap().len(), 2);
+        assert_eq!(io.0.len(), 1, "a whole list reads no event");
+        t.continued = true;
+        let mut io = Events(
+            [
+                chunk(&[3, 4], false),
+                chunk(&[10_000], true),
+                chunk(&[1], true),
+            ]
+            .into(),
+        );
+        let all = collect_parts(&t, &mut io).unwrap();
+        assert_eq!(
+            all.iter().map(|p| p.part_number).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 10_000]
+        );
+        assert_eq!(io.0.len(), 1, "nothing is read after the last chunk");
+        let other = Some(px::StreamEvent {
+            event: Some(px::stream_event::Event::StreamEnd(px::StreamEnd::default())),
+        });
+        for (what, events, want) in [
+            (
+                "another event",
+                vec![other],
+                (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+            ),
+            (
+                "not above the first chunk",
+                vec![chunk(&[2], true)],
+                (RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+            ),
+            (
+                "lost before the last",
+                vec![chunk(&[3], false), None],
+                (RpcStatus::Failed, err::ERR_TRANSPORT_LOST),
+            ),
+        ] {
+            let mut io = Events(events.into());
+            assert_eq!(collect_parts(&t, &mut io).err(), Some(want), "{what}");
+        }
+    }
 
     /// A GET or PUT while no pool is open is declined as a dependency outage: SEAM-20 kind `dependency_unavailable`,
     /// retried with backoff, HTTP 503; never `ERR_NOT_AVAILABLE` (`feature_not_installed`, a 501 never retried).

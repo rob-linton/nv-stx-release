@@ -254,14 +254,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                             }
                         })
                         .collect(),
+                    continued: false,
                 };
-                fits_one_frame(&target, m.exec.request_cap())?;
+                let plan =
+                    plan_complete(target, m.exec.request_cap(), m.exec.complete_continuation())?;
                 token(none, CapKind::ObjectPublish)?;
-                let committed = m
-                    .exec
-                    .complete(m.eh, parts, target)
-                    .await
-                    .map_err(exec_err)?;
+                let committed = m.exec.complete(m.eh, parts, plan).await.map_err(exec_err)?;
                 let object = object_key(m.key)?;
                 let version = (!committed.public_version_id.is_empty())
                     .then_some(committed.public_version_id);
@@ -297,6 +295,99 @@ fn fits_one_frame(target: &px::CompleteTarget, cap: u32) -> Result<(), S3Error> 
     Ok(())
 }
 
+/// The part entries one `CompleteParts` EVENT carries: its body (the `StreamEvent`, with the oneof tag, the length and
+/// `last`, at most 8 more bytes) stays within SEAM-08 §3.3's 64 KiB frame bound.
+const CHUNK_PARTS_MAX: usize = nv_stx_rpc::exec::FRAME_BODY_MAX as usize - 64;
+
+/// How a Complete's part list goes on the wire (SEAM-08 §3.3).
+#[derive(Debug)]
+pub(crate) enum CompletePlan {
+    /// The whole list in the Dispatch.
+    One(px::CompleteTarget),
+    /// The list's first chunk in the Dispatch (`continued`), the rest in these events, the last marked.
+    Continued(px::CompleteTarget, Vec<px::CompleteParts>),
+}
+
+/// XO ruling, 7 November 2026 (frame-cap (b)): a list that fits one REQUEST of `cap` bytes goes whole, as
+/// [`fits_one_frame`] says; a longer one, on a session with `exec.complete-continuation` (bit 17), goes as a first
+/// chunk in the Dispatch and `CompleteParts` EVENTs of at most 64 KiB each, so 10,000 parts with SHA-256 checksums
+/// complete on a host whose `wmem_max` is stock. Without bit 17 a longer list stays `EntityTooLarge`.
+fn plan_complete(
+    mut target: px::CompleteTarget,
+    cap: u32,
+    continuation: bool,
+) -> Result<CompletePlan, S3Error> {
+    if fits_one_frame(&target, cap).is_ok() {
+        return Ok(CompletePlan::One(target));
+    }
+    if !continuation {
+        return Err(code(s3_codes::S3_ENTITY_TOO_LARGE));
+    }
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
+    let mut rest = std::mem::take(&mut target.parts).into_iter().peekable();
+    let mut first = take_chunk(
+        &mut rest,
+        cap.saturating_sub(DISPATCH_HEADROOM).min(CHUNK_PARTS_MAX),
+    );
+    let mut events = Vec::new();
+    loop {
+        let c = take_chunk(&mut rest, CHUNK_PARTS_MAX);
+        if c.is_empty() {
+            break;
+        }
+        events.push(px::CompleteParts {
+            parts: c,
+            last: false,
+        });
+    }
+    // a part too long for any chunk is impossible with a 32-hex ETag, but a list that cannot be cut never goes out
+    if first.is_empty() || rest.peek().is_some() {
+        return Err(code(s3_codes::S3_ENTITY_TOO_LARGE));
+    }
+    // a continued list always has a last event: one that fits the first chunk gives up its tail
+    if events.is_empty()
+        && let Some(p) = first.pop()
+    {
+        if first.is_empty() {
+            return Err(code(s3_codes::S3_ENTITY_TOO_LARGE));
+        }
+        events.push(px::CompleteParts {
+            parts: vec![p],
+            last: false,
+        });
+    }
+    if let Some(l) = events.last_mut() {
+        l.last = true;
+    }
+    target.parts = first;
+    target.continued = true;
+    Ok(CompletePlan::Continued(target, events))
+}
+
+/// The next parts whose encoded entries fit `budget` bytes.
+fn take_chunk(
+    parts: &mut std::iter::Peekable<std::vec::IntoIter<px::CompletedPart>>,
+    budget: usize,
+) -> Vec<px::CompletedPart> {
+    let mut used = 0usize;
+    let mut chunk = Vec::new();
+    while let Some(p) = parts.peek() {
+        // the field tag (1 byte), the length prefix and the part
+        let len = p.encoded_len();
+        let entry = prost::encoding::encoded_len_varint(len as u64)
+            .saturating_add(len)
+            .saturating_add(1);
+        if used.saturating_add(entry) > budget {
+            break;
+        }
+        used = used.saturating_add(entry);
+        if let Some(p) = parts.next() {
+            chunk.push(p);
+        }
+    }
+    chunk
+}
+
 /// Whether `etag` (unquoted, as `parse_complete` gives it) is an MD5: 32 hex digits.
 fn is_md5_hex(etag: &str) -> bool {
     etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit())
@@ -316,6 +407,8 @@ fn bucket_name<'a>(r: &'a Relay<'_, '_>) -> Result<&'a str, S3Error> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use nv_stx_rpc::features::FeatureSet;
+    use nv_stx_rpc::proto;
 
     fn target(parts: u32) -> px::CompleteTarget {
         px::CompleteTarget {
@@ -331,6 +424,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            continued: false,
         }
     }
 
@@ -364,6 +458,155 @@ mod tests {
             .and_then(|e| e.s3_override())
             .expect("an S3 rendering");
         assert_eq!(m.0, "EntityTooLarge");
+    }
+
+    /// A Complete `Dispatch` envelope (the golden exec Dispatch with `target`), requiring `required`.
+    fn complete_envelope(target: px::CompleteTarget, required: FeatureSet) -> Vec<u8> {
+        let golden = crate::session::tests::acceptor::golden_exec("dispatch-guards-32-max-bytes");
+        let mut e =
+            proto::Envelope::decode(golden.as_slice()).expect("harness: the golden envelope");
+        e.required = Some(required.into());
+        let Some(proto::envelope::Body::Dispatch(d)) = e.body.as_mut() else {
+            panic!("harness: the golden case is not a Dispatch");
+        };
+        d.target = Some(px::TargetIdentity {
+            kind: Some(px::target_identity::Kind::Complete(target)),
+        });
+        e.encode_to_vec()
+    }
+
+    /// XO order, 7 November 2026 (frame-cap (b)), SEAM-08 §3.3. On a real session whose socket's `SO_SNDBUF` is stock
+    /// (212,992: set to 106,496 and doubled by the kernel, read back), with storage offering 1 MiB frames and bit 17:
+    /// - ALLOW: a 10,000-part Complete with SHA-256 part checksums goes as a first chunk in the Dispatch and
+    ///   `CompleteParts` EVENTs of at most 64 KiB, the last with END_STREAM; storage receives every frame, and its
+    ///   side (`validate_envelope`, `CompletePartList`) collects the same 10,000 parts in order.
+    /// - DENY (paired, the same session): the whole list in one Dispatch is over the kernel's packet bound
+    ///   (`request_cap`), refused before anything is sent; and without bit 17 the list is `EntityTooLarge`.
+    #[test]
+    fn a_10000_part_sha256_complete_goes_through_a_stock_send_buffer() {
+        use crate::session::streams::{Client, EventError, OpenError};
+        use crate::session::tests::acceptor::{Answer, Script};
+        use crate::session::tests::{SNDBUF_SET, case, with_streams};
+        use nv_stx_rpc::exec::{self as ex, CompletePartList};
+        use nv_stx_rpc::features::Feature;
+
+        let list = with_checksums(target(10_000), px::CHECKSUM_ALG_SHA256, 32);
+        let whole = list.clone();
+        let (c, storage) = case("cont");
+        let script = Script {
+            exec_offer: true,
+            ..Script::meta(&storage, vec![Answer::Never])
+        };
+        SNDBUF_SET.with(|s| s.set(Some(106_496)));
+        let (got, _, r) = with_streams(&c, storage, script, async |client: Client| {
+            let cap = client.request_cap();
+            let negotiated = client.features();
+            let required = FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::EXEC_COMPLETE_CONTINUATION);
+            // DENY: the whole list as one Dispatch
+            let one = complete_envelope(whole.clone(), required);
+            let refused = client.open(Zeroizing::new(one.clone()), true).await.err();
+            let no_bit = plan_complete(whole.clone(), cap, false).err();
+            // ALLOW: the continued plan
+            let CompletePlan::Continued(first, events) =
+                plan_complete(whole.clone(), cap, true).expect("a plan")
+            else {
+                panic!("a 10,000-part SHA-256 list does not fit a stock packet");
+            };
+            let dispatch = complete_envelope(first, required);
+            let s = client
+                .open(Zeroizing::new(dispatch.clone()), false)
+                .await
+                .expect("the first chunk opens");
+            let bodies: Vec<Vec<u8>> = events
+                .into_iter()
+                .map(|e| {
+                    px::StreamEvent {
+                        event: Some(px::stream_event::Event::CompleteParts(e)),
+                    }
+                    .encode_to_vec()
+                })
+                .collect();
+            let n = bodies.len();
+            for (i, b) in bodies.iter().enumerate() {
+                loop {
+                    match s.send_event(Zeroizing::new(b.clone()), i + 1 == n).await {
+                        Ok(()) => break,
+                        Err(EventError::NoCredit) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                        Err(e) => panic!("event {i}: {e:?}"),
+                    }
+                }
+            }
+            (
+                cap,
+                negotiated,
+                one.len(),
+                refused,
+                no_bit,
+                dispatch,
+                bodies,
+            )
+        });
+        SNDBUF_SET.with(|s| s.set(None));
+        let (cap, negotiated, one_len, refused, no_bit, dispatch, bodies) = got;
+        // the session's packet bound is the stock one: 212,992 − 32 − the 24-byte frame header
+        assert_eq!(cap, 212_992 - 32 - 24);
+        assert!(negotiated.contains(Feature::EXEC_COMPLETE_CONTINUATION));
+        assert!(
+            one_len > cap as usize,
+            "the whole list is over the stock bound: {one_len}"
+        );
+        assert_eq!(refused, Some(OpenError::TooLarge));
+        assert_eq!(
+            no_bit.map(|e| e.error().code()),
+            Some(s3_codes::S3_ENTITY_TOO_LARGE)
+        );
+
+        // storage's side: the Dispatch arrived whole, then every EVENT, the last with END_STREAM
+        assert_eq!(
+            r.meta.len(),
+            1,
+            "only the continued Dispatch reached storage"
+        );
+        assert_eq!(r.meta[0].envelope, dispatch);
+        assert!(!r.meta[0].end_stream);
+        assert!(dispatch.len() <= cap as usize);
+        assert_eq!(r.lb_events.len(), bodies.len());
+        let e = proto::Envelope::decode(dispatch.as_slice()).expect("the Dispatch");
+        let Ok(ex::ExecRequest::Dispatch(d, ex::TargetKind::Complete)) =
+            ex::validate_envelope(&e, negotiated)
+        else {
+            panic!("storage refuses the continued Dispatch");
+        };
+        let Some(px::target_identity::Kind::Complete(t)) =
+            d.target.as_ref().and_then(|t| t.kind.as_ref())
+        else {
+            panic!("not a Complete");
+        };
+        assert!(t.continued);
+        let mut collected = CompletePartList::start(&t.parts);
+        for (i, (body, end)) in r.lb_events.iter().enumerate() {
+            assert!(
+                body.len() <= ex::FRAME_BODY_MAX as usize,
+                "event {i}: {}",
+                body.len()
+            );
+            assert_eq!(
+                *end,
+                i + 1 == r.lb_events.len(),
+                "END_STREAM on the last only"
+            );
+            let ev = px::StreamEvent::decode(body.as_slice()).expect("an event");
+            ex::validate_event(&ev, 1 << 20).expect("a valid chunk");
+            let Some(px::stream_event::Event::CompleteParts(cp)) = ev.event else {
+                panic!("event {i} is not CompleteParts");
+            };
+            assert_eq!(collected.push(&cp), Ok(*end));
+        }
+        assert_eq!(collected.finish().expect("the whole list"), list.parts);
     }
 
     /// ALLOW: a 32-hex ETag, either case. DENY (`InvalidPart` in the relay): anything else, which no stored part has.

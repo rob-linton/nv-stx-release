@@ -544,7 +544,9 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256)
-        .with(Feature::META_POLICY_STATE);
+        .with(Feature::META_POLICY_STATE)
+        // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
+        .with(Feature::EXEC_COMPLETE_CONTINUATION);
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Lb,
@@ -769,6 +771,16 @@ struct Conn {
 /// 425,952 bytes, measured 7 November 2026. A META session keeps the default buffer (212,960 bytes a packet).
 fn send_cap(s: &SeqpacketSocket, kind: SessionKind) -> u32 {
     use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
+    #[cfg(test)]
+    if let Some(v) = tests::SNDBUF_SET.with(std::cell::Cell::get) {
+        // a test stands in for a host whose wmem_max stops the raise: the buffer is set to `v` (the kernel doubles it)
+        let _ = set_socket_send_buffer_size(s, v);
+        let granted = socket_send_buffer_size(s).unwrap_or(0);
+        let body = granted
+            .saturating_sub(UNIX_PACKET_OVERHEAD)
+            .saturating_sub(HEADER_LEN);
+        return u32::try_from(body).unwrap_or(u32::MAX);
+    }
     if kind == SessionKind::Exec {
         let want = HEADER_LEN.saturating_add(usize::try_from(HARD_MAX_FRAME_BODY).unwrap_or(0));
         // the kernel caps it at wmem_max; what it granted is read back below

@@ -138,7 +138,16 @@ message CompleteTarget {
   bytes upload_id = 3;                        // 16-byte UploadId
   bytes generation = 4;                       // 16-byte InternalGenerationId of the assembled object, lb-kernel minted
                                               // and bound by the ObjectPublish token
-  repeated CompletedPart parts = 5;           // the client's ordered part list, 1..=10,000, strictly ascending
+  repeated CompletedPart parts = 5;           // the client's ordered part list, 1..=10,000, strictly ascending; with
+                                              // continued, its first chunk (1 or more parts)
+  bool continued = 6;                         // the list continues in CompleteParts EVENTs, the last marked and sent
+                                              // with END_STREAM (§3.3); only with feature bit 17 enabled
+}
+
+// §3.3 continuation chunk of a CompleteTarget part list (StreamEvent member 8), lb to worker.
+message CompleteParts {
+  repeated CompletedPart parts = 1;           // 1 or more parts, continuing the ascending order across chunks
+  bool last = 2;                              // the list's last chunk, sent with END_STREAM
 }
 
 message CompletedPart {
@@ -309,9 +318,10 @@ message StreamEvent {
     WindowReleased window_released = 4;       // consumer
     StreamEnd stream_end = 5;                 // payload producer, before the permit (PUT) or Completed (GET)
     FinalValidationPermit final_validation_permit = 7;  // LB (§3.14)
+    CompleteParts complete_parts = 8;         // LB: a Complete's continued part list (§3.3, feature bit 17)
   }
   reserved 6;                                 // progress
-  reserved 8 to 15;                           // load and invalidation events of other services
+  reserved 9 to 15;                           // load and invalidation events of other services
 }
 
 // §3.5 execution reference, minted by the worker at Accepted.
