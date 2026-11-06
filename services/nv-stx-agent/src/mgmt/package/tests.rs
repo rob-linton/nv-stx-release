@@ -557,6 +557,45 @@ fn chunks_are_bounded_checked_and_idempotent() {
 }
 
 #[test]
+fn the_staging_sink_bounds_what_an_unverified_manifest_declares() {
+    // review H1: files reach the sink before the signature is checked, so the sink bounds them itself
+    let d = tmp("sink");
+    let mut s = DirSink::new(d.0.clone(), 100, 0);
+    // ALLOW: files within the budget, each receiving exactly its declared size
+    s.begin_file("bin/a", 60).unwrap();
+    s.write(&[1u8; 60]).unwrap();
+    // DENY: one byte more than declared
+    assert_eq!(
+        s.write(&[1u8]).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    s.end_file().unwrap();
+    s.begin_file("share/b", 40).unwrap();
+    s.write(&[2u8; 40]).unwrap();
+    s.end_file().unwrap();
+    assert_eq!(fs::read(d.0.join("bin/a")).unwrap().len(), 60);
+    // DENY: a declared size past the budget, before anything is written; paths outside the directory
+    let e = s.begin_file("share/c", 1).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+    assert!(!d.0.join("share/c").exists());
+    let mut s = DirSink::new(d.0.clone(), u64::MAX, 0);
+    for bad in ["../x", "/etc/x", "a//b", "./a", ""] {
+        assert_eq!(
+            s.begin_file(bad, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "{bad}"
+        );
+    }
+    // DENY: a file that would leave the filesystem below the floor (here, more than any disk holds)
+    let mut s = DirSink::new(d.0.clone(), u64::MAX, u64::MAX / 2);
+    assert_eq!(
+        s.begin_file("big", 1).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert!(!d.0.join("big").exists());
+}
+
+#[test]
 fn step_6_admits_the_binary_abi_and_refuses_another() {
     // generic-x86-64-valid declares abi.mgmt_api 1.0. ALLOW: the agent's own ABI set (MGMT_API_ABI) passes step 6,
     // so in production it is refused only later, at step 10 (no release signature); DENY: a node implementing only

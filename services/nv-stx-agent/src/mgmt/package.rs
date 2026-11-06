@@ -60,8 +60,11 @@ const MAX_CHUNKS_IN_FLIGHT: usize = 4;
 const MAX_SESSIONS: usize = 32;
 /// Reserved bytes of open and completing sessions together (interim staging budget).
 const RESERVED_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
-/// The unpacked bytes one verification may stage.
+/// The unpacked bytes one verification may stage, enforced by [`DirSink`] as each file begins (review H1: the verifier
+/// streams files into the sink before the signature is checked, so this bound is the only one before step 10).
 const STAGING_BUDGET: u64 = MAX_TOTAL_SIZE;
+/// The free space a staged file must leave on the packages filesystem (it also holds the journal and audit).
+const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
 /// The artifact's file inside its upload directory.
 const ARTIFACT_FILE: &str = "artifact";
 
@@ -485,6 +488,11 @@ impl PackageHost {
     fn complete(self: &Arc<Self>, owner: PrincipalId, id: &str) -> Answer {
         let mut inner = self.lock();
         self.expire(&mut inner);
+        // review H1: one verification stages at a time, so the staging budget is also the aggregate one
+        let busy = inner
+            .sessions
+            .iter()
+            .any(|(k, u)| k != id && u.state == UploadState::Completing);
         let u = match Self::owned(&mut inner, id, owner) {
             Ok(u) => u,
             Err(a) => return a,
@@ -501,6 +509,9 @@ impl PackageHost {
         }
         if !u.in_flight.is_empty() {
             return Answer::Refused(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
+        }
+        if busy {
+            return Answer::Refused(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
         }
         // SEAM-19 INV-DEP-13: only a fully received artifact is verified; nothing partial is ever staged
         let whole = ByteRange {
@@ -583,10 +594,7 @@ impl PackageHost {
             .mode(0o750)
             .create(&tmp)
             .map_err(|_| internal("the staging directory could not be created"))?;
-        let mut sink = DirSink {
-            root: tmp.clone(),
-            current: None,
-        };
+        let mut sink = DirSink::new(tmp.clone(), STAGING_BUDGET, STAGING_FREE_FLOOR);
         // SEAM-19 INV-DEP-11: production policy only (development uploads are a residual)
         let policy = VerificationPolicy {
             mode: AdmissionMode::Production,
@@ -611,6 +619,11 @@ impl PackageHost {
                     step: Some(r.step()),
                     detail: r.detail,
                 }));
+            }
+            Err(VerifyError::Sink(e)) if e.kind() == io::ErrorKind::StorageFull => {
+                return Err(discard(internal(&format!(
+                    "the artifact was not unpacked: {e}"
+                ))));
             }
             Err(VerifyError::Io(_) | VerifyError::Sink(_)) => {
                 return Err(discard(internal(
@@ -729,9 +742,36 @@ fn hex(b: &[u8]) -> String {
 
 /// Unpacks verified files into the staging directory. Only plain relative paths are written (the verifier checks the
 /// layout first; this is the second line), each created new, so nothing outside the directory is touched.
+///
+/// The verifier streams every file here before the manifest's signature is checked, and each file's size comes from
+/// that unverified manifest, so the sink bounds what it writes itself (review H1): the declared sizes together stay
+/// within `budget`, a file never receives more than its declared size, and each file must leave `floor` bytes free.
 struct DirSink {
     root: PathBuf,
     current: Option<File>,
+    budget: u64,
+    floor: u64,
+    /// Declared bytes of the files begun so far.
+    declared: u64,
+    /// Bytes the current file may still receive.
+    left: u64,
+}
+
+impl DirSink {
+    fn new(root: PathBuf, budget: u64, floor: u64) -> Self {
+        Self {
+            root,
+            current: None,
+            budget,
+            floor,
+            declared: 0,
+            left: 0,
+        }
+    }
+}
+
+fn exhausted(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, what.to_owned())
 }
 
 fn plain_relative(p: &str) -> bool {
@@ -742,13 +782,27 @@ fn plain_relative(p: &str) -> bool {
 }
 
 impl StagingSink for DirSink {
-    fn begin_file(&mut self, path: &str, _size: u64) -> io::Result<()> {
+    fn begin_file(&mut self, path: &str, size: u64) -> io::Result<()> {
         if !plain_relative(path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a plain relative path",
             ));
         }
+        let declared = self
+            .declared
+            .checked_add(size)
+            .filter(|d| *d <= self.budget)
+            .ok_or_else(|| exhausted("the staging budget is exhausted"))?;
+        let vfs = rustix::fs::statvfs(&self.root).map_err(io::Error::from)?;
+        let free = vfs.f_bavail.saturating_mul(vfs.f_frsize);
+        if free < size.saturating_add(self.floor) {
+            return Err(exhausted(
+                "the file would leave the packages filesystem below its floor",
+            ));
+        }
+        self.declared = declared;
+        self.left = size;
         let full = self.root.join(path);
         if let Some(parent) = full.parent() {
             DirBuilder::new()
@@ -767,6 +821,10 @@ impl StagingSink for DirSink {
     }
 
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.left = u64::try_from(data.len())
+            .ok()
+            .and_then(|n| self.left.checked_sub(n))
+            .ok_or_else(|| exhausted("a file received more than its declared size"))?;
         self.current
             .as_mut()
             .ok_or_else(|| io::Error::other("no file begun"))?
