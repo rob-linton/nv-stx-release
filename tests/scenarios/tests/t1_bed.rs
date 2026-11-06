@@ -605,6 +605,8 @@ print(json.dumps(out))
         "{bu:?}"
     );
     let arg = |f: &str| bu[bu.iter().position(|x| *x == f).unwrap() + 1];
+    // #808: the session's bring-up waits until TiKV serves a write and read
+    assert!(bu.contains(&"--require-serves"), "{bu:?}");
     let dir = d.display().to_string();
     for (flag, want) in [
         ("--dir", format!("{rem}/nvstx-bed")),

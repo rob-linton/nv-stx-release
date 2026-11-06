@@ -102,6 +102,13 @@ name = "bed-seed-bucket"
 path = "examples/bed-seed-bucket/main.rs"
 required-features = ["bed-config-source"]
 
+# the bed's TiKV readiness probe (a real write and read through PD; tools/bed/bed-meta.py `up`), test tooling never
+# packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-meta-probe"
+path = "examples/bed-meta-probe/main.rs"
+required-features = ["bed-config-source"]
+
 [[test]]
 name = "bed_seed_bucket"
 path = "tests/bed_seed_bucket.rs"

@@ -247,6 +247,10 @@ The key codec in `nv-stx-metadata::key` is the only code that builds TiKV keys [
 | 0 | 1 | `key_format` | `0x01` for this version | [PROPOSED] |
 | 1 | 1 | `domain_class` | `0x10`, `0x20`, `0x30`, `0x31`, `0x40` (§3.3) | [PROPOSED] |
 
+Bed tooling note (XO ruling, 6 November 2026, #808): CP-019's `bed-meta-probe` example writes and deletes one key with
+the prefix `0xFE nvstx-bed-meta-probe/` in a dev bed's TiKV, outside `key_format`, to prove the store serves. It is
+never built into product code or run against a product deployment, and no product key ever starts with `0xFE`.
+
 Per domain, after the two header bytes:
 
 | Domain | Following bytes | Tag |
