@@ -113,6 +113,9 @@ pub(crate) struct Double {
     pub(crate) policy_keys: Mutex<Vec<Vec<PolicyGuardKey>>>,
     /// (P5-3d-3a) Every envelope's (`ids.request_id`, `trace`), as the acceptor decoded them.
     pub(crate) envelopes: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// What the first `ResolveRead` calls answer, in order, framed as storage frames a META failure
+    /// ([`refusal`]); the later ones answer `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) resolve_codes: Mutex<Vec<ErrorCode>>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -212,6 +215,20 @@ pub(crate) fn failed(code: ErrorCode) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// A META failure framed as storage's acceptor frames one (`acceptor.rs`): the status SEAM-08 §3.28's table gives
+/// `code`'s kind for `method` (`meta_status_for`: a `ResolveRead` miss is `NOT_FOUND`), carrying `code`'s
+/// `ErrorStatus`.
+pub(crate) fn refusal(method: u32, code: ErrorCode) -> Vec<u8> {
+    let e = NvStxError::builder(code).build();
+    proto::ResponseEnvelope {
+        status: nv_stx_rpc::meta::meta_status_for(method, e.kind()).to_wire(),
+        error: Some(e.to_status().into()),
+        required: None,
+        body: None,
+    }
+    .encode_to_vec()
+}
+
 /// `bytes` (a protobuf message) without its top-level field `field`: a hand walk of the wire format (varint and
 /// length-delimited fields only, which is all a `PolicyStateAnswer` holds).
 pub(crate) fn without_field(bytes: &[u8], field: u64) -> Vec<u8> {
@@ -273,6 +290,7 @@ impl Double {
             mirror_generation: 1,
             policy_keys: Mutex::new(Vec::new()),
             envelopes: Mutex::new(Vec::new()),
+            resolve_codes: Mutex::new(Vec::new()),
         }
     }
 
@@ -323,9 +341,17 @@ impl Double {
             LIST_OBJECTS => list_page(body),
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
-            // the double holds no objects and serves no read plan: its ResolveRead answers the availability failure the
-            // relay passes through (`MetaError::policy_code`), so an authorized GET that reaches the relay is a 503
-            RESOLVE_READ => failed(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE),
+            // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the
+            // availability failure the relay passes through (`MetaError::resolve_code`), so an authorized GET that
+            // reaches the relay is a 503
+            RESOLVE_READ => {
+                let mut queued = self.resolve_codes.lock().unwrap();
+                if queued.is_empty() {
+                    failed(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE)
+                } else {
+                    refusal(RESOLVE_READ, queued.remove(0))
+                }
+            }
             m => panic!("harness: META method {m}"),
         }
     }

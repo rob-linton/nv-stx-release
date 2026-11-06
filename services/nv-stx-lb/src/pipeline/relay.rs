@@ -316,7 +316,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
             let plan = self.meta.resolve_read(&eh, &resolve).await.map_err(|e| {
                 tracing::debug!(class = e.class(), "ResolveRead refused");
-                code(e.policy_code())
+                // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
+                code(e.resolve_code())
             })?;
             if plan.kind == VersionKind::DeleteMarker {
                 // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)

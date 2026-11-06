@@ -863,6 +863,64 @@ fn cp021_a_signed_request_is_authorized_by_the_real_binary() {
     assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
 }
 
+/// #735 follow-up (real binary): an authorized GET of a key storage does not hold is `404 NoSuchKey`, never a 500. The
+/// double answers the relay's `ResolveRead` as storage's acceptor frames a miss (`meta_status_for`: status `NOT_FOUND`):
+/// first with SEAM-03 §3.16 item (f)'s `ERR_CONCEALED_NOT_FOUND`, then with the object path's `IO_NOT_FOUND`. Both GETs
+/// reach the relay (one `ResolveRead` each) and render the same `NoSuchKey`, with the response's own request id.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn cp021_an_authorized_get_of_a_missing_key_is_404_no_such_key() {
+    use double::{Cred, CredState, Double, RESOLVE_READ};
+    use nv_stx_errors::{err, io};
+    let d = Arc::new(Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![(NAMESPACE, b"own".to_vec(), OWNER)],
+    ));
+    d.resolve_codes
+        .lock()
+        .unwrap()
+        .extend([err::ERR_CONCEALED_NOT_FOUND, io::IO_NOT_FOUND]);
+    let c = case("l13", Storage::Meta(Arc::clone(&d)), free_port());
+    let mut lb = c.spawn();
+    if unmapped_in("l13") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    for (n, what) in [(1, "ERR_CONCEALED_NOT_FOUND"), (2, "IO_NOT_FOUND")] {
+        let got = exchange(
+            &c,
+            ServerName::try_from(NAME).expect("name"),
+            &signed_get(SECRET),
+        );
+        let got = got.response.expect("a response then close_notify");
+        let id = request_id(&got);
+        let (h, b) = split(&got);
+        assert!(h.starts_with("HTTP/1.1 404 Not Found\r\n"), "{what}: {h}");
+        assert!(
+            b.contains("<Code>NoSuchKey</Code>")
+                && b.contains(&format!("<RequestId>{id}</RequestId>")),
+            "{what}: {b}"
+        );
+        assert_eq!(
+            d.calls(RESOLVE_READ),
+            n,
+            "{what}: the GET reached the relay"
+        );
+    }
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+}
+
 /// P5-3d-2 (SEAM-07 0.7 §3.2 interim, SEAM-03 OD-MD-29): with no endpoint fixture the front end's directory is empty,
 /// so an SNI the leaf covers is a post-handshake 421, never a default namespace (DENY); the same bed with the fixture
 /// reaches the front end (PRESERVE: `ready_then_the_503_then_sigterm_stops_cleanly`'s 403).
