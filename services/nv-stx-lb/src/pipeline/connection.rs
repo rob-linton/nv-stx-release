@@ -2,8 +2,8 @@
 //! keep-alive loop of one head at a time. Each head is read in the head phase (its held-bytes bound, SEAM-07 §3.3
 //! 0.5), within the idle deadline before its first byte (60 s; then close, nothing rendered) and the head deadline
 //! from that byte (30 s); each request gets its own `RequestId` and its own answer ([`super::Pipeline::answer`]).
-//! The connection closes after a response that is not keep-alive (a body, `Connection: close`, a head that did not
-//! parse), after [`Limits::requests_per_connection`] requests, or when the client closes.
+//! The connection closes after a response that is not keep-alive (a body not read to its end or chunked,
+//! `Connection: close`, a head that did not parse), after [`Limits::requests_per_connection`] requests, or when the client closes.
 
 use std::net::SocketAddr;
 use std::pin::Pin;

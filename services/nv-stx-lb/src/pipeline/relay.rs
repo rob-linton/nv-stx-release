@@ -560,7 +560,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-07 INV-S3-09: a client that waits for `100 Continue` (botocore, every SDK PUT) gets it, or it never
         // sends the body and the PUT ends in a timeout. Sent only now (§3.2 step 7): after authentication, authorization
         // and storage's `Accepted`. Every refusal before this point is the final response with no 100, and a request
-        // with a body never keeps its connection, so the unsent body is never read as the next head
+        // whose body was not read to its end never keeps its connection (`Pipeline::answer`), so the unsent body is
+        // never read as the next head
         if r.p.expect_continue() {
             tokio::time::timeout(BODY_PROGRESS, async {
                 body.write_all(CONTINUE).await?;

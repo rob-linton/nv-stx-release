@@ -210,9 +210,11 @@ Interim front end (0.7, WP-D0-16 P5-3d-2, up to "authenticated and authorized"; 
   precheck, any credential or policy lookup and `verify`, so no credential is looked up and nothing about the key or
   bucket is learned.
 - **Keep-alive.** The connection stays open after a response only when all of these hold: the head parsed, its
-  framing ends at the head (no body, or `Content-Length: 0`), and the client sent no `Connection: close`. A response
-  to a head that failed to parse, or to a request with a body (`Transfer-Encoding: chunked` included), says
-  `Connection: close` and the connection closes, because this slice reads and drains no body. Pipelined heads are
+  body is framed by length (none, or `Content-Length`) and was read to exactly that length, and the client sent no
+  `Connection: close`. A response to a head that failed to parse, to a chunked request (`Transfer-Encoding:
+  chunked`), or to a request whose body was not read to its end (refused before the body, or failed part way) says
+  `Connection: close` and the connection closes, so unread body bytes are never read as the next head (D36 XO order,
+  6 November 2026: a relayed PUT whose body was fully read keeps its connection; no ID or version change). Pipelined heads are
   answered in order, one at a time. Each gets its own `RequestId` and is read under the head phase's held-bytes
   bound, never only the first (§3.3).
 - **An SNI the leaf covers but no endpoint alias matches.** Until nv-stx-net's certificate resolver and the

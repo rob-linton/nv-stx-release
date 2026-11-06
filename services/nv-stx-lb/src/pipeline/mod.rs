@@ -57,6 +57,7 @@ pub(crate) mod authn;
 pub(crate) mod authz;
 pub(crate) mod clock;
 pub(crate) mod connection;
+mod counted;
 mod create_bucket;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
@@ -270,6 +271,10 @@ fn root_trace(request_id: &RequestId) -> [u8; 32] {
 impl<C: MonotonicClock> Pipeline<C> {
     /// The answer to one request head. `deadline` is the request's own (from its first byte); the META calls forward
     /// what is left of it. `body` is the connection after the head: a relayed PUT reads its body from it.
+    ///
+    /// Keep-alive (plan D2.5, SEAM-07 §3.2): the connection serves another request only when the client allows it and
+    /// the stream is at the next head, i.e. the body was read to its framed end. A body left unread (a refusal before
+    /// it, a failure part way) or chunked closes; a fully read `Content-Length` body keeps the connection.
     pub(crate) async fn answer<R: AsyncBufRead + AsyncWrite + Unpin>(
         &self,
         conn: &ConnFacts,
@@ -277,6 +282,22 @@ impl<C: MonotonicClock> Pipeline<C> {
         request_id: RequestId,
         deadline: Deadline,
         body: &mut R,
+    ) -> Answer {
+        let mut counted = counted::Counted::new(body);
+        let mut answer = self
+            .answer_counted(conn, head, request_id, deadline, &mut counted)
+            .await;
+        answer.keep_alive = answer.keep_alive && counted.complete();
+        answer
+    }
+
+    async fn answer_counted<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        conn: &ConnFacts,
+        head: &[u8],
+        request_id: RequestId,
+        deadline: Deadline,
+        body: &mut counted::Counted<'_, R>,
     ) -> Answer {
         let unparsed_head_only = head.starts_with(b"HEAD ");
         let refuse = |code: ErrorCode, target: ErrorTarget, stage: Stage, keep_alive: bool| {
@@ -335,10 +356,17 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
         };
         let target = ErrorTarget::for_request(&p);
-        // plan D2.5 (SEAM-07 §3.2): keep-alive only when the framing is known to end at the head: no body, or an empty
-        // one; any body (chunked included) closes after the response, since this slice reads and drains none
-        let keep_alive =
-            p.keep_alive() && matches!(p.framing(), Framing::None | Framing::Length(0));
+        // plan D2.5 (SEAM-07 §3.2): keep-alive needs a body whose end the lb knows (none, or `Content-Length`), and
+        // `answer` keeps the connection only if exactly that many bytes were read; chunked always closes
+        let framed = match p.framing() {
+            Framing::None => Some(0),
+            Framing::Length(n) => Some(n),
+            Framing::Chunked => None,
+        };
+        if let Some(n) = framed {
+            body.expect(n);
+        }
+        let keep_alive = p.keep_alive() && framed.is_some();
         let fail = |e: S3Error, stage: Stage| {
             let response = self.adapter.render_error(&e, target, &request_id);
             Answer {
