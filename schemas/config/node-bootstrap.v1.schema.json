@@ -34,6 +34,13 @@
           "uniqueItems": true,
           "items": { "type": "string", "minLength": 1 }
         },
+        "cluster_bind": {
+          "description": "Explicit address:port literals for SEAM-12 agent.mgmt.cluster (0x0007), none of them a bind entry; absent binds no cluster listener.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
         "interface": { "type": "string", "minLength": 1, "maxLength": 15, "pattern": "^[^/\\s]+$" },
         "local_socket": { "type": "boolean", "default": true }
       }

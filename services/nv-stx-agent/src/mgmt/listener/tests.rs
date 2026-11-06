@@ -64,10 +64,19 @@ fn rt() -> tokio::runtime::Runtime {
 
 /// Starts the listener on an ephemeral loopback port (test only) and returns its address.
 async fn listen(id: &NodeIdentity) -> SocketAddr {
+    listen_on(id, host(id), session::Authority::Node).await
+}
+
+/// Starts `authority`'s listener over `host` on an ephemeral loopback port (test only).
+async fn listen_on(
+    id: &NodeIdentity,
+    host: Arc<ClaimHost>,
+    authority: session::Authority,
+) -> SocketAddr {
     let l = bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
     let addr = l.local_addr().unwrap();
     let cfg = tls_config(Arc::clone(&id.certified)).unwrap();
-    tokio::spawn(serve(vec![l], cfg, host(id)));
+    tokio::spawn(serve(vec![l], cfg, host, authority));
     addr
 }
 
@@ -168,6 +177,147 @@ fn request_line_accepts_only_http_1() {
     ] {
         assert_eq!(request_line(bad), None, "{bad:?}");
     }
+}
+
+const PW: &str = "correct horse battery staple";
+
+/// The local claim by uid 0 on `host` (the account the logins below use).
+async fn claim(host: &Arc<ClaimHost>) {
+    let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);
+    let req = format!(
+        "POST /local/v1/node/claim HTTP/1.1\r\nidempotency-key: ik_0123456789ABCDEFGHJKMNPQRS\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (mut client, mut server) = tokio::io::duplex(64 * 1024);
+    let h = Arc::clone(host);
+    let task = tokio::spawn(async move { crate::mgmt::local::respond(&mut server, 0, &h).await });
+    client.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).await.unwrap();
+    task.await.unwrap();
+    assert!(out.starts_with(b"HTTP/1.1 201 "), "harness: claim failed");
+}
+
+/// The status and JSON body of one HTTP/1.1 answer.
+fn answer(resp: &[u8]) -> (u16, serde_json::Value) {
+    let text = std::str::from_utf8(resp).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (
+        head[9..12].parse().unwrap(),
+        serde_json::from_str(body).unwrap(),
+    )
+}
+
+fn login_req() -> Vec<u8> {
+    let body = format!(r#"{{"mechanism":"local","username":"admin","password":"{PW}"}}"#);
+    format!(
+        "POST /v1/auth/sessions HTTP/1.1\r\nhost: node\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn me_req(token: &str) -> Vec<u8> {
+    format!("GET /v1/me HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {token}\r\n\r\n")
+        .into_bytes()
+}
+
+/// S1.17 over real TLS, `agent.mgmt` and `agent.mgmt.cluster` bound together over one host (SEAM-17 §3.1 rule 1;
+/// SEAM-14 INV-AUZ-04).
+/// ALLOW: the node login on `agent.mgmt` is 201 and its token reads `/v1/me`.
+/// DENY: on `agent.mgmt.cluster`, that node token gets exactly the answer an unknown token gets, and the same correct
+/// password at the cluster login is 503 `AUZ_DEPENDENCY_UNAVAILABLE` with no token and no new session.
+#[test]
+fn the_cluster_listener_refuses_node_credentials_and_agent_mgmt_still_logs_in() {
+    let d = tmp("cluster");
+    let a = node(&d);
+    rt().block_on(async {
+        let h = host(&a);
+        claim(&h).await;
+        let node_addr = listen_on(&a, Arc::clone(&h), session::Authority::Node).await;
+        let cluster_addr = listen_on(&a, Arc::clone(&h), session::Authority::Cluster).await;
+        let http = [&b"http/1.1"[..]];
+
+        // ALLOW
+        let resp = request(node_addr, file_pin(&a), &http, &login_req())
+            .await
+            .unwrap();
+        let (status, v) = answer(&resp);
+        assert_eq!(status, 201, "{v}");
+        let token = v["access_token"].as_str().unwrap().to_owned();
+        let resp = request(node_addr, file_pin(&a), &http, &me_req(&token))
+            .await
+            .unwrap();
+        let (status, v) = answer(&resp);
+        assert_eq!(status, 200, "{v}");
+
+        // DENY: the node token on the cluster listener is no credential, answered as an unknown one
+        let strip = |mut v: serde_json::Value| {
+            v.as_object_mut().unwrap().remove("request_id");
+            v
+        };
+        let resp = request(cluster_addr, file_pin(&a), &http, &me_req(&token))
+            .await
+            .unwrap();
+        let (status, node_token) = answer(&resp);
+        assert_eq!(status, 503, "{node_token}");
+        assert_eq!(node_token["detail_code"], "AUZ_DEPENDENCY_UNAVAILABLE");
+        let resp = request(cluster_addr, file_pin(&a), &http, &me_req("nvx1s_unknown"))
+            .await
+            .unwrap();
+        let (unknown_status, unknown) = answer(&resp);
+        assert_eq!(
+            (status, strip(node_token)),
+            (unknown_status, strip(unknown))
+        );
+
+        // DENY: the cluster login never issues a node session
+        let sessions = h.sessions.count().unwrap();
+        let resp = request(cluster_addr, file_pin(&a), &http, &login_req())
+            .await
+            .unwrap();
+        let (status, v) = answer(&resp);
+        assert_eq!(status, 503, "{v}");
+        assert_eq!(v["detail_code"], "AUZ_DEPENDENCY_UNAVAILABLE");
+        assert!(v.get("access_token").is_none(), "{v}");
+        assert_eq!(h.sessions.count().unwrap(), sessions, "no session issued");
+    });
+}
+
+/// SEAM-12 INV-NET-06, INV-NET-38 on `agent.mgmt.cluster`: the server offers no early data and sends no ticket, so a
+/// client that enables early data and keeps a session cache has no ticket to send 0-RTT under and never gets early
+/// data accepted. PRESERVE: both handshakes complete and are answered.
+#[test]
+fn the_cluster_listener_accepts_no_0rtt_and_issues_no_ticket() {
+    let d = tmp("zrtt");
+    let a = node(&d);
+    let server = tls_config(Arc::clone(&a.certified)).unwrap();
+    assert_eq!(server.max_early_data_size, 0);
+    assert_eq!(server.send_tls13_tickets, 0);
+    rt().block_on(async {
+        let addr = listen_on(&a, host(&a), session::Authority::Cluster).await;
+        let cache = Arc::new(rustls::client::ClientSessionMemoryCache::new(8));
+        let mut cfg = mgmt_client_config(file_pin(&a)).unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.enable_early_data = true;
+        cfg.resumption = rustls::client::Resumption::store(cache.clone());
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let name = ServerName::IpAddress(addr.ip().into());
+        for round in 0..2 {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut tls = connector.connect(name.clone(), tcp).await.unwrap();
+            tls.write_all(GET_HEALTH).await.unwrap();
+            let mut out = Vec::new();
+            let _ = tls.read_to_end(&mut out).await;
+            assert!(out.starts_with(b"HTTP/1.1 503 "), "round {round}");
+            assert!(!tls.get_ref().1.is_early_data_accepted(), "round {round}");
+            assert!(
+                rustls::client::ClientSessionStore::take_tls13_ticket(&*cache, &name).is_none(),
+                "round {round}: no ticket"
+            );
+        }
+    });
 }
 
 #[test]

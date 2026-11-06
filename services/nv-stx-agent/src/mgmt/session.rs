@@ -55,14 +55,8 @@ use crate::bootstrap_store::JournalBootstrapStore;
 pub(crate) enum Authority {
     /// `agent.mgmt` (SEAM-12 0x0001): the node realm.
     Node,
-    /// `agent.mgmt.cluster` (SEAM-12 0x0007): the cluster realm, not on this host yet.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "agent.mgmt.cluster is not bound yet; the arm is the S1.17 hook"
-        )
-    )]
+    /// `agent.mgmt.cluster` (SEAM-12 0x0007, bound by `[management] cluster_bind`): the cluster realm, which has no
+    /// login or session issuer on this host yet, so it fails closed.
     Cluster,
 }
 

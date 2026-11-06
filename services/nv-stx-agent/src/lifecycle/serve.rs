@@ -200,7 +200,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         Err(e) => return terminal(None, exit::INTERNAL, None, &e),
     };
     // the preflight runs before READY and before any role starts (SEAM-19 §3.27)
-    let (binds, platform) = match preflight(&a) {
+    let (
+        Binds {
+            node: binds,
+            cluster: cluster_binds,
+        },
+        platform,
+    ) = match preflight(&a) {
         Ok(b) => b,
         Err(e) => return terminal(Some(&notifier), e.exit_code(), e.code(), &e),
     };
@@ -231,7 +237,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         let e = mgmt::identity::IdentityError::Clock;
         return terminal(Some(&notifier), e.exit_code(), None, &e);
     };
-    let node = match mgmt::identity::start(&root, &mgmt::identity::sans(&binds), now) {
+    // the interim server certificate of agent.mgmt.cluster is the node's own chain, so it names those addresses too
+    // (SEAM-13 OD-ID-23's svc leaf for mgmt.{cluster_zone} is owed with the cluster association)
+    let all_binds = [binds.as_slice(), cluster_binds.as_slice()].concat();
+    let node = match mgmt::identity::start(&root, &mgmt::identity::sans(&all_binds), now) {
         Ok(n) => n,
         Err(e) => return terminal(Some(&notifier), e.exit_code(), None, &e),
     };
@@ -251,6 +260,24 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     exit::CONFIG,
                     code,
                     &format!("agent.mgmt cannot bind {addr}: {e}"),
+                );
+            }
+        }
+    }
+    // agent.mgmt.cluster (SEAM-12 0x0007; SEAM-17 §3.1 rule 1, OD-MGT-01 (a)): only when node.toml names it; the
+    // listener, never the request, fixes the cluster authority
+    let mut cluster_listeners = Vec::with_capacity(cluster_binds.len());
+    for addr in &cluster_binds {
+        match mgmt::listener::bind(*addr) {
+            Ok(l) => cluster_listeners.push(l),
+            // SEAM-12 INV-NET-01: never another address or port
+            Err(e) => {
+                let code = mgmt::listener::bind_code(&e);
+                return terminal(
+                    Some(&notifier),
+                    exit::CONFIG,
+                    code,
+                    &format!("agent.mgmt.cluster cannot bind {addr}: {e}"),
                 );
             }
         }
@@ -375,9 +402,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let claim_host = std::sync::Arc::new(claim_host);
     let _server = tokio::spawn(mgmt::listener::serve(
         listeners,
-        tls,
+        std::sync::Arc::clone(&tls),
         std::sync::Arc::clone(&claim_host),
+        mgmt::session::Authority::Node,
     ));
+    let _cluster = (!cluster_listeners.is_empty()).then(|| {
+        tokio::spawn(mgmt::listener::serve(
+            cluster_listeners,
+            tls,
+            std::sync::Arc::clone(&claim_host),
+            mgmt::session::Authority::Cluster,
+        ))
+    });
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
     let _node = node;
     let _ownership = ownership;
@@ -436,16 +472,10 @@ pub(crate) fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
 }
 
 /// Steps 5-8: `node.toml`, the preset's BOM, the probe snapshot and the preflight. Returns `node.toml`'s
-/// `[management] bind` addresses and the admitted platform facts.
+/// `[management] bind` and `cluster_bind` addresses and the admitted platform facts.
 pub(crate) fn preflight(
     a: &ServeArgs,
-) -> Result<
-    (
-        Vec<std::net::SocketAddr>,
-        nv_stx_package::verify::PlatformFacts,
-    ),
-    StartupError,
-> {
+) -> Result<(Binds, nv_stx_package::verify::PlatformFacts), StartupError> {
     let loaded = bootstrap::load(&a.config)?;
     #[cfg(feature = "bed-probe-root")]
     let share = a
@@ -468,7 +498,22 @@ pub(crate) fn preflight(
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
     // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
     let (_node, platform) = facts::admit(&bom, &snapshot)?;
-    Ok((loaded.config.management.bind, platform))
+    let m = loaded.config.management;
+    Ok((
+        Binds {
+            node: m.bind,
+            cluster: m.cluster_bind,
+        },
+        platform,
+    ))
+}
+
+/// The management listeners' configured addresses.
+pub(crate) struct Binds {
+    /// `agent.mgmt` (SEAM-12 0x0001).
+    pub(crate) node: Vec<std::net::SocketAddr>,
+    /// `agent.mgmt.cluster` (SEAM-12 0x0007); empty binds no cluster listener.
+    pub(crate) cluster: Vec<std::net::SocketAddr>,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the
