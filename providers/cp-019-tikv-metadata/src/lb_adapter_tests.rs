@@ -1473,14 +1473,15 @@ impl SecretOpener for Toggle {
 }
 
 type ToggleAdapter =
-    LbAdapter<Endpoints, Assignments, MemPolicyStore, (), Toggle, FixedClock, (), ()>;
+    LbAdapter<Endpoints, Assignments, MemPolicyStore, Facts, Toggle, FixedClock, (), ()>;
 
 fn toggle_adapter() -> ToggleAdapter {
     LbAdapter::new(AdapterPorts {
         endpoints: Endpoints,
         assignments: Assignments,
         store: store(),
-        guards: (),
+        // the principal facts stand-in of adapter_over, so a held step still answers after derive
+        guards: facts_a(),
         opener: Toggle {
             held: core::sync::atomic::AtomicBool::new(true),
             inner: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),

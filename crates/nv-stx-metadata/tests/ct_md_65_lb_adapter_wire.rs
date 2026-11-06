@@ -822,20 +822,23 @@ fn the_content_type_and_user_metadata_are_never_rendered() {
 #[test]
 fn ct_md_65_the_encoder_writes_every_principal_fact() {
     for (restricted, tail) in [
-        // LocalUser, Tenant(0x11 × 16), Active
+        // LocalUser, Tenant(0x11 × 16), Active, field 10 = 2^32 + 1 (varint 81 80 80 80 10)
         (
             true,
             [
                 &[0x3a, 0x02, 0x00, 0x01, 0x42, 0x12, 0x00, 0x02][..],
                 &[0x11; 16][..],
                 &[0x48, 0x01][..],
+                &[0x50, 0x81, 0x80, 0x80, 0x80, 0x10][..],
             ]
             .concat(),
         ),
-        // ServiceAccount, System, Inactive
+        // ServiceAccount, System, Inactive, field 10 = 7
         (
             false,
-            vec![0x3a, 0x02, 0x00, 0x02, 0x42, 0x02, 0x00, 0x01, 0x48, 0x02],
+            vec![
+                0x3a, 0x02, 0x00, 0x02, 0x42, 0x02, 0x00, 0x01, 0x48, 0x02, 0x50, 0x07,
+            ],
         ),
     ] {
         let bytes = encode_credential_answer(&credential_answer(restricted)).unwrap();
