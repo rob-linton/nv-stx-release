@@ -1,0 +1,89 @@
+x-nv-stx-seam = "SEAM-07"
+x-nv-stx-seam-version = "1.0"
+
+# CT-S3-29 client reference matrix (SEAM-07 §9 M0 row: "Pin: SigV4 spec revision and golden vectors, client reference
+# matrix (AWS CLI/SDK versions, candidate public S3 conformance suite), Cloudian HyperStore release (MVP §23 L1680)";
+# WP-M0-18 task 6). The clients CT-S3-29 runs against the compatibility manifest, each at one exact version. Versions
+# were read on 7 November 2026 from the cited pages. `latest` records the newest release seen that day where the pin
+# is the locally runnable one; moving a pin is a matrix change, never a silent upgrade.
+# providers/cp-021-s3/tests/ct_s3_29_client_matrix.rs checks this file against independent sources (the boto3 version
+# botocore wrote into the SDK SigV4 vectors, the Cargo.lock aws-sdk-s3 version).
+
+[[client]]
+name    = "aws-cli-v2"
+version = "2.31.35"
+commit  = "40936980ba67"
+latest  = "2.39.5"
+source  = "https://github.com/aws/aws-cli/releases/tag/2.31.35"
+note    = "installed on the fleet box; bundles its own botocore"
+
+[[client]]
+name    = "boto3"
+version = "1.40.72"
+latest  = "1.43.125"
+source  = "https://pypi.org/project/boto3/1.40.72/"
+note    = "botocore 1.40.72 signed providers/cp-021-s3/tests/vectors/sigv4-botocore-v1.txt (CT-S3-01 SDK leg)"
+
+[[client]]
+name    = "aws-sdk-rust-s3"
+version = "1.157.0"
+source  = "https://crates.io/crates/aws-sdk-s3/1.157.0"
+note    = "the workspace's Cargo.lock pin (nv-stx-scenarios dev graph)"
+
+[[client]]
+name    = "aws-sdk-java-v2"
+version = "2.57.10"
+commit  = "642848440753808c9bdea56daea49c4b87c8b7c7"
+source  = "https://repo1.maven.org/maven2/software/amazon/awssdk/s3/maven-metadata.xml"
+note    = "software.amazon.awssdk:s3; released 5 November 2026 (https://github.com/aws/aws-sdk-java-v2/releases)"
+
+[[client]]
+name    = "aws-sdk-go-v2-s3"
+version = "service/s3/v1.114.8"
+commit  = "5c14866fe89fb1632d2a4da13c9e0bac385cafeb"
+source  = "https://github.com/aws/aws-sdk-go-v2/releases/tag/service%2Fs3%2Fv1.114.8"
+note    = "core module github.com/aws/aws-sdk-go-v2 v1.47.7 (release-2026-11-05, same commit)"
+
+# The public S3 conformance suite. ceph/s3-tests moved into ceph/ceph (README of its last commit 5b3987116eca, 12
+# October 2026: "These tests have moved into the https://github.com/ceph/ceph repository"), so the pin is that path.
+[suite]
+name    = "ceph-s3-tests"
+repo    = "https://github.com/ceph/ceph"
+path    = "src/test/rgw/s3-tests"
+commit  = "69afae2f56713b4a6efef2a08d1cd864ce6264cb"
+source  = "https://github.com/ceph/ceph/commits/main/src/test/rgw/s3-tests"
+
+# The Cloudian HyperStore reference release for S3 Object Lock (MVP §23 L1680; SEAM-07 §1 "Cloudian HyperStore
+# reference release"). Only what Cloudian's public documents state; `unresolved` lists what MVP §23 L1680 needs and
+# they do not (operator input, through the XO).
+[cloudian]
+release       = "8.2.6"
+release_src   = "https://cloudian.com/press/cloudian-hyperstore-achieves-nvidia-certified-storage-designation/"
+docs_version  = "8.2"
+api_reference = "https://cloudian.com/wp-content/themes/merged/hyperstore-help/8.2.1/Content/Resources/HyperStoreAWS-APIs_v-8.2.pdf"
+admin_guide   = "https://cloudian.com/wp-content/themes/merged/hyperstore-help/8.2.1/Content/Resources/HyperStoreAdminGuide_v-8.2.pdf"
+# API Reference §1.2: all six lock operations; DefaultRetention Days, Years and Mode; bypass header on
+# PutObjectRetention, DeleteObject, DeleteObjects; lock headers on PutObject and CopyObject; CreateBucket
+# x-amz-bucket-object-lock-enabled. Admin Guide §5.7.3.1: Object Lock only on a new bucket, versioning then not
+# suspendable; §5.7.4: GOVERNANCE and COMPLIANCE.
+lock_operations = [
+  "PutObjectLockConfiguration", "GetObjectLockConfiguration", "PutObjectRetention", "GetObjectRetention",
+  "PutObjectLegalHold", "GetObjectLegalHold",
+]
+lock_modes       = ["GOVERNANCE", "COMPLIANCE"]
+lock_on_existing_bucket = false
+# API Reference §1.1.1 ("If it's not listed ... the HyperStore system does not currently support it"): If-Match and
+# If-None-Match are listed for GetObject and HeadObject only, never for PutObject or CompleteMultipartUpload.
+conditional_put  = false
+# Admin Guide §5.7 / API Reference: lock headers and PutObjectLockConfiguration need Content-MD5 or x-amz-checksum-*;
+# Object Lock needs a "Certified" or "Compatible" licence; no replication or auto-tiering from a locked bucket; no
+# notifications for lock events; ObjectLockConfigurationNotFoundError is absent from the error list (§1.1.6).
+lock_needs_checksum = true
+unresolved = [
+  "8.2.6 release notes and release date on cloudian.com (only the 16 March 2026 press release names 8.2.6)",
+  "whether 8.2.6 changes the 8.2(.1) API Reference or Admin Guide",
+  "a tested S3 client/SDK matrix (§1.1.2.2 points to Cloudian Sales Engineering or Support)",
+  "the documented whole-object concurrent-writer behaviour (no S3 last-writer-wins statement; conditional PUT absent)",
+  "the exact S3 error codes of Object Lock refusals (OD-S3-21)",
+  "per-operation first-supported versions (Object Lock first shipped in 7.2, Cloudian blog, 19 February 2020)",
+]
