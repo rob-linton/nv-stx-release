@@ -12,6 +12,9 @@
 )]
 
 pub mod discovery;
+// D36 WP-D0-15 task 6: torn-tail and fdatasync fault points, `failpoints` builds only (development_only).
+#[cfg(feature = "failpoints")]
+pub mod failpoints;
 // D36 WP-D0-15 S4a: one write lane and verified range reads (SEAM-04 §3.15, §3.17).
 pub mod lane;
 // D9 E2b: the SEAM-04 0.13 §3.21a `PoolLifecycle::open` subset (`XfsLifecycle`) and the §8a attachment check.
