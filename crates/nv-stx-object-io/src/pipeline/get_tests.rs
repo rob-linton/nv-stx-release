@@ -1112,6 +1112,61 @@ async fn preserve_a_whole_object_reads_back_in_order_from_one_snapshot() {
     );
 }
 
+/// PRESERVE: the digest thread hashes record k+1 while the consumer still holds record k (XO option (c)): when record 2
+/// has landed by the time record 1 is returned, the first `next` hands record 2 to the thread before it returns, and
+/// record 2 comes back hashed while record 1 is still held. Reads are asynchronous, so fresh GETs are opened until
+/// one finds record 2 landed (the reads are in memory: it happens within a few). The digest is still verified at the
+/// end, on the last chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_the_digest_thread_hashes_the_next_record_while_the_consumer_holds_this_one() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 4);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let mut found = None;
+    for _ in 0..200 {
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        assert!(
+            s.hasher.is_some(),
+            "a whole GET with a digest hashes on its thread"
+        );
+        let first = s.next().await.unwrap().unwrap();
+        if s.hashing.is_some() {
+            found = Some((s, first));
+            break;
+        }
+        drop(first);
+        drain(&mut s).await;
+    }
+    let (mut s, first) =
+        found.expect("record 2 was at the thread before record 1 was returned, in some GET");
+    assert_eq!(s.hashing, Some(false), "record 2 of 3 is not the last");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let hashed = s
+            .hasher
+            .as_ref()
+            .map(|h| h.slot.lock().outbox.is_some())
+            .unwrap_or(false);
+        if hashed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "record 2 is hashed while record 1 is held"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(first.view(), &bytes[..first.view().len()]);
+    let mut got = first.view().to_vec();
+    drop(first);
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    got.extend_from_slice(&d.bytes);
+    assert_eq!(got, bytes);
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+}
+
 /// PRESERVE: a whole GET dropped part-way, with a record at its digest thread, returns that record's lease to the
 /// pool: the thread ends with the session and drops what it holds (SEAM-05 INV-IO-39). The read path itself may keep
 /// one window it already emitted, held in the dropped stream's slot until the slot is reused (measured before the

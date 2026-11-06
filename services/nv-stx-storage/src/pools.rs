@@ -55,8 +55,9 @@ pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
 /// Records each GET stream reads ahead of its consumer. 4 lets a single cold stream keep reads in flight while it
 /// sends: b1, 6 November 2026, 64 MiB GET at c1 cold, 235 and 213 MiB/s at 2 → 257 and 264 MiB/s at 4 (with the read
 /// stage reading side by side, #835; evidence/verification/2026/get-readahead-4.json). It sizes the pool: see
-/// [`GET_POOL_BYTES`].
-pub(crate) const GET_READAHEAD: usize = 3;
+/// [`GET_POOL_BYTES`]. Kept at 4 with the per-GET digest thread: b1, 6 November 2026, 64 MiB GET at c32 cold,
+/// interleaved, readahead 3 averaged 236 MiB/s over 5 runs against 403 at 4 and 339 without the thread.
+pub(crate) const GET_READAHEAD: usize = 4;
 
 /// The GET engine's read path.
 pub(crate) const GET_READ: ReadConfig = ReadConfig {
@@ -72,21 +73,21 @@ pub(crate) const GET_READ: ReadConfig = ReadConfig {
 };
 
 /// The GET engine's lease pool: `max_streams × (readahead + 2)` slots (each stream's windows in flight, the record at
-/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: 160 slots,
-/// [`GET_POOL_BYTES`] = 640 MiB. Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
+/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: 192 slots,
+/// [`GET_POOL_BYTES`] = 768 MiB (640 MiB before the digest thread). Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
 /// stream and never waits. No ResourcePreset budget exists yet for it.
 pub(crate) const GET_POOL: PoolConfig = PoolConfig {
-    slots: 160,
+    slots: 192,
     slot_bytes: GET_SLOT_BYTES,
     align: 4096,
 };
 
-/// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 640 MiB per storage process.
+/// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 768 MiB per storage process.
 pub(crate) const GET_POOL_BYTES: u64 = GET_POOL.slots as u64 * GET_POOL.slot_bytes;
 
 const _: () = assert!(
     GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 2)
-        && GET_POOL_BYTES == 640 << 20
+        && GET_POOL_BYTES == 768 << 20
 );
 
 /// The longest one open pass may take before it is aborted (and not retried in this process).

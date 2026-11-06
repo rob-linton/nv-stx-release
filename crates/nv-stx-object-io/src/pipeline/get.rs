@@ -1231,17 +1231,17 @@ impl Hasher {
         Some(Self { slot })
     }
 
-    /// Hands a record to the thread; `Err` gives it back when the thread has gone.
-    fn give(&self, v: VerifiedLease, last: bool) -> Result<(), VerifiedLease> {
+    /// Hands a record to the thread; `false` when the thread has gone (the record is dropped, its lease returned).
+    fn give(&self, v: VerifiedLease, last: bool) -> bool {
         {
             let mut g = self.slot.lock();
             if g.closed {
-                return Err(v);
+                return false;
             }
             g.inbox = Some((v, last));
         }
         self.slot.to_thread.notify_one();
-        Ok(())
+        true
     }
 
     /// The hashed record back, with the digest after the last; `None` when the thread has gone without it.
@@ -1354,8 +1354,10 @@ impl GetSession {
         let v = item?;
         self.received = self.received.saturating_add(1);
         let last = self.received == total;
-        // the thread has gone: the record is dropped here and its lease returns to the pool
-        hasher.give(v, last).map_err(|_| GetError::Internal)?;
+        // the thread has gone: the record was dropped and its lease returned to the pool
+        if !hasher.give(v, last) {
+            return Err(GetError::Internal);
+        }
         self.hashing = Some(last);
         Ok(true)
     }
