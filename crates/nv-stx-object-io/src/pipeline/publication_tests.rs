@@ -75,6 +75,9 @@ pub(crate) struct Store {
     pub(crate) unavailable_begins: usize,
     /// Runs at the start of commit `n`: a concurrent writer acting between this attempt's reads and its commit.
     pub(crate) before_commit: Option<Hook>,
+    /// Keys another in-flight transaction holds locked: `get_for_update` on one is `MD_CONFLICT`, as CP-019 maps
+    /// TiKV's pessimistic-lock conflict; a plain `get` still reads it.
+    pub(crate) held: BTreeSet<Vec<u8>>,
 }
 
 #[derive(Clone, Default)]
@@ -240,6 +243,10 @@ impl GuardedTxn for MemTxn {
         &mut self,
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, NvStxError> {
+        let kb = k.encode(&self.scope)?;
+        if self.store.lock().unwrap().held.contains(&kb) {
+            return Err(nv_stx_metadata::authority::conflict());
+        }
         self.read(k)
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), NvStxError> {
