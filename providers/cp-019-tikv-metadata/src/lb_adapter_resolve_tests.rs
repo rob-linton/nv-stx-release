@@ -600,6 +600,38 @@ fn preserve_an_object_gets_its_full_plan_and_a_token_that_opens() {
 }
 
 #[test]
+fn preserve_a_multi_page_manifest_resolves_with_page_0_hints_only_and_seals_its_page_count() {
+    // Per the 1.0 clarification of SEAM-03 OD-MD-29, a manifest of more than one page answers its head fields, one
+    // page-0 summary with no candidates and confidence 0, and a token sealing the real page count with page 1 answered
+    let fx = fixture();
+    let mut o = object(a());
+    o.page_count = 3;
+    let ad = adapter(&fx, store_with(&[o]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(p.kind, VersionKind::Object);
+    assert_eq!(p.generation, gen_(0x77));
+    assert_eq!(p.logical_length, 4_000);
+    assert_eq!(p.etag, b"\"e1\"".to_vec());
+    assert_eq!(p.pages.len(), 1);
+    let pg = &p.pages[0];
+    assert_eq!((pg.page, pg.logical_start, pg.logical_len), (0, 0, 4_000));
+    assert!(pg.candidates.is_empty(), "no placement hints past page 0");
+    assert_eq!(pg.layout, LayoutTag::new(vec![LAYOUT_V1]).unwrap());
+    assert_eq!(p.confidence, 0);
+    let e = Expect {
+        kind: nv_stx_types::token::TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(fx.cluster()),
+        scope: a(),
+        bucket: Some(bucket()),
+        scope_generation: 7,
+        now_ms: now(),
+    };
+    let rp = read_plan::decode(&ad.sealer().open(&&fx, &p.plan.0, &e).unwrap()).unwrap();
+    assert_eq!(*rp.generation(), gen_(0x77));
+    assert_eq!((rp.page_count(), rp.next_page()), (3, 1));
+}
+
+#[test]
 fn preserve_a_delete_marker_has_no_token_and_no_pages() {
     let fx = fixture();
     let mut o = object(a());
@@ -775,9 +807,16 @@ fn deny_layouts_outside_the_skeleton_and_bad_pages() {
         let ad = adapter(&fx, store_with(&[o]));
         assert_eq!(ask(&ad, &lb(), &req()), Err(want));
     };
-    let mut multi = object(a());
-    multi.page_count = 2;
-    check(multi, err::ERR_FEATURE_DISABLED);
+    // (a manifest_root naming no page cannot be stored: the publication body codec refuses page_count 0 on write)
+    // a multi-page manifest's root page is still verified before page-0 hints are answered (OD-MD-29)
+    let mut multi_digest = object(a());
+    multi_digest.page_count = 3;
+    multi_digest.digest_override = Some([0x35; 32]);
+    check(multi_digest, md::MD_VALUE_MALFORMED);
+    let mut multi_foreign = object(a());
+    multi_foreign.page_count = 3;
+    multi_foreign.page = Some(page(&b(), 4_000));
+    check(multi_foreign, md::MD_VALUE_MALFORMED);
     let mut digest = object(a());
     digest.digest_override = Some([0x35; 32]);
     check(digest, md::MD_VALUE_MALFORMED);
