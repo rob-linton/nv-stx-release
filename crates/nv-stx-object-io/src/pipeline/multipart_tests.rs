@@ -15,7 +15,7 @@ use crate::pipeline::publication::tests::{Case, KEY, Mem, block_on, bucket_ctx, 
 const UPLOAD: u8 = 0x55;
 const OTHER_KEY: &[u8] = b"photos/b.jpg";
 
-fn upload_id() -> UploadId {
+pub(crate) fn upload_id() -> UploadId {
     UploadId::from_bytes([UPLOAD; 16]).unwrap()
 }
 
@@ -28,7 +28,7 @@ fn scope(ctx: &RequestContext) -> MetadataScope {
 }
 
 /// The bucket's record, with `versioning`, as the bed seeds it.
-fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+pub(crate) fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
     let b = bucket_ctx();
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),

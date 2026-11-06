@@ -820,4 +820,4 @@ pub async fn complete_upload<Md: MetadataAuthority>(
 
 #[cfg(test)]
 #[path = "multipart_tests.rs"]
-mod tests;
+pub(crate) mod tests;

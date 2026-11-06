@@ -707,3 +707,202 @@ async fn preserve_put_then_get_round_trip() {
         );
     }
 }
+
+/// PRESERVE end to end, multipart (PILOT S2; the path `aws s3 cp` takes for a large object): two parts are written by
+/// the PUT session and committed by `commit_part`, the upload is completed by `complete_upload`, and the assembled
+/// object is read back through `pipeline::get` from the same stores, whole and by a range that crosses the part
+/// boundary. Nothing is built by hand: the part pages, the directory rows, the ASSEMBLY root and the version are the
+/// ones those functions wrote. The GET returns exactly the parts' bytes, at the Complete's generation, checked by
+/// record CRCs (a multipart version has no `payload_sha256`; SEAM-05 INV-IO-24, INV-IO-28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_complete_then_get_round_trip() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::multipart::tests::{seed_bucket, upload_id};
+    use crate::pipeline::multipart::{
+        CompleteRequest, ListedPart, MIN_PART_SIZE, PartCommitRequest, UploadRequest, commit_part,
+        complete_upload, create_upload,
+    };
+    use crate::pipeline::read::ReadConfig;
+    use md5::{Digest as _, Md5};
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_types::generation::ExecutionGeneration;
+    use nv_stx_types::handle::ByteRange;
+
+    const MIB: u64 = 1 << 20;
+    // 1 MiB records: part 1 (the 5 MiB non-final minimum) is five records, part 2 one short record
+    let limits = EngineLimits {
+        record_size: MIB,
+        max_inline_records: 16,
+    };
+    let parts: [Vec<u8>; 2] = [
+        body(MIN_PART_SIZE as usize),
+        (0..3000).map(|i| (i * 7 % 253) as u8).collect(),
+    ];
+    let all = parts.concat();
+    let ctx = context();
+    let md = Mem::default();
+    let store = Arc::new(RoundTripStore::default());
+    let okey = ObjectKey::from_wire_bytes(b"photos/a.jpg").unwrap();
+    let bucket = BucketId::from_bytes([3; 16]).unwrap();
+    let now_ns = 1_762_000_000_000_000_000;
+
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create_upload(
+        &md,
+        &UploadRequest {
+            ctx: &ctx,
+            bucket,
+            key: &okey,
+            upload_id: upload_id(),
+            generation: InternalGenerationId::from_bytes([0xCE; 16]).unwrap(),
+            commit_id: CommitId::from_bytes([0xC1; 16]).unwrap(),
+            now_ns,
+            placement_generation: 7,
+        },
+    )
+    .await
+    .unwrap();
+
+    // each part through the PUT session and its permit verdict, then commit_part; one record-ID counter, so no two
+    // parts share a record
+    let mut ids = Counter(0);
+    let mut etags = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        let n = i as u8;
+        let mut put = put_req(p.len() as u64);
+        put.generation = InternalGenerationId::from_bytes([0x21 + n; 16]).unwrap();
+        let mut s =
+            PutSession::begin(&ctx, store.as_ref(), scope(2), &put, &limits, lease()).unwrap();
+        for w in p.chunks(64 * 1024) {
+            s.write(w, &mut ids).await.unwrap();
+        }
+        let ready = s.finish().unwrap();
+        let commit_id = CommitId::from_bytes([0x31 + n; 16]).unwrap();
+        let v = ready
+            .verdict(commit_id, [0x5A; 16], p.len() as u64, ready.sha256())
+            .unwrap();
+        let etag = format!("\"{}\"", hex(Md5::digest(p).as_slice())).into_bytes();
+        let staged = PublishRequest {
+            ctx: &ctx,
+            put: &put,
+            verdict: &v,
+            commit_id,
+            manifest_id: ManifestId::from_bytes([0x81 + n; 16]).unwrap(),
+            receipts: ready.receipts(),
+            etag: etag.clone(),
+            committed_at_ns: now_ns as i64,
+            placement_generation: 7,
+        };
+        commit_part(
+            &md,
+            &PartCommitRequest {
+                staged: &staged,
+                upload_id: upload_id(),
+                part_number: u16::from(n) + 1,
+            },
+        )
+        .await
+        .unwrap();
+        etags.push(etag);
+    }
+
+    let listed: Vec<ListedPart<'_>> = etags
+        .iter()
+        .zip(1..)
+        .map(|(e, n)| ListedPart {
+            part_number: n,
+            etag: e,
+        })
+        .collect();
+    let generation = InternalGenerationId::from_bytes([0xA7; 16]).unwrap();
+    let out = complete_upload(
+        &md,
+        &CompleteRequest {
+            ctx: &ctx,
+            bucket,
+            key: &okey,
+            upload_id: upload_id(),
+            generation,
+            commit_id: CommitId::from_bytes([0xC5; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([0xA8; 16]).unwrap(),
+            parts: &listed,
+            committed_at_ns: now_ns as i64 + 1,
+            placement_generation: 7,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.generation, generation);
+    assert_eq!(out.logical_length, all.len() as u64);
+    let mut binary = Vec::new();
+    for p in &parts {
+        binary.extend_from_slice(Md5::digest(p).as_slice());
+    }
+    assert_eq!(
+        out.etag,
+        format!("\"{}-2\"", hex(Md5::digest(&binary).as_slice())).into_bytes()
+    );
+
+    let pool = HostPool::new(PoolConfig {
+        slots: 8,
+        slot_bytes: MIB,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        md.clone(),
+        Arc::clone(&store),
+        pool,
+        ReadConfig {
+            read_workers: 1,
+            verify_workers: 1,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    );
+    // whole; then from part 1's last record to the end of part 2 (whole records on both sides of the boundary, as this
+    // store serves whole-record reads only)
+    for (range, want) in [
+        (None, &all[..]),
+        (
+            ByteRange::new(4 * MIB, all.len() as u64),
+            &all[4 * MIB as usize..],
+        ),
+    ] {
+        let mut read_scope = scope(2);
+        read_scope.ops = StoreOps::READ;
+        read_scope.writer_epoch = None;
+        let req = GetRequest {
+            bucket,
+            key: okey.clone(),
+            version: VersionSelector::Current,
+            range,
+        };
+        let mut g = engine
+            .get(
+                Arc::clone(&ctx),
+                &req,
+                read_scope,
+                ExecutionGeneration::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g.meta().generation, generation);
+        assert_eq!(g.meta().logical_length, all.len() as u64);
+        let mut got = Vec::new();
+        while let Some(item) = g.next().await {
+            got.extend_from_slice(item.unwrap().view());
+        }
+        assert_eq!(got.len(), want.len(), "{range:?}");
+        assert!(
+            got == want,
+            "the GET returns exactly the parts' bytes ({range:?})"
+        );
+        assert_eq!(g.payload_check(), PayloadCheck::RecordCrcs);
+    }
+}
