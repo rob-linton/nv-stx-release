@@ -31,8 +31,13 @@ fn record(root: &Path, name: &str, rec: Value) -> String {
     rel
 }
 
+/// A real-card record on the fsp01 development BF3.
 fn card(outcome: &str, limitations: &[&str]) -> Value {
-    json!({"outcome": outcome, "level": "real-card", "topology": [{"card": "fsp01-bf3", "role": "combined"}],
+    on_card("fsp01-bf3", outcome, limitations)
+}
+
+fn on_card(name: &str, outcome: &str, limitations: &[&str]) -> Value {
+    json!({"outcome": outcome, "level": "real-card", "topology": [{"card": name, "role": "combined"}],
            "dev_limitations": limitations})
 }
 
@@ -114,13 +119,33 @@ fn the_committed_map_reads_and_says_hold_with_the_bf4_storage_half_not_passed() 
 #[test]
 fn a_clean_card_pass_on_every_row_with_every_sg_passed_is_go() {
     let d = scratch("go");
-    let r = record(&d, "clean", card("Pass", &["single-card"]));
+    let r = record(&d, "clean", on_card("bf4-h3-1", "Pass", &[]));
     let m = map(&d, json!([bf4_half(vec![r], "")]), "pass");
     let (rc, rep, err) = check(&[&d, &m]);
     assert_eq!(rc, 0, "stderr: {err}");
     assert_eq!(row(&rep, "EX-M0-08")["result"], "Pass");
     assert_eq!(rep["counts"]["Pass"], 27);
     assert_eq!(rep["verdict"], "GO");
+}
+
+#[test]
+fn an_unlabelled_fsp01_pass_never_counts_for_a_qualification_half() {
+    let d = scratch("r14");
+    // No forbidden label at all, and nothing named missing: only the card's identity can refuse it (R-14, D24).
+    let r = record(&d, "fsp01-clean", card("Pass", &["single-card"]));
+    let m = map(&d, json!([bf4_half(vec![r.clone()], "")]), "pass");
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-M0-08")["halves"][0];
+    assert_eq!(h["result"], "Absent");
+    assert!(h["rejected"][0]["why"].as_str().unwrap().contains("R-14"));
+    assert_eq!(rep["verdict"], "HOLD");
+    // The same record still counts for a development half.
+    let mut dev = bf4_half(vec![r], "");
+    dev["column"] = json!("development");
+    dev["forbidden"] = json!([]);
+    let m = map(&d, json!([dev]), "pass");
+    assert_eq!(row(&check(&[&d, &m]).1, "EX-M0-08")["result"], "Pass");
 }
 
 #[test]
