@@ -679,8 +679,9 @@ fn footprint_needs_node_admin_and_serves_the_report() {
         installed_dependencies: Vec::new(),
     };
     let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
-    let j: Arc<Mutex<dyn Journal>> =
-        Arc::new(Mutex::new(Store::open_settled(&d.0, [21; 16]).unwrap()));
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(21).as_bytes()).unwrap(),
+    ));
     let h = Arc::new(
         ClaimHost::open(j, node(21), 1_762_400_000_000)
             .unwrap()
