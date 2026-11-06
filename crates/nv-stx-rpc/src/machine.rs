@@ -767,6 +767,15 @@ impl Session {
         self.send(FrameType::GoAway, 0, body).into_iter().collect()
     }
 
+    /// A frame from the peer arrived by `now_ms` and waits, not yet fed, in the caller's receive queue (a caller whose
+    /// loop was held, for example by a send to a full socket). Liveness only: it counts as a frame received for rule 10
+    /// and touches no handshake or stream state.
+    pub fn heard(&mut self, now_ms: u64) {
+        if self.phase != Phase::Closed {
+            self.last_rx_ms = self.last_rx_ms.max(now_ms);
+        }
+    }
+
     /// The timer: the hello timeout, liveness and the drain budget (§3.6 rules 2-3, §3.22).
     pub fn poll(&mut self, now_ms: u64) -> Vec<Action> {
         match self.phase {
@@ -800,9 +809,12 @@ impl Session {
         match self.outstanding_ping {
             Some((_, sent_ms)) => {
                 // Each full interval without the PONG is one miss; the outstanding PING is never replaced, so a late
-                // PONG still matches.
+                // PONG still matches. Misses count from the later of the PING and the last frame received (or
+                // `heard`): a peer still sending is alive while its PONG waits behind a stall (XO order, 6 November
+                // 2026, with the lb's progress-aware send), and a silent peer still closes ping_miss_limit intervals
+                // after its PING, ping_miss_limit + 1 after its last frame.
                 let misses = now_ms
-                    .saturating_sub(sent_ms)
+                    .saturating_sub(sent_ms.max(self.last_rx_ms))
                     .checked_div(interval)
                     .unwrap_or(u64::MAX);
                 if misses >= u64::from(self.config.ping_miss_limit) {

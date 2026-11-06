@@ -399,6 +399,11 @@ impl Sock {
         self.rx.recv().await.unwrap_or(Rx::Failed)
     }
 
+    /// How many packets the reader has received from storage so far (fed or still queued).
+    fn progress(&self) -> u64 {
+        self.progress.load(Ordering::Acquire)
+    }
+
     /// Sends one packet. Storage normally has room, so the send is a non-blocking syscall on the session's task. A
     /// round trip through the blocking pool for every frame (two cross-thread wake-ups each) paced a single-stream
     /// PUT at about 45 MiB/s. Only a full socket waits on a pool thread, so no runtime thread ever blocks in `send`.

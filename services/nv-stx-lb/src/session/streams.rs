@@ -451,6 +451,7 @@ async fn run(
     let mut routes = Routes::new();
     let mut dues = Dues::new();
     let mut callers = true;
+    let mut heard = r.conn.sock.progress();
     // SEAM-08 INV-RPC-16: a stream's queue holds the events its credits allow plus its terminal frame
     let depth = usize::try_from(r.negotiated.limits.initial_event_credits)
         .unwrap_or(usize::MAX)
@@ -481,7 +482,16 @@ async fn run(
             Wake::Command(Some(c)) => command(&mut r.conn, &mut routes, &mut dues, c, depth).await,
             Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
             Wake::Tick => {
-                let actions = r.conn.session.poll(r.conn.now());
+                let now = r.conn.now();
+                // a packet the reader took from storage since the last tick is a frame received for liveness, even
+                // if it still waits in the queue (this task was held in a send to a full socket, or the tick won the
+                // select): storage that is still sending is alive
+                let p = r.conn.sock.progress();
+                if p != heard {
+                    heard = p;
+                    r.conn.session.heard(now);
+                }
+                let actions = r.conn.session.poll(now);
                 match r.conn.run_actions(actions).await {
                     Ok(()) => overdue(&mut r.conn, &mut dues).await,
                     Err(e) => Err(e),
