@@ -186,7 +186,8 @@ pub(crate) fn request_line(head: &[u8]) -> Option<(&str, &str)> {
     ok.then_some((method, target))
 }
 
-struct OsEntropy(SystemRandom);
+/// The OS CSPRNG as an ID source.
+pub(crate) struct OsEntropy(pub(crate) SystemRandom);
 
 impl IdEntropy for OsEntropy {
     fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> {
@@ -197,7 +198,7 @@ impl IdEntropy for OsEntropy {
 
 /// A fresh `rq_` request ID (SEAM-02 0x0016, the kind `[mint.kernel-kinds]` grants the agent), or `None` if the
 /// CSPRNG fails, in which case nothing is rendered.
-fn request_id() -> Option<String> {
+pub(crate) fn request_id() -> Option<String> {
     ids::mint::<Agent, RequestKind>(&mut OsEntropy(SystemRandom::new()))
         .ok()
         .map(|id| id.to_text())

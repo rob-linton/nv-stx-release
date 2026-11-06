@@ -1,0 +1,336 @@
+//! `nv-stxctl node claim` over `agent.mgmt.local` (WP-D0-05 S1.5 PR-2; SEAM-17 §3.10.3, §3.10.5).
+//!
+//! `sudo nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]`
+//!
+//! - The password is read from the TTY, typed twice with echo off, or from `--password-fd N`; never from an argument
+//!   (SEAM-17 INV-MGT-37). It travels only in the request body.
+//! - One `Idempotency-Key` per invocation: `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
+//! - The agent decides who may claim from the socket's peer uid; the CLI asserts nothing about itself.
+//! - The response's tokens are not stored or printed: the token store arrives with `login` (S1.5 PR-3). The CLI prints
+//!   the administrator's account ID and the restricted session's ID and expiry.
+//! - Exit codes (SEAM-20 §3.26): 0 for 201; a problem exits by its kind and effect; no connection is 13; usage and an
+//!   unreadable password are 2.
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use nv_stx_mgmt_api::auth::{ClaimRequest, ClaimResponse, LOCAL_CLAIM_PATH, Secret};
+
+use crate::remote::{EXIT_USAGE, problem_exit};
+
+/// The usage line.
+pub(crate) const USAGE: &str =
+    "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]";
+/// The production socket (SEAM-19 §3.9).
+pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
+const EXIT_INTERNAL: u8 = 1;
+const EXIT_TRANSPORT: u8 = 13;
+/// The agent hashes the password (Argon2id); allow for it.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESPONSE: usize = 1 << 20;
+/// The password bound the agent enforces (SEAM-14 §3.4), plus a newline.
+const MAX_PASSWORD_READ: u64 = 257;
+
+/// `node claim`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Claim {
+    pub(crate) admin: String,
+    pub(crate) password_fd: Option<u32>,
+    pub(crate) socket: PathBuf,
+}
+
+/// Whether `argv` is a local command this module serves.
+pub(crate) fn is_local(argv: &[&str]) -> bool {
+    matches!(argv, ["node", "claim", ..])
+}
+
+/// Parses `node claim ...`.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn parse_argv(argv: &[&str]) -> Result<Claim, String> {
+    let rest = match argv {
+        ["node", "claim", rest @ ..] => rest,
+        _ => return Err("expected `node claim`".to_owned()),
+    };
+    let (mut admin, mut fd, mut socket) = (None, None, None);
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let value = it
+            .next()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("{flag} needs a value"))?;
+        let dup = match *flag {
+            "--admin" => admin.replace((*value).to_owned()).is_some(),
+            "--password-fd" => fd
+                .replace(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| "--password-fd takes a file descriptor number".to_owned())?,
+                )
+                .is_some(),
+            "--socket" => socket.replace(PathBuf::from(value)).is_some(),
+            // SEAM-17 INV-MGT-37: no flag carries a secret
+            other => return Err(format!("unexpected argument {other:?}")),
+        };
+        if dup {
+            return Err(format!("{flag} given twice"));
+        }
+    }
+    Ok(Claim {
+        admin: admin.ok_or_else(|| "--admin <username> is required".to_owned())?,
+        password_fd: fd,
+        socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)),
+    })
+}
+
+/// Reads one line from `r`, at most [`MAX_PASSWORD_READ`] bytes, without its newline.
+fn read_line(r: impl Read) -> Result<String, String> {
+    let mut line = String::new();
+    BufReader::new(r.take(MAX_PASSWORD_READ))
+        .read_line(&mut line)
+        .map_err(|_| "the password is not readable UTF-8".to_owned())?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+/// The password from `--password-fd N` (through `/proc/self/fd`, so no unsafe descriptor adoption).
+fn password_from_fd(fd: u32) -> Result<String, String> {
+    let f = File::open(format!("/proc/self/fd/{fd}"))
+        .map_err(|e| format!("--password-fd {fd}: {e}"))?;
+    read_line(f)
+}
+
+fn stty(tty: &File, arg: &str) -> bool {
+    tty.try_clone().is_ok_and(|t| {
+        Command::new("stty")
+            .arg(arg)
+            .stdin(Stdio::from(t))
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// The password typed twice on the controlling terminal with echo off.
+fn password_from_tty() -> Result<String, String> {
+    let tty = File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| "no terminal: give the password with --password-fd N".to_owned())?;
+    if !stty(&tty, "-echo") {
+        return Err(
+            "cannot turn terminal echo off: give the password with --password-fd N".to_owned(),
+        );
+    }
+    let ask = |prompt: &str| -> Result<String, String> {
+        let mut w = &tty;
+        let _ = w.write_all(prompt.as_bytes());
+        let _ = w.flush();
+        let line = read_line(&tty);
+        let _ = w.write_all(b"\n");
+        line
+    };
+    let first = ask("New administrator password: ");
+    let second = ask("Repeat the password: ");
+    let restored = stty(&tty, "echo");
+    let (first, second) = (first?, second?);
+    if !restored {
+        return Err("cannot restore terminal echo".to_owned());
+    }
+    if first != second {
+        return Err("the two passwords differ".to_owned());
+    }
+    Ok(first)
+}
+
+/// `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
+fn idempotency_key() -> Result<String, String> {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut raw = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut raw))
+        .map_err(|e| format!("no random source for the Idempotency-Key: {e}"))?;
+    let n = u128::from_be_bytes(raw);
+    let key: String = (0..26u32)
+        .rev()
+        .map(|i| {
+            let shift = i.saturating_mul(5);
+            let digit = n.checked_shr(shift).unwrap_or(0) & 31;
+            ALPHABET
+                .get(usize::try_from(digit).unwrap_or(0))
+                .copied()
+                .map_or('0', char::from)
+        })
+        .collect();
+    Ok(format!("ik_{key}"))
+}
+
+/// The request bytes.
+pub(crate) fn request(body: &[u8], key: &str) -> Vec<u8> {
+    let mut out = format!(
+        "POST {LOCAL_CLAIM_PATH} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+         idempotency-key: {key}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn exchange(c: &Claim, req: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    let mut s = UnixStream::connect(&c.socket)?;
+    s.set_read_timeout(Some(IO_TIMEOUT))?;
+    s.set_write_timeout(Some(IO_TIMEOUT))?;
+    s.write_all(req)?;
+    let mut resp = Vec::new();
+    s.take(u64::try_from(MAX_RESPONSE).unwrap_or(u64::MAX))
+        .read_to_end(&mut resp)?;
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not an HTTP response");
+    let at = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(bad)?;
+    let status = resp
+        .get(9..12)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|t| t.parse::<u16>().ok())
+        .ok_or_else(bad)?;
+    Ok((
+        status,
+        resp.get(at.saturating_add(4)..)
+            .unwrap_or_default()
+            .to_vec(),
+    ))
+}
+
+/// Runs `node claim`.
+pub(crate) fn run(c: &Claim, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let password = match c.password_fd {
+        Some(fd) => password_from_fd(fd),
+        None => password_from_tty(),
+    };
+    let (password, key) = match (password, idempotency_key()) {
+        (Ok(p), Ok(k)) => (p, k),
+        (Err(e), _) | (_, Err(e)) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    let body = match serde_json::to_vec(&ClaimRequest {
+        admin: c.admin.clone(),
+        password: Secret::new(password),
+    }) {
+        Ok(b) => b,
+        Err(_) => return EXIT_INTERNAL,
+    };
+    match exchange(c, &request(&body, &key)) {
+        Ok((201, body)) => match serde_json::from_slice::<ClaimResponse>(&body) {
+            Ok(r) => {
+                let _ = writeln!(out, "account_id {}", r.account_id);
+                match r.session {
+                    Some(l) => {
+                        let _ = writeln!(
+                            out,
+                            "session {} restricted_host_maintenance {} access_expires_at {}",
+                            l.session.session_id,
+                            l.session.restricted_host_maintenance,
+                            l.session.access_expires_at.as_str()
+                        );
+                        let _ = writeln!(
+                            err,
+                            "node claimed: administrator {} created (the session's tokens are not stored by this \
+                             nv-stxctl; log in with the password)",
+                            c.admin
+                        );
+                    }
+                    None => {
+                        for w in &r.warnings {
+                            let _ = writeln!(err, "warning {}: {}", w.code, w.text);
+                        }
+                    }
+                }
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", c.socket.display());
+            EXIT_TRANSPORT
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn node_claim_parses_and_takes_no_secret_argument() {
+        let c = parse_argv(&["node", "claim", "--admin", "root-admin"]).unwrap();
+        assert_eq!(c.admin, "root-admin");
+        assert_eq!(c.socket, PathBuf::from(DEFAULT_SOCKET));
+        let c = parse_argv(&[
+            "node",
+            "claim",
+            "--admin",
+            "a",
+            "--password-fd",
+            "3",
+            "--socket",
+            "/tmp/s",
+        ])
+        .unwrap();
+        assert_eq!(
+            (c.password_fd, c.socket),
+            (Some(3), PathBuf::from("/tmp/s"))
+        );
+        for bad in [
+            &["node", "claim"][..],
+            &["node", "claim", "--admin", "a", "--password", "x"],
+            &["node", "claim", "--admin", "a", "--admin", "b"],
+            &["node", "claim", "--admin", "a", "--password-fd", "x"],
+        ] {
+            assert!(parse_argv(bad).is_err(), "{bad:?}");
+        }
+        assert!(is_local(&["node", "claim"]) && !is_local(&["health", "show"]));
+    }
+
+    #[test]
+    fn the_idempotency_key_has_the_seam_20_form() {
+        let k = idempotency_key().unwrap();
+        assert_eq!(k.len(), 29, "{k}");
+        assert!(k.starts_with("ik_"));
+        assert!(
+            k[3..]
+                .bytes()
+                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+        );
+        assert_ne!(k, idempotency_key().unwrap(), "one key per invocation");
+    }
+
+    #[test]
+    fn the_request_carries_the_key_and_the_length_and_the_password_only_in_the_body() {
+        let r = String::from_utf8(request(br#"{"admin":"a","password":"p"}"#, "ik_X")).unwrap();
+        assert!(r.starts_with("POST /local/v1/node/claim HTTP/1.1\r\n"));
+        assert!(r.contains("idempotency-key: ik_X\r\n") && r.contains("content-length: 28\r\n"));
+        let (head, _) = r.split_once("\r\n\r\n").unwrap();
+        assert!(!head.contains("password"));
+    }
+}

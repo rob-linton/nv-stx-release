@@ -204,7 +204,7 @@ fn fetch(r: &Remote, pin: MgmtPin) -> Result<(u16, Vec<u8>), String> {
 }
 
 /// The exit code of a non-2xx response: its problem's kind and effect, else 1.
-fn problem_exit(body: &[u8]) -> u8 {
+pub(crate) fn problem_exit(body: &[u8]) -> u8 {
     let Ok(p) = serde_json::from_slice::<Problem>(body) else {
         return EXIT_INTERNAL;
     };

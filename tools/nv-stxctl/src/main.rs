@@ -3,11 +3,12 @@
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! WP-D0-05 PR-1 adds the remote `--endpoint <https-url> --ca-file <path> health show` (SEAM-17 §3.24.1), pinned by
 //! the node's `MK` certificate (SEAM-13 `mgmt-tls-v1`). WP-D0-04 task 4 adds the local, offline `core enable|disable`
-//! (SEAM-19 §3.16, SEAM-17 §3.24.2). Every other command is a usage error until the generated client and the global
-//! grammar arrive with WP-D0-06.
+//! (SEAM-19 §3.16, SEAM-17 §3.24.2). WP-D0-05 S1.5 PR-2 adds `node claim` over `agent.mgmt.local` (SEAM-17 §3.10.5).
+//! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
 mod core;
+mod local;
 mod remote;
 mod sys;
 
@@ -33,6 +34,16 @@ fn main() -> ExitCode {
             &mut stdout,
             &mut stderr,
         ));
+    }
+    // WP-D0-05 S1.5 PR-2: `node claim` is the agent.mgmt.local path
+    if let Some(argv) = argv.as_deref().filter(|a| local::is_local(a)) {
+        return match local::parse_argv(argv) {
+            Ok(c) => ExitCode::from(local::run(&c, &mut stdout, &mut stderr)),
+            Err(e) => {
+                let _ = writeln!(stderr, "nv-stxctl: {e}\n{}", local::USAGE);
+                ExitCode::from(remote::EXIT_USAGE)
+            }
+        };
     }
     let parsed = argv
         .as_deref()

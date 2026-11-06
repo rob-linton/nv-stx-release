@@ -19,8 +19,8 @@ use nv_stx_auth::local::StoreError;
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
     Assurance, EvictReason, MAX_NODE_SESSIONS, MAX_SESSIONS_PER_PRINCIPAL, MemSessionStore,
-    NodeLifetimes, PrincipalStanding, RECOVERY_MS, RevokeReason, SessionEvent, SessionRecord,
-    SessionState, SessionStore, Sessions,
+    NodeLifetimes, PrincipalStanding, RECOVERY_MS, Restriction, RevokeReason, SessionEvent,
+    SessionRecord, SessionState, SessionStore, Sessions,
 };
 use nv_stx_auth::token::TokenHash;
 use nv_stx_types::generation::CredentialGeneration;
@@ -1326,4 +1326,80 @@ fn ct_auz_46_nothing_prints_a_token_and_lifetimes_stay_in_bounds() {
         NodeLifetimes::DEFAULT
     );
     assert!(Assurance::new(0, 0).is_err() && Assurance::new(4, 0).is_err());
+}
+
+/// SEAM-14 §3.7 `restriction` (the carry half of CT-AUZ-67; the action-set half is the `NodeAdminEvaluator`'s,
+/// OD-AUZ-35): a `HostMaintenance` session reports it at every use, keeps it across refresh, and an ordinary issue on
+/// the same fixture is unrestricted. A restricted recovery session is refused.
+#[test]
+fn ct_auz_46_a_host_maintenance_restriction_is_carried_and_never_dropped() {
+    let st = Shared::default();
+    let s = boot(&st, BOOT);
+    let d = Directory::with(&[1, 2]);
+    let cur = |p| d.read(p);
+    let restricted = s
+        .issue_restricted(
+            sid(1),
+            principal(1),
+            realm(),
+            me(),
+            aal1(),
+            standing(1, 1),
+            0,
+            Restriction::HostMaintenance,
+        )
+        .unwrap();
+    let v = s
+        .verify_access(restricted.access.text(), &me(), &cur, MIN)
+        .unwrap();
+    assert_eq!(v.restriction, Restriction::HostMaintenance);
+    let r = s
+        .refresh(
+            restricted.refresh.as_ref().unwrap().text(),
+            &me(),
+            &cur,
+            2 * MIN,
+        )
+        .unwrap();
+    let v = s
+        .verify_access(r.access.text(), &me(), &cur, 3 * MIN)
+        .unwrap();
+    assert_eq!(
+        v.restriction,
+        Restriction::HostMaintenance,
+        "refresh never widens"
+    );
+    // PRESERVE: an ordinary issue is unrestricted
+    let plain = s
+        .issue(
+            sid(2),
+            principal(2),
+            realm(),
+            me(),
+            aal1(),
+            standing(1, 1),
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        s.verify_access(plain.access.text(), &me(), &cur, MIN)
+            .unwrap()
+            .restriction,
+        Restriction::None
+    );
+    // DENY: the restriction belongs to NodeMgmt only
+    assert_eq!(
+        s.issue_restricted(
+            sid(3),
+            principal(1),
+            realm(),
+            Audience::Recovery(node(1)),
+            aal1(),
+            standing(1, 1),
+            0,
+            Restriction::HostMaintenance,
+        )
+        .err(),
+        Some(AuthError::InvalidInput)
+    );
 }

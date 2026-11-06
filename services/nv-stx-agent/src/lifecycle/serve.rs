@@ -248,6 +248,42 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             }
         }
     }
+    // agent.mgmt.local (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5): the node realm's claim over the host journal and the
+    // uid-0 socket, bound before READY
+    let journal: std::sync::Arc<std::sync::Mutex<dyn crate::bootstrap_store::Journal>> =
+        node.journal.clone();
+    let (claim_host, claim_created) =
+        match mgmt::local::ClaimHost::open(journal, node.node_id, now.saturating_mul(1000)) {
+            Ok(h) => h,
+            Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
+        };
+    #[cfg(feature = "bed-probe-root")]
+    let runtime_dir = a.state_root.as_ref().map_or_else(
+        || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),
+        |s| s.join("run"),
+    );
+    #[cfg(not(feature = "bed-probe-root"))]
+    let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
+    let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
+        Ok(l) => l,
+        Err(e) => {
+            return terminal(
+                Some(&notifier),
+                exit::INTERNAL,
+                None,
+                &format!("agent.mgmt.local cannot bind: {e}"),
+            );
+        }
+    };
+    note(&format!(
+        "agent.mgmt.local: {}{}",
+        local_path.display(),
+        if claim_created {
+            " (activation claim created)"
+        } else {
+            ""
+        }
+    ));
     tracing::info!(
         listener = "agent.mgmt",
         node_id = %node.node_id.to_text(),
@@ -309,11 +345,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the listener runs until the service returns; the runtime's shutdown drops it and every connection
     let _server = tokio::spawn(mgmt::listener::serve(listeners, tls));
+    let _local = tokio::spawn(mgmt::local::serve(local, std::sync::Arc::new(claim_host)));
     let _node = node;
     loop {
         match signals.next().await {
             Some(SignalEvent::Reload) => note_reload(),
-            event => return stop(event, &notifier, watchdog),
+            event => {
+                // only this process's own socket is removed (SEAM-19 §3.9)
+                let _ = std::fs::remove_file(&local_path);
+                return stop(event, &notifier, watchdog);
+            }
         }
     }
 }
