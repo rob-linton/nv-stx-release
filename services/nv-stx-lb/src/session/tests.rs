@@ -1361,3 +1361,72 @@ fn a_send_to_a_peer_that_never_reads_or_sends_fails_after_the_idle_budget() {
     );
     drop(st);
 }
+
+#[test]
+fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
+    // (a) of the lb GET profile (XO, 7 November 2026): each packet is received into a buffer of exactly its length and
+    // handed to the session as it is (no copy, nothing kept in the reader). PRESERVE: the bytes are the bytes sent,
+    // a packet over the bound is still refused as truncated (SEAM-08 INV-RPC-28), and EOF is still Closed
+    let (lb, st) = pair("handover");
+    let bound = 100_000;
+    let sock = Sock::new(lb, bound).expect("sock");
+    let small: Vec<u8> = (0..20u8).collect();
+    let window: Vec<u8> = (0..HEADER_LEN + 65_536).map(|i| (i % 251) as u8).collect();
+    st.send(&small).expect("send small");
+    st.send(&window).expect("send window");
+    st.send(&vec![7u8; bound + 1]).expect("send over the bound");
+    rt().block_on(async move {
+        let mut sock = sock;
+        for want in [&small, &window] {
+            match sock.recv().await {
+                Rx::Packet(p) => {
+                    assert_eq!(p.as_slice(), want.as_slice());
+                    assert_eq!(
+                        p.capacity(),
+                        want.len(),
+                        "a buffer of exactly the packet's length"
+                    );
+                }
+                _ => panic!("a packet"),
+            }
+        }
+        assert!(matches!(sock.recv().await, Rx::Truncated(n) if n == bound + 1));
+        drop(st);
+        assert!(matches!(sock.recv().await, Rx::Closed));
+    });
+}
+
+#[test]
+fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload() {
+    // SEAM-08 INV-RPC-19: the split agreed with lane nv-stx6. DENY: a control or other non-payload frame (a RESPONSE
+    // may carry a CredentialAnswer's signing key, an Accepted the payload-channel token) is wiped by its Body's real
+    // `Drop` (streams::DROPPED holds what the drop left). PRESERVE: a frame its consumer decoded as a WindowPosted keeps
+    // its bytes (object payload, never wiped per frame); the body is the frame after its header, moved, not copied
+    let left = || {
+        streams::DROPPED
+            .with(|d| d.borrow_mut().take())
+            .expect("the drop left its frame")
+    };
+    let frame: Vec<u8> = (1..=HEADER_LEN as u8 + 8).collect();
+    let at = frame.as_ptr();
+    let secret = frame.clone();
+    let body = streams::Body::of_frame(frame, HEADER_LEN);
+    assert_eq!(body.as_slice(), &secret[HEADER_LEN..]);
+    assert_eq!(
+        body.as_slice().as_ptr(),
+        at.wrapping_add(HEADER_LEN),
+        "moved, not copied"
+    );
+    drop(body);
+    let wiped = left();
+    assert_eq!(wiped.as_ptr(), at, "the frame's own buffer");
+    assert_eq!(wiped.len(), secret.len());
+    assert!(
+        wiped.iter().all(|&b| b == 0),
+        "a non-payload frame is wiped by its drop"
+    );
+    let mut body = streams::Body::of_frame(secret.clone(), HEADER_LEN);
+    body.payload();
+    drop(body);
+    assert_eq!(left(), secret, "a payload frame keeps its bytes");
+}

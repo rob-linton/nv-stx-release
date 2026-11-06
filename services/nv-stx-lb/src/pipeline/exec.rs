@@ -913,8 +913,12 @@ impl ExecClient {
             let frame = recv_until(&mut stream, if body { idle() } else { until }).await?;
             held.slot.step();
             match frame {
-                Inbound::Event { body: b, .. } => {
+                Inbound::Event { body: mut b, .. } => {
                     let e = event_of(&b)?;
+                    if matches!(e, px::stream_event::Event::WindowPosted(_)) {
+                        // object payload: its frame is dropped without the wipe (session::streams::Body)
+                        b.payload();
+                    }
                     match e {
                         px::stream_event::Event::Accepted(a) => match op.on_accepted(&a) {
                             Ok(Step::HeadersMayBeSent) => body = true,

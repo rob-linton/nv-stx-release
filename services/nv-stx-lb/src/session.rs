@@ -450,8 +450,8 @@ impl Sock {
     }
 }
 
-/// The reader thread: blocking `recv`s into a buffer sized by `want`, each packet copied out (and the buffer wiped)
-/// for the session. A reset does not stop it, so the frames storage sent before it closed still arrive after the
+/// The reader thread: blocking `recv`s, each packet into its own buffer of exactly its length (at most `want`),
+/// handed to the session as it is. A reset does not stop it, so the frames storage sent before it closed still arrive after the
 /// `Reset` (storage lane, #576). Once the session has closed its end of the channel, the reader discards what is still
 /// queued (bounded), so storage reads the lb's last frame rather than a reset, then stops.
 fn reader(
@@ -460,50 +460,30 @@ fn reader(
     progress: &AtomicU64,
     tx: &tokio::sync::mpsc::Sender<Rx>,
 ) {
-    let mut buf = Zeroizing::new(Vec::new());
     let mut discarded = 0usize;
     loop {
-        let n = want.load(Ordering::Relaxed);
-        if buf.len() != n {
-            buf.zeroize();
-            *buf = vec![0u8; n];
-        }
-        let ev = match sock.recv(&mut buf[..]) {
-            Ok(k) => {
+        let bound = want.load(Ordering::Relaxed).max(1);
+        // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer of
+        // exactly its size, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
+        // carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound, the bound's
+        // buffer makes `recv` refuse it as truncated; 0 (EOF) makes it report Closed.
+        let got = peek_len(sock).and_then(|full| {
+            let mut p = Zeroizing::new(vec![0u8; full.clamp(1, bound)]);
+            let k = sock.recv(&mut p[..])?;
+            p.truncate(k);
+            Ok(p)
+        });
+        let ev = match got {
+            Ok(p) => {
                 // storage is alive and sending: a blocked send keeps waiting (Sock::send)
                 progress.fetch_add(1, Ordering::Release);
-                let p = Zeroizing::new(buf.get(..k).unwrap_or_default().to_vec());
-                if let Some(b) = buf.get_mut(..k) {
-                    // SEAM-08 INV-RPC-19: no frame (a HELLO_ACK carries the permit key) stays in the reader's buffer
-                    b.zeroize();
-                }
                 Rx::Packet(p)
             }
-            Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(SeqpacketError::Io(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                if tx.is_closed() {
-                    break;
-                }
-                continue;
-            }
-            Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-                Rx::Reset
-            }
-            // SEAM-08 INV-RPC-28: a frame over the bound is refused, never cut short
-            Err(SeqpacketError::Truncated { len }) => Rx::Truncated(len),
-            Err(SeqpacketError::Closed) => {
-                let _ = tx.blocking_send(Rx::Closed);
-                break;
-            }
-            Err(SeqpacketError::Io(_)) => {
-                let _ = tx.blocking_send(Rx::Failed);
-                break;
-            }
+            Err(e) => match on_recv_error(e, tx) {
+                Next::Deliver(ev) => ev,
+                Next::Retry => continue,
+                Next::Stop => break,
+            },
         };
         if tx.is_closed() || tx.blocking_send(ev).is_err() {
             discarded = discarded.saturating_add(1);
@@ -512,7 +492,57 @@ fn reader(
             }
         }
     }
-    buf.zeroize();
+}
+
+/// The full length of the next packet, without receiving it (`MSG_PEEK | MSG_TRUNC` into no buffer; 0 at EOF).
+fn peek_len(sock: &SeqpacketSocket) -> Result<usize, SeqpacketError> {
+    let (_, full) = rustix::net::recv(
+        sock,
+        &mut [0u8; 0][..],
+        rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
+    )?;
+    Ok(full)
+}
+
+/// What the reader does after a failed peek or receive.
+enum Next {
+    /// Hand this to the session, then read on.
+    Deliver(Rx),
+    /// Read again (an interrupted call, or the receive timeout while the session still listens).
+    Retry,
+    /// Stop reading.
+    Stop,
+}
+
+fn on_recv_error(e: SeqpacketError, tx: &tokio::sync::mpsc::Sender<Rx>) -> Next {
+    match e {
+        SeqpacketError::Io(e) if e.kind() == std::io::ErrorKind::Interrupted => Next::Retry,
+        SeqpacketError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            if tx.is_closed() {
+                Next::Stop
+            } else {
+                Next::Retry
+            }
+        }
+        SeqpacketError::Io(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+            Next::Deliver(Rx::Reset)
+        }
+        // SEAM-08 INV-RPC-28: a frame over the bound is refused, never cut short
+        SeqpacketError::Truncated { len } => Next::Deliver(Rx::Truncated(len)),
+        SeqpacketError::Closed => {
+            let _ = tx.blocking_send(Rx::Closed);
+            Next::Stop
+        }
+        SeqpacketError::Io(_) => {
+            let _ = tx.blocking_send(Rx::Failed);
+            Next::Stop
+        }
+    }
 }
 
 /// What a storage session carries, which sets the `max_frame_body` the lb offers for it.
