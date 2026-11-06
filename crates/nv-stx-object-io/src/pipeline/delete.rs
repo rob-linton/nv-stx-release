@@ -65,13 +65,19 @@ async fn attempt<T: GuardedTxn>(
     req: &DeleteRequest<'_>,
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
+    stage: &mut &'static str,
 ) -> Result<(), NvStxError> {
+    *stage = "bucket_read";
     // R2: only an unversioned bucket, where a key DELETE removes the null version; never a marker. Unspecified is not
     // unversioned. A key DELETE's token is the same as a version DELETE's for this generation, and the lb cannot see
     // the bucket's versioning, so this is the one check that keeps a key DELETE from removing a versioned bucket's
-    // current version: read for update in this transaction, so a concurrent versioning change conflicts the commit
+    // current version. Read in this transaction, never locked: every DELETE in the bucket would otherwise queue on
+    // the one BucketRecord lock, and under load (D9 S1.13, after a PD/TiKV restart) a DELETE ran out of its retries
+    // on that lock alone, 503 for a key nobody else touched. Nothing changes a bucket's versioning today (CreateBucket
+    // writes Unversioned and no other writer exists); the versioning writer, when it comes, must fence in-flight key
+    // DELETEs itself rather than through this lock
     let bucket = txn
-        .get_for_update::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+        .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
         .await?
         .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
     if bucket.record.versioning != Versioning::Unversioned as i32 {
@@ -81,14 +87,21 @@ async fn attempt<T: GuardedTxn>(
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
     // live generation (a PUT won): IO_PUBLISH_CONFLICT, so the lb resolves again (SEAM-05 INV-IO-52: never a
     // precondition failure)
+    *stage = "head_lock";
     let head = match txn.get_for_update::<ObjectHead>(head_key).await? {
         None => return Err(refuse(io::IO_NOT_FOUND)),
         Some(h) if h.record.current.is_empty() => return Err(refuse(io::IO_NOT_FOUND)),
         Some(h) if h.record.current != req.generation.as_bytes().as_slice() => {
+            // diagnosis of S1.13's DELETE 503s: the head names another generation than the token's (never the IDs)
+            tracing::warn!(
+                head_revision = h.revision,
+                "DELETE refused: the head names another generation than the one the lb resolved"
+            );
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
         Some(h) => h,
     };
+    *stage = "version_lock";
     let version = txn
         .get_for_update::<ObjectVersion>(version_key)
         .await?
@@ -164,9 +177,11 @@ pub async fn delete_current<Md: MetadataAuthority>(
         expires_after_ns: 0,
     };
     let mut retries = 0u32;
+    let started = std::time::Instant::now();
     loop {
         let mut txn = begin(md, &scope, req).await?;
-        match attempt(&mut txn, req, &head_key, &version_key).await {
+        let mut stage = "begin";
+        match attempt(&mut txn, req, &head_key, &version_key, &mut stage).await {
             Ok(()) => match txn.commit(Some(marker.clone())).await {
                 Ok(CommitOutcome::Committed { commit_ts }) => {
                     return Ok(DeleteOutcome {
@@ -174,7 +189,7 @@ pub async fn delete_current<Md: MetadataAuthority>(
                         commit_ts,
                     });
                 }
-                Err(e) if e.code() == md::MD_CONFLICT => {}
+                Err(e) if e.code() == md::MD_CONFLICT => stage = "commit",
                 Err(e) => return Err(e),
             },
             Err(e) => {
@@ -185,6 +200,13 @@ pub async fn delete_current<Md: MetadataAuthority>(
             }
         }
         if retries >= PUBLISH_CONFLICT_RETRIES {
+            // which step still conflicted after every retry, and how long the DELETE tried (no key, no generation)
+            tracing::warn!(
+                stage,
+                attempts = retries + 1,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "DELETE still conflicting after its retries"
+            );
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
         retries += 1;

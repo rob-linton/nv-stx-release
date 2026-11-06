@@ -102,6 +102,48 @@ fn r2_allow_unversioned_delete_of_the_current_generation_removes_it() {
     );
 }
 
+/// D9 S1.13 (bed run 1): a PUT, then the same key's DELETE, while another key's DELETE in the same bucket is in flight
+/// and holds its locks (on the bed, the eight workers' DELETEs after a PD/TiKV restart). The DELETE commits: it locks
+/// only its own key's head and version, never the bucket's one record, so it is not refused `IO_PUBLISH_CONFLICT`
+/// (503) for a key nobody else touched. The bucket record is still read, so a versioned bucket stays refused.
+#[test]
+fn r2_put_then_delete_commits_while_another_keys_delete_holds_the_bucket() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let bucket = bucket_ctx().bucket;
+    let other = ObjectKey::from_wire_bytes(b"another-key").unwrap();
+    {
+        let mut s = md.0.lock().unwrap();
+        // what the other key's in-flight DELETE holds: the bucket record (before this fix) and its own head
+        s.held
+            .insert(BucketRecordKey { bucket }.encode(&scope).unwrap());
+        s.held
+            .insert(ObjectHeadKey { bucket, key: other }.encode(&scope).unwrap());
+    }
+    let o = delete(&md, &ctx, GEN_A).unwrap();
+    assert_eq!(o.generation, generation(GEN_A));
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    // one transaction, one commit: no conflict retry
+    assert_eq!(md.0.lock().unwrap().commits, 2);
+
+    // the same held locks on a versioned bucket: still refused, removing nothing
+    let ctx = context();
+    let md2 = Mem::default();
+    seed_bucket(&md2, &ctx, Versioning::Enabled);
+    md2.0
+        .lock()
+        .unwrap()
+        .held
+        .insert(BucketRecordKey { bucket }.encode(&scope).unwrap());
+    assert_eq!(
+        delete(&md2, &ctx, GEN_A).unwrap_err().code(),
+        err::ERR_UNSUPPORTED
+    );
+}
+
 /// Review HIGH-1: after an overwrite and a DELETE, the key takes a new PUT. The overwritten version's order row still
 /// holds sequence 1, so the head must keep `last_version_seq` (2) for the new PUT to take sequence 3; a deleted head
 /// would restart at 1 and conflict on every retry.
