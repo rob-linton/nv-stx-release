@@ -203,6 +203,18 @@ fn signed_head(
     Ok((format!("{method} {path} HTTP/1.1"), headers))
 }
 
+/// Whether the server keeps the connection after this response: HTTP/1.1 persists unless the response says
+/// `Connection: close` (RFC 9112 §9.6). nv-stx-lb closes after every request with a body, saying so (SEAM-07 §3.2,
+/// its plan D2.5), so a PUT's connection is never reused; reusing it would turn the next op into a transport refusal.
+fn keeps_alive(headers: &[(String, String)]) -> bool {
+    !http1::header(headers, "connection").is_some_and(|v| {
+        v.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+/// One PUT. `keep` is set to whether `c` may carry another request: false after a transport error or a response that
+/// closes the connection, so the caller reconnects.
 async fn put(
     c: &mut Conn,
     t: &Target,
@@ -210,8 +222,10 @@ async fn put(
     seed: u64,
     i: u64,
     size: u64,
+    keep: &mut bool,
 ) -> Result<(), Refusal> {
     use md5::Digest;
+    *keep = false;
     let tr = |e: String| Refusal::Transport(e);
     let (first, headers) =
         signed_head(t, "PUT", &gen_data::key(seed, i), Some(size)).map_err(tr)?;
@@ -241,9 +255,11 @@ async fn put(
     http1::read_body(c, fr, 64 << 10, |_| {})
         .await
         .map_err(|e| tr(e.to_string()))?;
+    *keep = keeps_alive(&r.headers);
     check_put(r.status, http1::header(&r.headers, "etag"), &want)
 }
 
+/// One GET, verified against `want`. `keep` as for [`put`].
 async fn get(
     c: &mut Conn,
     t: &Target,
@@ -251,7 +267,9 @@ async fn get(
     i: u64,
     size: u64,
     want: &[u8; 32],
+    keep: &mut bool,
 ) -> Result<(), Refusal> {
+    *keep = false;
     let tr = |e: String| Refusal::Transport(e);
     let (first, headers) = signed_head(t, "GET", &gen_data::key(seed, i), None).map_err(tr)?;
     http1::write_head(c, &first, &headers)
@@ -271,6 +289,7 @@ async fn get(
         .map_err(|e| tr(e.to_string()))?;
     let mut got = [0u8; 32];
     got.copy_from_slice(ctx.finish().as_ref());
+    *keep = keeps_alive(&r.headers);
     check_get(r.status, n, size, &got, want)
 }
 
@@ -286,6 +305,7 @@ pub async fn probe(t: &Target) -> Result<u16, String> {
 /// [`HealthProbe::Canary`]: 200 when the canary's PUT and its GET are both credited; any refusal is the reason.
 async fn probe_canary(t: &Target) -> Result<u16, String> {
     let mut c = connect(t).await?;
+    let mut keep = false;
     put(
         &mut c,
         t,
@@ -293,11 +313,16 @@ async fn probe_canary(t: &Target) -> Result<u16, String> {
         CANARY_SEED,
         0,
         CANARY_SIZE,
+        &mut keep,
     )
     .await
     .map_err(|r| format!("canary PUT refused: {r:?}"))?;
+    if !keep {
+        // nv-stx-lb closes after the PUT (a request with a body): the GET goes on a new connection
+        c = connect(t).await?;
+    }
     let want = gen_data::sha256(CANARY_SEED, 0, CANARY_SIZE);
-    get(&mut c, t, CANARY_SEED, 0, CANARY_SIZE, &want)
+    get(&mut c, t, CANARY_SEED, 0, CANARY_SIZE, &want, &mut keep)
         .await
         .map_err(|r| format!("canary GET refused: {r:?}"))?;
     Ok(200)
@@ -398,16 +423,20 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                     Some(c) => Ok(c),
                     None => connect(&t).await.map(|c| conn.insert(c)),
                 };
+                let mut keep = false;
                 let outcome = match outcome {
                     Err(e) => Err(Refusal::Transport(e)),
                     Ok(c) => match cfg.mode {
                         Mode::Put | Mode::Populate => {
-                            put(c, &t, cfg.content, cfg.seed, i, cfg.size).await
+                            put(c, &t, cfg.content, cfg.seed, i, cfg.size, &mut keep).await
                         }
-                        Mode::Get => get(c, &t, cfg.seed, i, cfg.size, &expected[&i]).await,
+                        Mode::Get => {
+                            get(c, &t, cfg.seed, i, cfg.size, &expected[&i], &mut keep).await
+                        }
                     },
                 };
-                if matches!(outcome, Err(Refusal::Transport(_))) {
+                // a transport error, or a response that closed the connection: the next op reconnects
+                if !keep {
                     conn = None;
                 }
                 let end = Instant::now();
@@ -449,16 +478,22 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
         // nothing acknowledged, nothing to read back; otherwise an unreachable read-back is NO DATA (Err), since no
         // acknowledgement may be credited unverified
         if !sample.is_empty() {
-            let mut c = connect(&t).await?;
+            let mut conn: Option<Conn> = None;
             for i in sample {
                 let want = gen_data::sha256_as(cfg.content, cfg.seed, i, cfg.size);
                 readback_checked += 1;
-                if let Err(r) = get(&mut c, &t, cfg.seed, i, cfg.size, &want).await {
+                let c = match &mut conn {
+                    Some(c) => c,
+                    None => conn.insert(connect(&t).await?),
+                };
+                let mut keep = false;
+                let res = get(c, &t, cfg.seed, i, cfg.size, &want, &mut keep).await;
+                if !keep {
+                    conn = None; // reconnect before the next read, never after the last
+                }
+                if let Err(r) = res {
                     readback_failed += 1;
                     product_failure = true;
-                    if matches!(r, Refusal::Transport(_)) {
-                        c = connect(&t).await?;
-                    }
                     withdrawn.insert(i, Refusal::ReadbackFailed(Box::new(r)));
                 }
             }
