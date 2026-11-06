@@ -9,6 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# SEAM-24 §3.9.1 `DestinationProfile` names its SEAM-12 grant by the SEAM-02 `EgressGrantId` and the repository by
+# `RepositoryId` (L0 edge, SEAM-01 §3.3).
+[dependencies]
+nv-stx-types = { workspace = true }
+
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-24"]
 seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-04", "SEAM-06", "SEAM-13", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21"]

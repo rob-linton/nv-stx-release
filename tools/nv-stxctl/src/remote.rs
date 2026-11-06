@@ -1,6 +1,11 @@
 //! The remote management client (WP-D0-05 PR-1; SEAM-17 §3.24.1 grammar, SEAM-13 §3.13 `mgmt-tls-v1`).
 //!
-//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] health show`
+//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] <command>`, commands:
+//!
+//! - `health show`;
+//! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
+//!   complete, then wait for the verification;
+//! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`.
 //!
 //! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
 //!   so it is read only from a file of mode 0600 (SEAM-17 §3.24.1, INV-MGT-37), and never from argv. Without it the
@@ -11,10 +16,14 @@
 //!   `mgmt_client_config(pin)`: chain shape, the pinned `MK`, the leaf under it. No OS trust store, no host name, no
 //!   disabled verification.
 //! - The node's identity is printed to stderr once the response arrived over the verified connection; the response
-//!   body goes to stdout unchanged.
+//!   body goes to stdout unchanged (a `204` prints nothing).
+//! - Each request goes on its own verified connection (`Connection: close`).
 //! - Exit codes (SEAM-20 §3.26): 0 for a 2xx; a problem document exits by its kind and effect (`unauthenticated` is
-//!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done); usage and an unreadable
-//!   CA file are 2; an unrecognisable response is 1.
+//!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
+//!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
+//!   unrecognisable response is 1.
+
+mod upload;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -22,17 +31,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nv_stx_errors::ErrorKind;
 use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::map::problem::Problem;
+use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
+use nv_stx_mgmt_api::package::UploadClient;
+use nv_stx_types::id::PackageUploadId;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] health show";
+pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] <command>\n\
+     commands: health show\n          \
+     plugins upload <file.nvx> [--resume <upload_id>]\n          \
+     plugins uploads show <upload_id>\n          \
+     plugins uploads delete <upload_id>";
 /// Exit 2: usage or request invalid.
 pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 1: internal or unexpected.
@@ -43,6 +58,24 @@ const EXIT_TRANSPORT: u8 = 13;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The response byte cap.
 const MAX_RESPONSE: usize = 1 << 20;
+/// The `User-Agent`.
+const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
+
+/// What a remote invocation does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Command {
+    /// `health show`.
+    HealthShow,
+    /// `plugins upload <file> [--resume <upload_id>]`.
+    Upload {
+        file: PathBuf,
+        resume: Option<String>,
+    },
+    /// `plugins uploads show <upload_id>`.
+    UploadShow(String),
+    /// `plugins uploads delete <upload_id>`.
+    UploadDelete(String),
+}
 
 /// One remote command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +88,8 @@ pub(crate) struct Remote {
     pub(crate) ca_file: PathBuf,
     /// The session's access token, in a 0600 file.
     pub(crate) token_file: Option<PathBuf>,
-    /// The route.
-    pub(crate) path: &'static str,
+    /// The command.
+    pub(crate) command: Command,
 }
 
 /// `https://host[:port][/]` into host and port (443 when absent). IPv6 literals are bracketed.
@@ -82,12 +115,19 @@ pub(crate) fn parse_endpoint(url: &str) -> Option<(String, u16)> {
     (!host.is_empty() && port != 0).then(|| (host.to_owned(), port))
 }
 
+/// An upload ID argument: the canonical SEAM-02 `pu_…` text only.
+fn upload_id(s: &str) -> Result<String, String> {
+    PackageUploadId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not an upload ID (pu_…)"))
+}
+
 /// Parses argv (without the program name).
 ///
 /// # Errors
 /// A usage message.
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
-    let (mut endpoint, mut ca_file, mut token_file) = (None, None, None);
+    let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -95,6 +135,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             "--endpoint" => &mut endpoint,
             "--ca-file" => &mut ca_file,
             "--token-file" => &mut token_file,
+            "--resume" => &mut resume,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -109,9 +150,22 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             return Err(format!("{a} given twice"));
         }
     }
-    let path = match words.as_slice() {
-        ["health", "show"] => HEALTH_PATH,
-        _ => return Err("the only command so far is `health show`".to_owned()),
+    let command = match (words.as_slice(), resume) {
+        (["health", "show"], None) => Command::HealthShow,
+        (["plugins", "upload", file], resume) => Command::Upload {
+            file: PathBuf::from(file),
+            resume: resume.map(upload_id).transpose()?,
+        },
+        (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
+        (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
+        (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
+        _ => {
+            return Err(
+                "the commands are `health show`, `plugins upload <file.nvx> [--resume <upload_id>]` and \
+                 `plugins uploads show|delete <upload_id>`"
+                    .to_owned(),
+            );
+        }
     };
     let endpoint = endpoint.ok_or("--endpoint is required")?;
     let (host, port) = parse_endpoint(endpoint)
@@ -122,7 +176,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         port,
         ca_file,
         token_file: token_file.map(PathBuf::from),
-        path,
+        command,
     })
 }
 
@@ -170,36 +224,96 @@ pub(crate) fn load_token(path: &Path) -> Result<String, String> {
     Ok(token.to_owned())
 }
 
-/// Sends `GET path` over the pinned connection; returns the status and body.
-fn fetch(r: &Remote, pin: MgmtPin, token: Option<&str>) -> Result<(u16, Vec<u8>), String> {
-    let mut cfg = mgmt_client_config(pin).map_err(|e| e.to_string())?;
+/// The `Host` header for the endpoint.
+fn host_header(r: &Remote) -> String {
+    if r.host.contains(':') {
+        format!("[{}]:{}", r.host, r.port)
+    } else {
+        format!("{}:{}", r.host, r.port)
+    }
+}
+
+/// Why a request was not built.
+fn request_error(e: RequestError, host_header: &str) -> String {
+    match e {
+        RequestError::Token => "the token file holds a byte that is not visible ASCII".to_owned(),
+        RequestError::Host => format!("{host_header}: not a valid Host header"),
+        RequestError::UploadId => "not an upload ID (pu_…)".to_owned(),
+        RequestError::IdempotencyKey => "not a valid Idempotency-Key".to_owned(),
+    }
+}
+
+/// A request that got no answer; `sent` once a request byte may have reached the node (after the verified handshake).
+#[derive(Debug)]
+pub(crate) struct Failure {
+    msg: String,
+    sent: bool,
+}
+
+/// The exit of `f`: a mutation that may have reached the node is `outcome_unknown` (12), everything else is
+/// `transport_failure` with nothing done (13).
+fn transport_exit(f: &Failure, mutation: bool) -> u8 {
+    // SEAM-20 INV-ERR-14: a missing response to a mutation is never success and never "nothing done"
+    if mutation && f.sent {
+        exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL)
+    } else {
+        EXIT_TRANSPORT
+    }
+}
+
+/// Reports `f` on `err`.
+fn report_failure(r: &Remote, f: &Failure, err: &mut impl Write) {
+    let what = if f.sent {
+        "no response"
+    } else {
+        "no verified connection"
+    };
+    let _ = writeln!(err, "nv-stxctl: {}:{}: {what}: {}", r.host, r.port, f.msg);
+}
+
+/// The node's identity line, once a response came over the verified connection.
+fn print_identity(r: &Remote, pin: MgmtPin, err: &mut impl Write) {
+    let _ = writeln!(
+        err,
+        "node {} fingerprint {} (verified: mgmt-tls-v1, pinned by {})",
+        pin.node_id.to_text(),
+        pin.fingerprint.display(),
+        r.ca_file.display()
+    );
+}
+
+/// Sends the request `parts` (written in order) over a new pinned connection; returns the status and body.
+fn exchange(r: &Remote, pin: MgmtPin, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+    let unsent = |msg: String| Failure { msg, sent: false };
+    let lost = |msg: String| Failure { msg, sent: true };
+    let mut cfg = mgmt_client_config(pin).map_err(|e| unsent(e.to_string()))?;
     // the agent serves HTTP/1.1 only so far
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     let addr = (r.host.as_str(), r.port)
         .to_socket_addrs()
-        .map_err(|e| format!("{}: {e}", r.host))?
+        .map_err(|e| unsent(format!("{}: {e}", r.host)))?
         .next()
-        .ok_or_else(|| format!("{}: no address", r.host))?;
-    let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT).map_err(|e| format!("{addr}: {e}"))?;
+        .ok_or_else(|| unsent(format!("{}: no address", r.host)))?;
+    let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
+        .map_err(|e| unsent(format!("{addr}: {e}")))?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| unsent(e.to_string()))?;
     tcp.set_write_timeout(Some(IO_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    let name = ServerName::try_from(r.host.clone()).map_err(|e| format!("{}: {e}", r.host))?;
-    let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| e.to_string())?;
+        .map_err(|e| unsent(e.to_string()))?;
+    let name =
+        ServerName::try_from(r.host.clone()).map_err(|e| unsent(format!("{}: {e}", r.host)))?;
+    let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| unsent(e.to_string()))?;
     let mut tls = StreamOwned::new(conn, tcp);
-    let host_header = if r.host.contains(':') {
-        format!("[{}]:{}", r.host, r.port)
-    } else {
-        format!("{}:{}", r.host, r.port)
-    };
-    let agent = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
-    let req = get_request(r.path, &host_header, token, agent).map_err(|e| match e {
-        RequestError::Token => "the token file holds a byte that is not visible ASCII".to_owned(),
-        RequestError::Host => format!("{host_header}: not a valid Host header"),
-    })?;
-    tls.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    tls.flush().map_err(|e| e.to_string())?;
+    // the handshake first, so a refused pin is told apart from a request that may have reached the node
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| unsent(e.to_string()))?;
+    }
+    for part in parts {
+        tls.write_all(part).map_err(|e| lost(e.to_string()))?;
+    }
+    tls.flush().map_err(|e| lost(e.to_string()))?;
     let mut resp = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -208,26 +322,26 @@ fn fetch(r: &Remote, pin: MgmtPin, token: Option<&str>) -> Result<(u16, Vec<u8>)
             Ok(n) => {
                 resp.extend_from_slice(chunk.get(..n).unwrap_or_default());
                 if resp.len() > MAX_RESPONSE {
-                    return Err("response larger than 1 MiB".to_owned());
+                    return Err(lost("response larger than 1 MiB".to_owned()));
                 }
             }
             // a peer that closes without close_notify after a complete Connection: close response
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !resp.is_empty() => break,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(lost(e.to_string())),
         }
     }
     let at = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("no complete HTTP response")?;
+        .ok_or_else(|| lost("no complete HTTP response".to_owned()))?;
     let head = std::str::from_utf8(resp.get(..at).unwrap_or_default())
-        .map_err(|_| "response head is not UTF-8")?;
+        .map_err(|_| lost("response head is not UTF-8".to_owned()))?;
     let status = head
         .split(' ')
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|_| head.starts_with("HTTP/1."))
-        .ok_or("no HTTP status line")?;
+        .ok_or_else(|| lost("no HTTP status line".to_owned()))?;
     Ok((
         status,
         resp.get(at.saturating_add(4)..)
@@ -264,17 +378,37 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             return EXIT_USAGE;
         }
     };
-    match fetch(r, pin, token.as_deref()) {
+    let host = host_header(r);
+    let client = UploadClient {
+        host_header: &host,
+        bearer: token.as_deref(),
+        user_agent: USER_AGENT,
+    };
+    let (built, mutation) = match &r.command {
+        Command::HealthShow => (
+            get_request(HEALTH_PATH, &host, token.as_deref(), USER_AGENT),
+            false,
+        ),
+        Command::UploadShow(id) => (client.session(id), false),
+        Command::UploadDelete(id) => (client.delete(id), true),
+        Command::Upload { file, resume } => {
+            return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
+        }
+    };
+    let req = match built {
+        Ok(q) => q,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}", request_error(e, &host));
+            return EXIT_USAGE;
+        }
+    };
+    match exchange(r, pin, &[req.as_bytes()]) {
         Ok((status, body)) => {
-            let _ = writeln!(
-                err,
-                "node {} fingerprint {} (verified: mgmt-tls-v1, pinned by {})",
-                pin.node_id.to_text(),
-                pin.fingerprint.display(),
-                r.ca_file.display()
-            );
-            let _ = out.write_all(&body);
-            let _ = writeln!(out);
+            print_identity(r, pin, err);
+            if !body.is_empty() {
+                let _ = out.write_all(&body);
+                let _ = writeln!(out);
+            }
             if (200..300).contains(&status) {
                 0
             } else {
@@ -282,13 +416,9 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
                 problem_exit(&body)
             }
         }
-        Err(e) => {
-            let _ = writeln!(
-                err,
-                "nv-stxctl: {}:{}: no verified connection: {e}",
-                r.host, r.port
-            );
-            EXIT_TRANSPORT
+        Err(f) => {
+            report_failure(r, &f, err);
+            transport_exit(&f, mutation)
         }
     }
 }

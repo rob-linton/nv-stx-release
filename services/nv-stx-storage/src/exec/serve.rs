@@ -1185,11 +1185,24 @@ const KEEPALIVE_SLICE: std::time::Duration = std::time::Duration::from_millis(10
 
 /// Runs `op` on a scoped thread while this (the session's) thread keeps serving the session through
 /// [`StreamIo::keepalive`], and returns its result; `None` if it panicked. When the stream or the session ends meanwhile
-/// the operation still runs to its end (a commit is never abandoned half way), and its answer goes nowhere.
+/// the operation still runs to its end (a commit is never abandoned half way), and its answer goes nowhere. An operation
+/// that ends within its first slice answers as soon as it ends: the keepalive starts only after that slice, so a fast
+/// Complete is not held to the slice (no PING interval is that short).
 pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + Send) -> Option<T> {
     std::thread::scope(|s| {
-        let running = s.spawn(op);
-        while !running.is_finished() {
+        let (done, ended) = std::sync::mpsc::sync_channel::<()>(1);
+        let running = s.spawn(move || {
+            let out = op();
+            // a dropped sender (a panic) also wakes the wait below
+            let _ = done.send(());
+            out
+        });
+        // the first slice waits on the operation itself; a send or a drop of `done` ends it early
+        let slow = matches!(
+            ended.recv_timeout(KEEPALIVE_SLICE),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        while slow && !running.is_finished() {
             if io.keepalive(KEEPALIVE_SLICE).is_err() {
                 tracing::warn!(
                     "storage: the stream ended while its operation ran; it runs to its end"
@@ -1740,5 +1753,49 @@ mod tests {
         ] {
             assert_eq!(status(c), s.to_wire(), "{c:?}");
         }
+    }
+
+    /// A session whose keepalive serves for its whole slice, as `ConnStream`'s does, and counts its calls.
+    struct Slices(u32);
+
+    impl StreamIo for Slices {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            Err(StreamClosed)
+        }
+        fn send_event(&mut self, _: px::StreamEvent) -> bool {
+            true
+        }
+        fn keepalive(&mut self, slice: std::time::Duration) -> Result<(), StreamClosed> {
+            self.0 += 1;
+            std::thread::sleep(slice);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_fast_operation_answers_well_under_the_keepalive_slice_and_a_slow_one_is_kept_alive() {
+        // fast (a small Complete): answered as soon as it ends, no keepalive slice served
+        let mut io = Slices(0);
+        let t = std::time::Instant::now();
+        assert_eq!(serving(&mut io, || 7), Some(7));
+        let fast = t.elapsed();
+        assert!(fast < KEEPALIVE_SLICE / 4, "a fast operation took {fast:?}");
+        assert_eq!(io.0, 0, "a fast operation needs no keepalive");
+        // slow (past its first slice): the session is served until it ends
+        let mut io = Slices(0);
+        let slow = KEEPALIVE_SLICE * 3;
+        assert_eq!(
+            serving(&mut io, || {
+                std::thread::sleep(slow);
+                8
+            }),
+            Some(8)
+        );
+        assert!(io.0 >= 1, "a slow operation is kept alive");
+        // a panic is an answer too, at once
+        let mut io = Slices(0);
+        let t = std::time::Instant::now();
+        assert_eq!(serving(&mut io, || -> u8 { panic!("op") }), None);
+        assert!(t.elapsed() < KEEPALIVE_SLICE / 2 && io.0 == 0);
     }
 }

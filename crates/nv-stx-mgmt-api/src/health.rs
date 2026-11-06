@@ -34,6 +34,10 @@ pub enum RequestError {
     Token,
     /// The host header holds a byte outside visible ASCII.
     Host,
+    /// The upload ID is not the canonical `pu_…` text of a SEAM-02 `PackageUploadId`.
+    UploadId,
+    /// The `Idempotency-Key` is not 16-128 bytes of `[A-Za-z0-9._~-]` (SEAM-20 §3.14).
+    IdempotencyKey,
 }
 
 /// The HTTP/1.1 `GET` a management client sends for `path` (one definition for `nv-stxctl` and the agent's tests):
@@ -47,6 +51,19 @@ pub fn get_request(
     bearer: Option<&str>,
     user_agent: &str,
 ) -> Result<String, RequestError> {
+    request_head("GET", path, host_header, bearer, user_agent, &[])
+}
+
+/// One request head: the request line, `Host`, `Accept`, `Authorization` when a token is given, `User-Agent`, the
+/// `extra` header lines in order, `Connection: close` and the blank line. A body is the caller's, after the head.
+pub(crate) fn request_head(
+    method: &str,
+    path: &str,
+    host_header: &str,
+    bearer: Option<&str>,
+    user_agent: &str,
+    extra: &[(&str, &str)],
+) -> Result<String, RequestError> {
     let visible = |s: &str| !s.is_empty() && s.bytes().all(|b| (0x21..=0x7e).contains(&b));
     if !visible(host_header) {
         return Err(RequestError::Host);
@@ -56,9 +73,13 @@ pub fn get_request(
         Some(_) => return Err(RequestError::Token),
         None => String::new(),
     };
+    let extra: String = extra
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     Ok(format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\n{auth}User-Agent: {user_agent}\r\n\
-         Connection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\n{auth}User-Agent: {user_agent}\r\n\
+         {extra}Connection: close\r\n\r\n"
     ))
 }
 

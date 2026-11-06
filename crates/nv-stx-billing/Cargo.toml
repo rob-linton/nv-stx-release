@@ -19,6 +19,11 @@ unsafe-modules = []
 targets        = ["portable"]
 owner          = "admin-billing"
 
+# SEAM-25 §3.8-§3.9: the metering.evidence payload is proto3 (`schemas/records/bil/metering-evidence.v1.proto`), as
+# nv-stx-metadata's record bodies (prost is [library]; pure serialization).
+[dependencies]
+prost = { workspace = true }
+
 # Test-only: tests/ct_bil_meter_catalogue.rs reads schemas/records/bil/meters.v1.toml (tool-class crate, dev only,
 # as in nv-stx-metadata's registry test).
 [dev-dependencies]

@@ -3260,3 +3260,53 @@ async fn deny_a_child_page_its_parent_does_not_name() {
     assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(sha(&d.bytes), sha(&all[..50_900]));
 }
+
+/// D37: synchronous work run `off_the_worker` in a stage of shared-receiver workers overlaps on a multi-thread runtime.
+/// Each item spins 2 ms of CPU with no await point, as verify's CRC does; the stage worker it woke when it dropped the
+/// receiver lock is handed to another thread, so more than one item is in flight (without it that worker waited in
+/// this thread's LIFO slot and the stage ran one item at a time; perf probe W2, 7 November 2026).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn synchronous_stage_work_off_the_worker_overlaps() {
+    use super::super::stage::{channel, spawn_stage};
+    let (in_tx, in_rx) = channel::<u32>(64);
+    let (out_tx, mut out_rx) = channel::<u32>(64);
+    let now = Arc::new(AtomicUsize::new(0));
+    let max = Arc::new(AtomicUsize::new(0));
+    let (n, m) = (Arc::clone(&now), Arc::clone(&max));
+    let stage = spawn_stage(
+        Arc::new(nv_stx_telemetry::stage::StageMeter::new()),
+        4,
+        in_rx,
+        out_tx,
+        |_| 1,
+        move |x: u32| {
+            let (n, m) = (Arc::clone(&n), Arc::clone(&m));
+            async move {
+                Ok::<_, ()>(off_the_worker(|| {
+                    m.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_millis(2) {
+                        std::hint::spin_loop();
+                    }
+                    n.fetch_sub(1, Ordering::SeqCst);
+                    x
+                }))
+            }
+        },
+    );
+    for x in 0..40 {
+        in_tx.send(x).await.unwrap();
+    }
+    drop(in_tx);
+    let mut got = 0;
+    while out_rx.recv().await.is_some() {
+        got += 1;
+    }
+    assert!(stage.await.unwrap().is_ok());
+    assert_eq!(got, 40, "every item is passed on once");
+    assert!(
+        max.load(Ordering::SeqCst) >= 2,
+        "synchronous work overlapped: {} in flight at most",
+        max.load(Ordering::SeqCst)
+    );
+}

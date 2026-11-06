@@ -2063,11 +2063,15 @@ dependencies = [
 [[package]]
 name = "nv-stx-backup"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-billing"
 version = "0.1.0"
 dependencies = [
+ "prost 0.14.4",
  "toml",
 ]
 
@@ -2292,6 +2296,7 @@ dependencies = [
  "nv-stx-billing",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-types",
 ]
 
 [[package]]
@@ -2326,6 +2331,7 @@ dependencies = [
 name = "nv-stx-extension"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "libc",
  "nv-stx-alloc-count",
  "nv-stx-errors",
@@ -2883,6 +2889,7 @@ dependencies = [
 name = "nv-stxctl"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-config",
  "nv-stx-errors",
  "nv-stx-identity",

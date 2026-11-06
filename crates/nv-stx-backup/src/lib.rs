@@ -6,3 +6,5 @@
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-24-backup-recovery.md`).
 pub const SEAM_VERSION: &str = "1.0";
+
+pub mod destination;

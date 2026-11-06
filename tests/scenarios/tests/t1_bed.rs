@@ -3443,6 +3443,100 @@ print(json.dumps(res))
     std::fs::remove_dir_all(pool).unwrap();
 }
 
+/// Record-only attribution (XO-approved plan, 7 November 2026: T1-37 r4's GET windows were excluded on background CPU
+/// that no record could name). The oracle is the real `/proc`: a planted busy process with its own command name.
+/// - **Named:** sampled with `top`, a window over the burner lists it in `other_top` (by comm, CPU-s/s), with the
+///   host's irq/softirq/system/user split; listing the burner's PID (as the arm's) takes it out of `other_top`.
+/// - **ENA:** `parse_ena` reads `ethtool -S`'s allowance counters, and a window's row carries their increments; every
+///   L run is recorded with both hosts' increments, and L(pre) gets two record-only repeats.
+/// - **page-dir:** precheck refuses a `page_dir` without perf-data.json (r4's analysis exited 1 there); unset passes.
+#[test]
+fn a_background_window_names_its_processes_and_the_ena_counters() {
+    let r = py(r#"
+import bg_sampler, t1_bed, t1_bed_run, os, shutil, subprocess, time, tempfile
+out = {}
+d = tempfile.mkdtemp()
+burner = os.path.join(d, 't1burner')
+shutil.copy('/bin/sh', burner)
+pidf = os.path.join(d, 'pids')
+open(pidf, 'w').close()
+p = subprocess.Popen([burner, '-c', 'while :; do :; done'], start_new_session=True)
+def window(listed):
+    with open(pidf, 'w') as f:
+        f.write(listed)
+    a = bg_sampler.sample(pidf, True, None)
+    time.sleep(1.5)
+    b = bg_sampler.sample(pidf, True, None)
+    a['ena'], b['ena'] = {'bw_in_allowance_exceeded': 3}, {'bw_in_allowance_exceeded': 7}
+    w = {'index': 0, 't_start_unix': a['t'] + 0.01, 't_end_unix': b['t'] - 0.01}
+    return t1_bed.bg_rows({'st': [a, b]}, [w], 'nvstx', 'f')[0]
+out['unlisted'] = window('')
+out['listed'] = window(f'{p.pid}\n')
+os.killpg(p.pid, 9); p.wait()
+out['ena'] = bg_sampler.parse_ena('NIC statistics:\n     bw_in_allowance_exceeded: 12\n     pps_allowance_exceeded: 0\n'
+                                  '     queue_0_tx_cnt: 99\n     bw_out_allowance_exceeded: x\n')
+pre = lambda c: [ok for i, ok, _ in t1_bed.precheck('rehearsal', c) if i == 'page-dir']
+pg = os.path.join(d, 'page')
+os.makedirs(pg)
+out['page'] = [pre({}), pre({'page_dir': os.path.join(d, 'missing')}), pre({'page_dir': pg})]
+open(os.path.join(pg, 'perf-data.json'), 'w').write('{}')
+out['page'].append(pre({'page_dir': pg}))
+class T:
+    def __init__(self): self.n = 0
+    def run(self, h, argv, timeout=0, env=None):
+        if argv[0] == 'ethtool':
+            self.n += 1
+            return 0, f'     bw_out_allowance_exceeded: {self.n * 10}\n', ''
+        if argv[0] == 'iperf3':
+            return 0, json.dumps({'end': {'sum_received': {'bits_per_second': 35e9}}}), ''
+        return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+cfg = {'hosts': {'storage': {'alias': 'st'}, 'client': {'alias': 'cl'}}, 'outbox': d + '/ob', 'run_dir': d,
+       'remote_dir': d, 'bindir': d, 'profile': 'bed', 'arms': ['nvstx'], 'cap_min': 180, 'nvstx_launcher': '/bin/true'}
+s = t1_bed.Session('bed', cfg, transport=T(), clock=lambda: 0.0)
+r = t1_bed_run.Run(s)
+r.iface = {'st': 'ens5', 'cl': 'ens5'}
+out['L'] = [r.line_rate('pre')] + r.line_rate_repeats('pre')
+out['L_runs'] = s.session['L_runs']
+print(json.dumps(out))
+"#);
+    let top = r["unlisted"]["other_top"].as_array().unwrap();
+    let burn = top.iter().find(|e| e["comm"] == "t1burner");
+    assert!(
+        burn.is_some_and(|e| e["host"] == "st" && e["cpu"].as_f64().unwrap() > 0.3),
+        "the planted burner is named: {r}"
+    );
+    assert!(
+        r["unlisted"]["cpu_split"]["st"]["user"].as_f64().unwrap() > 0.3,
+        "{r}"
+    );
+    let listed = r["listed"]["other_top"].as_array().unwrap();
+    assert!(
+        !listed.iter().any(|e| e["comm"] == "t1burner"),
+        "a listed (arm) process is never in other_top: {r}"
+    );
+    assert_eq!(
+        r["unlisted"]["ena_delta"],
+        json!({"st": {"bw_in_allowance_exceeded": 4}})
+    );
+    assert_eq!(
+        r["ena"],
+        json!({"bw_in_allowance_exceeded": 12, "pps_allowance_exceeded": 0})
+    );
+    assert_eq!(r["page"], json!([[true], [false], [false], [true]]), "{r}");
+    assert_eq!(r["L"], json!([35.0, 35.0, 35.0]));
+    let runs = r["L_runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3, "{r}");
+    assert_eq!(runs[0]["label"], "pre");
+    assert_eq!(runs[2]["label"], "pre repeat 2");
+    // two ethtool reads per host before the run and two after: each host's counter moved by 20
+    assert_eq!(
+        runs[0]["ena_delta"],
+        json!({"st": {"bw_out_allowance_exceeded": 20}, "cl": {"bw_out_allowance_exceeded": 20}})
+    );
+}
+
 /// §6's background CPU is the host's busy time minus the arm's own processes. T1-37 r3 listed only the lb, so the
 /// storage, PD and TiKV CPU was scored as background and every window was excluded (XO ruling, 6 November 2026).
 /// - **The sampler** counts each listed PID's whole process tree, so a wrapper (`timeout`, `setsid`) counts its server
