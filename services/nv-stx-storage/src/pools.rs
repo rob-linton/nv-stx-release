@@ -568,6 +568,10 @@ pub(crate) trait Host<P> {
     fn host(&mut self, pools: Vec<P>) -> Hosted;
 }
 
+/// WP-D0-11 PR-1: the bed build's stage meters to the pool's spool.
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod spool;
+
 /// Hosts object-io's GET engine over the one open pool, on the read runtime.
 pub(crate) struct GetHost<M> {
     meta: Option<M>,
@@ -576,6 +580,9 @@ pub(crate) struct GetHost<M> {
     /// D9-4 PILOT: the exec server, given the engine and the opened store once hosted.
     #[cfg(feature = "bed-config-source")]
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
+    /// WP-D0-11 PR-1: the mount whose spool takes the read path's stage lines (the bed's one pool).
+    #[cfg(feature = "bed-config-source")]
+    spool_mount: Option<PathBuf>,
 }
 
 impl<M> GetHost<M> {
@@ -586,7 +593,16 @@ impl<M> GetHost<M> {
             slots: GET_POOL,
             #[cfg(feature = "bed-config-source")]
             sink: None,
+            #[cfg(feature = "bed-config-source")]
+            spool_mount: None,
         }
+    }
+
+    /// WP-D0-11 PR-1: writes the hosted engine's stage lines to `mount`'s spool.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_spool(mut self, mount: Option<PathBuf>) -> Self {
+        self.spool_mount = mount;
+        self
     }
 
     /// D9-4 PILOT: hands the hosted engine and store to `sink` (the exec server).
@@ -605,6 +621,8 @@ impl<M> GetHost<M> {
             slots,
             #[cfg(feature = "bed-config-source")]
             sink: None,
+            #[cfg(feature = "bed-config-source")]
+            spool_mount: None,
         }
     }
 }
@@ -645,11 +663,34 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
         if let Some(sink) = &self.sink {
             sink.hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
         }
+        // WP-D0-11 PR-1: the read path's stage lines to the spool; instrumentation never stops serving
+        #[cfg(feature = "bed-config-source")]
+        let exporter = self.spool_mount.as_deref().and_then(|mount| {
+            let sources = engine.meters().sources(&GET_READ).to_vec();
+            match spool::start_stage_export(mount, sources, spool::EXPORT_INTERVAL) {
+                Ok(ex) => {
+                    tracing::info!(file = ?spool::spool_dir(mount).join(spool::STAGE_FILE), "storage: stage meters to the spool");
+                    Some(ex)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, mount = %mount_text(mount), "storage: the stage spool cannot be opened; the engine serves without it");
+                    None
+                }
+            }
+        });
+        let sources = Sources {
+            read: Some(engine.health()),
+            write: None,
+        };
+        #[cfg(feature = "bed-config-source")]
+        if let Some(ex) = exporter {
+            return Hosted {
+                sources,
+                keep: Box::new((engine, ex)),
+            };
+        }
         Hosted {
-            sources: Sources {
-                read: Some(engine.health()),
-                write: None,
-            },
+            sources,
             keep: Box::new(engine),
         }
     }
@@ -719,7 +760,13 @@ pub(crate) fn bed_opening(
             bed.own_node,
             read.clone(),
         ),
-        host: GetHost::new(bed.meta.clone(), read).with_sink(sink),
+        host: GetHost::new(bed.meta.clone(), read)
+            .with_sink(sink)
+            // the bed's one pool: its mount takes the spool (with several mounts the hosted pool is not known here)
+            .with_spool(match mounts {
+                [one] => Some(one.clone()),
+                _ => None,
+            }),
     }
 }
 

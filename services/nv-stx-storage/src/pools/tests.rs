@@ -713,6 +713,41 @@ async fn an_opened_pool_with_the_get_engine_is_ready() {
     );
 }
 
+/// WP-D0-11 PR-1 (bed build): the hosted engine's read-path stage lines reach the mount's spool at once (the
+/// exporter's first tick), one parseable `nv-stx.stage-meter.v1` line per read stage, and the exporter is kept with
+/// the engine.
+#[cfg(feature = "bed-config-source")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
+    use crate::pools::spool::{STAGE_FILE, spool_dir};
+    use nv_stx_object_io::pipeline::export::StageLineExporter;
+    use nv_stx_telemetry::stage::{Stage, parse_line};
+    let mount = std::env::temp_dir().join(format!("nvstx-pools-spool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount);
+    std::fs::create_dir_all(&mount).unwrap();
+    let mut o = get_opening(
+        &[(A, Act::Open)],
+        &[A],
+        GetHost::new(NoMeta, Handle::current()).with_spool(Some(mount.clone())),
+    );
+    let r = run_until(&mut o, 1, Duration::from_secs(2)).await;
+    assert_eq!(
+        r.statuses.last(),
+        Some(&DataReady::Ready),
+        "{:?}",
+        r.statuses
+    );
+    let keep = r.hosted.expect("hosted");
+    assert!(keep.is::<(Arc<GetEngine<NoMeta>>, StageLineExporter)>());
+    let text = std::fs::read_to_string(spool_dir(&mount).join(STAGE_FILE)).unwrap();
+    let stages: Vec<Stage> = text.lines().map(|l| parse_line(l).unwrap().stage).collect();
+    for s in [Stage::Read, Stage::Verify, Stage::Decode, Stage::Emit] {
+        assert!(stages.contains(&s), "{s:?} in {text}");
+    }
+    drop(keep);
+    let _ = std::fs::remove_dir_all(&mount);
+}
+
 /// Lane nv-stx's Q3 ruling. DENY: with two pools open the GET engine is not hosted and the role reads
 /// `engine_stage_no_worker`; the pools stay open (they are what is kept).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
