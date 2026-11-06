@@ -1,0 +1,11 @@
+# WP-D0-17 task 5 falsification fixture (CT-AUZ-45): read as text by `cargo xtask check-allow-all`'s tests; not a
+# manifest cargo reads (the `.in` suffix keeps it out of the workspace and every manifest walk).
+[package]
+name = "allow-all-planted"
+version = "0.0.0"
+edition = "2024"
+
+[features] # the planted escape hatches
+default = []
+insecure-dev = []
+skip_verify = []

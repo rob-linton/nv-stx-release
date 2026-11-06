@@ -1,0 +1,33 @@
+// WP-D0-17 task 5 falsification fixture (CT-AUZ-45, review M1): read as text by `check-allow-all`'s tests, never
+// compiled. The test module holds byte-raw, C-raw and escaped-quote char literals, each with a brace a naive lexer
+// counts; the evaluator after the module must still be found.
+
+pub fn d(_: &str) -> AuthzDecision {
+    unimplemented!()
+}
+
+#[cfg(test)]
+mod tests {
+    const B: &[u8] = br"\";
+    const B2: &[u8] = br#"{"#;
+    const C: &core::ffi::CStr = cr"{";
+    const Q: char = '\'';
+    const O: char = '{';
+    fn e<'a>(x: &'a str) -> &'a str {
+        x
+    }
+    struct Fake;
+    impl AuthorizationEvaluator for Fake {
+        fn evaluate(&self, _r: &AuthzRequest<'_>) -> AuthzDecision {
+            d("}")
+        }
+    }
+}
+
+pub struct PermitEverything;
+
+impl AuthorizationEvaluator for PermitEverything {
+    fn evaluate(&self, _r: &AuthzRequest<'_>) -> AuthzDecision {
+        d("}")
+    }
+}
