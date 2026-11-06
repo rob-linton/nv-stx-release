@@ -663,6 +663,70 @@ fn preserve_the_margin_floor_accepts_2_and_more() {
     }
 }
 
+fn scored_windows(l: &Value) -> Vec<Value> {
+    steps(l, "window")
+        .into_iter()
+        .filter(|s| s["decision"] != "populate" && s["decision"] != "warmup")
+        .collect()
+}
+
+fn get_tier() -> serde_json::Value {
+    json!([{"name": "g1", "op": "get", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
+            "warmup_s": 0, "warp_flags": ["--objects", "8"]}])
+}
+
+/// XO order (6 Nov 2026): a GET window reads the disk. The population is one `--noclear` upload, the page cache is
+/// dropped before every scored window, each window reads the population with `--list-existing`, and a window whose
+/// data device read its bytes counts, with its disk read recorded.
+#[test]
+fn preserve_a_get_window_that_reads_the_disk_counts() {
+    let b = Bed::new("get-disk", json!({"config": {"tiers": get_tier()}}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    let scored: Vec<_> = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        assert!(s["decision"].as_str().unwrap().starts_with("ok"), "{s}");
+        assert_eq!(s["caches_dropped"], true, "{s}");
+        assert!(s["disk_read_B"].as_f64().unwrap() > 0.0, "{s}");
+    }
+    let flags: Vec<_> = b
+        .calls()
+        .into_iter()
+        .filter(|c| c["tool"] == "warp_flags")
+        .collect();
+    assert!(
+        flags
+            .iter()
+            .any(|c| c["argv"] == json!(["get", "--objects", "--noclear"])),
+        "{flags:?}"
+    );
+    assert_eq!(
+        flags
+            .iter()
+            .filter(|c| c["argv"] == json!(["get", "--list-existing", "--noclear"]))
+            .count(),
+        2
+    );
+}
+
+/// The other half: a GET window served from the page cache (the data device read nothing) is NoData, never a result.
+#[test]
+fn deny_a_get_window_served_from_the_page_cache() {
+    let b = Bed::new(
+        "get-cached",
+        json!({"config": {"tiers": get_tier()}, "modes": {"cached_get": true}}),
+    );
+    let _ = b.run();
+    let l = b.ledger();
+    let scored = scored_windows(&l);
+    assert_eq!(scored.len(), 2, "{l}");
+    for s in &scored {
+        assert_eq!(s["decision"], "nodata-cached", "{s}");
+    }
+}
+
 /// card_sudo has no default: a config without it, or with a value outside all/reads/none, is refused before any host
 /// command, so no session uses card-side sudo unless its config says so (operator q17).
 #[test]
@@ -1780,10 +1844,15 @@ fn preserve_tier_4_takes_its_duration_from_the_tier_1_get_mean() {
     assert_eq!(d["seconds"], 4, "{d}");
     assert_eq!(d["n"], 2, "{d}");
     assert!((d["mean_GBps"].as_f64().unwrap() - 0.5).abs() < 0.01, "{d}");
-    let t4: Vec<_> = steps(&l, "window")
+    let (pop, t4): (Vec<_>, Vec<_>) = steps(&l, "window")
         .into_iter()
         .filter(|w| w["name"].as_str().unwrap().starts_with("t4-"))
-        .collect();
+        .partition(|w| w["decision"] == "populate");
+    assert_eq!(
+        pop.len(),
+        1,
+        "a GET tier uploads its population once (plan §7.2)"
+    );
     assert_eq!(t4.len(), 1);
     assert_eq!(t4[0]["seconds"], 4, "{}", t4[0]);
     let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));

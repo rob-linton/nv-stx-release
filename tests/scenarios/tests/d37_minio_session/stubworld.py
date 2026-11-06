@@ -92,6 +92,17 @@ def netdev_add(rx=0, tx=0):
         f.write("\n".join(out) + "\n")
 
 
+def disk_add(read_b=0, write_b=0):
+    """The card data device's sysfs `stat` head (fields 3 and 7, sectors): the stub clients add what the disk moved."""
+    p = os.path.join(shared(), "..", "card", "root", "sys", "block", "nvme1n1", "stat")
+    with open(p) as f:
+        cols = f.read().split()
+    cols[2] = str(int(cols[2]) + int(read_b) // 512)
+    cols[6] = str(int(cols[6]) + int(write_b) // 512)
+    with open(p, "w") as f:
+        f.write("  " + " ".join(cols) + "\n")
+
+
 def bump(name):
     """A shared counter (how many times the stub glue ran): returns the new value."""
     p = os.path.join(shared(), name)
@@ -335,6 +346,12 @@ def tool(host, name, argv):
             return subprocess.call(["/usr/bin/install", *keep])
         if a[:1] == ["rmdir"]:
             return subprocess.call(["rmdir", *a[1:]])
+        if a[:1] == ["tee"] and len(a) == 2 and a[1].endswith("/proc/sys/vm/drop_caches"):
+            os.makedirs(os.path.dirname(a[1]), exist_ok=True)
+            with open(a[1], "a") as f:
+                f.write(sys.stdin.read())
+            bump("drop-caches")
+            return 0
         if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
             return tool(host, a[0], a[1:])
         return 1
@@ -561,6 +578,13 @@ def glue(argv):
     rate = 0.5e9  # bytes/s
     moved = rate * secs * (float(m.get("oracle_scale", 1.0)))
     netdev_add(rx=moved * OVERHEAD) if op == "put" else netdev_add(tx=moved * OVERHEAD)
+    # the disk: a PUT writes what it moved; a GET window reads it from the drive unless the stub serves it from the
+    # page cache (mode cached_get), as a population that fits in RAM would without the drop
+    if op == "put":
+        disk_add(write_b=moved)
+    elif "--list-existing" in rest and not m.get("cached_get"):
+        disk_add(read_b=moved)
+    log("fsp01", "warp_flags", [op] + [x for x in rest if x in ("--list-existing", "--noclear", "--objects")])
     bump("glue-count")
     print(f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
           f"{rate / size:.2f} obj/s\nThroughput, split into 1 x 1s:\n")
