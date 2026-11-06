@@ -61,14 +61,21 @@ fn the_classes_equal_the_seam_table_plus_the_bucket_policy_codes() {
             );
         }
     }
-    assert_eq!(
-        seam.len(),
-        37,
-        "SEAM-25 §3.7 classifies the 37 operations of SEAM-07 §3.9 at its writing"
-    );
-    for code in [8, 9, 13] {
-        assert!(!seam.contains_key(&code));
-        seam.insert(code, "requests.other".to_owned());
+    // §3.7 classified SEAM-07 §3.9's 37 operations at its writing; the daily docs PR adds the bucket-policy codes 8,
+    // 9 and 13 (40 rows). Either form pins those three to `requests.other`.
+    match seam.len() {
+        37 => {
+            for code in [8, 9, 13] {
+                assert!(!seam.contains_key(&code));
+                seam.insert(code, "requests.other".to_owned());
+            }
+        }
+        40 => {
+            for code in [8, 9, 13] {
+                assert_eq!(seam.get(&code).map(String::as_str), Some("requests.other"));
+            }
+        }
+        n => panic!("SEAM-25 §3.7 lists {n} operations, neither 37 nor 40"),
     }
     assert_eq!(seam, ours());
 }
