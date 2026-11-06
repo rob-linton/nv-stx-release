@@ -2532,3 +2532,52 @@ fn deny_an_nvstx_meta_binary_that_is_not_the_pin() {
     assert_eq!(b.host_calls(), 0, "{:?}", b.calls());
     assert_eq!(b.ledger()["teardown"], "complete");
 }
+
+/// DENY (pilot review H1): a server of the arm that survives every stop, visible only to the independent name check
+/// (storage has no TCP socket, so no port check sees it), makes the teardown incomplete, and the card scratch and the
+/// meta directory (launcher, bed-meta, PID files) stay so a second `teardown` can still act. PRESERVE: the same full
+/// session without the survivor completes its teardown (`preserve_an_nvstx_session_counts_and_tears_down`).
+#[test]
+fn deny_an_nvstx_survivor_keeps_the_teardown_incomplete() {
+    let b = Bed::new(
+        "nvsurv",
+        json!({"arm": "nvstx", "modes": {"nvstx_survivor": true}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "incomplete", "{l}");
+    let probs: Vec<String> = l["teardown_problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().to_string())
+        .collect();
+    assert!(probs.contains(&"nvstx-alive".to_string()), "{probs:?}");
+    assert!(steps(&l, "teardown.nvstx").is_empty(), "{l}");
+    assert!(
+        b.p("stub/card/home/nv-stx-run-minio-g1-test").exists(),
+        "the card scratch is kept"
+    );
+    assert!(b.p("mnt/nvstx-meta").exists(), "the meta directory is kept");
+}
+
+/// DENY (pilot review H2): fsp01's /etc/hosts whose last line has no newline is never appended to (our line would
+/// join the operator's entry, and the marker delete would then remove it): the session stops at `stage.hosts` with
+/// the file byte for byte unchanged and no sudo write. PRESERVE: a file ending in a newline gets the line
+/// (`preserve_an_nvstx_session_counts_and_tears_down`).
+#[test]
+fn deny_a_hosts_file_without_a_final_newline_is_never_appended_to() {
+    let b = Bed::new("nveol", json!({"arm": "nvstx", "hosts_no_eol": true}));
+    let before = std::fs::read(b.p("stub/fsp01/root/etc/hosts")).unwrap();
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(3), "{}", text(&o));
+    assert_eq!(b.stop().as_deref(), Some("stage.hosts"), "{}", b.ledger());
+    assert!(b.stop_detail().contains("newline"), "{}", b.stop_detail());
+    assert_eq!(
+        std::fs::read(b.p("stub/fsp01/root/etc/hosts")).unwrap(),
+        before
+    );
+    assert!(!b.p("stub/shared/sudo-hosts-add").exists(), "no sudo write");
+    assert_eq!(b.ledger()["teardown"], "complete", "{}", b.ledger());
+}

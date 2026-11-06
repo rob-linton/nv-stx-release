@@ -323,7 +323,8 @@ def build(d, opts):
         # stage A on (D1): a pinned dummy fio on the workstation; the card runs the stub `fio` staged in its place
         exe(os.path.join(b, "fio"), "#!/bin/sh\necho fio-dummy\n")
         c.update({"fio": os.path.join(b, "fio"), "fio_sha256": sha256(os.path.join(b, "fio"))})
-    write(os.path.join(fr, "etc", "hosts"), "127.0.0.1 localhost\n" + o.get("hosts_extra", ""))
+    write(os.path.join(fr, "etc", "hosts"), "127.0.0.1 localhost\n" + o.get("hosts_extra", "")
+          + ("::1 ip6-localhost" if o.get("hosts_no_eol") else ""))  # H2: a last line with no newline
     if o.get("arm") == "nvstx":
         nvstx_build(d, o, c, b, stage, sh)
     os.makedirs(c["local_tmp"], exist_ok=True)
@@ -401,7 +402,11 @@ def tool(host, name, argv):
     elif name == "ntpq":
         print("leap=00, stratum=3, peer=4242, refid=x" if "rv" in argv else f"*{HOST_SF} .GPS. 1 u 1 64 377 0.1")
     elif name == "pgrep":
-        pass
+        # H1: a server of the nv-stx arm that survives every stop (an NVMe-oF D state), seen by name only
+        # (the teardown's check, `-u <uid>`; step 2's stale-server check has no -u and still reads none)
+        if host == "card" and modes().get("nvstx_survivor") and "-u" in argv \
+                and any("nv-stx-storage" in a for a in argv):
+            print("4242")
     elif name == "ss":
         if "state" in argv and "established" in argv:
             return 0
