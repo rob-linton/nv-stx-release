@@ -996,6 +996,8 @@ pub(crate) struct Live {
 
 /// What the exec path takes from a Ready session before the task owns its socket (pilot, goal 1): the capability key
 /// its tokens are minted under, storage's permit key and storage's verified facts (the capability holder).
+/// Only the CP-021 exec path reads `permit_key`, `own` and `own_admission`; a zero-plugin build leaves them unread.
+#[cfg_attr(not(feature = "provider-cp-021"), allow(dead_code))]
 pub(crate) struct ExecPeer {
     /// SEAM-14 §3.15.1: the session's capability key.
     pub(crate) cap_key: SessionCapKey,
