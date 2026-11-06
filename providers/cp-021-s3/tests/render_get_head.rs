@@ -113,6 +113,58 @@ fn a_range_that_does_not_describe_the_body_is_500_never_a_lying_206() {
     }
 }
 
+fn streamed(range: Option<ContentRange>, content_length: u64) -> S3Response {
+    adapter().render_success(
+        SuccessOutcome::GetObjectHead {
+            etag: b"\"e1\"",
+            content_type: b"text/plain",
+            last_modified_ms: 0,
+            version_id: Some(b"1abc"),
+            range,
+            content_length,
+        },
+        &rid(),
+    )
+}
+
+#[test]
+fn a_streamed_gets_head_is_the_gets_status_and_headers_with_its_content_length_and_no_body() {
+    // whole object: 200, the object's length, no Content-Range
+    let r = streamed(None, 1_073_741_824);
+    assert_eq!(r.status, 200);
+    assert!(r.body.is_empty());
+    assert_eq!(header(&r, "Content-Length"), ["1073741824"]);
+    assert!(header(&r, "Content-Range").is_empty());
+    assert_eq!(header(&r, "ETag"), ["\"e1\""]);
+    assert_eq!(header(&r, "Content-Type"), ["text/plain"]);
+    assert_eq!(header(&r, "x-amz-version-id"), ["1abc"]);
+    assert_eq!(header(&r, "Accept-Ranges"), ["bytes"]);
+    // bytes 2-5 of a 10-byte object: 206, four bytes follow
+    let r = streamed(
+        Some(ContentRange {
+            first: 2,
+            last: 5,
+            total: 10,
+        }),
+        4,
+    );
+    assert_eq!(r.status, 206);
+    assert!(r.body.is_empty());
+    assert_eq!(header(&r, "Content-Range"), ["bytes 2-5/10"]);
+    assert_eq!(header(&r, "Content-Length"), ["4"]);
+    // a range that is not the bytes that follow is a 500 before any byte, never a lying 206
+    let r = streamed(
+        Some(ContentRange {
+            first: 2,
+            last: 5,
+            total: 10,
+        }),
+        3,
+    );
+    assert_eq!(r.status, 500);
+    assert!(header(&r, "Content-Range").is_empty());
+}
+
 #[test]
 fn head_object_is_200_with_the_object_length_and_no_body() {
     let r = adapter().render_success(

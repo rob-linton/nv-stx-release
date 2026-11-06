@@ -13,8 +13,11 @@
 //! no capability and no EXEC. A GET's `Range` resolves against the plan's length into `ReadTarget.range` (`206`, or
 //! `416` when unsatisfiable).
 //!
-//! Pilot limits: a PUT body is `Content-Length` framed (no `Transfer-Encoding: chunked`); a GET's bytes are gathered
-//! whole before the response starts, so an object over [`GET_LIMIT`] is refused.
+//! A GET's body is streamed to the client as storage's windows arrive (D9-4d), behind a head CP-021 renders with the
+//! body's `Content-Length`; no whole-object buffer, so no GET size limit. A failure after the head aborts the
+//! connection short of that length.
+//!
+//! Pilot limits: a PUT body is `Content-Length` framed (no `Transfer-Encoding: chunked`).
 
 use md5::{Digest as _, Md5};
 use nv_stx_auth::capability::CapKind;
@@ -52,13 +55,10 @@ use zeroize::Zeroizing;
 
 use super::Pipeline;
 use super::authz::Decided;
-use super::exec::{DispatchParts, ExecClient, ExecFail, INLINE_WINDOW};
+use super::exec::{DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW};
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 use crate::session::ExecPeer;
-
-/// The largest object a pilot GET gathers before it responds.
-pub(crate) const GET_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// SEAM-07 §3.3's body progress deadline: the longest a PUT body may go without a byte.
 pub(super) const BODY_PROGRESS: std::time::Duration = std::time::Duration::from_secs(60);
@@ -85,6 +85,23 @@ pub(crate) struct Relay<'r, 'p> {
     /// A PUT's grant, fetched again after the decision and pinned to the request's key (`authn::body_grant`): the body
     /// validator's key. `None` for an operation with no body.
     pub(crate) key: Option<&'r dyn SigningKeyProvider>,
+    /// The connection ends after this response: a head the relay writes itself says `Connection: close`.
+    pub(crate) close: bool,
+}
+
+/// What a relay produced.
+#[derive(Debug)]
+pub(crate) enum Relayed {
+    /// A response for the connection to frame and write.
+    Response(S3Response),
+    /// A GET the relay streamed to the connection itself (D9-4d). `head` is the response head it wrote (for the log);
+    /// `aborted`, when the body stopped short after the head: the code of why, and the connection must be aborted.
+    Streamed {
+        /// The response head as rendered (no body).
+        head: S3Response,
+        /// `Some`: the body stopped short of its `Content-Length`.
+        aborted: Option<ErrorCode>,
+    },
 }
 
 fn code(c: ErrorCode) -> S3Error {
@@ -314,7 +331,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         exec: &ExecClient,
         r: Relay<'_, '_>,
         body: &mut R,
-    ) -> Result<S3Response, S3Error> {
+    ) -> Result<Relayed, S3Error> {
         // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed; a HEAD is `head`'s.
         // Every other operation is refused here, by name, never taken for another (a LIST would reach the PUT path)
         let (get, delete) = match r.p.op() {
@@ -438,8 +455,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
             let resolve = Self::resolve_request(&r, scope, key_bytes);
             let deleted = || {
-                self.adapter
-                    .render_success(SuccessOutcome::DeleteObject, &r.header.request_id)
+                Relayed::Response(
+                    self.adapter
+                        .render_success(SuccessOutcome::DeleteObject, &r.header.request_id),
+                )
             };
             let plan = match self.meta.resolve_read(&eh, &resolve).await {
                 Ok(plan) => plan,
@@ -488,7 +507,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
             let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let len = end.saturating_sub(first);
-            if total == 0 || len > GET_LIMIT {
+            if total == 0 {
                 return Err(code(err::ERR_UNSUPPORTED));
             }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
@@ -510,23 +529,49 @@ impl<C: MonotonicClock> Pipeline<C> {
                 length: total,
                 etag: Vec::new(),
             };
-            let bytes = exec
-                .get(&eh, parts, target, head, first, len)
-                .await
-                .map_err(exec_err)?;
             let version = plan.public_version.map(|v| v.to_string());
-            return Ok(self.adapter.render_success(
-                SuccessOutcome::GetObject {
+            // D9-4d: the head is rendered now, with the Content-Length of exactly the bytes the target reads, and
+            // reaches the client only with the first checked window
+            let rendered = self.adapter.render_success(
+                SuccessOutcome::GetObjectHead {
                     etag: &plan.etag,
                     content_type: &plan.content_type,
                     last_modified_ms: plan.last_modified_ms.get(),
                     version_id: version.as_deref().map(str::as_bytes),
                     // `None` for no Range header: the whole object, 200
                     range: requested.map(|_| ContentRange { first, last, total }),
-                    body: bytes,
+                    content_length: len,
                 },
                 &r.header.request_id,
-            ));
+            );
+            if !(200..300).contains(&rendered.status) {
+                // CP-021 refused the head (SEAM-07 INV-S3-19: a range that is not the bytes read): before any byte
+                return Ok(Relayed::Response(rendered));
+            }
+            let framed = super::render::frame(&rendered, true, r.close);
+            let mut out = GetOut::new(body, framed, r.header.deadline);
+            return match exec
+                .get(&eh, parts, target, head, first, len, &mut out)
+                .await
+            {
+                Ok(()) => Ok(Relayed::Streamed {
+                    head: rendered,
+                    aborted: None,
+                }),
+                // nothing on the connection yet: the error renders as before streaming
+                Err(e) if !out.started() => Err(exec_err(e)),
+                Err(e) => {
+                    tracing::warn!(
+                        err.code = e.code.name(),
+                        rule = e.rule,
+                        "a streamed GET stopped after its head; the connection is aborted"
+                    );
+                    Ok(Relayed::Streamed {
+                        head: rendered,
+                        aborted: Some(e.code),
+                    })
+                }
+            };
         }
         // PUT
         let declared = declared_len(r.p, r.ev)?;
@@ -635,13 +680,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             .finish(peer, md5, fin.received_digest, validated)
             .await
             .map_err(exec_err)?;
-        Ok(self.adapter.render_success(
+        Ok(Relayed::Response(self.adapter.render_success(
             SuccessOutcome::PutObject {
                 etag: &committed.etag,
                 version_id: Some(committed.public_version_id.as_slice()),
             },
             &r.header.request_id,
-        ))
+        )))
     }
 }
 

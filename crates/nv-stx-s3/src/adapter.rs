@@ -243,6 +243,23 @@ pub enum SuccessOutcome<'a> {
     },
     /// `AbortMultipartUpload`: `204` with no body.
     AbortMultipartUpload,
+    /// The head of a `GetObject` whose body the front end streams after it: `GetObject`'s status and headers
+    /// (`200`, or `206` with `Content-Range`) plus `Content-Length`, the bytes that follow, and no body. The front end
+    /// frames it as head-only and then writes exactly `content_length` bytes, or aborts the connection short of them.
+    GetObjectHead {
+        /// The stored ETag bytes, rendered verbatim.
+        etag: &'a [u8],
+        /// The stored `Content-Type`; empty: none rendered.
+        content_type: &'a [u8],
+        /// The version's last-modified time, Unix milliseconds.
+        last_modified_ms: u64,
+        /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+        /// The range served: `None` for the whole object (`200`), `Some` for `206`; `content_length` is then its size.
+        range: Option<ContentRange>,
+        /// The bytes the body will carry: the object's length, or the range's.
+        content_length: u64,
+    },
     /// `ListObjectsV2`: `200` with the page's `ListBucketResult` document (§3.13). The adapter built and checked it
     /// before this call (CP-021's `list::list_document`, the step that can refuse a page), so this arm only frames it.
     ListObjectsV2 {

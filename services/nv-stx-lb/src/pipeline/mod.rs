@@ -252,6 +252,19 @@ pub(crate) struct Answer {
     pub(crate) code: AnswerCode,
     /// The classified operation, once `parse_head` succeeded.
     pub(crate) op: Option<S3OperationId>,
+    /// `Some`: the relay already wrote the response to the connection (a streamed GET; `response` is its head, for the
+    /// log). `None`: the connection frames and writes `response`.
+    pub(crate) streamed: Option<Streamed>,
+}
+
+/// A response the relay wrote to the connection itself (a streamed GET, D9-4d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Streamed {
+    /// Head and whole body written and flushed.
+    Complete,
+    /// The head went out but the body stopped short: the connection is aborted, never reused (the client sees fewer
+    /// bytes than `Content-Length`, never a complete response).
+    Aborted,
 }
 
 /// The `TraceContext` of a request the lb roots: its `RequestId` is the trace ID (SEAM-18 INV-TEL-45), namespace scope,
@@ -270,7 +283,8 @@ fn root_trace(request_id: &RequestId) -> [u8; 32] {
 
 impl<C: MonotonicClock> Pipeline<C> {
     /// The answer to one request head. `deadline` is the request's own (from its first byte); the META calls forward
-    /// what is left of it. `body` is the connection after the head: a relayed PUT reads its body from it.
+    /// what is left of it. `body` is the connection after the head: a relayed PUT reads its body from it, and a relayed
+    /// GET writes its response to it. `last`: the connection ends after this answer whatever it is (its request cap).
     ///
     /// Keep-alive (plan D2.5, SEAM-07 §3.2): the connection serves another request only when the client allows it and
     /// the stream is at the next head, i.e. the body was read to its framed end. A body left unread (a refusal before
@@ -281,11 +295,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         head: &[u8],
         request_id: RequestId,
         deadline: Deadline,
+        last: bool,
         body: &mut R,
     ) -> Answer {
         let mut counted = counted::Counted::new(body);
         let mut answer = self
-            .answer_counted(conn, head, request_id, deadline, &mut counted)
+            .answer_counted(conn, head, request_id, deadline, last, &mut counted)
             .await;
         answer.keep_alive = answer.keep_alive && counted.complete();
         answer
@@ -297,6 +312,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         head: &[u8],
         request_id: RequestId,
         deadline: Deadline,
+        last: bool,
         body: &mut counted::Counted<'_, R>,
     ) -> Answer {
         let unparsed_head_only = head.starts_with(b"HEAD ");
@@ -311,6 +327,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 stage,
                 code: code.into(),
                 op: target.op,
+                streamed: None,
             }
         };
         // 1. The endpoint, from the SNI only
@@ -352,6 +369,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     stage: Stage::Parse,
                     code: e.error().code().into(),
                     op: None,
+                    streamed: None,
                 };
             }
         };
@@ -376,6 +394,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 stage,
                 code: e.error().code().into(),
                 op: Some(p.op()),
+                streamed: None,
             }
         };
         // 3. The op gate, before any lookup
@@ -497,6 +516,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         stage: Stage::Served,
                         code: AnswerCode(None),
                         op: Some(p.op()),
+                        streamed: None,
                     },
                     Err(e) => fail(e, Stage::Relay),
                 };
@@ -515,6 +535,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     stage: Stage::Served,
                     code: AnswerCode(None),
                     op: Some(p.op()),
+                    streamed: None,
                 },
                 Err(e) => fail(e, Stage::List),
             };
@@ -607,6 +628,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                             stage: Stage::Served,
                             code: AnswerCode(None),
                             op: Some(p.op()),
+                            streamed: None,
                         },
                         Err(e) => fail(e, Stage::List),
                     };
@@ -625,6 +647,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         stage: Stage::Served,
                         code: AnswerCode(None),
                         op: Some(p.op()),
+                        streamed: None,
                     };
                 }
                 // SEAM-07 INV-S3-02: (§3.9 "Body") a PUT's grant is fetched again after the decision for the body
@@ -647,10 +670,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                     key: body_key
                         .as_ref()
                         .map(|k| k as &dyn nv_stx_s3::sigv4::SigningKeyProvider),
+                    close: !keep_alive || last,
                 };
                 // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
                 let answered = if p.op() == S3OperationId::HeadObject {
-                    self.head(r).await
+                    self.head(r).await.map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
                     let Some(pool) = self.exec.as_ref() else {
@@ -662,13 +686,31 @@ impl<C: MonotonicClock> Pipeline<C> {
                     self.relay(&exec, r, body).await
                 };
                 match answered {
-                    Ok(response) => Answer {
+                    Ok(relay::Relayed::Response(response)) => Answer {
                         response,
                         head_only: target.head_only,
                         keep_alive,
                         stage: Stage::Served,
                         code: AnswerCode(None),
                         op: Some(p.op()),
+                        streamed: None,
+                    },
+                    Ok(relay::Relayed::Streamed { head, aborted }) => Answer {
+                        response: head,
+                        head_only: target.head_only,
+                        keep_alive: keep_alive && aborted.is_none(),
+                        stage: if aborted.is_some() {
+                            Stage::Relay
+                        } else {
+                            Stage::Served
+                        },
+                        code: AnswerCode(aborted),
+                        op: Some(p.op()),
+                        streamed: Some(if aborted.is_some() {
+                            Streamed::Aborted
+                        } else {
+                            Streamed::Complete
+                        }),
                     },
                     Err(e) => fail(e, Stage::Relay),
                 }
