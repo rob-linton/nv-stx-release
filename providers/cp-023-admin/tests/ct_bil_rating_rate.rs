@@ -479,3 +479,92 @@ fn step_1_and_pricing_refusals() {
         "BIL_CURRENCY_MISMATCH"
     );
 }
+
+/// The SEAM-25 owner ruling on §3.16.2 across a plan-version boundary (nv-stx3, 7 November 2026, XO-confirmed),
+/// worked by hand. `requests.read` is priced per 1000 requests; the period is two 1 h segments, v1 then v2.
+/// Each run returns `(segment start, tier, quantity, amount)` per usage line and the total.
+#[test]
+fn the_owner_ruling_across_a_version_boundary_by_hand() {
+    let usd = Currency::lookup("USD").unwrap();
+    let h = 3_600_000_i64;
+    let p0 = 491_000 * h;
+    let price = |s| UnitPrice::parse_amount(usd, s).unwrap();
+    let tier = |up: Option<u128>, p| Tier {
+        up_to_pricing_units: up,
+        price: price(p),
+    };
+    let run = |v1: Option<Pricing>, v2: Pricing, q: [i128; 2], allowance: i128| {
+        let mut i = inputs(usd, p0, p0 + 2 * h);
+        for (k, pricing) in [(0_i64, v1), (1, Some(v2))] {
+            let (s, e) = (p0 + k * h, p0 + (k + 1) * h);
+            let mut v = version(u8::try_from(k + 1).unwrap(), usd, s, e, 1);
+            v.components = pricing.map(|p| component(0x0010, p)).into_iter().collect();
+            i.segments.push(PlanSegment {
+                start_ms: s,
+                end_ms: e,
+                rate_version: v,
+                plan: BillingPlanId::from_bytes([0x66; 16]).unwrap(),
+            });
+            i.usage.push(UsageRollup {
+                meter: MeterOrdinal(0x0010),
+                interval_start_ms: s,
+                quantity: Quantity(q[usize::try_from(k).unwrap()]),
+                state: IntervalState::Closed,
+            });
+        }
+        if allowance > 0 {
+            i.entitlements.push(EntitlementInput {
+                id: EntitlementId::from_bytes([1; 16]).unwrap(),
+                meter: MeterOrdinal(0x0010),
+                included: Quantity(allowance),
+            });
+        }
+        let r = rate(&i).unwrap();
+        let lines: Vec<(i64, u16, i128, String)> = r
+            .lines
+            .iter()
+            .map(|l| {
+                (
+                    (l.segment.unwrap().0 - p0) / h,
+                    l.tier_index.unwrap_or(0),
+                    l.quantity_base_units.unwrap(),
+                    l.amount.amount(),
+                )
+            })
+            .collect();
+        (lines, r.total.amount())
+    };
+    let s = |x: &str| x.to_owned();
+
+    // Volume: the period total of 2000 requests (2 units) passes v2's first bound, so k = 1; each segment's 1000
+    // requests price at its own version's tier 1: 1 × 1.00 + 1 × 2.00 = 3.00 (pricing the total under v2 alone
+    // would give 4.00).
+    assert_eq!(
+        run(
+            Some(Pricing::Volume(vec![tier(Some(1), "5"), tier(None, "1")])),
+            Pricing::Volume(vec![tier(Some(1), "6"), tier(None, "2")]),
+            [1000, 1000],
+            0
+        ),
+        (vec![(0, 1, 1000, s("1")), (1, 1, 1000, s("2"))], s("3"))
+    );
+
+    // The clamp: v1 has one tier, so k = 1 clamps to its tier 0: 1 × 0.50 + 1 × 2.00 = 2.50.
+    assert_eq!(
+        run(
+            Some(Pricing::Volume(vec![tier(None, "0.5")])),
+            Pricing::Volume(vec![tier(Some(1), "6"), tier(None, "2")]),
+            [1000, 1000],
+            0
+        ),
+        (vec![(0, 0, 1000, s("0.5")), (1, 1, 1000, s("2"))], s("2.5"))
+    );
+
+    // The allowance across an unpriced segment: v1 does not price the meter, so its 1000 requests consume none of
+    // the 1000 allowance; v2's 1500 take it all and 500 remain: 0.5 × 1.00 = 0.50 (consuming the allowance in v1
+    // would give 1.50).
+    assert_eq!(
+        run(None, Pricing::PerUnit(price("1")), [1000, 1500], 1000),
+        (vec![(1, 0, 500, s("0.5"))], s("0.5"))
+    );
+}
