@@ -1874,7 +1874,11 @@ impl ConnStream<'_> {
         let ft = h.frame_type();
         if other == self.id && ft == FrameType::Event {
             let ev = nv_stx_rpc::proto::exec::StreamEvent::decode(self.conn.body(n));
-            self.conn.wipe(n);
+            // a PUT window's bytes (object bytes only, already copied out by the decode) stay until the next frame
+            // overwrites them or the connection drops; every other event, and a frame that fails to decode, is wiped
+            if !ev.as_ref().is_ok_and(payload_window) {
+                self.conn.wipe(n);
+            }
             // the event is consumed: one credit back to the lb (its allowance stays at the initial window)
             if let Ok(a) = self.conn.session.grant_credit(self.id, 1)
                 && self.conn.exec(vec![a])
@@ -1937,12 +1941,16 @@ impl ConnStream<'_> {
     }
 }
 
-/// Whether an event goes out of the connection's reused packet buffer ([`Conn::send_window`]): a GET `WindowPosted`
-/// only (object bytes, a CRC and offsets). Every other event keeps its own packet, wiped after the send: `Accepted`
-/// carries the payload-channel token. Classified by event kind, never by size (the rule agreed with lane nv-stx8 for
-/// the lb's receive side).
+/// Whether an event is a payload window (`WindowPosted`: object bytes, a CRC and offsets only), the one event whose
+/// frame bytes are not wiped per frame, in both directions:
+/// - sent (a GET window): it goes out of the connection's reused packet buffer ([`Conn::send_window`]);
+/// - received (a PUT window): the receive buffer is not wiped after it, and the next frame overwrites it.
+///
+/// Every other event's frame is wiped after its send or decode: `Accepted` carries the payload-channel token.
+/// Classified by event kind, never by size (the rule agreed with lane nv-stx8 for the lb's receive side). Every buffer
+/// is wiped when its connection drops.
 #[cfg(feature = "bed-config-source")]
-fn reuses_send_buffer(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
+fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
     matches!(
         ev.event,
         Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(
@@ -1997,7 +2005,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
-        let window = reuses_send_buffer(&ev);
+        let window = payload_window(&ev);
         let body = (!window).then(|| ev.encode_to_vec());
         let Ok(len) = u32::try_from(body.as_ref().map_or_else(|| ev.encoded_len(), Vec::len))
         else {
@@ -2756,6 +2764,127 @@ mod tests {
         saw
     }
 
+    /// A Ready session's keys for an exec stream (no capability or permit key: the session rules are under test).
+    #[cfg(feature = "bed-config-source")]
+    fn ready_keys() -> ReadyKeys {
+        let node = NodeId::from_bytes([0x1E; 16]).expect("node");
+        let service = ServiceInstanceRef {
+            node,
+            role: nv_stx_types::topology::ServiceRole::Lb,
+        };
+        ReadyKeys {
+            cap_key: None,
+            permit_key: None,
+            lb: LbExecPeer {
+                service,
+                admission: nv_stx_types::context::AdmissionRef {
+                    admission: nv_stx_types::id::AdmissionId::from_bytes([0x1F; 16])
+                        .expect("admission"),
+                    generation: nv_stx_types::generation::AdmissionGeneration::new(2)
+                        .expect("generation"),
+                    service,
+                },
+                instance: proto::InstanceRef {
+                    instance_id: vec![0x1C; 16],
+                    generation: 1,
+                },
+                namespaces: nv_stx_identity::decision::codec::NamespaceScope::Pool,
+            },
+            negotiated: FeatureSet::EMPTY.with(Feature::CORE_V1),
+            lb_node: node,
+        }
+    }
+
+    /// D36 per-window cost, receive side (the rule agreed with lane nv-stx8). PRESERVE: a received PUT window's frame
+    /// bytes are not wiped (the decode copied them out; the next frame overwrites them). DENY: every other event
+    /// (`Accepted`, with its payload-channel token) and a frame that fails to decode are wiped after the decode.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn only_a_received_put_window_skips_the_per_frame_wipe() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        let (me, peer) = pair("recv-wipe");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let send = |body: &[u8]| {
+            let len = u32::try_from(body.len()).expect("len");
+            let h = FrameHeader::new(FrameType::Event, 0, id, len, DecodeLimits::PRE_HELLO)
+                .expect("hdr");
+            peer.send(&[&h.encode()[..], body].concat()).expect("event");
+            HEADER_LEN + body.len()
+        };
+        let window = px::StreamEvent {
+            event: Some(Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: 4096,
+                window: vec![0xA5; 4096],
+                crc32c: 1,
+            })),
+        };
+        let accepted = px::StreamEvent {
+            event: Some(Event::Accepted(px::Accepted {
+                payload_bind: Some(px::PayloadChannelToken {
+                    namespace: vec![1; 16],
+                    token: vec![0xEE; 32],
+                    ttl_ms: 10_000,
+                }),
+                ..Default::default()
+            })),
+        };
+        // a body whose first field claims 127 bytes where 62 remain
+        let mut garbage = vec![0u8; 64];
+        garbage[0] = 0x0A;
+        garbage[1] = 0x7F;
+        let mut io = ConnStream {
+            conn: &mut conn,
+            id,
+            stop: &stop,
+            meta: None,
+            keys: &keys,
+            pending: std::collections::VecDeque::new(),
+        };
+        // PRESERVE
+        let n = send(&window.encode_to_vec());
+        assert_eq!(io.pump().ok().flatten(), Some(window));
+        assert!(
+            io.conn.buf[HEADER_LEN..n].iter().any(|b| *b != 0),
+            "a PUT window's bytes are not wiped per frame"
+        );
+        // DENY
+        let n = send(&accepted.encode_to_vec());
+        assert_eq!(io.pump().ok().flatten(), Some(accepted));
+        assert!(
+            io.conn.buf[..n].iter().all(|b| *b == 0),
+            "Accepted's frame, its token included, is wiped"
+        );
+        let n = send(&garbage);
+        assert!(io.pump().is_err(), "an undecodable event ends the stream");
+        assert!(
+            io.conn.buf[..n].iter().all(|b| *b == 0),
+            "an undecodable frame is wiped"
+        );
+    }
+
     /// One exec stream from a liveness-strict lb while storage's operation takes 400 ms (8 of the lb's 50 ms PING
     /// intervals); `serve` runs it through `exec::serve::serving`, else on the session thread as before the fix.
     #[cfg(feature = "bed-config-source")]
@@ -2788,32 +2917,7 @@ mod tests {
         };
         assert!(!conn.feed(h, n));
         conn.wipe(n);
-        let node = NodeId::from_bytes([0x1E; 16]).expect("node");
-        let service = ServiceInstanceRef {
-            node,
-            role: nv_stx_types::topology::ServiceRole::Lb,
-        };
-        let keys = ReadyKeys {
-            cap_key: None,
-            permit_key: None,
-            lb: LbExecPeer {
-                service,
-                admission: nv_stx_types::context::AdmissionRef {
-                    admission: nv_stx_types::id::AdmissionId::from_bytes([0x1F; 16])
-                        .expect("admission"),
-                    generation: nv_stx_types::generation::AdmissionGeneration::new(2)
-                        .expect("generation"),
-                    service,
-                },
-                instance: proto::InstanceRef {
-                    instance_id: vec![0x1C; 16],
-                    generation: 1,
-                },
-                namespaces: nv_stx_identity::decision::codec::NamespaceScope::Pool,
-            },
-            negotiated: FeatureSet::EMPTY.with(Feature::CORE_V1),
-            lb_node: node,
-        };
+        let keys = ready_keys();
         let op = || std::thread::sleep(Duration::from_millis(400));
         {
             let mut io = ConnStream {
@@ -2943,7 +3047,7 @@ mod tests {
         use px::stream_event::Event;
         let ev = |e: Event| px::StreamEvent { event: Some(e) };
         // PRESERVE: a GET window (object bytes only) takes the reused buffer
-        assert!(reuses_send_buffer(&ev(Event::WindowPosted(
+        assert!(payload_window(&ev(Event::WindowPosted(
             px::WindowPosted::default()
         ))));
         // DENY: every other event, Accepted with its payload-channel token first, keeps its own wiped packet
@@ -2963,9 +3067,9 @@ mod tests {
             Event::FinalValidationPermit(px::FinalValidationPermit::default()),
             Event::CompleteParts(px::CompleteParts::default()),
         ] {
-            assert!(!reuses_send_buffer(&ev(e.clone())), "{e:?}");
+            assert!(!payload_window(&ev(e.clone())), "{e:?}");
         }
-        assert!(!reuses_send_buffer(&px::StreamEvent { event: None }));
+        assert!(!payload_window(&px::StreamEvent { event: None }));
     }
 
     #[cfg(feature = "bed-config-source")]
