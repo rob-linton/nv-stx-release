@@ -81,6 +81,9 @@ pub(crate) struct ClaimHost {
     policy: PasswordPolicy,
     /// The node realm's local login (S1.5 PR-3): the authenticator over the same store, and its attempt throttle.
     pub(crate) node_login: super::session::NodeLogin,
+    /// The product realm's login, reached only through CP-023 (S1.17 task 4). It is `None` until that dispatch exists,
+    /// so a `Cluster` login fails closed (SEAM-14 INV-AUZ-04). Tests inject a double.
+    pub(crate) product_login: Option<Arc<dyn super::session::LocalLogin>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -177,6 +180,7 @@ impl ClaimHost {
                 realm,
                 policy: PasswordPolicy::DEFAULT,
                 node_login,
+                product_login: None,
                 origin: Instant::now(),
                 wall_origin_ms,
             },
