@@ -347,3 +347,88 @@ fn ct_mgt_77_the_connection_cap_keeps_a_slot_for_uid_0() {
     g.release(1000);
     assert!(g.admit(2000));
 }
+
+/// The kinds and payloads of the journal's `0x0100` frames under `d` (the host is closed), each with the record types
+/// of its batch.
+fn audits(d: &std::path::Path) -> Vec<(Vec<u16>, nv_stx_telemetry::audit::proto::AuditEvent)> {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let s = Store::open_settled(d, NODE_BYTES).unwrap();
+    let mut out = Vec::new();
+    let mut batch = Vec::new();
+    for f in Journal::frames(&s) {
+        if f.flags & FLAG_BATCH_START != 0 {
+            batch.clear();
+        }
+        batch.push(f.clone());
+        if f.flags & FLAG_BATCH_END != 0 {
+            let types: Vec<u16> = batch.iter().map(|f| f.record_type).collect();
+            for a in batch
+                .iter()
+                .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            {
+                let ev = nv_stx_telemetry::audit::decode(&a.payload).unwrap();
+                out.push((types.clone(), ev.event().clone()));
+            }
+        }
+    }
+    out
+}
+
+/// DENY then ALLOW (WP-D0-11, SEAM-18 §3.7 and OD-TEL-23): a non-root peer's refusals write one
+/// `mgt.local_only.refused` record per uid (the repeats fold), naming the peer and never consuming the claim; uid 0's
+/// consume commits its `mgt.session.bootstrap_consumed` record in the consume batch, beside the claim and the account.
+#[test]
+fn the_claim_route_audits_refusals_folded_and_the_consume_in_its_batch() {
+    use nv_stx_telemetry::audit::kinds::{MGT_LOCAL_ONLY_REFUSED, MGT_SESSION_BOOTSTRAP_CONSUMED};
+    use nv_stx_telemetry::audit::proto::{actor::Actor as A, audit_details::Details};
+    let d = tmp("audit");
+    let (h, _) = host(&d.0);
+    for uid in [1000, 1000, 1000, 1001] {
+        let (status, _) = ask(&h, uid, &good("admin"));
+        assert_eq!(status, 403);
+    }
+    assert!(open_claim(&h), "a refused peer never burns the claim");
+    let claim_id = h.store.claim().unwrap().unwrap().claim_id;
+    let (status, body) = ask(&h, 0, &good("admin"));
+    assert_eq!(status, 201, "{body}");
+    drop(h);
+
+    let got = audits(&d.0);
+    assert_eq!(
+        got.len(),
+        3,
+        "two refusal records (uid 1000's repeats folded) and the consume"
+    );
+    for (i, uid) in [(0, 1000u32), (1, 1001)] {
+        let (types, ev) = &got[i];
+        assert_eq!(ev.kind_code, MGT_LOCAL_ONLY_REFUSED);
+        assert_eq!(
+            types,
+            &vec![crate::journal::store::AUDIT_RECORD],
+            "a refusal is its own batch"
+        );
+        assert!(matches!(&ev.actor.as_ref().unwrap().actor, Some(A::LocalPeer(p)) if p.uid == uid));
+        let Some(Details::MgtLocalOnlyRefused(r)) = &ev.details.as_ref().unwrap().details else {
+            panic!("the refusal's details");
+        };
+        assert_eq!((r.route.as_str(), r.suppressed), (LOCAL_CLAIM_PATH, 0));
+    }
+    let (types, ev) = &got[2];
+    assert_eq!(ev.kind_code, MGT_SESSION_BOOTSTRAP_CONSUMED);
+    assert_eq!(
+        types,
+        &vec![
+            nv_stx_auth::node::journal::CLAIM_RECORD_TYPE,
+            nv_stx_auth::node::journal::ACCOUNT_RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        ],
+        "the consumed claim, the administrator and the audit record are one batch"
+    );
+    assert!(matches!(&ev.actor.as_ref().unwrap().actor, Some(A::NodeRoot(r)) if r.uid == 0));
+    let t = ev.target.as_ref().unwrap();
+    assert_eq!(t.resource_id, claim_id.as_bytes().to_vec());
+    assert_eq!(
+        ev.stream.as_ref().unwrap().scope.as_ref().unwrap().node_id,
+        node().as_bytes().to_vec()
+    );
+}
