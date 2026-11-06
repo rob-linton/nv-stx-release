@@ -1,6 +1,7 @@
 //! The M0 §6.2 deny patterns for committed evidence (WP-M0-02 task 3, F40), shared by `cargo xtask check-secrets`
 //! (the CI gate over `evidence/`) and the run publisher (`publish`), so both enforce one list. A scan reports the
-//! pattern name and the line number only, never the matched text.
+//! pattern name and the line number only, never the matched text. One scan is the publisher's alone:
+//! [`scan_hardware_ids`] (a six-octet MAC address), which `check-secrets` does not run over committed evidence.
 
 use regex::Regex;
 
@@ -172,14 +173,15 @@ mod tests {
     }
 
     /// The 4 November 2026 MAC rule: MACs are found on the right lines (either separator, upper or lower case, behind a
-    /// label, before a suffix); times, IPv6 addresses, fingerprints, eight- and seven-octet runs and mixed separators
-    /// are not.
+    /// label, before a suffix). Times, fingerprints and package versions are clean. The MAC-derived forms that
+    /// redact.py's later rules catch (an EUI-64 IPv6 address, an eight-octet ID, a seven-octet client-id, mixed
+    /// separators) are outside this rule, so this scan does not refuse them (a stated gap, not a clean bill).
     #[test]
     fn mac_addresses_hit_and_near_misses_do_not() {
-        // Built from parts so this source file never holds a whole MAC.
-        let m = |s: &str| ["a0", "88", "c2", "46", "0b", "1e"].join(s);
+        // RFC 7042 documentation values (00-00-5E-00-53-00..FF), never a capture; built from parts.
+        let m = |s: &str| ["00", "00", "5e", "00", "53", "01"].join(s);
         let text = format!(
-            "nic p0 {}\nmac:{}\nlink {}-eth0\n{}\nclean 12:34:56 fe80::a288:c2ff:fe46:b1e\n",
+            "nic p0 {}\nmac:{}\nlink {}-eth0\n{}\nclean 12:34:56\n",
             m(":"),
             m(":"),
             m("-"),
@@ -197,15 +199,24 @@ mod tests {
         let fp32 = ["ab"; 32].join(":");
         let eight = format!("{}:01:02", m(":"));
         let seven = format!("01:{}", m(":"));
-        let mixed = "a0:88-c2:46:0b:1e";
+        let mixed = "00:00-5e:00:53:01";
         let clean = format!(
-            "sha256 Fingerprint={fp32}\nguid {eight}\nclient-id {seven}\n{mixed}\n\
+            "sha256 Fingerprint={fp32}\n\
              pkg doca-devel 1-3.5.0098-1.26.07.0.7.7.bf.4.16.0.14075\n2026-11-06T17:22:32Z\n"
         );
         assert!(
             scan_hardware_ids(&clean).is_empty(),
             "{:?}",
             scan_hardware_ids(&clean)
+        );
+        // outside this rule (redact.py's eui64-ipv6, eight-octet-id, mac-in-run, mac-mixed-sep): not refused here
+        let outside = format!(
+            "inet6 fe80::200:5eff:fe00:5301/64\nguid {eight}\nclient-id {seven}\n{mixed}\n"
+        );
+        assert!(
+            scan_hardware_ids(&outside).is_empty(),
+            "{:?}",
+            scan_hardware_ids(&outside)
         );
     }
 

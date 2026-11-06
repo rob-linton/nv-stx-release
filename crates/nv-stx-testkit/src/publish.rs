@@ -5,7 +5,9 @@
 //! - Every text file and the record are scanned with the shared deny patterns (`crate::secrets`, M0 §6.2). Any hit
 //!   refuses publication and names the file and line, never the match. `secrets_removed` is set only after a clean
 //!   scan. Since SEAM-01 0.22 the same holds for the identifier patterns (`crate::secrets::IDENTIFIER_PATTERNS`,
-//!   INV-WS-58), with no grandfathering for a new run.
+//!   INV-WS-58), with no grandfathering for a new run. A six-octet MAC address refuses it too
+//!   (`crate::secrets::scan_hardware_ids`, the XO's redaction ruling of 4 November 2026); other MAC-derived forms
+//!   and serials are not checked here.
 //! - A published run directory is never rewritten (M0 F76). The directory is staged and renamed into place, so a
 //!   failure leaves nothing half-published.
 //! - The final record must pass `evidence::validate`.
@@ -25,7 +27,7 @@ fn refuse_matches(e: &mut Vec<String>, file: &str, text: &str) {
             "{file}:{line}: identifier pattern `{pat}` (name the machine by role, for example `x86-builder`)"
         ));
     }
-    // the XO's redaction ruling of 4 November 2026 (M0 §6.2): a hardware identifier never leaves in a published run
+    // the XO's redaction ruling of 4 November 2026 (M0 §6.2): a six-octet MAC address never leaves in a published run
     for (pat, line) in crate::secrets::scan_hardware_ids(text) {
         e.push(format!(
             "{file}:{line}: hardware identifier `{pat}` (redact it before publication)"
@@ -334,7 +336,8 @@ mod tests {
     #[test]
     fn mac_address_in_a_blob_refuses_publication() {
         let r = root("mac");
-        let mac = ["a0", "88", "c2", "46", "0b", "1e"].join(":");
+        // an RFC 7042 documentation value, never a capture
+        let mac = ["00", "00", "5e", "00", "53", "01"].join(":");
         let bad = Blob {
             name: "workload.stdout".into(),
             bytes: format!("EX02 inventory OBSERVED platform: nic p0 {mac}\n").into_bytes(),
