@@ -345,7 +345,8 @@ impl LaneSync {
             if s.failed {
                 return Err(flush_failed());
             }
-            // SEAM-04 INV-PF-11, INV-PF-43: durable only below a synced length sampled before its sync started
+            // SEAM-04 INV-PF-11: durable only below a synced length sampled before its sync started
+            // SEAM-04 INV-PF-43: that sync covers every byte from the segment start to the record's end
             if s.synced >= end {
                 return Ok(s.seq);
             }
