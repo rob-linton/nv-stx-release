@@ -7341,6 +7341,8 @@ mod tests {
             "EnrollmentClaimId",
             "AuditEventId",
             "RealmId",
+            // the upload session ID (S1.7 PR-1, XO ruling Q1 of 7 November 2026, code first)
+            "PackageUploadId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -7375,9 +7377,11 @@ mod tests {
         assert_eq!(
             l.mint_kinds().get("nv-stx-agent").cloned(),
             Some(
-                ["0x000F", "0x0010", "0x0018", "0x001B", "0x00A3", "0x00D0"]
-                    .map(String::from)
-                    .to_vec()
+                [
+                    "0x000F", "0x0010", "0x0018", "0x001B", "0x004E", "0x00A3", "0x00D0"
+                ]
+                .map(String::from)
+                .to_vec()
             )
         );
     }

@@ -16,7 +16,13 @@ pub mod dev;
 pub mod footprint;
 pub mod health;
 pub mod meta;
+pub mod package;
 pub mod upgrade;
+
+/// The management API ABI the agent implements: the `major.minor` that an artifact manifest's `abi.mgmt_api`
+/// (SEAM-19 §3.14) must name for step 6 to pass (SEAM-17 §5); the routes are served under `/v1`. It is NOT
+/// [`SEAM_VERSION`], so editing the seam document never changes which artifacts a node admits.
+pub const MGMT_API_ABI: &str = "1.0";
 
 /// The management problem document (SEAM-17 §3.8 uses SEAM-20 §3.21 unchanged). Defined once, in `nv-stx-errors`
 /// (SEAM-20 §3.1 `map/problem.rs`), and re-exported here so management code has one import path.

@@ -60,6 +60,17 @@ fn node_facts(s: &ProbeSnapshot) -> NodeFacts {
     }
 }
 
+/// The ABIs this binary itself implements, by manifest `abi` key: the management API it serves (SEAM-17 §5
+/// `MGMT_API_ABI`), which SEAM-19 §3.15 step 6 compares an artifact's `abi.mgmt_api` with.
+pub(crate) fn binary_abis() -> std::collections::BTreeMap<String, Vec<String>> {
+    [(
+        "mgmt_api".to_owned(),
+        vec![nv_stx_mgmt_api::MGMT_API_ABI.to_owned()],
+    )]
+    .into_iter()
+    .collect()
+}
+
 /// THE one constructor: the preflight against `bom`, then both fact sets from the one snapshot, with
 /// `PlatformFacts.card` from the admitting BOM's slug. Never build either fact set elsewhere.
 ///
@@ -84,8 +95,8 @@ pub(crate) fn admit(
         // the slug the admitting BOM binds to the part, PSID and generation just compared (never a probe value); empty
         // when a generic-host BOM admitted the node (SEAM-19 §3.28.2: a generic host has no card)
         card: bom.card_slug.clone(),
-        // the installed set is the journal's, read with it (later slice); none at the preflight
-        installed_abis: Default::default(),
+        // the journal's installed set joins this binary's own ABIs in a later slice
+        installed_abis: binary_abis(),
         installed_dependencies: Vec::new(),
     };
     Ok((node, platform))

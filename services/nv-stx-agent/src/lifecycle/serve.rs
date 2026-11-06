@@ -200,7 +200,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         Err(e) => return terminal(None, exit::INTERNAL, None, &e),
     };
     // the preflight runs before READY and before any role starts (SEAM-19 §3.27)
-    let binds = match preflight(&a) {
+    let (binds, platform) = match preflight(&a) {
         Ok(b) => b,
         Err(e) => return terminal(Some(&notifier), e.exit_code(), e.code(), &e),
     };
@@ -264,6 +264,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             Ok(h) => h,
             Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
         };
+    // the packages store behind the upload routes (S1.7 PR-1)
+    #[cfg(feature = "bed-probe-root")]
+    let bed_state = a.state_root.as_deref();
+    #[cfg(not(feature = "bed-probe-root"))]
+    let bed_state = None;
+    let claim_host = claim_host.with_packages(mgmt::package::open_for_node(
+        bed_state,
+        platform,
+        now.saturating_mul(1000),
+    ));
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),
@@ -426,8 +436,16 @@ pub(crate) fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
 }
 
 /// Steps 5-8: `node.toml`, the preset's BOM, the probe snapshot and the preflight. Returns `node.toml`'s
-/// `[management] bind` addresses.
-pub(crate) fn preflight(a: &ServeArgs) -> Result<Vec<std::net::SocketAddr>, StartupError> {
+/// `[management] bind` addresses and the admitted platform facts.
+pub(crate) fn preflight(
+    a: &ServeArgs,
+) -> Result<
+    (
+        Vec<std::net::SocketAddr>,
+        nv_stx_package::verify::PlatformFacts,
+    ),
+    StartupError,
+> {
     let loaded = bootstrap::load(&a.config)?;
     #[cfg(feature = "bed-probe-root")]
     let share = a
@@ -448,9 +466,9 @@ pub(crate) fn preflight(a: &ServeArgs) -> Result<Vec<std::net::SocketAddr>, Star
     #[cfg(not(feature = "bed-probe-root"))]
     let prober = probe::PlatformProber::production();
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
-    // the admitted fact sets feed steps 3-10 (journal, identity, artifact verification) in later slices
-    let (_node, _platform) = facts::admit(&bom, &snapshot)?;
-    Ok(loaded.config.management.bind)
+    // the admitted platform facts are the ones artifact verification checks (S1.7 PR-1); the node facts feed later slices
+    let (_node, platform) = facts::admit(&bom, &snapshot)?;
+    Ok((loaded.config.management.bind, platform))
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

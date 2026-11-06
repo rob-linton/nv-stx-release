@@ -1,0 +1,943 @@
+//! Package upload sessions on `agent.mgmt` (SEAM-17 §3.14.2; SEAM-19 §3.9, §3.15; WP-D0-07 S1.7 PR-1): reserve,
+//! chunk, inspect, complete (verify and stage) and abort under `/v1/system/plugin-packages/uploads`.
+//!
+//! - **Authority.** Every upload route needs an unrestricted session of a `node.admin` (the claim's restricted
+//!   host-maintenance session is `AUZ_DENIED`, XO ruling Q5). A session belongs to the principal that reserved it; any
+//!   other caller gets the concealed 404.
+//! - **Kinds.** Every `artifact_kind` except `debug-tool`, which needs development mode (`MGT_DEV_MODE_REQUIRED`).
+//! - **Chunks.** At most [`MAX_CHUNK_BYTES`] each, digest-checked before the range is recorded; identical overlapping
+//!   bytes are idempotent, different bytes `MGT_UPLOAD_RANGE_CONFLICT`; at most four writes per session at once.
+//! - **Complete** answers 202 and verifies in the background (SEAM-19 §3.15 steps 2-14, production mode, the trust
+//!   policy at [`PRODUCTION_TRUST_POLICY`]), then checks the verified manifest against the reservation (step 1,
+//!   `DEP_UPLOAD_UNBOUND`). A verified tree is renamed into `staged/<artifact-digest>/`: inert, nothing installed.
+//!   Anything else leaves nothing staged. The client polls `GET` for `verified` or `failed`.
+//!
+//! Residuals (in the PR body): sessions are in memory (the `0x8030` record is PR-2), so a restart reclaims every
+//! upload; no `0x0040` operation for the 202; idempotency replay is in memory; the verification clock is the start-up
+//! system clock plus the monotonic clock, not SEAM-06 trusted time; development-mode (unsigned) uploads are refused
+//! like production; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
+//! logged with `tracing`, not audited.
+
+use std::collections::HashMap;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
+use nv_stx_auth::session::{Restriction, VerifiedSession};
+use nv_stx_errors::{ErrorCode, auz, dep, err, mgt, registry};
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_mgmt_api::package::{
+    ByteRange, CHUNK_SHA256_HEADER, DEFAULT_EXPIRES_IN_S, MAX_EXPIRES_IN_S, MAX_TOTAL_SIZE,
+    UPLOADS_PATH, UploadFailure, UploadReservation, UploadSession, UploadState, VerificationResult,
+};
+use nv_stx_package::verify::{
+    AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, verify_stream,
+};
+use nv_stx_package::{TrustPolicy, VerifyError, sha256};
+use nv_stx_types::ArtifactKind;
+use nv_stx_types::id::{PackageUploadId, PrincipalId};
+use tokio::io::AsyncRead;
+
+use super::listener::OsEntropy;
+use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
+use super::session::{Answer, Head, read_body};
+
+/// The production packages directory (SEAM-19 §3.9; `nvstx-agent` 0750, created by the core `tmpfiles.d`).
+pub(crate) const PRODUCTION_PACKAGES_DIR: &str = "/var/lib/nv-stx/packages";
+/// The production trust policy (XO ruling Q4; seam note in the PR body).
+pub(crate) const PRODUCTION_TRUST_POLICY: &str = "/etc/nv-stx/trust/policy.json";
+/// The chunk bound (interim: below SEAM-17's 8 MiB default because a chunk is held in memory once).
+pub(crate) const MAX_CHUNK_BYTES: u32 = 1024 * 1024;
+/// [`MAX_CHUNK_BYTES`] as a length.
+const MAX_CHUNK_LEN: usize = 1024 * 1024;
+/// Chunk writes per session at once (SEAM-17 §3.14.2).
+const MAX_CHUNKS_IN_FLIGHT: usize = 4;
+/// Sessions in any state (interim aggregate bound; a terminal one is dropped by `DELETE`).
+const MAX_SESSIONS: usize = 32;
+/// Reserved bytes of open and completing sessions together (interim staging budget).
+const RESERVED_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
+/// The unpacked bytes one verification may stage, enforced by [`DirSink`] as each file begins (review H1: the verifier
+/// streams files into the sink before the signature is checked, so this bound is the only one before step 10).
+const STAGING_BUDGET: u64 = MAX_TOTAL_SIZE;
+/// The free space a staged file must leave on the packages filesystem (it also holds the journal and audit).
+const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
+/// The artifact's file inside its upload directory.
+const ARTIFACT_FILE: &str = "artifact";
+
+/// The node's packages store (SEAM-19 §3.9): [`PRODUCTION_PACKAGES_DIR`] and [`PRODUCTION_TRUST_POLICY`], or on a bed
+/// (`bed_state`, the test-only state root) `<state>/packages` and `<state>/trust/policy.json`. `None`, with a warning,
+/// when it cannot be opened: the agent still serves management, and the upload routes answer dependency_unavailable.
+pub(crate) fn open_for_node(
+    bed_state: Option<&Path>,
+    platform: PlatformFacts,
+    wall_origin_ms: u64,
+) -> Option<Arc<PackageHost>> {
+    let (dir, trust) = bed_state.map_or_else(
+        || {
+            (
+                PathBuf::from(PRODUCTION_PACKAGES_DIR),
+                PathBuf::from(PRODUCTION_TRUST_POLICY),
+            )
+        },
+        |s| (s.join("packages"), s.join("trust").join("policy.json")),
+    );
+    match PackageHost::open(&dir, trust, platform, wall_origin_ms) {
+        Ok(p) => Some(Arc::new(p)),
+        Err(e) => {
+            tracing::warn!(
+                f.path = %dir.display(),
+                error = %e,
+                "the packages store is unavailable; the upload routes answer dependency_unavailable"
+            );
+            None
+        }
+    }
+}
+
+/// The packages store and its upload sessions.
+pub(crate) struct PackageHost {
+    uploads: PathBuf,
+    staged: PathBuf,
+    trust_path: PathBuf,
+    platform: PlatformFacts,
+    origin: Instant,
+    wall_origin_ms: u64,
+    inner: Mutex<Inner>,
+}
+
+impl std::fmt::Debug for PackageHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackageHost")
+            .field("uploads", &self.uploads)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    sessions: HashMap<String, Upload>,
+    /// (principal, Idempotency-Key) → (the reservation body's SHA-256, upload ID), while the session exists.
+    keys: HashMap<(String, String), ([u8; 32], String)>,
+}
+
+struct Upload {
+    owner: PrincipalId,
+    key: (String, String),
+    reservation: UploadReservation,
+    state: UploadState,
+    received: Vec<ByteRange>,
+    in_flight: Vec<ByteRange>,
+    /// On the monotonic clock.
+    expires_ms: u64,
+    file: Arc<File>,
+    verification: Option<VerificationResult>,
+    failure: Option<UploadFailure>,
+}
+
+/// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
+/// Whether the agent may verify under `policy`: never a `fixture`-class policy, except in a build with the sealed
+/// test feature `bed-probe-root`, whose bed reads the policy from its state root.
+fn admissible_policy(policy: &TrustPolicy) -> bool {
+    // SEAM-19 INV-DEP-52: no card accepts a fixture policy; dropped, production verification refuses at step 10
+    cfg!(feature = "bed-probe-root") || policy.acceptable_on_card()
+}
+
+fn ensure_dir(d: &Path) -> io::Result<()> {
+    match DirBuilder::new().mode(0o750).create(d) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }?;
+    if fs::symlink_metadata(d)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{} is not a directory",
+            d.display()
+        )))
+    }
+}
+
+/// The code a refusal renders, by name from the registry (never a second local spelling).
+fn name(code: ErrorCode) -> String {
+    registry::lookup(code).map_or_else(String::new, |e| e.name().to_owned())
+}
+
+impl PackageHost {
+    /// The store under `root` (`uploads/` and `staged/` are created 0750 if absent). Upload directories and staging
+    /// left by an earlier process are reclaimed: sessions are in memory, so nothing can reach them.
+    ///
+    /// # Errors
+    /// `root` is missing or not a directory, or a subdirectory cannot be created.
+    pub(crate) fn open(
+        root: &Path,
+        trust_path: PathBuf,
+        platform: PlatformFacts,
+        wall_origin_ms: u64,
+    ) -> io::Result<Self> {
+        if !fs::symlink_metadata(root)?.is_dir() {
+            return Err(io::Error::other(format!(
+                "{} is not a directory",
+                root.display()
+            )));
+        }
+        let (uploads, staged) = (root.join("uploads"), root.join("staged"));
+        ensure_dir(&uploads)?;
+        ensure_dir(&staged)?;
+        for e in fs::read_dir(&uploads)?.flatten() {
+            let _ = fs::remove_dir_all(e.path());
+        }
+        for e in fs::read_dir(&staged)?.flatten() {
+            if e.file_name().to_string_lossy().starts_with(".tmp-") {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+        Ok(Self {
+            uploads,
+            staged,
+            trust_path,
+            platform,
+            origin: Instant::now(),
+            wall_origin_ms,
+            inner: Mutex::new(Inner::default()),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Seconds since the Unix epoch for the verifier's step 12: the start-up system clock plus the monotonic clock
+    /// (no SEAM-06 trusted time in the agent yet; residual).
+    fn now_unix_s(&self) -> u64 {
+        self.wall_origin_ms.saturating_add(self.now_ms()) / 1000
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // a poisoned lock only means a panicking request; the map itself is never left half-written
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn dir_of(&self, id: &str) -> PathBuf {
+        self.uploads.join(id)
+    }
+
+    /// Open sessions past their expiry become `expired`, and their bytes are reclaimed.
+    fn expire(&self, inner: &mut Inner) {
+        let now = self.now_ms();
+        for (id, u) in &mut inner.sessions {
+            if u.state == UploadState::Open && now >= u.expires_ms {
+                u.state = UploadState::Expired;
+                u.received.clear();
+                let _ = fs::remove_dir_all(self.uploads.join(id));
+            }
+        }
+    }
+
+    fn view(&self, id: &str, u: &Upload) -> Option<UploadSession> {
+        Some(UploadSession {
+            upload_id: id.to_owned(),
+            reservation: u.reservation.clone(),
+            state: u.state,
+            received: u.received.clone(),
+            max_chunk_bytes: MAX_CHUNK_BYTES,
+            expires_at: Rfc3339Millis::from_unix_millis(
+                self.wall_origin_ms.saturating_add(u.expires_ms),
+            )?,
+            verification: u.verification.clone(),
+            failure: u.failure.clone(),
+        })
+    }
+
+    fn answer(&self, status: u16, id: &str, u: &Upload) -> Answer {
+        self.view(id, u)
+            .and_then(|v| serde_json::to_vec(&v).ok())
+            .map_or_else(
+                || Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+                |b| Answer::Json(status, b),
+            )
+    }
+
+    /// The session `id` of `owner`; another principal's session is the concealed 404, like an absent one.
+    fn owned<'a>(
+        inner: &'a mut Inner,
+        id: &str,
+        owner: PrincipalId,
+    ) -> Result<&'a mut Upload, Answer> {
+        match inner.sessions.get_mut(id) {
+            // SEAM-17 INV-MGT-09: a foreign session and an absent one are the same answer
+            Some(u) if u.owner == owner => Ok(u),
+            _ => Err(Answer::Refused(Refusal::problem(
+                err::ERR_CONCEALED_NOT_FOUND,
+            ))),
+        }
+    }
+
+    /// `POST .../uploads`.
+    fn reserve(&self, owner: PrincipalId, key: &str, body: &[u8]) -> Answer {
+        let refuse = |r: Refusal| Answer::Refused(r);
+        let malformed = || refuse(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return malformed();
+        };
+        if !value.is_object() {
+            return malformed();
+        }
+        let Ok(r) = serde_json::from_value::<UploadReservation>(value) else {
+            return malformed();
+        };
+        if r.total_size == 0 {
+            return refuse(Refusal::field("total_size"));
+        }
+        if r.total_size > MAX_TOTAL_SIZE {
+            return refuse(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+        }
+        let expires_in_s = r.expires_in_s.unwrap_or(DEFAULT_EXPIRES_IN_S);
+        if expires_in_s == 0 || expires_in_s > MAX_EXPIRES_IN_S {
+            return refuse(Refusal::field("expires_in_s"));
+        }
+        // SEAM-17 OD-MGT-05: a debug tool is accepted only in development mode, which this host does not serve yet
+        if r.artifact_kind == ArtifactKind::DebugTool {
+            return refuse(Refusal::problem(mgt::MGT_DEV_MODE_REQUIRED));
+        }
+        let digest = sha256(body);
+        let idem = (owner.to_text(), key.to_owned());
+        let mut inner = self.lock();
+        self.expire(&mut inner);
+        // SEAM-17 INV-MGT-10: the same key and body replay; a different body is a conflict and nothing runs
+        if let Some((d, id)) = inner.keys.get(&idem).cloned() {
+            if d != digest {
+                return refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REUSED));
+            }
+            return match inner.sessions.get(&id) {
+                Some(u) => self.answer(201, &id, u),
+                None => refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REUSED)),
+            };
+        }
+        let reserved: u64 = inner
+            .sessions
+            .values()
+            .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
+            .map(|u| u.reservation.total_size)
+            .sum();
+        if inner.sessions.len() >= MAX_SESSIONS
+            || reserved.saturating_add(r.total_size) > RESERVED_BUDGET
+        {
+            return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
+        }
+        // SEAM-02 INV-DM-24: an unavailable CSPRNG yields no ID
+        let Ok(id) =
+            PackageUploadId::generate(&mut OsEntropy(aws_lc_rs::rand::SystemRandom::new()))
+        else {
+            return refuse(Refusal::problem(err::ERR_INTERNAL));
+        };
+        let id = id.to_text();
+        let dir = self.dir_of(&id);
+        let file = DirBuilder::new()
+            .mode(0o750)
+            .create(&dir)
+            .and_then(|()| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o640)
+                    .open(dir.join(ARTIFACT_FILE))
+            })
+            .and_then(|f| f.set_len(r.total_size).map(|()| f));
+        let file = match file {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                tracing::warn!(error = %e, "package upload: the upload file could not be created");
+                return refuse(Refusal::problem(err::ERR_INTERNAL));
+            }
+        };
+        let u = Upload {
+            owner,
+            key: idem.clone(),
+            expires_ms: self
+                .now_ms()
+                .saturating_add(u64::from(expires_in_s).saturating_mul(1000)),
+            reservation: r,
+            state: UploadState::Open,
+            received: Vec::new(),
+            in_flight: Vec::new(),
+            file: Arc::new(file),
+            verification: None,
+            failure: None,
+        };
+        tracing::info!(
+            f.upload_id = %id,
+            f.principal_id = %owner.to_text(),
+            f.total_size = u.reservation.total_size,
+            "package upload reserved"
+        );
+        let answer = self.answer(201, &id, &u);
+        inner.keys.insert(idem, (digest, id.clone()));
+        inner.sessions.insert(id, u);
+        answer
+    }
+
+    /// `GET .../uploads/{id}`.
+    fn inspect(&self, owner: PrincipalId, id: &str) -> Answer {
+        let mut inner = self.lock();
+        self.expire(&mut inner);
+        match Self::owned(&mut inner, id, owner) {
+            Ok(u) => self.answer(200, id, u),
+            Err(a) => a,
+        }
+    }
+
+    /// `DELETE .../uploads/{id}`: an open session is aborted and its bytes reclaimed; a settled one is forgotten (a
+    /// staged tree stays).
+    fn abort(&self, owner: PrincipalId, id: &str) -> Answer {
+        let mut inner = self.lock();
+        self.expire(&mut inner);
+        let state = match Self::owned(&mut inner, id, owner) {
+            Ok(u) => u.state,
+            Err(a) => return a,
+        };
+        if state == UploadState::Completing {
+            return Answer::Refused(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
+        }
+        if let Some(u) = inner.sessions.remove(id) {
+            inner.keys.remove(&u.key);
+        }
+        let _ = fs::remove_dir_all(self.dir_of(id));
+        tracing::info!(f.upload_id = %id, "package upload removed");
+        Answer::NoContent
+    }
+
+    /// `PUT .../uploads/{id}/chunks/{offset}`.
+    async fn chunk<S: AsyncRead + Unpin>(
+        &self,
+        s: &mut S,
+        head: &Head,
+        owner: PrincipalId,
+        id: &str,
+        offset: &str,
+    ) -> Answer {
+        let refuse = |r: Refusal| Answer::Refused(r);
+        // a canonical decimal: no sign, no leading zero
+        let Some(offset) = (!offset.is_empty()
+            && offset.bytes().all(|b| b.is_ascii_digit())
+            && (offset == "0" || !offset.starts_with('0')))
+        .then(|| offset.parse::<u64>().ok())
+        .flatten() else {
+            return refuse(Refusal::field("offset"));
+        };
+        let expected = match head.headers.all(CHUNK_SHA256_HEADER).as_slice() {
+            [h] if h.len() == 64
+                && h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                (*h).to_owned()
+            }
+            _ => return refuse(Refusal::field(CHUNK_SHA256_HEADER)),
+        };
+        let len = head.declared;
+        if len == 0 {
+            return refuse(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
+        }
+        if len > MAX_CHUNK_LEN {
+            return refuse(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+        }
+        let Some(end) = u64::try_from(len).ok().and_then(|l| offset.checked_add(l)) else {
+            return refuse(Refusal::field("offset"));
+        };
+        let range = ByteRange { start: offset, end };
+        // the range is checked and claimed before a byte of the body is read
+        let (file, overlaps) = {
+            let mut inner = self.lock();
+            self.expire(&mut inner);
+            let u = match Self::owned(&mut inner, id, owner) {
+                Ok(u) => u,
+                Err(a) => return a,
+            };
+            match u.state {
+                UploadState::Open => {}
+                UploadState::Expired => return refuse(Refusal::problem(mgt::MGT_UPLOAD_EXPIRED)),
+                _ => return refuse(Refusal::problem(mgt::MGT_UPLOAD_RANGE_CONFLICT)),
+            }
+            if end > u.reservation.total_size {
+                return refuse(Refusal::field("offset"));
+            }
+            // Per SEAM-17 §3.14.2, at most four writes at once, and never two over the same bytes
+            if u.in_flight.len() >= MAX_CHUNKS_IN_FLIGHT
+                || u.in_flight.iter().any(|r| overlap(*r, range).is_some())
+            {
+                return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
+            }
+            u.in_flight.push(range);
+            let overlaps: Vec<ByteRange> = u
+                .received
+                .iter()
+                .filter_map(|r| overlap(*r, range))
+                .collect();
+            (Arc::clone(&u.file), overlaps)
+        };
+        let _claim = Claimed {
+            host: self,
+            id,
+            range,
+        };
+        let body = match read_body(s, head, MAX_CHUNK_LEN).await {
+            Ok(b) => b,
+            Err(r) => return refuse(r),
+        };
+        // Per SEAM-17 §3.14.2, the digest is checked before the range is recorded
+        if hex(&sha256(&body)) != expected {
+            return refuse(Refusal::field(CHUNK_SHA256_HEADER));
+        }
+        let written =
+            tokio::task::spawn_blocking(move || write_chunk(&file, offset, &body, &overlaps))
+                .await
+                .unwrap_or(Err(ChunkError::Io));
+        match written {
+            Ok(()) => {}
+            Err(ChunkError::Conflict) => {
+                return refuse(Refusal::problem(mgt::MGT_UPLOAD_RANGE_CONFLICT));
+            }
+            Err(ChunkError::Io) => return refuse(Refusal::problem(err::ERR_INTERNAL)),
+        }
+        let mut inner = self.lock();
+        match inner.sessions.get_mut(id) {
+            Some(u) if u.state == UploadState::Open => {
+                merge(&mut u.received, range);
+                self.answer(200, id, u)
+            }
+            // aborted or expired while the bytes were written: nothing is recorded
+            Some(u) if u.state == UploadState::Expired => {
+                refuse(Refusal::problem(mgt::MGT_UPLOAD_EXPIRED))
+            }
+            _ => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+        }
+    }
+
+    /// `POST .../uploads/{id}/complete`: 202, and the verification runs on its own thread.
+    fn complete(self: &Arc<Self>, owner: PrincipalId, id: &str) -> Answer {
+        let mut inner = self.lock();
+        self.expire(&mut inner);
+        // review H1: one verification stages at a time, so the staging budget is also the aggregate one
+        let busy = inner
+            .sessions
+            .iter()
+            .any(|(k, u)| k != id && u.state == UploadState::Completing);
+        let u = match Self::owned(&mut inner, id, owner) {
+            Ok(u) => u,
+            Err(a) => return a,
+        };
+        match u.state {
+            UploadState::Open => {}
+            // a repeated complete answers the session as it is
+            UploadState::Completing | UploadState::Verified | UploadState::Failed => {
+                return self.answer(202, id, u);
+            }
+            UploadState::Expired | UploadState::Aborted => {
+                return Answer::Refused(Refusal::problem(mgt::MGT_UPLOAD_EXPIRED));
+            }
+        }
+        if !u.in_flight.is_empty() {
+            return Answer::Refused(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
+        }
+        if busy {
+            return Answer::Refused(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
+        }
+        // SEAM-19 INV-DEP-13: only a fully received artifact is verified; nothing partial is ever staged
+        let whole = ByteRange {
+            start: 0,
+            end: u.reservation.total_size,
+        };
+        if u.received.as_slice() != [whole] {
+            return Answer::Refused(Refusal::problem(mgt::MGT_UPLOAD_RANGE_CONFLICT));
+        }
+        u.state = UploadState::Completing;
+        let answer = self.answer(202, id, u);
+        let (host, upload) = (Arc::clone(self), id.to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("nvstx-pkg-verify".to_owned())
+            .spawn(move || host.verify(&upload));
+        if spawned.is_err() {
+            u.state = UploadState::Failed;
+            u.failure = Some(UploadFailure {
+                code: name(err::ERR_INTERNAL),
+                step: None,
+                detail: "the verification could not start".to_owned(),
+            });
+        }
+        answer
+    }
+
+    /// Verifies the complete upload `id` and settles its session.
+    fn verify(&self, id: &str) {
+        let Some(reservation) = self.lock().sessions.get(id).map(|u| u.reservation.clone()) else {
+            return;
+        };
+        let outcome = self.verify_and_stage(id, &reservation);
+        let _ = fs::remove_dir_all(self.dir_of(id));
+        let mut inner = self.lock();
+        let Some(u) = inner.sessions.get_mut(id) else {
+            return;
+        };
+        match outcome {
+            Ok(v) => {
+                tracing::info!(
+                    f.upload_id = %id,
+                    f.artifact_digest = %v.artifact_digest,
+                    "package upload verified and staged"
+                );
+                u.state = UploadState::Verified;
+                u.verification = Some(v);
+            }
+            Err(f) => {
+                tracing::warn!(
+                    f.upload_id = %id,
+                    f.code = %f.code,
+                    f.step = ?f.step,
+                    "package upload refused"
+                );
+                u.state = UploadState::Failed;
+                u.failure = Some(f);
+            }
+        }
+    }
+
+    fn verify_and_stage(
+        &self,
+        id: &str,
+        reservation: &UploadReservation,
+    ) -> Result<VerificationResult, UploadFailure> {
+        let internal = |detail: &str| UploadFailure {
+            code: name(err::ERR_INTERNAL),
+            step: None,
+            detail: detail.to_owned(),
+        };
+        // a missing or unreadable trust policy verifies with none: production then refuses DEP_SIGNATURE_REQUIRED
+        let trust = fs::read(&self.trust_path)
+            .ok()
+            .and_then(|b| TrustPolicy::from_json(&b).ok())
+            .filter(admissible_policy);
+        let artifact = File::open(self.dir_of(id).join(ARTIFACT_FILE))
+            .map_err(|_| internal("the uploaded artifact could not be read"))?;
+        let tmp = self.staged.join(format!(".tmp-{id}"));
+        let _ = fs::remove_dir_all(&tmp);
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&tmp)
+            .map_err(|_| internal("the staging directory could not be created"))?;
+        let mut sink = DirSink::new(tmp.clone(), STAGING_BUDGET, STAGING_FREE_FLOOR);
+        // SEAM-19 INV-DEP-11: production policy only (development uploads are a residual)
+        let policy = VerificationPolicy {
+            mode: AdmissionMode::Production,
+            trust: trust.as_ref(),
+            platform: &self.platform,
+            staging_budget_bytes: STAGING_BUDGET,
+            expected_digest: Some(reservation.expected_digest),
+            now_unix_s: Some(self.now_unix_s()),
+        };
+        let verified = verify_stream(BufReader::new(artifact), &policy, &mut sink);
+        drop(sink);
+        let discard = |f: UploadFailure| {
+            // SEAM-19 INV-DEP-13: a refused artifact leaves nothing staged
+            let _ = fs::remove_dir_all(&tmp);
+            f
+        };
+        let v = match verified {
+            Ok(v) => v,
+            Err(VerifyError::Rejected(r)) => {
+                return Err(discard(UploadFailure {
+                    code: r.code.as_str().to_owned(),
+                    step: Some(r.step()),
+                    detail: r.detail,
+                }));
+            }
+            Err(VerifyError::Sink(e)) if e.kind() == io::ErrorKind::StorageFull => {
+                return Err(discard(internal(&format!(
+                    "the artifact was not unpacked: {e}"
+                ))));
+            }
+            Err(VerifyError::Io(_) | VerifyError::Sink(_)) => {
+                return Err(discard(internal(
+                    "the artifact could not be read or unpacked",
+                )));
+            }
+        };
+        let m = &v.manifest;
+        // Per SEAM-19 §3.15 step 1, the verified artifact is the one the session was reserved for
+        if m.artifact_kind != reservation.artifact_kind
+            || m.name != reservation.release.package_id
+            || m.version != reservation.release.version
+            || m.release_id != reservation.release.release_id
+        {
+            return Err(discard(UploadFailure {
+                code: name(dep::DEP_UPLOAD_UNBOUND),
+                step: Some(1),
+                detail: "the verified manifest's artifact_kind, name, version or release_id differ from the \
+                         reservation"
+                    .to_owned(),
+            }));
+        }
+        let dest = self.staged.join(v.artifact_digest.to_string());
+        if fs::symlink_metadata(&dest).is_ok() {
+            // the immutable staged record exists already: resolve to it
+            let _ = fs::remove_dir_all(&tmp);
+        } else if fs::rename(&tmp, &dest).is_err() {
+            return Err(discard(internal("the staged tree could not be published")));
+        }
+        if let Ok(d) = File::open(&self.staged) {
+            let _ = d.sync_all();
+        }
+        Ok(VerificationResult {
+            artifact_digest: v.artifact_digest,
+            signature_status: v.signature_status.as_str().to_owned(),
+            provenance_status: v.provenance_status.as_str().to_owned(),
+        })
+    }
+}
+
+/// Releases a chunk's in-flight claim however the request ends.
+struct Claimed<'a> {
+    host: &'a PackageHost,
+    id: &'a str,
+    range: ByteRange,
+}
+
+impl Drop for Claimed<'_> {
+    fn drop(&mut self) {
+        if let Some(u) = self.host.lock().sessions.get_mut(self.id) {
+            u.in_flight.retain(|r| *r != self.range);
+        }
+    }
+}
+
+enum ChunkError {
+    Conflict,
+    Io,
+}
+
+/// Compares the bytes already received in `overlaps` with the chunk's, then writes the chunk at `offset`.
+fn write_chunk(
+    file: &File,
+    offset: u64,
+    body: &[u8],
+    overlaps: &[ByteRange],
+) -> Result<(), ChunkError> {
+    for r in overlaps {
+        let (Ok(from), Ok(to)) = (
+            usize::try_from(r.start.saturating_sub(offset)),
+            usize::try_from(r.end.saturating_sub(offset)),
+        ) else {
+            return Err(ChunkError::Io);
+        };
+        let Some(mine) = body.get(from..to) else {
+            return Err(ChunkError::Io);
+        };
+        let mut theirs = vec![0u8; mine.len()];
+        file.read_exact_at(&mut theirs, r.start)
+            .map_err(|_| ChunkError::Io)?;
+        if theirs != mine {
+            return Err(ChunkError::Conflict);
+        }
+    }
+    file.write_all_at(body, offset).map_err(|_| ChunkError::Io)
+}
+
+/// The intersection of two ranges, if not empty.
+fn overlap(a: ByteRange, b: ByteRange) -> Option<ByteRange> {
+    let (start, end) = (a.start.max(b.start), a.end.min(b.end));
+    (start < end).then_some(ByteRange { start, end })
+}
+
+/// Adds `r` to the ascending, disjoint, non-adjacent `ranges`.
+fn merge(ranges: &mut Vec<ByteRange>, r: ByteRange) {
+    let mut out = Vec::with_capacity(ranges.len().saturating_add(1));
+    let mut cur = r;
+    for x in ranges.drain(..) {
+        if x.end < cur.start || cur.end < x.start {
+            out.push(x);
+        } else {
+            cur = ByteRange {
+                start: cur.start.min(x.start),
+                end: cur.end.max(x.end),
+            };
+        }
+    }
+    out.push(cur);
+    out.sort_by_key(|x| x.start);
+    *ranges = out;
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Unpacks verified files into the staging directory. Only plain relative paths are written (the verifier checks the
+/// layout first; this is the second line), each created new, so nothing outside the directory is touched.
+///
+/// The verifier streams every file here before the manifest's signature is checked, and each file's size comes from
+/// that unverified manifest, so the sink bounds what it writes itself (review H1): the declared sizes together stay
+/// within `budget`, a file never receives more than its declared size, and each file must leave `floor` bytes free.
+struct DirSink {
+    root: PathBuf,
+    current: Option<File>,
+    budget: u64,
+    floor: u64,
+    /// Declared bytes of the files begun so far.
+    declared: u64,
+    /// Bytes the current file may still receive.
+    left: u64,
+}
+
+impl DirSink {
+    fn new(root: PathBuf, budget: u64, floor: u64) -> Self {
+        Self {
+            root,
+            current: None,
+            budget,
+            floor,
+            declared: 0,
+            left: 0,
+        }
+    }
+}
+
+fn exhausted(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, what.to_owned())
+}
+
+fn plain_relative(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains('\0')
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+}
+
+impl StagingSink for DirSink {
+    fn begin_file(&mut self, path: &str, size: u64) -> io::Result<()> {
+        if !plain_relative(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a plain relative path",
+            ));
+        }
+        let declared = self
+            .declared
+            .checked_add(size)
+            .filter(|d| *d <= self.budget)
+            .ok_or_else(|| exhausted("the staging budget is exhausted"))?;
+        let vfs = rustix::fs::statvfs(&self.root).map_err(io::Error::from)?;
+        let free = vfs.f_bavail.saturating_mul(vfs.f_frsize);
+        if free < size.saturating_add(self.floor) {
+            return Err(exhausted(
+                "the file would leave the packages filesystem below its floor",
+            ));
+        }
+        self.declared = declared;
+        self.left = size;
+        let full = self.root.join(path);
+        if let Some(parent) = full.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o750)
+                .create(parent)?;
+        }
+        self.current = Some(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o640)
+                .open(full)?,
+        );
+        Ok(())
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.left = u64::try_from(data.len())
+            .ok()
+            .and_then(|n| self.left.checked_sub(n))
+            .ok_or_else(|| exhausted("a file received more than its declared size"))?;
+        self.current
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no file begun"))?
+            .write_all(data)
+    }
+
+    fn end_file(&mut self) -> io::Result<()> {
+        self.current
+            .take()
+            .ok_or_else(|| io::Error::other("no file begun"))?
+            .sync_all()
+    }
+}
+
+/// The upload routes: `head.target` starts with [`UPLOADS_PATH`]. `session` is verified for this node.
+pub(crate) async fn route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-14 INV-AUZ-13: the claim's restricted session is host maintenance only; uploads need node.admin
+    if session.restriction == Restriction::HostMaintenance {
+        return refuse(Refusal::problem(auz::AUZ_DENIED));
+    }
+    match host.store.active_account_of(session.principal_id) {
+        Ok(Some((_, _, roles))) if roles.iter().any(|r| r == NODE_ADMIN_ROLE) => {}
+        Ok(_) => return refuse(Refusal::problem(auz::AUZ_DENIED)),
+        Err(_) => return refuse(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+    }
+    let Some(p) = host.packages.as_ref() else {
+        // SEAM-17 INV-MGT-34: no packages store on this host is an error, never a silent success
+        return refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let owner = session.principal_id;
+    let rest = head
+        .target
+        .strip_prefix(UPLOADS_PATH)
+        .unwrap_or_default()
+        .to_owned();
+    let parts: Vec<&str> = rest.split('/').collect();
+    match (head.method.as_str(), parts.as_slice()) {
+        ("PUT", ["", id, "chunks", offset]) => p.chunk(s, &head, owner, id, offset).await,
+        (method, parts) => {
+            // every other upload route has a small JSON body or none
+            let body = match read_body(s, &head, MAX_BODY_BYTES).await {
+                Ok(b) => b,
+                Err(r) => return refuse(r),
+            };
+            match (method, parts) {
+                ("POST", [""]) => match idempotency_key(&head) {
+                    Ok(k) => p.reserve(owner, &k, &body),
+                    Err(r) => refuse(r),
+                },
+                ("GET", ["", id]) => p.inspect(owner, id),
+                ("DELETE", ["", id]) => p.abort(owner, id),
+                ("POST", ["", id, "complete"]) => match idempotency_key(&head) {
+                    Ok(_) => p.complete(owner, id),
+                    Err(r) => refuse(r),
+                },
+                // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found
+                _ => refuse(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+            }
+        }
+    }
+}
+
+fn idempotency_key(head: &Head) -> Result<String, Refusal> {
+    match head.headers.all("idempotency-key").as_slice() {
+        [] => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
+        [k] if valid_idempotency_key(k) => Ok((*k).to_owned()),
+        _ => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID)),
+    }
+}
+
+#[cfg(test)]
+mod tests;
