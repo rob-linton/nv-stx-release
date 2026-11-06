@@ -1583,3 +1583,140 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
         "the compaction ticks through its steps ({states})"
     );
 }
+
+/// S1.7 PR-3: the bytes `nv-stxctl plugins upload` sends (`nv_stx_mgmt_api::package::UploadClient`, `missing_chunks`
+/// and the digest-derived keys, nothing hand-written here) drive one upload through the router: reserve (and its
+/// replay), the first planned chunk only, a plan again from the server's `received` (the resume path), the rest,
+/// complete, settle, show, delete, then the concealed not_found. A default build refuses the unsigned generic artifact
+/// at step 10 (`DEP_SIGNATURE_REQUIRED`); a `bed-probe-root` build verifies the fixture-signed one.
+#[test]
+fn the_cli_requests_drive_an_upload_through_the_router() {
+    use nv_stx_mgmt_api::package::{
+        UploadClient, complete_idempotency_key, missing_chunks, reserve_idempotency_key,
+    };
+    let bed = cfg!(feature = "bed-probe-root");
+    let (facts, name, digest) = if bed {
+        (card_facts(), "valid-signed-fixture.nvx", SIGNED_DIGEST)
+    } else {
+        (generic_facts(), "generic-x86-64-valid.nvx", GENERIC_DIGEST)
+    };
+    let d = tmp("cli");
+    let h = host(&d.0, facts);
+    let (_, admin) = tokens(&h);
+    let artifact = fixture(name);
+    let total = artifact.len() as u64;
+    let digest = ArtifactDigest::from_str(digest).unwrap();
+    let c = UploadClient {
+        host_header: "node:7443",
+        bearer: Some(&admin),
+        user_agent: "nv-stxctl/test",
+    };
+    let send = |head: String, body: &[u8]| {
+        let mut req = head.into_bytes();
+        req.extend_from_slice(body);
+        let (s, _, b) = ask(&h, req);
+        (s, b)
+    };
+    let session = |b: &str| serde_json::from_str::<UploadSession>(b).unwrap();
+    let reservation = serde_json::to_string(&UploadReservation {
+        artifact_kind: ArtifactKind::Core,
+        release: ReleaseIdentity {
+            package_id: "nv-stx-fixture".to_owned(),
+            release_id: "fixture-0.3.0".to_owned(),
+            version: "0.3.0".to_owned(),
+        },
+        expected_digest: digest,
+        total_size: total,
+        expires_in_s: None,
+    })
+    .unwrap();
+    let key = reserve_idempotency_key(&digest);
+    let (s, b) = send(c.reserve(&key, &reservation).unwrap(), b"");
+    assert_eq!(s, 201, "{b}");
+    let open = session(&b);
+    let id = open.upload_id.clone();
+    assert_eq!(
+        (open.state, open.received.as_slice()),
+        (UploadState::Open, &[][..])
+    );
+    // a retried run replays the same reservation (SEAM-17 INV-MGT-10)
+    let (s, b) = send(c.reserve(&key, &reservation).unwrap(), b"");
+    assert_eq!((s, session(&b).upload_id), (201, id.clone()), "{b}");
+
+    // three chunks; only the first is sent before the session is read again
+    let bound = open
+        .max_chunk_bytes
+        .min(u32::try_from(total.div_ceil(3)).unwrap());
+    let plan = missing_chunks(total, &open.received, bound);
+    assert_eq!(plan.len(), 3, "{plan:?}");
+    let put = |r: ByteRange| {
+        let bytes = &artifact[r.start as usize..r.end as usize];
+        send(
+            c.chunk_head(&id, r.start, &sha256(bytes), r.end - r.start)
+                .unwrap(),
+            bytes,
+        )
+    };
+    let (s, b) = put(plan[0]);
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = send(c.session(&id).unwrap(), b"");
+    assert_eq!(s, 200, "{b}");
+    let resumed = session(&b);
+    assert_eq!(resumed.received, vec![plan[0]]);
+    let rest = missing_chunks(total, &resumed.received, bound);
+    assert_eq!(rest, plan[1..].to_vec());
+    for r in rest {
+        let (s, b) = put(r);
+        assert_eq!(s, 200, "{b}");
+    }
+    assert!(
+        missing_chunks(
+            total,
+            &session(&send(c.session(&id).unwrap(), b"").1).received,
+            bound
+        )
+        .is_empty()
+    );
+
+    let (s, b) = send(
+        c.complete(&id, &complete_idempotency_key(&digest)).unwrap(),
+        b"",
+    );
+    assert_eq!(s, 202, "{b}");
+    let mut settled = session(&b);
+    for _ in 0..500 {
+        if settled.state != UploadState::Completing {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let (s, b) = send(c.session(&id).unwrap(), b"");
+        assert_eq!(s, 200, "{b}");
+        settled = session(&b);
+    }
+    if bed {
+        assert_eq!(settled.state, UploadState::Verified, "{settled:?}");
+        assert_eq!(
+            settled.verification.as_ref().map(|v| v.artifact_digest),
+            Some(digest)
+        );
+    } else {
+        assert_eq!(settled.state, UploadState::Failed, "{settled:?}");
+        let f = settled.failure.as_ref().unwrap();
+        assert_eq!(
+            (f.code.as_str(), f.step),
+            ("DEP_SIGNATURE_REQUIRED", Some(10))
+        );
+    }
+
+    // show, delete, then the session is gone
+    let (s, b) = send(c.session(&id).unwrap(), b"");
+    assert_eq!((s, session(&b).state), (200, settled.state));
+    let (s, b) = send(c.delete(&id).unwrap(), b"");
+    assert_eq!((s, b.as_str()), (204, ""));
+    let (s, b) = send(c.session(&id).unwrap(), b"");
+    assert_eq!(
+        (s, json(&b)["code"].as_str()),
+        (404, Some("not_found")),
+        "{b}"
+    );
+}
