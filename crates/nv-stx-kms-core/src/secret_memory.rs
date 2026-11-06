@@ -72,6 +72,26 @@ mod region {
         base: NonNull<u8>,
         len: usize,
         locked: bool,
+        /// Set once `new` returns the region: from then on slots can be filled, so `Drop` must zeroize it. A region
+        /// refused inside `new` (mlock or madvise failed) never left `new`, never held a byte and is not zeroized:
+        /// writing it would fault in every page of a mapping the kernel just refused to lock.
+        handed_out: bool,
+    }
+
+    /// Test hook: what the last `Region::drop` on this thread did.
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct DropTrace {
+        pub(super) len: usize,
+        pub(super) zeroized: bool,
+        /// Whether every byte read zero just before the unmap (checked only when `zeroized`).
+        pub(super) zero_at_unmap: bool,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static LAST_DROP: core::cell::Cell<Option<DropTrace>> =
+            const { core::cell::Cell::new(None) };
     }
 
     // SAFETY:
@@ -110,6 +130,7 @@ mod region {
                 base,
                 len,
                 locked: false,
+                handed_out: false,
             };
             // SEAM-22 INV-KMS-31: locked or refused; never an unlocked fallback.
             // SAFETY:
@@ -134,6 +155,8 @@ mod region {
                 )
             }
             .map_err(|_| ArenaError::DontDumpFailed)?;
+            // SEAM-22 INV-KMS-31: every region that leaves `new` can hold secrets and is zeroized on drop.
+            region.handed_out = true;
             Ok(region)
         }
 
@@ -191,8 +214,22 @@ mod region {
 
     impl Drop for Region {
         fn drop(&mut self) {
-            // SEAM-22 INV-KMS-31: the whole region is zeroized before it is released.
-            let _ = self.with_mut(0, self.len, |all| all.zeroize());
+            // SEAM-22 INV-KMS-31: a handed-out region is zeroized whole before it is released.
+            if self.handed_out {
+                let _ = self.with_mut(0, self.len, |all| all.zeroize());
+            }
+            #[cfg(test)]
+            {
+                let zero_at_unmap = self.handed_out
+                    && self.with(0, self.len, |all| all.iter().all(|&b| b == 0)) == Some(true);
+                LAST_DROP.with(|t| {
+                    t.set(Some(DropTrace {
+                        len: self.len,
+                        zeroized: self.handed_out,
+                        zero_at_unmap,
+                    }))
+                });
+            }
             if self.locked {
                 let base = self.base.as_ptr().cast::<c_void>();
                 // SAFETY:
@@ -453,10 +490,18 @@ mod tests {
         };
         // DENY: an arena larger than the soft limit is refused, not left unlocked.
         let too_big = usize::try_from(soft).unwrap() + 2 * rustix::param::page_size();
+        region::LAST_DROP.with(|t| t.set(None));
         assert_eq!(
             SecretArena::new(too_big, 64).map(|_| ()),
             Err(ArenaError::LockFailed)
         );
+        // The refused region never held a byte: it is unmapped without being written (zeroizing it faulted in the
+        // whole mapping, 82 s on a 15.5 GiB memlock limit).
+        let trace = region::LAST_DROP
+            .with(std::cell::Cell::get)
+            .expect("refused region dropped");
+        assert!(trace.len >= too_big - 64, "{trace:?}");
+        assert!(!trace.zeroized, "refused region was zeroized: {trace:?}");
         // PRESERVE: an arena well within the limit succeeds (64 KiB: hosts with multi-GB limits must not lock and
         // zeroize gigabytes in a unit test).
         assert!(
@@ -483,6 +528,36 @@ mod tests {
         let again = arena.alloc().unwrap();
         assert_eq!(again.index, idx);
         assert_eq!(again.expose(|b| b.iter().all(|&x| x == 0)), Some(true));
+    }
+
+    #[test]
+    fn handed_out_region_zeroized_on_drop() {
+        let arena = SecretArena::new(8192, 64).unwrap();
+        let slot = arena.alloc().unwrap();
+        // Secret bytes in slots no live handle owns (the second page), which no slot drop wipes, so only the
+        // region's own drop can clear them.
+        assert_eq!(
+            arena
+                .inner
+                .region
+                .with_mut(4096, 4096, |b| b.fill(0xA5))
+                .map(|()| arena.raw_slot(64)),
+            Some(vec![0xA5; 64])
+        );
+        drop(slot);
+        region::LAST_DROP.with(|t| t.set(None));
+        drop(arena);
+        let trace = region::LAST_DROP
+            .with(std::cell::Cell::get)
+            .expect("region dropped with the arena");
+        assert_eq!(
+            trace,
+            region::DropTrace {
+                len: 8192,
+                zeroized: true,
+                zero_at_unmap: true
+            }
+        );
     }
 
     #[test]
