@@ -1608,6 +1608,7 @@ mod bed_rerun {
         use crate::exec::route_put::{
             CREDITS, PutArgs, PutFailure, StreamClosed, StreamIo, route_put_with,
         };
+        use nv_stx_kms_client::KeyProviderHandle;
 
         #[derive(Default)]
         struct Script {
@@ -1644,12 +1645,29 @@ mod bed_rerun {
             script: &mut Script,
             publisher: &Pub,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            serve_on(script, publisher, None)
+        }
+
+        /// [`serve`] with the bucket's context replaced by `bucket` (in the authority and the lb's claim alike).
+        fn serve_on(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
-            let mut fx = Fx::std();
+            let mut sp = spec();
+            let mut claim = lb_put_claim(A);
+            if let Some(b) = bucket {
+                if let Some(m) = sp.live.as_mut() {
+                    m.buckets.insert((ns(A), tid(BUCKET)), b.clone());
+                }
+                claim.bucket = Some(b);
+            }
+            let mut fx = Fx::from(sp);
             let store = MemStore::default();
             let g = reserve_write(&mut fx, A, 1);
-            let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+            let mut env = put_with(A, &claim, v("token-put-stage-a"), GEN, Some(3), g);
             set_attempt(&mut env, 1);
             let scope = env.scope.clone().unwrap();
             let a = admitted(fx.admit(&env, fx.at(1)));
@@ -1668,11 +1686,54 @@ mod bed_rerun {
                     reclaim: None,
                     publisher,
                     rt: rt.handle(),
+                    keys: &KeyProviderHandle::Absent,
                 },
                 script,
                 Seq(0xC1),
             );
             (r, scope)
+        }
+
+        fn three_byte_put(s: &mut Script) {
+            s.inbox.extend([
+                window(b"abc", crc32c(b"abc")),
+                ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                ev(Event::FinalValidationPermit(permit_abc())),
+            ]);
+        }
+
+        /// SEAM-15 INV-KEY-01 / WP-D0-13 task 7, ALLOW: with the `Absent` key provider a PUT to a raw bucket (profile
+        /// `none`) is served to `Completed` and publishes once; the raw path makes no key call.
+        #[test]
+        fn allow_absent_key_provider_serves_a_raw_bucket_put() {
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve(&mut s, &publisher);
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
+            assert_eq!(KeyProviderHandle::Absent.status().as_str(), "not_used");
+        }
+
+        /// SEAM-15 §3.9 / WP-D0-13 task 7, DENY: the same PUT to a bucket whose profile selects encryption is refused
+        /// with `ERR_FEATURE_NOT_INSTALLED` before `Accepted`: nothing is sent, nothing published, never a raw write.
+        #[test]
+        fn deny_absent_key_provider_refuses_an_encrypted_bucket_put() {
+            let mut b = bucket_ctx(BUCKET);
+            b.encryption.mode = EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap();
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve_on(&mut s, &publisher, Some(b));
+            let f = r.unwrap_err();
+            assert_eq!(f.error.code(), err::ERR_FEATURE_NOT_INSTALLED);
+            assert_eq!(f.status, RpcStatus::Failed);
+            assert!(s.sent.is_empty(), "{:?}", s.sent);
+            assert_eq!(publisher.count(), 0);
         }
 
         /// PRESERVE, the arm end to end: `Accepted` carries the four grants and a `payload_bind` that
