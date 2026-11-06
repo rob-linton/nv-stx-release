@@ -2477,3 +2477,82 @@ fn the_host_image_installs_every_tool_preflight_needs() {
         "{needed:?}"
     );
 }
+
+/// The session's TCP 5201 rule (XO authorisation, 6 November 2026) is named before any host is touched and revoked
+/// explicitly on every exit, with an independent check that it is gone, both recorded in the AWS action log. The AWS
+/// CLI is an injected runner whose answers are scripted here (the oracle), never the code under test.
+#[test]
+fn the_5201_rule_is_named_up_front_and_revoked_with_proof() {
+    let d = scratch("sgrule");
+    let log = d.join("aws-actions.jsonl");
+    let r = py(&format!(
+        r#"
+import t1_bed_run as m, os, subprocess
+ok = {{'group_id': 'sg-0123456789abcdef0', 'rule_id': 'sgr-0fedcba9876543210', 'region': 'ap-southeast-2'}}
+probs = [m.sg_rule_problem(c) for c in ({{}}, {{'sg_rule_5201': dict(ok, rule_id='sgr-x; rm -rf /')}},
+         {{'sg_rule_5201': ok}}, {{'sg_rule_5201': ok, 'aws_action_log': {log:?}}})]
+calls = []
+def aws(answers):
+    it = iter(answers)
+    def run(argv, **kw):
+        calls.append(argv[4]); rc, err = next(it)
+        return subprocess.CompletedProcess(argv, rc, '', err)
+    return run
+cfg = {{'sg_rule_5201': ok, 'aws_action_log': {log:?}, 'session': 's1', 'aws_cli': 'aws'}}
+nf = (254, 'An error occurred (InvalidSecurityGroupRuleId.NotFound) when calling DescribeSecurityGroupRules')
+out = {{'probs': probs}}
+out['revoked'] = m.revoke_5201(cfg, 'bed', run=aws([(0, ''), nf]), now=lambda: 1.0)
+out['calls'] = list(calls); calls.clear()
+out['kept'] = m.revoke_5201(cfg, 'bed', run=aws([(1, 'UnauthorizedOperation'), (0, '')]), now=lambda: 2.0)
+calls.clear()
+out['dry'] = m.revoke_5201(dict(cfg, profile='rehearsal'), 'bed', run=aws([]), now=lambda: 3.0)
+out['dry_calls'] = len(calls)
+out['no_rule'] = m.revoke_5201({{}}, 'bed', run=aws([]))
+out['log'] = [__import__('json').loads(l) for l in open({log:?})]
+out['mode'] = oct(os.stat({log:?}).st_mode & 0o777)
+print(json.dumps(out))
+"#
+    ));
+    // named up front: a missing rule, an id that is not an sgr- id, and a missing log are each refused; the full config
+    // is accepted
+    let probs = r["probs"].as_array().unwrap();
+    assert!(probs[0].as_str().unwrap().contains("sg_rule_5201"), "{r}");
+    assert!(probs[1].as_str().unwrap().contains("rule_id"), "{r}");
+    assert!(probs[2].as_str().unwrap().contains("aws_action_log"), "{r}");
+    assert_eq!(probs[3], Value::Null, "{r}");
+    // PRESERVE: revoked, then proven gone by the describe's NotFound
+    assert_eq!(
+        r["calls"],
+        json!([
+            "revoke-security-group-ingress",
+            "describe-security-group-rules"
+        ])
+    );
+    assert_eq!(r["revoked"]["result"], "revoked", "{r}");
+    assert_eq!(r["revoked"]["verified_gone"], true, "{r}");
+    // DENY: a refused revoke whose rule is still listed is NOT REVOKED, never reported gone
+    assert_eq!(r["kept"]["result"], "NOT REVOKED", "{r}");
+    assert_eq!(r["kept"]["verified_gone"], false, "{r}");
+    assert!(
+        r["kept"]["revoke_error"]
+            .as_str()
+            .unwrap()
+            .contains("Unauthorized")
+    );
+    // a scratch profile makes no AWS call and logs the skip; no rule, nothing to do
+    assert_eq!(r["dry_calls"], 0, "{r}");
+    assert!(r["dry"]["result"].as_str().unwrap().starts_with("skipped"));
+    assert_eq!(r["no_rule"], Value::Null);
+    // every outcome is in the action log, which is private
+    let results: Vec<&str> = r["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["result"].as_str().unwrap())
+        .collect();
+    assert_eq!(results.len(), 3, "{r}");
+    assert_eq!(&results[..2], ["revoked", "NOT REVOKED"]);
+    assert_eq!(r["log"][0]["rule_id"], "sgr-0fedcba9876543210");
+    assert_eq!(r["mode"], "0o600");
+    std::fs::remove_dir_all(d).unwrap();
+}
