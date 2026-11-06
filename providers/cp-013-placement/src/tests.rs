@@ -1,0 +1,237 @@
+//! CP-013's `local-dev` proposals (SEAM-11 §3.20). The kernel's acceptance of them is tested in nv-stx-storage, the
+//! one package that links both (a provider never links the kernel, SEAM-01 §3.3).
+
+use nv_stx_topology::placement::{
+    AllocationRequest, NamespaceGrantView, NodeLifecycle, NodeView, OpaqueNamespaceRef,
+    OpaquePoolRef, PlacementError, PlacementPolicy, PoolCapacityView, PoolState, ProposalRationale,
+    ProtectionPolicyId, ProtectionPolicyRef, RelocationRequest, ScopedInventory, TopologySnapshot,
+    WriteClass,
+};
+use nv_stx_types::generation::{
+    ClusterEpoch, NodePlacementEpoch, PlacementGeneration, TopologyGeneration,
+};
+use nv_stx_types::id::NodeId;
+
+use super::LocalDevPlacement;
+
+const GIB: u64 = 1 << 30;
+const NS: OpaqueNamespaceRef = OpaqueNamespaceRef::new([0x0a; 16]);
+const POOL: OpaquePoolRef = OpaquePoolRef::new([0x0b; 16]);
+
+fn node_id(b: u8) -> NodeId {
+    NodeId::from_bytes([b; 16]).unwrap()
+}
+
+fn node(b: u8) -> NodeView {
+    NodeView {
+        node: node_id(b),
+        lifecycle: NodeLifecycle::Member,
+        instance_ready: true,
+        placement_epoch: NodePlacementEpoch::new(3).unwrap(),
+    }
+}
+
+/// One member node (byte 1) with one active 100 GiB pool, 50 GiB free.
+fn one_node() -> TopologySnapshot {
+    TopologySnapshot {
+        generation: TopologyGeneration::new(7).unwrap(),
+        cluster_epoch: ClusterEpoch::new(5).unwrap(),
+        nodes: vec![node(1)],
+        pools: vec![PoolCapacityView {
+            pool: POOL,
+            node: node_id(1),
+            state: PoolState::Active,
+            usable_bytes: 100 * GIB,
+            free_bytes: 50 * GIB,
+        }],
+    }
+}
+
+fn grants() -> NamespaceGrantView {
+    NamespaceGrantView {
+        namespace: NS,
+        pools: vec![POOL],
+    }
+}
+
+fn request(slots: u8, slot_bytes: u64) -> AllocationRequest {
+    AllocationRequest {
+        namespace: NS,
+        placement_generation: PlacementGeneration::FIRST,
+        policy: ProtectionPolicyRef {
+            id: ProtectionPolicyId::LocalDev,
+            revision: 1,
+        },
+        slot_bytes,
+        slots,
+        class: WriteClass::Segment,
+    }
+}
+
+fn propose(
+    req: &AllocationRequest,
+    s: &TopologySnapshot,
+    g: &NamespaceGrantView,
+) -> Result<nv_stx_topology::placement::AllocationProposal, PlacementError> {
+    let inv = ScopedInventory {
+        snapshot: s,
+        pools: &s.pools,
+        namespace_grants: g,
+        cluster_epoch: s.cluster_epoch,
+    };
+    LocalDevPlacement.propose_allocation(req, &inv)
+}
+
+#[test]
+fn proposes_every_slot_on_the_one_local_pool() {
+    let s = one_node();
+    let p = propose(&request(3, GIB), &s, &grants()).unwrap();
+    assert_eq!(p.slots.len(), 3);
+    for (i, slot) in p.slots.iter().enumerate() {
+        assert_eq!(usize::from(slot.index), i);
+        assert_eq!(slot.node, node_id(1));
+        assert_eq!(slot.pool, POOL);
+        assert_eq!(slot.node_epoch, NodePlacementEpoch::new(3).unwrap());
+    }
+    assert_eq!(p.topology_generation, TopologyGeneration::new(7).unwrap());
+    assert_eq!(p.cluster_epoch, ClusterEpoch::new(5).unwrap());
+    assert_eq!(p.rationale, ProposalRationale::SingleNodeLocalDev);
+}
+
+#[test]
+fn refuses_a_request_that_would_pass_high_water() {
+    // 50 GiB used of 100: high-water (80%) leaves 30 GiB; exactly 30 fits, one byte more does not
+    let s = one_node();
+    assert!(propose(&request(1, 30 * GIB), &s, &grants()).is_ok());
+    assert_eq!(
+        propose(&request(1, 30 * GIB + 1), &s, &grants()),
+        Err(PlacementError::OverHighWater)
+    );
+    // slots multiply: 3 x 10 GiB fits, 3 x (10 GiB + 1) does not
+    assert!(propose(&request(3, 10 * GIB), &s, &grants()).is_ok());
+    assert_eq!(
+        propose(&request(3, 10 * GIB + 1), &s, &grants()),
+        Err(PlacementError::OverHighWater)
+    );
+}
+
+#[test]
+fn refuses_a_pool_of_unknown_or_inconsistent_size() {
+    let mut s = one_node();
+    s.pools[0].usable_bytes = 0;
+    s.pools[0].free_bytes = 0;
+    assert_eq!(
+        propose(&request(1, 1), &s, &grants()),
+        Err(PlacementError::OverHighWater)
+    );
+    s.pools[0].usable_bytes = GIB;
+    s.pools[0].free_bytes = 2 * GIB;
+    assert_eq!(
+        propose(&request(1, 1), &s, &grants()),
+        Err(PlacementError::OverHighWater)
+    );
+}
+
+#[test]
+fn refuses_a_pool_that_is_not_active() {
+    for state in [
+        PoolState::Draining,
+        PoolState::Failed,
+        PoolState::ReadOnly,
+        PoolState::Degraded,
+        PoolState::Retired,
+        PoolState::Discovered,
+        PoolState::Approved,
+    ] {
+        let mut s = one_node();
+        s.pools[0].state = state;
+        assert_eq!(
+            propose(&request(1, GIB), &s, &grants()),
+            Err(PlacementError::NoEligiblePool),
+            "{state:?}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_pool_the_namespace_holds_no_grant_on() {
+    let s = one_node();
+    let other = NamespaceGrantView {
+        namespace: NS,
+        pools: vec![OpaquePoolRef::new([0x0c; 16])],
+    };
+    assert_eq!(
+        propose(&request(1, GIB), &s, &other),
+        Err(PlacementError::NoEligiblePool)
+    );
+    // grants handed over for another namespace are never used for this one
+    let foreign = NamespaceGrantView {
+        namespace: OpaqueNamespaceRef::new([0x0d; 16]),
+        pools: vec![POOL],
+    };
+    assert_eq!(
+        propose(&request(1, GIB), &s, &foreign),
+        Err(PlacementError::GrantMismatch)
+    );
+}
+
+#[test]
+fn refuses_two_eligible_nodes_and_none() {
+    let mut two = one_node();
+    two.nodes.push(node(2));
+    let mut second = two.pools[0];
+    second.node = node_id(2);
+    second.pool = OpaquePoolRef::new([0x0e; 16]);
+    two.pools.push(second);
+    let mut g = grants();
+    g.pools.push(second.pool);
+    assert_eq!(
+        propose(&request(1, GIB), &two, &g),
+        Err(PlacementError::NotOneEligibleNode)
+    );
+    for (lifecycle, ready) in [
+        (NodeLifecycle::Member, false),
+        (NodeLifecycle::Fenced, true),
+        (NodeLifecycle::Development, true),
+        (NodeLifecycle::Draining, true),
+    ] {
+        let mut s = one_node();
+        s.nodes[0].lifecycle = lifecycle;
+        s.nodes[0].instance_ready = ready;
+        assert_eq!(
+            propose(&request(1, GIB), &s, &grants()),
+            Err(PlacementError::NotOneEligibleNode),
+            "{lifecycle:?} ready={ready}"
+        );
+    }
+}
+
+// Another policy cannot be built: `ProtectionPolicyId` has the `local-dev` variant only, and `parse` refuses every other
+// text (nv-stx-topology's placement_subset test), so `UnsupportedPolicy` guards a future variant.
+#[test]
+fn refuses_empty_or_overflowing_requests_and_relocation() {
+    let s = one_node();
+    assert_eq!(
+        propose(&request(0, GIB), &s, &grants()),
+        Err(PlacementError::InvalidRequest)
+    );
+    assert_eq!(
+        propose(&request(2, u64::MAX), &s, &grants()),
+        Err(PlacementError::InvalidRequest)
+    );
+    let g = grants();
+    let inv = ScopedInventory {
+        snapshot: &s,
+        pools: &s.pools,
+        namespace_grants: &g,
+        cluster_epoch: s.cluster_epoch,
+    };
+    let reloc = RelocationRequest {
+        base: request(1, GIB),
+        current: Vec::new(),
+    };
+    assert_eq!(
+        LocalDevPlacement.propose_relocation(&reloc, &inv),
+        Err(PlacementError::RelocationUnsupported)
+    );
+}

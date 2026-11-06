@@ -68,6 +68,9 @@ use super::{
 use crate::acceptor::{ExecConn, ExecServe, LbExecPeer};
 use crate::meta_host::SharedAuthority;
 
+// WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
+mod placement;
+
 /// The largest inline window: 60 KiB, so an encoded `StreamEvent` fits the agreed 64 KiB frame body (nv-stx8's
 /// pilot framing, 6 November 2026).
 pub(crate) const WINDOW_BYTES: usize = 61_440;
@@ -90,12 +93,27 @@ pub(crate) trait DataSink: Send + Sync {
 }
 
 /// One namespace's allocation on the open pool, from its `ALLOC.desc`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Allocation {
     tenant: [u8; 16],
     namespace: [u8; 16],
     id: [u8; 16],
     generation: u64,
+    /// Its write placement (WP-D0-15 task 5): writes go through it, with the stored refusal when CP-013's
+    /// `local-dev` proposal or the kernel placement guard refused. Reads and reclaim of what the allocation already
+    /// holds never consult it (SEAM-11 §3.20: at high-water new allocation stops, the data stays readable).
+    gate: Arc<placement::WriteGate>,
+}
+
+/// The allocation of `(tenant, namespace)` on the open pool.
+fn allocation_of(
+    allocations: &[Allocation],
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+) -> Option<&Allocation> {
+    allocations
+        .iter()
+        .find(|a| a.tenant == tenant && a.namespace == namespace)
 }
 
 /// The data path once the one pool is open.
@@ -103,10 +121,12 @@ struct DataPath {
     engine: Arc<GetEngine<SharedAuthority>>,
     pool: Arc<OpenPool>,
     allocations: Vec<Allocation>,
+    /// The pool's placement inputs, for the capacity re-check of a refused write (none without a registration row).
+    placement: Option<placement::PoolPlacement>,
 }
 
 impl DataPath {
-    /// The kernel store scope of a request: its own namespace's allocation, under the token's capability.
+    /// The kernel store scope of a read or reclaim: its own namespace's allocation, under the token's capability.
     fn store_scope(
         &self,
         ctx: &RequestContext,
@@ -115,19 +135,51 @@ impl DataPath {
     ) -> Option<StoreScope> {
         store_scope(&self.allocations, ctx, capability, ops)
     }
+
+    /// The kernel WRITE store scope of a request, through its allocation's placement verdict (re-checked for
+    /// capacity), or why there is none.
+    fn write_scope(
+        &self,
+        ctx: &RequestContext,
+        capability: [u8; 16],
+    ) -> Result<StoreScope, placement::WriteRefusal> {
+        let s = ctx.scope();
+        let a = placement::write_allocation(
+            &self.allocations,
+            self.placement.as_ref(),
+            *s.tenant.as_bytes(),
+            *s.namespace.as_bytes(),
+            Instant::now(),
+        )?;
+        scope_of(a, ctx, capability, StoreOps::WRITE).ok_or(placement::WriteRefusal::NoAllocation)
+    }
 }
 
-/// The kernel store scope of `ctx` over `allocations`: its own namespace's allocation, under `capability`.
+/// The kernel store scope of `ctx` over `allocations` for a read or reclaim: its own namespace's allocation, under
+/// `capability`. Never a WRITE scope: a write goes through [`DataPath::write_scope`] and its placement.
 fn store_scope(
     allocations: &[Allocation],
     ctx: &RequestContext,
     capability: [u8; 16],
     ops: StoreOps,
 ) -> Option<StoreScope> {
+    // SEAM-11 INV-TOP-12: no WRITE scope bypasses the allocation's validated placement
+    if ops.contains(StoreOps::WRITE) {
+        return None;
+    }
     let s = ctx.scope();
-    let a = allocations
-        .iter()
-        .find(|a| a.tenant == *s.tenant.as_bytes() && a.namespace == *s.namespace.as_bytes())?;
+    let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
+    scope_of(a, ctx, capability, ops)
+}
+
+/// The store scope of `a` for `ctx`, `capability` and `ops`.
+fn scope_of(
+    a: &Allocation,
+    ctx: &RequestContext,
+    capability: [u8; 16],
+    ops: StoreOps,
+) -> Option<StoreScope> {
+    let s = ctx.scope();
     Some(StoreScope {
         capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability).ok()?,
         tenant: s.tenant,
@@ -152,6 +204,8 @@ pub(crate) struct ExecHost {
     service: LocalService,
     device_context_digest: [u8; 16],
     pool_root: Option<PathBuf>,
+    /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
+    pool_ref: Option<nv_stx_topology::placement::OpaquePoolRef>,
     data: OnceLock<DataPath>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
     keys: KeyProviderHandle,
@@ -173,12 +227,14 @@ impl ExecHost {
         rt: Handle,
     ) -> Self {
         // PILOT: the bed's one pool row for this node (`<mount>/nv-stx` is CP-014's pool root)
-        let pool_root = source
+        let row = source
             .source()
             .pools()
             .iter()
-            .find(|r| r.node.as_bytes() == service.issuer.node.as_bytes())
-            .map(|r| r.mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
+            .find(|r| r.node.as_bytes() == service.issuer.node.as_bytes());
+        let pool_root = row.map(|r| r.mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
+        let pool_ref =
+            row.map(|r| nv_stx_topology::placement::OpaquePoolRef::new(*r.pool.as_bytes()));
         tracing::info!(
             data_kms = KeyProviderHandle::Absent.status().as_str(),
             "exec: no key consumer configured"
@@ -196,6 +252,7 @@ impl ExecHost {
             service,
             device_context_digest,
             pool_root,
+            pool_ref,
             data: OnceLock::new(),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -216,11 +273,19 @@ impl DataSink for ExecHost {
             );
             return;
         };
-        let allocations = self
-            .pool_root
-            .as_deref()
-            .map(scan_allocations)
-            .unwrap_or_default();
+        // WP-D0-15 task 5 (SEAM-11 §3.20): only allocations CP-013 proposed and the kernel validated take writes
+        let (placement, allocations) = match (self.pool_root.as_deref(), self.pool_ref) {
+            (Some(root), Some(pool)) => {
+                let p = placement::PoolPlacement::new(
+                    self.service.issuer.node,
+                    pool,
+                    Box::new(placement::PoolRoot(root.to_path_buf())),
+                );
+                let a = placement::place_pool(&p, scan_allocations(root), Instant::now());
+                (Some(p), a)
+            }
+            _ => (None, Vec::new()),
+        };
         tracing::info!(
             allocations = allocations.len(),
             "exec: data path ready (pilot)"
@@ -236,6 +301,7 @@ impl DataSink for ExecHost {
             engine,
             pool,
             allocations,
+            placement,
         });
     }
 
@@ -296,6 +362,8 @@ fn scan_allocations(root: &Path) -> Vec<Allocation> {
                     namespace: desc.namespace_id,
                     id: desc.allocation_id,
                     generation: desc.allocation_generation,
+                    // refuses writes until `placement::place_pool` places it
+                    gate: Arc::new(placement::WriteGate::not_placed(Instant::now())),
                 }),
                 Ok(_) => {}
                 Err(e) => {
@@ -572,9 +640,14 @@ impl SessionExec {
             return code(RpcStatus::DeclinedOverload, err::ERR_NOT_AVAILABLE);
         };
         let cap = *a.capability.header().capability_id.as_bytes();
-        let Some(store_scope) = data.store_scope(&a.ctx, cap, StoreOps::WRITE) else {
-            tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, "exec: no allocation for the namespace on the open pool");
-            return code(RpcStatus::Failed, err::ERR_NOT_AVAILABLE);
+        // WP-D0-15 task 5: the write's placement verdict; a refusal is logged with its stored reason, and a capacity
+        // refusal answers PF_NO_CAPACITY (S3 ServiceUnavailable 503, retryable), re-checked at most once a second
+        let store_scope = match data.write_scope(&a.ctx, cap) {
+            Ok(s) => s,
+            Err(r) => {
+                tracing::warn!(tenant = ?scope.tenant, namespace = ?scope.namespace, err.code = %r.code(), "exec: PUT or UploadPart refused before streaming");
+                return code(RpcStatus::Failed, r.code());
+            }
         };
         // SEAM-04 INV-PF-21: the kernel's RECLAIM scope, same allocation and capability; release_stream names exact
         // segment generations under it, and only for a PUT abandoned before its publication began

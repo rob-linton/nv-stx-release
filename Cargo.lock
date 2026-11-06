@@ -2165,6 +2165,10 @@ dependencies = [
 [[package]]
 name = "nv-stx-cp-013-placement"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-topology",
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-cp-014-xfs-store"
@@ -2418,6 +2422,7 @@ dependencies = [
  "nv-stx-metadata",
  "nv-stx-mint-seal",
  "nv-stx-s3",
+ "nv-stx-topology",
  "nv-stx-transport",
  "nv-stx-types",
  "tracing",

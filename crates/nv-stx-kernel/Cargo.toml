@@ -7,7 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-object = []
+# the object engine's kernel half; since WP-D0-15 task 5 also the placement guard (`placement`, SEAM-11 §3.20), whose
+# argument types are nv-stx-topology's, so a core-only build (no `object`) never gains that edge
+object = ["dep:nv-stx-topology"]
 keys = []
 # the host-memory buffer broker (`resources::buffers`, WP-D0-13 S1.2): the kernel crate nv-stx-kernel-buffers,
 # re-exported. Its only first-party dependent is this crate (SEAM-01 §3.5, 0.69; dependency-policy.toml
@@ -30,6 +32,9 @@ nv-stx-types = { workspace = true, features = ["mint-context", "mint-ids"] }
 nv-stx-mint-seal = { workspace = true }
 nv-stx-errors = { workspace = true }
 nv-stx-kernel-buffers = { workspace = true, optional = true }
+# feature `object`: the SEAM-11 §3.20 PlacementGuard trait and its argument types (L3 -> L2, downward; OD-TOP-05
+# interim (a) homes them in the contract crate)
+nv-stx-topology = { workspace = true, optional = true }
 # feature `capabilities`: the token minter `nv_stx_auth::capability::mint` (L3 -> L2, downward) and decision acceptance
 nv-stx-auth = { workspace = true, optional = true }
 # one `tracing::warn!` per refused issuance, naming the rule (SEAM-14 §3.15 "Issuer"), and (P5-3d-3a, SEAM-01 0.78) the
@@ -63,12 +68,17 @@ nv-stx-s3 = { workspace = true }
 name = "ct_auz_68_issuer"
 required-features = ["capabilities", "test-doubles"]
 
+[[test]]
+# CT-TOP-12 and CT-TOP-11 (SEAM-11 §10, unit level): the placement guard lives behind `object`
+name = "ct_top_12_placement_guard"
+required-features = ["object"]
+
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24"]
+seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-05", "SEAM-06", "SEAM-09", "SEAM-11", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-18", "SEAM-20", "SEAM-21", "SEAM-24"]
 layer          = "kernel"
 role           = "library"
 unsafe-policy  = "forbid"

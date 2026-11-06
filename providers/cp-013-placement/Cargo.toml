@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-11 §3.20: the PlacementPolicy trait and its argument types (OD-TOP-05 interim (a): they live in the contract
+# crate); the generation and ID types they carry are SEAM-02's. A provider links no kernel, service or provider
+nv-stx-topology = { workspace = true }
+nv-stx-types = { workspace = true }
+
 [lints]
 workspace = true
 

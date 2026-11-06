@@ -6,7 +6,8 @@
 //! feature `buffers`, [`resources`]: the host-memory buffer broker (WP-D0-13 S1.2, SEAM-09 §3.4-§3.6); and, always
 //! compiled, [`ids`]: minting the kernel-issued ID kinds from caller-supplied entropy, each kernel-linked service only
 //! the kinds SEAM-02 §3.2 gives it (`ids::mint::<Issuer, Kind>`; the all-kinds issuer `Storage` only under feature
-//! `object`; SEAM-01 0.53, SEAM-02 0.29).
+//! `object`; SEAM-01 0.53, SEAM-02 0.29); and, behind feature `object`, [`placement`]: the placement guard that
+//! validates a CP-013 proposal (SEAM-11 §3.20, the `local-dev` subset; WP-D0-15 task 5).
 #![forbid(unsafe_code)]
 
 pub mod authority;
@@ -14,5 +15,7 @@ pub mod authority;
 #[cfg(doctest)]
 pub mod buffer_seal_cases;
 pub mod ids;
+#[cfg(feature = "object")]
+pub mod placement;
 #[cfg(feature = "buffers")]
 pub mod resources;
