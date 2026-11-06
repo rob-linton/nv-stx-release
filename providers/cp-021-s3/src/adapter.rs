@@ -260,7 +260,7 @@ fn decoded_length(req: &ParsedRequest<'_>) -> Result<u64, S3Error> {
 }
 
 /// The SEAM-07 §3.9.1 bucket-name rules.
-fn bucket_name(b: &[u8]) -> bool {
+pub(crate) fn bucket_name(b: &[u8]) -> bool {
     let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
     let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
     (3..=63).contains(&b.len()) && b.iter().all(inner) && edge(b.first()) && edge(b.last())
@@ -345,7 +345,7 @@ fn range(v: &[u8]) -> Option<RangeSpec> {
     }
 }
 
-fn starts_with_ci(name: &[u8], prefix: &[u8]) -> bool {
+pub(crate) fn starts_with_ci(name: &[u8], prefix: &[u8]) -> bool {
     name.get(..prefix.len())
         .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
@@ -375,7 +375,7 @@ fn od_md_33_refused(name: &[u8], value: &[u8]) -> bool {
 /// The §3.10 headers refused on any operation in this version: server-side encryption (`501` until FF-023, no false
 /// SSE claim), grants (`501`, OD-S3-08), and the expected-owner checks, which need the bucket owner that P5-3d-2
 /// supplies (`501` until then; never ignored, since a mismatch must be `403`).
-fn refused_on_any_op(name: &[u8]) -> bool {
+pub(crate) fn refused_on_any_op(name: &[u8]) -> bool {
     starts_with_ci(name, b"x-amz-server-side-encryption")
         || starts_with_ci(name, b"x-amz-grant-")
         || name.eq_ignore_ascii_case(b"x-amz-expected-bucket-owner")
@@ -416,7 +416,7 @@ fn cuobject(name: &[u8]) -> bool {
 
 /// Conditional headers: `GetArgs`/`PutArgs` carry no condition yet (§3.9.1 tag 9 is reserved), so honouring them is
 /// impossible and ignoring them would change the result.
-fn conditional(name: &[u8]) -> bool {
+pub(crate) fn conditional(name: &[u8]) -> bool {
     let names: [&[u8]; 4] = [
         b"if-match",
         b"if-none-match",
@@ -1008,6 +1008,32 @@ impl S3ProtocolAdapter for Cp021Adapter {
             }
         };
         match outcome {
+            SuccessOutcome::ListBuckets { document } => {
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: document,
+                }
+            }
+            SuccessOutcome::CreateBucket { bucket } => {
+                // only a name the §3.9.1 rules accept is rendered (it is then a safe header value as it stands)
+                if bucket_name(bucket)
+                    && let Ok(b) = core::str::from_utf8(bucket)
+                {
+                    headers.push(("Location", format!("/{b}")));
+                }
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: Vec::new(),
+                }
+            }
+            SuccessOutcome::DeleteBucket => S3Response {
+                status: 204,
+                headers,
+                body: Vec::new(),
+            },
             SuccessOutcome::PutObject { etag, version_id } => {
                 push("ETag", etag);
                 if let Some(v) = version_id.filter(|v| !v.is_empty()) {

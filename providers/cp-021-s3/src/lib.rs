@@ -24,6 +24,7 @@
 )]
 
 pub mod adapter;
+pub mod bucket;
 pub mod complete;
 pub mod http;
 pub mod ingest;

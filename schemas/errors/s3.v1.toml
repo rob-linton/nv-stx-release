@@ -538,3 +538,17 @@ message        = "A part other than the last is smaller than the minimum allowed
 status         = "active"
 since          = "0.7"
 source         = "[PROPOSED] SEAM-07 §3.23 ordinal 39 (pilot multipart): a non-final part under 5 MiB at completion (§3.15, MVP §8 L578); raised by the storage completion"
+
+[[code]]
+name           = "S3_LOCATION_CONSTRAINT_INVALID"
+ordinal        = 40
+kind           = "invalid_argument"
+s3             = "InvalidLocationConstraint"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.location_constraint_invalid"
+message        = "The LocationConstraint is not this endpoint's region."
+status         = "active"
+since          = "0.8"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 40 (bucket ops, lane nv-stx3; ordinals 37-39 are #758's): a CreateBucket LocationConstraint present and different from the endpoint's signing_region (§3.8 row 2; OD-S3-06)"

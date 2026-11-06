@@ -1713,6 +1713,7 @@ SEAM-21's `PreAuthBudgets` in `nv-stx-admission` while this seam keeps the value
 | 37 | `S3_PART_ORDER_INVALID` | `invalid_argument` | `InvalidPartOrder` | A `CompleteMultipartUpload` part list not strictly ascending by part number (§3.15) (pilot multipart, XO brief 6 November 2026) |
 | 38 | `S3_PART_INVALID` | `invalid_argument` | `InvalidPart` | A completion names a part that is missing or whose ETag does not match (§3.15) (pilot multipart) |
 | 39 | `S3_PART_TOO_SMALL` | `limit_exceeded` | `EntityTooSmall` | A non-final part under 5 MiB at completion (§3.15) (pilot multipart) |
+| 40 | `S3_LOCATION_CONSTRAINT_INVALID` | `invalid_argument` | `InvalidLocationConstraint` | A CreateBucket `CreateBucketConfiguration` whose `LocationConstraint` is present and differs from the endpoint's `signing_region` (§3.8 row 2, OD-S3-06) (0.8) |
 
 Ordinals 37-39 are raised where the fact is known: 37 by CP-021's completion-document parser, 38 and 39 by the storage
 completion that reads the parts. An unknown or foreign upload ID is the concealed not-found, rendered `NoSuchUpload`
