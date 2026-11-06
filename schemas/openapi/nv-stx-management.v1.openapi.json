@@ -1,0 +1,188 @@
+{
+  "openapi": "3.1.0",
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "info": {
+    "title": "nv-stx management API (node authority)",
+    "version": "1.0.0-m0",
+    "description": "The operations nv-stx-agent serves on main, and only those (SEAM-17 §3.25; COV §6 L155: the document exposes only the supported scope). Every other interface is listed planned or unavailable in coverage-manifest.json, never here. Hand-written until the route registry and `cargo xtask codegen` exist (SEAM-17 §3.2); services/nv-stx-agent's `ct_mgt_35_every_documented_operation_is_routed` checks each operation here against the agent's router."
+  },
+  "servers": [
+    {"url": "https://{node}:7443", "description": "agent.mgmt (SEAM-12 0x0001), node authority", "variables": {"node": {"default": "node"}}}
+  ],
+  "components": {
+    "securitySchemes": {
+      "session": {"type": "http", "scheme": "bearer", "description": "A node-realm access token `nvx1a_...` (SEAM-17 §3.10.2)."},
+      "localRoot": {"type": "apiKey", "in": "header", "name": "x-nv-stx-local-peer", "description": "Not a header: the caller is proven by SO_PEERCRED uid 0 on the agent.mgmt.local Unix socket (SEAM-17 §3.10.5, OD-MGT-13). Declared so the operation is not read as unauthenticated."}
+    },
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "description": "SEAM-20 §3.21 problem document (application/problem+json).",
+        "required": ["type", "title", "status", "code"],
+        "properties": {
+          "type": {"type": "string"},
+          "title": {"type": "string"},
+          "status": {"type": "integer"},
+          "code": {"type": "string", "description": "SEAM-20 ErrorKind"},
+          "detail_code": {"type": "string", "description": "Registered code, absent when concealed"},
+          "request_id": {"type": "string"}
+        }
+      },
+      "PrincipalRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["principal_id", "login"],
+        "properties": {"principal_id": {"type": "string"}, "login": {"type": "string"}}
+      },
+      "SessionView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["session_id", "principal", "issuer", "audience", "mechanism", "assurance", "created_at", "access_expires_at", "refresh_expires_at", "policy_generation", "restricted_host_maintenance"],
+        "properties": {
+          "session_id": {"type": "string", "description": "SEAM-02 CredentialId text form `cr_...`"},
+          "principal": {"$ref": "#/components/schemas/PrincipalRef"},
+          "issuer": {"type": "string"},
+          "audience": {"type": "string"},
+          "mechanism": {"type": "string"},
+          "assurance": {"type": "array", "items": {"type": "string"}},
+          "created_at": {"type": "string", "format": "date-time"},
+          "access_expires_at": {"type": "string", "format": "date-time"},
+          "refresh_expires_at": {"type": "string", "format": "date-time"},
+          "policy_generation": {"type": "integer", "minimum": 0},
+          "restricted_host_maintenance": {"type": "boolean"}
+        }
+      },
+      "LoginRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mechanism", "username", "password"],
+        "properties": {
+          "mechanism": {"type": "string", "enum": ["local"]},
+          "username": {"type": "string"},
+          "password": {"type": "string", "writeOnly": true}
+        }
+      },
+      "LoginResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["access_token", "refresh_token", "session"],
+        "properties": {
+          "access_token": {"type": "string", "description": "`nvx1a_...`, returned once"},
+          "refresh_token": {"type": "string", "description": "`nvx1r_...`, returned once"},
+          "session": {"$ref": "#/components/schemas/SessionView"}
+        }
+      },
+      "MeView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["principal_id", "login", "audience", "roles", "session"],
+        "properties": {
+          "principal_id": {"type": "string"},
+          "login": {"type": "string"},
+          "audience": {"type": "string"},
+          "roles": {"type": "array", "items": {"type": "string"}},
+          "session": {"$ref": "#/components/schemas/SessionView"}
+        }
+      },
+      "ClaimRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["admin", "password"],
+        "properties": {
+          "admin": {"type": "string"},
+          "password": {"type": "string", "writeOnly": true}
+        }
+      },
+      "Warning": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["code", "text"],
+        "properties": {"code": {"type": "string"}, "text": {"type": "string"}}
+      },
+      "ClaimResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["account_id", "warnings"],
+        "properties": {
+          "account_id": {"type": "string"},
+          "session": {"description": "The restricted host-maintenance session; null when the consume is durable and the session issue failed (warning `login_required`); omitted on a replay", "oneOf": [{"$ref": "#/components/schemas/LoginResponse"}, {"type": "null"}]},
+          "warnings": {"type": "array", "items": {"$ref": "#/components/schemas/Warning"}}
+        }
+      }
+    },
+    "responses": {
+      "Problem": {"description": "A SEAM-20 problem document", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}}
+    }
+  },
+  "paths": {
+    "/v1/auth/sessions": {
+      "post": {
+        "operationId": "auth.sessions.create",
+        "summary": "Local-account login (SEAM-17 §3.10.1; SEAM-14 §3.4)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginRequest"}}}},
+        "responses": {
+          "201": {"description": "Session issued", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginResponse"}}}},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "429": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/auth/sessions/current": {
+      "delete": {
+        "operationId": "auth.sessions.delete_current",
+        "summary": "Logout: revoke the presented session (SEAM-14 §3.7)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "responses": {
+          "204": {"description": "Revoked"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/me": {
+      "get": {
+        "operationId": "me.get",
+        "summary": "The caller's identity, roles and session (SEAM-17 §3.10.1)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "responses": {
+          "200": {"description": "Identity", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MeView"}}}},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/local/v1/node/claim": {
+      "post": {
+        "operationId": "local.node.claim",
+        "summary": "Consume the node's activation claim and create its first administrator (SEAM-17 §3.10.5)",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt.local",
+        "x-nv-stx-route-class": "LocalOnly",
+        "security": [{"localRoot": []}],
+        "parameters": [
+          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimRequest"}}}},
+        "responses": {
+          "201": {"description": "Claimed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimResponse"}}}},
+          "400": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"description": "The claim is already consumed (`AUZ_BOOTSTRAP_CLOSED`)", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    }
+  }
+}

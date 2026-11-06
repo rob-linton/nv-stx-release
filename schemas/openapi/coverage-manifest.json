@@ -1,0 +1,682 @@
+{
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "manifest_version": 1,
+  "release": {
+    "core_version": "0.1.0"
+  },
+  "features": [
+    {
+      "feature_id": "API-B01",
+      "title": "deployment roles, combined development and cluster shape",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B01"]
+    },
+    {
+      "feature_id": "API-B02",
+      "title": "hardware/BSP/SDK qualification",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B02"]
+    },
+    {
+      "feature_id": "API-B03",
+      "title": "device enrollment, local users and authentication providers",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "implemented-unqualified",
+      "operations": ["auth.sessions.create", "auth.sessions.delete_current", "me.get"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_auz_38_unknown_user_and_wrong_password_are_one_answer_after_one_hash", "ct_auz_46_another_nodes_token_is_refused_by_audience", "ct_auz_12_an_s3_signature_is_not_a_management_credential", "logout_revokes_only_the_presented_session", "authenticator_for_cluster_is_unavailable_and_never_the_node_realm", "product_realm_login_fails_closed_and_node_login_still_works", "login_refuses_malformed_requests_before_any_hash"],
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": null
+      },
+      "requirement_refs": ["ADMIN §3 L96", "SEAM-17 §3.10.1", "SEAM-14 §3.4", "SEAM-14 §3.7"],
+      "notes": "Node-realm local-account login, logout and GET /v1/me on agent.mgmt (deny tests: wrong password, other node's token, S3 signature, revoked session, cluster authority; allow: the claimed admin's login). Planned: refresh, GET /v1/auth/sessions/current, /v1/me/sessions, enrollment claims, console registration, authentication providers, cluster authority."
+    },
+    {
+      "feature_id": "API-B04",
+      "title": "tenant/namespace lifecycle and endpoints",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B04"]
+    },
+    {
+      "feature_id": "API-B05",
+      "title": "user/bucket quotas and shared resource efficiency",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B05"]
+    },
+    {
+      "feature_id": "API-B06",
+      "title": "XFS pools and unequal mounts",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B06"]
+    },
+    {
+      "feature_id": "API-B07",
+      "title": "distributed metadata, indexes and MVCC",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B07"]
+    },
+    {
+      "feature_id": "API-B08",
+      "title": "standard S3 and large objects",
+      "interface_class": "standard-wire",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B08"]
+    },
+    {
+      "feature_id": "API-B09",
+      "title": "rich metadata and typed search",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B09"]
+    },
+    {
+      "feature_id": "API-B10",
+      "title": "immutable version, upload and publication correctness",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B10"]
+    },
+    {
+      "feature_id": "API-B11",
+      "title": "retention, legal holds and global writer locks",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B11"]
+    },
+    {
+      "feature_id": "API-B12",
+      "title": "Windows file/folder security",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B12"]
+    },
+    {
+      "feature_id": "API-B13",
+      "title": "optional dedupe/compression/encryption",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B13"]
+    },
+    {
+      "feature_id": "API-B14",
+      "title": "KMS/HSM custody and lifecycle",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B14"]
+    },
+    {
+      "feature_id": "API-B15",
+      "title": "PQC negotiation and claim coverage",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B15"]
+    },
+    {
+      "feature_id": "API-B16",
+      "title": "NVIDIA device attestation and service admission",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B16"]
+    },
+    {
+      "feature_id": "API-B17",
+      "title": "replication and EC durability",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B17"]
+    },
+    {
+      "feature_id": "API-B18",
+      "title": "rack/site/server topology and repair eligibility",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B18"]
+    },
+    {
+      "feature_id": "API-B19",
+      "title": "storage-aware 1+N ingress",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B19"]
+    },
+    {
+      "feature_id": "API-B20",
+      "title": "RDMA, local IPC and NVIDIA payload paths",
+      "interface_class": "standard-wire",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B20"]
+    },
+    {
+      "feature_id": "API-B21",
+      "title": "backup and coherent recovery checkpoints",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B21"]
+    },
+    {
+      "feature_id": "API-B22",
+      "title": "restore, disaster promotion and replacement",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B22"]
+    },
+    {
+      "feature_id": "API-B23",
+      "title": "scrub, repair, rebalance, tiering and reclamation",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B23"]
+    },
+    {
+      "feature_id": "API-B24",
+      "title": "remote administration, zero-plugin boot and local recovery",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "implemented-unqualified",
+      "operations": ["local.node.claim"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once", "ct_mgt_77_the_refusals_answer_before_the_handler_and_never_burn_the_claim", "ct_mgt_77_the_connection_cap_keeps_a_slot_for_uid_0"],
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": null
+      },
+      "requirement_refs": ["ADMIN §1.1 L21", "ADMIN §1.1 L46", "SEAM-17 §3.10.5"],
+      "cli_commands": ["nv-stxctl node claim", "nv-stxctl core enable", "nv-stxctl core disable"],
+      "notes": "The zero-plugin host's first claim on agent.mgmt.local (deny: non-root peer 403, a second claim; allow: uid 0 claims once). `core enable|disable` are local/offline and call no route (SEAM-17 §3.24.2). Planned: /v1/capabilities, /v1/health, /v1/readiness, /v1/openapi.json, POST /local/v1/node/claim-info, package inventory/import/install, footprint, /v1/recovery. `nv-stxctl health show` calls GET /v1/health, which is not served yet (rule 2 will report it once CLI call sites are checked)."
+    },
+    {
+      "feature_id": "API-B25",
+      "title": "native billing and metering",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B25"]
+    },
+    {
+      "feature_id": "API-B26",
+      "title": "logging, auditing and observability exports",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B26"]
+    },
+    {
+      "feature_id": "API-B27",
+      "title": "1 Hz and 30 Hz rack telemetry",
+      "interface_class": "streaming",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B27"]
+    },
+    {
+      "feature_id": "API-B28",
+      "title": "core upgrades and operation state",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B28"]
+    },
+    {
+      "feature_id": "API-B29",
+      "title": "plugin framework and SDK",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B29"]
+    },
+    {
+      "feature_id": "API-B30",
+      "title": "performance, limits and acceptance evidence",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B30"]
+    },
+    {
+      "feature_id": "API-B31",
+      "title": "package/record/API versioning and future substitution",
+      "interface_class": "typed-provider",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B31"]
+    },
+    {
+      "feature_id": "API-B32",
+      "title": "independent backup, HSM, identity and external endpoints",
+      "interface_class": "public-management",
+      "stage": "per integration",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B32"]
+    },
+    {
+      "feature_id": "API-B33",
+      "title": "UI and client presentation",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B33"]
+    },
+    {
+      "feature_id": "API-B34",
+      "title": "source traceability and release claims",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "notes": "This manifest, its schema and `cargo xtask coverage-check` (rules 1, 5, 6) exist; capability discovery, generated SDK schemas and rules 2-4 and 7 are planned.",
+      "requirement_refs": ["COV API-B34"]
+    },
+    {
+      "feature_id": "API-B35",
+      "title": "trusted time and safe retention expiry",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-B35"]
+    },
+    {
+      "feature_id": "API-P01",
+      "title": "Pipeline/hooks and receipts",
+      "interface_class": "typed-provider",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P01"]
+    },
+    {
+      "feature_id": "API-P02",
+      "title": "Object processing/quarantine",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P02"]
+    },
+    {
+      "feature_id": "API-P03",
+      "title": "Representations/lineage",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P03"]
+    },
+    {
+      "feature_id": "API-P04",
+      "title": "Workflows/schedules/replay",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P04"]
+    },
+    {
+      "feature_id": "API-P05",
+      "title": "RDMA-aware plugin execution",
+      "interface_class": "typed-provider",
+      "stage": "M2",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P05"]
+    },
+    {
+      "feature_id": "API-P06",
+      "title": "Real BlueField PDK and SDK",
+      "interface_class": "development-recovery",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P06"]
+    },
+    {
+      "feature_id": "API-P07",
+      "title": "Private package distribution",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P07"]
+    },
+    {
+      "feature_id": "API-P08",
+      "title": "Public publisher/submissions",
+      "interface_class": "public-management",
+      "stage": "M4",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P08"]
+    },
+    {
+      "feature_id": "API-P09",
+      "title": "Vetting/provenance/revocation",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P09"]
+    },
+    {
+      "feature_id": "API-P10",
+      "title": "Entitlements/licensing/commerce",
+      "interface_class": "public-management",
+      "stage": "M4",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P10"]
+    },
+    {
+      "feature_id": "API-P11",
+      "title": "Self-describing plugin configuration",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P11"]
+    },
+    {
+      "feature_id": "API-P12",
+      "title": "Future plugin service contracts",
+      "interface_class": "typed-provider",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P12"]
+    },
+    {
+      "feature_id": "API-P13",
+      "title": "Optional NVIDIA platform integrations",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P13"]
+    },
+    {
+      "feature_id": "API-P14",
+      "title": "Console registration and compiled-plugin delivery",
+      "interface_class": "public-management",
+      "stage": "M0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-P14"]
+    },
+    {
+      "feature_id": "API-M01",
+      "title": "Public marketplace publisher/review lifecycle",
+      "interface_class": "public-management",
+      "stage": "M4",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-M01"]
+    },
+    {
+      "feature_id": "API-M02",
+      "title": "Marketplace entitlements, purchases and offline licenses",
+      "interface_class": "public-management",
+      "stage": "M4",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-M02"]
+    },
+    {
+      "feature_id": "API-M03",
+      "title": "Marketplace revocation, support and offline mirrors",
+      "interface_class": "public-management",
+      "stage": "M1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-M03"]
+    },
+    {
+      "feature_id": "API-C01",
+      "title": "Trust-class declaration and enrollment",
+      "interface_class": "public-management",
+      "stage": "C1",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C01"]
+    },
+    {
+      "feature_id": "API-C02",
+      "title": "Evidence challenges and verification",
+      "interface_class": "public-management",
+      "stage": "C0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C02"]
+    },
+    {
+      "feature_id": "API-C03",
+      "title": "Protected service admission/revocation",
+      "interface_class": "public-management",
+      "stage": "C2",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C03"]
+    },
+    {
+      "feature_id": "API-C04",
+      "title": "Live TLS endpoint proof and discovery",
+      "interface_class": "public-management",
+      "stage": "C2",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C04"]
+    },
+    {
+      "feature_id": "API-C05",
+      "title": "Customer key policy, custody and recovery",
+      "interface_class": "public-management",
+      "stage": "C2",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C05"]
+    },
+    {
+      "feature_id": "API-C06",
+      "title": "Protected S3, metadata, ACLs and locks",
+      "interface_class": "public-management",
+      "stage": "C3",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C06"]
+    },
+    {
+      "feature_id": "API-C07",
+      "title": "Witness freshness and anti-rollback",
+      "interface_class": "public-management",
+      "stage": "C4",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C07"]
+    },
+    {
+      "feature_id": "API-C08",
+      "title": "Protected destination/export admission",
+      "interface_class": "public-management",
+      "stage": "C2",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C08"]
+    },
+    {
+      "feature_id": "API-C09",
+      "title": "Protected plugin/provider execution",
+      "interface_class": "public-management",
+      "stage": "C2",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C09"]
+    },
+    {
+      "feature_id": "API-C10",
+      "title": "Backup, restore and independent recovery",
+      "interface_class": "public-management",
+      "stage": "C5",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C10"]
+    },
+    {
+      "feature_id": "API-C11",
+      "title": "Operator-directed new-namespace import",
+      "interface_class": "public-management",
+      "stage": "C6",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C11"]
+    },
+    {
+      "feature_id": "API-C12",
+      "title": "Protected observability and telemetry grants",
+      "interface_class": "public-management",
+      "stage": "C5",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C12"]
+    },
+    {
+      "feature_id": "API-C13",
+      "title": "Shared confidential deployment and upgrade",
+      "interface_class": "public-management",
+      "stage": "C5",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C13"]
+    },
+    {
+      "feature_id": "API-C14",
+      "title": "Threat model, compatibility and performance evidence",
+      "interface_class": "public-management",
+      "stage": "C0",
+      "state": "planned",
+      "operations": [],
+      "tests": [],
+      "requirement_refs": ["COV API-C14"]
+    }
+  ]
+}

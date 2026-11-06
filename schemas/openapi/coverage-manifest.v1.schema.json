@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.dev/schemas/openapi/coverage-manifest.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-17",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx API coverage manifest v1",
+  "description": "SEAM-17 §3.26: maps stable feature IDs (API-COVERAGE.md rows) to operation IDs, event schemas, S3 entries, provider contracts, CLI commands and tests. Checked by `cargo xtask coverage-check` (CT-MGT-35). The release instance is schemas/openapi/coverage-manifest.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifest_version", "release", "features"],
+  "properties": {
+    "x-nv-stx-seam": {"const": "SEAM-17"},
+    "x-nv-stx-seam-version": {"type": "string"},
+    "manifest_version": {"const": 1},
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["core_version"],
+      "properties": {
+        "core_version": {"type": "string"},
+        "source_revision": {"type": "string", "description": "Git SHA of a release build; absent on main"},
+        "openapi_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "dev_openapi_digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+      }
+    },
+    "features": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/feature"}
+    }
+  },
+  "$defs": {
+    "feature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["feature_id", "title", "interface_class", "stage", "state", "operations", "tests"],
+      "properties": {
+        "feature_id": {"type": "string", "pattern": "^API-[BPMC][0-9]{2}$"},
+        "title": {"type": "string"},
+        "interface_class": {"enum": ["public-management", "standard-wire", "streaming", "typed-provider", "development-recovery"]},
+        "requirement_refs": {"type": "array", "items": {"type": "string"}},
+        "owner": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seam"],
+          "properties": {
+            "seam": {"type": "string", "pattern": "^SEAM-[0-9]{2}$"},
+            "provider": {"type": ["string", "null"]}
+          }
+        },
+        "stage": {"type": "string"},
+        "state": {"enum": ["planned", "implemented-unqualified", "qualified", "disabled", "unavailable", "failed"]},
+        "operations": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "event_schemas": {"type": "array", "items": {"type": "string"}},
+        "s3_entries": {"type": "array", "items": {"type": "string"}},
+        "provider_contracts": {"type": "array", "items": {"type": "string"}},
+        "cli_commands": {"type": "array", "items": {"type": "string"}},
+        "tests": {"type": "array", "items": {"type": "string"}},
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["run_record", "outcome"],
+            "properties": {
+              "run_record": {"type": "string"},
+              "outcome": {"enum": ["PASS", "FAIL", "Unsupported", "NoData", "HarnessFailure"]},
+              "card": {"type": "string"},
+              "labels": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        },
+        "notes": {"type": "string", "description": "What part of the feature the listed operations cover, and what is still planned"}
+      }
+    }
+  }
+}
