@@ -24,8 +24,9 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
+// the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
+use nv_stx_format::crc32c::crc32c;
 use nv_stx_metadata::authority::MetadataAuthority;
-use nv_stx_metadata::crc32c::crc32c;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
