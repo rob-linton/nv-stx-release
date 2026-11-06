@@ -130,6 +130,29 @@ pub fn audit_graph(pkg: &str, class: &str, nodes: &[Node], layers: &Layers, f: &
     }
 }
 
+/// A build at any profile but `dev` resolves no `failpoint*` feature on any package of its graph. The package step
+/// marks a build `development_only` from the root package's features only, so a fault point a caller enables on a
+/// dependency (`--features nv-stx-cp-014-xfs-store/failpoints`) would otherwise ship under a release label. A `dev`
+/// build is `development_only` by its profile.
+pub fn audit_release_failpoints(profile: &str, nodes: &[Node], f: &mut Findings) {
+    if profile == "dev" {
+        return;
+    }
+    for n in nodes {
+        for feat in n
+            .features
+            .iter()
+            .filter(|x| nv_stx_build::graph::failpoint_feature(x))
+        {
+            // SEAM-01 INV-WS-15: fault points are development_only and never enter a release artifact
+            f.err(format!(
+                "INV-WS-15: {}/{feat} is resolved in a {profile} artifact graph (fault points are development_only)",
+                n.name
+            ));
+        }
+    }
+}
+
 /// The two server product targets (SEAM-01 0.14 §3.22).
 const AARCH64: &str = "aarch64-unknown-linux-gnu";
 const X86_64: &str = "x86_64-unknown-linux-gnu";
@@ -768,6 +791,7 @@ impl nv_stx_build::pipeline::Gates for WorkspaceGates<'_> {
         let o = self.o;
         let mut audit = Findings::default();
         audit_graph(&o.package, self.class, nodes, &self.layers, &mut audit);
+        audit_release_failpoints(&o.profile, nodes, &mut audit);
         // SEAM-01 INV-WS-09: the built graph itself, so features the caller adds are covered too (0.21). A binary
         // only: an example is never packaged (INV-WS-50) and its `normal,dev` graph may hold test-only unsafe crates.
         if o.example.is_none() {
@@ -1519,6 +1543,68 @@ mod tests {
                 "the x86_64 test binary must be rejected for the card target"
             );
         }
+    }
+
+    /// CT-WS-06: no `failpoint*` feature on any package of a release graph. DENY: CP-014's `failpoints` on the
+    /// dependency node while the root (nv-stx-storage) has only product features, and a root `failpoints` too.
+    /// PRESERVE: the same graph at the `dev` profile (development_only by profile), a name that only contains the
+    /// word, and nv-stx-storage's real default graph from `cargo tree`.
+    #[test]
+    fn ct_ws_06_a_release_graph_never_resolves_a_failpoint_feature() {
+        let fp = [
+            n("nv-stx-storage", &["default", "provider-cp-014"]),
+            n("nv-stx-cp-014-xfs-store", &["failpoints"]),
+        ];
+        let mut f = Findings::default();
+        audit_release_failpoints("release", &fp, &mut f);
+        assert!(
+            f.has("nv-stx-cp-014-xfs-store/failpoints"),
+            "{:?}",
+            f.errors
+        );
+        assert_eq!(f.errors.len(), 1);
+        let mut f = Findings::default();
+        audit_release_failpoints("release", &[n("nv-stx-storage", &["failpoints-x"])], &mut f);
+        assert!(f.has("nv-stx-storage/failpoints-x"));
+        let mut f = Findings::default();
+        audit_release_failpoints("dev", &fp, &mut f);
+        assert!(f.ok(), "{:?}", f.errors);
+        let mut f = Findings::default();
+        audit_release_failpoints(
+            "release",
+            &[n(
+                "nv-stx-cp-014-xfs-store",
+                &["no-failpoints-here", "bed-plain-dir"],
+            )],
+            &mut f,
+        );
+        assert!(f.ok(), "{:?}", f.errors);
+        // the real default graph: cargo's own resolution, not a hand-built one
+        let root = crate::root();
+        let mut c = Command::new("cargo");
+        c.current_dir(&root).args([
+            "tree",
+            "--locked",
+            "--offline",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+            "-f",
+            "{p}|{f}",
+            "-p",
+            "nv-stx-storage",
+            "--target",
+            X86_64,
+        ]);
+        let g = parse_tree(&run_capture(&mut c).expect("cargo tree runs (harness)"));
+        assert!(
+            g.iter().any(|x| x.name == "nv-stx-cp-014-xfs-store"),
+            "harness: nv-stx-storage's default graph lacks CP-014"
+        );
+        let mut f = Findings::default();
+        audit_release_failpoints("release", &g, &mut f);
+        assert!(f.ok(), "{:?}", f.errors);
     }
 
     #[test]
