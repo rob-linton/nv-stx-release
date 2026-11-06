@@ -2883,3 +2883,74 @@ print(json.dumps(out))
     assert_eq!(r["full20"], json!([true, null]));
     assert_eq!(r["full29"], json!([false, "not tested on T1: the cap"]));
 }
+
+/// A6.4 (XO decision, 4 November 2026): a cut Tier 4 is owed, not dropped. The session body runs against a scripted
+/// clock and tiers (the oracle is the clock written here and the 3 h cap): with time to spare Tier 4 runs and nothing
+/// is owed; 150 min spent after Tier 1 leaves 30 min, less than Tier 4 alone plus the probes and the closing reserve,
+/// so it is cut and owed; the cap reached in Tier 2, or a fault in Tier 1, also leaves it owed.
+#[test]
+fn a_tier_4_that_did_not_run_is_owed_to_the_next_bed_session() {
+    let r = py(r#"
+import t1_bed_run as m
+class S:
+    cap_s, t_start = 180 * 60, 0.0
+    def __init__(s): s.t, s.steps, s.session, s.cfg = 0.0, [], {'L_pre_gbit': 30.0}, {}
+    def clock(s): return s.t * 60
+    def step(s, name, **kw): s.steps.append(dict(kw, name=name))
+    def remaining_min(s): return 180 - s.t
+class R:
+    def __init__(r, s, after_tier1=0.0, raise_in=None):
+        r.s, r.after, r.raise_in, r.arms, r.p, r.ran = s, after_tier1, raise_in, [], {'tier2_size': 1 << 30}, []
+    def stages(r): pass
+    def arm_stop(r, arm): pass
+    def tier(r, n, cfgs, windows):
+        if r.raise_in == n:
+            raise m.CapReached(f'tier{n}') if n == 2 else RuntimeError('fault')
+        r.ran.append(n)
+        if n == 1:
+            r.s.t = r.after
+    def tier4(r): r.ran.append(4)
+out = {}
+for name, after, raise_in in (('fast', 0.0, None), ('slow', 150.0, None), ('cap', 0.0, 2)):
+    s = S(); rr = R(s, after, raise_in)
+    m.sessions_body(rr, s)
+    out[name] = {'ran': rr.ran, 'owed': s.session.get('owed'), 'steps': [x['name'] for x in s.steps]}
+s = S(); rr = R(s, 0.0, 1)
+try:
+    m.sessions_body(rr, s)
+    out['fault'] = 'no exception'
+except RuntimeError:
+    out['fault'] = s.session.get('owed')
+print(json.dumps(out))
+"#);
+    // with time to spare every tier runs and nothing is owed
+    assert_eq!(r["fast"]["ran"], json!([1, 2, 3, 4]), "{r}");
+    assert!(r["fast"]["owed"].is_null(), "{r}");
+    // 150 min spent: Tiers 2-4 are cut by the order and Tier 4 is owed with A6.4's reason
+    assert_eq!(r["slow"]["ran"], json!([1]), "{r}");
+    let owed = &r["slow"]["owed"][0];
+    assert_eq!(owed["step"], "tier4");
+    assert_eq!(
+        owed["owed_to"],
+        "the next bed session (T1-100 or a second T1-37)"
+    );
+    assert_eq!(owed["reason"], "3 h cap, H2 prioritised per A3.9");
+    assert!(
+        r["slow"]["steps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("tier4 owed")),
+        "{r}"
+    );
+    // the cap reached in Tier 2: closing is next, Tier 4 never ran, and it is owed
+    assert_eq!(r["cap"]["ran"], json!([1]), "{r}");
+    assert_eq!(r["cap"]["owed"][0]["step"], "tier4", "{r}");
+    assert!(
+        r["cap"]["steps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cap watchdog"))
+    );
+    // a fault on the way to closing still records it before the exception reaches `finish`
+    assert_eq!(r["fault"][0]["step"], "tier4", "{r}");
+}
