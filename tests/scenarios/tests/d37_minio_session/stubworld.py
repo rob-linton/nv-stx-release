@@ -192,6 +192,9 @@ def build(d, opts):
     write(os.path.join(cr, "proc", "sys", "kernel", "random", "boot_id"), "3f1e0c56-0000-4000-8000-000000000001\n")
     write(os.path.join(cr, "proc", "net", "dev"), "Inter-|   Receive |  Transmit\n face |bytes packets\n"
           f"  {IFACE}: 1000 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n")
+    # the write-back settle gate's read: quiet by default; `writeback_kb` keeps Dirty+Writeback over its 64 MiB bar
+    write(os.path.join(cr, "proc", "meminfo"), "MemTotal:       16000000 kB\n"
+          f"Dirty:          {o.get('writeback_kb', 120)} kB\nWriteback:      0 kB\n")
     write(os.path.join(cr, "proc", "self", "limits"), LIMITS.format(soft=1024, hard=o.get("card_nofile_hard",
                                                                                            1048576)))
     write(os.path.join(cr, "etc", "ssh", "ssh_host_ed25519_key.pub"), f"256 {FPR} root@card (ED25519)\n")
@@ -821,6 +824,9 @@ def nvstx_wrapper(argv):
         pids[role] = kids[role].pid
     write(os.path.join(bed, "launch", "nvstx", "lb.pid"), f"{pids['lb']}\n")
     write(os.path.join(bed, "launch", "nvstx", "storage.pid"), f"{pids['storage']}\n")
+    # what the real launcher and storage leave for the driver's keep (plan 1(b)): a stderr and a spool log line
+    write(os.path.join(bed, "launch", "nvstx", "lb.stderr"), f"stub lb stderr {rid}\n")
+    write(os.path.join(a["--pool"], "a", "nv-stx-spool", "storage", "log.v1.jsonl"), f'{{"run":"{rid}"}}\n')
     write(os.path.join(bed, "pd.pid"), f"{pids['pd']}\n")
     write(os.path.join(bed, "tikv.pid"), f"{pids['tikv']}\n")
     write(os.path.join(bed, "seed.json"), json.dumps({"credential": {"access_key_id": NVSTX_KEY_ID}}))
