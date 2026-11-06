@@ -3,7 +3,7 @@
   "$id": "https://nv-stx.invalid/schemas/formats/verification-record.v1.schema.json",
   "title": "nv-stx artifact verification record v1 (SEAM-19 §3.15, host journal record 0x8030)",
   "x-nv-stx-seam": "SEAM-19",
-  "x-nv-stx-seam-version": "0.46",
+  "x-nv-stx-seam-version": "1.0",
   "description": "JSON form of VerificationRecord, persisted with the staged state in one journal append (step 15; deterministic CBOR in the journal). Status strings are the PDE §3 L62 vocabulary: signature_status verified | not_required_development, provenance_status verified | unverified. A development acceptance is valid only for development_epoch (DEP_MODE_EPOCH_STALE otherwise).",
   "type": "object",
   "additionalProperties": false,

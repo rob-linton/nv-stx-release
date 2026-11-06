@@ -1,5 +1,5 @@
 ; x-nv-stx-seam: SEAM-17
-; x-nv-stx-seam-version: 0.20
+; x-nv-stx-seam-version: 1.0
 ;
 ; MGT's host-journal payloads (SEAM-17 §3.13.1, SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02
 ; §3.16b), framed by the journal with its record_type and payload_version. Codec: nv_stx_auth::node::journal (0x8023).

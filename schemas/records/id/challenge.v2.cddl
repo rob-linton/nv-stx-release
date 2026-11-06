@@ -1,5 +1,5 @@
 x-nv-stx-seam: SEAM-13
-x-nv-stx-seam-version: 0.32
+x-nv-stx-seam-version: 1.0
 ; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
 ;
 ; SEAM-13 §3.8 challenge wire form, v2 (0.25; the attestation move, SEAM-16 §3.19.6): the bytes `OpenChallenge`

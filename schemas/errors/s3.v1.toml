@@ -1,5 +1,5 @@
 x-nv-stx-seam = "SEAM-07"
-x-nv-stx-seam-version = "0.7"
+x-nv-stx-seam-version = "1.0"
 
 # SEAM-07 §3.23: nv-stx S3-domain codes, domain 0x07 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
 # CP-021 raises these before the kernel (parser, SigV4, protocol limits) as registered codes (SEAM-20 INV-ERR-02).

@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-08
-// x-nv-stx-seam-version: 0.14
+// x-nv-stx-seam-version: 1.0
 //
 // nvrpc/1 wire forms shared by envelope.proto and exec.proto (SEAM-08 0.5). `InstanceRef` moved here from
 // envelope.proto unchanged (same package, name and field numbers, so the wire is unchanged): envelope.proto imports

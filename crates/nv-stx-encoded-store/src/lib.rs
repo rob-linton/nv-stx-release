@@ -11,4 +11,4 @@ pub mod receipt;
 pub mod store;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-04-persistence-format.md`).
-pub const SEAM_VERSION: &str = "0.13";
+pub const SEAM_VERSION: &str = "1.0";

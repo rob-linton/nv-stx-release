@@ -1,5 +1,5 @@
 x-nv-stx-seam: SEAM-13
-x-nv-stx-seam-version: 0.32
+x-nv-stx-seam-version: 1.0
 ; The two lines above are the schema header that `cargo xtask check-schemas` reads; they are not CDDL rules.
 ;
 ; SEAM-13 §3.10 admission decisions, v1 (0.17). The signed object is an untagged COSE_Sign1 under the SEAM-02

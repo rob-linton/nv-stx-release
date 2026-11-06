@@ -1,5 +1,5 @@
 ; x-nv-stx-seam: SEAM-19
-; x-nv-stx-seam-version: 0.46
+; x-nv-stx-seam-version: 1.0
 ;
 ; DEP's own host-journal payloads (SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02 §3.16b),
 ; framed by the journal with its record_type and payload_version. Codecs: nv_stx_config::upgrade_record (0x8041),
