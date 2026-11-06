@@ -172,6 +172,40 @@ fn client_errors_map_to_their_seam_03_class() {
     );
 }
 
+/// The unavailable answer's logged cause names the client error and the region error's field from a fixed vocabulary,
+/// never the error's text (which can carry key bytes, INV-MD-41).
+#[test]
+fn an_unavailable_cause_is_named_from_a_closed_vocabulary() {
+    use tikv_client::Error as E;
+    let busy = tikv_client::ProtoRegionError {
+        server_is_busy: Some(Default::default()),
+        message: "key 'tenant-object-name' busy".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        client_error_cause(&E::RegionError(Box::new(busy))),
+        ("RegionError", "server_is_busy")
+    );
+    let not_leader = tikv_client::ProtoRegionError {
+        not_leader: Some(Default::default()),
+        ..Default::default()
+    };
+    assert_eq!(
+        client_error_cause(&E::RegionError(Box::new(not_leader))),
+        ("RegionError", "not_leader")
+    );
+    assert_eq!(
+        client_error_cause(&E::RegionError(Box::default())),
+        ("RegionError", "unnamed")
+    );
+    assert_eq!(
+        client_error_cause(&E::NoCurrentRegions),
+        ("NoCurrentRegions", "")
+    );
+    let (cause, detail) = client_error_cause(&E::StringError("secret-key-bytes".into()));
+    assert_eq!((cause, detail), ("Other", ""));
+}
+
 fn scope(tenant: u8, namespace: u8) -> MetadataScope {
     MetadataScope::for_test(TestScopeParts {
         tenant: TenantId::from_bytes([tenant; 16]).unwrap(),

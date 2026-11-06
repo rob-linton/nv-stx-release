@@ -413,7 +413,10 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
             // without a marker no write was committed: `commit(None)` refuses buffered writes, so this is a
             // read-only commit or a step before the commit; SEAM-20 INV-ERR-13 forbids an unknown effect without a
             // reconcile identity, and nothing here can have taken effect
-            None => NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build(),
+            None => {
+                log_unavailable(e, "MD_QUORUM_UNAVAILABLE");
+                NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build()
+            }
         },
         E::KeyError(_)
         | E::PessimisticLockError { .. }
@@ -432,9 +435,85 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
         | E::GrpcAPI(_)
         | E::Io(_)
         | E::Channel(_)
-        | E::Canceled(_) => NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build(),
-        _ => NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build(),
+        | E::Canceled(_) => {
+            log_unavailable(e, "MD_QUORUM_UNAVAILABLE");
+            NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build()
+        }
+        _ => {
+            log_unavailable(e, "MD_AUTHORITY_UNAVAILABLE");
+            NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()
+        }
     }
+}
+
+/// The cause of an unavailable answer, at warn level (the T1-37 dry run's Tier 3 canary PUT got
+/// `MD_QUORUM_UNAVAILABLE` with nothing to say which TiKV failure it was; XO ruling of 6 November 2026, instrument
+/// before a fix).
+fn log_unavailable(e: &tikv_client::Error, code: &'static str) {
+    // SEAM-03 INV-MD-41: a closed vocabulary only (the client error's variant, the region error's field, a gRPC status
+    // code); never the error's text, which can carry key bytes (object keys) and region boundaries
+    let (cause, detail) = client_error_cause(e);
+    tracing::warn!(code, cause, detail, "the metadata store was unavailable");
+}
+
+/// `(variant, detail)` of a TiKV client error from a fixed set of names; `detail` is the region error's set field, or
+/// the gRPC status code, else "".
+pub(crate) fn client_error_cause(e: &tikv_client::Error) -> (&'static str, &'static str) {
+    use tikv_client::Error as E;
+    match e {
+        E::RegionError(r) => ("RegionError", region_error_field(r)),
+        E::LeaderNotFound { .. } => ("LeaderNotFound", ""),
+        E::NoCurrentRegions => ("NoCurrentRegions", ""),
+        E::RegionForKeyNotFound { .. } => ("RegionForKeyNotFound", ""),
+        E::RegionForRangeNotFound { .. } => ("RegionForRangeNotFound", ""),
+        E::RegionNotFoundInResponse { .. } => ("RegionNotFoundInResponse", ""),
+        E::EntryNotFoundInRegionCache => ("EntryNotFoundInRegionCache", ""),
+        E::Grpc(_) => ("Grpc", "transport"),
+        // tonic's fixed description of the status code, never the status message
+        E::GrpcAPI(s) => ("GrpcAPI", s.code().description()),
+        E::Io(_) => ("Io", ""),
+        E::Channel(_) => ("Channel", ""),
+        E::Canceled(_) => ("Canceled", ""),
+        E::UndeterminedError(_) => ("UndeterminedError", ""),
+        _ => ("Other", ""),
+    }
+}
+
+fn region_error_field(r: &tikv_client::ProtoRegionError) -> &'static str {
+    let set: [(bool, &'static str); 22] = [
+        (r.not_leader.is_some(), "not_leader"),
+        (r.region_not_found.is_some(), "region_not_found"),
+        (r.key_not_in_region.is_some(), "key_not_in_region"),
+        (r.epoch_not_match.is_some(), "epoch_not_match"),
+        (r.server_is_busy.is_some(), "server_is_busy"),
+        (r.stale_command.is_some(), "stale_command"),
+        (r.store_not_match.is_some(), "store_not_match"),
+        (r.raft_entry_too_large.is_some(), "raft_entry_too_large"),
+        (
+            r.max_timestamp_not_synced.is_some(),
+            "max_timestamp_not_synced",
+        ),
+        (r.read_index_not_ready.is_some(), "read_index_not_ready"),
+        (
+            r.proposal_in_merging_mode.is_some(),
+            "proposal_in_merging_mode",
+        ),
+        (r.data_is_not_ready.is_some(), "data_is_not_ready"),
+        (r.region_not_initialized.is_some(), "region_not_initialized"),
+        (r.disk_full.is_some(), "disk_full"),
+        (r.recovery_in_progress.is_some(), "recovery_in_progress"),
+        (r.flashback_in_progress.is_some(), "flashback_in_progress"),
+        (r.flashback_not_prepared.is_some(), "flashback_not_prepared"),
+        (r.is_witness.is_some(), "is_witness"),
+        (r.mismatch_peer_id.is_some(), "mismatch_peer_id"),
+        (
+            r.bucket_version_not_match.is_some(),
+            "bucket_version_not_match",
+        ),
+        (r.undetermined_result.is_some(), "undetermined_result"),
+        (true, "unnamed"),
+    ];
+    set.iter().find(|(s, _)| *s).map_or("unnamed", |(_, n)| n)
 }
 
 fn unsupported() -> MdError {
