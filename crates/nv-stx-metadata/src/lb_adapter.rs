@@ -472,6 +472,167 @@ impl PageWindow {
     }
 }
 
+/// The largest list prefix, delimiter or start-after: an object key's bound (SEAM-02 `ObjectKey`, 1,024 bytes).
+pub const LIST_NAME_MAX: usize = crate::read_plan::KEY_MAX;
+/// The most entries plus common prefixes one page holds (§3.10, [ARCH] MVP §7 L520).
+pub const LIST_PAGE_MAX: u16 = 1_000;
+/// Envelope bytes of a sealed list-continuation token: the SEAM-02 §3.14 header (93), a payload of at most 2,048
+/// bytes and the 28-byte nonce and tag.
+pub const LIST_TOKEN_MAX: usize = 93 + crate::token::MAX_PAYLOAD + 28;
+/// The largest ETag a list entry carries: the stored ETag bound (§3.6.11 R3, `wire::ETAG_MAX`).
+pub const LIST_ETAG_MAX: usize = 64;
+
+/// `ListObjects` (C2 method 10; SEAM-03 §3.10 ListObjectsV2 on CP-019; XO ruling R1, 6 November 2026: the page is
+/// served by the adapter, which derives the scope from the verified context, with no capability, SEAM-14 OD-AUZ-33 (a)).
+/// Empty `prefix`, `delimiter` and `start_after` mean "not given".
+#[derive(Clone, Eq, PartialEq)]
+pub struct ListObjects {
+    pub ctx: LbVerifiedContext,
+    pub bucket: BucketId,
+    pub prefix: Vec<u8>,
+    pub delimiter: Vec<u8>,
+    pub start_after: Vec<u8>,
+    /// The sealed kind-1 token from the previous page, opaque to nv-stx-lb.
+    pub continuation: Option<Vec<u8>>,
+    /// 0..=1,000 (SEAM-07 §3.13: the lb clamps a larger `max-keys`; 0 is an empty, non-truncated page).
+    pub max_keys: u16,
+}
+
+impl core::fmt::Debug for ListObjects {
+    // SEAM-02 INV-DM-34: prefixes and keys are customer data; only their lengths are rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListObjects")
+            .field("ctx", &self.ctx)
+            .field("bucket", &self.bucket)
+            .field("prefix_len", &self.prefix.len())
+            .field("delimiter_len", &self.delimiter.len())
+            .field("start_after_len", &self.start_after.len())
+            .field(
+                "continuation_len",
+                &self.continuation.as_ref().map(Vec::len),
+            )
+            .field("max_keys", &self.max_keys)
+            .finish()
+    }
+}
+
+fn list_name(b: &[u8]) -> bool {
+    b.len() <= LIST_NAME_MAX && core::str::from_utf8(b).is_ok()
+}
+
+impl ListObjects {
+    /// The fixed shape: names of at most 1,024 bytes of UTF-8, a token no larger than a sealed envelope, at most 1,000
+    /// keys.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ListObjects";
+        // SEAM-03 INV-MD-34: fixed shape, refused before any read
+        if !list_name(&self.prefix) || !list_name(&self.delimiter) || !list_name(&self.start_after)
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "prefix, delimiter or start_after is not 0..=1024 bytes of UTF-8",
+            ));
+        }
+        if let Some(t) = &self.continuation
+            && (t.is_empty() || t.len() > LIST_TOKEN_MAX)
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "continuation token outside 1..=envelope bound",
+            ));
+        }
+        if self.max_keys > LIST_PAGE_MAX {
+            return Err(ShapeReject::shape(OP, "max_keys above 1,000"));
+        }
+        Ok(())
+    }
+}
+
+/// One listed object: the ObjectHead summary of its current version (§3.6.1 `HeadSummary`).
+#[derive(Clone, Eq, PartialEq)]
+pub struct ListEntry {
+    /// The exact object key, 1..=1,024 bytes of UTF-8, never normalised.
+    pub key: Vec<u8>,
+    pub logical_length: u64,
+    pub etag: Vec<u8>,
+    /// Milliseconds since the Unix epoch.
+    pub last_modified_ms: u64,
+}
+
+impl core::fmt::Debug for ListEntry {
+    // SEAM-02 INV-DM-34: the object key is never rendered; only its length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListEntry")
+            .field("key_len", &self.key.len())
+            .field("logical_length", &self.logical_length)
+            .field("last_modified_ms", &self.last_modified_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The `ListObjects` answer: one page in key order.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ListObjectsAnswer {
+    pub entries: Vec<ListEntry>,
+    /// Each 1..=1,024 bytes, ending in the request's delimiter, in key order.
+    pub common_prefixes: Vec<Vec<u8>>,
+    pub is_truncated: bool,
+    /// Present exactly when `is_truncated`.
+    pub next_continuation: Option<Vec<u8>>,
+}
+
+impl core::fmt::Debug for ListObjectsAnswer {
+    // SEAM-02 INV-DM-34: names are customer data; only counts are rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListObjectsAnswer")
+            .field("entries", &self.entries.len())
+            .field("common_prefixes", &self.common_prefixes.len())
+            .field("is_truncated", &self.is_truncated)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ListObjectsAnswer {
+    /// The fixed shape: at most 1,000 items, every key and prefix 1..=1,024 bytes of UTF-8, bounded ETags, and a token
+    /// exactly when truncated.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ListObjectsAnswer";
+        let n = self
+            .entries
+            .len()
+            .saturating_add(self.common_prefixes.len());
+        if n > usize::from(LIST_PAGE_MAX) {
+            return Err(ShapeReject::shape(OP, "more than 1,000 items"));
+        }
+        for e in &self.entries {
+            if e.key.is_empty() || !list_name(&e.key) || e.etag.len() > LIST_ETAG_MAX {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "entry key or etag outside its bound",
+                ));
+            }
+        }
+        if self
+            .common_prefixes
+            .iter()
+            .any(|p| p.is_empty() || !list_name(p))
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "common prefix outside 1..=1024 bytes of UTF-8",
+            ));
+        }
+        match &self.next_continuation {
+            None if !self.is_truncated => Ok(()),
+            Some(t) if self.is_truncated && !t.is_empty() && t.len() <= LIST_TOKEN_MAX => Ok(()),
+            _ => Err(ShapeReject::shape(
+                OP,
+                "a continuation token exactly when truncated, within the envelope bound",
+            )),
+        }
+    }
+}
+
 /// `LookupLimits` (C2): effective rate and concurrency terms for scopes inside the context's namespace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LookupLimits {
