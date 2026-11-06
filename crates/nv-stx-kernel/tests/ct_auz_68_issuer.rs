@@ -460,6 +460,20 @@ fn ct_auz_68_operation_codes_are_seam_07s() {
     assert_eq!(op::GET_OBJECT.0, S3OperationId::GetObject.code());
     assert_eq!(op::HEAD_OBJECT.0, S3OperationId::HeadObject.code());
     assert_eq!(op::DELETE_OBJECT.0, S3OperationId::DeleteObject.code());
+    // pilot multipart: the codes storage binds the claim's operation to (the lb's issue rows land with L)
+    assert_eq!(
+        op::CREATE_MULTIPART_UPLOAD.0,
+        S3OperationId::CreateMultipartUpload.code()
+    );
+    assert_eq!(op::UPLOAD_PART.0, S3OperationId::UploadPart.code());
+    assert_eq!(
+        op::COMPLETE_MULTIPART_UPLOAD.0,
+        S3OperationId::CompleteMultipartUpload.code()
+    );
+    assert_eq!(
+        op::ABORT_MULTIPART_UPLOAD.0,
+        S3OperationId::AbortMultipartUpload.code()
+    );
     let expected = [
         (CapKind::ObjectRead, S3OperationId::GetObject, CapOps::READ),
         (

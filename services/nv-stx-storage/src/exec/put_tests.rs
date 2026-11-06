@@ -1968,10 +1968,10 @@ impl Publish for PartPub {
     }
 }
 
-/// Admits part 2 of `UPLOAD` (3 bytes, the stage token) and accepts it.
+/// Admits part 2 of `UPLOAD` (3 bytes, the UploadPart stage token and claim) and accepts it.
 fn open_part<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
     let g = reserve_write(fx, A, 1);
-    let a = admitted(fx.admit(&part_with(A, "token-put-stage-a", Some(3), g), fx.at(1)));
+    let a = admitted(fx.admit(&part_with(A, "token-part-stage-a", Some(3), g), fx.at(1)));
     accept(fx, a, store, Seq(0xC1))
 }
 

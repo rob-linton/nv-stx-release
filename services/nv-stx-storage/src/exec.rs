@@ -848,6 +848,25 @@ pub(crate) fn admit(
             false,
         )
     })?;
+    // b1: PILOT multipart. Put, Part, Create and Abort all carry STAGE ops, so the ops alone no longer tell their tokens
+    // apart: the claim's operation must be the one the target names (UploadPart 31; Create 30, Abort 34). d3 then ties
+    // the token's binding to the same operation, so a token minted for one never admits another
+    // SEAM-14 INV-AUZ-31: the token binds the operation; storage refuses one presented for another
+    let expected_operation = match d.target.as_ref().and_then(|t| t.kind.as_ref()) {
+        Some(px::target_identity::Kind::Part(_)) => Some(authority::op::UPLOAD_PART),
+        Some(px::target_identity::Kind::Upload(t)) if t.op == px::UPLOAD_OP_CREATE => {
+            Some(authority::op::CREATE_MULTIPART_UPLOAD)
+        }
+        Some(px::target_identity::Kind::Upload(t)) if t.op == px::UPLOAD_OP_ABORT => {
+            Some(authority::op::ABORT_MULTIPART_UPLOAD)
+        }
+        // validate_target admits no other op
+        Some(px::target_identity::Kind::Upload(_)) => return Err(structure()),
+        _ => None,
+    };
+    if expected_operation.is_some_and(|op| claim.operation != op) {
+        return Err(capability_invalid(AdmitCheck::TokenBinding));
+    }
     // b: SEAM-14 §3.15 steps 1-7 against the request the envelope names
     let bucket = id16(bucket_wire)
         .and_then(|b| BucketId::from_bytes(b).ok())
