@@ -1411,3 +1411,86 @@ fn the_uncached_page_row_shows_what_its_assessment_found() {
     assert!(asm["status"].as_str().unwrap().starts_with("NoData"));
     done(ob);
 }
+
+/// A6.2: H2 (§2) per direction on stage A's A6.1 run set, and A6.1's T0 raw figure beside the media figure. Every
+/// expected verdict is worked by hand from §2's thresholds on the fixture figures; the T0 table is checked against the
+/// raw fio JSON committed in the T0 evidence, an independent source.
+#[test]
+fn h2_per_direction_and_the_t0_raw_figure_beside_the_media_figure() {
+    let code = r#"
+import json, glob, os, t1_analyse as m
+def media(per, n=2, full=True, drop=()):
+    runs = {}
+    for (bs, rw), (devs, agg) in per.items():
+        for i, v in enumerate(devs[:n]):
+            runs[f'{bs}-m{i}-{rw}'] = {'gb_per_s': v}
+        runs[f'{bs}-all-{rw}'] = {'gb_per_s': agg}
+    for t in drop:
+        runs[t] = {'gb_per_s': None, 'nodata': 'fio exit 1'}
+    return {'full_set': full, 'runs': runs, 'drives': [f'nvme{i + 1}n1' for i in range(n)],
+            'write_gb_per_s': per[('1M', 'write')][1], 'read_gb_per_s': per[('1M', 'read')][1]}
+fix = {
+    # write: 1M 3.0 / 4.0 = 0.75, 4M 3.2 / 4.005 = 0.799, spread 0.005 / 2.005 = 0.25 %: supported
+    ('1M', 'write'): ([2.0, 2.0], 3.0), ('4M', 'write'): ([2.0, 2.005], 3.2),
+    # read: 1M 3.9 / 4.0 = 0.975 >= 0.95: refuted at 1M (4M 3.0 / 4.0 = 0.75 does not matter)
+    ('1M', 'read'): ([2.0, 2.0], 3.9), ('4M', 'read'): ([2.0, 2.0], 3.0)}
+out = {'base': m.h2_verdict(media(fix))}
+gap = dict(fix); gap[('1M', 'write')] = ([2.0, 2.0], 3.7)            # 0.925: neither
+out['gap'] = m.h2_verdict(media(gap))['write']['verdict']
+uneven = dict(fix); uneven[('1M', 'write')] = ([2.0, 1.9], 3.0)      # 3.0 / 3.9 = 0.77, but spread 5 %: neither
+out['uneven'] = m.h2_verdict(media(uneven))['write']['verdict']
+out['missing'] = m.h2_verdict(media(fix, drop=['4M-m1-read']))['read']['verdict']
+out['one'] = m.h2_verdict(media(fix, n=1))
+out['pair'] = m.h2_verdict(media(fix, full=False))
+out['none'] = m.h2_verdict({})
+# T0 beside: x86_64, one drive, 2.07 / 2.3 = 0.9 and 2.61 / 2.899 = 0.9003; aarch64 is T0's arm64 bed
+one = {'drives': ['nvme1n1'], 'write_gb_per_s': 2.07, 'read_gb_per_s': 2.61}
+out['t0_x86'] = m.t0_beside(one, 'x86_64')
+out['t0_two'] = m.t0_beside(dict(one, drives=['nvme1n1', 'nvme2n1']), 'x86_64')
+out['t0_arm'] = m.t0_beside({'drives': ['a', 'b', 'c', 'd'], 'write_gb_per_s': 13.698, 'read_gb_per_s': None}, 'aarch64')
+# the table against the committed T0 fio JSON (per namespace: all four identical; all four at once)
+ev = os.path.join(os.path.dirname(m.__file__), '..', '..', '..', '..', 'evidence', 'runs', 'd36-t0-20261102')
+bw = lambda f, rw: round(json.load(open(f))['jobs'][0][rw]['bw_bytes'] / 1e9, 3)
+out['t0_table_ok'] = all(
+    {bw(f, rw) for f in glob.glob(os.path.join(ev, f'storage-{a}--storage--fio-{rw}-nvme*.stdout'))} == {m.T0_RAW[a][1][k]}
+    and bw(os.path.join(ev, f'storage-{a}--storage--fio-{rw}-all.stdout'), rw) == m.T0_RAW[a][4][k]
+    for a in ('x86_64', 'arm64') for k, rw in enumerate(('write', 'read')))
+print(json.dumps(out))
+"#;
+    let o = Command::new("python3")
+        .args(["-I", "-B", "-c"])
+        .arg(format!(
+            "import sys; sys.path.insert(0, {:?}); {code}",
+            bench().join("d36-raw-s3/t1").display()
+        ))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let r: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let v = |x: &Value| x.as_str().unwrap().to_owned();
+    assert!(v(&r["base"]["write"]["verdict"]).starts_with("supported"), "{r}");
+    assert!(v(&r["base"]["read"]["verdict"]).starts_with("refuted"), "{r}");
+    assert!(v(&r["base"]["read"]["verdict"]).contains("1M") && !v(&r["base"]["read"]["verdict"]).contains("4M"));
+    assert_eq!(r["base"]["write"]["1M"]["aggregate_over_sum"], 0.75);
+    assert!(v(&r["gap"]).starts_with("neither"), "{r}");
+    assert!(v(&r["uneven"]).starts_with("neither"), "{r}");
+    assert!(v(&r["missing"]).starts_with("NoData") && v(&r["missing"]).contains("4M-m1-read"));
+    for k in ["one", "pair", "none"] {
+        for rw in ["write", "read"] {
+            assert!(v(&r[k][rw]).starts_with("NoData"), "{k}: {r}");
+        }
+    }
+    assert!(v(&r["pair"]["write"]).contains("the cap"));
+    assert!(v(&r["one"]["write"]).contains("needs 2 or more"));
+    let x = &r["t0_x86"];
+    assert_eq!(x["t0_instance"], "i4i.16xlarge");
+    assert_eq!(x["write"]["t0_raw_gb_per_s"], 2.3);
+    assert!((x["write"]["ratio"].as_f64().unwrap() - 0.9).abs() < 1e-9);
+    assert!((x["read"]["ratio"].as_f64().unwrap() - 2.61 / 2.899).abs() < 1e-9);
+    assert_eq!(x["decides"], "nothing (A6.1)");
+    assert!(r["t0_two"]["t0"].is_null(), "T0 has no two-namespace figure: {r}");
+    assert_eq!(r["t0_arm"]["t0_instance"], "i8g.16xlarge");
+    assert!((r["t0_arm"]["write"]["ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!(r["t0_arm"]["read"]["ratio"].is_null(), "no stage-A read figure, no ratio");
+    assert_eq!(r["t0_table_ok"], true, "the T0 table equals the committed T0 fio JSON");
+}
