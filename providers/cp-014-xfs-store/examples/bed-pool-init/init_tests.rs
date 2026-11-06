@@ -587,7 +587,7 @@ fn p7_a_good_run_writes_the_oracle_pool_and_the_store_uses_it() {
             ([0x20 + k; 16], [0x30 + k; 16])
         );
         assert_eq!(a.allocation_generation, 1 + u64::from(k));
-        assert_eq!(a.segment_generation_reserved_to, 1024);
+        assert_eq!(a.segment_generation_reserved_to, 65_536);
         assert_eq!(a.state, AllocationState::Active);
         assert_eq!(a.granted_by_capability, *cap);
         assert_eq!(a.descriptor_seq, 1);

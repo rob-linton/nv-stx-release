@@ -1175,6 +1175,57 @@ print(json.dumps(out))
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// Per-tier pool usage (XO GO, 6 November 2026, with bed-pool-init's RESERVED_TO raise): before the nv-stx arm's
+/// pool is reset, the run records `<pool_mount>/nv-stx`'s bytes and `.seg` count in `session["pool_usage"]`.
+/// LocalTransport on a scratch drive; the files written here are the oracle.
+/// - **PRESERVE:** three segments counted, a non-segment file not counted, and MinIO's 1 MiB beside the pool on the
+///   same drive left out of the bytes.
+/// - **DENY:** no arm.json gives None for both (never 0), and the MinIO arm records nothing.
+#[test]
+fn the_nvstx_pool_usage_is_recorded_before_each_reset() {
+    let d = scratch("pool-usage");
+    let r = py(&format!(
+        r##"
+import os
+import t1_bed, t1_bed_run
+D = {d:?}
+rem = os.path.join(D, 'rem'); bed = os.path.join(rem, 'nvstx-bed'); drive = os.path.join(D, 'drive')
+segs = os.path.join(drive, 'nv-stx', 'a', 'ab', 'cd' * 16, 's', '01')
+os.makedirs(segs); os.makedirs(os.path.join(drive, 'minio')); os.makedirs(bed)
+for i in range(3):
+    open(os.path.join(segs, f'{{i:032x}}.seg'), 'wb').write(b'x' * 1000)
+open(os.path.join(drive, 'nv-stx', 'POOL.desc'), 'wb').write(b'd' * 10)
+open(os.path.join(drive, 'minio', 'big'), 'wb').write(b'm' * (1 << 20))
+cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(D, 'ob'),
+       'run_dir': D, 'remote_dir': rem, 'bindir': D, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': [drive]}}
+r = t1_bed_run.Run(t1_bed.Session('rehearsal', cfg))
+r.pool_usage('tier 1', 'nvstx')
+json.dump({{'pool_mount': drive, 'remote_dir': rem}}, open(os.path.join(bed, 'arm.json'), 'w'))
+r.pool_usage('tier 2', 'nvstx')
+r.pool_usage('tier 2', 'minio')
+print(json.dumps(r.s.session.get('pool_usage')))
+"##
+    ));
+    let u = r.as_array().expect("pool_usage is a list");
+    assert_eq!(
+        u.len(),
+        2,
+        "one entry per nv-stx reset, none for minio: {r}"
+    );
+    assert_eq!(
+        u[0],
+        json!({"tier": "tier 1", "arm": "nvstx", "pool_bytes": null, "segments": null}),
+        "no arm.json is no data, never 0: {r}"
+    );
+    assert_eq!(u[1]["segments"], 3, "{r}");
+    let b = u[1]["pool_bytes"].as_u64().expect("bytes read");
+    assert!(
+        (3010..(1 << 20)).contains(&b),
+        "the pool's files counted, MinIO's 1 MiB beside it not: {b}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// D37 fairness (XO ruling, 6 November 2026, review M1): stopping the nv-stx arm also takes its PD + TiKV down
 /// (`bed-meta.py down --dir <bed>`, after the launcher's stop), so they never run during MinIO's tiers; the next start's
 /// bring-up runs `up` again. A recording transport; no host touched.
