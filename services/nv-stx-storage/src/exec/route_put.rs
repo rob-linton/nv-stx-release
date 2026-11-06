@@ -12,7 +12,8 @@
 //! - the payload rides inline in `WindowPosted.window` (at most [`MAX_WINDOW`] bytes), not on a SEAM-09 payload
 //!   channel;
 //! - no audit evidence is required (`AuditEvidence { required: false }`) until X10b;
-//! - [`MdPublisher::reconcile`] reads nothing, so an ambiguous publication stays unresolved (`IO_COMMIT_AMBIGUOUS`).
+//! - [`MdPublisher::reconcile`] settles an ambiguous publication by its `CommitId` within the request deadline (D9
+//!   S1.13, object-io `reconcile`); only a store that stays unavailable to the deadline leaves `IO_COMMIT_AMBIGUOUS`.
 //!
 //! PILOT multipart (S1): an admitted UploadPart runs this same loop. `PutExec` holds the part's binding, checks that the
 //! permit names the part, and commits through [`MdPublisher`]'s `commit_part` instead of publishing; its `Completed`
@@ -30,6 +31,7 @@ use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::reconcile::{self, CommitTarget, Resolution};
 use nv_stx_rpc::exec::server::Timeouts;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
@@ -102,12 +104,32 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
 
     async fn reconcile(
         &self,
-        _ctx: &RequestContext,
-        _put: &PutRequest,
-        _commit_id: CommitId,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError> {
-        // pilot: no marker read; `Absent` keeps the outcome open, answered with IO_COMMIT_AMBIGUOUS and its reference
-        Ok(Reconciled::Absent)
+        // SEAM-05 INV-IO-21: D9 S1.13, the marker under this CommitId settles the outcome (object-io's reconcile)
+        let target = CommitTarget {
+            bucket: put.bucket,
+            key: &put.key,
+            generation: put.generation,
+        };
+        Ok(
+            match reconcile::reconcile_commit(self.0, ctx, commit_id, &target).await? {
+                // commit_ts is not read back (unused by the answer); a version removed since keeps the marker's word
+                Resolution::Committed { version } => {
+                    let (version_commit, version_seq) = version.unwrap_or((commit_id, 0));
+                    Reconciled::Committed {
+                        version_commit,
+                        generation: put.generation,
+                        version_seq,
+                        commit_ts: 0,
+                    }
+                }
+                Resolution::Abandoned => Reconciled::Abandoned,
+                Resolution::Withdrawn => Reconciled::Withdrawn,
+            },
+        )
     }
 }
 

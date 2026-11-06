@@ -113,6 +113,9 @@ pub(crate) enum Reconciled {
     },
     /// The marker says abandoned: nothing was published.
     Abandoned,
+    /// D9 S1.13: this reconcile found no marker and wrote `Abandoned` by CAS (SEAM-05 §3.7 step 6): the store failed
+    /// the commit before it applied, nothing was published, and the candidate can never commit.
+    Withdrawn,
     /// No marker yet: the outcome is still unknown.
     Absent,
 }
@@ -1061,6 +1064,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                     code(io::IO_CANDIDATE_ABANDONED),
                     false,
                 );
+                PutAnswer::Refused(self.abandon(r))
+            }
+            // D9 S1.13: the store lost the commit and this reconcile settled it as never published, so the client gets
+            // the definite, retryable 503 of an unavailable metadata store (nothing to duplicate), never a 500
+            Ok(Reconciled::Withdrawn) => {
+                let e = code(md::MD_QUORUM_UNAVAILABLE);
+                let r = refusal(PutCheck::Reconcile, engine_status(&e), e, false);
                 PutAnswer::Refused(self.abandon(r))
             }
             // still unknown: the outcome stays open, answered with the reference that resolves it

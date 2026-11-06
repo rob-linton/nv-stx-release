@@ -23,7 +23,7 @@ use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, DeleteBucketRequest, create_bucket, delete_bucket,
 };
 use nv_stx_encoded_store::store::{StoreOps, StoreScope};
-use nv_stx_errors::{NvStxError, err};
+use nv_stx_errors::{Effect, NvStxError, err, io, md};
 use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
@@ -35,6 +35,7 @@ use nv_stx_object_io::pipeline::multipart::{
     CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
     create_upload,
 };
+use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -692,17 +693,42 @@ impl SessionExec {
             generation,
             commit_id,
         };
-        match self
-            .host
-            .rt
-            .block_on(delete_current(self.host.meta.authority(), &req))
-        {
-            Ok(o) => {
+        let meta = self.host.meta.authority();
+        let done = self.host.rt.block_on(async {
+            match delete_current(meta, &req).await {
+                // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
+                Err(e) if e.effect() == Effect::Unknown => {
+                    let target = CommitTarget {
+                        bucket,
+                        key: &key,
+                        generation,
+                    };
+                    match reconcile_commit(meta, &a.ctx, commit_id, &target).await {
+                        Ok(Resolution::Committed { .. }) => {
+                            tracing::info!("exec: DELETE reconciled committed");
+                            Ok(generation)
+                        }
+                        // the store failed it before it applied; definite and retryable, never a 500
+                        Ok(Resolution::Withdrawn) => {
+                            tracing::info!("exec: DELETE reconciled withdrawn");
+                            Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build())
+                        }
+                        Ok(Resolution::Abandoned) => {
+                            Err(NvStxError::builder(io::IO_CANDIDATE_ABANDONED).build())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                done => done.map(|o| o.generation),
+            }
+        });
+        match done {
+            Ok(deleted) => {
                 tracing::info!("exec: DELETE committed (pilot)");
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
-                            internal_generation: o.generation.as_bytes().to_vec(),
+                            internal_generation: deleted.as_bytes().to_vec(),
                             // an unversioned bucket's DELETE names no version (S3: no x-amz-version-id)
                             public_version_id: Vec::new(),
                             etag: Vec::new(),
