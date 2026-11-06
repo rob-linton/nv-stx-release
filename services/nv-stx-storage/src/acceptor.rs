@@ -924,7 +924,28 @@ impl Conn {
         let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
         packet.extend_from_slice(&header.encode());
         packet.extend_from_slice(body);
-        self.sock.send(&packet).is_ok()
+        loop {
+            match self.sock.send(&packet) {
+                Ok(()) => return true,
+                // a signal (a profiler's ptrace stop) interrupted a send blocked on a full socket; a SEQPACKET send is
+                // all or nothing, so nothing was sent and the same packet goes again (nv-stx6's sampled bed: 148 GETs
+                // cut after their head)
+                Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    tracing::warn!(
+                        frame = ?header.frame_type(),
+                        stream = header.stream_id(),
+                        errno = ?match &e {
+                            SeqpacketError::Io(io) => io.raw_os_error(),
+                            _ => None,
+                        },
+                        error = %e,
+                        "storage: a frame send failed"
+                    );
+                    return false;
+                }
+            }
+        }
     }
 
     /// Sends a SESSION_ERROR without the operator fields (the peer is not admitted, SEAM-20 INV-ERR-05).
@@ -1811,9 +1832,19 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
                 Err(nv_stx_rpc::machine::LocalError::NoCredit) => match self.pump() {
                     Ok(Some(ev)) => self.pending.push_back(ev),
                     Ok(None) => {}
-                    Err(_) => return false,
+                    Err(_) => {
+                        // the caller answers the stream FAILED; say which step ended it (it logs nothing itself)
+                        tracing::warn!(
+                            stream = self.id,
+                            "storage: the stream or session ended while an event waited for credit"
+                        );
+                        return false;
+                    }
                 },
-                Err(_) => return false,
+                Err(e) => {
+                    tracing::warn!(stream = self.id, error = ?e, "storage: the session refused an event send");
+                    return false;
+                }
             }
         }
         let Ok(h) = FrameHeader::new(
@@ -1823,8 +1854,14 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
             len,
             self.conn.session.decode_limits(),
         ) else {
+            tracing::warn!(
+                stream = self.id,
+                len,
+                "storage: an event frame outside the session's limits"
+            );
             return false;
         };
+        // send_frame logs its own failure
         self.conn.send_frame(&h, &body)
     }
 }
