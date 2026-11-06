@@ -282,27 +282,32 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         #[cfg(feature = "provider-cp-021")]
         let held = {
             // pilot goal 1: each session's EXEC part (cap key, permit key, storage facts) goes to the relay; D9-4c: one
-            // stop reaches every session, META rides session 0, and the first session to end ends the lb
+            // stop reaches every session, META is spread over all of them, and the first session to end ends the lb
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
                 let _ = rx.wait_for(|s| *s).await;
             };
             let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
             let mut members = vec![pipeline::exec::ExecClient::new(client.clone(), exec)];
+            let mut metas = vec![client];
             // each session's task on the runtime's workers (b1 GET c32: polled inline here, all 32 shared this one
             // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
             let mut tasks = vec![tokio::spawn(task)];
             for r in more {
                 let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
-                members.push(pipeline::exec::ExecClient::new(c, e));
+                members.push(pipeline::exec::ExecClient::new(c.clone(), e));
+                metas.push(c);
                 tasks.push(tokio::spawn(t));
             }
             let Some(pool) = pipeline::exec::ExecPool::new(members) else {
                 return EXIT_SOFTWARE;
             };
             tracing::info!(sessions = pool.len(), "exec pool serving");
-            let front =
-                std::sync::Arc::new(front.into_pipeline(meta::MetaClient::new(client), pool));
+            // META calls are spread over every session in turn: storage answers them one at a time per session
+            let Some(meta_client) = meta::MetaClient::over(metas) else {
+                return EXIT_SOFTWARE;
+            };
+            let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
             let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
             let first = std::future::poll_fn(move |cx| {
                 for t in &mut tasks {

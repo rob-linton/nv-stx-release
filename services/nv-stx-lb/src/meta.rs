@@ -300,16 +300,43 @@ impl From<OpenError> for MetaError {
     }
 }
 
-/// The C2 META client over the storage session.
+/// The C2 META client over the storage sessions.
+///
+/// Each call goes to the next session in turn. Storage answers a META call on the session's own thread, one at a
+/// time. So on a single session every lb request's lookups, `ReadPolicyState` calls included, queued behind each
+/// other and behind that session's exec work. On the b1 bed, a 1 MiB PUT's authorization took 14 ms at c1 and 215 ms
+/// at c32, and the queue capped PUT near 61 obj/s.
 #[derive(Clone, Debug)]
 pub(crate) struct MetaClient {
-    session: Client,
+    sessions: std::sync::Arc<[Client]>,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MetaClient {
-    /// A client on `session`.
+    /// A client on `session` alone.
+    #[cfg(test)]
     pub(crate) fn new(session: Client) -> MetaClient {
-        MetaClient { session }
+        Self::over(vec![session]).unwrap_or_else(|| unreachable!("one session"))
+    }
+
+    /// A client over `sessions`, taken in turn; `None` for none.
+    pub(crate) fn over(sessions: Vec<Client>) -> Option<MetaClient> {
+        if sessions.is_empty() {
+            return None;
+        }
+        Some(MetaClient {
+            sessions: sessions.into(),
+            next: std::sync::Arc::default(),
+        })
+    }
+
+    /// The session for the next call, in turn.
+    fn session(&self) -> &Client {
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = self.sessions.len().max(1);
+        self.sessions
+            .get(i % n)
+            .unwrap_or_else(|| unreachable!("at least one session"))
     }
 
     /// C2 `LookupCredential` (method 4): the date- and region-scoped signing key of one access key, checked against
@@ -545,7 +572,8 @@ impl MetaClient {
         method: u32,
         body: proto::envelope::Body,
     ) -> Result<Zeroizing<Vec<u8>>, MetaError> {
-        let negotiated = self.session.features();
+        let session = self.session();
+        let negotiated = session.features();
         // SEAM-20 INV-ERR-19: (#652 review MED-1) the forwarded budget is what is left of the request's deadline after
         // this hop's reserve, sent as a relative budget; too little to forward refuses the call before anything is sent
         let sent_at = std::time::Instant::now();
@@ -593,7 +621,7 @@ impl MetaClient {
             .checked_add(wait)
             .unwrap_or_else(tokio::time::Instant::now);
         let first = tokio::time::timeout_at(until, async {
-            let mut stream = self.session.open_unary(envelope, wait).await?;
+            let mut stream = session.open_unary(envelope, wait).await?;
             stream.recv().await.map_err(MetaError::Lost)
         })
         .await
