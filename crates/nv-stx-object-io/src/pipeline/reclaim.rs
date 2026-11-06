@@ -323,8 +323,15 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let mut out = Vec::new();
+    let scanned = segments.len();
     for seg in segments {
         if !seg.clean || seg.records.is_empty() {
+            tracing::warn!(
+                clean = seg.clean,
+                records = seg.records.len(),
+                origin = ORIGIN,
+                "io.reclaim: a scanned segment is not a candidate"
+            );
             continue;
         }
         let mut all_dead = true;
@@ -341,7 +348,19 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
                     return Err(e);
                 }
             };
-            if !row.is_some_and(|row| dead(&row.record, floor, now_ms, delay_ms)) {
+            if !row
+                .as_ref()
+                .is_some_and(|row| dead(&row.record, floor, now_ms, delay_ms))
+            {
+                tracing::warn!(
+                    present = row.is_some(),
+                    state = row.as_ref().map(|r| r.record.protection_state),
+                    retiring_since = row.as_ref().and_then(|r| r.record.retiring_since_ts),
+                    now_ms,
+                    delay_ms,
+                    origin = ORIGIN,
+                    "io.reclaim: a segment keeps a record that is not dead"
+                );
                 all_dead = false;
                 break;
             }
@@ -354,6 +373,12 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
         }
     }
     let _ = txn.rollback().await;
+    tracing::warn!(
+        scanned,
+        proposed = out.len(),
+        origin = ORIGIN,
+        "io.reclaim: sweep planned"
+    );
     Ok(out)
 }
 
@@ -391,6 +416,10 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
             }
         };
         if !row.is_some_and(|row| dead(&row.record, floor, now_ms, delay_ms)) {
+            tracing::warn!(
+                origin = ORIGIN,
+                "io.reclaim: a proposed segment's record is no longer dead"
+            );
             let _ = txn.rollback().await;
             return Ok(false);
         }

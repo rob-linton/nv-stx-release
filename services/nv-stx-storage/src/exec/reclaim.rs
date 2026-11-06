@@ -166,6 +166,9 @@ impl Reclaimer {
                 scope_of(&ctx, cap, StoreOps::READ),
                 scope_of(&ctx, cap, StoreOps::RECLAIM),
             ) else {
+                tracing::warn!(
+                    "exec: a namespace seen by the reclaimer has no allocation on the open pool"
+                );
                 continue;
             };
             let scope = MetadataScope::for_maintenance(&ctx, deadline());
