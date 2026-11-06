@@ -411,6 +411,36 @@ fn with_provider(provider: CryptoProvider, pin: MgmtPin) -> ClientConfig {
     cfg
 }
 
+/// CT-ID-63, the operator's copy of the MK certificate (WP-D0-05 PR-1, `nv-stxctl --ca-file`): ALLOW, the pin it
+/// names equals the activation's (NodeId, fingerprint), computed independently by `activate`, and connects to its
+/// card; DENY, card B's certificate names a pin card A's chain fails, and a leaf (CN `mgmt.`) or garbage names none.
+#[test]
+fn ct_id_63_pin_from_the_mk_certificate_both_halves() {
+    let a = card("file-a");
+    let b = card("file-b");
+    let from_a = MgmtPin::from_mk_certificate(&a.chain.chain[1]).unwrap();
+    assert_eq!(from_a, a.pin(), "the file names the activation's own pin");
+    let srv = server(a.certified(), false);
+    let (_c, _s, ok) = connect(&Arc::new(mgmt_client_config(from_a).unwrap()), &srv);
+    ok.unwrap();
+    let from_b = MgmtPin::from_mk_certificate(&b.chain.chain[1]).unwrap();
+    assert_ne!(from_b, from_a);
+    let (_c, _s, r) = connect(&Arc::new(mgmt_client_config(from_b).unwrap()), &srv);
+    assert_eq!(
+        invalid_cert(r),
+        Some(CertificateError::ApplicationVerificationFailure),
+        "another card's certificate never authenticates this card"
+    );
+    assert!(matches!(
+        MgmtPin::from_mk_certificate(&a.chain.chain[0]),
+        Err(TlsConfigError::ChainShape)
+    ));
+    assert!(matches!(
+        MgmtPin::from_mk_certificate(&CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00])),
+        Err(TlsConfigError::ChainShape)
+    ));
+}
+
 /// CT-ID-63 handshake, DENY: the pin and the chain shape (INV-ID-54).
 #[test]
 fn ct_id_63_pin_and_chain_shape_deny() {

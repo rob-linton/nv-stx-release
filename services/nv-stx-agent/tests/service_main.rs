@@ -142,7 +142,7 @@ fn the_test_flags_without_the_feature_exit_64() {
     healthy();
     let d = tmp("nofeat");
     let config = put(&d, "node.toml", NODE_TOML.as_bytes());
-    for flag in ["--probe-root", "--preset-dir"] {
+    for flag in ["--probe-root", "--preset-dir", "--state-root"] {
         let (code, err) = run(
             &[
                 "--config",
@@ -247,6 +247,12 @@ mod bed {
         pub(super) config: PathBuf,
         pub(super) probe: PathBuf,
         pub(super) share: PathBuf,
+        /// The node identity's state root (`--state-root`).
+        pub(super) state: PathBuf,
+        /// This bed's `node.toml` text: `agent.mgmt` on its own loopback port, so parallel tests never share one.
+        pub(super) node_toml: String,
+        /// That port.
+        pub(super) port: u16,
     }
 
     impl Bed {
@@ -258,8 +264,18 @@ mod bed {
                 self.probe.display().to_string(),
                 "--preset-dir".into(),
                 self.share.display().to_string(),
+                "--state-root".into(),
+                self.state.display().to_string(),
             ]
         }
+    }
+
+    /// A loopback port free at the time of the call (harness: the kernel picks it, the bed then names it).
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .map(|a| a.port())
+            .unwrap_or_else(|e| panic!("harness: no free loopback port (NO DATA): {e}"))
     }
 
     impl Drop for Bed {
@@ -284,7 +300,11 @@ mod bed {
 
     pub(super) fn new(tag: &str) -> Bed {
         let dir = tmp(tag);
-        let config = put(&dir, "node.toml", NODE_TOML.as_bytes());
+        let port = free_port();
+        let node_toml = NODE_TOML.replace("127.0.0.1:7443", &format!("127.0.0.1:{port}"));
+        assert_ne!(node_toml, NODE_TOML, "harness: the port edit did not apply");
+        let config = put(&dir, "node.toml", node_toml.as_bytes());
+        let state = dir.join("state");
         let probe = dir.join("root");
         put(
             &probe,
@@ -341,6 +361,9 @@ mod bed {
             config,
             probe,
             share,
+            state,
+            node_toml,
+            port,
         }
     }
 
@@ -453,7 +476,14 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     eprintln!("READY=1 after {:?} (reported, not a gate)", t0.elapsed());
     assert_eq!(before, ["READY=1"], "nothing precedes READY=1");
     let status = bed::recv(&sock, Duration::from_secs(2)).expect("STATUS= after READY=1");
-    assert!(status.starts_with("STATUS=management starting"), "{status}");
+    assert!(status.starts_with("STATUS=agent.mgmt serving"), "{status}");
+    // WP-D0-05 PR-1: READY means agent.mgmt is bound on the configured address, and the public CA file exists
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", b.port)).is_ok(),
+        "agent.mgmt accepts on 127.0.0.1:{}",
+        b.port
+    );
+    assert!(b.state.join("mgmt-ca.pem").is_file());
     let pings = bed::until(&sock, "WATCHDOG=1", Duration::from_secs(2));
     assert_eq!(pings, ["WATCHDOG=1"]);
     bed::kill(&child, "-TERM");
@@ -466,6 +496,30 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     let err = stderr_of(&mut child);
     assert_eq!(st.code(), Some(0), "{st:?} {err}");
     assert!(err.contains("stopped on SIGTERM"), "{err}");
+    assert!(
+        err.contains("activated now"),
+        "first start activates: {err}"
+    );
+
+    // a restart on the same state root serves the same NodeId and fingerprint and activates nothing (INV-ID-13)
+    let node_line = |e: &str| {
+        e.lines()
+            .find_map(|l| {
+                l.split("agent.mgmt: node ")
+                    .nth(1)
+                    .map(|r| r.split(" (MK").next().unwrap_or("").to_owned())
+            })
+            .unwrap_or_else(|| panic!("no node line: {e}"))
+    };
+    let first = node_line(&err);
+    let mut again = spawn(&argv, &[("NOTIFY_SOCKET", &path)]);
+    bed::until(&sock, "READY=1", Duration::from_secs(10));
+    bed::kill(&again, "-TERM");
+    let st = wait_exit(&mut again, Duration::from_secs(5));
+    let err2 = stderr_of(&mut again);
+    assert_eq!(st.code(), Some(0), "{st:?} {err2}");
+    assert_eq!(node_line(&err2), first);
+    assert!(!err2.contains("activated now"), "{err2}");
 }
 
 /// DENY: the node is not the platform the BOM qualifies (69, DEP 25), every mismatching field named, and no READY.
@@ -625,7 +679,7 @@ fn a_stop_during_startup_is_honoured_before_ready() {
     bed::kill(&child, "-TERM");
     // let the runtime's signal driver take the signal before startup continues
     std::thread::sleep(Duration::from_millis(300));
-    std::fs::write(&fifo, NODE_TOML).unwrap();
+    std::fs::write(&fifo, &b.node_toml).unwrap();
     let st = wait_exit(&mut child, Duration::from_secs(10));
     let err = stderr_of(&mut child);
     assert_eq!(st.code(), Some(0), "{st:?} {err}");

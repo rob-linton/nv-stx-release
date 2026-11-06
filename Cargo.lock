@@ -1992,6 +1992,7 @@ version = "0.1.0"
 name = "nv-stx-agent"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-config",
@@ -2011,8 +2012,11 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-topology",
  "nv-stx-types",
+ "rustls",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -2869,6 +2873,8 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-mgmt-api",
  "nv-stx-types",
+ "rustls",
+ "serde_json",
 ]
 
 [[package]]

@@ -24,6 +24,8 @@ fn serve(config: &str) -> ServeArgs {
         probe_root: None,
         #[cfg(feature = "bed-probe-root")]
         preset_dir: None,
+        #[cfg(feature = "bed-probe-root")]
+        state_root: None,
     }
 }
 
@@ -57,7 +59,7 @@ fn argv_is_exactly_config_or_version() {
 #[cfg(not(feature = "bed-probe-root"))]
 #[test]
 fn the_test_flags_are_usage_errors_without_the_feature() {
-    for flag in ["--probe-root", "--preset-dir"] {
+    for flag in ["--probe-root", "--preset-dir", "--state-root"] {
         assert!(
             parse_args(args(&["--config", "/a", flag, "/r"])).is_err(),
             "{flag}"
@@ -76,17 +78,21 @@ fn the_test_flags_are_accepted_once_with_the_feature() {
             "--config",
             "/a",
             "--preset-dir",
-            "/s"
+            "/s",
+            "--state-root",
+            "/t"
         ])),
         Ok(Command::Serve(ServeArgs {
             config: PathBuf::from("/a"),
             probe_root: Some(PathBuf::from("/r")),
             preset_dir: Some(PathBuf::from("/s")),
+            state_root: Some(PathBuf::from("/t")),
         }))
     );
     for bad in [
         &["--probe-root", "/r"][..],
         &["--config", "/a", "--probe-root", "/r", "--probe-root", "/q"],
+        &["--config", "/a", "--state-root", "/t", "--state-root", "/u"],
         &["--config", "/a", "--preset-dir", ""],
         &["--config", "/a", "--preset-dir"],
     ] {

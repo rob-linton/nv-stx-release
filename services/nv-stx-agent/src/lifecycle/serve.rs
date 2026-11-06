@@ -13,9 +13,13 @@
 //! 8. the preflight (`facts::admit`): a mismatch is 69 (`DEP_PLATFORM_UNSUPPORTED`), every field named;
 //! 9. the watchdog (OD-DEP-21), only when `WATCHDOG_USEC` is set; its liveness is a round trip through the runtime, so
 //!    the ping is the only idle wakeup (§3.23) and a stalled runtime stops the pings;
-//! 10. a stop signal that arrived during steps 5-9 is honoured here, before `READY=1`;
-//! 11. `READY=1` (local startup only: no management listener exists yet, steps 3-10 of §3.12 are later slices, so no
-//!     DCR row may score management readiness or CT-DEP-05 from it), then `STATUS=`;
+//! 10. the node identity (WP-D0-05 PR-1, `mgmt::identity`): the key store, the host journal and the identity floors
+//!     under the state root, activating the node at first enable; damage or rollback is 69 (never restarted), I/O 70;
+//!     then each `[management] bind` address is bound for `agent.mgmt` (`mgmt::listener`; a failure is 78 with its
+//!     `NET_BIND_*` code, never another address);
+//! 11. a stop signal that arrived during steps 5-10 is honoured here, before `READY=1`;
+//! 12. `READY=1` (local startup and the bound `agent.mgmt`; journal replay, roles and artifact verification are later
+//!     slices, so no DCR row may score CT-DEP-05 from it), then `STATUS=`, then `agent.mgmt` serves;
 //! 12. signals: a stop sends `STOPPING=1` and exits 0; a reload is logged and ignored; the end of the signal stream
 //!     is 70.
 //!
@@ -41,6 +45,7 @@ use nv_stx_runtime::service::{
 use nv_stx_runtime::{Policy, install_panic_policy};
 
 use super::{StartupError, bootstrap, facts, preset, probe};
+use crate::mgmt;
 
 /// The test-only probe-root flag (sealed feature `bed-probe-root`, SEAM-01 §3.5, SEAM-19 §3.12).
 #[cfg(feature = "bed-probe-root")]
@@ -56,7 +61,11 @@ const MAX_BLOCKING_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
 /// The `STATUS=` text after `READY=1`.
 pub(crate) const STATUS_STARTED: &str =
-    "management starting: startup steps 3-10 not yet implemented (WP-D0-04 slice)";
+    "agent.mgmt serving (sessions not yet implemented: every request is 401)";
+/// The test-only state-root flag (sealed feature `bed-probe-root`): the node identity's directory instead of
+/// `/var/lib/nv-stx/agent`.
+#[cfg(feature = "bed-probe-root")]
+pub(crate) const STATE_ROOT_FLAG: &str = "--state-root";
 
 /// What argv asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +87,9 @@ pub(crate) struct ServeArgs {
     /// The directory of `presets/` and `bom/` (test-only): [`preset::PRODUCTION_SHARE_DIR`] unless given.
     #[cfg(feature = "bed-probe-root")]
     pub(crate) preset_dir: Option<PathBuf>,
+    /// The node identity's state root (test-only): [`crate::mgmt::identity::PRODUCTION_STATE_ROOT`] unless given.
+    #[cfg(feature = "bed-probe-root")]
+    pub(crate) state_root: Option<PathBuf>,
 }
 
 /// A usage error (exit 64).
@@ -106,7 +118,7 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
     }
     let mut config = None;
     #[cfg(feature = "bed-probe-root")]
-    let (mut probe_root, mut preset_dir) = (None, None);
+    let (mut probe_root, mut preset_dir, mut state_root) = (None, None, None);
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
         let slot: &mut Option<PathBuf> = match flag.to_str() {
@@ -115,6 +127,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
             Some(PROBE_ROOT_FLAG) => &mut probe_root,
             #[cfg(feature = "bed-probe-root")]
             Some(PRESET_DIR_FLAG) => &mut preset_dir,
+            #[cfg(feature = "bed-probe-root")]
+            Some(STATE_ROOT_FLAG) => &mut state_root,
             _ => return Err(Usage(format!("unexpected argument {flag:?}"))),
         };
         let value = it
@@ -132,6 +146,8 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
         probe_root,
         #[cfg(feature = "bed-probe-root")]
         preset_dir,
+        #[cfg(feature = "bed-probe-root")]
+        state_root,
     }))
 }
 
@@ -179,9 +195,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         Err(e) => return terminal(None, exit::INTERNAL, None, &e),
     };
     // the preflight runs before READY and before any role starts (SEAM-19 §3.27)
-    if let Err(e) = preflight(&a) {
-        return terminal(Some(&notifier), e.exit_code(), e.code(), &e);
-    }
+    let binds = match preflight(&a) {
+        Ok(b) => b,
+        Err(e) => return terminal(Some(&notifier), e.exit_code(), e.code(), &e),
+    };
     // SEAM-19 OD-DEP-21: the watchdog ping is the only idle wakeup; absent WATCHDOG_USEC means no watchdog
     let watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {
         Some(interval) => {
@@ -192,6 +209,72 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
         None => None,
     };
+    // step 10: the node identity, then agent.mgmt bound on every configured address before READY
+    #[cfg(feature = "bed-probe-root")]
+    let root = a
+        .state_root
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(mgmt::identity::PRODUCTION_STATE_ROOT));
+    #[cfg(not(feature = "bed-probe-root"))]
+    let root = PathBuf::from(mgmt::identity::PRODUCTION_STATE_ROOT);
+    // the leaf's validity starts from the system clock: the agent has no trusted time source yet (SEAM-06; a residual
+    // of WP-D0-05 PR-1). A wrong clock can only make clients refuse the leaf, never accept a wrong one
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "WP-D0-05 PR-1: the mgmt leaf's notBefore; no SEAM-06 trusted time in the agent yet"
+    )]
+    let wall = std::time::SystemTime::now();
+    let Some(now) = wall
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+    else {
+        let e = mgmt::identity::IdentityError::Clock;
+        return terminal(Some(&notifier), e.exit_code(), None, &e);
+    };
+    let node = match mgmt::identity::start(&root, &mgmt::identity::sans(&binds), now) {
+        Ok(n) => n,
+        Err(e) => return terminal(Some(&notifier), e.exit_code(), None, &e),
+    };
+    let tls = match mgmt::listener::tls_config(std::sync::Arc::clone(&node.certified)) {
+        Ok(c) => c,
+        Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
+    };
+    let mut listeners = Vec::with_capacity(binds.len());
+    for addr in &binds {
+        match mgmt::listener::bind(*addr) {
+            Ok(l) => listeners.push(l),
+            // SEAM-12 INV-NET-01: never another address or port
+            Err(e) => {
+                let code = mgmt::listener::bind_code(&e);
+                return terminal(
+                    Some(&notifier),
+                    exit::CONFIG,
+                    code,
+                    &format!("agent.mgmt cannot bind {addr}: {e}"),
+                );
+            }
+        }
+    }
+    tracing::info!(
+        listener = "agent.mgmt",
+        node_id = %node.node_id.to_text(),
+        fingerprint = %node.fingerprint.display(),
+        ca_file = %node.ca_file.display(),
+        first_enable = node.first_enable,
+        "node identity ready"
+    );
+    note(&format!(
+        "agent.mgmt: node {} fingerprint {} (MK certificate {}){}",
+        node.node_id.to_text(),
+        node.fingerprint.display(),
+        node.ca_file.display(),
+        if node.first_enable {
+            ", activated now"
+        } else {
+            ""
+        }
+    ));
     // a stop that arrived during startup is honoured before READY (plan-check item 9): never READY, then stop
     let mut pending = poll_once(signals.next());
     while let Some(Some(SignalEvent::Reload)) = pending {
@@ -201,7 +284,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Some(event) = pending {
         return stop(event, &notifier, watchdog);
     }
-    // READY=1 means local startup is done (SEAM-19 §3.5, §3.12): no management listener yet
+    // READY=1 means local startup is done and agent.mgmt is bound (SEAM-19 §3.5, §3.12)
     if let Err(e) = notifier.ready() {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
@@ -209,6 +292,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
     tracing::info!(f.status = STATUS_STARTED, "ready (local startup)");
+    // the listener runs until the service returns; the runtime's shutdown drops it and every connection
+    let _server = tokio::spawn(mgmt::listener::serve(listeners, tls));
+    let _node = node;
     loop {
         match signals.next().await {
             Some(SignalEvent::Reload) => note_reload(),
@@ -259,8 +345,9 @@ pub(crate) fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
     }
 }
 
-/// Steps 5-8: `node.toml`, the preset's BOM, the probe snapshot and the preflight.
-pub(crate) fn preflight(a: &ServeArgs) -> Result<(), StartupError> {
+/// Steps 5-8: `node.toml`, the preset's BOM, the probe snapshot and the preflight. Returns `node.toml`'s
+/// `[management] bind` addresses.
+pub(crate) fn preflight(a: &ServeArgs) -> Result<Vec<std::net::SocketAddr>, StartupError> {
     let loaded = bootstrap::load(&a.config)?;
     #[cfg(feature = "bed-probe-root")]
     let share = a
@@ -283,7 +370,7 @@ pub(crate) fn preflight(a: &ServeArgs) -> Result<(), StartupError> {
     let snapshot = probe::snapshot(&prober).map_err(StartupError::Facts)?;
     // the admitted fact sets feed steps 3-10 (journal, identity, artifact verification) in later slices
     let (_node, _platform) = facts::admit(&bom, &snapshot)?;
-    Ok(())
+    Ok(loaded.config.management.bind)
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

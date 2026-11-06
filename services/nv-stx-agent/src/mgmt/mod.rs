@@ -1,0 +1,6 @@
+//! The built-in management host (SEAM-17; WP-D0-05 PR-1): the node identity it serves ([`identity`]) and the
+//! `agent.mgmt` listener ([`listener`]). Routes, sessions and the local sockets arrive with local accounts and node
+//! bootstrap (PR-2, PR-3).
+
+pub(crate) mod identity;
+pub(crate) mod listener;
