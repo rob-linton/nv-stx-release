@@ -235,3 +235,54 @@ fn a_generic_bom_admits_the_generic_host_and_never_a_card_and_vice_versa() {
     assert_eq!(e.exit_code(), EX_UNAVAILABLE);
     assert!(e.to_string().contains("host.instance_type"), "{e}");
 }
+
+/// The preset the core package ships (`packaging/core/share`, installed at `preset::PRODUCTION_SHARE_DIR` by
+/// `xtask package-core`): a fresh install with a minimal `node.toml` selects `empty-core@1` by default, which resolves
+/// (no exit 78) to the BOM byte-identical to the committed fsp01 r2 record, and that BOM admits the fsp01 card. DENY: a
+/// card the BOM does not qualify is refused with 69, and a shipped BOM whose bytes no longer match its digest with 78.
+#[test]
+fn the_shipped_default_preset_admits_fsp01_and_refuses_another_card_or_a_changed_bom() {
+    let share = root().join("packaging/core/share");
+    let minimal = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"fsp01-bf3\"\n[management]\n\
+                   bind = [\"10.9.1.2:7443\"]\ninterface = \"oob_net0\"\n";
+    let p = temp("shipped-preset", minimal.as_bytes());
+    let selected = load(&p).unwrap().config.resources.preset;
+    let _ = std::fs::remove_file(p);
+    assert_eq!(selected.to_string(), "empty-core@1");
+    let bom = super::preset::resolve(&share, &selected).unwrap_or_else(|e| panic!("exit 78: {e}"));
+    // the independent oracle: the committed evidence record, never the shipped copy
+    assert_eq!(bom, fsp01_bom());
+    let digest = "040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0";
+    let shipped = share.join(format!("bom/{digest}.json"));
+    assert_eq!(
+        std::fs::read(&shipped).unwrap(),
+        std::fs::read(root().join("evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw")).unwrap()
+    );
+    let snap = fsp01_snapshot();
+    assert!(admit(&bom, &snap).is_ok());
+    // DENY 69: another card's PSID
+    let mut other = snap;
+    other.card_psid = "MT_0000000001".into();
+    let e = admit(&bom, &other).unwrap_err();
+    assert_eq!(e.exit_code(), EX_UNAVAILABLE, "{e}");
+    // DENY 78: the shipped preset over a BOM whose bytes changed (a qualified kernel edited in place)
+    let dir = std::env::temp_dir().join(format!("nvstx-shipped-preset-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("presets")).unwrap();
+    std::fs::create_dir_all(dir.join("bom")).unwrap();
+    std::fs::copy(
+        share.join("presets/empty-core@1.json"),
+        dir.join("presets/empty-core@1.json"),
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&shipped).unwrap();
+    assert!(text.contains("6.8.0-1030-bluefield"), "harness: r2 kernel");
+    std::fs::write(
+        dir.join(format!("bom/{digest}.json")),
+        text.replace("6.8.0-1030-bluefield", "6.8.0-1031-bluefield"),
+    )
+    .unwrap();
+    let e = super::preset::resolve(&dir, &selected).unwrap_err();
+    assert_eq!(StartupError::Preset(e).exit_code(), EX_CONFIG);
+    let _ = std::fs::remove_dir_all(&dir);
+}

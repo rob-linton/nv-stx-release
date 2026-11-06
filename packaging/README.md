@@ -21,6 +21,8 @@ build command (SEAM-01 §3.6; SEAM-19 §3.16).
 | `system-preset/90-nv-stx.preset` | `/usr/lib/systemd/system-preset/` | §3.9: `disable nv-stx-*` only, so preset policy never enables a unit (INV-DEP-01) |
 | `share/supervision-profile.json` | `/usr/lib/nv-stx/core/share/` | §3.22 |
 | `share/node.toml.example` | `/usr/lib/nv-stx/core/share/` | §3.10 |
+| `share/presets/empty-core@1.json` | `/usr/lib/nv-stx/core/share/presets/` | §3.27: the preset `node.toml` selects by default (`schema`, `id`, `bom`) |
+| `share/bom/<bom_digest>.json` | `/usr/lib/nv-stx/core/share/bom/` | §3.27: the BOM `empty-core@1` binds, byte-identical to `evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw` |
 
 The unit files are the §3.5/§3.6 sketches with each trailing comment on its own line, because systemd reads `#` only at
 the start of a line. The units are installed disabled: the package is dormant until `sudo nv-stxctl core enable`.
