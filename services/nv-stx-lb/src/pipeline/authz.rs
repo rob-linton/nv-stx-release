@@ -364,6 +364,11 @@ impl PolicyCache {
         slot.by_stripe.push((stripe, answer.clone()));
     }
 
+    /// Drops slot `k`: its answer was found behind the request's own facts when it was decided.
+    pub(crate) fn forget(&self, k: &SlotKey) {
+        self.slots().remove(k);
+    }
+
     /// Drops every answer for `bucket` under `credential`: its ResolveRead found a guard or the policy generation
     /// moved, so the next request reads the policy state again.
     pub(crate) fn evict(&self, credential: &nv_stx_types::id::CredentialId, bucket: &BucketId) {

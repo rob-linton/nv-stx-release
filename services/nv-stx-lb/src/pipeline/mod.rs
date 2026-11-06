@@ -781,6 +781,21 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             Err(code) => Err(code),
         };
+        // A refusal decided from a cached answer is never final: the slot is dropped and the request decided once
+        // more from a fresh read, which alone may refuse it
+        let decided = match (decided, cache) {
+            (Err(_), Some(c)) if from_cache => {
+                c.forget(&authz::slot_key(ev, bucket));
+                from_cache = false;
+                let read =
+                    authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+                match read.await {
+                    Ok((answer, _)) => authz::decide(&parts, &answer),
+                    Err(code) => Err(code),
+                }
+            }
+            (d, _) => d,
+        };
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),

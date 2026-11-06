@@ -1674,6 +1674,41 @@ fn policy_cache_moved_policy_is_redecided_and_the_fresh_decision_refuses() {
     );
 }
 
+/// D37 policy cache, a refusal from a cached answer is never final. The first HEAD's read answers the bucket owned by
+/// another principal: DENY, 403. The policy then moves back to the owner: the second HEAD's cached answer still
+/// refuses, so the slot is dropped and the fresh decision serves it (PRESERVE); the third HEAD is served from that
+/// fresh answer with no further read.
+#[test]
+fn policy_cache_refusal_from_a_cached_answer_is_decided_again_on_a_fresh_read() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let mut d = world().serving_plan();
+    d.tweaks = vec![(1, double::Tweak::Owner(OTHER))];
+    let (a, d) = answers(
+        "p-policy-cache-refusal-redecided",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own()), (NAME, own())],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].code, a[0].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY the HEAD decided while another principal owned the bucket"
+    );
+    assert_head_served(&a[1], "PRESERVE: the fresh decision allows");
+    assert_head_served(&a[2], "PRESERVE: served from the fresh answer");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "two reads for the refused HEAD, two for the second HEAD's fresh decision, none for the third"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        2,
+        "only the served HEADs resolved"
+    );
+}
+
 /// D37 policy cache, PRESERVE after a change: a cached decision whose ResolveRead finds the policy moved, but whose
 /// fresh decision still allows, is served (never a 503 for a change that does not concern it), and the fresh answer
 /// is kept: the third HEAD is served from it with no further read.
