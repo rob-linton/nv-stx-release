@@ -520,6 +520,65 @@ fn t3_two_security_domains_two_segments() {
     assert_eq!(read_all(&st, &sc, &rs[1]), p1);
 }
 
+/// A PROFILE_CONTEXT with `policy_generation` (§3.9 bytes 32..40) and `profile_version` set.
+fn profile_at(version: u64, policy: u64) -> Tlv {
+    let mut t = profile_context();
+    t.value[16..24].copy_from_slice(&version.to_le_bytes());
+    t.value[32..40].copy_from_slice(&policy.to_le_bytes());
+    t
+}
+
+/// The record's stored PROFILE_CONTEXT `policy_generation`, decoded from the segment file.
+fn policy_on_disk(pool: &Pool, r: &nv_stx_encoded_store::receipt::DurabilityReceipt) -> u64 {
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &r.locator.segment_id));
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut b = vec![0u8; 32 * 1024];
+    f.seek(SeekFrom::Start(r.locator.offset)).unwrap();
+    let n = f.read(&mut b).unwrap();
+    let d = decode_record_prefix(&b[..n], &RawCodes, DecodeOptions::default()).unwrap();
+    let pc = &d.header.tlvs[0].value;
+    u64::from_le_bytes(pc[32..40].try_into().unwrap())
+}
+
+/// Two PUTs at policy generations 4 and 9 share one lane: one segment file (so one open fd), both records in it, each
+/// carrying its own generation. PRESERVE: another `profile_version` still opens its own lane.
+#[test]
+fn a_policy_generation_change_keeps_the_lane() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let (p4, p9, pv) = (pattern(6, 5000), pattern(7, 6000), pattern(8, 7000));
+    let (t4, t9) = ([profile_at(1, 4)], [profile_at(1, 9)]);
+    let r4 = block_on(st.write_records(
+        &sc,
+        batch(&[record(30, OWNER.security_domain_id, &p4, &t4)]),
+    ))
+    .unwrap();
+    let r9 = block_on(st.write_records(
+        &sc,
+        batch(&[record(31, OWNER.security_domain_id, &p9, &t9)]),
+    ))
+    .unwrap();
+    assert_eq!(r4[0].locator.segment_id, r9[0].locator.segment_id);
+    assert_eq!(segments(&pool), 1, "a generation bump opens no new segment");
+    assert_eq!(read_all(&st, &sc, &r4[0]), p4);
+    assert_eq!(read_all(&st, &sc, &r9[0]), p9);
+    assert_eq!(
+        (policy_on_disk(&pool, &r4[0]), policy_on_disk(&pool, &r9[0])),
+        (4, 9)
+    );
+
+    let tv = [profile_at(2, 9)];
+    let rv = block_on(st.write_records(
+        &sc,
+        batch(&[record(32, OWNER.security_domain_id, &pv, &tv)]),
+    ))
+    .unwrap();
+    assert_ne!(rv[0].locator.segment_id, r9[0].locator.segment_id);
+    assert_eq!(segments(&pool), 2);
+    assert_eq!(read_all(&st, &sc, &rv[0]), pv);
+}
+
 /// CT-PF-51 (INV-PF-50): a range read returns exactly its covering block window, as payload and as `verified`, and the
 /// window's CRCs from the record's table; nothing past the window is written into the caller's buffer. A flipped byte
 /// in a covering block is `PF_CHECKSUM_MISMATCH` with no bytes; a flipped byte outside the window still reads.

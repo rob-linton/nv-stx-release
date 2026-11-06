@@ -94,6 +94,7 @@ struct LaneKey {
     allocation: [u8; 16],
     security_domain: [u8; 16],
     lane_class: u16,
+    /// The PROFILE_CONTEXT value without `policy_generation` ([`lane_profile`]).
     profile: Vec<u8>,
     /// (0.14) `Some` for a stream lane: the stream's own segments (§3.7 "Stream lanes").
     stream: Option<[u8; 16]>,
@@ -134,6 +135,17 @@ fn profile_of(tlvs: &[Tlv]) -> Result<&Tlv, PfError> {
     tlvs.iter()
         .find(|t| t.typ == TLV_PROFILE_CONTEXT)
         .ok_or_else(|| NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build())
+}
+
+/// The part of a PROFILE_CONTEXT value that picks a lane: everything except `policy_generation` (§3.9 bytes 32..40),
+/// which changes on every ACL, role or binding change. Keying on it opened a new lane per generation and left the
+/// superseded lane's fd and unsealed segment open until restart. Each record still carries its own full value.
+fn lane_profile(profile: &Tlv) -> Vec<u8> {
+    let mut v = profile.value.clone();
+    if let Some(generation) = v.get_mut(32..40) {
+        generation.fill(0);
+    }
+    v
 }
 
 impl XfsStore {
@@ -303,7 +315,7 @@ impl XfsStore {
                 allocation: *scope.allocation.as_bytes(),
                 security_domain: *r.security_domain.as_bytes(),
                 lane_class: batch.lane.code(),
-                profile: profile_of(r.tlvs)?.value.clone(),
+                profile: lane_profile(profile_of(r.tlvs)?),
                 stream,
             };
             match groups.iter_mut().find(|(k, _)| *k == key) {
