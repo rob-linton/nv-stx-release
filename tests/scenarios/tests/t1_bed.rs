@@ -2969,7 +2969,7 @@ class S:
     def remaining_min(s): return s.left
     def step(s, name, **kw): s.steps.append(dict(kw, name=name)); return name
     def done(s, e, **kw): pass
-def world(left, populate_min=5.0, get_min=2.0):
+def world(left, populate_min=5.0, get_min=2.0, overhead_s=0.0):
     s = S(left)
     R = m.Run.__new__(m.Run)
     R.s, R.p, R.ram, R.arms, R.rem, R.bin = s, {'tier4_set': None, 'warmup_s': 30, 'window_s': 60}, 1 << 30, ['minio'], '/r', '/b'
@@ -2977,14 +2977,17 @@ def world(left, populate_min=5.0, get_min=2.0):
     R.calls, R.stopped = [], []
     for name in ('pool_usage', 'arm_empty'):
         setattr(R, name, lambda *a: None)
-    R.arm_cleared, R.bring_up, R.arm_health = (lambda a: None), (lambda l, a: True), (lambda a: True)
+    R.health = []
+    R.arm_cleared, R.bring_up = (lambda a: None), (lambda l, a: True)
+    R.arm_health = lambda a: R.health.append(a) or True
     R.arm_stop = lambda a: R.stopped.append(a)
     def run(host, argv, timeout=None):
         R.calls.append({'argv': argv, 'timeout': timeout})
         mode = argv[argv.index('--mode') + 1]
         want = populate_min if mode == 'populate' else get_min
         dl = int(argv[3]) / 60 if argv[0] == 'timeout' else None
-        s.left -= min(want, dl) if dl is not None else want   # `timeout` stops the driver at its deadline
+        # `timeout` stops the driver at its deadline; the transport adds its own overhead after the driver ends
+        s.left -= (min(want, dl) if dl is not None else want) + overhead_s / 60
         return (124 if dl is not None and want > dl else 0), '', ''
     R.run = run
     return R, s
@@ -3002,6 +3005,15 @@ try:
 except m.CapReached as c:
     out['over'] = {'cap': str(c), 'calls': len(R.calls), 'deadline': R.calls[0]['argv'][3],
                    'left': s.left, 'cut': [x['name'] for x in s.steps if x.get('decision') == 'cut']}
+# review HIGH-1: a fractional clock (26.395 min: 383.7 s before the reserve) and 0.3 s of transport overhead per call.
+# The 5 min populate leaves 83.4 s; the GET wants 30 min and is stopped at `timeout 83`, so the clock still shows
+# +0.1 s, but its exit status 124 stops Tier 4 there: no health check, no recorded pass
+R, s = world(26.395, populate_min=5.0, get_min=30.0, overhead_s=0.3)
+try:
+    R.tier4(); out['frac'] = 'no CapReached'
+except m.CapReached as c:
+    out['frac'] = {'cap': str(c), 'calls': len(R.calls), 'health': R.health, 'left_s': (s.left - 20) * 60,
+                   'uncached': s.session.get('uncached_get')}
 # under a minute before the reserve: nothing starts
 R, s = world(20.5)
 try:
@@ -3045,6 +3057,15 @@ print(json.dumps(out))
     assert_eq!(o["deadline"], "360");
     assert_eq!(o["left"], 20.0, "the closing reserve is intact");
     assert_eq!(o["cut"], json!(["tier 4 minio populate"]));
+    let f = &r["frac"];
+    assert_eq!(f["cap"], "tier 4 minio get", "{r}");
+    assert_eq!(f["calls"], 2);
+    assert!(
+        f["left_s"].as_f64().unwrap() > 0.0,
+        "the clock alone would not have caught it: {r}"
+    );
+    assert_eq!(f["health"], json!([]), "nothing runs after the stop");
+    assert!(f["uncached"].is_null(), "no pass is recorded: {r}");
     assert_eq!(r["late"], 0, "{r}");
     // the body returns (None) to closing with every arm stopped
     assert_eq!(r["body"], json!([null, ["minio", "nvstx"], true]));
