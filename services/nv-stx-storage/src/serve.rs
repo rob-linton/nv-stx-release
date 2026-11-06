@@ -512,6 +512,7 @@ async fn start_and_serve(
             service,
             digest,
             tokio::runtime::Handle::current(),
+            ident.audit_seal_key(),
         ))),
         (Some(_), None) => {
             tracing::error!(

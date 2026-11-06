@@ -2221,6 +2221,7 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-metadata",
  "nv-stx-net",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "object",
  "rcgen",

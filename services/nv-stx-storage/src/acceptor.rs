@@ -203,7 +203,8 @@ pub(crate) struct BedIdentity {
     anchors: Vec<TrustAnchor<'static>>,
     service_anchors: ServiceAnchors,
     meta_anchors: MetaAnchors,
-    keystore: Pkcs8KeyStore,
+    /// Shared with the T1 audit sealer (WP-D0-11 (e) slice 2c-2), which signs with the same `svc` leaf key.
+    keystore: Arc<Pkcs8KeyStore>,
     signers: AdmissionSigners,
     admission_result: Vec<u8>,
     admission_id: [u8; 16],
@@ -367,7 +368,7 @@ impl BedIdentity {
             anchors,
             service_anchors,
             meta_anchors,
-            keystore,
+            keystore: Arc::new(keystore),
             signers,
             admission_result,
             admission_id,
@@ -399,6 +400,18 @@ impl BedIdentity {
             admission,
             self.device_admission,
             &self.service_key_spki_sha256,
+        )
+    }
+
+    /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer's signing key (SEAM-13 §3.19.2 `audit-seal`): storage's own `svc`
+    /// leaf key and leaf, the registered T1 sealer role (SEAM-18 §3.8 Signers). `None` without a leaf.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn audit_seal_key(&self) -> Option<crate::exec::audit_sealer::SealSigner> {
+        crate::exec::audit_sealer::SealSigner::new(
+            Arc::clone(&self.keystore),
+            KEY_NAME,
+            self.chain.first()?.clone(),
+            self.service_key_spki_sha256,
         )
     }
 
@@ -1364,7 +1377,7 @@ fn handshake(
         cap_key_shares_digest: shares_digest,
     };
     let Ok(proof) = peer_binding::sign_proof(
-        &ident.keystore,
+        &*ident.keystore,
         KEY_NAME,
         &ours_fields,
         SignerSide::Acceptor,

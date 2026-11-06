@@ -48,6 +48,7 @@ use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
 use nv_stx_types::id::{CommitId, IdEntropy};
 
+use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
@@ -131,11 +132,14 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// the lb's `ResolveRead` read. With a [`Reclaimer`] and the request's capability, a committed unversioned overwrite
 /// hands the version it took out of the head to CP-017 after the commit (WP-D0-13 task 6; no read is added to the
 /// commit transaction, and a crash before the handoff leaves that version's records `Protected`, the named residual).
-/// With [`Failpoints`], a key armed at a W6 failpoint leaves its commit undetermined (bed evidence only).
+/// With [`Failpoints`], a key armed at a W6 failpoint leaves its commit undetermined (bed evidence only). With an
+/// [`AuditSealer`], a committed publication queues the outbox partition of its T1 event for sealing (WP-D0-11 (e)
+/// slice 2c-2; nothing is added to the commit).
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
     pub(crate) Option<&'a Failpoints>,
+    pub(crate) Option<&'a AuditSealer>,
 );
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
@@ -147,6 +151,9 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let out = publication::publish(self.0, req).await?;
         if let Some(p @ W6::AfterCommitBeforeReply) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
+        }
+        if let (Some(sealer), Some(at)) = (self.3, out.audit) {
+            sealer.committed(req.ctx, req.put.bucket, at.partition);
         }
         if let (Some((reclaimer, cap)), Some(generation)) = (self.1, out.superseded) {
             reclaimer.superseded(
@@ -184,6 +191,10 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                 // commit_ts is not read back (unused by the answer); a version removed since keeps the marker's word
                 Resolution::Committed { version } => {
                     let (version_commit, version_seq) = version.unwrap_or((commit_id, 0));
+                    // slice 2c-2: the lost answer named no outbox position, so every partition is queued
+                    if let Some(sealer) = self.3 {
+                        sealer.committed_somewhere(ctx, put.bucket);
+                    }
                     // WP-D0-13 task 6: the lost answer named no superseded version; CP-017 finds the one before this
                     // stream's own version through the version-order index (its recheck keeps a reachable one)
                     if let (Some((reclaimer, cap)), true) = (self.1, version_commit == commit_id) {

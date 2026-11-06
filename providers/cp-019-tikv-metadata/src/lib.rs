@@ -19,6 +19,9 @@
 #![forbid(unsafe_code)]
 
 pub mod authority;
+/// The bed's T1 audit read of one namespace partition (WP-D0-11 (e) slice 2c-2): only with `bed-config-source`.
+#[cfg(feature = "bed-config-source")]
+pub mod bed_audit;
 /// The bed-only metadata source (SEAM-03 OD-MD-29; the XO's Q1 (b) ruling): only with the `bed-config-source` feature.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;

@@ -1,0 +1,597 @@
+//! WP-D0-11 (e) slice 2c-2: the bed's T1 audit sealer (SEAM-18 §3.8). After a PUT publication commits, the PUT arm
+//! hands its namespace and outbox partition here ([`AuditSealer::committed`]); nothing is read or written for it in
+//! the commit. Every [`SEAL_TICK`] a background thread ([`AuditSealer::run_once`]) seals each queued partition in one
+//! pessimistic metadata transaction:
+//! 1. the consumer row `audit-sealer` (OutboxConsumer `0x72`) is locked: one sealer per partition at a time;
+//! 2. the partition's outbox events after its `acked_order` are read (at most 256, SEAM-03 `outbox_after`) and the
+//!    newest AuditBatch `0x90` (`last_audit_batch`) gives the chain's previous digest, `batch_seq` and `audit_seq`;
+//! 3. the batch is sealed over the `audit.required` events' bytes ([`plan`], `nv_stx_telemetry::audit::batch::seal`)
+//!    and signed with storage's own `svc` leaf (SEAM-13 §3.19.2 `audit-seal`, ECDSA P-256 over `seal_input`; the leaf
+//!    rides in `sealer_cert_chain`). The clock stamp is `Unqualified`: the bed's clock is the host's;
+//! 4. the batch is written insert-if-absent and `acked_order` advances to the batch's last outbox position, in the
+//!    same commit, so a batch and its cursor exist together or not at all.
+//!
+//! A batch closes at 256 events or before its encoding passes [`BATCH_BUDGET`] (SEAM-03 MD values are at most 64 KiB
+//! until §3.5 paging exists; SEAM-18's 256 KiB close is the later bound). Non-audit events in the range are consumed
+//! with it; a range holding no `audit.required` event is left for a later batch.
+//!
+//! Crash and resume: a process that dies before the commit leaves the cursor and the chain as they were, and the next
+//! seal of the partition re-reads from the same `acked_order`. The first PUT a restarted process sees in a namespace
+//! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
+//! (`NVSTX_BED_FAILPOINTS`, read once at start) abort the process at the two crash windows of a seal:
+//! `audit.t1.before_commit=abort` (between the batch write and the cursor advance, before the commit) and
+//! `audit.t1.after_commit=abort` (after the commit). This module exists only in a `bed-config-source` build.
+//!
+//! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
+//! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
+//! noting PUT's bucket, the key `audit-seal` and a fresh generation; no reader resolves it.
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{Deadline, NvStxError, err};
+use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_metadata::authority::{
+    AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope,
+    OutboxConsumerKey, OutboxEventKey, TxnOptions,
+};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
+use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent, event_type};
+use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+use nv_stx_telemetry::audit::batch::{
+    AuditBatch, MAX_BATCH_EVENTS, OutboxRange, ROLE_STORAGE, SealHeader, SealedBy, SourceRange,
+    decode_batch, encode_batch, seal, seal_input, source_range,
+};
+use nv_stx_telemetry::audit::proto::{
+    AuditStreamRef, ClockQualityStamp, ClockState, ScopeKind, StreamKind, TelemetryScope,
+};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{BucketId, CommitKind, InternalGenerationKind};
+
+use super::entropy::OsEntropy;
+
+/// How often the sealer thread looks for queued partitions (SEAM-18 §3.8's 200 ms timer is the product's; the bed
+/// seals once a second).
+pub(crate) const SEAL_TICK: Duration = Duration::from_secs(1);
+/// The consumer ID of the sealer's cursor rows (SEAM-03 §3.12 mandatory consumer `audit-sealer`).
+pub(crate) const CONSUMER: &str = "audit-sealer";
+/// `stream_kind` T1 as the AuditBatch key's `u8`.
+pub(crate) const STREAM_T1: u8 = 1;
+/// The bytes of events one batch may carry: one MD value less 8 KiB for the header, the leaf and the signature (a leaf
+/// is at most `MAX_CHAIN_BYTES`, 4 KiB).
+pub(crate) const BATCH_BUDGET: usize = MAX_AUDIT_BATCH_BODY - 8 * 1024;
+/// Each seal's metadata deadline.
+const STEP_DEADLINE: Duration = Duration::from_secs(10);
+/// Namespaces remembered.
+const NAMESPACES_CAP: usize = 1_024;
+/// The outbox partitions of a namespace (SEAM-03 `OUTBOX_PARTITIONS`).
+const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
+/// The marker key of a seal's commit.
+const MARKER_KEY: &[u8] = b"audit-seal";
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+fn internal(why: &'static str) -> NvStxError {
+    tracing::warn!(why, "audit sealer: a seal was refused");
+    NvStxError::builder(err::ERR_INTERNAL).build()
+}
+
+/// Storage's `svc` leaf as the T1 sealer's signer (SEAM-13 §3.19.2 `audit-seal`; SEAM-18 §3.8 Signers: T1 is sealed
+/// by `storage`). The key never leaves its store; `Debug` shows nothing of it.
+pub(crate) struct SealSigner {
+    store: Arc<Pkcs8KeyStore>,
+    name: &'static str,
+    leaf: Vec<u8>,
+    cert_sha256: [u8; 32],
+    key_id: [u8; 32],
+}
+
+impl core::fmt::Debug for SealSigner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SealSigner")
+            .field("leaf_len", &self.leaf.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SealSigner {
+    /// The signer over key `name` of `store`, whose leaf certificate is `leaf` (DER) with SPKI SHA-256 `spki_sha256`
+    /// (the batch's identity key ID). `None` for a leaf above SEAM-18's 4 KiB chain bound.
+    pub(crate) fn new(
+        store: Arc<Pkcs8KeyStore>,
+        name: &'static str,
+        leaf: Vec<u8>,
+        spki_sha256: [u8; 32],
+    ) -> Option<Self> {
+        if leaf.is_empty() || leaf.len() > nv_stx_telemetry::audit::batch::MAX_CHAIN_BYTES {
+            return None;
+        }
+        Some(Self {
+            cert_sha256: sha(&leaf),
+            store,
+            name,
+            leaf,
+            key_id: spki_sha256,
+        })
+    }
+
+    /// Signs `b` in place: `sealed_by` names the leaf, `signature` is ECDSA P-256 over `seal_input`, and the leaf is
+    /// archived in `sealer_cert_chain` (SEAM-18 §3.8 "Batch signature and certificate archive").
+    fn sign(&self, b: &mut AuditBatch) -> Result<(), NvStxError> {
+        let by = b
+            .sealed_by
+            .as_mut()
+            .ok_or_else(|| internal("no sealed_by"))?;
+        by.sealer_cert_sha256 = self.cert_sha256.to_vec();
+        by.identity_key_id = self.key_id.to_vec();
+        // SEAM-13 INV-ID-14: the signature is made inside the key store; only the input and the output cross
+        b.signature = self
+            .store
+            .sign(self.name, &seal_input(b))
+            .map_err(|_| internal("the svc leaf key did not sign"))?;
+        b.sealer_cert_chain = vec![self.leaf.clone()];
+        Ok(())
+    }
+}
+
+/// A bed failpoint of the seal (module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SealFailpoint {
+    /// `audit.t1.before_commit`: abort after the batch write is queued, before the cursor advance and the commit.
+    BeforeCommit,
+    /// `audit.t1.after_commit`: abort right after the commit.
+    AfterCommit,
+}
+
+impl SealFailpoint {
+    /// From [`super::failpoint::ENV`]'s `audit.t1.*=abort` items; the W6 items are the failpoint module's.
+    pub(crate) fn from_env() -> Option<Self> {
+        let spec = std::env::var(super::failpoint::ENV).ok()?;
+        let fp = Self::parse(&spec);
+        if let Some(p) = fp {
+            tracing::warn!(failpoint = ?p, "bed failpoint armed: the process aborts at this seal window");
+        }
+        fp
+    }
+
+    pub(crate) fn parse(spec: &str) -> Option<Self> {
+        spec.split(',').map(str::trim).find_map(|item| match item {
+            "audit.t1.before_commit=abort" => Some(Self::BeforeCommit),
+            "audit.t1.after_commit=abort" => Some(Self::AfterCommit),
+            _ => None,
+        })
+    }
+
+    fn hit(self, at: Self) {
+        if self == at {
+            tracing::error!(failpoint = ?at, "bed failpoint hit: the process aborts now");
+            std::process::abort();
+        }
+    }
+}
+
+/// The next batch of a partition, before sealing: what [`plan`] chose.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub(crate) batch_seq: u64,
+    pub(crate) first_audit_seq: u64,
+    pub(crate) prev_batch_digest: [u8; 32],
+    pub(crate) first_order: u64,
+    pub(crate) last_order: u64,
+    pub(crate) events: Vec<Vec<u8>>,
+}
+
+/// The partition's next batch from its newest batch `prev`, its cursor `acked` and the events after it (gap-free from
+/// `acked + 1`, CP-019's `check_outbox_run`). `None` when the events hold no `audit.required` event. The cursor and the
+/// chain must agree (the newest batch ends at `acked`; no batch only with `acked` 0), else the seal is refused.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the cursor and the newest batch disagree, or a counter would overflow.
+pub(crate) fn plan(
+    prev: Option<&AuditBatch>,
+    acked: u64,
+    events: &[(OutboxEventKey, OutboxEvent)],
+) -> Result<Option<Plan>, NvStxError> {
+    let (batch_seq, first_audit_seq, prev_batch_digest) = match prev {
+        None if acked == 0 => (1, 1, [0u8; 32]),
+        None => return Err(internal("the cursor moved but no batch exists")),
+        Some(b) => {
+            let Some(source_range::Range::Outbox(o)) =
+                b.source_range.as_ref().and_then(|r| r.range.as_ref())
+            else {
+                return Err(internal("the newest batch has no outbox range"));
+            };
+            if o.last_order != acked {
+                return Err(internal("the cursor and the newest batch disagree"));
+            }
+            let digest: [u8; 32] = b
+                .batch_digest
+                .as_slice()
+                .try_into()
+                .map_err(|_| internal("the newest batch's digest is not 32 bytes"))?;
+            (
+                b.batch_seq
+                    .checked_add(1)
+                    .ok_or_else(|| internal("batch_seq exhausted"))?,
+                b.last_audit_seq
+                    .checked_add(1)
+                    .ok_or_else(|| internal("audit_seq exhausted"))?,
+                digest,
+            )
+        }
+    };
+    let audit = event_type(EventClass::AuditRequired);
+    let (mut out, mut bytes, mut last_order) = (Vec::new(), 0usize, acked);
+    for (k, e) in events {
+        if e.r#type == audit {
+            let cost = e.data.len().saturating_add(4);
+            if out.len() >= MAX_BATCH_EVENTS || bytes.saturating_add(cost) > BATCH_BUDGET {
+                break;
+            }
+            bytes = bytes.saturating_add(cost);
+            out.push(e.data.clone());
+        }
+        last_order = k.commit_order;
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Plan {
+        batch_seq,
+        first_audit_seq,
+        prev_batch_digest,
+        first_order: acked
+            .checked_add(1)
+            .ok_or_else(|| internal("outbox order exhausted"))?,
+        last_order,
+        events: out,
+    }))
+}
+
+/// Seals `p` for `scope`'s namespace and `partition`, at `sealed_unix_ns`, by `node`; signed when `signer` is present.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the codec refuses the batch or the key does not sign.
+pub(crate) fn build(
+    p: Plan,
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    partition: u16,
+    node: [u8; 16],
+    sealed_unix_ns: i64,
+    signer: Option<&SealSigner>,
+) -> Result<AuditBatch, NvStxError> {
+    let header = SealHeader {
+        stream: AuditStreamRef {
+            scope: Some(TelemetryScope {
+                kind: ScopeKind::Namespace as i32,
+                tenant_id: tenant.to_vec(),
+                namespace_id: namespace.to_vec(),
+                ..Default::default()
+            }),
+            stream_kind: StreamKind::T1 as i32,
+            partition: partition.to_be_bytes().to_vec(),
+        },
+        batch_seq: p.batch_seq,
+        first_audit_seq: p.first_audit_seq,
+        source_range: SourceRange {
+            range: Some(source_range::Range::Outbox(OutboxRange {
+                partition: u32::from(partition),
+                first_order: p.first_order,
+                last_order: p.last_order,
+            })),
+        },
+        prev_batch_digest: p.prev_batch_digest,
+        sealed_by: SealedBy {
+            node_id: node.to_vec(),
+            role: ROLE_STORAGE,
+            identity_key_id: Vec::new(),
+            sealer_cert_sha256: vec![0; 32],
+        },
+        sealed_unix_ns,
+        // the Sealer row of the AuditBatch layout: an unqualified clock still seals, and its stamp says so
+        clock: ClockQualityStamp {
+            state: ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        },
+    };
+    let mut b = seal(header, p.events, sha).map_err(|e| {
+        tracing::warn!(reason = e.reason(), "audit sealer: the batch codec refused");
+        NvStxError::builder(err::ERR_INTERNAL).build()
+    })?;
+    if let Some(s) = signer {
+        s.sign(&mut b)?;
+    }
+    Ok(b)
+}
+
+/// A namespace's (tenant, namespace) bytes.
+type NsKey = ([u8; 16], [u8; 16]);
+
+/// One namespace's queued work: its key, latest context, bucket and partitions (a struct, not an alias: check-layers
+/// refuses any alias naming `RequestContext`).
+struct Work {
+    ns: NsKey,
+    ctx: RequestContext,
+    bucket: BucketId,
+    partitions: Vec<u16>,
+}
+
+/// A namespace the sealer has seen, with the latest kernel-minted context and bucket handed over for it.
+struct Space {
+    ctx: RequestContext,
+    bucket: BucketId,
+    dirty: BTreeSet<u16>,
+}
+
+/// What one [`AuditSealer::run_once`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SealRun {
+    pub(crate) batches: usize,
+    pub(crate) events: usize,
+    pub(crate) failed: usize,
+}
+
+/// The T1 sealer: the namespaces and partitions queued for sealing, the signer and the bed failpoint.
+pub(crate) struct AuditSealer {
+    node: [u8; 16],
+    signer: Option<SealSigner>,
+    failpoint: Option<SealFailpoint>,
+    spaces: Mutex<HashMap<NsKey, Space>>,
+}
+
+impl AuditSealer {
+    pub(crate) fn new(
+        node: [u8; 16],
+        signer: Option<SealSigner>,
+        failpoint: Option<SealFailpoint>,
+    ) -> Self {
+        if signer.is_none() {
+            // SEAM-18 OD-TEL-22: a sealer without its leaf seals unsigned, and readers report it unsigned
+            tracing::warn!("audit sealer: no svc leaf to sign with; batches are sealed unsigned");
+        }
+        Self {
+            node,
+            signer,
+            failpoint,
+            spaces: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// After a PUT publication committed its T1 event in `partition`: queue the partition. A namespace seen for the
+    /// first time queues all its partitions (the resume after a restart).
+    pub(crate) fn committed(&self, ctx: &RequestContext, bucket: BucketId, partition: u16) {
+        let Ok(mut spaces) = self.spaces.lock() else {
+            return;
+        };
+        let s = ctx.scope();
+        let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+        if let Some(space) = spaces.get_mut(&ns) {
+            space.ctx = ctx.clone();
+            space.bucket = bucket;
+            space.dirty.insert(partition);
+        } else if spaces.len() < NAMESPACES_CAP {
+            spaces.insert(
+                ns,
+                Space {
+                    ctx: ctx.clone(),
+                    bucket,
+                    dirty: (0..PARTITIONS).collect(),
+                },
+            );
+        } else {
+            tracing::warn!("audit sealer: namespace table full; this namespace is not sealed");
+        }
+    }
+
+    /// After a publication settled as committed by the reconcile, whose outbox position is not known: queue every
+    /// partition of its namespace.
+    pub(crate) fn committed_somewhere(&self, ctx: &RequestContext, bucket: BucketId) {
+        for p in 0..PARTITIONS {
+            self.committed(ctx, bucket, p);
+        }
+    }
+
+    /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
+    pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
+        let work: Vec<Work> = match self.spaces.lock() {
+            Ok(mut spaces) => spaces
+                .iter_mut()
+                .filter(|(_, s)| !s.dirty.is_empty())
+                .map(|(ns, s)| Work {
+                    ns: *ns,
+                    ctx: s.ctx.clone(),
+                    bucket: s.bucket,
+                    partitions: std::mem::take(&mut s.dirty).into_iter().collect(),
+                })
+                .collect(),
+            Err(_) => return SealRun::default(),
+        };
+        let mut run = SealRun::default();
+        for Work {
+            ns,
+            ctx,
+            bucket,
+            partitions,
+        } in work
+        {
+            for p in partitions {
+                loop {
+                    let scope = MetadataScope::for_maintenance(
+                        &ctx,
+                        Deadline::after(Instant::now(), STEP_DEADLINE),
+                    );
+                    match self.seal_partition(md, &scope, ns, bucket, p).await {
+                        Ok(Some(n)) => {
+                            run.batches = run.batches.saturating_add(1);
+                            run.events = run.events.saturating_add(n);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::warn!(partition = p, code = %e.code(), "audit sealer: a seal failed; retried next tick");
+                            run.failed = run.failed.saturating_add(1);
+                            if let Ok(mut spaces) = self.spaces.lock()
+                                && let Some(s) = spaces.get_mut(&ns)
+                            {
+                                s.dirty.insert(p);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        run
+    }
+
+    /// One seal of `partition` (module doc steps 1-4): the number of events sealed, or `None` with nothing to seal.
+    async fn seal_partition<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        ns: NsKey,
+        bucket: BucketId,
+        partition: u16,
+    ) -> Result<Option<usize>, NvStxError> {
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        match self.queue_seal(&mut t, ns, partition).await {
+            Ok(Some((batch_seq, n))) => {
+                // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
+                let marker = PublicationMarker {
+                    commit_id: mint_bytes::<CommitKind>()?.to_vec(),
+                    outcome: MarkerOutcome::Committed as i32,
+                    bucket_id: bucket.as_bytes().to_vec(),
+                    key: MARKER_KEY.to_vec(),
+                    generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
+                    expires_after_ns: 0,
+                };
+                t.commit(Some(marker)).await?;
+                if let Some(fp) = self.failpoint {
+                    fp.hit(SealFailpoint::AfterCommit);
+                }
+                tracing::info!(
+                    partition,
+                    batch_seq,
+                    events = n,
+                    signed = self.signer.is_some(),
+                    "audit sealer: batch sealed"
+                );
+                Ok(Some(n))
+            }
+            Ok(None) => {
+                let _ = t.rollback().await;
+                Ok(None)
+            }
+            Err(e) => {
+                let _ = t.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Steps 1-4 inside `t`, writes queued, not committed: `(batch_seq, events)` or `None` with nothing to seal.
+    async fn queue_seal<T: GuardedTxn + Send>(
+        &self,
+        t: &mut T,
+        (tenant, namespace): NsKey,
+        partition: u16,
+    ) -> Result<Option<(u64, usize)>, NvStxError> {
+        let ck = OutboxConsumerKey {
+            consumer_id: CONSUMER.into(),
+            partition,
+        };
+        // SEAM-03 INV-MD-16: the cursor row is locked first, so two sealers of a partition serialise on it
+        let cursor = t.get_for_update::<OutboxConsumer>(&ck).await?;
+        let (acked, revision, fence) = cursor.as_ref().map_or((0, None, 1), |c| {
+            (
+                c.record.acked_order,
+                Some(c.revision),
+                c.record.consumer_fence,
+            )
+        });
+        let events = t.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+        if events.is_empty() {
+            return Ok(None);
+        }
+        let prev = match t.last_audit_batch(STREAM_T1, partition).await? {
+            Some((k, body)) => {
+                let b = decode_batch(body.as_bytes())
+                    .map_err(|_| internal("the newest batch does not decode"))?;
+                if b.batch_seq != k.batch_seq {
+                    return Err(internal("the newest batch's key and body disagree"));
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        let Some(p) = plan(prev.as_ref(), acked, &events)? else {
+            return Ok(None);
+        };
+        let last_order = p.last_order;
+        let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000);
+        let b = build(
+            p,
+            tenant,
+            namespace,
+            partition,
+            self.node,
+            now_ns,
+            self.signer.as_ref(),
+        )?;
+        let (batch_seq, n) = (b.batch_seq, b.events.len());
+        let body = encode_batch(&b)
+            .ok()
+            .and_then(|bytes| AuditBatchBody::new(bytes).ok())
+            .ok_or_else(|| internal("the sealed batch does not fit one MD value"))?;
+        // a batch is written once: a concurrent or replayed seal of the same batch_seq conflicts
+        t.put_if_revision(
+            &AuditBatchKey {
+                stream_kind: STREAM_T1,
+                partition,
+                batch_seq,
+            },
+            &body,
+            None,
+        )?;
+        if let Some(fp) = self.failpoint {
+            fp.hit(SealFailpoint::BeforeCommit);
+        }
+        t.put_if_revision(
+            &ck,
+            &OutboxConsumer {
+                consumer_id: CONSUMER.into(),
+                mandatory: true,
+                class_filter: vec![EventClass::AuditRequired.as_str().into()],
+                max_evidence_version: 0,
+                acked_order: last_order,
+                consumer_fence: fence,
+                updated_ns: now_ns,
+            },
+            revision,
+        )?;
+        Ok(Some((batch_seq, n)))
+    }
+}
+
+/// A fresh storage-kernel ID of kind `K` (SEAM-02 INV-DM-24: random, never derived; an entropy failure is an error).
+fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], NvStxError> {
+    ids::mint::<Storage, K>(&mut OsEntropy::new())
+        .map(|id| *id.as_bytes())
+        .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())
+}
+
+// the unit tests live in `audit_sealer/tests.rs`, a child module (the Q5 scan admits no path attribute)
+#[cfg(test)]
+mod tests;

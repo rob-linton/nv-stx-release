@@ -1,0 +1,228 @@
+//! WP-D0-11 (e) slice 2c-2: the sealer's pure half. Batches chain from the genesis and from the newest batch; the
+//! cursor and the chain must agree; the close rules hold; a signed batch verifies under its leaf and a tampered one
+//! does not; and a seal lost before its commit is planned again from the same state, so the chain the reader verifies
+//! (`verify_chain`, with the outbox as the source) has no gap and no duplicate across the crash. The metadata half
+//! (lock, reads, insert-if-absent, cursor advance, commit) runs against real TiKV on the bed.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::sync::Arc;
+
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use nv_stx_identity::cert::bed_pki::{BedCa, LeafUsage};
+use nv_stx_identity::keystore::Pkcs8KeyStore;
+use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
+use nv_stx_metadata::authority::OutboxEventKey;
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+use nv_stx_telemetry::audit::batch::{
+    AuditBatch, ChainStart, SourceEvent, decode_batch, encode_batch, seal_input, verify_chain,
+};
+use nv_stx_types::id::OutboxEventId;
+
+use super::*;
+
+const T: [u8; 16] = [2; 16];
+const N: [u8; 16] = [3; 16];
+const NODE: [u8; 16] = [1; 16];
+const P: u16 = 5;
+
+fn ev(order: u64, audit: bool, data: Vec<u8>) -> (OutboxEventKey, OutboxEvent) {
+    let id = OutboxEventId::from_bytes([u8::try_from(order % 250).unwrap() + 1; 16]).unwrap();
+    let class = if audit {
+        EventClass::AuditRequired
+    } else {
+        EventClass::RoutingInvalidate
+    };
+    (
+        OutboxEventKey {
+            partition: P,
+            commit_order: order,
+            event: id,
+        },
+        OutboxEvent {
+            id: id.as_bytes().to_vec(),
+            r#type: event_type(class),
+            time_ns: 1,
+            partition: u32::from(P),
+            commit_order: order,
+            commit_id: Vec::new(),
+            policy_generation: 1,
+            trace_id: Vec::new(),
+            data,
+        },
+    )
+}
+
+fn data(order: u64) -> Vec<u8> {
+    vec![u8::try_from(order).unwrap(); 40]
+}
+
+fn signer() -> SealSigner {
+    let now = 1_793_980_000;
+    let ca = BedCa::new("test-ca", now - 3600, now + 86_400).unwrap();
+    let leaf = ca
+        .issue_leaf("storage", LeafUsage::Both, now - 60, now + 86_400)
+        .unwrap();
+    let store = Pkcs8KeyStore::new("k", leaf.key_pkcs8_der).unwrap();
+    let spki = leaf_spki_sha256(&leaf.cert_der).unwrap();
+    SealSigner::new(Arc::new(store), "k", leaf.cert_der, spki).unwrap()
+}
+
+fn built(p: Plan, signer: Option<&SealSigner>) -> AuditBatch {
+    build(p, T, N, P, NODE, 1_793_980_000_000_000_000, signer).unwrap()
+}
+
+fn source(events: &[(OutboxEventKey, OutboxEvent)]) -> Vec<(u64, Vec<u8>)> {
+    events
+        .iter()
+        .filter(|(_, e)| e.r#type == event_type(EventClass::AuditRequired))
+        .map(|(k, e)| (k.commit_order, e.data.clone()))
+        .collect()
+}
+
+fn verify(
+    batches: &[AuditBatch],
+    src: &[(u64, Vec<u8>)],
+) -> nv_stx_telemetry::audit::batch::Verified {
+    let src: Vec<SourceEvent<'_>> = src
+        .iter()
+        .map(|(o, d)| SourceEvent {
+            commit_order: *o,
+            data: d,
+        })
+        .collect();
+    verify_chain(batches, ChainStart::GENESIS, Some(&src), sha).unwrap()
+}
+
+#[test]
+fn the_genesis_batch_takes_the_audit_events_and_consumes_the_range() {
+    let events = [
+        ev(1, true, data(1)),
+        ev(2, false, data(2)),
+        ev(3, true, data(3)),
+    ];
+    let p = plan(None, 0, &events).unwrap().unwrap();
+    assert_eq!(
+        (p.batch_seq, p.first_audit_seq, p.first_order, p.last_order),
+        (1, 1, 1, 3)
+    );
+    assert_eq!(p.prev_batch_digest, [0; 32]);
+    assert_eq!(p.events, vec![data(1), data(3)]);
+    // only non-audit events: nothing is sealed and the cursor does not move
+    assert_eq!(plan(None, 0, &[ev(1, false, data(1))]).unwrap(), None);
+}
+
+#[test]
+fn the_next_batch_chains_from_the_newest_and_the_cursor_must_agree() {
+    let events = [ev(1, true, data(1)), ev(2, true, data(2))];
+    let b1 = built(plan(None, 0, &events).unwrap().unwrap(), None);
+    let more = [ev(3, true, data(3))];
+    let p2 = plan(Some(&b1), 2, &more).unwrap().unwrap();
+    assert_eq!(
+        (
+            p2.batch_seq,
+            p2.first_audit_seq,
+            p2.first_order,
+            p2.last_order
+        ),
+        (2, 3, 3, 3)
+    );
+    assert_eq!(p2.prev_batch_digest.to_vec(), b1.batch_digest);
+    // DENY: a cursor behind or ahead of the newest batch, or a moved cursor with no batch, refuses the seal
+    for acked in [1, 3] {
+        assert_eq!(
+            plan(Some(&b1), acked, &more).unwrap_err().code(),
+            err::ERR_INTERNAL
+        );
+    }
+    assert_eq!(plan(None, 2, &more).unwrap_err().code(), err::ERR_INTERNAL);
+}
+
+#[test]
+fn a_batch_closes_at_256_events_or_before_the_value_budget() {
+    let many: Vec<_> = (1..=300).map(|o| ev(o, true, vec![7; 10])).collect();
+    let p = plan(None, 0, &many).unwrap().unwrap();
+    assert_eq!((p.events.len(), p.last_order), (256, 256));
+    // events of the largest AuditEvent (12 KiB, the batch codec's per-event bound)
+    let big: Vec<_> = (1..=6).map(|o| ev(o, true, vec![7; 12 * 1024])).collect();
+    let p = plan(None, 0, &big).unwrap().unwrap();
+    assert_eq!(p.events.len(), BATCH_BUDGET / (12 * 1024 + 4));
+    assert!(p.events.len() < 6);
+    assert_eq!(p.last_order, u64::try_from(p.events.len()).unwrap());
+    // the largest batch, signed, still fits one MD value
+    let b = built(p, Some(&signer()));
+    let bytes = encode_batch(&b).unwrap();
+    assert!(bytes.len() <= MAX_AUDIT_BATCH_BODY, "{}", bytes.len());
+}
+
+/// The `audit-seal` signature: a signed batch verifies under its leaf's key over `seal_input` and names that leaf;
+/// DENY: the same batch with its sealing time changed after signing does not verify; an unsigned batch is counted as
+/// unsigned, never as signed.
+#[test]
+fn a_signed_batch_verifies_under_its_leaf_and_a_tampered_one_does_not() {
+    let s = signer();
+    let events = [ev(1, true, data(1)), ev(2, true, data(2))];
+    let b = built(plan(None, 0, &events).unwrap().unwrap(), Some(&s));
+    let b = decode_batch(&encode_batch(&b).unwrap()).unwrap();
+    let leaf = &b.sealer_cert_chain[0];
+    let by = b.sealed_by.as_ref().unwrap();
+    assert_eq!(by.sealer_cert_sha256, sha(leaf).to_vec());
+    assert_eq!(by.identity_key_id, leaf_spki_sha256(leaf).unwrap().to_vec());
+    assert_eq!(by.role, ROLE_STORAGE);
+    let spki = leaf_spki(leaf).unwrap();
+    let key = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[spki.len() - 65..]);
+    assert!(key.verify(&seal_input(&b), &b.signature).is_ok());
+    let mut tampered = b.clone();
+    tampered.sealed_unix_ns += 1;
+    assert!(
+        key.verify(&seal_input(&tampered), &tampered.signature)
+            .is_err()
+    );
+    let v = verify(std::slice::from_ref(&b), &source(&events));
+    assert_eq!((v.signed_unchecked, v.unsigned), (1, 0));
+    let unsigned = built(plan(None, 0, &events).unwrap().unwrap(), None);
+    let v = verify(std::slice::from_ref(&unsigned), &source(&events));
+    assert_eq!((v.signed_unchecked, v.unsigned), (0, 1));
+}
+
+/// The crash row (logical half): a seal lost before its commit leaves the cursor and the chain unchanged, so the next
+/// seal plans the same batch again; after it commits, later events continue the chain, and the reader finds every
+/// audit event of the outbox exactly once.
+#[test]
+fn a_seal_lost_before_its_commit_is_planned_again_and_the_chain_stays_whole() {
+    let s = signer();
+    let first = [
+        ev(1, true, data(1)),
+        ev(2, false, data(2)),
+        ev(3, true, data(3)),
+    ];
+    let lost = plan(None, 0, &first).unwrap().unwrap();
+    let again = plan(None, 0, &first).unwrap().unwrap();
+    assert_eq!(lost, again);
+    let b1 = built(again, Some(&s));
+    let later = [ev(4, true, data(4)), ev(5, true, data(5))];
+    let b2 = built(plan(Some(&b1), 3, &later).unwrap().unwrap(), Some(&s));
+    let all: Vec<_> = first.iter().chain(later.iter()).cloned().collect();
+    let v = verify(&[b1, b2], &source(&all));
+    assert_eq!((v.batches, v.events, v.next.next_order), (2, 4, 6));
+    assert!(v.completeness_checked);
+}
+
+#[test]
+fn the_seal_failpoints_arm_only_on_their_exact_items() {
+    assert_eq!(
+        SealFailpoint::parse("io.w6.before_commit=x, audit.t1.before_commit=abort"),
+        Some(SealFailpoint::BeforeCommit)
+    );
+    assert_eq!(
+        SealFailpoint::parse("audit.t1.after_commit=abort"),
+        Some(SealFailpoint::AfterCommit)
+    );
+    assert_eq!(SealFailpoint::parse("audit.t1.before_commit=yes"), None);
+    assert_eq!(SealFailpoint::parse("io.w6.before_commit=fp-"), None);
+}

@@ -1281,11 +1281,27 @@ fn tail_under<'a>(
     family: u8,
     key: &'a [u8],
 ) -> Result<crate::key::KeyReader<'a>, MdError> {
+    tail_in(
+        scope.tenant.as_bytes(),
+        scope.namespace.as_bytes(),
+        family,
+        key,
+    )
+}
+
+/// [`tail_under`] for a `(tenant, namespace)` with no `MetadataScope` (an endpoint's or a bed reader's
+/// `NamespaceScope`, OD-MD-30).
+fn tail_in<'a>(
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    family: u8,
+    key: &'a [u8],
+) -> Result<crate::key::KeyReader<'a>, MdError> {
     let (h, r) = crate::key::read_header(key)?;
     if h.domain != DomainClass::Namespace
         || h.family != family
-        || h.tenant.as_ref() != Some(scope.tenant.as_bytes())
-        || h.namespace.as_ref() != Some(scope.namespace.as_bytes())
+        || h.tenant.as_ref() != Some(tenant)
+        || h.namespace.as_ref() != Some(namespace)
     {
         return Err(
             MdCodecError::KeyMalformed("scanned key outside the scope's family header").into(),
@@ -1300,7 +1316,23 @@ impl OutboxEventKey {
     /// # Errors
     /// `MD_KEY_MALFORMED` for a key outside the scope's `0x70` header or of another shape.
     pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
-        let mut r = tail_under(scope, FAMILY_OUTBOX_EVENT, key)?;
+        Self::tail(tail_under(scope, FAMILY_OUTBOX_EVENT, key)?)
+    }
+
+    /// [`Self::decode_under`] under an endpoint's or a bed reader's `NamespaceScope` (OD-MD-30).
+    ///
+    /// # Errors
+    /// As [`Self::decode_under`].
+    pub fn decode_in(ns: &NamespaceScope, key: &[u8]) -> Result<Self, MdError> {
+        Self::tail(tail_in(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            FAMILY_OUTBOX_EVENT,
+            key,
+        )?)
+    }
+
+    fn tail(mut r: crate::key::KeyReader<'_>) -> Result<Self, MdError> {
         let partition = r.u16()?;
         let commit_order = r.u64()?;
         let event = OutboxEventId::from_bytes(r.id()?)
@@ -1320,7 +1352,23 @@ impl AuditBatchKey {
     /// # Errors
     /// `MD_KEY_MALFORMED` for a key outside the scope's `0x90` header, of another shape, or with a zero component.
     pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
-        let mut r = tail_under(scope, FAMILY_AUDIT_BATCH, key)?;
+        Self::tail(tail_under(scope, FAMILY_AUDIT_BATCH, key)?)
+    }
+
+    /// [`Self::decode_under`] under an endpoint's or a bed reader's `NamespaceScope` (OD-MD-30).
+    ///
+    /// # Errors
+    /// As [`Self::decode_under`].
+    pub fn decode_in(ns: &NamespaceScope, key: &[u8]) -> Result<Self, MdError> {
+        Self::tail(tail_in(
+            ns.tenant.as_bytes(),
+            ns.namespace.as_bytes(),
+            FAMILY_AUDIT_BATCH,
+            key,
+        )?)
+    }
+
+    fn tail(mut r: crate::key::KeyReader<'_>) -> Result<Self, MdError> {
         let k = Self {
             stream_kind: r.byte()?,
             partition: r.u16()?,
@@ -1346,6 +1394,31 @@ pub fn outbox_after_range(
     partition: u16,
     after: u64,
 ) -> Result<crate::key::KeyRange, MdError> {
+    outbox_after_from(scope.key(FAMILY_OUTBOX_EVENT)?, partition, after)
+}
+
+/// [`outbox_after_range`] under an endpoint's or a bed reader's `NamespaceScope` (OD-MD-30).
+///
+/// # Errors
+/// As [`outbox_after_range`].
+pub fn outbox_after_range_in(
+    ns: &NamespaceScope,
+    partition: u16,
+    after: u64,
+) -> Result<crate::key::KeyRange, MdError> {
+    let h = KeyBuf::namespace(
+        ns.tenant.as_bytes(),
+        ns.namespace.as_bytes(),
+        FAMILY_OUTBOX_EVENT,
+    )?;
+    outbox_after_from(h, partition, after)
+}
+
+fn outbox_after_from(
+    mut p: KeyBuf,
+    partition: u16,
+    after: u64,
+) -> Result<crate::key::KeyRange, MdError> {
     // SEAM-03 INV-MD-07: both bounds lie inside one partition of the scope's 0x70 range, never open-ended
     if partition >= OUTBOX_PARTITIONS {
         return Err(MdCodecError::KeyMalformed("outbox partition outside 0..P").into());
@@ -1353,7 +1426,6 @@ pub fn outbox_after_range(
     let first = after
         .checked_add(1)
         .ok_or(MdCodecError::KeyMalformed("outbox order exhausted"))?;
-    let mut p = scope.key(FAMILY_OUTBOX_EVENT)?;
     p.u16(partition);
     let end = crate::key::strinc(p.as_bytes())?;
     p.u64(first);
@@ -1373,10 +1445,34 @@ pub fn audit_batch_range(
     stream_kind: u8,
     partition: u16,
 ) -> Result<crate::key::KeyRange, MdError> {
+    audit_batch_from(scope.key(FAMILY_AUDIT_BATCH)?, stream_kind, partition)
+}
+
+/// [`audit_batch_range`] under an endpoint's or a bed reader's `NamespaceScope` (OD-MD-30).
+///
+/// # Errors
+/// As [`audit_batch_range`].
+pub fn audit_batch_range_in(
+    ns: &NamespaceScope,
+    stream_kind: u8,
+    partition: u16,
+) -> Result<crate::key::KeyRange, MdError> {
+    let h = KeyBuf::namespace(
+        ns.tenant.as_bytes(),
+        ns.namespace.as_bytes(),
+        FAMILY_AUDIT_BATCH,
+    )?;
+    audit_batch_from(h, stream_kind, partition)
+}
+
+fn audit_batch_from(
+    mut p: KeyBuf,
+    stream_kind: u8,
+    partition: u16,
+) -> Result<crate::key::KeyRange, MdError> {
     if stream_kind == 0 {
         return Err(MdCodecError::KeyMalformed("audit batch stream_kind is 0").into());
     }
-    let mut p = scope.key(FAMILY_AUDIT_BATCH)?;
     p.u8(stream_kind).u16(partition);
     let start = p.finish()?;
     let end = crate::key::strinc(&start)?;
