@@ -536,9 +536,15 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     assert_eq!(before, ["READY=1"], "nothing precedes READY=1");
     let status = bed::recv(&sock, Duration::from_secs(2)).expect("STATUS= after READY=1");
     assert!(status.starts_with("STATUS=agent.mgmt serving"), "{status}");
+    // WP-D0-04 task 7: the empty host is management-ready and data unconfigured, per role (INV-DEP-31); task 8: the
+    // ownership registry is hosted with the M0 baseline record and no adapter
+    assert!(
+        status.ends_with("; ownership: 1 record (0 adapters)"),
+        "{status}"
+    );
     // WP-D0-04 task 7: the empty host is management-ready and data unconfigured, per role (INV-DEP-31)
     assert!(
-        status.ends_with("; management ready; data unconfigured; roles: none"),
+        status.contains("; management ready; data unconfigured; roles: none;"),
         "{status}"
     );
     // WP-D0-05 PR-1: READY means agent.mgmt is bound on the configured address, and the public CA file exists

@@ -39,6 +39,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use nv_stx_config::readiness::{NodeReadiness, RunningState};
+use nv_stx_platform::ownership::{OwnershipGuard as _, Registry, RegistryGuard, m0_baseline};
 use nv_stx_runtime::exit;
 use nv_stx_runtime::notify::{MAX_STATUS_BYTES, Notifier, spawn_watchdog, watchdog_interval};
 use nv_stx_runtime::service::{
@@ -284,7 +285,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
     // unconfigured. STATUS= is display only (SEAM-19 L547)
     let readiness = NodeReadiness::empty_host(true, RunningState::EnabledEmpty);
-    let status = format!("{STATUS_STARTED}; {}", readiness.summary());
+    // WP-D0-04 task 8: the ownership registry host with zero adapters, loaded with the M0 platform baseline (the
+    // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against
+    let ownership = RegistryGuard::new(Registry::with_records(m0_baseline()));
+    let records = ownership.read(Registry::len);
+    let status = format!(
+        "{STATUS_STARTED}; {}; ownership: {records} record{} (0 adapters)",
+        readiness.summary(),
+        if records == 1 { "" } else { "s" }
+    );
     if let Err(e) = notifier.status(&status) {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
@@ -293,6 +302,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         management_ready = readiness.management_ready,
         data = readiness.data_name(),
         roles = readiness.roles.len(),
+        ownership_records = records,
+        ownership_generation = ownership.registry_generation(),
         "ready (local startup)"
     );
     // SEAM-19 OD-DEP-21: the watchdog ping is the only idle wakeup; absent WATCHDOG_USEC means no watchdog. It starts
@@ -310,6 +321,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // the listener runs until the service returns; the runtime's shutdown drops it and every connection
     let _server = tokio::spawn(mgmt::listener::serve(listeners, tls));
     let _node = node;
+    let _ownership = ownership;
     loop {
         match signals.next().await {
             Some(SignalEvent::Reload) => note_reload(),
