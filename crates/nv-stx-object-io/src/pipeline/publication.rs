@@ -38,7 +38,8 @@ use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{GuardId, NvStxError, err, io, md};
 use nv_stx_format::manifest::{
-    AuthTagPolicy, Entries, LEAF_RECORD_KIND_DATA, LeafEntry, ManifestPageV1, encode_manifest_page,
+    AuthTagPolicy, Entries, LEAF_RECORD_KIND_DATA, LeafEntry, MAX_PAGE_ENTRIES, ManifestPageV1,
+    PartEntry, encode_manifest_page,
 };
 use nv_stx_metadata::authority::{
     CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope, ObjectHeadKey,
@@ -102,6 +103,32 @@ pub struct PublishRequest<'a> {
     pub committed_at_ns: i64,
     /// The placement generation the records were written under (SEAM-11; supplied by the exec layer, D9-3); never 0.
     pub placement_generation: u64,
+    /// A PUT of more than [`MAX_INLINE_RECORDS`] records: one identity pair per chunk of that many records, in object
+    /// order ([`chunk_count`]), kernel-minted by the caller. Empty for every other publication, and for a multipart
+    /// part, which stays one page.
+    pub chunks: &'a [ChunkIds],
+}
+
+/// The kernel-minted identities of one chunk sub-manifest of a chunked PUT: its own staging commit (the marker its
+/// transaction writes) and its manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkIds {
+    /// The chunk transaction's commit identity; never the PUT's own.
+    pub commit_id: CommitId,
+    /// The chunk's manifest; its page 0 is the chunk's root leaf.
+    pub manifest_id: ManifestId,
+}
+
+/// How many chunks a PUT of `records` records is published in: 0 for one inline page (at most
+/// [`MAX_INLINE_RECORDS`]), otherwise one per [`MAX_INLINE_RECORDS`] records, the last possibly shorter.
+#[must_use]
+pub fn chunk_count(records: usize) -> usize {
+    let width = MAX_INLINE_RECORDS as usize;
+    if records <= width {
+        0
+    } else {
+        records.div_ceil(width)
+    }
 }
 
 /// The result of a committed publication.
@@ -303,9 +330,29 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     if req.placement_generation == 0 {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // SEAM-05 OD-IO-03: one inline manifest page of at most 16 extents
-    if req.receipts.len() > MAX_INLINE_RECORDS as usize {
+    // SEAM-05 OD-IO-03: one inline manifest page of at most 16 extents, or, for a PUT the caller gave chunk identities
+    // (PILOT, the XO's GO of 6 November 2026), one chunk sub-manifest per 16 records under one ASSEMBLY root of at most
+    // 509 entries. A caller with no chunk identities (the multipart part commit) keeps the one-page bound
+    let want = chunk_count(req.receipts.len());
+    if want > 0 && req.chunks.is_empty() {
         return Err(refuse(err::ERR_UNSUPPORTED));
+    }
+    if req.chunks.len() != want {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    if want > MAX_PAGE_ENTRIES {
+        return Err(refuse(err::ERR_UNSUPPORTED));
+    }
+    // SEAM-05 INV-IO-03: every chunk has its own fresh commit and manifest, never the PUT's or another chunk's
+    for (i, c) in req.chunks.iter().enumerate() {
+        if c.commit_id == req.commit_id
+            || c.manifest_id == req.manifest_id
+            || req.chunks[..i]
+                .iter()
+                .any(|p| p.commit_id == c.commit_id || p.manifest_id == c.manifest_id)
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
     }
     let scope = req.ctx.scope();
     let lease = req.receipts.first().map(|r| r.staging_lease_id);
@@ -360,12 +407,23 @@ pub fn build(
     req: &PublishRequest<'_>,
     current: Option<&Versioned<ObjectHead>>,
 ) -> Result<PublicationSet, NvStxError> {
+    precheck(req)?;
+    build_over(req, current, staged_manifest(req)?)
+}
+
+/// [`build`] over the version's root manifest: a PUT's one leaf page ([`staged_manifest`]) or a chunked PUT's ASSEMBLY
+/// root, whose chunks were staged before (pure).
+fn build_over(
+    req: &PublishRequest<'_>,
+    current: Option<&Versioned<ObjectHead>>,
+    manifest: StagedManifest,
+) -> Result<PublicationSet, NvStxError> {
     let bucket = precheck(req)?;
     let StagedManifest {
         root: manifest_root,
         page,
         directory,
-    } = staged_manifest(req)?;
+    } = manifest;
     let facts = VersionFacts {
         ctx: req.ctx,
         bucket,
@@ -459,11 +517,20 @@ pub(crate) struct StagedManifest {
 /// # Errors
 /// `ERR_INTERNAL`: an overflowing length, or a page or locator that cannot be encoded.
 pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest, NvStxError> {
+    leaf_manifest(req, req.manifest_id, req.receipts)
+}
+
+/// The one root leaf page of `receipts` under `manifest_id`, covering `[0, their total length)`, and their
+/// RecordDirectory entries (pure): a PUT's or a part's whole manifest, or one chunk of a chunked PUT.
+fn leaf_manifest(
+    req: &PublishRequest<'_>,
+    manifest_id: ManifestId,
+    receipts: &[DurabilityReceipt],
+) -> Result<StagedManifest, NvStxError> {
     let scope = req.ctx.scope();
-    let len = req.put.len;
-    let mut entries = Vec::with_capacity(req.receipts.len());
+    let mut entries = Vec::with_capacity(receipts.len());
     let mut offset = 0u64;
-    for r in req.receipts {
+    for r in receipts {
         entries.push(LeafEntry {
             logical_offset: offset,
             logical_length: r.logical_length,
@@ -477,12 +544,14 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
             .checked_add(r.logical_length)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
     }
+    // the receipts' total: for a whole PUT `precheck` made it the PUT's length
+    let len = offset;
     let page_bytes = encode_manifest_page(
         &ManifestPageV1 {
             page_level: 0,
             root: true,
             assembly: false,
-            manifest_id: *req.manifest_id.as_bytes(),
+            manifest_id: *manifest_id.as_bytes(),
             page_number: 0,
             logical_start: 0,
             logical_end: len,
@@ -496,14 +565,13 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
     )
     .map_err(|_| refuse(err::ERR_INTERNAL))?;
     let manifest_root = ManifestRootRef {
-        manifest_id: req.manifest_id.as_bytes().to_vec(),
+        manifest_id: manifest_id.as_bytes().to_vec(),
         page_count: 1,
         root_digest: sha256(&page_bytes),
         page_format_version: PAGE_FORMAT_VERSION,
     };
     let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
-    let directory = req
-        .receipts
+    let directory = receipts
         .iter()
         .map(|r| {
             Ok((
@@ -519,6 +587,158 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
         page,
         directory,
     })
+}
+
+/// One chunk of a chunked PUT: its identities, its leaf manifest and the ASSEMBLY root's entry naming it.
+struct Chunk {
+    ids: ChunkIds,
+    manifest: StagedManifest,
+    entry: PartEntry,
+}
+
+/// The chunks of a chunked PUT (pure): [`MAX_INLINE_RECORDS`] receipts each, in object order, each a root leaf page of
+/// its own manifest, and the entry that binds its range and its page's SHA-256 into the ASSEMBLY root. The caller ran
+/// [`precheck`], so there is one identity pair per chunk.
+fn chunks_of(req: &PublishRequest<'_>) -> Result<Vec<Chunk>, NvStxError> {
+    let mut out = Vec::with_capacity(req.chunks.len());
+    let mut offset = 0u64;
+    for (ids, receipts) in req
+        .chunks
+        .iter()
+        .zip(req.receipts.chunks(MAX_INLINE_RECORDS as usize))
+    {
+        let manifest = leaf_manifest(req, ids.manifest_id, receipts)?;
+        let mut len = 0u64;
+        for r in receipts {
+            // SEAM-05 INV-IO-40: checked u64
+            len = len
+                .checked_add(r.logical_length)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let digest: [u8; 32] = manifest
+            .root
+            .root_digest
+            .as_slice()
+            .try_into()
+            .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // SEAM-05 INV-IO-24: the root references each chunk's manifest by identity and root digest, as a multipart
+        // assembly references a part's; no payload or extent is copied
+        let entry = PartEntry {
+            part_manifest_id: *ids.manifest_id.as_bytes(),
+            logical_start: offset,
+            logical_end: end,
+            part_root_sha256: digest,
+        };
+        out.push(Chunk {
+            ids: *ids,
+            manifest,
+            entry,
+        });
+        offset = end;
+    }
+    Ok(out)
+}
+
+/// The ASSEMBLY root page of a chunked PUT over its chunks' entries (pure). It writes no RecordDirectory entry: the
+/// records' entries were written with their chunks.
+fn assembly_manifest(
+    req: &PublishRequest<'_>,
+    entries: Vec<PartEntry>,
+) -> Result<StagedManifest, NvStxError> {
+    let scope = req.ctx.scope();
+    let len = req.put.len;
+    let page_bytes = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: true,
+            manifest_id: *req.manifest_id.as_bytes(),
+            page_number: 0,
+            logical_start: 0,
+            logical_end: len,
+            object_logical_length: len,
+            tenant_id: *scope.tenant.as_bytes(),
+            namespace_id: *scope.namespace.as_bytes(),
+            entries: Entries::Part(entries),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let root = ManifestRootRef {
+        manifest_id: req.manifest_id.as_bytes().to_vec(),
+        page_count: 1,
+        root_digest: sha256(&page_bytes),
+        page_format_version: PAGE_FORMAT_VERSION,
+    };
+    let page = ManifestPageBody::new(page_bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(StagedManifest {
+        root,
+        page,
+        directory: Vec::new(),
+    })
+}
+
+/// A chunk that could not be staged: the PUT is abandoned with nothing published (the version transaction never
+/// began), so the error is a definite one, never an unknown outcome to reconcile.
+fn chunk_failed(req: &PublishRequest<'_>, index: usize, e: &NvStxError) -> NvStxError {
+    tracing::warn!(
+        request_id = %req.ctx.request_id(),
+        origin = ORIGIN,
+        chunk = index,
+        store.code = ?e.code(),
+        "io.publish: a chunk sub-manifest was not staged; the PUT is abandoned, nothing published"
+    );
+    NvStxError::builder(io::IO_CANDIDATE_ABANDONED)
+        .origin(ORIGIN)
+        .build()
+}
+
+/// Stages a chunked PUT's chunks, one CP-019 transaction each (the chunk's page and its at most 16 RecordDirectory
+/// entries, every row expected absent, and the chunk's own marker), then returns the ASSEMBLY root over them. Each
+/// transaction's key count is bounded by the chunk width, never by the object's size (INV-IO-04). Until the version
+/// transaction commits, the staged chunks are unreferenced staging: nothing reaches them from a head or version
+/// (INV-IO-02); their reclaim is CP-017's (a gap in the pilot, as for an abandoned upload's parts).
+async fn stage_chunks<Md: MetadataAuthority>(
+    md: &Md,
+    scope: &MetadataScope,
+    req: &PublishRequest<'_>,
+    bucket: nv_stx_types::id::BucketId,
+) -> Result<StagedManifest, NvStxError> {
+    let chunks = chunks_of(req)?;
+    let mut entries = Vec::with_capacity(chunks.len());
+    for (index, c) in chunks.into_iter().enumerate() {
+        let marker =
+            super::multipart::marker(bucket, &req.put.key, req.put.generation, c.ids.commit_id);
+        let mut txn = md
+            .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+            .await?;
+        let page_key = ManifestPageKey {
+            manifest: c.ids.manifest_id,
+            page: 0,
+        };
+        let mut wrote = txn.put_if_revision(&page_key, &c.manifest.page, None);
+        for (k, v) in &c.manifest.directory {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        if let Err(e) = wrote {
+            let _ = txn.rollback().await;
+            return Err(chunk_failed(req, index, &e));
+        }
+        match txn.commit(Some(marker)).await {
+            Ok(CommitOutcome::Committed { .. }) => {}
+            // a conflict on fresh keys, or an undetermined chunk commit: either way no version references the chunk,
+            // so the PUT ends definitely, with nothing published
+            Err(e) => return Err(chunk_failed(req, index, &e)),
+        }
+        entries.push(c.entry);
+    }
+    assembly_manifest(req, entries)
 }
 
 /// The version, head, order, release and marker rows of one publication over its manifest (`page`, `directory`) and
@@ -677,6 +897,7 @@ async fn attempt<T: GuardedTxn>(
     req: &PublishRequest<'_>,
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
+    manifest: &StagedManifest,
 ) -> Result<PublicationSet, NvStxError> {
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
@@ -687,7 +908,7 @@ async fn attempt<T: GuardedTxn>(
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
-    let set = build(req, current.as_ref())?;
+    let set = build_over(req, current.as_ref(), manifest.clone())?;
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
     // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
     // the generation conflicts and is refused on the retry, never overwritten
@@ -815,10 +1036,17 @@ pub(crate) async fn publish_paced<Md: MetadataAuthority, P: Pacer>(
         key: req.put.key.clone(),
         generation: req.put.generation,
     };
+    // the version's root manifest, built once: one leaf page, or (a chunked PUT) the ASSEMBLY root over chunks staged
+    // here, each in its own transaction, before the version transaction begins
+    let manifest = if req.chunks.is_empty() {
+        staged_manifest(req)?
+    } else {
+        stage_chunks(md, &scope, req, bucket).await?
+    };
     let mut retries = 0u32;
     loop {
         let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
-        match attempt(&mut txn, req, &head_key, &version_key).await {
+        match attempt(&mut txn, req, &head_key, &version_key, &manifest).await {
             Ok(set) => match txn.commit(Some(set.marker.clone())).await {
                 // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
                 Ok(CommitOutcome::Committed { commit_ts }) => {

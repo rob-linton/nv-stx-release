@@ -41,7 +41,9 @@ use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz,
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
-use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::publication::{
+    ChunkIds, PublishOutcome, PublishRequest, chunk_count,
+};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_rpc::exec::server::{
     AbandonReason, PermitFailure, PutState, PutStep, Timeouts, WorkerPut,
@@ -472,6 +474,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             generation,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
+        // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused
+        // here before any byte rather than at its commit
+        let one_page = limits
+            .record_size
+            .saturating_mul(u64::from(limits.max_inline_records));
+        if part.is_some() && declared_len > one_page {
+            return Err(engine(code(err::ERR_UNSUPPORTED)));
+        }
         let minted = |e: DomainError| engine(NvStxError::from(e));
         let commit_id = ids::mint::<Storage, CommitKind>(&mut entropy).map_err(minted)?;
         let manifest_id = ids::mint::<Storage, ManifestKind>(&mut entropy).map_err(minted)?;
@@ -897,6 +907,27 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let r = internal(PutCheck::Audit);
             return PutAnswer::Refused(self.abandon(r));
         }
+        // a whole PUT of more than one page's records is published in chunks, each with its own kernel-minted commit
+        // and manifest (SEAM-02 INV-DM-32: object-io mints nothing)
+        let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        let mut chunks = Vec::new();
+        if self.part.is_none() {
+            for _ in 0..chunk_count(records) {
+                match (
+                    ids::mint::<Storage, CommitKind>(&mut self.entropy),
+                    ids::mint::<Storage, ManifestKind>(&mut self.entropy),
+                ) {
+                    (Ok(commit_id), Ok(manifest_id)) => chunks.push(ChunkIds {
+                        commit_id,
+                        manifest_id,
+                    }),
+                    _ => {
+                        let r = internal(PutCheck::Engine);
+                        return PutAnswer::Refused(self.abandon(r));
+                    }
+                }
+            }
+        }
         let Some(ready) = self.ready.as_ref() else {
             let r = internal(PutCheck::Order);
             return PutAnswer::Refused(self.abandon(r));
@@ -912,6 +943,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 etag: prepared.etag.clone(),
                 committed_at_ns,
                 placement_generation: self.placement,
+                chunks: &[],
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -933,6 +965,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             etag: prepared.etag.clone(),
             committed_at_ns,
             placement_generation: self.placement,
+            chunks: &chunks,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
