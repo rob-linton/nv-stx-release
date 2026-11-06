@@ -661,10 +661,25 @@ fn preserve_a_new_namespace_gets_every_nspolicy_stripe_at_generation_1_with_its_
     let [(k08, _), (k45, _)] =
         nv_stx_cp_019_tikv_metadata::record_value::credential_rows(&rec).unwrap();
     let stripes = ns_stripe_keys(&scope);
-    let mut want: Vec<&Vec<u8>> = stripes.iter().chain([&k08, &k45]).collect();
+    // WP-D0-13 task 5: the namespace's fence, Active at the epoch the tool's bed fragment declares
+    let fence = nv_stx_metadata::authority::NamespaceFenceKey
+        .encode_in(&scope)
+        .unwrap();
+    let mut want: Vec<&Vec<u8>> = stripes.iter().chain([&k08, &k45, &fence]).collect();
     want.sort();
     let got: Vec<&Vec<u8>> = store.keys().collect();
-    assert_eq!(got, want, "exactly the credential pair and the 16 stripes");
+    assert_eq!(
+        got, want,
+        "exactly the credential pair, the 16 stripes and the fence"
+    );
+    let f: nv_stx_metadata::records::namespace_fence::NamespaceFence =
+        support::decode(&fence, &store[&fence]);
+    assert_eq!(
+        f,
+        nv_stx_metadata::records::namespace_fence::NamespaceFence::active(
+            bed_source::BED_NAMESPACE_EPOCH
+        )
+    );
     for k in &stripes {
         let s: PolicyStripe = support::decode(k, &store[k]);
         assert_eq!(
@@ -698,10 +713,23 @@ fn preserve_a_rerun_in_a_seeded_namespace_leaves_every_stripe_unchanged() {
     for (k, v) in &before {
         assert_eq!(store.get(k), Some(v), "a stripe's bytes changed");
     }
+    // WP-D0-13 task 5: a namespace seeded before the fence existed also gets its missing fence
     assert_eq!(
         store.len(),
-        before.len() + 2,
-        "only the credential pair is new"
+        before.len() + 3,
+        "only the credential pair and the missing fence are new"
+    );
+    let fence = nv_stx_metadata::authority::NamespaceFenceKey
+        .encode_in(&scope)
+        .unwrap();
+    assert!(inserts.contains(&fence));
+    // a further seed in the same namespace keeps the fence as stored: no second insert of it
+    let rec2 = support::credential(scope, p, [0x68; 16], 'E');
+    let (got, inserts) = seed_in(&mut store, &rec2, 16);
+    assert_eq!(got, Ok(bed_source::NamespaceStripes::Kept));
+    assert!(
+        !inserts.contains(&fence),
+        "the stored fence was re-inserted"
     );
 }
 

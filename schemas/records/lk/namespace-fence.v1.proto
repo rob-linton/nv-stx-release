@@ -1,0 +1,62 @@
+// x-nv-stx-seam: SEAM-06
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-06 §3.17 `namespace-fence.v1`: the value body of SEAM-03 NamespaceFence `0x0F` (namespace authority domain,
+// SEAM-03 §3.4.4), `schema_id` 0x0601, `schema_version` 1. SEAM-06 owns the meaning of every field; SEAM-03 owns the
+// key, the §3.5 value header (whose `record_revision` is the record's CAS `revision`) and the bytes rules (R4: one
+// canonical encoding, an unknown field refused). The tenant and namespace are the header's owner stamp, never a body
+// field. Rust: `nv_stx_metadata::records::namespace_fence` (hand-written from this file; WP-D0-13 task 5).
+//
+// Rules (`NamespaceFence::check`):
+// - `namespace_epoch` >= 1; it only ever increases (each advance writes a new record revision by CAS).
+// - `fence_state` and `protection_state` are listed, non-zero codes (never read as a default).
+// - `restore_id` is 16 non-zero bytes exactly when `fence_state` is PROMOTING, else absent.
+// - `successor_ref` is 1..=256 bytes exactly when `fence_state` is FENCED, else absent.
+// - `uncertain_since_ms` (non-zero) and `uncertain_restore_id` (16 non-zero bytes) are present exactly when
+//   `protection_state` is UNCERTAIN, else absent.
+// - `epoch_history` holds at most 16 entries, epochs strictly increasing and none above `namespace_epoch`; `reason`
+//   is 1..=64 bytes and `actor_audit_ref` at most 64 bytes.
+syntax = "proto3";
+
+package nvstx.lk.v1;
+
+enum FenceState {
+  FENCE_STATE_UNSPECIFIED = 0;
+  // SEAM-02 Active: S3 and lock mutations accepted, subject to every guard.
+  FENCE_STATE_ACTIVE = 1;
+  // SEAM-02 Suspended: mutations rejected.
+  FENCE_STATE_SUSPENDED = 2;
+  // SEAM-02 Restoring: mutations rejected until restore step 7 (`restore_id`).
+  FENCE_STATE_PROMOTING = 3;
+  // SEAM-02 Suspended with reason dr_fenced: the old authority after a DR promotion (`successor_ref`).
+  FENCE_STATE_FENCED = 4;
+}
+
+enum ProtectionState {
+  PROTECTION_STATE_UNSPECIFIED = 0;
+  PROTECTION_STATE_RECONCILED = 1;
+  // Blocks every destructive path (SEAM-06 §3.14.2).
+  PROTECTION_STATE_UNCERTAIN = 2;
+}
+
+message EpochHistoryEntry {
+  uint64 epoch = 1;
+  string reason = 2;
+  int64 at_ms = 3;
+  bytes actor_audit_ref = 4;
+}
+
+message NamespaceFence {
+  uint64 namespace_epoch = 1;
+  FenceState fence_state = 2;
+  bytes restore_id = 3;
+  bytes successor_ref = 4;
+  ProtectionState protection_state = 5;
+  int64 uncertain_since_ms = 6;
+  bytes uncertain_restore_id = 7;
+  // `key_id` of the current Active key of the namespace `lock-token` ring (SEAM-13 §3.19).
+  uint32 lock_token_key_generation = 8;
+  // SEAM-06 §3.12.
+  uint64 lock_counter_floor = 9;
+  repeated EpochHistoryEntry epoch_history = 10;
+}

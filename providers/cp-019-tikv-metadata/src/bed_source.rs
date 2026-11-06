@@ -1030,6 +1030,33 @@ async fn namespace_seeded<T: SeedTxn>(
     Err(MdCodecError::ValueMalformed(refusal).into())
 }
 
+/// The namespace epoch of a seeded bed namespace: the `namespace_authority.namespace_epoch` the seed tool's bed-source
+/// fragment declares, and the epoch of the NamespaceFence the seed writes, so the two always agree.
+pub const BED_NAMESPACE_EPOCH: u64 = 1;
+
+/// The NamespaceFence `0x0F` row to insert for `scope` (SEAM-06 §3.17; WP-D0-13 task 5): `Active` at
+/// [`BED_NAMESPACE_EPOCH`] when the namespace has none, `None` when one is stored (kept as stored, after CP-019's
+/// reader has checked its owner stamp and body). The publication path refuses every write of a namespace without one.
+///
+/// # Errors
+/// A stored fence that fails the §3.5 owner check or its body rules, or the store's failure class.
+async fn namespace_fence_row<T: SeedTxn>(
+    txn: &mut T,
+    scope: &NamespaceScope,
+) -> Result<Option<Row>, MdError> {
+    use nv_stx_metadata::authority::NamespaceFenceKey;
+    use nv_stx_metadata::records::namespace_fence::NamespaceFence;
+    let k = NamespaceFenceKey.encode_in(scope)?;
+    if let Some(v) = txn.get(&k).await? {
+        // SEAM-03 INV-MD-05: a stored fence is read through CP-019's reader, owner stamp included
+        crate::authority::decode_record::<NamespaceFence>(&k, &v)?;
+        return Ok(None);
+    }
+    let v =
+        crate::record_value::encode_owned(scope, &k, &NamespaceFence::active(BED_NAMESPACE_EPOCH))?;
+    Ok(Some((k, v)))
+}
+
 /// [`seed_credential`]'s writes in `txn`, which the caller commits or rolls back.
 ///
 /// # Errors
@@ -1068,8 +1095,12 @@ pub async fn seed_credential_in<T: SeedTxn>(
     } else {
         Some(namespace_stripe_rows(&rec.scope, s)?)
     };
+    let fence = namespace_fence_row(txn, &rec.scope).await?;
     txn.insert(k08, v08).await?;
     txn.insert(k45, v45).await?;
+    if let Some((k, v)) = fence {
+        txn.insert(k, v).await?;
+    }
     let Some(rows) = stripes else {
         return Ok(NamespaceStripes::Kept);
     };

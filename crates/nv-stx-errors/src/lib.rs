@@ -29,7 +29,7 @@ pub use deadline::{
 pub use effect::{Effect, ErrorDelivery, ResponsePhase};
 pub use error::{Builder, GuardId, NvStxError, RetryAfter, StaticError};
 pub use generated::kinds::{ErrorFamily, ErrorKind};
-pub use generated::{adm, auz, con, dep, dm, err, ext, id, io, md, mgt, net, pf, s3, tel};
+pub use generated::{adm, auz, con, dep, dm, err, ext, id, io, lk, md, mgt, net, pf, s3, tel};
 pub use reconcile::{ReconcileRef, Reconciled};
 pub use retry::RetryClass;
 

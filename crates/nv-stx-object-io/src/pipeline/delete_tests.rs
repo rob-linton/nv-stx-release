@@ -9,8 +9,9 @@ use nv_stx_types::Cbe;
 
 use crate::pipeline::publication::publish;
 use crate::pipeline::publication::tests::{
-    Case, KEY, Mem, block_on, bucket_ctx, context, head_key, read,
+    Case, KEY, Mem, block_on, bucket_ctx, context, head_key, read, seed_fence,
 };
+use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 
 const GEN_A: u8 = 0x31;
 const GEN_B: u8 = 0x32;
@@ -204,4 +205,39 @@ fn r2_absent_head_is_not_found() {
     let e = delete(&md, &ctx, GEN_A).unwrap_err();
     assert_eq!(e.code(), io::IO_NOT_FOUND);
     assert!(md.0.lock().unwrap().markers.is_empty());
+}
+
+/// WP-D0-13 task 5, ALLOW (tenancy): under an Active fence at the admitted epoch the DELETE commits.
+#[test]
+fn a_delete_commits_under_an_active_fence_at_its_epoch() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    seed_fence(&md, &ctx, &NamespaceFence::active(1));
+    put(&md, &ctx, GEN_A, 0x41);
+    delete(&md, &ctx, GEN_A).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert!(head.record.current.is_empty());
+}
+
+/// WP-D0-13 task 5, DENY (tenancy): a fence that moved to another epoch, or left Active, after the PUT refuses the
+/// DELETE with `LK_NAMESPACE_EPOCH_STALE`; the object stays.
+#[test]
+fn a_delete_is_refused_by_a_stale_or_inactive_fence() {
+    let ctx = context();
+    let suspended = NamespaceFence {
+        fence_state: FenceState::Suspended as i32,
+        ..NamespaceFence::active(1)
+    };
+    for after in [NamespaceFence::active(2), suspended] {
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        seed_fence(&md, &ctx, &NamespaceFence::active(1));
+        put(&md, &ctx, GEN_A, 0x41);
+        seed_fence(&md, &ctx, &after);
+        let e = delete(&md, &ctx, GEN_A).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE);
+        let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+        assert_eq!(head.record.current, vec![GEN_A; 16], "the object stays");
+    }
 }

@@ -799,3 +799,51 @@ fn an_s3_credential_never_changes_without_its_by_id_row() {
     denied(&[put(&ka, b"\xff\xff"), put(&i43, &xa)]);
     denied(&[put(&ka, &c43a), put(&i43, b"\xff\xff")]);
 }
+
+/// WP-D0-13 task 5 (SEAM-06 §3.9 row 1), both halves: the fence admits only when present, Active and at the epoch;
+/// absent, another epoch and every other state are `LK_NAMESPACE_EPOCH_STALE`, never a default.
+#[test]
+fn the_namespace_fence_admits_only_an_active_record_at_the_epoch() {
+    let e1 = NamespaceEpoch::new(1).unwrap();
+    // ALLOW
+    fence_admits(Some(&NamespaceFence::active(1)), e1).unwrap();
+    // DENY
+    let stale = lk::LK_NAMESPACE_EPOCH_STALE;
+    assert_eq!(code(&fence_admits(None, e1).unwrap_err()), stale);
+    assert_eq!(
+        code(&fence_admits(Some(&NamespaceFence::active(2)), e1).unwrap_err()),
+        stale
+    );
+    for state in [
+        FenceState::Suspended,
+        FenceState::Promoting,
+        FenceState::Fenced,
+        FenceState::Unspecified,
+    ] {
+        let f = NamespaceFence {
+            fence_state: state as i32,
+            ..NamespaceFence::active(1)
+        };
+        assert_eq!(
+            code(&fence_admits(Some(&f), e1).unwrap_err()),
+            stale,
+            "{state:?}"
+        );
+    }
+}
+
+/// WP-D0-13 task 5: the fence and writer-lock keys are the scope's own family keys (`0x0F` with no tuple, `0x12`
+/// with bucket and key), so another namespace's fence or lock is never read.
+#[test]
+fn the_fence_and_lock_keys_are_scoped() {
+    let a = scope(1, 1);
+    let b = scope(1, 2);
+    let fa = NamespaceFenceKey.encode(&a).unwrap();
+    assert_ne!(fa, NamespaceFenceKey.encode(&b).unwrap());
+    assert_eq!(fa.last(), Some(&0x0F));
+    let lock = WriterLockKey {
+        bucket: BucketId::from_bytes([3; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+    };
+    assert_ne!(lock.encode(&a).unwrap(), lock.encode(&b).unwrap());
+}

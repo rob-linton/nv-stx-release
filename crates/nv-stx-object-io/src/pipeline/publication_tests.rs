@@ -25,9 +25,11 @@ use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_metadata::authority::{
-    Guard, HeadCondition, ObjectSelector, PublicationMarkerKey, ReadSnapshot, ReadTs, Record,
-    RecordKey, SnapshotRecord, VersionRecordView, snapshot_key, snapshot_scope,
+    Guard, HeadCondition, NamespaceFenceKey, ObjectSelector, PublicationMarkerKey, ReadSnapshot,
+    ReadTs, Record, RecordKey, SnapshotRecord, VersionRecordView, WriterLockKey, snapshot_key,
+    snapshot_scope,
 };
+use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::publication::decode_object_head;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::context::{
@@ -78,6 +80,21 @@ pub(crate) struct Store {
     /// Keys another in-flight transaction holds locked: `get_for_update` on one is `MD_CONFLICT`, as CP-019 maps
     /// TiKV's pessimistic-lock conflict; a plain `get` still reads it.
     pub(crate) held: BTreeSet<Vec<u8>>,
+    /// WP-D0-13 task 5: when set, `Guard::NamespaceEpoch` refuses an absent fence row as CP-019 does. Unset, an
+    /// absent row passes (the tests that predate the fence seed none); a present row is always checked.
+    pub(crate) enforce_fence: bool,
+}
+
+/// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
+/// fence enforcement.
+pub(crate) fn seed_fence(md: &Mem, ctx: &RequestContext, fence: &NamespaceFence) {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let mut body = Vec::new();
+    fence.encode_body(&mut body).unwrap();
+    let mut s = md.0.lock().unwrap();
+    s.rows
+        .insert(NamespaceFenceKey.encode(&scope).unwrap(), (body, 1));
+    s.enforce_fence = true;
 }
 
 #[derive(Clone, Default)]
@@ -280,6 +297,30 @@ impl GuardedTxn for MemTxn {
                 } else {
                     // as CP-019: a failed HeadCondition is a conflict, never a precondition code
                     Err(nv_stx_metadata::authority::conflict())
+                }
+            }
+            // as CP-019's `fence_admits`: present, Active and at the admitted epoch, or LK_NAMESPACE_EPOCH_STALE
+            Guard::NamespaceEpoch { expected } => {
+                let fence = self.read::<NamespaceFence>(&NamespaceFenceKey)?;
+                let enforce = self.store.lock().unwrap().enforce_fence;
+                match fence {
+                    None if !enforce => Ok(()),
+                    Some(f)
+                        if f.record.namespace_epoch == expected.get()
+                            && f.record.state().ok() == Some(FenceState::Active) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(refuse(nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE)),
+                }
+            }
+            // as CP-019: a present writer-lock record refuses (no lock can be honoured yet)
+            Guard::NoWriterLock { bucket, key } => {
+                let k = WriterLockKey { bucket, key }.encode(&self.scope)?;
+                if self.store.lock().unwrap().rows.contains_key(&k) {
+                    Err(refuse(err::ERR_FEATURE_DISABLED))
+                } else {
+                    Ok(())
                 }
             }
             _ => Err(refuse(err::ERR_FEATURE_DISABLED)),
@@ -687,6 +728,89 @@ fn sha(b: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(aws_lc_rs::digest::digest(&SHA256, b).as_ref());
     out
+}
+
+// ---------------------------------------------------------------- WP-D0-13 task 5: the namespace fence
+
+/// ALLOW (tenancy): the fence present, `Active` and at the admitted epoch, with no writer lock: the PUT commits.
+#[test]
+fn a_put_commits_under_an_active_fence_at_its_epoch() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_fence(&md, &ctx, &NamespaceFence::active(1));
+    let out = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(counts(&md).1, 1);
+}
+
+/// DENY (tenancy): an absent fence, another epoch (a stale admission) and every non-Active state refuse the PUT
+/// with `LK_NAMESPACE_EPOCH_STALE` before its commit; nothing is written.
+#[test]
+fn a_put_is_refused_by_an_absent_stale_or_inactive_fence() {
+    let ctx = context();
+    let suspended = NamespaceFence {
+        fence_state: FenceState::Suspended as i32,
+        ..NamespaceFence::active(1)
+    };
+    let promoting = NamespaceFence {
+        fence_state: FenceState::Promoting as i32,
+        restore_id: vec![7; 16],
+        ..NamespaceFence::active(1)
+    };
+    let fenced = NamespaceFence {
+        fence_state: FenceState::Fenced as i32,
+        successor_ref: b"dr-b".to_vec(),
+        ..NamespaceFence::active(1)
+    };
+    for fence in [
+        None,
+        Some(NamespaceFence::active(2)),
+        Some(suspended),
+        Some(promoting),
+        Some(fenced),
+    ] {
+        let md = Mem::default();
+        match &fence {
+            Some(f) => seed_fence(&md, &ctx, f),
+            None => md.0.lock().unwrap().enforce_fence = true,
+        }
+        let rows = md.0.lock().unwrap().rows.len();
+        let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+        assert_eq!(
+            e.code(),
+            nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE,
+            "{fence:?}"
+        );
+        assert_eq!(counts(&md).1, 0, "no commit");
+        assert_eq!(md.0.lock().unwrap().rows.len(), rows, "nothing written");
+    }
+}
+
+/// DENY: a writer-lock record for the key refuses the PUT (`ERR_FEATURE_DISABLED`), never read as "no lock"; the
+/// same lock on another key does not.
+#[test]
+fn a_writer_lock_record_refuses_the_put_of_its_key_only() {
+    let ctx = context();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let lock_on = |md: &Mem, key: ObjectKey| {
+        let k = WriterLockKey {
+            bucket: head_key().bucket,
+            key,
+        }
+        .encode(&scope)
+        .unwrap();
+        md.0.lock().unwrap().rows.insert(k, (vec![1], 1));
+    };
+    let md = Mem::default();
+    seed_fence(&md, &ctx, &NamespaceFence::active(1));
+    lock_on(&md, ObjectKey::from_wire_bytes(b"another-key").unwrap());
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let md = Mem::default();
+    seed_fence(&md, &ctx, &NamespaceFence::active(1));
+    lock_on(&md, head_key().key);
+    let e = run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap_err();
+    assert_eq!(e.code(), err::ERR_FEATURE_DISABLED);
+    assert_eq!(counts(&md).1, 0);
 }
 
 // ---------------------------------------------------------------- PRESERVE

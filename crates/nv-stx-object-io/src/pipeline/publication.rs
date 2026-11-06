@@ -23,8 +23,12 @@
 //!   INV-PF-32);
 //! - trivial: G6 and G7 (the zero-plugin plan's required set is empty and the release row is `Released`); not
 //!   applicable: G9 (no reuse) and G11 (no versioning or lock provider bound);
-//! - deferred, never stood in for: G1, G2, G5 and G10 (CP-019 refuses their guards, SEAM-03 §3.7a) and G4 (no
-//!   `Guard::WriterLock` in §3.7a).
+//! - partial (WP-D0-13 task 5, [`fence_guards`]): G1's namespace epoch (the NamespaceFence record present, `Active`
+//!   and at the admitted epoch, a snapshot read; `LK_NAMESPACE_EPOCH_STALE`, SEAM-06 §3.9 row 1, where SEAM-05 §3.14
+//!   names the held `IO_FENCED`) and G4's lock-record read (no WriterLock record for the key; a present one refuses
+//!   with `ERR_FEATURE_DISABLED`, as no lock can be honoured yet);
+//! - deferred, never stood in for: G2, G5 and G10 (CP-019 refuses their guards, SEAM-03 §3.7a) and G4's held-lock
+//!   check (no `Guard::WriterLock` in §3.7a).
 //!
 //! Effects written: E1, E2 (expected absent), E3, E5, E9; E10 (the head moves, the old version stays). E4: none
 //! declared. Deferred: E6 and E11 (§3.7a has no `emit`), E7 and E8 (no StagingLease body; no quota record). The SEAM-20
@@ -43,9 +47,9 @@ use nv_stx_format::manifest::{
 };
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
-    BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
-    ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, RecordDirectoryKey, ScopePurpose,
-    TxnOptions, VersionReleaseRowKey, Versioned,
+    BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MetadataAuthority,
+    MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, RecordDirectoryKey,
+    ScopePurpose, TxnOptions, VersionReleaseRowKey, Versioned,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_metadata::records::publication::{
@@ -58,6 +62,7 @@ use nv_stx_metadata::records::record_directory::{
     ReprTag,
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
+use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{CommitId, InternalGenerationId, ManifestId};
 use nv_stx_types::name::ObjectKey;
 
@@ -916,6 +921,26 @@ pub(crate) async fn bucket_accepts_writes<T: GuardedTxn>(
     }
 }
 
+/// The namespace fence and the writer-lock family read of a publication transaction (WP-D0-13 task 5; the SEAM-06 §9
+/// DEV-0 row): the NamespaceFence `0x0F` record must be present, `Active` and at the epoch the request was admitted
+/// under (`LK_NAMESPACE_EPOCH_STALE` otherwise, SEAM-06 §3.9 row 1), and no WriterLock `0x12` record may exist for the
+/// key (`ERR_FEATURE_DISABLED`: no lock can be honoured yet). The fence is a snapshot read and the lock key joins the
+/// commit's one locking batch, so neither serialises the namespace's publications.
+pub(crate) async fn fence_guards<T: GuardedTxn>(
+    txn: &mut T,
+    epoch: NamespaceEpoch,
+    bucket: nv_stx_types::id::BucketId,
+    key: &ObjectKey,
+) -> Result<(), NvStxError> {
+    // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
+    txn.guard(Guard::NamespaceEpoch { expected: epoch }).await?;
+    txn.guard(Guard::NoWriterLock {
+        bucket,
+        key: key.clone(),
+    })
+    .await
+}
+
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
 async fn attempt<T: GuardedTxn>(
     txn: &mut T,
@@ -926,6 +951,13 @@ async fn attempt<T: GuardedTxn>(
     metering: Metering,
 ) -> Result<(PublicationSet, Option<LifecycleDelta>), NvStxError> {
     bucket_accepts_writes(txn, head_key.bucket).await?;
+    fence_guards(
+        txn,
+        req.ctx.fencing().namespace_epoch,
+        head_key.bucket,
+        &head_key.key,
+    )
+    .await?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
