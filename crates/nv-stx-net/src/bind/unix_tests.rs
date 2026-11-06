@@ -10,7 +10,8 @@
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use super::unix::{dir_verdict, existing_verdict, runtime_dir_is_plain, verify_verdict};
 use super::*;
@@ -78,14 +79,27 @@ fn unprivileged() {
     );
 }
 
+/// Serializes this binary's process spawns with every drop-then-rebind that expects the dropped listener to be stale.
+/// A child between clone and exec holds a copy of every fd, the listener's too (CLOEXEC closes it only at exec), so a
+/// spawn in a parallel test makes a just-dropped listener answer the probe and the rebind read `SocketInUse`
+/// (train-20261106T014325Z; reproduced on the builder: 50 of 3000 rebinds beside a spawning thread, every one inside a
+/// spawn window, 0 of 3000 without one). The Binder is right to refuse: a held listener accepts connections.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held across a spawn and across a drop-then-rebind; a panic in another holder does not stop the rest.
+fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A gid this process is not in: not its egid and not in its supplementary list, as `id -G` (coreutils, an oracle
 /// outside this crate) reports for the user this test runs as (SEAM-13 CT-WS-64 keeps the `/proc` reads in
-/// `proc_ids`).
+/// `proc_ids`). The only process spawn in this binary, under [`spawn_lock`].
 fn foreign_gid(rt: &Path) -> u32 {
-    let out = std::process::Command::new("id")
-        .arg("-G")
-        .output()
-        .expect("HARNESS: `id -G` must run");
+    let out = {
+        let _spawn = spawn_lock();
+        std::process::Command::new("id").arg("-G").output()
+    }
+    .expect("HARNESS: `id -G` must run");
     assert!(out.status.success(), "HARNESS: `id -G` failed");
     let groups: Vec<u32> = String::from_utf8(out.stdout)
         .expect("utf-8")
@@ -222,6 +236,7 @@ fn ct_net_48_refuses_a_live_socket_and_replaces_a_stale_one() {
         bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).unwrap_err(),
         NetError::SocketInUse
     );
+    let spawn = spawn_lock();
     drop(queued);
     drop(live);
     assert!(
@@ -229,8 +244,43 @@ fn ct_net_48_refuses_a_live_socket_and_replaces_a_stale_one() {
         "a dropped listener leaves its path"
     );
     let h = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("stale replaced");
+    drop(spawn);
     let _c = UnixStream::connect(h.path()).expect("connect");
     h.accept().expect("accept");
+}
+
+/// The stale half beside a process spawn (the [`SPAWN_LOCK`] race): a thread spawns `id -G` 60 times while this one
+/// drops and rebinds the listener; every rebind must replace the stale path. Without the lock a spawn lands between
+/// a drop and its rebind about once in five spawns, so 60 make a miss vanishingly unlikely.
+#[test]
+fn ct_net_48_replaces_a_stale_socket_beside_concurrent_spawns() {
+    unprivileged();
+    let rt = runtime();
+    let gid = own_gid(&rt);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let spawner = s.spawn(|| {
+            for _ in 0..60 {
+                foreign_gid(&rt);
+            }
+            done.store(true, Ordering::Release);
+        });
+        let mut h = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("first");
+        let mut rebinds = 0u32;
+        while !done.load(Ordering::Acquire) {
+            {
+                let _spawn = spawn_lock();
+                drop(h);
+                h = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid))
+                    .expect("stale replaced beside a spawn");
+            }
+            rebinds += 1;
+            // outside the lock, so the spawner gets it (a std Mutex is not fair)
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        spawner.join().expect("spawner");
+        assert!(rebinds > 0, "HARNESS: no rebind ran beside the spawns");
+    });
 }
 
 /// DENY: a regular file, a directory, and a symlink to a live or a stale socket at the path are refused and left
