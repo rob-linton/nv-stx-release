@@ -481,3 +481,66 @@ fn login_refuses_malformed_requests_before_any_hash() {
     );
     login(&h, "admin");
 }
+
+/// CT-MGT-35 (SEAM-17 §3.26 rule 3, the half that can run before the route registry exists): every operation in
+/// the committed OpenAPI document reaches a handler of this router, never the concealed 404 an unrouted path gets.
+/// The independent side is the router itself: a documented operation the agent does not serve fails here, whatever
+/// `coverage-manifest.json` says. PRESERVE: an undocumented path (`/v1/health`, listed planned) is the concealed 404
+/// for the same verified caller, so the check can tell routed from unrouted.
+#[test]
+fn ct_mgt_35_every_documented_operation_is_routed() {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let (d, d2) = (tmp("ct35"), tmp("ct35-fresh"));
+    let h = host(&d.0, 11);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let mut ops: Vec<(String, String)> = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, op) in item.as_object().unwrap() {
+            assert!(op["operationId"].is_string(), "{method} {path}");
+            ops.push((method.to_uppercase(), path.clone()));
+        }
+    }
+    assert_eq!(ops.len(), 4, "the routes main serves: {ops:?}");
+    // logout revokes the bearer, so it runs last
+    ops.sort_by_key(|(m, _)| m == "DELETE");
+    for (method, path) in &ops {
+        let (status, _, body) = if path.starts_with("/local/") {
+            // on a fresh, unclaimed host, so the documented 201 is what comes back
+            let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nidempotency-key: ik_0123456789ABCDEFGHJKMNPQRT\r\n\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let fresh = host(&d2.0, 12);
+            rt().block_on(exchange(req.as_bytes(), move |mut s| async move {
+                local::respond(&mut s, 0, &fresh).await;
+            }))
+        } else if (method.as_str(), path.as_str()) == ("POST", SESSIONS_PATH) {
+            ask(&h, &login_request("local", "admin", PW))
+        } else {
+            ask(&h, &with_auth(method, path, Some(&bearer)))
+        };
+        // the router's refusal is the concealed 404, which carries no detail_code (a handler's 404 names its code)
+        let unrouted = status == 404 && json(&body).get("detail_code").is_none();
+        assert!(
+            status != 0 && !unrouted,
+            "{method} {path} is documented but not routed: {status} {body}"
+        );
+        let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
+        assert!(
+            documented.get(status.to_string()).is_some(),
+            "{method} {path} answered {status}, which the document does not list: {body}"
+        );
+    }
+    // PRESERVE: a fresh verified caller on a path the document does not list
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    assert!(doc["paths"].get("/v1/health").is_none());
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/health", Some(&bearer)));
+    assert_eq!(status, 404, "{body}");
+    assert!(json(&body).get("detail_code").is_none(), "concealed");
+}

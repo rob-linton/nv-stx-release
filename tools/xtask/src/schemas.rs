@@ -58,6 +58,10 @@ pub fn naming_ok(path: &str) -> Result<(), String> {
     {
         return Ok(());
     }
+    // the release instance of `coverage-manifest.v1.schema.json`, at the path SEAM-17 §3.26 and coverage-check name
+    if p == "openapi/coverage-manifest.json" {
+        return Ok(());
+    }
     // (b) protobuf/CDDL packages versioned by directory
     if parts[0] == "rpc"
         && (file.ends_with(".proto") || file.ends_with(".cddl"))
@@ -270,6 +274,9 @@ mod tests {
         assert!(naming_ok("schemas/evidence/manifest.schema.json").is_err());
         assert!(naming_ok("schemas/fixtures/x.json").is_err());
         assert!(naming_ok("schemas/x.v1.json").is_err());
+        assert!(naming_ok("schemas/openapi/coverage-manifest.json").is_ok());
+        assert!(naming_ok("schemas/openapi/other-manifest.json").is_err());
+        assert!(naming_ok("schemas/records/coverage-manifest.json").is_err());
     }
 
     #[test]
