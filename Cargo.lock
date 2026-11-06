@@ -2291,6 +2291,7 @@ dependencies = [
  "nv-stx-billing",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "nv-stx-types",
 ]
 
 [[package]]
