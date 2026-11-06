@@ -12,7 +12,9 @@
 
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-use nv_stx_dcbor::cose::{CoseAlg, Sign1Error, Sign1Header, sign1, verify1};
+use nv_stx_dcbor::cose::{CoseAlg, Sign1Error, verify1};
+#[cfg(any(feature = "bed-files", feature = "verifier"))]
+use nv_stx_dcbor::cose::{Sign1Header, sign1};
 use nv_stx_dcbor::{DECISION_CAP, DValue};
 use nv_stx_types::ClaimClass;
 
@@ -574,7 +576,22 @@ pub fn encode_payload(d: &AdmissionDecision) -> Result<DValue, DecisionError> {
 /// Sign `d` as a v1 decision: ES256, content type [`CONTENT_TYPE`], [`EXTERNAL_AAD`]. `sign` receives the
 /// Sig_structure and returns the fixed-length 64-byte `r || s`. A result over [`DECISION_CAP`] is refused, so every
 /// emitted decision fits the HELLO `admission_result` field (SEAM-08, SEAM-15).
+///
+/// This raw entry runs no self-approval check, so it exists only for bed and test fixtures (feature `bed-files`).
+/// A product signer signs through `decision::signer::AdmissionSigner` (feature `verifier`), which runs SEAM-13
+/// §3.17's guard first.
+// SEAM-13 INV-ID-02: no product build reaches a member key's signature except through the guard
+#[cfg(feature = "bed-files")]
 pub fn sign_decision(
+    d: &AdmissionDecision,
+    sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, DecisionError> {
+    sign_unchecked(d, sign)
+}
+
+/// The body of `sign_decision`, crate-private: `AdmissionSigner` calls it after the guard.
+#[cfg(any(feature = "bed-files", feature = "verifier"))]
+pub(crate) fn sign_unchecked(
     d: &AdmissionDecision,
     sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
 ) -> Result<Vec<u8>, DecisionError> {

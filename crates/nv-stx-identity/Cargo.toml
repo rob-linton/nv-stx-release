@@ -44,6 +44,10 @@ zeroize = { workspace = true }
 rcgen = { workspace = true }
 
 [dev-dependencies]
+# This crate's own tests sign fixture decisions with the raw `decision::sign_decision`, which exists only under
+# `bed-files` (SEAM-13 INV-ID-02: a product build signs only through `decision::signer::AdmissionSigner`); a test-only
+# self edge, as nv-stx-types does for `serde`, so tests/ct_id_03_decision.rs runs under plain `cargo test`
+nv-stx-identity = { path = ".", features = ["bed-files"] }
 # src/registry_check.rs only (SEAM-20 0.12): every IdCode is a registered, Active ID code; a test-only L2 -> L0 edge
 nv-stx-errors = { workspace = true }
 # tests/ct_id_63_mgmt_tls.rs only: the independent parser of the `mgmt` certificate fields (dependency-policy `[tool]`)
