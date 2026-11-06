@@ -223,6 +223,135 @@ impl From<RunningState> for FootprintState {
     }
 }
 
+/// Whether a role is meant to run on this node (SEAM-19 §3.11 sketch). The artifact and configuration generation of
+/// `Present` arrive with the supervisor's desired state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleDesired {
+    /// Not installed or not selected: the role is not part of this node.
+    Absent,
+    /// Installed and selected to run.
+    Present,
+}
+
+/// A role process's state (SEAM-19 §3.11 sketch and state diagram). `Failed` carries its SEAM-20 code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessState {
+    NotInstalled,
+    Stopped,
+    Starting,
+    Running,
+    Draining,
+    Stopping,
+    /// Device work or registered memory is unresolved (INV-DEP-24): never cleared by process exit alone.
+    FencePending,
+    Failed {
+        code: nv_stx_errors::ErrorCode,
+    },
+}
+
+/// One role's readiness on this node (SEAM-19 §3.11 sketch; WP-D0-04 task 7). INV-DEP-31: its data readiness is its
+/// own, never the node's management readiness. Admission, generations, the loaded artifact and restart counts arrive
+/// with the supervisor channel (WP-M0-08 task 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleReadiness {
+    pub role: nv_stx_types::topology::ServiceRole,
+    pub desired: RoleDesired,
+    pub process: ProcessState,
+    pub data_ready: DataReady,
+}
+
+/// The node's readiness (SEAM-19 §3.11 sketch; WP-D0-04 task 7): management readiness and the per-role data
+/// readiness, kept apart (INV-DEP-31). The journal state, mode and development epoch of the sketch arrive with the
+/// SEAM-17 projection. No wire form yet (the module doc): the agent shows it in `STATUS=` and its log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeReadiness {
+    pub host_live: bool,
+    /// True on a healthy empty host (ADMIN §1.1 L42): management never waits for a data role.
+    pub management_ready: bool,
+    pub footprint_state: FootprintState,
+    pub roles: Vec<RoleReadiness>,
+}
+
+/// A role's display name (the SEAM-18 `svc` spellings); exhaustive, so a new role must be named here.
+const fn role_name(role: nv_stx_types::topology::ServiceRole) -> &'static str {
+    use nv_stx_types::topology::ServiceRole as R;
+    match role {
+        R::Agent => "agent",
+        R::Lb => "lb",
+        R::Storage => "storage",
+        R::Kms => "kms",
+        R::Console => "console",
+        R::Verifier => "verifier",
+        R::PluginWorker => "plugin-worker",
+        R::MetadataTikv => "metadata-tikv",
+        R::MetadataPd => "metadata-pd",
+        R::Frontend => "frontend",
+    }
+}
+
+impl NodeReadiness {
+    /// A live host with no role selected, in `state`: management ready as `management_ready` says, data
+    /// `Unconfigured` (SEAM-19 §3.11: "An empty healthy host reports management_ready = true and data readiness
+    /// Unconfigured").
+    pub fn empty_host(management_ready: bool, state: RunningState) -> Self {
+        Self {
+            host_live: true,
+            management_ready,
+            footprint_state: state.into(),
+            roles: Vec::new(),
+        }
+    }
+
+    /// The node's data readiness name: `unconfigured` when no role is selected (the empty host; a selected role is
+    /// never `Unconfigured`, so a selected role that reports it counts as not ready), `ready` only when every selected
+    /// role is `Ready`, else `not_ready`.
+    pub fn data_name(&self) -> &'static str {
+        let mut selected = self
+            .roles
+            .iter()
+            .filter(|r| r.desired == RoleDesired::Present)
+            .peekable();
+        if selected.peek().is_none() {
+            return "unconfigured";
+        }
+        if selected.all(|r| r.data_ready.is_ready()) {
+            "ready"
+        } else {
+            "not_ready"
+        }
+    }
+
+    /// One display line (`STATUS=` text is display only, never a readiness signal, SEAM-19 L547):
+    /// `management ready; data unconfigured; roles: none` or `...; roles: storage=not_ready lb=ready`.
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "management {}; data {}; roles:",
+            if self.management_ready {
+                "ready"
+            } else {
+                "not_ready"
+            },
+            self.data_name()
+        );
+        let mut any = false;
+        for r in self
+            .roles
+            .iter()
+            .filter(|r| r.desired == RoleDesired::Present)
+        {
+            s.push(' ');
+            s.push_str(role_name(r.role));
+            s.push('=');
+            s.push_str(r.data_ready.name());
+            any = true;
+        }
+        if !any {
+            s.push_str(" none");
+        }
+        s
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(
@@ -469,5 +598,56 @@ mod tests {
                 serde_json::to_string(&FootprintState::from(r)).unwrap()
             );
         }
+    }
+
+    fn role(role: nv_stx_types::topology::ServiceRole, data_ready: DataReady) -> RoleReadiness {
+        RoleReadiness {
+            role,
+            desired: RoleDesired::Present,
+            process: ProcessState::Running,
+            data_ready,
+        }
+    }
+
+    /// WP-D0-04 task 7: the empty host is management-ready and data `unconfigured`, with no role.
+    #[test]
+    fn an_empty_host_is_management_ready_and_data_unconfigured() {
+        let n = NodeReadiness::empty_host(true, RunningState::EnabledEmpty);
+        assert!(n.host_live && n.management_ready);
+        assert_eq!(n.footprint_state, FootprintState::EnabledEmpty);
+        assert_eq!(n.data_name(), "unconfigured");
+        assert_eq!(
+            n.summary(),
+            "management ready; data unconfigured; roles: none"
+        );
+    }
+
+    /// INV-DEP-31: data readiness is per role and separate from management: a selected role that is not ready makes the
+    /// node's data `not_ready` while management stays ready; only all-`Ready` is ready; an absent role does not count.
+    #[test]
+    fn data_readiness_is_per_role_and_separate_from_management() {
+        use nv_stx_types::topology::ServiceRole;
+        let mut n = NodeReadiness::empty_host(true, RunningState::EnabledEmpty);
+        n.roles.push(role(
+            ServiceRole::Storage,
+            DataReady::NotReady {
+                reasons: vec![ReasonCode::PoolsNotOpen],
+            },
+        ));
+        n.roles.push(role(ServiceRole::Lb, DataReady::Ready));
+        assert!(n.management_ready);
+        assert_eq!(n.data_name(), "not_ready");
+        assert_eq!(
+            n.summary(),
+            "management ready; data not_ready; roles: storage=not_ready lb=ready"
+        );
+        n.roles[0].data_ready = DataReady::Ready;
+        assert_eq!(n.data_name(), "ready");
+        // a selected role never reads Unconfigured as ready
+        n.roles[0].data_ready = DataReady::Unconfigured;
+        assert_eq!(n.data_name(), "not_ready");
+        // an absent role is not part of the node's data readiness
+        n.roles[0].desired = RoleDesired::Absent;
+        assert_eq!(n.data_name(), "ready");
     }
 }

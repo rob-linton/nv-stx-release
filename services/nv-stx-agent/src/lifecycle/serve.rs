@@ -38,6 +38,7 @@ use std::sync::mpsc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use nv_stx_config::readiness::{NodeReadiness, RunningState};
 use nv_stx_runtime::exit;
 use nv_stx_runtime::notify::{MAX_STATUS_BYTES, Notifier, spawn_watchdog, watchdog_interval};
 use nv_stx_runtime::service::{
@@ -279,10 +280,21 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Err(e) = notifier.ready() {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
-    if let Err(e) = notifier.status(STATUS_STARTED) {
+    // WP-D0-04 task 7: management and data readiness, kept apart per role (INV-DEP-31). No role runs under the agent
+    // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
+    // unconfigured. STATUS= is display only (SEAM-19 L547)
+    let readiness = NodeReadiness::empty_host(true, RunningState::EnabledEmpty);
+    let status = format!("{STATUS_STARTED}; {}", readiness.summary());
+    if let Err(e) = notifier.status(&status) {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
-    tracing::info!(f.status = STATUS_STARTED, "ready (local startup)");
+    tracing::info!(
+        f.status = status.as_str(),
+        management_ready = readiness.management_ready,
+        data = readiness.data_name(),
+        roles = readiness.roles.len(),
+        "ready (local startup)"
+    );
     // SEAM-19 OD-DEP-21: the watchdog ping is the only idle wakeup; absent WATCHDOG_USEC means no watchdog. It starts
     // after READY=1: systemd arms the watchdog only once startup is complete, and a ping before READY raced step 10's
     // identity and binds (train-20261106T115650Z: WATCHDOG=1 before READY=1 at 248 ms under load)
