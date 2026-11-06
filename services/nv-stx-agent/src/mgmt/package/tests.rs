@@ -886,12 +886,183 @@ fn an_upload_resumes_after_a_restart() {
         );
         assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
     }
-    // a settled session is never resumed: after a second restart it is gone, and so are its bytes
+    // after a second restart a failed session is gone; a verified one is restored verified from its 0x8030 record
+    // (S1.7 PR-2b). Either way its upload bytes are gone
+    drop(h);
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    if cfg!(feature = "bed-probe-root") {
+        let (s, b) = get(&h, &admin, &id);
+        assert_eq!(
+            (s, json(&b)["state"].as_str()),
+            (200, Some("verified")),
+            "{b}"
+        );
+    } else {
+        assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
+    }
+    assert!(upload_dirs(&d.0).is_empty(), "{:?}", upload_dirs(&d.0));
+}
+
+/// S1.7 PR-2b, through the agent API: a verified upload survives a restart. The `pu_` session answers verified with the
+/// same verification, its `0x8030` record is served for the digest, the staged tree is intact, and DELETE forgets the
+/// session while the staged artifact stays. Needs the fixture policy: a `bed-probe-root` build.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_verified_upload_survives_a_restart() {
+    let d = tmp("staged-restart");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let before = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        upload(
+            &h,
+            &admin,
+            "ik_staged_0123456789",
+            &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+            &artifact,
+        )
+    };
+    assert_eq!(before["state"], "verified", "{before}");
+    let id = before["upload_id"].as_str().unwrap().to_owned();
+    // the restart: every Arc of the claim host, the packages store and the journal is gone
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    let (s, b) = get(&h, &admin, &id);
+    assert_eq!(s, 200, "{b}");
+    let v = json(&b);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(v["verification"], before["verification"]);
+    assert_eq!(v["verification"]["artifact_digest"], SIGNED_DIGEST);
+    // staged/<digest> is known, from exactly one 0x8030 frame that names the session, and its tree is intact
+    let p = h.packages.as_ref().unwrap();
+    let digest = ArtifactDigest::from_str(SIGNED_DIGEST).unwrap();
+    let rec = p
+        .staged_record(&digest)
+        .expect("the staged artifact is served");
+    assert_eq!(
+        (
+            rec.upload_id.to_text(),
+            rec.name.as_str(),
+            rec.mode,
+            rec.signature_status
+        ),
+        (
+            id.clone(),
+            "nv-stx-fixture",
+            Mode::Production,
+            SignatureCode::Verified
+        )
+    );
+    let frames: Vec<u64> = p
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == staged_rec::RECORD_TYPE)
+        .map(|f| f.seq)
+        .collect();
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert!(
+        (frames[0].saturating_sub(1)..=frames[0]).contains(&rec.verified_at_journal_seq),
+        "{frames:?} {}",
+        rec.verified_at_journal_seq
+    );
+    assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+    let tree = d.0.join("packages/staged").join(SIGNED_DIGEST);
+    assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+    // DELETE forgets the session; the staged artifact stays known
+    assert_eq!(delete(&h, &admin, &id), 204);
+    assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
+    assert!(p.staged_record(&digest).is_some());
+    assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+    // review H1: the DELETE is durable, so a second restart does not bring the session back; the artifact stays known
     drop(h);
     let h = host(&d.0, card_facts());
     let admin = login(&h);
     assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
-    assert!(upload_dirs(&d.0).is_empty(), "{:?}", upload_dirs(&d.0));
+    assert!(
+        h.packages
+            .as_ref()
+            .unwrap()
+            .staged_record(&digest)
+            .is_some()
+    );
+    assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+}
+
+/// S1.7 PR-2b fail-closed start: a `staged/<digest>` tree no `0x8030` record names is removed at open, and a record
+/// whose tree is missing is not served; ALLOW the recorded tree in the same store stays, intact and known.
+#[test]
+fn an_unrecorded_staged_tree_is_removed_at_start() {
+    let d = tmp("staged-unrecorded");
+    let (recorded, unrecorded, treeless) = (
+        ArtifactDigest([0xaa; 32]),
+        ArtifactDigest([0xbb; 32]),
+        ArtifactDigest([0xcc; 32]),
+    );
+    {
+        let h = host(&d.0, card_facts());
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        for digest in [recorded, treeless] {
+            let rec = StagedArtifactRecord {
+                artifact: digest.0,
+                kind: ArtifactKind::Core,
+                name: "nv-stx-fixture".to_owned(),
+                version: "0.3.0".to_owned(),
+                mode: Mode::Production,
+                development_epoch: None,
+                signature_status: SignatureCode::Verified,
+                provenance_status: ProvenanceCode::Verified,
+                signers: Vec::new(),
+                builder: None,
+                trust_generation: 1,
+                trust_timestamp_sequence: None,
+                platform_match: vec![PlatformFact::Triple],
+                verified_at_journal_seq: 1,
+                verifier_version: VERIFIER_VERSION.to_owned(),
+                staged_state: StagedState::Staged,
+                upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+                owner: PrincipalId::from_bytes([2; 16]).unwrap(),
+                release_id: "fixture-0.3.0".to_owned(),
+            };
+            journal
+                .append_batch(&[(
+                    staged_rec::RECORD_TYPE,
+                    staged_rec::PAYLOAD_VERSION,
+                    staged_rec::encode(&rec).unwrap(),
+                )])
+                .unwrap();
+        }
+        drop(journal);
+        for digest in [recorded, unrecorded] {
+            let tree = d.0.join("packages/staged").join(digest.to_string());
+            fs::create_dir_all(tree.join("bin")).unwrap();
+            fs::write(tree.join("bin/tool"), b"tool").unwrap();
+        }
+    }
+    let h = host(&d.0, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    // DENY: the unrecorded tree is gone, and neither it nor the treeless record is served
+    assert_eq!(staged(&d.0), vec![recorded.to_string()]);
+    assert!(p.staged_record(&unrecorded).is_none());
+    assert!(p.staged_record(&treeless).is_none());
+    // ALLOW: the recorded tree stays, intact and known
+    assert_eq!(
+        p.staged_record(&recorded).map(|r| r.artifact),
+        Some(recorded.0)
+    );
+    assert_eq!(
+        fs::read(
+            d.0.join("packages/staged")
+                .join(recorded.to_string())
+                .join("bin/tool")
+        )
+        .unwrap(),
+        b"tool"
+    );
 }
 
 /// S1.7 PR-2a fail-closed start: after a restart an expired session, one whose artifact file was removed, one whose

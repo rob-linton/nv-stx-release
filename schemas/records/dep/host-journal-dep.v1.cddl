@@ -4,7 +4,7 @@
 ; DEP's own host-journal payloads (SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02 §3.16b),
 ; framed by the journal with its record_type and payload_version. Codecs: nv_stx_config::upgrade_record (0x8041),
 ; nv_stx_config::updater_journal (0x8042), nv_stx_journal::tombstone (0x8002, 0.44), nv_stx_config::upload_progress
-; (0x0031).
+; (0x0031), nv_stx_config::staged_artifact (0x8030).
 ; Golden vectors: crates/nv-stx-config/tests/vectors/core-upgrade-v1.txt, from tools/fixture-ref/core_upgrade_ref.py.
 
 ; record_type 0x8001 JournalHeader (SEAM-19 §3.20, 0.46): the first frame of every segment of all three NVJ1 families.
@@ -93,6 +93,51 @@ upload-state = 1..6
 
 ; [start, end): start < end
 byte-range = [start: uint, end: uint]
+
+; record_type 0x8030 VerificationRecord + staged state, payload_version 1 (SEAM-19 §3.20 registry row 0x8030, critical;
+; §3.15 VerificationRecord, whose JSON form is schemas/formats/verification-record.v1.schema.json; WP-D0-07 S1.7 PR-2b,
+; the payload text a seam note): one record per staged artifact digest, written by nv-stx-agent's packages store in the
+; same batch as the session's 0x0031 verified record and folded at start (the last record per artifact wins; a digest
+; with an undecodable record is not served; staged/<digest> is known only when its record and directory both exist).
+; Not fold-eligible. Codec: nv_stx_config::staged_artifact. Golden vectors:
+; crates/nv-stx-config/tests/vectors/staged-artifact-v1.txt, from tools/fixture-ref/staged_artifact_ref.py. Unknown keys
+; and payload versions are refused; a new field or code is payload_version 2. Rules CDDL cannot state: 6 is present
+; exactly when mode is 2; platform_match codes are unique; text lengths in chars count Unicode scalar values.
+staged-artifact-v1 = {
+  1 => digest,                    ; artifact: the ArtifactDigest
+  2 => artifact-kind,             ; kind
+  3 => tstr .regexp "[a-z0-9-]{1,64}",  ; name
+  4 => tstr,                      ; version: 5..128 chars
+  5 => 1 / 2,                     ; mode: 1 production, 2 development
+  ? 6 => uint .ge 1,              ; development_epoch: present iff mode is 2
+  7 => 1 / 2,                     ; signature_status: 1 verified, 2 not_required_development
+  8 => 1 / 2,                     ; provenance_status: 1 verified, 2 unverified
+  9 => [0*8 signer],              ; signers
+  ? 10 => tstr,                   ; builder: 1..256 chars
+  11 => uint .le 9007199254740991,  ; trust_generation (0: no trust policy consulted)
+  ? 12 => 1..9007199254740991,    ; trust_timestamp_sequence
+  13 => [0*11 platform-fact],     ; platform_match: unique
+  14 => 1..9007199254740991,      ; verified_at_journal_seq
+  15 => tstr,                     ; verifier_version: 1..128 chars
+  16 => staged-state,             ; staged_state
+  17 => bstr .size 16,            ; upload_id: the staging session's PackageUploadId, never all-zero
+  18 => bstr .size 16,            ; owner: that session's PrincipalId, never all-zero
+  19 => upload-text,              ; release_id
+}
+
+; [key_id, alg, publisher_id]; alg 1 ed25519, 2 ecdsa-p256-sha256, 3 ml-dsa-65
+signer = [
+  key_id: tstr .regexp "[a-z0-9][a-z0-9._-]{0,63}",
+  alg: 1..3,
+  publisher_id: tstr .regexp "[a-z0-9][a-z0-9.-]{0,63}",
+]
+
+; schema order: 1 triple, 2 cpu_features, 3 glibc, 4 kernel, 5 os, 6 bsp, 7 doca, 8 card, 9 elf_machine,
+; 10 deployment_profile, 11 host_class
+platform-fact = 1..11
+
+; staged states (append-only, never 0): 1 staged
+staged-state = 1
 
 ; record_type 0x8042 UpdaterStep, payload_version 1 (SEAM-19 §3.18.3, 0.27): written only to the updater step journal
 ; /var/lib/nv-stx/core-updater/updater.journal by the root updater. Codec: nv_stx_config::updater_journal. Golden

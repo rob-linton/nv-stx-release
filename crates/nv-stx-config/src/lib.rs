@@ -22,6 +22,7 @@ pub mod ip_accounting;
 pub mod layering;
 pub mod preset;
 pub mod readiness;
+pub mod staged_artifact;
 pub(crate) mod strict_json;
 pub mod supervision;
 pub mod updater_journal;

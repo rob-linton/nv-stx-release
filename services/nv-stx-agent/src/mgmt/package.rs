@@ -20,25 +20,39 @@
 //!   records ([`fold_progress`]): the last record of an upload wins, and only an `open` or `completing` session that has not
 //!   expired and whose artifact file still holds every received byte comes back, as `open`. Everything else, and every
 //!   upload with a record that does not decode, is dropped with its directory.
+//! - **Durable staging (S1.7 PR-2b).** A verified artifact is journalled as one host-journal `0x8030` record
+//!   (VerificationRecord + staged state, [`staged_rec`]) in the same batch as the session's `0x0031` `verified`
+//!   record, one record per staged digest (a digest already recorded gets only the `0x0031`). If that batch fails, the
+//!   session fails with the persistence code and a tree this verification created is removed. At start the last
+//!   `0x8030` per digest is served when its `staged/<digest>` tree exists ([`fold_staged`]); a tree with no record is
+//!   removed, a digest with an undecodable record is not served, and a session whose last `0x0031` is `verified` comes
+//!   back verified until its expiry when its digest is served. `verified_at_journal_seq` is the journal's next seq when
+//!   the batch is built, under the append's lock: the frame's own seq unless the append rolls a segment, whose header
+//!   then takes that seq and the frame the next one.
 //!
-//! Residuals (in the PR body): the `0x8030` staged record is PR-2b; `Store::compact` has no service caller yet (owed
+//! Residuals (in the PR body): `Store::compact` has no service caller yet (owed
 //! to WP-D0-05 S4c-2d), so the fold owner takes effect when it lands; no `0x0040` operation for the 202; the
 //! verification clock is the start-up
 //! system clock plus the monotonic clock, not SEAM-06 trusted time; development-mode (unsigned) uploads are refused
 //! like production; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
 //! logged with `tracing`, not audited.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_auth::session::{Restriction, VerifiedSession};
+use nv_stx_config::staged_artifact::{
+    self as staged_rec, CodeTable, Mode, PlatformFact, ProvenanceCode, SignatureCode, Signer,
+    SignerAlg, StagedArtifactRecord, StagedState,
+};
 use nv_stx_config::upload_progress::{self as progress, ProgressState, UploadProgressRecord};
 use nv_stx_errors::{ErrorCode, auz, dep, err, mgt, registry};
 use nv_stx_journal::frame::Frame;
@@ -49,7 +63,7 @@ use nv_stx_mgmt_api::package::{
     VerificationResult,
 };
 use nv_stx_package::verify::{
-    AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, verify_stream,
+    AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified, verify_stream,
 };
 use nv_stx_package::{TrustPolicy, VerifyError, sha256};
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
@@ -90,6 +104,8 @@ const ARTIFACT_FILE: &str = "artifact";
 const PROGRESS_STRIDE: u64 = 64 * 1024 * 1024;
 /// A reserve is refused while the journal's state share has less than this left (XO ruling on PR-2a HIGH-1).
 const JOURNAL_FLOOR: u64 = 256 * 1024;
+/// The `0x8030` record's `verifier_version`: the agent that ran SEAM-19 §3.15.
+const VERIFIER_VERSION: &str = concat!("nv-stx-agent/", env!("CARGO_PKG_VERSION"));
 
 /// The node's packages store (SEAM-19 §3.9): [`PRODUCTION_PACKAGES_DIR`] and [`PRODUCTION_TRUST_POLICY`], or on a bed
 /// (`bed_state`, the test-only state root) `<state>/packages` and `<state>/trust/policy.json`. The sessions are
@@ -151,6 +167,14 @@ struct Inner {
     sessions: HashMap<String, Upload>,
     /// (principal, Idempotency-Key) → (the reservation body's SHA-256, upload ID), while the session exists.
     keys: HashMap<(String, String), ([u8; 32], String)>,
+    /// Artifact digest → its served `0x8030` record (the record and its `staged/<digest>` tree both exist).
+    staged: HashMap<[u8; 32], StagedArtifactRecord>,
+}
+
+/// A verified tree in `staged/<digest>/`; `created` when this verification put it there.
+struct Staged {
+    verified: Verified,
+    created: bool,
 }
 
 struct Upload {
@@ -167,7 +191,8 @@ struct Upload {
     in_flight: Vec<ByteRange>,
     /// On the monotonic clock.
     expires_ms: u64,
-    file: Arc<File>,
+    /// The artifact file; `None` for a verified session restored at start (its bytes are staged, not uploaded).
+    file: Option<Arc<File>>,
     verification: Option<VerificationResult>,
     failure: Option<UploadFailure>,
 }
@@ -235,7 +260,8 @@ impl PackageHost {
             progress_stride: PROGRESS_STRIDE,
             inner: Mutex::new(Inner::default()),
         };
-        let resumed = host.resume();
+        let staged = host.load_staged()?;
+        let mut resumed = host.resume(&staged);
         for e in fs::read_dir(&host.uploads)?.flatten() {
             if !resumed
                 .sessions
@@ -244,17 +270,53 @@ impl PackageHost {
                 let _ = fs::remove_dir_all(e.path());
             }
         }
-        for e in fs::read_dir(&host.staged)?.flatten() {
-            if e.file_name().to_string_lossy().starts_with(".tmp-") {
-                let _ = fs::remove_dir_all(e.path());
-            }
-        }
+        resumed.staged = staged;
         *host.lock() = resumed;
         Ok(host)
     }
 
-    /// The sessions the journal proves resumable, within [`MAX_SESSIONS`] and [`RESERVED_BUDGET`].
-    fn resume(&self) -> Inner {
+    /// The staged artifacts the journal's `0x8030` records prove ([`fold_staged`]), each served only while its
+    /// `staged/<digest>` tree exists. Staging left by an earlier process and every tree no record names are removed.
+    fn load_staged(&self) -> io::Result<HashMap<[u8; 32], StagedArtifactRecord>> {
+        let Ok(journal) = self.journal.lock() else {
+            tracing::warn!(
+                "package staging: the host journal is unavailable; no staged artifact is served"
+            );
+            return Ok(HashMap::new());
+        };
+        let (mut served, known) = fold_staged(journal.frames());
+        drop(journal);
+        for e in fs::read_dir(&self.staged)?.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let recorded = ArtifactDigest::from_str(&name).is_ok_and(|d| known.contains(&d.0));
+            if !recorded {
+                if !name.starts_with(".tmp-") {
+                    tracing::warn!(f.path = %e.path().display(), "package staging: a staged tree no 0x8030 record names is removed");
+                }
+                // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never kept staged
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+        served.retain(|digest, _| {
+            let tree = self.staged.join(ArtifactDigest(*digest).to_string());
+            let present = fs::symlink_metadata(&tree).is_ok_and(|m| m.is_dir());
+            if !present {
+                tracing::warn!(f.path = %tree.display(), "package staging: a 0x8030 record's tree is missing; not served");
+            }
+            present
+        });
+        Ok(served)
+    }
+
+    /// The served `0x8030` record of `digest`: its record and its `staged/<digest>` tree both exist.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn staged_record(&self, digest: &ArtifactDigest) -> Option<StagedArtifactRecord> {
+        self.lock().staged.get(&digest.0).cloned()
+    }
+
+    /// The sessions the journal proves resumable, within [`MAX_SESSIONS`] and [`RESERVED_BUDGET`]: open or completing
+    /// ones ([`PackageHost::resumable`]) and verified ones whose artifact is served ([`PackageHost::restorable`]).
+    fn resume(&self, staged: &HashMap<[u8; 32], StagedArtifactRecord>) -> Inner {
         let records = match self.journal.lock() {
             Ok(j) => fold_progress(j.frames()),
             Err(_) => {
@@ -268,7 +330,12 @@ impl PackageHost {
         let mut inner = Inner::default();
         for rec in records {
             let id = rec.upload_id.to_text();
-            let u = match self.resumable(&rec, now_wall) {
+            let u = if rec.state == ProgressState::Verified {
+                self.restorable(&rec, now_wall, staged)
+            } else {
+                self.resumable(&rec, now_wall)
+            };
+            let u = match u {
                 Ok(u) => u,
                 Err(why) => {
                     tracing::info!(f.upload_id = %id, reason = why, "package upload not resumed");
@@ -278,10 +345,12 @@ impl PackageHost {
             let reserved: u64 = inner
                 .sessions
                 .values()
+                .filter(|s| s.state == UploadState::Open)
                 .map(|s| s.reservation.total_size)
                 .sum();
             if inner.sessions.len() >= MAX_SESSIONS
-                || reserved.saturating_add(u.reservation.total_size) > RESERVED_BUDGET
+                || (u.state == UploadState::Open
+                    && reserved.saturating_add(u.reservation.total_size) > RESERVED_BUDGET)
                 || inner.keys.contains_key(&u.key)
             {
                 tracing::warn!(f.upload_id = %id, "package upload not resumed: past the session bounds");
@@ -340,34 +409,39 @@ impl PackageHost {
         if rec.received.last().is_some_and(|&(_, end)| len < end) {
             return Err("the artifact file is shorter than the received bytes");
         }
-        let mut received = Vec::with_capacity(rec.received.len());
-        for &(start, end) in &rec.received {
-            merge(&mut received, ByteRange { start, end });
-        }
         Ok(Upload {
-            upload_id: rec.upload_id,
-            owner: rec.owner,
-            key: (rec.owner.to_text(), rec.idempotency_key.clone()),
-            request_digest: rec.request_digest,
-            reservation: UploadReservation {
-                artifact_kind: rec.artifact_kind,
-                release: ReleaseIdentity {
-                    package_id: rec.package_id.clone(),
-                    release_id: rec.release_id.clone(),
-                    version: rec.version.clone(),
-                },
-                expected_digest: ArtifactDigest(rec.expected_digest),
-                total_size: rec.total_size.get(),
-                expires_in_s: None,
-            },
-            state: UploadState::Open,
-            journalled: covered(&received),
-            received,
-            in_flight: Vec::new(),
-            expires_ms,
-            file: Arc::new(file),
-            verification: None,
-            failure: None,
+            file: Some(Arc::new(file)),
+            ..upload_of(rec, expires_ms)
+        })
+    }
+
+    /// The `verified` session `rec` describes, or why it cannot be proven: an expiry not in the future of the agent's
+    /// wall clock, or no served `0x8030` record for the reserved digest (which step 4 made the verified one). Its
+    /// `verification` comes from that record.
+    fn restorable(
+        &self,
+        rec: &UploadProgressRecord,
+        now_wall: u64,
+        staged: &HashMap<[u8; 32], StagedArtifactRecord>,
+    ) -> Result<Upload, &'static str> {
+        let Some(expires_ms) = rec
+            .expires_at_ms
+            .checked_sub(self.wall_origin_ms)
+            .filter(|_| rec.expires_at_ms > now_wall)
+        else {
+            return Err("the session has expired");
+        };
+        let Some(s) = staged.get(&rec.expected_digest) else {
+            return Err("no served 0x8030 record proves its staged artifact");
+        };
+        Ok(Upload {
+            state: UploadState::Verified,
+            verification: Some(VerificationResult {
+                artifact_digest: ArtifactDigest(s.artifact),
+                signature_status: s.signature_status.as_str().to_owned(),
+                provenance_status: s.provenance_status.as_str().to_owned(),
+            }),
+            ..upload_of(rec, expires_ms)
         })
     }
 
@@ -382,25 +456,7 @@ impl PackageHost {
         state: ProgressState,
         received: &[ByteRange],
     ) -> Result<(), ErrorCode> {
-        let rec = UploadProgressRecord {
-            upload_id: u.upload_id,
-            owner: u.owner,
-            artifact_kind: u.reservation.artifact_kind,
-            package_id: u.reservation.release.package_id.clone(),
-            release_id: u.reservation.release.release_id.clone(),
-            version: u.reservation.release.version.clone(),
-            expected_digest: u.reservation.expected_digest.0,
-            total_size: NonZeroU64::new(u.reservation.total_size).ok_or(err::ERR_INTERNAL)?,
-            expires_at_ms: self.wall_origin_ms.saturating_add(u.expires_ms),
-            state,
-            received: received.iter().map(|r| (r.start, r.end)).collect(),
-            idempotency_key: u.key.1.clone(),
-            request_digest: u.request_digest,
-        };
-        let payload = progress::encode(&rec).map_err(|e| {
-            tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package upload: not journalled");
-            err::ERR_LIMIT_EXCEEDED
-        })?;
+        let payload = self.progress_payload(u, state, received)?;
         let mut journal = self
             .journal
             .lock()
@@ -417,6 +473,116 @@ impl PackageHost {
                 );
                 e.code(PersistPhase::Append)
             })
+    }
+
+    /// `u`'s `0x0031` payload in `state` with `received`.
+    ///
+    /// # Errors
+    /// `ERR_LIMIT_EXCEEDED` when the record is past the payload's bounds.
+    fn progress_payload(
+        &self,
+        u: &Upload,
+        state: ProgressState,
+        received: &[ByteRange],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        let rec = UploadProgressRecord {
+            upload_id: u.upload_id,
+            owner: u.owner,
+            artifact_kind: u.reservation.artifact_kind,
+            package_id: u.reservation.release.package_id.clone(),
+            release_id: u.reservation.release.release_id.clone(),
+            version: u.reservation.release.version.clone(),
+            expected_digest: u.reservation.expected_digest.0,
+            total_size: NonZeroU64::new(u.reservation.total_size).ok_or(err::ERR_INTERNAL)?,
+            expires_at_ms: self.wall_origin_ms.saturating_add(u.expires_ms),
+            state,
+            received: received.iter().map(|r| (r.start, r.end)).collect(),
+            idempotency_key: u.key.1.clone(),
+            request_digest: u.request_digest,
+        };
+        progress::encode(&rec).map_err(|e| {
+            tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package upload: not journalled");
+            err::ERR_LIMIT_EXCEEDED
+        })
+    }
+
+    /// Journals a verified outcome of `u`: one batch of the `0x8030` record (unless `staged` already holds one for the
+    /// digest) and the `0x0031` `verified` record, so the session is verified exactly when both are durable. A failed
+    /// batch removes the tree this verification created.
+    ///
+    /// # Errors
+    /// The failure the session settles with: the persistence code, or `ERR_INTERNAL` when the record cannot be built.
+    fn journal_verified(
+        &self,
+        u: &Upload,
+        staged: &mut HashMap<[u8; 32], StagedArtifactRecord>,
+        s: Staged,
+    ) -> Result<VerificationResult, UploadFailure> {
+        let digest = s.verified.artifact_digest;
+        // one 0x8030 per staged digest: the critical frames stay bounded by the staging budget
+        let recorded = staged.contains_key(&digest.0);
+        let failed = |code: ErrorCode, detail: &str| {
+            if s.created && !recorded {
+                // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never left staged
+                let _ = fs::remove_dir_all(self.staged.join(digest.to_string()));
+            }
+            UploadFailure {
+                code: name(code),
+                step: None,
+                detail: detail.to_owned(),
+            }
+        };
+        let not_journalled = "the verified outcome could not be journalled";
+        let verified = self
+            .progress_payload(u, ProgressState::Verified, &u.received)
+            .map_err(|c| failed(c, not_journalled))?;
+        let Ok(mut journal) = self.journal.lock() else {
+            return Err(failed(mgt::MGT_LOCAL_PERSIST_FAILED, not_journalled));
+        };
+        let mut batch = Vec::with_capacity(2);
+        let mut record = None;
+        if !recorded {
+            // the seq the batch's first frame gets, read under the append's lock (a segment roll's header would take it)
+            let seq = journal
+                .frames()
+                .last()
+                .map_or(1, |f| f.seq.saturating_add(1));
+            let Some(rec) = record_of(&s.verified, u, seq) else {
+                return Err(failed(
+                    err::ERR_INTERNAL,
+                    "the verification has no 0x8030 record form",
+                ));
+            };
+            let payload = staged_rec::encode(&rec).map_err(|e| {
+                tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package staging: no 0x8030 record");
+                failed(err::ERR_INTERNAL, "the 0x8030 record breaks its rules")
+            })?;
+            batch.push((
+                staged_rec::RECORD_TYPE,
+                staged_rec::PAYLOAD_VERSION,
+                payload,
+            ));
+            record = Some(rec);
+        }
+        batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
+        // SEAM-19 INV-DEP-09: the staged record and the verified session are one batch, one fdatasync
+        if let Err(e) = journal.append_batch(&batch) {
+            tracing::warn!(
+                f.upload_id = %u.upload_id.to_text(),
+                error = %e,
+                "package staging: the verified outcome was not journalled"
+            );
+            return Err(failed(e.code(PersistPhase::Append), not_journalled));
+        }
+        drop(journal);
+        if let Some(rec) = record {
+            staged.insert(digest.0, rec);
+        }
+        Ok(VerificationResult {
+            artifact_digest: digest,
+            signature_status: s.verified.signature_status.as_str().to_owned(),
+            provenance_status: s.verified.provenance_status.as_str().to_owned(),
+        })
     }
 
     fn now_ms(&self) -> u64 {
@@ -606,7 +772,7 @@ impl PackageHost {
             received: Vec::new(),
             journalled: 0,
             in_flight: Vec::new(),
-            file: Arc::new(file),
+            file: Some(Arc::new(file)),
             verification: None,
             failure: None,
         };
@@ -650,16 +816,15 @@ impl PackageHost {
             UploadState::Completing => {
                 return Answer::Refused(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
             }
-            // an open session ends only once its aborted record is durable; a settled one has its record already
-            UploadState::Open => {
+            // an open session ends only once its aborted record is durable; so does a verified one, which a restart
+            // would otherwise restore (PR-2b review H1): the record after the settled one drops it from the fold
+            UploadState::Open | UploadState::Verified => {
                 if let Err(code) = self.persist(u, ProgressState::Aborted, &u.received) {
                     return Answer::Refused(Refusal::problem(code));
                 }
             }
-            UploadState::Verified
-            | UploadState::Failed
-            | UploadState::Aborted
-            | UploadState::Expired => {}
+            // never restored at start, so nothing to journal
+            UploadState::Failed | UploadState::Aborted | UploadState::Expired => {}
         }
         if let Some(u) = inner.sessions.remove(id) {
             inner.keys.remove(&u.key);
@@ -723,6 +888,10 @@ impl PackageHost {
             if end > u.reservation.total_size {
                 return refuse(Refusal::field("offset"));
             }
+            // an open session always has its file; only a restored verified one has none
+            let Some(file) = u.file.as_ref().map(Arc::clone) else {
+                return refuse(Refusal::problem(mgt::MGT_UPLOAD_RANGE_CONFLICT));
+            };
             // Per SEAM-17 §3.14.2, at most four writes at once, and never two over the same bytes
             if u.in_flight.len() >= MAX_CHUNKS_IN_FLIGHT
                 || u.in_flight.iter().any(|r| overlap(*r, range).is_some())
@@ -735,7 +904,7 @@ impl PackageHost {
                 .iter()
                 .filter_map(|r| overlap(*r, range))
                 .collect();
-            (Arc::clone(&u.file), overlaps)
+            (file, overlaps)
         };
         let _claim = Claimed {
             host: self,
@@ -854,22 +1023,20 @@ impl PackageHost {
         let outcome = self.verify_and_stage(id, &reservation);
         let _ = fs::remove_dir_all(self.dir_of(id));
         let mut inner = self.lock();
-        let Some(u) = inner.sessions.get_mut(id) else {
+        let Inner {
+            sessions, staged, ..
+        } = &mut *inner;
+        let Some(u) = sessions.get_mut(id) else {
             return;
-        };
-        let state = match outcome {
-            Ok(_) => ProgressState::Verified,
-            Err(_) => ProgressState::Failed,
         };
         // the upload's bytes are gone, so an unjournalled outcome leaves nothing a restart could resume; a verified
         // outcome that is not durable is never shown as verified
-        let outcome = match (self.persist(u, state, &u.received), outcome) {
-            (Err(code), Ok(_)) => Err(UploadFailure {
-                code: name(code),
-                step: None,
-                detail: "the verified outcome could not be journalled".to_owned(),
-            }),
-            (_, outcome) => outcome,
+        let outcome = match outcome {
+            Ok(s) => self.journal_verified(u, staged, s),
+            Err(f) => {
+                let _ = self.persist(u, ProgressState::Failed, &u.received);
+                Err(f)
+            }
         };
         match outcome {
             Ok(v) => {
@@ -898,7 +1065,7 @@ impl PackageHost {
         &self,
         id: &str,
         reservation: &UploadReservation,
-    ) -> Result<VerificationResult, UploadFailure> {
+    ) -> Result<Staged, UploadFailure> {
         let internal = |detail: &str| UploadFailure {
             code: name(err::ERR_INTERNAL),
             step: None,
@@ -970,19 +1137,21 @@ impl PackageHost {
             }));
         }
         let dest = self.staged.join(v.artifact_digest.to_string());
-        if fs::symlink_metadata(&dest).is_ok() {
+        let created = if fs::symlink_metadata(&dest).is_ok() {
             // the immutable staged record exists already: resolve to it
             let _ = fs::remove_dir_all(&tmp);
+            false
         } else if fs::rename(&tmp, &dest).is_err() {
             return Err(discard(internal("the staged tree could not be published")));
-        }
+        } else {
+            true
+        };
         if let Ok(d) = File::open(&self.staged) {
             let _ = d.sync_all();
         }
-        Ok(VerificationResult {
-            artifact_digest: v.artifact_digest,
-            signature_status: v.signature_status.as_str().to_owned(),
-            provenance_status: v.provenance_status.as_str().to_owned(),
+        Ok(Staged {
+            verified: v,
+            created,
         })
     }
 }
@@ -1108,6 +1277,123 @@ impl FoldOwner for UploadProgressFold {
         }
         Ok(())
     }
+}
+
+/// The `open` session a `0x0031` record describes, with no artifact file.
+fn upload_of(rec: &UploadProgressRecord, expires_ms: u64) -> Upload {
+    let mut received = Vec::with_capacity(rec.received.len());
+    for &(start, end) in &rec.received {
+        merge(&mut received, ByteRange { start, end });
+    }
+    Upload {
+        upload_id: rec.upload_id,
+        owner: rec.owner,
+        key: (rec.owner.to_text(), rec.idempotency_key.clone()),
+        request_digest: rec.request_digest,
+        reservation: UploadReservation {
+            artifact_kind: rec.artifact_kind,
+            release: ReleaseIdentity {
+                package_id: rec.package_id.clone(),
+                release_id: rec.release_id.clone(),
+                version: rec.version.clone(),
+            },
+            expected_digest: ArtifactDigest(rec.expected_digest),
+            total_size: rec.total_size.get(),
+            expires_in_s: None,
+        },
+        state: UploadState::Open,
+        journalled: covered(&received),
+        received,
+        in_flight: Vec::new(),
+        expires_ms,
+        file: None,
+        verification: None,
+        failure: None,
+    }
+}
+
+/// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still
+/// names it) is never served; a record that names no digest is skipped with a warning. Returns the served records and
+/// every digest any record names (whose trees the store keeps).
+fn fold_staged<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+) -> (HashMap<[u8; 32], StagedArtifactRecord>, HashSet<[u8; 32]>) {
+    let mut last: HashMap<[u8; 32], Option<StagedArtifactRecord>> = HashMap::new();
+    for f in frames
+        .into_iter()
+        .filter(|f| f.record_type == staged_rec::RECORD_TYPE)
+    {
+        match staged_rec::decode(&f.payload, f.payload_version) {
+            Ok(rec) => {
+                if !matches!(last.get(&rec.artifact), Some(None)) {
+                    last.insert(rec.artifact, Some(rec));
+                }
+            }
+            Err(e) => {
+                let hint = staged_rec::artifact_hint(&f.payload);
+                tracing::warn!(
+                    f.seq = f.seq,
+                    error = %e,
+                    named = hint.is_some(),
+                    "package staging: a 0x8030 record does not decode; the artifact it names is not served"
+                );
+                if let Some(d) = hint {
+                    last.insert(d, None);
+                }
+            }
+        }
+    }
+    let known = last.keys().copied().collect();
+    let served = last
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|r| (k, r)))
+        .collect();
+    (served, known)
+}
+
+/// The `0x8030` record of a verification of `u`'s artifact, journalled at `seq`; `None` when a verifier value has no
+/// code in the record's tables.
+fn record_of(v: &Verified, u: &Upload, seq: u64) -> Option<StagedArtifactRecord> {
+    let m = &v.manifest;
+    let (mode, development_epoch) = match v.mode {
+        AdmissionMode::Production => (Mode::Production, None),
+        AdmissionMode::Development { epoch } => (Mode::Development, Some(epoch.get())),
+    };
+    Some(StagedArtifactRecord {
+        artifact: v.artifact_digest.0,
+        kind: m.artifact_kind,
+        name: m.name.clone(),
+        version: m.version.clone(),
+        mode,
+        development_epoch,
+        signature_status: SignatureCode::from_text(v.signature_status.as_str())?,
+        provenance_status: ProvenanceCode::from_text(v.provenance_status.as_str())?,
+        signers: v
+            .signers
+            .iter()
+            .map(|s| {
+                Some(Signer {
+                    key_id: s.key_id.clone(),
+                    alg: SignerAlg::from_text(s.alg.as_str())?,
+                    publisher_id: s.publisher_id.clone(),
+                })
+            })
+            .collect::<Option<_>>()?,
+        builder: v.builder.clone(),
+        trust_generation: v.trust_generation,
+        trust_timestamp_sequence: v.trust_timestamp_sequence,
+        platform_match: v
+            .platform_match
+            .iter()
+            .map(|p| PlatformFact::from_text(p))
+            .collect::<Option<_>>()?,
+        verified_at_journal_seq: seq,
+        verifier_version: VERIFIER_VERSION.to_owned(),
+        staged_state: StagedState::Staged,
+        upload_id: u.upload_id,
+        owner: u.owner,
+        release_id: m.release_id.clone(),
+    })
 }
 
 /// Whether two records of one upload agree on everything the reservation fixed.
