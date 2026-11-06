@@ -675,6 +675,21 @@ def goldens():
     ev.update(actor={"system": {"service": "nv-stxctl core enable"}}, action=1,
               target={"scope": dict(NODE_SCOPE)}, request_id=b"", claim_class=3)
     g["kind-dep-core-enabled"] = ev
+    # WP-D0-11: the local claim route's J1 records as the agent writes them (action 2 = local.node.claim, SEAM-17 MGT
+    # codes): the consume, by node-root, in the consume batch (no details, SEAM-14's member owed) ...
+    agent = {"live": {"node_id": NODE, "service": "agent"}}
+    ev = base(28, K_BOOT)
+    ev.update(source=agent, actor={"node_root": {}}, action=2, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_claim", "resource_id": CLAIM})
+    g["claim-consumed-local"] = ev
+    # ... and a non-root peer's refusal, opening its uid's window with the earlier window's 3 folded refusals
+    ev = base(29, K_REFUSE)
+    ev.update(source=agent, actor={"local_peer": {"uid": 1000}}, action=2, request_id=b"", claim_class=3,
+              outcome={"denied": {"reason": "MGT_LOCAL_ONLY_OPERATION"}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "route"},
+              details={"mgt_local_only_refused": {"common": common("local.node.claim"), "route": "/local/v1/node/claim",
+                                                  "transport": 1, "suppressed": 3}})
+    g["local-only-refused-claim-route"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
