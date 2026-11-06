@@ -310,7 +310,7 @@
         "provider": null
       },
       "requirement_refs": ["COV API-B29", "SEAM-17 §3.14.2", "SEAM-19 §3.15"],
-      "notes": "Node package upload sessions on agent.mgmt (reserve, chunk, inspect, complete, abort): completion verifies the artifact (SEAM-19 §3.15 steps 2-14) and stages it inert under packages/staged/<digest>/, installing nothing (INV-MGT-15). Deny: no session, the restricted claim session, a non-admin account; allow: an unrestricted node.admin. A default build never honours a fixture-class trust policy (INV-DEP-52); the signed-artifact tests run only in a bed-probe-root build. Planned: package registration, plugin installations, the SDK and PCFG routes."
+      "notes": "Node package upload sessions on agent.mgmt (reserve, chunk, inspect, complete, abort): completion verifies the artifact (SEAM-19 §3.15 steps 2-14) and stages it inert under packages/staged/<digest>/, installing nothing (INV-MGT-15). Deny: no session, the restricted claim session; allow: an unrestricted node.admin session (a non-admin account and a second principal are untested, MED-2 of #915's review). A default build never honours a fixture-class trust policy (INV-DEP-52); the signed-artifact tests run only in a bed-probe-root build. Planned: package registration, plugin installations, the SDK and PCFG routes."
     },
     {
       "feature_id": "API-B30",
