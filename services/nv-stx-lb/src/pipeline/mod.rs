@@ -7,8 +7,9 @@
 //! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
-//! 3. the op gate: only GetObject, PutObject and ListObjectsV2 go further, every other operation is 501 before any
-//!    lookup (D3); a ListObjectsV2 query is parsed here, before any lookup (SEAM-07 §3.13);
+//! 3. the op gate: only GetObject, PutObject, ListObjectsV2 and HeadBucket go further, every other operation is 501
+//!    before any lookup (D3); a ListObjectsV2 query and HeadBucket's checks are parsed here, before any lookup
+//!    (SEAM-07 §3.13, §3.8 row 4);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
@@ -23,7 +24,9 @@
 //!    `PrincipalMirror(p)` pair at exactly the grant's generation (field 10);
 //! 8. (pilot goal 1) with an authority, [`relay`] mints the request context, issues the capability for the session's
 //!    storage worker and relays the GET or PUT over [`exec`]; with no EXEC client the request is the not-ready 503. A
-//!    ListObjectsV2 is never relayed: [`list`] answers it with one C2 `ListObjects` page (XO ruling R1).
+//!    ListObjectsV2 is never relayed: [`list`] answers it with one C2 `ListObjects` page (XO ruling R1). Nor is a
+//!    HeadBucket: authorization already found the bucket (absent: `ERR_CONCEALED_NOT_FOUND`, 404 `NoSuchBucket`), so
+//!    an authority answers it 200 with no further call.
 //!
 //! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
 
@@ -36,6 +39,7 @@ use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_s3::adapter::{
     ConnectionContext, ErrorTarget, Framing, S3Error, S3ProtocolAdapter as _, S3Response,
+    SuccessOutcome,
 };
 use nv_stx_s3::op::{S3OperationId, SourceAddr, TransportFacts};
 use nv_stx_telemetry::{TraceContext, TraceFlags, TraceScope};
@@ -69,11 +73,13 @@ pub(crate) use endpoint::EndpointDirectory;
 /// `normalize` answers it (every other one is `S3_OPERATION_UNSUPPORTED`, SEAM-07 §3.9.1). Operations outside that
 /// subset are refused 501 by `parse_head` and never reach this gate.
 /// ListObjectsV2 is served too (XO ruling R1): its oracle is CP-021's `list_v2_args`, since `normalize` keeps object
-/// operations only and LIST never reaches the relay.
-pub(crate) const SERVED: [S3OperationId; 3] = [
+/// operations only and LIST never reaches the relay. HeadBucket likewise (warp's `BucketExists`): its oracle is
+/// CP-021's `head_bucket_args`.
+pub(crate) const SERVED: [S3OperationId; 4] = [
     S3OperationId::GetObject,
     S3OperationId::PutObject,
     S3OperationId::ListObjectsV2,
+    S3OperationId::HeadBucket,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -348,6 +354,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
+        // SEAM-07 INV-S3-22: a HeadBucket with a body or a header this version cannot honour is refused, never ignored
+        if p.op() == S3OperationId::HeadBucket
+            && let Err(e) = nv_stx_cp_021_s3::adapter::head_bucket_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -387,9 +399,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::Authz,
             );
         };
-        // a bucket operation (LIST) carries no key; an object operation exactly one
+        // a bucket operation (LIST, HeadBucket) carries no key; an object operation exactly one
         let key = p.key();
-        if key.is_some() == list_args.is_some() {
+        if key.is_some() == authz::bucket_op(p.op()) {
             tracing::error!("a served operation's key does not match its kind after parse_head");
             return fail(
                 S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
@@ -470,6 +482,22 @@ impl<C: MonotonicClock> Pipeline<C> {
                             op: Some(p.op()),
                         },
                         Err(e) => fail(e, Stage::List),
+                    };
+                }
+                // 8b. HeadBucket: authorization found the bucket in this namespace and the caller may list it; no
+                // capability and no storage call
+                if p.op() == S3OperationId::HeadBucket {
+                    let response = self.adapter.render_success(
+                        SuccessOutcome::HeadBucket { region: &ep.region },
+                        &request_id,
+                    );
+                    return Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
                     };
                 }
                 // 8. The relay (pilot goal 1)

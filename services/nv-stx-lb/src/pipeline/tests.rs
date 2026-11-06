@@ -1814,9 +1814,12 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         let (op, answer) = authenticate_head(BoottimeClock, &fetch, &head, |adapter, p, ev| {
             let ev =
                 ev.unwrap_or_else(|e| panic!("{want:?}: authenticated: {:?}", e.error().code()));
-            // ListObjectsV2 is never normalized (it is not relayed): its oracle is CP-021's query parser
+            // ListObjectsV2 and HeadBucket are never normalized (neither is relayed): their oracles are CP-021's
+            // query parser and HeadBucket checks
             let served = if p.op() == O::ListObjectsV2 {
                 nv_stx_cp_021_s3::list::list_v2_args(p).map(|_| ())
+            } else if p.op() == O::HeadBucket {
+                nv_stx_cp_021_s3::adapter::head_bucket_args(p)
             } else {
                 adapter.normalize(p, &ev).map(|_| ())
             };
@@ -1852,6 +1855,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     );
     assert_eq!(
         authz::action_of(S3OperationId::ListObjectsV2),
+        Some("s3:ListBucket")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::HeadBucket),
         Some("s3:ListBucket")
     );
     assert_eq!(authz::action_of(S3OperationId::DeleteObject), None);
