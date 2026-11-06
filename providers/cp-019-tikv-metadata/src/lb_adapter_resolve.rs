@@ -46,7 +46,7 @@ use nv_stx_types::{
 
 use super::{
     EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicySnapshot, PolicyStateStore,
-    ServiceAssignments, error, malformed, not_assigned, read_guard, read_record,
+    ServiceAssignments, error, malformed, not_assigned, read_guard, read_record, read_records,
 };
 use crate::token_seal::TokenRootRing;
 use nv_stx_auth::s3cred::Clock;
@@ -382,19 +382,22 @@ where
             // PILOT multipart (the b1 GET 501): an assembled object's holders are its parts' record holders. The plan
             // stays the one page of the object; storage's GET descends the parts itself under its own snapshot
             (Entries::Part(parts), true) => {
-                let mut leaves = Vec::new();
-                for (index, part) in parts.iter().enumerate() {
-                    let bytes = read_record::<ManifestPageBody, _>(
-                        snap,
+                // D37: every part's root page in one batch read at this snapshot's timestamp, not one read per part
+                let keys = parts
+                    .iter()
+                    .map(|part| {
                         ManifestPageKey {
                             manifest: ManifestId::from_bytes(part.part_manifest_id)
                                 .map_err(|_| malformed())?,
                             page: 0,
                         }
-                        .encode_in(scope)?,
-                    )
-                    .await?
-                    .ok_or_else(malformed)?;
+                        .encode_in(scope)
+                    })
+                    .collect::<Result<Vec<_>, MdError>>()?;
+                let pages = read_records::<ManifestPageBody, _>(snap, keys).await?;
+                let mut leaves = Vec::new();
+                for (index, page) in pages.into_iter().enumerate() {
+                    let bytes = page.ok_or_else(malformed)?;
                     // SEAM-04 INV-PF-33: a part root is reached only through its assembly entry, and is checked against
                     // the entry's digest, the assembly's owner and the entry's range before it is interpreted
                     let part_page =
@@ -413,16 +416,18 @@ where
         };
         // M4: per node, the stored bytes of the page's Protected records on it
         let mut by_node: Vec<(NodeId, u64)> = Vec::new();
-        for e in &entries {
-            let rec = read_record::<RecordDirectoryEntry, _>(
-                snap,
+        // D37: every record's directory row in one batch read at this snapshot's timestamp, not one read per record
+        let keys = entries
+            .iter()
+            .map(|e| {
                 RecordDirectoryKey {
                     record: RecordId::from_bytes(e.record_id).map_err(|_| malformed())?,
                 }
-                .encode_in(scope)?,
-            )
-            .await?
-            .ok_or_else(malformed)?;
+                .encode_in(scope)
+            })
+            .collect::<Result<Vec<_>, MdError>>()?;
+        for rec in read_records::<RecordDirectoryEntry, _>(snap, keys).await? {
+            let rec = rec.ok_or_else(malformed)?;
             if rec.protection_state != ProtectionState::Protected as i32 {
                 continue;
             }
