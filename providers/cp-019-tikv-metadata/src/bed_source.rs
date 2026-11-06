@@ -32,7 +32,9 @@
 //! loads only as 16 (the product's stripe selection is `mod 16`) and is passed in until OD-MD-36 exits. Both judge the
 //! namespace by one symmetric rule: all `S` stripes stored at one policy generation is a namespace, none is no
 //! namespace, and any other set is malformed state, refused with nothing written. Both run their reads and writes
-//! through [`SeedTxn`]. Neither writes an OD-MD-24 mirror: the bed's mirrors are this source's file values.
+//! through [`SeedTxn`]. [`seed_credential`] also writes the seeded principal's OD-MD-24 (a) mirror row (S1.14 task 3),
+//! with the facts the seed tool's fragment states (generation 1, a local user of the tenant, active), insert-if-absent;
+//! the adapter reads that row before this source's file values, which stay the fallback for unseeded principals.
 //!
 //! **Runtime gate (C2).** [`BedConfigSource::load`] takes a [`DevTrustDomain`], which only
 //! [`DevTrustDomain::from_verified`] makes: from SEAM-13 `VerifiedLeaf`s (chains verified to the node's trust bundle),
@@ -1057,6 +1059,40 @@ async fn namespace_fence_row<T: SeedTxn>(
     Ok(Some((k, v)))
 }
 
+/// The OD-MD-24 (a) principal mirror row to insert for the credential's principal (S1.14 task 3): `LocalUser`, homed
+/// in the credential's tenant, `Active`, generation 1, when the namespace stores none; `None` when one is stored (kept
+/// as stored, after CP-019's reader has checked it). `LookupCredential` and `ReadPolicyState` read this row before the
+/// bed file's stand-in.
+///
+/// # Errors
+/// A stored row that fails the §3.5 owner check or its body rules, or the store's failure class.
+async fn principal_mirror_row<T: SeedTxn>(
+    txn: &mut T,
+    rec: &nv_stx_auth::s3cred::S3CredentialRecord,
+) -> Result<Option<Row>, MdError> {
+    use nv_stx_metadata::authority::PrincipalMirrorKey;
+    use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
+    let k = PrincipalMirrorKey {
+        principal: rec.principal_id,
+    }
+    .encode_in(&rec.scope)?;
+    if let Some(v) = txn.get(&k).await? {
+        // SEAM-03 INV-MD-05: a stored row is read through CP-019's reader, owner stamp included
+        crate::authority::decode_record::<PrincipalMirror>(&k, &v)?;
+        return Ok(None);
+    }
+    // SEAM-02 INV-DM-30: the seeded principal is homed in the credential's own tenant
+    let row = PrincipalMirror::new(
+        &rec.principal_id,
+        1,
+        PrincipalKind::LocalUser,
+        PrincipalHome::Tenant(rec.scope.tenant),
+        true,
+    );
+    let v = crate::record_value::encode_owned(&rec.scope, &k, &row)?;
+    Ok(Some((k, v)))
+}
+
 /// [`seed_credential`]'s writes in `txn`, which the caller commits or rolls back.
 ///
 /// # Errors
@@ -1096,9 +1132,13 @@ pub async fn seed_credential_in<T: SeedTxn>(
         Some(namespace_stripe_rows(&rec.scope, s)?)
     };
     let fence = namespace_fence_row(txn, &rec.scope).await?;
+    let mirror = principal_mirror_row(txn, rec).await?;
     txn.insert(k08, v08).await?;
     txn.insert(k45, v45).await?;
     if let Some((k, v)) = fence {
+        txn.insert(k, v).await?;
+    }
+    if let Some((k, v)) = mirror {
         txn.insert(k, v).await?;
     }
     let Some(rows) = stripes else {

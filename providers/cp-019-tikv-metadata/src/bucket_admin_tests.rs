@@ -990,3 +990,7 @@ fn put_bucket_policy_never_reaches_another_namespace_or_scope() {
         err::ERR_CONCEALED_NOT_FOUND
     );
 }
+
+// CreatePrincipal's unit half reuses this in-memory authority (S1.14 task 3)
+#[path = "principal_admin_tests.rs"]
+mod principal_admin;

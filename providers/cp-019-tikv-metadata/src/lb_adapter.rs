@@ -37,7 +37,8 @@ use nv_stx_auth::s3cred::{
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, MdError, NamespaceKey,
-    PolicyStripeKey, Record, S3CredentialByIdKey, S3CredentialKey, STRIPES, StripeScope,
+    PolicyStripeKey, PrincipalMirrorKey, Record, S3CredentialByIdKey, S3CredentialKey, STRIPES,
+    StripeScope,
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
@@ -51,6 +52,7 @@ use nv_stx_metadata::records::policy_state::{
     AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById,
     assemble_bucket,
 };
+use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::generation::EndpointGeneration;
@@ -813,9 +815,16 @@ where
         let akid = core::str::from_utf8(&req.access_key_id)
             .ok()
             .filter(|a| is_record_access_key_id(a));
-        let record = match akid {
-            Some(a) => self.read_credential(&scope, a).await?,
-            None => None,
+        // (S1.14 task 3) one snapshot for the credential and, after derive, its principal's mirror row
+        let (record, mut snap) = match akid {
+            Some(a) => {
+                let mut snap = self.ports.store.snapshot().await?;
+                (
+                    self.read_credential(&mut snap, &scope, a).await?,
+                    Some(snap),
+                )
+            }
+            None => (None, None),
         };
         let held = record
             .as_ref()
@@ -847,7 +856,9 @@ where
         let FencedFacts {
             facts,
             mirror_generation,
-        } = self.facts_of(&scope, &derived.principal, &req.endpoint)?;
+        } = self
+            .facts_of(snap.as_mut(), &scope, &derived.principal, &req.endpoint)
+            .await?;
         let answer = CredentialAnswer {
             // borrowed from the authority's Zeroizing key; no by-value temporary of the key (nv-stx review on #493)
             k_signing: SigningKey::from_bytes(&derived.k_signing),
@@ -888,13 +899,49 @@ where
     /// No row is exactly the unknown-key refusal (the one `derive` gives a key with no record), and so is a row whose
     /// home is another tenant than the endpoint's (corruption, refused in depth; post-gate delta of 6 November 2026).
     /// The row's fencing generation comes back with the facts (§12 D13).
-    fn facts_of(
+    ///
+    /// (S1.14 task 3) The stored OD-MD-24 (a) mirror row ([`PrincipalMirror`]) of `scope` is read first; only a
+    /// principal with no stored row falls back to the stand-in. A stored row that fails decode or the owner check is
+    /// answered as an unknown key, with a warning, and never falls back. `snap` is the credential's own snapshot; with
+    /// none (no record was read, so `derive` cannot have answered) one is opened.
+    async fn facts_of(
         &self,
+        snap: Option<&mut P::Snapshot>,
         scope: &NamespaceScope,
         principal: &PrincipalId,
         endpoint: &EndpointId,
     ) -> Result<FencedFacts, NvStxError> {
-        let Some(fenced) = self.ports.guards.principal_facts(scope, principal) else {
+        let read = match snap {
+            Some(s) => stored_facts(s, scope, principal).await,
+            None => {
+                let mut s = self.ports.store.snapshot().await?;
+                stored_facts(&mut s, scope, principal).await
+            }
+        };
+        let stored = match read {
+            Ok(f) => f,
+            Err(e)
+                if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH =>
+            {
+                // SEAM-03 INV-MD-05: a malformed or foreign-owned mirror row fails closed, never a stand-in; the
+                // endpoint and the code only, never the key or the principal
+                tracing::warn!(
+                    endpoint = ?endpoint,
+                    code = ?e.code(),
+                    "md.lb_adapter: principal mirror row refused; answered as an unknown key"
+                );
+                // SEAM-14 INV-AUZ-18: refused exactly as an access key with no 0x08 record (no oracle)
+                return Err(auth_error(AuthError::CredentialUnknown));
+            }
+            // the store's failure class, never an answer and never "unknown"
+            Err(e) => return Err(e),
+        };
+        let found = match stored {
+            Some(f) => Some(f),
+            // SEAM-03 OD-MD-29: a principal with no stored row yet (the bed's seeded set) keeps its stand-in
+            None => self.ports.guards.principal_facts(scope, principal),
+        };
+        let Some(fenced) = found else {
             // a state, not corruption: the principal is not (or no longer) mirrored in this namespace. No alarm;
             // the endpoint only, never the key
             tracing::debug!(
@@ -924,6 +971,7 @@ where
     /// value that is malformed or foreign-owned raises the integrity alarm and is answered as no record (0.28).
     async fn read_credential(
         &self,
+        snap: &mut P::Snapshot,
         scope: &NamespaceScope,
         akid: &str,
     ) -> Result<Option<S3CredentialRecord>, NvStxError> {
@@ -931,8 +979,7 @@ where
             access_key_id: akid.as_bytes().to_vec(),
         }
         .encode_in(scope)?;
-        let mut snap = self.ports.store.snapshot().await?;
-        let found = read_record::<S3CredentialBody, _>(&mut snap, key)
+        let found = read_record::<S3CredentialBody, _>(snap, key)
             .await
             .and_then(|b| b.map(|b| credential_record(*scope, &b)).transpose());
         match found {
@@ -1428,6 +1475,12 @@ pub(crate) fn guard_first_keys<'k>(
             }
             .encode_in(scope)
             .ok(),
+            // (S1.14 task 3) the stored OD-MD-24 (a) mirror row read_guard reads before the stand-in
+            PolicyGuardKey::PrincipalMirror { principal } => PrincipalMirrorKey {
+                principal: *principal,
+            }
+            .encode_in(scope)
+            .ok(),
             _ => None,
         })
         .collect()
@@ -1493,6 +1546,38 @@ async fn bucket_second_keys<P: PolicySnapshot>(
     .collect()
 }
 
+/// The stored OD-MD-24 (a) mirror row of `principal` in `scope` (PolicyStripe `0x05` kind `0x03`, S1.14 task 3) as
+/// fenced facts, or `None` when the namespace stores none. Every §3.5 check holds at decode, and the body names the
+/// key's own principal (R9's rule).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails them, or the store's failure class.
+async fn stored_facts<P: PolicySnapshot>(
+    snap: &mut P,
+    scope: &NamespaceScope,
+    principal: &PrincipalId,
+) -> Result<Option<FencedFacts>, MdError> {
+    let key = PrincipalMirrorKey {
+        principal: *principal,
+    }
+    .encode_in(scope)?;
+    let Some(m) = read_record::<PrincipalMirror, _>(snap, key).await? else {
+        return Ok(None);
+    };
+    Ok(Some(FencedFacts {
+        facts: PrincipalFacts {
+            kind: m.principal_kind()?,
+            home: m.principal_home()?,
+            membership: if m.membership_active()? {
+                MembershipFact::Active
+            } else {
+                MembershipFact::Inactive
+            },
+        },
+        mirror_generation: NonZeroU64::new(m.generation).ok_or_else(malformed)?,
+    }))
+}
+
 fn present(found: Option<NonZeroU64>) -> GuardRead {
     found.map_or(GuardRead::Absent, GuardRead::Present)
 }
@@ -1551,9 +1636,13 @@ async fn read_guard<P: PolicySnapshot, G: GuardStandIns>(
             };
             named(generation)?
         }
-        // SEAM-03 OD-MD-29: the OD-MD-24 mirrors have no record yet (XO ruling, 3 November 2026: served by the fixture)
+        // SEAM-03 OD-MD-29: (S1.14 task 3) the stored OD-MD-24 (a) row first, the generation LookupCredential answered
+        // from the same row; a principal with no stored row keeps its stand-in (XO ruling, 3 November 2026)
         PolicyGuardKey::PrincipalMirror { principal } => {
-            named(stand_ins.principal_mirror(scope, principal))?
+            match stored_facts(snap, scope, principal).await? {
+                Some(f) => GuardRead::Present(f.mirror_generation),
+                None => named(stand_ins.principal_mirror(scope, principal))?,
+            }
         }
         PolicyGuardKey::TenantMirror => present(stand_ins.tenant_mirror(scope)),
         // refused by the shape check before any read; never answered
