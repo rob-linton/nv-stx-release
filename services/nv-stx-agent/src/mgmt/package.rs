@@ -11,9 +11,19 @@
 //!   policy at [`PRODUCTION_TRUST_POLICY`]), then checks the verified manifest against the reservation (step 1,
 //!   `DEP_UPLOAD_UNBOUND`). A verified tree is renamed into `staged/<artifact-digest>/`: inert, nothing installed.
 //!   Anything else leaves nothing staged. The client polls `GET` for `verified` or `failed`.
+//! - **Durable resume (S1.7 PR-2a).** Every durable change of a session is one host-journal `0x0031 UploadProgress`
+//!   record (one batch, one `fdatasync`) written before the 2xx: reserve (`open`), chunk progress once per
+//!   [`PROGRESS_STRIDE`] newly covered bytes (after the chunk's bytes are `fdatasync`ed), complete (`completing`, the
+//!   full ranges) and each terminal state. A failed append answers the persistence error and the in-memory session
+//!   does not change. A reserve needs [`JOURNAL_FLOOR`] left in the journal's state share. Compaction folds the
+//!   records under [`UploadProgressFold`]: a settled upload's frames all go. At start the store folds the
+//!   records ([`fold_progress`]): the last record of an upload wins, and only an `open` or `completing` session that has not
+//!   expired and whose artifact file still holds every received byte comes back, as `open`. Everything else, and every
+//!   upload with a record that does not decode, is dropped with its directory.
 //!
-//! Residuals (in the PR body): sessions are in memory (the `0x8030` record is PR-2), so a restart reclaims every
-//! upload; no `0x0040` operation for the 202; idempotency replay is in memory; the verification clock is the start-up
+//! Residuals (in the PR body): the `0x8030` staged record is PR-2b; `Store::compact` has no service caller yet (owed
+//! to WP-D0-05 S4c-2d), so the fold owner takes effect when it lands; no `0x0040` operation for the 202; the
+//! verification clock is the start-up
 //! system clock plus the monotonic clock, not SEAM-06 trusted time; development-mode (unsigned) uploads are refused
 //! like production; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
 //! logged with `tracing`, not audited.
@@ -21,6 +31,7 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, Write};
+use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,19 +39,26 @@ use std::time::Instant;
 
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_auth::session::{Restriction, VerifiedSession};
+use nv_stx_config::upload_progress::{self as progress, ProgressState, UploadProgressRecord};
 use nv_stx_errors::{ErrorCode, auz, dep, err, mgt, registry};
+use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_mgmt_api::package::{
     ByteRange, CHUNK_SHA256_HEADER, DEFAULT_EXPIRES_IN_S, MAX_EXPIRES_IN_S, MAX_TOTAL_SIZE,
-    UPLOADS_PATH, UploadFailure, UploadReservation, UploadSession, UploadState, VerificationResult,
+    ReleaseIdentity, UPLOADS_PATH, UploadFailure, UploadReservation, UploadSession, UploadState,
+    VerificationResult,
 };
 use nv_stx_package::verify::{
     AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, verify_stream,
 };
 use nv_stx_package::{TrustPolicy, VerifyError, sha256};
-use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
+use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
+
+use crate::bootstrap_store::Journal;
+use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
+use crate::journal::store::PersistPhase;
 
 use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
@@ -67,14 +85,21 @@ const STAGING_BUDGET: u64 = MAX_TOTAL_SIZE;
 const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
 /// The artifact's file inside its upload directory.
 const ARTIFACT_FILE: &str = "artifact";
+/// Chunk progress is journalled at most once per this many newly covered bytes (XO ruling on PR-2a HIGH-1); reserve,
+/// complete, abort and the terminal states are always journalled.
+const PROGRESS_STRIDE: u64 = 64 * 1024 * 1024;
+/// A reserve is refused while the journal's state share has less than this left (XO ruling on PR-2a HIGH-1).
+const JOURNAL_FLOOR: u64 = 256 * 1024;
 
 /// The node's packages store (SEAM-19 §3.9): [`PRODUCTION_PACKAGES_DIR`] and [`PRODUCTION_TRUST_POLICY`], or on a bed
-/// (`bed_state`, the test-only state root) `<state>/packages` and `<state>/trust/policy.json`. `None`, with a warning,
-/// when it cannot be opened: the agent still serves management, and the upload routes answer dependency_unavailable.
+/// (`bed_state`, the test-only state root) `<state>/packages` and `<state>/trust/policy.json`. The sessions are
+/// journalled in, and resumed from, the node's host `journal`. `None`, with a warning, when it cannot be opened: the
+/// agent still serves management, and the upload routes answer dependency_unavailable.
 pub(crate) fn open_for_node(
     bed_state: Option<&Path>,
     platform: PlatformFacts,
     wall_origin_ms: u64,
+    journal: Arc<Mutex<dyn Journal>>,
 ) -> Option<Arc<PackageHost>> {
     let (dir, trust) = bed_state.map_or_else(
         || {
@@ -85,7 +110,7 @@ pub(crate) fn open_for_node(
         },
         |s| (s.join("packages"), s.join("trust").join("policy.json")),
     );
-    match PackageHost::open(&dir, trust, platform, wall_origin_ms) {
+    match PackageHost::open(&dir, trust, platform, wall_origin_ms, journal) {
         Ok(p) => Some(Arc::new(p)),
         Err(e) => {
             tracing::warn!(
@@ -106,6 +131,10 @@ pub(crate) struct PackageHost {
     platform: PlatformFacts,
     origin: Instant,
     wall_origin_ms: u64,
+    /// The node's host journal, shared with the claim store; locked after `inner`, never before.
+    journal: Arc<Mutex<dyn Journal>>,
+    /// [`PROGRESS_STRIDE`] (a test lowers it).
+    progress_stride: u64,
     inner: Mutex<Inner>,
 }
 
@@ -125,11 +154,16 @@ struct Inner {
 }
 
 struct Upload {
+    upload_id: PackageUploadId,
     owner: PrincipalId,
     key: (String, String),
+    /// The reservation body's SHA-256 (the idempotency comparison, journalled so a replay survives a restart).
+    request_digest: [u8; 32],
     reservation: UploadReservation,
     state: UploadState,
     received: Vec<ByteRange>,
+    /// The bytes `received` covered when its last record was journalled.
+    journalled: u64,
     in_flight: Vec<ByteRange>,
     /// On the monotonic clock.
     expires_ms: u64,
@@ -168,8 +202,9 @@ fn name(code: ErrorCode) -> String {
 }
 
 impl PackageHost {
-    /// The store under `root` (`uploads/` and `staged/` are created 0750 if absent). Upload directories and staging
-    /// left by an earlier process are reclaimed: sessions are in memory, so nothing can reach them.
+    /// The store under `root` (`uploads/` and `staged/` are created 0750 if absent), with the sessions `journal`'s
+    /// `0x0031` records prove resumable ([`fold_progress`], [`PackageHost::resumable`]). Every other upload directory
+    /// and any staging left by an earlier process is reclaimed: nothing can reach it.
     ///
     /// # Errors
     /// `root` is missing or not a directory, or a subdirectory cannot be created.
@@ -178,6 +213,7 @@ impl PackageHost {
         trust_path: PathBuf,
         platform: PlatformFacts,
         wall_origin_ms: u64,
+        journal: Arc<Mutex<dyn Journal>>,
     ) -> io::Result<Self> {
         if !fs::symlink_metadata(root)?.is_dir() {
             return Err(io::Error::other(format!(
@@ -188,23 +224,199 @@ impl PackageHost {
         let (uploads, staged) = (root.join("uploads"), root.join("staged"));
         ensure_dir(&uploads)?;
         ensure_dir(&staged)?;
-        for e in fs::read_dir(&uploads)?.flatten() {
-            let _ = fs::remove_dir_all(e.path());
-        }
-        for e in fs::read_dir(&staged)?.flatten() {
-            if e.file_name().to_string_lossy().starts_with(".tmp-") {
-                let _ = fs::remove_dir_all(e.path());
-            }
-        }
-        Ok(Self {
+        let host = Self {
             uploads,
             staged,
             trust_path,
             platform,
             origin: Instant::now(),
             wall_origin_ms,
+            journal,
+            progress_stride: PROGRESS_STRIDE,
             inner: Mutex::new(Inner::default()),
+        };
+        let resumed = host.resume();
+        for e in fs::read_dir(&host.uploads)?.flatten() {
+            if !resumed
+                .sessions
+                .contains_key(&*e.file_name().to_string_lossy())
+            {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+        for e in fs::read_dir(&host.staged)?.flatten() {
+            if e.file_name().to_string_lossy().starts_with(".tmp-") {
+                let _ = fs::remove_dir_all(e.path());
+            }
+        }
+        *host.lock() = resumed;
+        Ok(host)
+    }
+
+    /// The sessions the journal proves resumable, within [`MAX_SESSIONS`] and [`RESERVED_BUDGET`].
+    fn resume(&self) -> Inner {
+        let records = match self.journal.lock() {
+            Ok(j) => fold_progress(j.frames()),
+            Err(_) => {
+                tracing::warn!(
+                    "package uploads: the host journal is unavailable; no upload is resumed"
+                );
+                Vec::new()
+            }
+        };
+        let now_wall = self.wall_origin_ms.saturating_add(self.now_ms());
+        let mut inner = Inner::default();
+        for rec in records {
+            let id = rec.upload_id.to_text();
+            let u = match self.resumable(&rec, now_wall) {
+                Ok(u) => u,
+                Err(why) => {
+                    tracing::info!(f.upload_id = %id, reason = why, "package upload not resumed");
+                    continue;
+                }
+            };
+            let reserved: u64 = inner
+                .sessions
+                .values()
+                .map(|s| s.reservation.total_size)
+                .sum();
+            if inner.sessions.len() >= MAX_SESSIONS
+                || reserved.saturating_add(u.reservation.total_size) > RESERVED_BUDGET
+                || inner.keys.contains_key(&u.key)
+            {
+                tracing::warn!(f.upload_id = %id, "package upload not resumed: past the session bounds");
+                continue;
+            }
+            tracing::info!(
+                f.upload_id = %id,
+                f.principal_id = %u.owner.to_text(),
+                f.received_ranges = u.received.len(),
+                "package upload resumed"
+            );
+            inner
+                .keys
+                .insert(u.key.clone(), (u.request_digest, id.clone()));
+            inner.sessions.insert(id, u);
+        }
+        inner
+    }
+
+    /// The `open` session `rec` describes, or why it cannot be proven: a settled state, an expiry not in the future of
+    /// the agent's wall clock, a reservation this host refuses, or an upload directory or artifact file that is gone,
+    /// not what it should be, or shorter than the received bytes. A `completing` session comes back `open`: its
+    /// verification never finished, and the client may complete again.
+    fn resumable(&self, rec: &UploadProgressRecord, now_wall: u64) -> Result<Upload, &'static str> {
+        if !rec.state.is_live() {
+            return Err("the session is settled");
+        }
+        let Some(expires_ms) = rec
+            .expires_at_ms
+            .checked_sub(self.wall_origin_ms)
+            .filter(|_| rec.expires_at_ms > now_wall)
+        else {
+            return Err("the session has expired");
+        };
+        // SEAM-17 OD-MGT-05: a debug tool needs development mode, which this host does not serve
+        if rec.artifact_kind == ArtifactKind::DebugTool || rec.total_size.get() > MAX_TOTAL_SIZE {
+            return Err("the reservation is not admitted here");
+        }
+        let dir = self.dir_of(&rec.upload_id.to_text());
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err("the upload directory is missing");
+        }
+        let path = dir.join(ARTIFACT_FILE);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return Err("the artifact file is missing");
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|_| "the artifact file cannot be opened")?;
+        let len = file
+            .metadata()
+            .map_err(|_| "the artifact file cannot be read")?
+            .len();
+        if rec.received.last().is_some_and(|&(_, end)| len < end) {
+            return Err("the artifact file is shorter than the received bytes");
+        }
+        let mut received = Vec::with_capacity(rec.received.len());
+        for &(start, end) in &rec.received {
+            merge(&mut received, ByteRange { start, end });
+        }
+        Ok(Upload {
+            upload_id: rec.upload_id,
+            owner: rec.owner,
+            key: (rec.owner.to_text(), rec.idempotency_key.clone()),
+            request_digest: rec.request_digest,
+            reservation: UploadReservation {
+                artifact_kind: rec.artifact_kind,
+                release: ReleaseIdentity {
+                    package_id: rec.package_id.clone(),
+                    release_id: rec.release_id.clone(),
+                    version: rec.version.clone(),
+                },
+                expected_digest: ArtifactDigest(rec.expected_digest),
+                total_size: rec.total_size.get(),
+                expires_in_s: None,
+            },
+            state: UploadState::Open,
+            journalled: covered(&received),
+            received,
+            in_flight: Vec::new(),
+            expires_ms,
+            file: Arc::new(file),
+            verification: None,
+            failure: None,
         })
+    }
+
+    /// Journals `u` in `state` with `received` as one `0x0031` batch, acknowledged only after its `fdatasync`.
+    ///
+    /// # Errors
+    /// The code to answer: the journal's persistence refusal (nothing is applied), or `ERR_LIMIT_EXCEEDED` when the
+    /// record is past the payload's bounds (more than 256 received ranges).
+    fn persist(
+        &self,
+        u: &Upload,
+        state: ProgressState,
+        received: &[ByteRange],
+    ) -> Result<(), ErrorCode> {
+        let rec = UploadProgressRecord {
+            upload_id: u.upload_id,
+            owner: u.owner,
+            artifact_kind: u.reservation.artifact_kind,
+            package_id: u.reservation.release.package_id.clone(),
+            release_id: u.reservation.release.release_id.clone(),
+            version: u.reservation.release.version.clone(),
+            expected_digest: u.reservation.expected_digest.0,
+            total_size: NonZeroU64::new(u.reservation.total_size).ok_or(err::ERR_INTERNAL)?,
+            expires_at_ms: self.wall_origin_ms.saturating_add(u.expires_ms),
+            state,
+            received: received.iter().map(|r| (r.start, r.end)).collect(),
+            idempotency_key: u.key.1.clone(),
+            request_digest: u.request_digest,
+        };
+        let payload = progress::encode(&rec).map_err(|e| {
+            tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package upload: not journalled");
+            err::ERR_LIMIT_EXCEEDED
+        })?;
+        let mut journal = self
+            .journal
+            .lock()
+            .map_err(|_| mgt::MGT_LOCAL_PERSIST_FAILED)?;
+        // SEAM-19 INV-DEP-09: one change is one batch, acknowledged only after its fdatasync
+        journal
+            .append_batch(&[(progress::RECORD_TYPE, progress::PAYLOAD_VERSION, payload)])
+            .map(|_| ())
+            .map_err(|e| {
+                tracing::warn!(
+                    f.upload_id = %u.upload_id.to_text(),
+                    error = %e,
+                    "package upload: the 0x0031 record was not journalled"
+                );
+                e.code(PersistPhase::Append)
+            })
     }
 
     fn now_ms(&self) -> u64 {
@@ -228,11 +440,16 @@ impl PackageHost {
         self.uploads.join(id)
     }
 
-    /// Open sessions past their expiry become `expired`, and their bytes are reclaimed.
+    /// Open sessions past their expiry become `expired`, and their bytes are reclaimed. The `expired` record is
+    /// journalled where it can be; expiry needs no record to hold, since a restart drops a session whose journalled
+    /// `expires_at_ms` has passed.
     fn expire(&self, inner: &mut Inner) {
         let now = self.now_ms();
         for (id, u) in &mut inner.sessions {
             if u.state == UploadState::Open && now >= u.expires_ms {
+                if self.persist(u, ProgressState::Expired, &[]).is_err() {
+                    tracing::warn!(f.upload_id = %id, "package upload expired; the expiry is not journalled");
+                }
                 u.state = UploadState::Expired;
                 u.received.clear();
                 let _ = fs::remove_dir_all(self.uploads.join(id));
@@ -306,6 +523,17 @@ impl PackageHost {
         if r.artifact_kind == ArtifactKind::DebugTool {
             return refuse(Refusal::problem(mgt::MGT_DEV_MODE_REQUIRED));
         }
+        // the release identity is journalled with the session, within the 0x0031 payload's text bound
+        if ![
+            &r.release.package_id,
+            &r.release.release_id,
+            &r.release.version,
+        ]
+        .into_iter()
+        .all(|s| progress::text_ok(s))
+        {
+            return refuse(Refusal::field("release"));
+        }
         let digest = sha256(body);
         let idem = (owner.to_text(), key.to_owned());
         let mut inner = self.lock();
@@ -331,13 +559,19 @@ impl PackageHost {
         {
             return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
         }
+        // a new session needs JOURNAL_FLOOR left in the journal's state share, so uploads never crowd out the node's
+        // other writes; a journal that cannot report its share refuses too
+        let share = self.journal.lock().ok().and_then(|j| j.state_share());
+        if share.is_none_or(|(used, budget)| used.saturating_add(JOURNAL_FLOOR) >= budget) {
+            return refuse(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
+        }
         // SEAM-02 INV-DM-24: an unavailable CSPRNG yields no ID
-        let Ok(id) =
+        let Ok(upload_id) =
             PackageUploadId::generate(&mut OsEntropy(aws_lc_rs::rand::SystemRandom::new()))
         else {
             return refuse(Refusal::problem(err::ERR_INTERNAL));
         };
-        let id = id.to_text();
+        let id = upload_id.to_text();
         let dir = self.dir_of(&id);
         let file = DirBuilder::new()
             .mode(0o750)
@@ -360,19 +594,27 @@ impl PackageHost {
             }
         };
         let u = Upload {
+            upload_id,
             owner,
             key: idem.clone(),
+            request_digest: digest,
             expires_ms: self
                 .now_ms()
                 .saturating_add(u64::from(expires_in_s).saturating_mul(1000)),
             reservation: r,
             state: UploadState::Open,
             received: Vec::new(),
+            journalled: 0,
             in_flight: Vec::new(),
             file: Arc::new(file),
             verification: None,
             failure: None,
         };
+        // the session exists only once its open record is durable; otherwise its directory goes with it
+        if let Err(code) = self.persist(&u, ProgressState::Open, &[]) {
+            let _ = fs::remove_dir_all(&dir);
+            return refuse(Refusal::problem(code));
+        }
         tracing::info!(
             f.upload_id = %id,
             f.principal_id = %owner.to_text(),
@@ -400,12 +642,24 @@ impl PackageHost {
     fn abort(&self, owner: PrincipalId, id: &str) -> Answer {
         let mut inner = self.lock();
         self.expire(&mut inner);
-        let state = match Self::owned(&mut inner, id, owner) {
-            Ok(u) => u.state,
+        let u = match Self::owned(&mut inner, id, owner) {
+            Ok(u) => u,
             Err(a) => return a,
         };
-        if state == UploadState::Completing {
-            return Answer::Refused(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
+        match u.state {
+            UploadState::Completing => {
+                return Answer::Refused(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
+            }
+            // an open session ends only once its aborted record is durable; a settled one has its record already
+            UploadState::Open => {
+                if let Err(code) = self.persist(u, ProgressState::Aborted, &u.received) {
+                    return Answer::Refused(Refusal::problem(code));
+                }
+            }
+            UploadState::Verified
+            | UploadState::Failed
+            | UploadState::Aborted
+            | UploadState::Expired => {}
         }
         if let Some(u) = inner.sessions.remove(id) {
             inner.keys.remove(&u.key);
@@ -510,7 +764,19 @@ impl PackageHost {
         let mut inner = self.lock();
         match inner.sessions.get_mut(id) {
             Some(u) if u.state == UploadState::Open => {
-                merge(&mut u.received, range);
+                let mut received = u.received.clone();
+                merge(&mut received, range);
+                // progress is journalled once per progress_stride newly covered bytes (the bytes were fdatasynced
+                // first, so a journalled range is never ahead of its bytes); a restart resumes from the last record and
+                // the client re-sends the rest. When due, the range is kept only once its record is durable
+                let now = covered(&received);
+                if now.saturating_sub(u.journalled) >= self.progress_stride {
+                    if let Err(code) = self.persist(u, ProgressState::Open, &received) {
+                        return refuse(Refusal::problem(code));
+                    }
+                    u.journalled = now;
+                }
+                u.received = received;
                 self.answer(200, id, u)
             }
             // aborted or expired while the bytes were written: nothing is recorded
@@ -558,6 +824,9 @@ impl PackageHost {
         if u.received.as_slice() != [whole] {
             return Answer::Refused(Refusal::problem(mgt::MGT_UPLOAD_RANGE_CONFLICT));
         }
+        if let Err(code) = self.persist(u, ProgressState::Completing, &u.received) {
+            return Answer::Refused(Refusal::problem(code));
+        }
         u.state = UploadState::Completing;
         let answer = self.answer(202, id, u);
         let (host, upload) = (Arc::clone(self), id.to_owned());
@@ -565,6 +834,8 @@ impl PackageHost {
             .name("nvstx-pkg-verify".to_owned())
             .spawn(move || host.verify(&upload));
         if spawned.is_err() {
+            // unjournalled, a restart finds the session completing with its bytes intact and resumes it open
+            let _ = self.persist(u, ProgressState::Failed, &u.received);
             u.state = UploadState::Failed;
             u.failure = Some(UploadFailure {
                 code: name(err::ERR_INTERNAL),
@@ -585,6 +856,20 @@ impl PackageHost {
         let mut inner = self.lock();
         let Some(u) = inner.sessions.get_mut(id) else {
             return;
+        };
+        let state = match outcome {
+            Ok(_) => ProgressState::Verified,
+            Err(_) => ProgressState::Failed,
+        };
+        // the upload's bytes are gone, so an unjournalled outcome leaves nothing a restart could resume; a verified
+        // outcome that is not durable is never shown as verified
+        let outcome = match (self.persist(u, state, &u.received), outcome) {
+            (Err(code), Ok(_)) => Err(UploadFailure {
+                code: name(code),
+                step: None,
+                detail: "the verified outcome could not be journalled".to_owned(),
+            }),
+            (_, outcome) => outcome,
         };
         match outcome {
             Ok(v) => {
@@ -702,6 +987,143 @@ impl PackageHost {
     }
 }
 
+/// The `0x0031` fold: per upload, its last record, in the order of those last records (which compaction keeps). An
+/// upload is dropped when one of its records does not decode (the record still names it), when a record changes what
+/// the reservation fixed, or when any record follows a settled one. A record that names no upload at all drops every
+/// upload, since none can then be proven. An undecodable record never stops the agent and never resurrects anything.
+fn fold_progress<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> Vec<UploadProgressRecord> {
+    fold_records(frames, true)
+}
+
+/// [`fold_progress`]; `warn` logs each record that does not decode (the start-up fold does, the compaction's owner
+/// does not).
+fn fold_records<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+    warn: bool,
+) -> Vec<UploadProgressRecord> {
+    // per upload: the seq and value of its last record, or None once it is dropped for good
+    let mut last: HashMap<[u8; 16], Option<(u64, UploadProgressRecord)>> = HashMap::new();
+    for f in frames
+        .into_iter()
+        .filter(|f| f.record_type == progress::RECORD_TYPE)
+    {
+        match progress::decode(&f.payload, f.payload_version) {
+            Ok(rec) => {
+                let key = *rec.upload_id.as_bytes();
+                let next = match last.get(&key) {
+                    None => Some((f.seq, rec)),
+                    Some(None) => None,
+                    Some(Some((_, prev))) => (prev.state.is_live() && same_reservation(prev, &rec))
+                        .then_some((f.seq, rec)),
+                };
+                last.insert(key, next);
+            }
+            Err(e) => {
+                let Some(id) = progress_hint(f) else {
+                    if warn {
+                        tracing::warn!(
+                            f.seq = f.seq,
+                            error = %e,
+                            "package uploads: a 0x0031 record names no upload; no upload is resumed"
+                        );
+                    }
+                    return Vec::new();
+                };
+                if warn {
+                    tracing::warn!(
+                        f.seq = f.seq,
+                        f.upload_id = %id.to_text(),
+                        error = %e,
+                        "package uploads: a 0x0031 record does not decode; its upload is not resumed"
+                    );
+                }
+                last.insert(*id.as_bytes(), None);
+            }
+        }
+    }
+    let mut out: Vec<(u64, UploadProgressRecord)> = last.into_values().flatten().collect();
+    out.sort_by_key(|(seq, _)| *seq);
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+/// The upload a `0x0031` record that does not decode still names: key 1 of a `payload_version` 1 map, if any.
+fn progress_hint(f: &Frame) -> Option<PackageUploadId> {
+    (f.payload_version == progress::PAYLOAD_VERSION)
+        .then(|| progress::upload_id_hint(&f.payload))
+        .flatten()
+}
+
+/// The `0x0031` fold owner (XO ruling on S1.7 PR-2a HIGH-1), for every caller of `Store::compact`. Frames are keyed by
+/// the upload they name (a record naming none is kept verbatim). A group is dropped whole when the start-up fold could
+/// never resume it from that group: its last record is settled, or the group alone folds to nothing (an undecodable
+/// record, a changed reservation, a record after a settled one). Otherwise only its last frame is kept. The journal
+/// then holds about one frame per open or completing upload, whatever the node's age.
+// Store::compact has no service caller yet (owed to the journal wiring, WP-D0-05 S4c-2d, with the other owners)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct UploadProgressFold;
+
+impl FoldOwner for UploadProgressFold {
+    fn record_types(&self) -> &'static [u16] {
+        &[progress::RECORD_TYPE]
+    }
+
+    fn key(&self, f: &Frame) -> Result<Option<FoldKey>, FoldError> {
+        let id = match progress::decode(&f.payload, f.payload_version) {
+            Ok(r) => Some(r.upload_id),
+            Err(_) => progress_hint(f),
+        };
+        Ok(id.map(|i| FoldKey(i.as_bytes().to_vec())))
+    }
+
+    fn may_drop(&self, _superseded: &Frame, _kept: &Frame) -> Result<bool, FoldError> {
+        // reached only for a group drops_group keeps: it folds to its last record, so older frames add nothing
+        Ok(true)
+    }
+
+    fn drops_group(&self, group: &[&Frame]) -> Result<bool, FoldError> {
+        Ok(fold_records(group.iter().copied(), false)
+            .first()
+            .is_none_or(|r| !r.state.is_live()))
+    }
+
+    fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
+        let live = |frames: &[&Frame]| {
+            let mut v = fold_records(frames.iter().copied(), false);
+            v.retain(|r| r.state.is_live());
+            v
+        };
+        // Per the XO ruling on PR-2a HIGH-1, the start-up fold gives the same open and completing sessions before
+        // and after the compaction
+        if live(full) != live(folded) {
+            return Err(FoldError::Refused(
+                "the fold would change the resumable upload sessions",
+            ));
+        }
+        for f in full {
+            if self.key(f)?.is_none() && !folded.iter().any(|g| g.seq == f.seq) {
+                return Err(FoldError::Refused(
+                    "a 0x0031 record naming no upload is not kept",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether two records of one upload agree on everything the reservation fixed.
+fn same_reservation(a: &UploadProgressRecord, b: &UploadProgressRecord) -> bool {
+    a.owner == b.owner
+        && a.artifact_kind == b.artifact_kind
+        && a.package_id == b.package_id
+        && a.release_id == b.release_id
+        && a.version == b.version
+        && a.expected_digest == b.expected_digest
+        && a.total_size == b.total_size
+        && a.expires_at_ms == b.expires_at_ms
+        && a.idempotency_key == b.idempotency_key
+        && a.request_digest == b.request_digest
+}
+
 /// Releases a chunk's in-flight claim however the request ends.
 struct Claimed<'a> {
     host: &'a PackageHost,
@@ -722,7 +1144,8 @@ enum ChunkError {
     Io,
 }
 
-/// Compares the bytes already received in `overlaps` with the chunk's, then writes the chunk at `offset`.
+/// Compares the bytes already received in `overlaps` with the chunk's, then writes the chunk at `offset` and
+/// `fdatasync`s it, so the range the caller then journals is backed by durable bytes.
 fn write_chunk(
     file: &File,
     offset: u64,
@@ -746,7 +1169,17 @@ fn write_chunk(
             return Err(ChunkError::Conflict);
         }
     }
-    file.write_all_at(body, offset).map_err(|_| ChunkError::Io)
+    file.write_all_at(body, offset)
+        .map_err(|_| ChunkError::Io)?;
+    file.sync_data().map_err(|_| ChunkError::Io)
+}
+
+/// The bytes the disjoint `ranges` cover.
+fn covered(ranges: &[ByteRange]) -> u64 {
+    ranges
+        .iter()
+        .map(|r| r.end.saturating_sub(r.start))
+        .fold(0, u64::saturating_add)
 }
 
 /// The intersection of two ranges, if not empty.

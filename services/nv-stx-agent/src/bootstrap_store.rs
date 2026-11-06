@@ -58,9 +58,17 @@ pub(crate) trait Journal: Send {
     fn frames(&self) -> &[Frame];
     /// Whether the journal refuses appends (damaged at open, or after an I/O failure).
     fn read_only(&self) -> bool;
+    /// The state (journal) share as `(used, budget)` bytes, or `None` when the journal cannot say (a test double).
+    fn state_share(&self) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 impl Journal for Store {
+    fn state_share(&self) -> Option<(u64, u64)> {
+        let u = self.usage();
+        Some((u.journal_used, u.budgets.journal))
+    }
     fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
         Store::append_batch(self, records)
     }

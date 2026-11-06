@@ -3,7 +3,8 @@
 ;
 ; DEP's own host-journal payloads (SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02 §3.16b),
 ; framed by the journal with its record_type and payload_version. Codecs: nv_stx_config::upgrade_record (0x8041),
-; nv_stx_config::updater_journal (0x8042), nv_stx_journal::tombstone (0x8002, 0.44).
+; nv_stx_config::updater_journal (0x8042), nv_stx_journal::tombstone (0x8002, 0.44), nv_stx_config::upload_progress
+; (0x0031).
 ; Golden vectors: crates/nv-stx-config/tests/vectors/core-upgrade-v1.txt, from tools/fixture-ref/core_upgrade_ref.py.
 
 ; record_type 0x8001 JournalHeader (SEAM-19 §3.20, 0.46): the first frame of every segment of all three NVJ1 families.
@@ -58,6 +59,40 @@ plan-check = [
   result: 1 / 2,
   ? detail: tstr .size (1..1024),
 ]
+
+; record_type 0x0031 UploadProgress, payload_version 1 (SEAM-19 §3.20 registry row 0x0031; WP-D0-07 S1.7 PR-2a, the
+; payload text a seam note): one record per durable change of a package upload session, written by nv-stx-agent's
+; packages store before it answers 2xx and folded at start (the last record per upload_id wins; only open and
+; completing sessions whose file is intact are resumed). Not critical. Compaction keeps every frame whole (not in
+; FOLD_ELIGIBLE). Codec: nv_stx_config::upload_progress. Golden vectors:
+; crates/nv-stx-config/tests/vectors/upload-progress-v1.txt, from tools/fixture-ref/upload_progress_ref.py. Unknown keys
+; and payload versions are refused; a new field or state is payload_version 2. Rules CDDL cannot state: in received,
+; each start >= the previous end and every end <= total_size.
+upload-progress-v1 = {
+  1 => bstr .size 16,             ; upload_id: SEAM-02 PackageUploadId raw bytes, never all-zero
+  2 => bstr .size 16,             ; owner: the reserving SEAM-02 PrincipalId, never all-zero
+  3 => artifact-kind,             ; artifact_kind: SEAM-02 §3.7c text form
+  4 => upload-text,               ; package_id: the manifest name the session is bound to
+  5 => upload-text,               ; release_id
+  6 => upload-text,               ; version
+  7 => digest,                    ; expected_digest: the reserved ArtifactDigest
+  8 => uint .ge 1,                ; total_size
+  9 => uint,                      ; expires_at_ms: Unix milliseconds, agent wall clock
+  10 => upload-state,             ; state
+  11 => [0*256 byte-range],       ; received: sorted, non-overlapping
+  12 => upload-text,              ; idempotency_key of the reservation
+  13 => digest,                   ; request_digest: SHA-256 of the reservation body
+}
+
+artifact-kind = "core" / "data-service" / "kms-service" / "management-service" / "provider" / "plugin" /
+                "native-dependency" / "third-party-runtime" / "debug-tool" / "profile"
+upload-text = tstr .size (1..256)
+
+; upload states (append-only, never 0): 1 open, 2 completing, 3 verified, 4 failed, 5 aborted, 6 expired
+upload-state = 1..6
+
+; [start, end): start < end
+byte-range = [start: uint, end: uint]
 
 ; record_type 0x8042 UpdaterStep, payload_version 1 (SEAM-19 §3.18.3, 0.27): written only to the updater step journal
 ; /var/lib/nv-stx/core-updater/updater.journal by the root updater. Codec: nv_stx_config::updater_journal. Golden

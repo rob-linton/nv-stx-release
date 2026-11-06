@@ -26,3 +26,4 @@ pub(crate) mod strict_json;
 pub mod supervision;
 pub mod updater_journal;
 pub mod upgrade_record;
+pub mod upload_progress;

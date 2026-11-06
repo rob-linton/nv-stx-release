@@ -512,17 +512,22 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         installed_abis: std::collections::BTreeMap::new(),
         installed_dependencies: Vec::new(),
     };
+    // the packages store journals its upload sessions in the claim host's own journal (0x0031)
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0.join("journal"), [11; 16]).unwrap(),
+    ));
     let store = super::super::package::PackageHost::open(
         &packages,
         d.0.join("no-trust-policy.json"),
         facts,
         1_762_400_000_000,
+        Arc::clone(&j),
     )
     .unwrap();
     let h = Arc::new(
-        Arc::try_unwrap(host(&d.0.join("journal"), 11))
-            .ok()
+        ClaimHost::open(j, node(11), 1_762_400_000_000)
             .unwrap()
+            .0
             .with_packages(Some(Arc::new(store))),
     );
     claim(&h, "admin");
