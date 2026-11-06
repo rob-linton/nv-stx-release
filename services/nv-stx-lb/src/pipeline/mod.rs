@@ -7,9 +7,9 @@
 //! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
-//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2 and HeadBucket go further, every other
-//!    operation is 501 before any lookup (D3); a ListObjectsV2 query and HeadBucket's checks are parsed here, before any
-//!    lookup (SEAM-07 §3.13, §3.8 row 4);
+//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket and ListBuckets go further,
+//!    every other operation is 501 before any lookup (D3); a ListObjectsV2 query and HeadBucket's and ListBuckets'
+//!    checks are parsed here, before any lookup (SEAM-07 §3.13, §3.8 rows 1 and 4);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
@@ -27,7 +27,8 @@
 //!    dispatch) over [`exec`]; with no EXEC client the request is the not-ready 503. A
 //!    ListObjectsV2 is never relayed: [`list`] answers it with one C2 `ListObjects` page (XO ruling R1). Nor is a
 //!    HeadBucket: authorization already found the bucket (absent: `ERR_CONCEALED_NOT_FOUND`, 404 `NoSuchBucket`), so
-//!    an authority answers it 200 with no further call.
+//!    an authority answers it 200 with no further call. A ListBuckets names no bucket: [`list_buckets`] answers it
+//!    after one namespace `ReadPolicyState`, one C2 `ListBuckets` and `s3:ListBuckets` evaluated per bucket.
 //!
 //! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
 
@@ -57,6 +58,7 @@ pub(crate) mod connection;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
+mod list_buckets;
 mod relay;
 pub(crate) mod render;
 
@@ -75,13 +77,15 @@ pub(crate) use endpoint::EndpointDirectory;
 /// subset are refused 501 by `parse_head` and never reach this gate.
 /// ListObjectsV2 is served too (XO ruling R1): its oracle is CP-021's `list_v2_args`, since `normalize` keeps object
 /// operations only and LIST never reaches the relay. HeadBucket likewise (warp's `BucketExists`): its oracle is
-/// CP-021's `head_bucket_args`.
-pub(crate) const SERVED: [S3OperationId; 5] = [
+/// CP-021's `head_bucket_args`. ListBuckets is served too (bucket ops PR2a): its oracle is CP-021's
+/// `list_buckets_args`, and it is answered by C2 `ListBuckets`, never relayed.
+pub(crate) const SERVED: [S3OperationId; 6] = [
     S3OperationId::GetObject,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
     S3OperationId::HeadBucket,
+    S3OperationId::ListBuckets,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -172,7 +176,7 @@ pub(crate) enum Stage {
     Authorized,
     /// The relay to storage refused or failed it.
     Relay,
-    /// The C2 `ListObjects` page was refused, or CP-021 refused to render it.
+    /// The C2 `ListObjects` page or `ListBuckets` answer was refused, or CP-021 refused to render it.
     List,
     /// Served: storage committed the PUT or returned the GET's bytes.
     Served,
@@ -363,6 +367,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // per SEAM-07 §3.8 row 1, ListBuckets has no bucket, no body and no refused header, checked before any lookup
+        if p.op() == S3OperationId::ListBuckets
+            && let Err(e) = nv_stx_cp_021_s3::bucket::list_buckets_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -395,6 +405,43 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
         let ev = &verified.evidence;
         // 6. Authorization
+        // 6a. ListBuckets: a namespace read naming no bucket, one C2 list and a per-bucket evaluation; never relayed
+        if p.op() == S3OperationId::ListBuckets {
+            let parts = authz::DecideParts {
+                endpoint: &ep.binding,
+                cluster: self.cluster,
+                op: p.op(),
+                key: None,
+                evidence: ev,
+                grant: verified.grant,
+                restriction: verified.restriction.as_ref(),
+            };
+            let decided = match authz::read_namespace_policy_state(&self.meta, &header, ev).await {
+                Ok(answer) => authz::decide_namespace(&parts, &answer),
+                Err(code) => Err(code),
+            };
+            let decided = match decided {
+                Ok(d) => d,
+                Err(code) => return fail(S3Error::code(code), Stage::Authz),
+            };
+            let l = list_buckets::BucketList {
+                ev,
+                decided: &decided,
+                header: &header,
+                region: &ep.region,
+            };
+            return match self.list_buckets(l).await {
+                Ok(response) => Answer {
+                    response,
+                    head_only: target.head_only,
+                    keep_alive,
+                    stage: Stage::Served,
+                    code: AnswerCode(None),
+                    op: Some(p.op()),
+                },
+                Err(e) => fail(e, Stage::List),
+            };
+        }
         let Some(bucket) = p.bucket() else {
             tracing::error!("a served object operation without a bucket passed parse_head");
             return fail(

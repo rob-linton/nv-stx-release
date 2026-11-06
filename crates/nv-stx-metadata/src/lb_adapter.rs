@@ -637,6 +637,111 @@ impl ListObjectsAnswer {
     }
 }
 
+/// The most buckets one `ListBuckets` answer carries.
+pub const LIST_BUCKETS_MAX: usize = 256;
+/// The shortest bucket name (SEAM-07 §3.9.1); the longest is [`BUCKET_NAME_MAX`].
+pub const BUCKET_NAME_MIN: usize = 3;
+
+/// `ListBuckets` (C2 method 11): the namespace's buckets for a ListBuckets request; nv-stx-lb filters them per bucket.
+/// Like `ListObjects`, the adapter derives the scope from the verified context, with no capability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListBuckets {
+    pub ctx: LbVerifiedContext,
+}
+
+impl ListBuckets {
+    /// The fixed shape: the context alone, whose fields the strict wire conversion already holds to their types (the
+    /// same check `ListObjects` makes of its context); nothing else can be out of shape.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        Ok(())
+    }
+}
+
+/// One listed bucket: the BucketRecord `0x03` fields a ListBuckets entry renders.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ListedBucket {
+    pub bucket: BucketId,
+    /// 3..=63 bytes under the SEAM-07 §3.9.1 bucket-name rule.
+    pub name: Vec<u8>,
+    pub owner: PrincipalId,
+    /// The bucket's `BucketPolicy(id)` guard generation read in the answer's snapshot (stripe 0, equal to
+    /// BucketRecord `bucket_policy_generation`): the fence on `owner` the lb's owner-only evaluator needs. Never 0.
+    pub policy_generation: NonZeroU64,
+    /// Nanoseconds since the Unix epoch, never negative.
+    pub created_at_ns: i64,
+}
+
+impl core::fmt::Debug for ListedBucket {
+    // SEAM-02 INV-DM-34: a bucket name is customer data; only its length is rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListedBucket")
+            .field("bucket", &self.bucket)
+            .field("name_len", &self.name.len())
+            .field("owner", &self.owner)
+            .field("policy_generation", &self.policy_generation)
+            .field("created_at_ns", &self.created_at_ns)
+            .finish()
+    }
+}
+
+/// The SEAM-07 §3.9.1 bucket-name rule (the rule CP-021 applies to a request's bucket): 3..=63 bytes of lowercase
+/// `a-z`, `0-9`, `.` and `-`, the first and last alphanumeric.
+pub fn bucket_name_ok(b: &[u8]) -> bool {
+    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
+    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    (BUCKET_NAME_MIN..=BUCKET_NAME_MAX).contains(&b.len())
+        && b.iter().all(inner)
+        && edge(b.first())
+        && edge(b.last())
+}
+
+/// The `ListBuckets` answer: every bucket of the namespace, in name order.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ListBucketsAnswer {
+    pub buckets: Vec<ListedBucket>,
+}
+
+impl core::fmt::Debug for ListBucketsAnswer {
+    // SEAM-02 INV-DM-34: names are customer data; only the count is rendered
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ListBucketsAnswer")
+            .field("buckets", &self.buckets.len())
+            .finish()
+    }
+}
+
+impl ListBucketsAnswer {
+    /// The fixed shape: at most 256 buckets, each name valid under the bucket-name rule, names strictly ascending by
+    /// bytes (so unique), and no negative creation time. The IDs are non-zero by type.
+    pub fn check_shape(&self) -> Result<(), ShapeReject> {
+        const OP: &str = "ListBucketsAnswer";
+        // SEAM-03 INV-MD-34: fixed shape, refused before anything is rendered
+        if self.buckets.len() > LIST_BUCKETS_MAX {
+            return Err(ShapeReject::shape(OP, "more than 256 buckets"));
+        }
+        if self.buckets.iter().any(|b| !bucket_name_ok(&b.name)) {
+            return Err(ShapeReject::shape(
+                OP,
+                "a bucket name outside the bucket-name rule",
+            ));
+        }
+        if self.buckets.iter().any(|b| b.created_at_ns < 0) {
+            return Err(ShapeReject::shape(OP, "a negative created_at_ns"));
+        }
+        if self
+            .buckets
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if a.name >= b.name))
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "bucket names not strictly ascending",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// `LookupLimits` (C2): effective rate and concurrency terms for scopes inside the context's namespace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LookupLimits {

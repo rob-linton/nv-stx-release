@@ -344,7 +344,7 @@ pub struct Envelope {
     #[prost(bytes = "vec", tag = "15")]
     pub ext: Vec<u8>,
     /// The request body.
-    #[prost(oneof = "envelope::Body", tags = "16, 17, 18, 19, 20, 21, 22, 23")]
+    #[prost(oneof = "envelope::Body", tags = "16, 17, 18, 19, 20, 21, 22, 23, 24")]
     pub body: Option<envelope::Body>,
 }
 
@@ -381,6 +381,9 @@ pub mod envelope {
         /// META 10 (XO ruling R1, 6 November 2026): `nvstx.md.lb.v1.ListObjectsRequest`, encoded.
         #[prost(bytes = "vec", tag = "23")]
         ListObjects(Vec<u8>),
+        /// META 11: `nvstx.md.lb.v1.ListBucketsRequest`, encoded.
+        #[prost(bytes = "vec", tag = "24")]
+        ListBuckets(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -395,6 +398,7 @@ pub mod envelope {
                 Body::LookupCredential(b) => write!(f, "LookupCredential({} bytes)", b.len()),
                 Body::ReadPolicyState(b) => write!(f, "ReadPolicyState({} bytes)", b.len()),
                 Body::ListObjects(b) => write!(f, "ListObjects({} bytes)", b.len()),
+                Body::ListBuckets(b) => write!(f, "ListBuckets({} bytes)", b.len()),
             }
         }
     }
@@ -413,7 +417,10 @@ pub struct ResponseEnvelope {
     #[prost(message, optional, tag = "3")]
     pub required: Option<FeatureSet>,
     /// The result body.
-    #[prost(oneof = "response_envelope::Body", tags = "16, 17, 18, 19, 20, 21, 22")]
+    #[prost(
+        oneof = "response_envelope::Body",
+        tags = "16, 17, 18, 19, 20, 21, 22, 23"
+    )]
     pub body: Option<response_envelope::Body>,
 }
 
@@ -444,6 +451,9 @@ pub mod response_envelope {
         /// META 10 (XO ruling R1, 6 November 2026): `nvstx.md.lb.v1.ListObjectsAnswer`, encoded.
         #[prost(bytes = "vec", tag = "22")]
         ListObjectsAnswer(Vec<u8>),
+        /// META 11: `nvstx.md.lb.v1.ListBucketsAnswer`, encoded.
+        #[prost(bytes = "vec", tag = "23")]
+        ListBucketsAnswer(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -457,6 +467,7 @@ pub mod response_envelope {
                 Body::CredentialAnswer(b) => write!(f, "CredentialAnswer({} bytes)", b.len()),
                 Body::PolicyStateAnswer(b) => write!(f, "PolicyStateAnswer({} bytes)", b.len()),
                 Body::ListObjectsAnswer(b) => write!(f, "ListObjectsAnswer({} bytes)", b.len()),
+                Body::ListBucketsAnswer(b) => write!(f, "ListBucketsAnswer({} bytes)", b.len()),
             }
         }
     }

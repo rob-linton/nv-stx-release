@@ -1,6 +1,6 @@
 //! The C2 META service's wire rules (SEAM-08 0.7 §3.20, §3.28 "META bodies"): methods 1 `ResolveRead`,
-//! 4 `LookupCredential`, 8 `ReadPolicyState` and 10 `ListObjects` (XO ruling R1, 6 November 2026), whose bodies are
-//! SEAM-03's `md-lb-adapter.v1` messages.
+//! 4 `LookupCredential`, 8 `ReadPolicyState`, 10 `ListObjects` (XO ruling R1, 6 November 2026) and 11 `ListBuckets`,
+//! whose bodies are SEAM-03's `md-lb-adapter.v1` messages.
 //!
 //! `nv-stx-rpc` is L1 and cannot depend on `nv-stx-metadata` (L2), where SEAM-03's prost mirror lives, so it carries
 //! each body as its encoded bytes. That is wire-identical to the embedded message. These checks are structural; the
@@ -25,6 +25,9 @@ pub mod method {
     /// `ListObjects`: one ListObjectsV2 page (XO ruling R1, 6 November 2026; the next free ID, §3.20). Like methods
     /// 1 and 4 it needs no feature bit: no released storage serves it, and an older one answers `METHOD_UNSUPPORTED`.
     pub const LIST_OBJECTS: u32 = 10;
+    /// `ListBuckets`: the namespace's buckets (the next free ID after 10, §3.20). Like method 10 it needs no feature
+    /// bit: an older storage answers `METHOD_UNSUPPORTED`.
+    pub const LIST_BUCKETS: u32 = 11;
 }
 
 /// `ResolveReadRequest` carriage bound.
@@ -44,6 +47,10 @@ pub const MAX_POLICY_STATE_ANSWER: usize = 32_768;
 pub const MAX_LIST_OBJECTS: usize = 8_192;
 /// `ListObjectsAnswer` carriage bound: SEAM-03's page budget, so one page fits the default 64 KiB frame body.
 pub const MAX_LIST_OBJECTS_ANSWER: usize = 48 * 1_024;
+/// `ListBucketsRequest` carriage bound: the context alone (up to 32 guard pairs).
+pub const MAX_LIST_BUCKETS: usize = 4_096;
+/// `ListBucketsAnswer` carriage bound: at most 256 buckets of at most ~115 bytes each, within one 64 KiB frame body.
+pub const MAX_LIST_BUCKETS_ANSWER: usize = 48 * 1_024;
 
 /// A structurally valid META request: the method and its SEAM-03 body bytes, borrowed from the envelope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,6 +63,8 @@ pub enum MetaRequest<'a> {
     ReadPolicyState(&'a [u8]),
     /// META 10: `nvstx.md.lb.v1.ListObjectsRequest`, encoded.
     ListObjects(&'a [u8]),
+    /// META 11: `nvstx.md.lb.v1.ListBucketsRequest`, encoded.
+    ListBuckets(&'a [u8]),
 }
 
 impl core::fmt::Debug for MetaRequest<'_> {
@@ -65,6 +74,7 @@ impl core::fmt::Debug for MetaRequest<'_> {
             MetaRequest::LookupCredential(b) => write!(f, "LookupCredential({} bytes)", b.len()),
             MetaRequest::ReadPolicyState(b) => write!(f, "ReadPolicyState({} bytes)", b.len()),
             MetaRequest::ListObjects(b) => write!(f, "ListObjects({} bytes)", b.len()),
+            MetaRequest::ListBuckets(b) => write!(f, "ListBuckets({} bytes)", b.len()),
         }
     }
 }
@@ -91,6 +101,7 @@ pub fn validate_meta_envelope(
                 | method::LOOKUP_CREDENTIAL
                 | method::READ_POLICY_STATE
                 | method::LIST_OBJECTS
+                | method::LIST_BUCKETS
         )
     {
         return Err(ExecError::MethodUnsupported {
@@ -125,6 +136,10 @@ pub fn validate_meta_envelope(
         (method::LIST_OBJECTS, Some(Body::ListObjects(b))) => {
             bounded(b, MAX_LIST_OBJECTS, "list_objects")?;
             Ok(MetaRequest::ListObjects(b))
+        }
+        (method::LIST_BUCKETS, Some(Body::ListBuckets(b))) => {
+            bounded(b, MAX_LIST_BUCKETS, "list_buckets")?;
+            Ok(MetaRequest::ListBuckets(b))
         }
         (_, None) => Err(ExecError::Missing { field: "body" }),
         _ => Err(ExecError::BodyMismatch),
@@ -165,6 +180,10 @@ pub fn take_response_body(
         (method::LIST_OBJECTS, Some(Body::ListObjectsAnswer(_))) => {
             (MAX_LIST_OBJECTS_ANSWER, "list_objects_answer", true)
         }
+        // an empty namespace's answer (no buckets) is zero bytes too
+        (method::LIST_BUCKETS, Some(Body::ListBucketsAnswer(_))) => {
+            (MAX_LIST_BUCKETS_ANSWER, "list_buckets_answer", true)
+        }
         (_, None) => return Err(ExecError::Missing { field: "body" }),
         // A foreign body stays in place, untouched, and is refused.
         (_, Some(_)) => return Err(ExecError::BodyMismatch),
@@ -174,7 +193,8 @@ pub fn take_response_body(
             Body::LbReadPlan(b)
             | Body::CredentialAnswer(b)
             | Body::PolicyStateAnswer(b)
-            | Body::ListObjectsAnswer(b),
+            | Body::ListObjectsAnswer(b)
+            | Body::ListBucketsAnswer(b),
         ) => Zeroizing::new(core::mem::take(b)),
         _ => return Err(ExecError::Missing { field: "body" }),
     };

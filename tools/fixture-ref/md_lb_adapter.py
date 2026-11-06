@@ -336,10 +336,35 @@ def lb_read_plan_dm(**kw):
     return lb_read_plan(**args)
 
 
+def list_buckets(ctx=b"default"):
+    """ListBucketsRequest (C2 method 11): ctx 1, the verified context (None: absent)."""
+    ctx = lb_ctx() if ctx == b"default" else ctx
+    return b"" if ctx is None else f_present(1, ctx)
+
+
+BUCKET_2 = ident(0x46)
+CREATED_1, CREATED_2 = 1_793_664_000_123_456_789, 1_793_750_400_000_000_001  # Unix ns, 2026-11-02 and 2026-11-03
+
+
+def listed_bucket(bucket=BUCKET, name=b"logs-2026", owner=BUCKET_OWNER, created=CREATED_1, pgen=7):
+    """ListedBucket: bucket_id 1, name 2, owner_principal 3, created_at_ns 4 (an int64: a negative value is a 10-byte
+    two's-complement varint), policy_generation 5 (the BucketPolicy guard, required, >= 1; 0 omits the field)."""
+    return f_bytes(1, bucket) + f_bytes(2, name) + f_bytes(3, owner) + f_varint(4, created) + f_varint(5, pgen)
+
+
+def list_buckets_answer(entries=None):
+    """ListBucketsAnswer: repeated ListedBucket 1. None: the two-bucket answer; [] encodes as zero bytes."""
+    if entries is None:
+        entries = [listed_bucket(), listed_bucket(bucket=BUCKET_2, name=b"photos.archive", owner=PRINCIPAL,
+                                                  created=CREATED_2, pgen=9)]
+    return f_repeated(1, entries)
+
+
 # --- cases ----------------------------------------------------------------------------------------------------------
 
 LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy-state", "policy-state-answer",
                           "resolve-read", "lb-read-plan")
+LB, LBA = "list-buckets", "list-buckets-answer"
 
 
 def cases():
@@ -366,6 +391,10 @@ def cases():
         ("policy-state-answer-stripe-5", PA, "read-policy-state-stripe-5", "stripe 5 equals the view's policy generation (0.25)", policy_state_answer(guards=[(gk_ns(5), 1, 11)])),
         ("policy-state-answer-no-ns-policy", PA, "read-policy-state-no-ns-policy", "no NsPolicy named: any valid view generation (0.25)", policy_state_answer(guards=[(gk_tenant_mirror(), 1, 4)], view=ns_authority(pg=99))),
         ("policy-state-answer-provider-view", PA, "read-policy-state", "a selected provider, read audit required, storage format 65535 (0.25)", policy_state_answer(bucket_ctx=bucket_context(), view=ns_authority(sel=sel_provider(), ra=2, sfv=65535))),
+        # ListBuckets (C2 method 11)
+        ("list-buckets", LB, "-", "the verified context", list_buckets()),
+        ("list-buckets-answer", LBA, "-", "two buckets in name order, names with '-' and '.'", list_buckets_answer()),
+        ("list-buckets-answer-empty", LBA, "-", "an empty namespace: zero bytes", list_buckets_answer([])),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -477,6 +506,25 @@ def cases():
         ("ca-kind-trailing", CA, "22", "principal_kind LocalUser with a trailing byte (0.32, D19)", credential_answer(pkind=kind(KIND_LOCAL_USER) + b"\x00")),
         ("ca-gen-absent", CA, "22", "principal_mirror_generation absent (read as 0) (0.32, D13)", credential_answer(mirror_gen=0)),
         ("ca-gen-0", CA, "22", "principal_mirror_generation an explicit 0, laid as 50 00 (0.32, D13)", credential_answer(gen_field=bytes([0x50, 0x00]))),
+        # ListBuckets (C2 method 11), one broken rule each
+        ("lb-no-ctx", LB, "-", "ctx absent", list_buckets(ctx=None)),
+        ("lb-guards-unsorted", LB, "-", "PolicyGuardSet pairs out of order", list_buckets(ctx=lb_ctx(guards=guard_set(list(reversed(sorted(CTX_GUARDS))), sort=False)))),
+        ("lba-not-protobuf", LBA, "-", "a truncated length-delimited field", b"\x0a\x10\x0a"),
+        ("lba-names-out-of-order", LBA, "-", "bucket names out of order", list_buckets_answer([listed_bucket(name=b"photos.archive"), listed_bucket(bucket=BUCKET_2, name=b"logs-2026")])),
+        ("lba-duplicate-name", LBA, "-", "the same name twice", list_buckets_answer([listed_bucket(), listed_bucket(bucket=BUCKET_2)])),
+        ("lba-name-uppercase", LBA, "-", "a name with an uppercase letter", list_buckets_answer([listed_bucket(name=b"Logs-2026")])),
+        ("lba-name-2", LBA, "-", "a name of 2 bytes", list_buckets_answer([listed_bucket(name=b"lo")])),
+        ("lba-name-64", LBA, "-", "a name of 64 bytes", list_buckets_answer([listed_bucket(name=b"l" * 64)])),
+        ("lba-name-leading-dash", LBA, "-", "a name starting with '-'", list_buckets_answer([listed_bucket(name=b"-logs")])),
+        ("lba-name-trailing-dot", LBA, "-", "a name ending with '.'", list_buckets_answer([listed_bucket(name=b"logs.")])),
+        ("lba-name-underscore", LBA, "-", "a name with '_'", list_buckets_answer([listed_bucket(name=b"logs_2026")])),
+        ("lba-257", LBA, "-", "257 buckets, names ascending", list_buckets_answer([listed_bucket(name=f"bucket-{i:03d}".encode()) for i in range(257)])),
+        ("lba-negative-time", LBA, "-", "created_at_ns -1 (a 10-byte int64 varint)", list_buckets_answer([listed_bucket(created=-1)])),
+        ("lba-zero-bucket-id", LBA, "-", "bucket_id all zero", list_buckets_answer([listed_bucket(bucket=bytes(16))])),
+        ("lba-bucket-id-15", LBA, "-", "bucket_id of 15 bytes", list_buckets_answer([listed_bucket(bucket=BUCKET[:15])])),
+        ("lba-zero-owner", LBA, "-", "owner_principal all zero", list_buckets_answer([listed_bucket(owner=bytes(16))])),
+        ("lba-owner-absent", LBA, "-", "owner_principal absent", list_buckets_answer([listed_bucket(owner=b"")])),
+        ("lba-zero-policy-generation", LBA, "-", "policy_generation 0 (omitted): the owner's fence is required", list_buckets_answer([listed_bucket(pgen=0)])),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

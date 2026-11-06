@@ -17,16 +17,17 @@
 
 use core::num::NonZeroU64;
 use nv_stx_metadata::lb_adapter::wire::{
-    decode_credential_answer, decode_lb_read_plan, decode_lookup_credential,
-    decode_policy_state_answer, decode_read_policy_state, decode_resolve_read,
-    encode_credential_answer, encode_lb_read_plan, encode_lookup_credential,
-    encode_policy_state_answer, encode_read_policy_state, encode_resolve_read,
+    decode_credential_answer, decode_lb_read_plan, decode_list_buckets, decode_list_buckets_answer,
+    decode_lookup_credential, decode_policy_state_answer, decode_read_policy_state,
+    decode_resolve_read, encode_credential_answer, encode_lb_read_plan, encode_list_buckets,
+    encode_list_buckets_answer, encode_lookup_credential, encode_policy_state_answer,
+    encode_read_policy_state, encode_resolve_read,
 };
 use nv_stx_metadata::lb_adapter::{
-    BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, LookupCredential, MembershipFact, NamespaceAuthorityView, PageSummary,
-    PolicyStateAnswer, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey,
-    UserMetadataEntry,
+    BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LIST_BUCKETS_MAX, LayoutTag,
+    LbReadPlan, LbVerifiedContext, ListBuckets, ListBucketsAnswer, ListedBucket, LookupCredential,
+    MembershipFact, NamespaceAuthorityView, PageSummary, PolicyStateAnswer, ReadAudit,
+    ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey, UserMetadataEntry,
 };
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
@@ -391,6 +392,29 @@ fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
     }
 }
 
+/// The golden two-bucket answer, built here independently of the reference: `logs-2026` (bucket 0x42, owner 0x5A) and
+/// `photos.archive` (bucket 0x46, owner 0x50).
+fn list_buckets_answer() -> ListBucketsAnswer {
+    ListBucketsAnswer {
+        buckets: vec![
+            ListedBucket {
+                bucket: bucket(),
+                name: b"logs-2026".to_vec(),
+                owner: PrincipalId::from_bytes(b16(0x5A)).unwrap(),
+                policy_generation: NonZeroU64::new(7).unwrap(),
+                created_at_ns: 1_793_664_000_123_456_789,
+            },
+            ListedBucket {
+                bucket: BucketId::from_bytes(b16(0x46)).unwrap(),
+                name: b"photos.archive".to_vec(),
+                owner: PrincipalId::from_bytes(b16(0x50)).unwrap(),
+                policy_generation: NonZeroU64::new(9).unwrap(),
+                created_at_ns: 1_793_750_400_000_000_001,
+            },
+        ],
+    }
+}
+
 fn request_for(name: &str) -> ReadPolicyState {
     let only = |k: PolicyGuardKey| ReadPolicyState {
         guard_keys: vec![k],
@@ -535,6 +559,26 @@ fn run(c: &Case) -> Result<(), String> {
                 c.name
             );
         }
+        "list-buckets" => {
+            let v = decode_list_buckets(&c.bytes).map_err(e)?;
+            assert_eq!(v, ListBuckets { ctx: ctx() }, "{}", c.name);
+            assert_eq!(encode_list_buckets(&v).unwrap(), c.bytes, "{}", c.name);
+        }
+        "list-buckets-answer" => {
+            let v = decode_list_buckets_answer(&c.bytes).map_err(e)?;
+            let want = match c.name.as_str() {
+                "list-buckets-answer" => list_buckets_answer(),
+                "list-buckets-answer-empty" => ListBucketsAnswer { buckets: vec![] },
+                other => panic!("no expected value for {other}"),
+            };
+            assert_eq!(v, want, "{}", c.name);
+            assert_eq!(
+                encode_list_buckets_answer(&v).unwrap(),
+                c.bytes,
+                "{}",
+                c.name
+            );
+        }
         other => panic!("unknown op {other}"),
     }
     Ok(())
@@ -547,8 +591,10 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // 0.16 adds five D13 rejects (pa-policy-*, pa-bucket-without-policy); 0.25 adds seven ok cases (three requests,
     // four answers) and 25 view rejects (pa-view-*); 0.22 adds nine LbReadPlan rejects (the delete-marker field set,
     // fields 12-15); 0.32 adds nine CredentialAnswer rejects (ca-kind-*, ca-home-*, ca-membership-*), and §12 four more
-    // (ca-gen-absent, ca-gen-0, ca-membership-2pow32plus1, ca-kind-trailing)
-    assert_eq!((ok.len(), bad.len()), (21, 106), "case set changed");
+    // (ca-gen-absent, ca-gen-0, ca-membership-2pow32plus1, ca-kind-trailing); ListBuckets (C2 method 11) adds three ok
+    // cases (a request, a two-bucket and an empty answer) and 18 rejects (lb-*, lba-*, lba-zero-policy-generation
+    // included)
+    assert_eq!((ok.len(), bad.len()), (24, 124), "case set changed");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
     let view_rejects = bad
         .iter()
@@ -673,6 +719,52 @@ fn ct_md_65_lb_adapter_wire_golden() {
         let e = run(c).unwrap_err();
         assert!(e.contains(why), "{name}: refused for another reason: {e}");
     }
+    // ListBuckets: each reject is present by name and refused for its own rule's reason
+    for (name, why) in [
+        ("lb-no-ctx", "ctx is absent"),
+        ("lb-guards-unsorted", "ctx guards is not a PolicyGuardSet"),
+        ("lba-not-protobuf", "not a valid protobuf message"),
+        ("lba-names-out-of-order", "not strictly ascending"),
+        ("lba-duplicate-name", "not strictly ascending"),
+        ("lba-name-uppercase", "outside the bucket-name rule"),
+        ("lba-name-2", "outside the bucket-name rule"),
+        ("lba-name-64", "outside the bucket-name rule"),
+        ("lba-name-leading-dash", "outside the bucket-name rule"),
+        ("lba-name-trailing-dot", "outside the bucket-name rule"),
+        ("lba-name-underscore", "outside the bucket-name rule"),
+        ("lba-257", "more than 256 buckets"),
+        ("lba-negative-time", "a negative created_at_ns"),
+        (
+            "lba-zero-bucket-id",
+            "bucket_id is not a 16-byte non-zero id",
+        ),
+        ("lba-bucket-id-15", "bucket_id is not a 16-byte non-zero id"),
+        (
+            "lba-zero-owner",
+            "owner_principal is not a 16-byte non-zero id",
+        ),
+        (
+            "lba-owner-absent",
+            "owner_principal is not a 16-byte non-zero id",
+        ),
+        (
+            "lba-zero-policy-generation",
+            "policy_generation absent or 0",
+        ),
+    ] {
+        let c = bad
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name}: the ListBuckets reject case is missing"));
+        let e = run(c).unwrap_err();
+        assert!(e.contains(why), "{name}: refused for another reason: {e}");
+    }
+    // PRESERVE: the empty answer is zero bytes and decodes to no buckets
+    let empty = ok
+        .iter()
+        .find(|c| c.name == "list-buckets-answer-empty")
+        .unwrap();
+    assert!(empty.bytes.is_empty());
     // non-vacuity: every decoder has both an accepted and a refused case
     for op in [
         "lookup-credential",
@@ -681,6 +773,8 @@ fn ct_md_65_lb_adapter_wire_golden() {
         "policy-state-answer",
         "resolve-read",
         "lb-read-plan",
+        "list-buckets",
+        "list-buckets-answer",
     ] {
         assert!(ok.iter().any(|c| c.op == op), "{op}: no ok case");
         assert!(bad.iter().any(|c| c.op == op), "{op}: no reject case");
@@ -936,4 +1030,155 @@ fn list_objects_request_and_answer_round_trip_and_refuse_out_of_shape() {
     ] {
         assert!(encode_list_objects_answer(&bad).is_err());
     }
+}
+
+#[test]
+fn list_buckets_request_and_answer_round_trip_and_refuse_out_of_shape() {
+    let req = ListBuckets { ctx: ctx() };
+    let bytes = encode_list_buckets(&req).unwrap();
+    assert_eq!(decode_list_buckets(&bytes).unwrap(), req);
+
+    let ans = list_buckets_answer();
+    let bytes = encode_list_buckets_answer(&ans).unwrap();
+    assert_eq!(decode_list_buckets_answer(&bytes).unwrap(), ans);
+    // the names are customer data: never in Debug, on the value or on its wire mirror; the count and lengths are
+    let w = <nv_stx_metadata::lb_adapter::wire::pb::ListBucketsAnswer as prost::Message>::decode(
+        bytes.as_slice(),
+    )
+    .unwrap();
+    for shown in [
+        format!("{ans:?}"),
+        format!("{:?}", ans.buckets),
+        format!("{w:?}"),
+        format!("{:?}", w.buckets),
+    ] {
+        assert!(
+            !shown.contains("logs") && !shown.contains("photos"),
+            "{shown}"
+        );
+    }
+    assert!(format!("{ans:?}").contains("buckets: 2"));
+    assert!(format!("{:?}", ans.buckets).contains("name_len: 9"));
+
+    // each refusal is paired with the accepted case next to it (same edit, legal value)
+    let with = |edit: &dyn Fn(&mut Vec<ListedBucket>)| {
+        let mut a = list_buckets_answer();
+        edit(&mut a.buckets);
+        a
+    };
+    let set_name =
+        |i: usize, n: &'static [u8]| move |b: &mut Vec<ListedBucket>| b[i].name = n.to_vec();
+    let pairs: Vec<(&str, ListBucketsAnswer, ListBucketsAnswer)> = vec![
+        // names 3..=63 bytes
+        (
+            "2-byte name",
+            with(&set_name(0, b"lo")),
+            with(&set_name(0, b"log")),
+        ),
+        (
+            "64-byte name",
+            with(&|b| b[0].name = vec![b'l'; 64]),
+            with(&|b| b[0].name = vec![b'l'; 63]),
+        ),
+        // the alphabet and the edges
+        (
+            "uppercase",
+            with(&set_name(0, b"Logs")),
+            with(&set_name(0, b"logs")),
+        ),
+        (
+            "underscore",
+            with(&set_name(0, b"lo_gs")),
+            with(&set_name(0, b"lo-gs")),
+        ),
+        (
+            "leading dash",
+            with(&set_name(0, b"-logs")),
+            with(&set_name(0, b"0logs")),
+        ),
+        (
+            "trailing dot",
+            with(&set_name(0, b"logs.")),
+            with(&set_name(0, b"logs.9")),
+        ),
+        (
+            "non-ASCII",
+            with(&set_name(0, b"l\xc3\xa9gs")),
+            with(&set_name(0, b"legs")),
+        ),
+        // strictly ascending by bytes
+        ("out of order", with(&|b| b.swap(0, 1)), with(&|_| ())),
+        (
+            "duplicate",
+            with(&set_name(1, b"logs-2026")),
+            with(&set_name(1, b"logs-2027")),
+        ),
+        // created_at_ns >= 0
+        (
+            "negative time",
+            with(&|b| b[0].created_at_ns = -1),
+            with(&|b| b[0].created_at_ns = 0),
+        ),
+        // at most 256
+        (
+            "257 buckets",
+            ListBucketsAnswer {
+                buckets: (0..=LIST_BUCKETS_MAX)
+                    .map(|i| ListedBucket {
+                        name: format!("bucket-{i:03}").into_bytes(),
+                        ..list_buckets_answer().buckets[0].clone()
+                    })
+                    .collect(),
+            },
+            ListBucketsAnswer {
+                buckets: (0..LIST_BUCKETS_MAX)
+                    .map(|i| ListedBucket {
+                        name: format!("bucket-{i:03}").into_bytes(),
+                        ..list_buckets_answer().buckets[0].clone()
+                    })
+                    .collect(),
+            },
+        ),
+    ];
+    for (what, deny, preserve) in pairs {
+        assert!(deny.check_shape().is_err(), "{what}: accepted");
+        assert!(
+            encode_list_buckets_answer(&deny).is_err(),
+            "{what}: encoded"
+        );
+        preserve
+            .check_shape()
+            .unwrap_or_else(|e| panic!("{what}: the legal neighbour refused: {}", e.why));
+        let bytes = encode_list_buckets_answer(&preserve).unwrap();
+        assert_eq!(
+            decode_list_buckets_answer(&bytes).unwrap(),
+            preserve,
+            "{what}"
+        );
+    }
+    // policy_generation: the type cannot hold 0, so the pair is made on the wire. DENY 0 (absent in proto3, and the
+    // owner's fence is required); PRESERVE 1, which decodes to exactly 1 and re-encodes byte for byte
+    let mirror = |g: u64| {
+        use prost::Message;
+        let mut w = nv_stx_metadata::lb_adapter::wire::pb::ListBucketsAnswer::decode(
+            encode_list_buckets_answer(&list_buckets_answer())
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        w.buckets[0].policy_generation = g;
+        w.encode_to_vec()
+    };
+    let e = decode_list_buckets_answer(&mirror(0)).unwrap_err();
+    assert_eq!(e.why, "policy_generation absent or 0");
+    let one = mirror(1);
+    let a = decode_list_buckets_answer(&one).unwrap();
+    assert_eq!(a.buckets[0].policy_generation.get(), 1);
+    assert_eq!(encode_list_buckets_answer(&a).unwrap(), one);
+    // and it is rendered: it is a generation, not customer data
+    assert!(format!("{:?}", a.buckets[0]).contains("policy_generation: 1"));
+    // the empty answer is legal and encodes as zero bytes
+    let empty = ListBucketsAnswer { buckets: vec![] };
+    assert!(encode_list_buckets_answer(&empty).unwrap().is_empty());
+    assert_eq!(decode_list_buckets_answer(&[]).unwrap(), empty);
 }

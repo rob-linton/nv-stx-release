@@ -187,7 +187,8 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
                         MetaRequest::ResolveRead(b)
                         | MetaRequest::LookupCredential(b)
                         | MetaRequest::ReadPolicyState(b)
-                        | MetaRequest::ListObjects(b),
+                        | MetaRequest::ListObjects(b)
+                        | MetaRequest::ListBuckets(b),
                     ) => same_as_seam_03(want, b),
                     Err(e) => e.name().to_owned(),
                 }

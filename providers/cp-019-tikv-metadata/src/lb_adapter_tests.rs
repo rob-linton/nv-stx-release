@@ -1176,13 +1176,18 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
             other => panic!("method {m}: {other:?}"),
         }
     }
-    // method 10 (ListObjects, XO ruling R1) is served: a body of another method is its malformed request, before any read
-    match run(a.serve_meta(&lb(), 10, &req)) {
-        Err(ServeMetaError::Failed(e)) => assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE),
-        other => panic!("method 10: {other:?}"),
+    // methods 10 (ListObjects, XO ruling R1) and 11 (ListBuckets, bucket ops PR2a) are served: a body of another method
+    // is their malformed request, before any read
+    for m in [10, 11] {
+        match run(a.serve_meta(&lb(), m, &req)) {
+            Err(ServeMetaError::Failed(e)) => {
+                assert_eq!(e.code(), err::ERR_MALFORMED_MESSAGE, "{m}")
+            }
+            other => panic!("method {m}: {other:?}"),
+        }
     }
     // DENY: reserved ID 5 and IDs that are not C2 methods are SEAM-08's METHOD_UNSUPPORTED, never a SEAM-20 code
-    for m in [0, 5, 11, u16::MAX] {
+    for m in [0, 5, 12, u16::MAX] {
         assert!(
             matches!(
                 run(a.serve_meta(&lb(), m, &req)),

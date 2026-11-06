@@ -163,6 +163,28 @@ message ListObjectsAnswer {
   optional bytes next_continuation = 4;
 }
 
+// ListBuckets (C2 method 11): the namespace's buckets for a ListBuckets request; nv-stx-lb filters them per bucket.
+// Like ListObjects, no capability: the adapter derives the scope from the verified context.
+message ListBucketsRequest {
+  LbVerifiedContext ctx = 1;
+}
+
+// One listed bucket: the BucketRecord 0x03 fields a ListBuckets entry renders.
+message ListedBucket {
+  bytes bucket_id = 1;              // BucketId, 16 bytes, non-zero
+  bytes name = 2;                   // 3..=63 bytes: lowercase a-z, 0-9, '.', '-'; first and last alphanumeric
+  bytes owner_principal = 3;        // PrincipalId, 16 bytes, non-zero
+  int64 created_at_ns = 4;          // Unix nanoseconds, >= 0
+  uint64 policy_generation = 5;     // the BucketPolicy(bucket_id) guard read in the answer's snapshot (stripe 0, =
+                                    // BucketRecord.bucket_policy_generation): the fence on owner_principal; >= 1
+}
+
+// Every bucket of the namespace, at most 256, names strictly ascending by bytes (so unique). An empty namespace
+// encodes as zero bytes. The encoded answer fits 49,152 bytes (one 64 KiB frame with its envelope).
+message ListBucketsAnswer {
+  repeated ListedBucket buckets = 1;
+}
+
 message ResolveReadRequest {
   LbVerifiedContext ctx = 1;      // required
   bytes bucket = 2;               // BucketId

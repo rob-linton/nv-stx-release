@@ -57,6 +57,7 @@ fn request_bounds_at_their_edges() {
         (method::LOOKUP_CREDENTIAL, Req::LookupCredential, MAX_LOOKUP_CREDENTIAL),
         (method::READ_POLICY_STATE, Req::ReadPolicyState, MAX_READ_POLICY_STATE),
         (method::LIST_OBJECTS, Req::ListObjects, MAX_LIST_OBJECTS),
+        (method::LIST_BUCKETS, Req::ListBuckets, MAX_LIST_BUCKETS),
     ];
     for (m, body, max) in cases {
         // PRESERVE at the bound; DENY one byte over it, and empty.
@@ -78,6 +79,22 @@ fn request_bounds_at_their_edges() {
             "{m} empty"
         );
     }
+    // DENY: a ListObjects body under method 11, and a ListBuckets body under method 10; PRESERVE: each under its own
+    let e = envelope(method::LIST_BUCKETS, Req::ListObjects(vec![1; 8]));
+    assert_eq!(
+        validate_meta_envelope(&e, negotiated()).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let e = envelope(method::LIST_OBJECTS, Req::ListBuckets(vec![1; 8]));
+    assert_eq!(
+        validate_meta_envelope(&e, negotiated()).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let e = envelope(method::LIST_BUCKETS, Req::ListBuckets(vec![1; 8]));
+    assert!(matches!(
+        validate_meta_envelope(&e, negotiated()),
+        Ok(MetaRequest::ListBuckets(b)) if b == [1; 8]
+    ));
 }
 
 #[test]
@@ -146,6 +163,7 @@ fn response_bounds_and_a_foreign_body_put_back() {
         (method::LOOKUP_CREDENTIAL, Resp::CredentialAnswer, MAX_CREDENTIAL_ANSWER),
         (method::READ_POLICY_STATE, Resp::PolicyStateAnswer, MAX_POLICY_STATE_ANSWER),
         (method::LIST_OBJECTS, Resp::ListObjectsAnswer, MAX_LIST_OBJECTS_ANSWER),
+        (method::LIST_BUCKETS, Resp::ListBucketsAnswer, MAX_LIST_BUCKETS_ANSWER),
     ];
     let resp = |b| ResponseEnvelope {
         status: 0,
@@ -173,6 +191,28 @@ fn response_bounds_and_a_foreign_body_put_back() {
         .map(|b| b.len())
         .map_err(ExecError::name),
         Ok(0)
+    );
+    // An empty namespace's ListBuckets answer is zero proto bytes and is taken too.
+    assert_eq!(
+        take_response_body(
+            &mut resp(Resp::ListBucketsAnswer(vec![])),
+            method::LIST_BUCKETS
+        )
+        .map(|b| b.len())
+        .map_err(ExecError::name),
+        Ok(0)
+    );
+    // A ListObjects body on a ListBuckets response (and the reverse) is a mismatch, left in place.
+    let mut r = resp(Resp::ListObjectsAnswer(vec![1; 4]));
+    assert_eq!(
+        take_response_body(&mut r, method::LIST_BUCKETS).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    assert_eq!(r.body, Some(Resp::ListObjectsAnswer(vec![1; 4])));
+    let mut r = resp(Resp::ListBucketsAnswer(vec![1; 4]));
+    assert_eq!(
+        take_response_body(&mut r, method::LIST_OBJECTS).map_err(ExecError::name),
+        Err("BodyMismatch")
     );
     assert_eq!(
         take_response_body(&mut resp(Resp::LbReadPlan(vec![])), method::RESOLVE_READ)
@@ -247,10 +287,11 @@ const ORACLE: [(&str, u32, u32); 44] = [
 ];
 
 /// Every other C2 method ID, assigned or not (2, 3, 6, 7 and 9 have no wire body yet; 5 is reserved forever; 10 is
-/// the next free ID), plus the two META methods 4 and 8.
-const NOT_RESOLVE_READ: [u32; 10] = [
+/// ListObjects; 12 is the next free ID), plus the META methods 4, 8 and 11.
+const NOT_RESOLVE_READ: [u32; 12] = [
     method::LOOKUP_CREDENTIAL,
     method::READ_POLICY_STATE,
+    method::LIST_BUCKETS,
     2,
     3,
     5,
@@ -258,6 +299,7 @@ const NOT_RESOLVE_READ: [u32; 10] = [
     7,
     9,
     10,
+    12,
     u32::MAX,
 ];
 

@@ -712,6 +712,133 @@ fn assert_list_answered(a: &Answer, d: &Double, authorities: usize, what: &str) 
     assert_eq!(lists, 1, "{what}: exactly one ListObjects");
 }
 
+/// The bucket names of a served `ListAllMyBucketsResult`, in document order.
+fn listed_names(a: &Answer) -> Vec<String> {
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    assert!(body.contains("<ListAllMyBucketsResult"), "{body}");
+    body.split("<Name>")
+        .skip(1)
+        .map(|s| s.split("</Name>").next().unwrap().to_owned())
+        .collect()
+}
+
+/// ListBuckets (bucket ops PR2a; SEAM-14 §3.11.1 rule 3): `s3:ListBuckets` evaluated per bucket.
+/// PRESERVE: the owner sees exactly their own buckets of the endpoint's namespace, in name order, with their creation
+/// time and the endpoint's region; the other principal sees exactly theirs.
+/// DENY: neither sees the other's bucket, and nobody sees namespace B's bucket (`b`, the owner's own there): every META
+/// envelope, the list's included, carries namespace A.
+#[test]
+fn list_buckets_answers_only_the_callers_own_buckets_of_the_endpoints_namespace() {
+    let ls = |akid, secret| signed_at("GET", NAME, "/", &[], akid, secret, 0);
+    let mut d = world();
+    d.buckets.push((A, b"theirs".to_vec(), OTHER));
+    let (a, d) = answers(
+        "p-lsb",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, ls(OWNER_KEY, SECRET)),
+            (NAME, ls(OTHER_KEY, OTHER_SECRET)),
+        ],
+    );
+    for (x, who) in a.iter().zip(["the owner", "the other principal"]) {
+        assert_eq!(
+            (x.response.status, x.stage, x.code.error(), x.op),
+            (200, Stage::Served, None, Some(S3OperationId::ListBuckets)),
+            "PRESERVE {who}: served, got {:?}",
+            x.code.name()
+        );
+        assert_eq!(x.response.header("content-type"), Some("application/xml"));
+    }
+    assert_eq!(
+        listed_names(&a[0]),
+        ["own", "own2"],
+        "the owner's own, in A only"
+    );
+    assert_eq!(
+        listed_names(&a[1]),
+        ["theirs"],
+        "the other principal's own only"
+    );
+    let body = String::from_utf8(a[0].response.body.clone()).unwrap();
+    assert!(
+        body.contains("<CreationDate>2026-11-06T00:00:00.000Z</CreationDate>")
+            && body.contains(&format!("<BucketRegion>{REGION}</BucketRegion>"))
+            && body.contains(&format!(
+                "<Owner><ID>{}</ID></Owner>",
+                PrincipalId::from_bytes(OWNER).unwrap()
+            )),
+        "{body}"
+    );
+    assert_eq!(d.calls(double::LIST_BUCKETS), 2, "one C2 list per request");
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+    // the namespace read names no bucket: NsPolicy stripe 0 and the three keys needing no bucket ID
+    use nv_stx_types::PolicyGuardKey as K;
+    let keys = d.policy_keys.lock().unwrap();
+    assert!(
+        keys.iter().all(|k| k.len() == 4
+            && k.contains(&K::NsPolicy { stripe: 0 })
+            && !k.iter().any(|k| matches!(k, K::BucketPolicy { .. }))),
+        "{keys:?}"
+    );
+}
+
+/// ListBuckets with a principal owning no bucket in the namespace is the empty list, never an error (PRESERVE), and
+/// a restricted credential is refused 403 `AUZ_DENIED` before any list (DENY; SEAM-14 §3.8 check 6: no answered bucket
+/// matches any restriction), the same for a key restricted to the owner's own bucket and one restricted to nothing.
+#[test]
+fn list_buckets_is_empty_for_a_principal_without_buckets_and_denied_to_a_restricted_key() {
+    let ls = |akid, secret| signed_at("GET", NAME, "/", &[], akid, secret, 0);
+    let (a, d) = answers(
+        "p-lsb-deny",
+        world(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, ls(OTHER_KEY, OTHER_SECRET)),
+            (NAME, ls(GET_ONLY_KEY, SECRET)),
+            (NAME, ls(EMPTY_KEY, SECRET)),
+        ],
+    );
+    assert_eq!((a[0].response.status, a[0].stage), (200, Stage::Served));
+    assert!(listed_names(&a[0]).is_empty(), "no bucket of the other's");
+    for (x, what) in a[1..]
+        .iter()
+        .zip(["a key restricted to own", "an empty restriction"])
+    {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    assert_eq!(
+        d.calls(double::LIST_BUCKETS),
+        1,
+        "the restricted keys reach no list"
+    );
+}
+
+/// A ListBuckets with a body is refused 501 before any lookup (SEAM-07 §3.8 row 1, CP-021's `list_buckets_args`).
+#[test]
+fn list_buckets_with_a_body_is_refused_before_any_lookup() {
+    let bad = signed_at(
+        "GET",
+        NAME,
+        "/",
+        &[("content-length", "3")],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-lsb-body", world(), bad);
+    assert_eq!(a.response.status, 501, "{:?}", a.code.name());
+    assert_eq!(a.stage, Stage::Parse);
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+}
+
 /// SEAM-07 §3.13: a continuation token that cannot be one is refused 400 before any metadata call.
 #[test]
 fn ct_s3_50_a_bad_list_token_is_refused_before_any_lookup() {
@@ -1841,12 +1968,14 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         let (op, answer) = authenticate_head(BoottimeClock, &fetch, &head, |adapter, p, ev| {
             let ev =
                 ev.unwrap_or_else(|e| panic!("{want:?}: authenticated: {:?}", e.error().code()));
-            // ListObjectsV2 and HeadBucket are never normalized (neither is relayed): their oracles are CP-021's
-            // query parser and HeadBucket checks
+            // ListObjectsV2, HeadBucket and ListBuckets are never normalized (none is relayed): their oracles are
+            // CP-021's query parser, HeadBucket checks and ListBuckets checks
             let served = if p.op() == O::ListObjectsV2 {
                 nv_stx_cp_021_s3::list::list_v2_args(p).map(|_| ())
             } else if p.op() == O::HeadBucket {
                 nv_stx_cp_021_s3::adapter::head_bucket_args(p)
+            } else if p.op() == O::ListBuckets {
+                nv_stx_cp_021_s3::bucket::list_buckets_args(p)
             } else {
                 adapter.normalize(p, &ev).map(|_| ())
             };

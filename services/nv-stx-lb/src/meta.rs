@@ -1,6 +1,7 @@
 //! The lb's C2 META client (WP-D0-16 P5-3d-1; plan `PLANS/implementation/notes/WP-D0-16-P5-3d-s3-pipeline.md` §3
 //! P5-3d-1): `LookupCredential` (method 4), `ReadPolicyState` (method 8, only with feature bit 15 negotiated),
-//! `ResolveRead` (method 1) and `ListObjects` (method 10), each one unary stream on the storage session
+//! `ResolveRead` (method 1), `ListObjects` (method 10) and `ListBuckets` (method 11), each one unary stream on the
+//! storage session
 //! ([`crate::session::streams`]).
 //!
 //! Each call, in order, through the owners' code and never a second copy of it:
@@ -26,8 +27,8 @@ use nv_stx_errors::map::rpc::{Call, DecodedStatus, decode_missing, decode_status
 use nv_stx_errors::{Deadline, ErrorCode, HopReserve, NvStxError, auz, err, md};
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CredentialAnswer, LbReadPlan, ListObjects, ListObjectsAnswer, LookupCredential,
-    PolicyStateAnswer, ReadPolicyState, ResolveRead,
+    CredentialAnswer, LbReadPlan, ListBuckets, ListBucketsAnswer, ListObjects, ListObjectsAnswer,
+    LookupCredential, PolicyStateAnswer, ReadPolicyState, ResolveRead,
 };
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
@@ -182,6 +183,24 @@ impl MetaError {
         }
     }
 }
+
+impl MetaError {
+    /// The SEAM-20 code of a C2 `ListBuckets` that failed this way: a guard that moved since the read and a namespace
+    /// over the listing bound pass through; the rest as [`MetaError::policy_code`].
+    pub(crate) fn bucket_list_code(&self) -> ErrorCode {
+        match self {
+            MetaError::Peer { error, .. } if BUCKET_LIST_PEER_CODES.contains(&error.code) => {
+                error.code
+            }
+            other => other.policy_code(),
+        }
+    }
+}
+
+/// The codes a `ListBuckets` answers non-`OK` with beyond [`POLICY_PEER_CODES`] (CP-019 `lb_adapter_buckets`): a policy
+/// guard that no longer matches the read, and a namespace holding more buckets than one answer lists.
+pub(crate) const BUCKET_LIST_PEER_CODES: [ErrorCode; 2] =
+    [auz::AUZ_POLICY_CHANGED, md::MD_BOUND_EXCEEDED];
 
 /// The codes a `ListObjects` answers non-`OK` with beyond [`POLICY_PEER_CODES`] (CP-019 `lb_adapter_list`): every
 /// continuation-token failure (SEAM-07 §3.13, rendered 400 `InvalidArgument`), a policy guard that no longer matches the
@@ -474,6 +493,48 @@ impl MetaClient {
             ));
         }
         Ok(a)
+    }
+
+    /// C2 `ListBuckets` (method 11, bucket ops PR2a; read-only, no capability): every bucket of the verified context's
+    /// namespace with its owner, which the pipeline filters per bucket (SEAM-14 §3.11.1 rule 3).
+    ///
+    /// # Errors
+    /// [`MetaError`].
+    pub(crate) async fn list_buckets(
+        &self,
+        h: &MetaHeader,
+        req: &ListBuckets,
+    ) -> Result<ListBucketsAnswer, MetaError> {
+        // SEAM-08 INV-RPC-01: the stream binds the namespace of the verified context it carries
+        let s = &req.ctx.scope;
+        if h.scope.namespace.as_slice() != s.namespace.as_bytes().as_slice()
+            || h.scope.tenant.as_slice() != s.tenant.as_bytes().as_slice()
+        {
+            return Err(refused(
+                RpcStatus::NamespaceMismatch,
+                "the envelope scope is not the verified context's namespace",
+            ));
+        }
+        let body = wire::encode_list_buckets(req).map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ListBuckets request is outside its SEAM-03 shape",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::LIST_BUCKETS,
+                proto::envelope::Body::ListBuckets(body),
+            )
+            .await?;
+        // SEAM-03 INV-MD-34: names valid and strictly ascending, at most LIST_BUCKETS_MAX, checked by the decoder
+        wire::decode_list_buckets_answer(&bytes).map_err(|_| {
+            fail(
+                method::LIST_BUCKETS,
+                malformed("the ListBucketsAnswer is outside its SEAM-03 shape"),
+            )
+        })
     }
 
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps

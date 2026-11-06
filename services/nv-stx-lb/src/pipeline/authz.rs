@@ -31,7 +31,7 @@ use nv_stx_kernel::authority::{
     EndpointFacts, PolicyViewParts, S3AuthorityInput, S3EvidenceFacts, accept_decision,
 };
 use nv_stx_metadata::authority::{stripe_from_digest, stripe_hash_input};
-use nv_stx_metadata::lb_adapter::{GuardRead, PolicyStateAnswer, ReadPolicyState};
+use nv_stx_metadata::lb_adapter::{GuardRead, ListedBucket, PolicyStateAnswer, ReadPolicyState};
 use nv_stx_s3::op::{S3OperationId, VerifiedRequestEvidence};
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
 use nv_stx_types::context::StorageFormatVersion;
@@ -53,6 +53,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // HeadBucket is authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket => Some("s3:ListBucket"),
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
+        // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
+        S3OperationId::ListBuckets => Some("s3:ListBuckets"),
         _ => None,
     }
 }
@@ -407,32 +409,7 @@ pub(crate) fn decide(
     let Some(bucket) = answer.bucket.as_ref() else {
         return Err(internal("bucket"));
     };
-    // SEAM-14 INV-AUZ-30: the credential read now is the generation verified, neither ahead nor behind (CT-AUZ-26)
-    let credential_key = PolicyGuardKey::Credential {
-        credential: ev.credential,
-    };
-    match answer.guards.iter().find(|(k, _)| *k == credential_key) {
-        Some((_, GuardRead::Present(g))) if g.get() == ev.credential_generation.get() => {}
-        Some((_, GuardRead::Present(_))) => {
-            tracing::debug!("the credential's generation moved since its signature was verified");
-            return Err(auz::AUZ_POLICY_CHANGED);
-        }
-        _ => return Err(internal("credential guard")),
-    }
-    // (SEAM-03 0.32) The fence: the decision binds exactly the PrincipalMirror(p) generation the grant's facts were
-    // read at (CredentialAnswer field 10); a mirror that moved since (kind, home or membership changed) is the credential
-    // generation's case, AUZ_POLICY_CHANGED, so facts cached as Active are never bound after a deactivation
-    let mirror_key = PolicyGuardKey::PrincipalMirror {
-        principal: ev.principal,
-    };
-    match answer.guards.iter().find(|(k, _)| *k == mirror_key) {
-        Some((_, GuardRead::Present(g))) if *g == parts.grant.facts.mirror_generation => {}
-        Some((_, GuardRead::Present(_))) => {
-            tracing::debug!("the principal's mirror moved since the grant's facts were read");
-            return Err(auz::AUZ_POLICY_CHANGED);
-        }
-        _ => return Err(internal("principal mirror guard")),
-    }
+    check_fences(parts, answer)?;
     let action_text = action_of(parts.op).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
@@ -442,54 +419,7 @@ pub(crate) fn decide(
     }
     // the kernel facts: the evidence (verify's output), the verified grant, and read #2's view (R4-L2)
     let view = &answer.namespace_authority;
-    let endpoint = EndpointFacts {
-        binding: parts.endpoint.binding,
-        scope,
-        cluster: parts.cluster,
-    };
-    let policy = CheckedPolicyFacts::check(
-        PolicyViewParts {
-            scope,
-            endpoint: nv_stx_types::context::EndpointBinding {
-                endpoint: ev.endpoint,
-                generation: ev.endpoint_generation,
-            },
-            profile: NamespaceProfileRef {
-                profile_id: view.profile_id,
-                profile_version: view.profile_version,
-                trust_class: view.trust_class,
-            },
-            policy_generation: view.policy_generation,
-            storage_format: StorageFormatVersion(view.storage_format_version.get()),
-            namespace_epoch: view.namespace_epoch,
-        },
-        &endpoint,
-    )
-    .map_err(authority_code)?;
-    let input = S3AuthorityInput::bind(
-        S3EvidenceFacts {
-            tenant: ev.tenant,
-            namespace: ev.namespace,
-            endpoint: ev.endpoint,
-            endpoint_generation: ev.endpoint_generation,
-            credential: ev.credential,
-            credential_generation: ev.credential_generation,
-            principal: ev.principal,
-        },
-        CredentialFacts {
-            credential: parts.grant.credential.id,
-            generation: parts.grant.credential.generation,
-            principal: parts.grant.principal,
-            namespace: parts.grant.namespace_id,
-            // (SEAM-03 0.32) The verified grant's own facts (CredentialAnswer fields 7 and 8), never a default; check
-            // 4's membership half ran in `authenticate`, and the kernel refuses a home outside the endpoint's tenant
-            principal_kind: Some(parts.grant.facts.kind),
-            principal_home: Some(parts.grant.facts.home),
-        },
-        policy,
-        endpoint,
-    )
-    .map_err(authority_code)?;
+    let input = bind_input(parts, view)?;
     let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
     // ListObjectsV2 and HeadBucket are bucket-row actions on the bucket (SEAM-14 §3.10); every other served
@@ -528,21 +458,7 @@ pub(crate) fn decide(
         namespace_member: Some(ev.principal),
         guards,
     };
-    let decision = match evaluator.evaluate(&req, &snap) {
-        Ok(d) => d,
-        Err(e) => {
-            let code = auz::AUZ_EVALUATOR_UNAVAILABLE;
-            // SEAM-20 INV-ERR-37: an evaluator error is logged with err.kind and err.code before its 503; no bucket,
-            // key or access key ID
-            tracing::warn!(
-                err.code = code.name(),
-                err.kind = nv_stx_errors::registry::lookup(code).map(|r| r.kind().public_code()),
-                reason = ?e,
-                "the authorization evaluator made no decision; refused 503"
-            );
-            return Err(code);
-        }
-    };
+    let decision = evaluate(evaluator.as_ref(), &req, &snap)?;
     // SEAM-14 INV-AUZ-21: the kernel accepts the decision before any request context exists
     let accepted =
         accept_decision(&input, &snap.guards, &target, &action, &decision).map_err(accept_code)?;
@@ -552,4 +468,277 @@ pub(crate) fn decide(
         bucket: bucket.clone(),
         view: view.clone(),
     })
+}
+
+/// One evaluation; an evaluator error is the 503 `AUZ_EVALUATOR_UNAVAILABLE`, logged.
+fn evaluate(
+    evaluator: &dyn AuthorizationEvaluator,
+    req: &AuthzRequest,
+    snap: &PolicySnapshot,
+) -> Result<nv_stx_auth::decision::AuthzDecision, ErrorCode> {
+    evaluator.evaluate(req, snap).map_err(|e| {
+        let code = auz::AUZ_EVALUATOR_UNAVAILABLE;
+        // SEAM-20 INV-ERR-37: an evaluator error is logged with err.kind and err.code before its 503; no bucket, key or
+        // access key ID
+        tracing::warn!(
+            err.code = code.name(),
+            err.kind = nv_stx_errors::registry::lookup(code).map(|r| r.kind().public_code()),
+            reason = ?e,
+            "the authorization evaluator made no decision; refused 503"
+        );
+        code
+    })
+}
+
+/// Step 6's two fences over a policy answer: the credential at the generation verified, and the principal's mirror at
+/// the generation the grant's facts were read at.
+///
+/// # Errors
+/// `AUZ_POLICY_CHANGED` for either generation moved; `ERR_INTERNAL` for a guard missing from the answer.
+fn check_fences(parts: &DecideParts<'_>, answer: &PolicyStateAnswer) -> Result<(), ErrorCode> {
+    let ev = parts.evidence;
+    let internal = |what: &str| {
+        tracing::error!(what, "an authorized request's target cannot be formed");
+        err::ERR_INTERNAL
+    };
+    // SEAM-14 INV-AUZ-30: the credential read now is the generation verified, neither ahead nor behind (CT-AUZ-26)
+    let credential_key = PolicyGuardKey::Credential {
+        credential: ev.credential,
+    };
+    match answer.guards.iter().find(|(k, _)| *k == credential_key) {
+        Some((_, GuardRead::Present(g))) if g.get() == ev.credential_generation.get() => {}
+        Some((_, GuardRead::Present(_))) => {
+            tracing::debug!("the credential's generation moved since its signature was verified");
+            return Err(auz::AUZ_POLICY_CHANGED);
+        }
+        _ => return Err(internal("credential guard")),
+    }
+    // (SEAM-03 0.32) The fence: the decision binds exactly the PrincipalMirror(p) generation the grant's facts were
+    // read at (CredentialAnswer field 10); a mirror that moved since (kind, home or membership changed) is the credential
+    // generation's case, AUZ_POLICY_CHANGED, so facts cached as Active are never bound after a deactivation
+    let mirror_key = PolicyGuardKey::PrincipalMirror {
+        principal: ev.principal,
+    };
+    match answer.guards.iter().find(|(k, _)| *k == mirror_key) {
+        Some((_, GuardRead::Present(g))) if *g == parts.grant.facts.mirror_generation => Ok(()),
+        Some((_, GuardRead::Present(_))) => {
+            tracing::debug!("the principal's mirror moved since the grant's facts were read");
+            Err(auz::AUZ_POLICY_CHANGED)
+        }
+        _ => Err(internal("principal mirror guard")),
+    }
+}
+
+/// Step 8's kernel facts: the evidence (verify's output), the verified grant and the answer's namespace view, bound.
+///
+/// # Errors
+/// [`authority_code`] of the refusal.
+fn bind_input(
+    parts: &DecideParts<'_>,
+    view: &nv_stx_metadata::lb_adapter::NamespaceAuthorityView,
+) -> Result<S3AuthorityInput, ErrorCode> {
+    let ev = parts.evidence;
+    let scope: NamespaceScope = parts.endpoint.scope;
+    let endpoint = EndpointFacts {
+        binding: parts.endpoint.binding,
+        scope,
+        cluster: parts.cluster,
+    };
+    let policy = CheckedPolicyFacts::check(
+        PolicyViewParts {
+            scope,
+            endpoint: nv_stx_types::context::EndpointBinding {
+                endpoint: ev.endpoint,
+                generation: ev.endpoint_generation,
+            },
+            profile: NamespaceProfileRef {
+                profile_id: view.profile_id,
+                profile_version: view.profile_version,
+                trust_class: view.trust_class,
+            },
+            policy_generation: view.policy_generation,
+            storage_format: StorageFormatVersion(view.storage_format_version.get()),
+            namespace_epoch: view.namespace_epoch,
+        },
+        &endpoint,
+    )
+    .map_err(authority_code)?;
+    S3AuthorityInput::bind(
+        S3EvidenceFacts {
+            tenant: ev.tenant,
+            namespace: ev.namespace,
+            endpoint: ev.endpoint,
+            endpoint_generation: ev.endpoint_generation,
+            credential: ev.credential,
+            credential_generation: ev.credential_generation,
+            principal: ev.principal,
+        },
+        CredentialFacts {
+            credential: parts.grant.credential.id,
+            generation: parts.grant.credential.generation,
+            principal: parts.grant.principal,
+            namespace: parts.grant.namespace_id,
+            // (SEAM-03 0.32) The verified grant's own facts (CredentialAnswer fields 7 and 8), never a default; check
+            // 4's membership half ran in `authenticate`, and the kernel refuses a home outside the endpoint's tenant
+            principal_kind: Some(parts.grant.facts.kind),
+            principal_home: Some(parts.grant.facts.home),
+        },
+        policy,
+        endpoint,
+    )
+    .map_err(authority_code)
+}
+
+/// ListBuckets' one read (bucket ops PR2a): no bucket is named, so the keys are the three that need no bucket ID and
+/// the namespace policy's stripe 0 (SEAM-14 §3.12: a namespace operation has no key's stripe; CP-019 reads stripe 0).
+pub(crate) fn namespace_keys(ev: &VerifiedRequestEvidence) -> Vec<PolicyGuardKey> {
+    let mut keys = vec![PolicyGuardKey::NsPolicy { stripe: 0 }];
+    keys.extend(discovery_keys(ev));
+    keys
+}
+
+/// ListBuckets' `ReadPolicyState`, naming no bucket, with the same one retry in total as [`read_policy_state`].
+///
+/// # Errors
+/// As [`read_policy_state`], less the absent-bucket case.
+pub(crate) async fn read_namespace_policy_state(
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+) -> Result<PolicyStateAnswer, ErrorCode> {
+    let req = ReadPolicyState {
+        endpoint: ev.endpoint,
+        endpoint_generation: ev.endpoint_generation,
+        credential: CredentialRef {
+            id: ev.credential,
+            generation: ev.credential_generation,
+        },
+        guard_keys: namespace_keys(ev),
+        bucket: None,
+    };
+    let mut last = err::ERR_INTERNAL;
+    for _ in 0..ATTEMPTS {
+        // SEAM-14 INV-AUZ-62 OD-AUZ-19: one retry in total, whatever its cause, never unbounded
+        match read(meta, header, &req, 1).await {
+            Ok(answer) => return Ok(answer),
+            Err(Failed::Final(code)) => return Err(client_code(code)),
+            Err(Failed::Retry(code)) => last = code,
+        }
+    }
+    Err(client_code(last))
+}
+
+/// What a ListBuckets' namespace read decided: everything [`NamespaceDecided::allows`] needs to evaluate
+/// `s3:ListBuckets` per candidate bucket.
+pub(crate) struct NamespaceDecided {
+    /// The bound kernel input every per-bucket decision is accepted against.
+    pub(crate) input: S3AuthorityInput,
+    /// The read's guard pairs: the C2 `ListBuckets` context and every per-bucket snapshot.
+    pub(crate) guards: PolicyGuardSet,
+    /// The namespace's authority view, from the same read.
+    pub(crate) view: nv_stx_metadata::lb_adapter::NamespaceAuthorityView,
+    /// The namespace owner (tenant root) the read answered.
+    namespace_owner: Option<nv_stx_types::id::PrincipalId>,
+    /// The evaluator the namespace's persisted selection names.
+    evaluator: Arc<dyn AuthorizationEvaluator>,
+    /// `s3:ListBuckets`.
+    action: ActionId,
+}
+
+/// ListBuckets' decision before the C2 list (SEAM-14 §3.11.1 rule 3): the two fences, binding check 6, the kernel
+/// input and the evaluator. Per-bucket evaluation follows the list ([`NamespaceDecided::allows`]).
+///
+/// # Errors
+/// `AUZ_POLICY_CHANGED`, `AUZ_DENIED` (any restricted credential: SEAM-14 §3.8 check 6, no answered bucket),
+/// `AUZ_NAMESPACE_MISMATCH`, `AUZ_EVALUATOR_UNAVAILABLE` or `ERR_INTERNAL`.
+pub(crate) fn decide_namespace(
+    parts: &DecideParts<'_>,
+    answer: &PolicyStateAnswer,
+) -> Result<NamespaceDecided, ErrorCode> {
+    let internal = |what: &str| {
+        tracing::error!(what, "a namespace request's decision cannot be formed");
+        err::ERR_INTERNAL
+    };
+    // a namespace read names no bucket, so none is answered
+    if answer.bucket.is_some() || parts.key.is_some() {
+        return Err(internal("a bucket in a namespace request"));
+    }
+    check_fences(parts, answer)?;
+    let action_text = action_of(parts.op)
+        .filter(|a| *a == "s3:ListBuckets")
+        .ok_or_else(|| internal("action"))?;
+    // SEAM-14 INV-AUZ-62: check 6 with no answered bucket: every restricted credential is denied, rendered as the
+    // evaluator's deny (SEAM-14 0.27: a per-candidate filter by r.buckets would be a later widening)
+    if !within_restriction(parts.restriction, &[(None, action_text)]) {
+        tracing::debug!("a restricted credential cannot list buckets; denied");
+        return Err(auz::AUZ_DENIED);
+    }
+    let view = &answer.namespace_authority;
+    let input = bind_input(parts, view)?;
+    let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
+    let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
+    Ok(NamespaceDecided {
+        input,
+        guards: present_pairs(&answer.guards)?,
+        view: view.clone(),
+        namespace_owner: answer.namespace_owner,
+        evaluator,
+        action,
+    })
+}
+
+impl NamespaceDecided {
+    /// Whether `s3:ListBuckets` allows the caller to see one listed bucket: evaluated on a `Bucket` target with that
+    /// bucket's owner (SEAM-14 §3.11.1 rule 3: the caller returns only allowed entries; the evaluator never lists), and
+    /// an allow accepted by the kernel against the bound input.
+    ///
+    /// # Errors
+    /// `AUZ_EVALUATOR_UNAVAILABLE`, `AUZ_POLICY_CHANGED` (a decision not bound to the read) or `ERR_INTERNAL`.
+    pub(crate) fn allows(&self, listed: &ListedBucket) -> Result<bool, ErrorCode> {
+        let bucket = listed.bucket;
+        let scope = *self.input.scope();
+        // Per SEAM-03 0.18, the owner is fenced by BucketPolicy(bucket), read with it in the list's snapshot; the decision
+        // binds that pair beside the namespace read's (SEAM-14 INV-AUZ-62: an allow binds every guard it consumed)
+        let mut pairs: Vec<(PolicyGuardKey, core::num::NonZeroU64)> = self
+            .guards
+            .pairs()
+            .filter(|(k, _)| !matches!(k, PolicyGuardKey::BucketPolicy { .. }))
+            .map(|(k, g)| (k.clone(), g))
+            .collect();
+        pairs.push((
+            PolicyGuardKey::BucketPolicy { bucket },
+            listed.policy_generation,
+        ));
+        let guards = PolicyGuardSet::new(pairs).map_err(|_| {
+            tracing::error!("a listed bucket's guard pairs do not form a set");
+            err::ERR_INTERNAL
+        })?;
+        let principal = self.input.principal();
+        let target = AuthzTarget::Bucket(bucket);
+        let req = AuthzRequest {
+            scope,
+            principal,
+            action: self.action.clone(),
+            target: target.clone(),
+        };
+        let snap = PolicySnapshot {
+            scope,
+            bucket: Some(bucket),
+            policy_generation: self.input.policy_generation(),
+            // the owner CP-019 joined (SEAM-03 §3.16) from the bucket's record in the list's snapshot
+            bucket_owner: Some(listed.owner),
+            namespace_owner: self.namespace_owner,
+            bucket_policy: None,
+            // SEAM-14 INV-AUZ-62: membership only for the verified principal (the grant's namespace is the endpoint's)
+            namespace_member: Some(principal),
+            guards,
+        };
+        let decision = evaluate(self.evaluator.as_ref(), &req, &snap)?;
+        match accept_decision(&self.input, &snap.guards, &target, &self.action, &decision) {
+            Ok(_) => Ok(true),
+            // a deny only leaves the bucket out; its reason is never shown (SEAM-14 §3.11.1 rule 6)
+            Err(AcceptRefusal::NotAllowed(_)) => Ok(false),
+            Err(other) => Err(accept_code(other)),
+        }
+    }
 }

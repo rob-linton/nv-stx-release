@@ -67,6 +67,8 @@ use nv_stx_types::{
     NamespaceScope, PolicyGuardKey, ProviderRef, Selection, ServiceInstanceRef, ServiceRole,
 };
 
+#[path = "lb_adapter_buckets.rs"]
+mod buckets;
 #[path = "lb_adapter_list.rs"]
 mod listing;
 #[path = "lb_adapter_resolve.rs"]
@@ -589,6 +591,8 @@ pub mod method {
     pub const READ_TIME_STATE: u16 = 9;
     /// ListObjectsV2 pages (XO ruling R1, 6 November 2026: the next free ID, SEAM-08 §3.20).
     pub const LIST_OBJECTS: u16 = 10;
+    /// The namespace's buckets for ListBuckets (bucket ops PR2a, 6 November 2026: the next free ID, SEAM-08 §3.20).
+    pub const LIST_BUCKETS: u16 = 11;
 }
 
 /// Why `serve_meta` gave no answer.
@@ -1037,6 +1041,11 @@ where
                 .map_err(ServeMetaError::Failed),
             method::LIST_OBJECTS => self
                 .list_objects(peer, body)
+                .await
+                .map(Zeroizing::new)
+                .map_err(ServeMetaError::Failed),
+            method::LIST_BUCKETS => self
+                .list_buckets(peer, body)
                 .await
                 .map(Zeroizing::new)
                 .map_err(ServeMetaError::Failed),

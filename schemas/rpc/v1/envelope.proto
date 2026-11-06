@@ -174,8 +174,9 @@ message Envelope {
     nvstx.md.lb.v1.LookupCredentialRequest lookup_credential = 21; // META 4, <= 512 bytes
     nvstx.md.lb.v1.ReadPolicyStateRequest read_policy_state = 22;  // META 8 (feature bit 15), <= 2048 bytes
     nvstx.md.lb.v1.ListObjectsRequest list_objects = 23;           // META 10 (XO R1, 6 Nov 2026), <= 8192 bytes
+    nvstx.md.lb.v1.ListBucketsRequest list_buckets = 24;           // META 11, <= 4096 bytes
   }
-  reserved 24 to 63;                          // further meta, load and peer bodies (later slices)
+  reserved 25 to 63;                          // further meta, load and peer bodies (later slices)
   bytes ext = 15;                             // reserved ExtensionContext (CONF §1.3 L74); must be empty in baseline
 }
 
@@ -194,6 +195,7 @@ message ResponseEnvelope {
     nvstx.md.lb.v1.CredentialAnswer credential_answer = 20;       // META 4, <= 16384 bytes; holds the scoped signing key
     nvstx.md.lb.v1.PolicyStateAnswer policy_state_answer = 21;    // META 8, <= 32768 bytes
     nvstx.md.lb.v1.ListObjectsAnswer list_objects_answer = 22;    // META 10, <= 49152 bytes; may be empty (an empty page)
+    nvstx.md.lb.v1.ListBucketsAnswer list_buckets_answer = 23;    // META 11, <= 49152 bytes; may be empty (no buckets)
   }
-  reserved 23 to 63;                          // further meta, load and peer results (later slices)
+  reserved 24 to 63;                          // further meta, load and peer results (later slices)
 }

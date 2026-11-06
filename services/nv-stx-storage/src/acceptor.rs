@@ -1514,9 +1514,10 @@ pub(crate) fn meta_response(
             MetaRequest::ResolveRead(b)
             | MetaRequest::LookupCredential(b)
             | MetaRequest::ReadPolicyState(b)
-            | MetaRequest::ListObjects(b) => b,
+            | MetaRequest::ListObjects(b)
+            | MetaRequest::ListBuckets(b) => b,
         };
-        // only 1, 4, 8 and 10 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast (L1)
+        // only 1, 4, 8, 10 and 11 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast (L1)
         let method = u16::try_from(env.method).map_err(|_| {
             (
                 RpcStatus::MethodUnsupported,
@@ -1548,6 +1549,8 @@ pub(crate) fn meta_response(
                 meta::method::LOOKUP_CREDENTIAL => (Body::CredentialAnswer(bytes), None),
                 // XO ruling R1 (6 November 2026): one ListObjectsV2 page; no feature bit
                 meta::method::LIST_OBJECTS => (Body::ListObjectsAnswer(bytes), None),
+                // bucket ops PR2a (6 November 2026): the namespace's buckets for ListBuckets; no feature bit
+                meta::method::LIST_BUCKETS => (Body::ListBucketsAnswer(bytes), None),
                 _ => (
                     Body::PolicyStateAnswer(bytes),
                     Some(FeatureSet::EMPTY.with(Feature::META_POLICY_STATE).into()),
@@ -2052,6 +2055,7 @@ mod tests {
                 meta::method::RESOLVE_READ => Body::ResolveRead(body),
                 meta::method::LOOKUP_CREDENTIAL => Body::LookupCredential(body),
                 meta::method::LIST_OBJECTS => Body::ListObjects(body),
+                meta::method::LIST_BUCKETS => Body::ListBuckets(body),
                 _ => Body::ReadPolicyState(body),
             }),
         }
@@ -2091,6 +2095,7 @@ mod tests {
             (meta::method::LOOKUP_CREDENTIAL, "cred"),
             (meta::method::READ_POLICY_STATE, "state"),
             (meta::method::LIST_OBJECTS, "page"),
+            (meta::method::LIST_BUCKETS, "buckets"),
         ] {
             let host = Recorder::ok(want.as_bytes());
             let r = decode(&meta_response(
@@ -2106,7 +2111,8 @@ mod tests {
                 (meta::method::RESOLVE_READ, Some(Body::LbReadPlan(b)))
                 | (meta::method::LOOKUP_CREDENTIAL, Some(Body::CredentialAnswer(b)))
                 | (meta::method::READ_POLICY_STATE, Some(Body::PolicyStateAnswer(b)))
-                | (meta::method::LIST_OBJECTS, Some(Body::ListObjectsAnswer(b))) => b.clone(),
+                | (meta::method::LIST_OBJECTS, Some(Body::ListObjectsAnswer(b)))
+                | (meta::method::LIST_BUCKETS, Some(Body::ListBucketsAnswer(b))) => b.clone(),
                 (m, other) => panic!("method {m}: {other:?}"),
             };
             assert_eq!(got, want.as_bytes());
@@ -2158,8 +2164,9 @@ mod tests {
             RpcStatus::RequiredFeatureUnknown,
             "ERR_UNSUPPORTED",
         );
-        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 11; 10 is ListObjects since XO ruling R1) are 8
-        for m in [2, 5, 11] {
+        // DENY: C2 methods the skeleton does not carry (2, 5 reserved, 12; 10 is ListObjects since XO ruling R1, 11
+        // ListBuckets since bucket ops PR2a) are 8
+        for m in [2, 5, 12] {
             refused(
                 &ask(Ok(envelope(m, b"r".to_vec())), negotiated()),
                 RpcStatus::MethodUnsupported,

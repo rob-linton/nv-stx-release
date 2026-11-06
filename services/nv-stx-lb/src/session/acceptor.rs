@@ -779,7 +779,8 @@ fn meta(
                 Body::ResolveRead(b)
                 | Body::LookupCredential(b)
                 | Body::ReadPolicyState(b)
-                | Body::ListObjects(b),
+                | Body::ListObjects(b)
+                | Body::ListBuckets(b),
             ) => b.clone(),
             _ => Vec::new(),
         };

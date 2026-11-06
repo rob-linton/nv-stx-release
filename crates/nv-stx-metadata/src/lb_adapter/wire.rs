@@ -38,10 +38,10 @@ use core::num::{NonZeroU16, NonZeroU64};
 
 use super::{
     BucketPolicyState, CandidateHolder, CredentialAnswer, GuardRead, LayoutTag, LbReadPlan,
-    LbVerifiedContext, ListEntry, ListObjects, ListObjectsAnswer, LookupCredential, MembershipFact,
-    NamespaceAuthorityView, PageSummary, PolicyStateAnswer, ReadAudit, ReadPlanToken,
-    ReadPolicyState, ResolveRead, ShapeReject, SigningKey, USER_METADATA_MAX, UserMetadataEntry,
-    release_state_code, release_state_from_code,
+    LbVerifiedContext, ListBuckets, ListBucketsAnswer, ListEntry, ListObjects, ListObjectsAnswer,
+    ListedBucket, LookupCredential, MembershipFact, NamespaceAuthorityView, PageSummary,
+    PolicyStateAnswer, ReadAudit, ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject,
+    SigningKey, USER_METADATA_MAX, UserMetadataEntry, release_state_code, release_state_from_code,
 };
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
@@ -331,6 +331,57 @@ pub mod pb {
         }
     }
 
+    /// `ListBucketsRequest` (C2 method 11).
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ListBucketsRequest {
+        #[prost(message, optional, tag = "1")]
+        pub ctx: Option<LbVerifiedContext>,
+    }
+
+    /// `ListedBucket`. The name is customer data: `Debug` shows only its length.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ListedBucket {
+        #[prost(bytes = "vec", tag = "1")]
+        pub bucket_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub name: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        pub owner_principal: Vec<u8>,
+        #[prost(int64, tag = "4")]
+        pub created_at_ns: i64,
+        #[prost(uint64, tag = "5")]
+        pub policy_generation: u64,
+    }
+
+    impl core::fmt::Debug for ListedBucket {
+        // SEAM-02 INV-DM-34: the bucket name is never rendered; only its length
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ListedBucket")
+                .field("name_len", &self.name.len())
+                .field("created_at_ns", &self.created_at_ns)
+                .field("policy_generation", &self.policy_generation)
+                .finish_non_exhaustive()
+        }
+    }
+
+    /// `ListBucketsAnswer`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct ListBucketsAnswer {
+        #[prost(message, repeated, tag = "1")]
+        pub buckets: Vec<ListedBucket>,
+    }
+
+    impl core::fmt::Debug for ListBucketsAnswer {
+        // SEAM-02 INV-DM-34: names are never rendered; only the count
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("ListBucketsAnswer")
+                .field("buckets", &self.buckets.len())
+                .finish()
+        }
+    }
+
     /// `InstanceRef`, wire-identical to SEAM-08's `nvstx.rpc.v1.InstanceRef` (mirrored, not imported).
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct InstanceRef {
@@ -441,6 +492,8 @@ const OP_POLICY: &str = "ReadPolicyState";
 const OP_RESOLVE: &str = "ResolveRead";
 const OP_LIST: &str = "ListObjects";
 const OP_LIST_ANSWER: &str = "ListObjectsAnswer";
+const OP_BUCKETS: &str = "ListBuckets";
+const OP_BUCKETS_ANSWER: &str = "ListBucketsAnswer";
 
 fn reject(op: &'static str, why: &'static str) -> ShapeReject {
     ShapeReject::shape(op, why)
@@ -1034,6 +1087,100 @@ pub fn decode_list_objects_answer(bytes: &[u8]) -> Result<ListObjectsAnswer, Sha
         common_prefixes: w.common_prefixes,
         is_truncated: w.is_truncated,
         next_continuation: w.next_continuation,
+    };
+    a.check_shape()?;
+    Ok(a)
+}
+
+// --- ListBuckets (C2 method 11) --------------------------------------------------------------------------------------
+
+/// Encodes a `ListBucketsRequest` after its shape check.
+///
+/// # Errors
+/// The request's [`ShapeReject`].
+pub fn encode_list_buckets(r: &ListBuckets) -> Result<Vec<u8>, ShapeReject> {
+    r.check_shape()?;
+    Ok(encode(&pb::ListBucketsRequest {
+        ctx: Some(ctx_to_pb(&r.ctx)),
+    }))
+}
+
+/// Decodes a `ListBucketsRequest` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_list_buckets(bytes: &[u8]) -> Result<ListBuckets, ShapeReject> {
+    let w: pb::ListBucketsRequest = wire(bytes, OP_BUCKETS)?;
+    let ctx = w
+        .ctx
+        .as_ref()
+        .ok_or_else(|| reject(OP_BUCKETS, "ctx is absent"))?;
+    let r = ListBuckets {
+        ctx: ctx_from_pb(ctx, OP_BUCKETS)?,
+    };
+    r.check_shape()?;
+    Ok(r)
+}
+
+/// Encodes a `ListBucketsAnswer` after its shape check.
+///
+/// # Errors
+/// The answer's [`ShapeReject`].
+pub fn encode_list_buckets_answer(a: &ListBucketsAnswer) -> Result<Vec<u8>, ShapeReject> {
+    a.check_shape()?;
+    Ok(encode(&pb::ListBucketsAnswer {
+        buckets: a
+            .buckets
+            .iter()
+            .map(|b| pb::ListedBucket {
+                bucket_id: b.bucket.as_bytes().to_vec(),
+                name: b.name.clone(),
+                owner_principal: b.owner.as_bytes().to_vec(),
+                created_at_ns: b.created_at_ns,
+                policy_generation: b.policy_generation.get(),
+            })
+            .collect(),
+    }))
+}
+
+/// Decodes a `ListBucketsAnswer` and checks its shape.
+///
+/// # Errors
+/// [`ShapeReject`] for any wire, field or shape violation.
+pub fn decode_list_buckets_answer(bytes: &[u8]) -> Result<ListBucketsAnswer, ShapeReject> {
+    let w: pb::ListBucketsAnswer = wire(bytes, OP_BUCKETS_ANSWER)?;
+    // SEAM-03 INV-MD-34: the entry bound holds before any entry is converted
+    if w.buckets.len() > super::LIST_BUCKETS_MAX {
+        return Err(reject(OP_BUCKETS_ANSWER, "more than 256 buckets"));
+    }
+    let a = ListBucketsAnswer {
+        buckets: w
+            .buckets
+            .into_iter()
+            .map(|b| {
+                Ok(ListedBucket {
+                    bucket: id(
+                        &b.bucket_id,
+                        BucketId::from_bytes,
+                        OP_BUCKETS_ANSWER,
+                        "bucket_id is not a 16-byte non-zero id",
+                    )?,
+                    name: b.name,
+                    owner: id(
+                        &b.owner_principal,
+                        PrincipalId::from_bytes,
+                        OP_BUCKETS_ANSWER,
+                        "owner_principal is not a 16-byte non-zero id",
+                    )?,
+                    // SEAM-02 INV-DM-22: the owner's fence is a generation, never 0; absent is refused, never read as
+                    // "no fence"
+                    policy_generation: NonZeroU64::new(b.policy_generation).ok_or_else(|| {
+                        reject(OP_BUCKETS_ANSWER, "policy_generation absent or 0")
+                    })?,
+                    created_at_ns: b.created_at_ns,
+                })
+            })
+            .collect::<Result<_, ShapeReject>>()?,
     };
     a.check_shape()?;
     Ok(a)

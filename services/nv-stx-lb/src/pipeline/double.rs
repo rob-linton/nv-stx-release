@@ -16,7 +16,8 @@ use std::sync::Mutex;
 
 use nv_stx_errors::{ErrorCode, NvStxError};
 use nv_stx_metadata::lb_adapter::{
-    CredentialAnswer, GuardRead, MembershipFact, PolicyStateAnswer, SigningKey, wire,
+    CredentialAnswer, GuardRead, ListBucketsAnswer, ListedBucket, MembershipFact,
+    PolicyStateAnswer, SigningKey, wire,
 };
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
@@ -35,6 +36,10 @@ pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 pub(crate) const READ_POLICY_STATE: u32 = 8;
 /// `ListObjects`: the call of an authorized ListObjectsV2 (XO ruling R1).
 pub(crate) const LIST_OBJECTS: u32 = 10;
+/// `ListBuckets`: the call of an authorized ListBuckets (bucket ops PR2a).
+pub(crate) const LIST_BUCKETS: u32 = 11;
+/// The creation time every listed bucket answers (2026-11-06T00:00:00.000Z).
+pub(crate) const CREATED_AT_NS: i64 = 1_793_923_200_000_000_000;
 
 /// A credential's state at the double.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +344,7 @@ impl Double {
         };
         match method {
             LIST_OBJECTS => list_page(body),
+            LIST_BUCKETS => self.list_buckets(namespace, body),
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
             // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the
@@ -453,6 +459,34 @@ impl Double {
             bytes.to_vec()
         };
         ok(proto::response_envelope::Body::CredentialAnswer(bytes))
+    }
+
+    /// Every bucket of the envelope's namespace, in name order, each with its owner, as CP-019's catalog scan (the
+    /// request's context must name the same namespace; another namespace's buckets are never answered).
+    fn list_buckets(&self, namespace: &[u8], body: &[u8]) -> Vec<u8> {
+        let req = wire::decode_list_buckets(body).expect("harness: the lb's ListBuckets");
+        assert_eq!(
+            req.ctx.scope.namespace.as_bytes().as_slice(),
+            namespace,
+            "harness: the context's namespace is the envelope's"
+        );
+        let mut buckets: Vec<ListedBucket> = self
+            .buckets
+            .iter()
+            .filter(|(ns, _, _)| ns.as_slice() == namespace)
+            .map(|(_, name, owner)| ListedBucket {
+                bucket: BucketId::from_bytes(self.id_of(namespace, name)).expect("bucket id"),
+                name: name.clone(),
+                owner: PrincipalId::from_bytes(*owner).expect("owner"),
+                // the bucket guard's generation, as the double's ReadPolicyState answers it
+                policy_generation: core::num::NonZeroU64::new(1).expect("1"),
+                created_at_ns: CREATED_AT_NS,
+            })
+            .collect();
+        buckets.sort_by(|a, b| a.name.cmp(&b.name));
+        let bytes = wire::encode_list_buckets_answer(&ListBucketsAnswer { buckets })
+            .expect("harness: a bucket list");
+        ok(proto::response_envelope::Body::ListBucketsAnswer(bytes))
     }
 
     fn policy(&self, namespace: &[u8], body: &[u8], index: usize) -> Vec<u8> {
