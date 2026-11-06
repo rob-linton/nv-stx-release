@@ -18,7 +18,7 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
-    RecordId, ReservationId, TenantId,
+    RecordId, ReservationId, TenantId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -27,6 +27,7 @@ use nv_stx_types::{NamespaceScope, PolicyGuardSet, PublicVersionSelector, Versio
 use crate::error::MdCodecError;
 use crate::key::{DomainClass, KeyBuf, esc_into};
 use crate::records::credential;
+use crate::records::multipart;
 use crate::records::policy_state;
 use crate::records::publication::{
     self as bodies, Body, ManifestRootRef, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -935,6 +936,82 @@ impl credential::S3CredentialBody {
         })
     }
 }
+
+/// The multipart family tags (§3.4.4; §3.6.4).
+pub const FAMILY_MULTIPART_UPLOAD: u8 = 0x30;
+pub const FAMILY_MULTIPART_PART: u8 = 0x31;
+
+/// MultipartUpload `0x30` key (§3.4.4): `(bucket_id, upload_id)`. The upload is looked up only under its bucket in the
+/// scope's namespace, so a replayed upload ID from elsewhere finds nothing (SEAM-02 §3.4 `UploadId`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultipartUploadKey {
+    pub bucket: BucketId,
+    pub upload: UploadId,
+}
+
+impl ReadSetKey for MultipartUploadKey {
+    const FAMILY: u8 = FAMILY_MULTIPART_UPLOAD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?.id(self.upload.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// MultipartPart `0x31` key (§3.4.4): `(bucket_id, upload_id, part:u16)`, so one upload's parts are one range ordered
+/// by part number. `part` is a SEAM-02 `PartNumber` (1..=10,000).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultipartPartKey {
+    pub bucket: BucketId,
+    pub upload: UploadId,
+    pub part: u16,
+}
+
+impl ReadSetKey for MultipartPartKey {
+    const FAMILY: u8 = FAMILY_MULTIPART_PART;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: a part number outside SEAM-02 PartNumber never forms a key
+        if !multipart::is_part_number(u32::from(self.part)) {
+            return Err(MdCodecError::KeyMalformed("part outside 1..=10,000").into());
+        }
+        k.id(self.bucket.as_bytes())?
+            .id(self.upload.as_bytes())?
+            .u16(self.part);
+        Ok(())
+    }
+}
+
+read_set_key!(MultipartUploadKey, MultipartPartKey);
+
+macro_rules! multipart_record {
+    ($body:ty, $key:ty, $family:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = $family;
+            const SCHEMA_ID: u16 = <$body as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = multipart::MULTIPART_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(schema_version, multipart::MULTIPART_SCHEMA_VERSION)?;
+                Ok(bodies::decode_body(body)?)
+            }
+        }
+    };
+}
+
+multipart_record!(
+    multipart::MultipartUpload,
+    MultipartUploadKey,
+    FAMILY_MULTIPART_UPLOAD
+);
+multipart_record!(
+    multipart::MultipartPart,
+    MultipartPartKey,
+    FAMILY_MULTIPART_PART
+);
 
 /// §3.7a `HeadCondition`: MD's head-state check. The S3 `If-Match`/`If-None-Match` semantics are SEAM-07's and guard
 /// G3 is SEAM-05's; the kernel maps a `Conditional` onto this, and MD compares stored head state only.
