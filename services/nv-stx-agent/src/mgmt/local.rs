@@ -222,11 +222,15 @@ impl ClaimHost {
             .store
             .append_audit(super::claim_audit::ClaimEvent::Refused { uid, suppressed })
         {
+            // its count is carried into the uid's next record, never dropped uncounted
+            if let Ok(mut f) = self.refusals.lock() {
+                f.unwritten(uid, suppressed);
+            }
             tracing::warn!(
                 f.uid = uid,
                 f.suppressed = suppressed,
                 error = ?e,
-                "local-only refusal: the J1 audit record was not written"
+                "local-only refusal: the J1 audit record was not written; its count moves to the next record"
             );
         }
     }

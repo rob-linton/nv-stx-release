@@ -16,7 +16,8 @@ use super::*;
 use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 
-const NODE_BYTES: [u8; 16] = [7; 16];
+/// The journal's node and the host's: one node, as in the product (the audit-only path refuses another node's event).
+const NODE_BYTES: [u8; 16] = [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
 const PW: &str = "correct horse battery staple";
 const KEY: &str = "ik_0123456789ABCDEFGHJKMNPQRS";
 
@@ -38,10 +39,7 @@ fn tmp(tag: &str) -> TmpDir {
 }
 
 fn node() -> NodeId {
-    let mut b = [0u8; 16];
-    b[0] = 0x40;
-    b[15] = 9;
-    NodeId::from_bytes(b).unwrap()
+    NodeId::from_bytes(NODE_BYTES).unwrap()
 }
 
 /// A claim host over a fresh (or reopened) journal under `d`.
@@ -431,4 +429,50 @@ fn the_claim_route_audits_refusals_folded_and_the_consume_in_its_batch() {
         ev.stream.as_ref().unwrap().scope.as_ref().unwrap().node_id,
         node().as_bytes().to_vec()
     );
+}
+
+/// DENY then ALLOW at the audit share's `mutation-floor` (SEAM-18 §3.9; #1001 review M1, XO order of 7 November 2026):
+/// an ordinary batch is refused there, and a non-root peer's refusal is still recorded, because its record goes through
+/// the journal's audit-only door (`Store::append_audit_event`), not an ordinary batch.
+#[test]
+fn a_refusal_is_recorded_at_the_mutation_floor() {
+    use crate::journal::store::{AUDIT_RECORD, Budgets, JOURNAL_BUDGET, PersistError};
+    use nv_stx_telemetry::audit::kinds::MGT_LOCAL_ONLY_REFUSED;
+    let d = tmp("floor");
+    let budgets = Budgets {
+        journal: JOURNAL_BUDGET,
+        audit: 100_000,
+        reserve: 10_000,
+    };
+    let js = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.0, NODE_BYTES, budgets).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = js.clone();
+    let (h, created) = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap();
+    assert!(created);
+    let h = Arc::new(h);
+    {
+        // harness: 90,000 bytes of audit frames take the audit share to mutation-floor (90 % used)
+        let mut s = js.lock().unwrap();
+        for n in [60_000usize, 30_000] {
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; n - 32])])
+                .unwrap();
+        }
+        assert_eq!(s.usage().audit_used, 90_000, "harness: fixture usage");
+        // DENY: the tier refuses an ordinary batch, which is the path a refusal record must not take
+        assert!(matches!(
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; 10])]),
+            Err(PersistError::AuditReserveFull)
+        ));
+    }
+    let before = js.lock().unwrap().frames().len();
+    // ALLOW: the refusal is answered and its record committed
+    let (status, body) = ask(&h, 1000, &good("admin"));
+    assert_eq!(status, 403, "{body}");
+    let s = js.lock().unwrap();
+    let new: Vec<_> = s.frames()[before..].to_vec();
+    assert_eq!(new.len(), 1, "one frame: the refusal record");
+    assert_eq!(new[0].record_type, AUDIT_RECORD);
+    let ev = nv_stx_telemetry::audit::decode(&new[0].payload).unwrap();
+    assert_eq!(ev.event().kind_code, MGT_LOCAL_ONLY_REFUSED);
 }

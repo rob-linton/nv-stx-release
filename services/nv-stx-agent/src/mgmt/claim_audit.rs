@@ -233,6 +233,19 @@ impl RefusalFold {
             None
         }
     }
+
+    /// The record [`Self::note`] asked for was not written: this refusal and the count it carried fold back into
+    /// `uid`'s open window (or the spill key's), so the key's next record carries them and none is dropped uncounted
+    /// (SEAM-18 §3.7, "Visible loss").
+    pub(crate) fn unwritten(&mut self, uid: u32, suppressed: u32) {
+        let w = match self.keys.get_mut(&uid) {
+            Some(w) => Some(w),
+            None => self.spill.as_mut(),
+        };
+        if let Some(w) = w {
+            w.folded = w.folded.saturating_add(suppressed).saturating_add(1);
+        }
+    }
 }
 
 #[cfg(test)]
