@@ -53,8 +53,9 @@ pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3
 pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
 
 /// Records each GET stream reads ahead of its consumer. 4 lets a single cold stream keep reads in flight while it
-/// sends: b1, 6 November 2026, 64 MiB GET at c1 cold, 219 MiB/s at 2 → 294 MiB/s at 4 (with the read stage reading
-/// side by side, #835). It sizes the pool: see [`GET_POOL_BYTES`].
+/// sends: b1, 6 November 2026, 64 MiB GET at c1 cold, 235 and 213 MiB/s at 2 → 257 and 264 MiB/s at 4 (with the read
+/// stage reading side by side, #835; evidence/verification/2026/get-readahead-4.json). It sizes the pool: see
+/// [`GET_POOL_BYTES`].
 pub(crate) const GET_READAHEAD: usize = 4;
 
 /// The GET engine's read path.
