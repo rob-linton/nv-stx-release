@@ -20,6 +20,8 @@
 //! permit names the part, and commits through [`MdPublisher`]'s `commit_part` instead of publishing; its `Completed`
 //! is `PartStaged`. An ambiguous part commit is not reconciled either (unresolved `IO_COMMIT_AMBIGUOUS`).
 
+use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Instant;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -31,6 +33,7 @@ use nv_stx_format::crc32c::crc32c;
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
+use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::multipart::{self, PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{self, PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::reconcile::{self, CommitTarget, Resolution};
@@ -39,6 +42,7 @@ use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::proto::exec::stream_event::Event;
 use nv_stx_rpc::status::RpcStatus;
+use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
 use nv_stx_types::id::{CommitId, IdEntropy};
 
@@ -53,6 +57,34 @@ pub(crate) const CREDITS: u32 = 4;
 pub(crate) const MAX_WINDOW: usize = 61_440;
 /// The `payload_bind` token's lifetime; the pilot opens no payload channel, so the token is never presented.
 const PAYLOAD_TOKEN_TTL_MS: u32 = 10_000;
+
+/// WP-D0-11 PR-2a: the PUT arm's stage meters (SEAM-18 §3.12.1, `Dir::Write`), exported with the read path's to the
+/// storage spool. `Stage::Stage`: each window the ingest thread wrote durably, its bytes and its write time.
+/// `Stage::Publish`: each completed PUT, its body bytes and the time from the permit to `Completed`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PutMeters {
+    pub(crate) stage: Arc<StageMeter>,
+    pub(crate) publish: Arc<StageMeter>,
+}
+
+impl PutMeters {
+    /// The two meters as exporter sources, each with concurrency 1 (one ingest thread and one permit per PUT; a
+    /// line's busy time then sums over the PUTs the interval served).
+    pub(crate) fn sources(&self) -> [StageSource; 2] {
+        [
+            StageSource {
+                stage: Stage::Stage,
+                concurrency: NonZeroU32::MIN,
+                meter: Arc::clone(&self.stage),
+            },
+            StageSource {
+                stage: Stage::Publish,
+                concurrency: NonZeroU32::MIN,
+                meter: Arc::clone(&self.publish),
+            },
+        ]
+    }
+}
 
 /// The Dispatch stream's events, as the loop carries them.
 pub(crate) trait StreamIo {
@@ -160,6 +192,8 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     pub(crate) rt: &'a tokio::runtime::Handle,
     /// The service's key provider: `Absent` while no key consumer is configured (SEAM-15 §3.9, WP-D0-13 task 7).
     pub(crate) keys: &'a KeyProviderHandle,
+    /// The PUT arm's stage meters (WP-D0-11 PR-2a).
+    pub(crate) meters: &'a PutMeters,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -227,6 +261,7 @@ where
         lb_admission: a.lb_admission,
         publisher: a.publisher,
         rt: a.rt,
+        meters: a.meters,
     };
     let out = serve_put(&mut put, &drive, io);
     release_stream(
@@ -286,6 +321,7 @@ struct Drive<'a, S, G, Pb> {
     lb_admission: AdmissionRef,
     publisher: &'a Pb,
     rt: &'a tokio::runtime::Handle,
+    meters: &'a PutMeters,
 }
 
 /// The accepted PUT's events, from `Accepted` to `Completed` or a failure (module doc).
@@ -326,7 +362,8 @@ where
     }
     // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
     // only after every window before it is written durably
-    let mut next = Some(ingest_body(put, a.session, a.rt, io)?);
+    let (first, body_bytes) = ingest_body(put, a.session, a.rt, io, &a.meters.stage)?;
+    let mut next = Some(first);
     loop {
         let ev = match next.take() {
             Some(ev) => ev,
@@ -361,6 +398,7 @@ where
                     required: false,
                     persisted: Vec::new(),
                 };
+                let permit_at = Instant::now();
                 match a.rt.block_on(put.permit_over_reads(
                     a.session,
                     a.reads,
@@ -371,7 +409,10 @@ where
                     a.publisher,
                     Instant::now(),
                 )) {
-                    PutAnswer::Completed(c) => return Ok(*c),
+                    PutAnswer::Completed(c) => {
+                        a.meters.publish.record(body_bytes, permit_at.elapsed());
+                        return Ok(*c);
+                    }
                     PutAnswer::Refused(r) => return Err(r.into()),
                     PutAnswer::Ignored => {}
                 }
@@ -430,26 +471,33 @@ enum BodyStop {
 /// `fdatasync`. The ingest thread runs [`PutExec::window`] on every window in order (digest, cut, durable record
 /// writes). The first other event is returned only after the ingest thread has written every queued window, so
 /// `StreamEnd` still finds every record durable (SEAM-05 §3.7; SEAM-04 INV-PF-11). A refused window ends the body
-/// with that refusal, exactly as the in-line path did.
+/// with that refusal, exactly as the in-line path did. Each written window is recorded on `meter` (WP-D0-11 PR-2a);
+/// the answer carries the body's written bytes.
 fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     put: &mut PutExec<'_, St, E>,
     session: &ExecSession,
     rt: &tokio::runtime::Handle,
     io: &mut dyn StreamIo,
-) -> Result<px::StreamEvent, PutFailure> {
+    meter: &StageMeter,
+) -> Result<(px::StreamEvent, u64), PutFailure> {
     let (stop, written) = std::thread::scope(|sc| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(INGEST_DEPTH);
         let ingest = &mut *put;
         let worker = std::thread::Builder::new()
             .name("put-ingest".into())
-            .spawn_scoped(sc, move || -> Result<(), PutRefused> {
+            .spawn_scoped(sc, move || -> Result<u64, PutRefused> {
+                let mut bytes = 0u64;
                 for w in rx {
-                    rt.block_on(ingest.window(session, &w, &w.window, Instant::now()))?;
+                    let at = Instant::now();
+                    rt.block_on(ingest.window(session, &w, &w.window, at))?;
+                    let n = u64::try_from(w.window.len()).unwrap_or(u64::MAX);
+                    meter.record(n, at.elapsed());
+                    bytes = bytes.saturating_add(n);
                 }
-                Ok(())
+                Ok(bytes)
             });
         let Ok(worker) = worker else {
-            return (BodyStop::NoThread, Some(Ok(())));
+            return (BodyStop::NoThread, Some(Ok(0)));
         };
         let stop = loop {
             let Ok(ev) = io.recv_event() else {
@@ -477,12 +525,12 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     match (written, stop) {
         // the ingest thread's refusal (it abandoned the PUT) comes first: it is about an earlier window
         (Some(Err(r)), _) => Err(r.into()),
-        (Some(Ok(())), BodyStop::Event(ev)) => Ok(*ev),
-        (Some(Ok(())), BodyStop::Lost) => {
+        (Some(Ok(bytes)), BodyStop::Event(ev)) => Ok((*ev, bytes)),
+        (Some(Ok(_)), BodyStop::Lost) => {
             put.session_lost();
             Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED))
         }
-        (Some(Ok(())), BodyStop::BadWindow) => {
+        (Some(Ok(_)), BodyStop::BadWindow) => {
             put.session_lost();
             Err(failure(
                 RpcStatus::PayloadInvalid,
@@ -490,7 +538,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
             ))
         }
         // a panic in the ingest thread, a thread that could not start, or one that stopped without a refusal
-        (None, _) | (Some(Ok(())), BodyStop::IngestEnded | BodyStop::NoThread) => {
+        (None, _) | (Some(Ok(_)), BodyStop::IngestEnded | BodyStop::NoThread) => {
             tracing::error!("storage: the PUT's ingest thread ended without an answer");
             put.session_lost();
             Err(failure(RpcStatus::Internal, err::ERR_INTERNAL))

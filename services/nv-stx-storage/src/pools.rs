@@ -664,10 +664,14 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
         if let Some(sink) = &self.sink {
             sink.hosted(Arc::clone(&engine) as _, Arc::clone(&store) as _);
         }
-        // WP-D0-11 PR-1: the read path's stage lines to the spool; instrumentation never stops serving
+        // WP-D0-11 PR-1: the read path's stage lines to the spool, and (PR-2a) the sink's PUT-side ones with them;
+        // instrumentation never stops serving
         #[cfg(feature = "bed-config-source")]
         let exporter = self.spool_mount.as_deref().and_then(|mount| {
-            let sources = engine.meters().sources(&GET_READ).to_vec();
+            let mut sources = engine.meters().sources(&GET_READ).to_vec();
+            if let Some(sink) = &self.sink {
+                sources.extend(sink.stage_sources());
+            }
             match spool::start_stage_export(mount, sources, spool::EXPORT_INTERVAL) {
                 Ok(ex) => {
                     tracing::info!(file = ?spool::spool_dir(mount).join(spool::STAGE_FILE), "storage: stage meters to the spool");

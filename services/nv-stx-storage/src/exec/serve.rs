@@ -31,6 +31,7 @@ use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::MetadataScope;
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
+use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck};
 use nv_stx_object_io::pipeline::multipart::{
     CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
@@ -56,7 +57,7 @@ use tokio::runtime::Handle;
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
 use super::entropy::OsEntropy;
 use super::put::engine_status;
-use super::route_put::{MdPublisher, PutArgs, StreamIo, route_put};
+use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
 use super::{
     Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
     LocalExec, SessionParts, UploadOp, WorkerCredits, admit, credits, envelope_scope,
@@ -74,6 +75,12 @@ const PAYLOAD_TTL_MS: u32 = 10_000;
 pub(crate) trait DataSink: Send + Sync {
     /// The GET engine and the opened store it reads, type-erased (the host is generic over both).
     fn hosted(&self, engine: Arc<dyn Any + Send + Sync>, store: Arc<dyn Any + Send + Sync>);
+
+    /// The sink's own stage meters, exported with the GET engine's to the storage spool (WP-D0-11 PR-2a). None by
+    /// default.
+    fn stage_sources(&self) -> Vec<StageSource> {
+        Vec::new()
+    }
 }
 
 /// One namespace's allocation on the open pool, from its `ALLOC.desc`.
@@ -133,6 +140,8 @@ pub(crate) struct ExecHost {
     data: OnceLock<DataPath>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
     keys: KeyProviderHandle,
+    /// The PUT arm's stage meters, exported through [`DataSink::stage_sources`] (WP-D0-11 PR-2a).
+    put_meters: PutMeters,
 }
 
 impl ExecHost {
@@ -170,6 +179,7 @@ impl ExecHost {
             pool_root,
             data: OnceLock::new(),
             keys: KeyProviderHandle::Absent,
+            put_meters: PutMeters::default(),
         }
     }
 }
@@ -199,6 +209,10 @@ impl DataSink for ExecHost {
             pool,
             allocations,
         });
+    }
+
+    fn stage_sources(&self) -> Vec<StageSource> {
+        self.put_meters.sources().to_vec()
     }
 }
 
@@ -522,6 +536,7 @@ impl SessionExec {
             publisher: &publisher,
             rt: &self.host.rt,
             keys: &self.host.keys,
+            meters: &self.host.put_meters,
         };
         match route_put(args, io) {
             Ok(c) => {
