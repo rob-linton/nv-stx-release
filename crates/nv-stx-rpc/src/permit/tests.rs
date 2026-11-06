@@ -127,6 +127,91 @@ fn a_signed_permit_verifies_and_carries_its_key_name() {
     );
 }
 
+/// Pilot multipart, the Part permit target. PRESERVE: a part permit signed under the session key verifies, its MAC input
+/// holds kind 2 then commit ‖ upload ‖ part_number u32 ‖ generation, and `validate_permit_part` passes for the worker's
+/// own target. DENY: each part field changes the tag; another commit is a binding failure; part 0 cannot be encoded;
+/// another upload, part number or generation, or a Put permit, is refused by `validate_permit_part`.
+#[test]
+fn a_part_permit_binds_upload_part_and_generation() {
+    fn part_permit(upload: u8, n: u32, generation: u8, commit: [u8; 16]) -> FinalValidationPermit {
+        let mut p = unsigned();
+        p.target = Some(PermitTarget {
+            kind: Some(permit_target::Kind::Part(PermitPart {
+                commit_id: commit.to_vec(),
+                upload_id: vec![upload; 16],
+                part_number: n,
+                generation: vec![generation; 16],
+            })),
+        });
+        sign_permit(&mut p, &key()).expect("sign");
+        p
+    }
+    let p = part_permit(0xAB, 7, 0x5A, COMMIT);
+    assert_eq!(check(&p, &key()), Ok(()));
+    let m = permit_mac_input(&p).expect("input");
+    let mut want = vec![2u8];
+    want.extend_from_slice(&COMMIT);
+    want.extend_from_slice(&[0xAB; 16]);
+    want.extend_from_slice(&7u32.to_be_bytes());
+    want.extend_from_slice(&[0x5A; 16]);
+    // label 17 ‖ permit_id 16 ‖ tenant 16 ‖ namespace 16, then the target
+    assert_eq!(m.get(65..65 + want.len()), Some(want.as_slice()));
+    let tag = |p: &FinalValidationPermit| p.auth.as_ref().expect("auth").value.clone();
+    let put_tag = tag(&signed());
+    for (what, other) in [
+        ("upload", part_permit(0xAC, 7, 0x5A, COMMIT)),
+        ("part", part_permit(0xAB, 8, 0x5A, COMMIT)),
+        ("generation", part_permit(0xAB, 7, 0x5B, COMMIT)),
+    ] {
+        assert_ne!(tag(&other), tag(&p), "{what}");
+    }
+    assert_ne!(tag(&p), put_tag, "a part never signs as a put");
+    assert_eq!(
+        check(&part_permit(0xAB, 7, 0x5A, [0xC1; 16]), &key()),
+        Err(ExecError::PermitBinding { field: "commit_id" })
+    );
+    let mut zero = unsigned();
+    zero.target = Some(PermitTarget {
+        kind: Some(permit_target::Kind::Part(PermitPart {
+            commit_id: COMMIT.to_vec(),
+            upload_id: vec![0xAB; 16],
+            part_number: 0,
+            generation: vec![0x5A; 16],
+        })),
+    });
+    // with an auth, so the part number is what the input refuses
+    zero.auth = signed().auth;
+    assert_eq!(
+        permit_mac_input(&zero).map_err(ExecError::name),
+        Err("BadCode")
+    );
+    let mine = PartTarget {
+        bucket: vec![0x66; 16],
+        key: b"k".to_vec(),
+        upload_id: vec![0xAB; 16],
+        part_number: 7,
+        declared_len: Some(5),
+        generation: vec![0x5A; 16],
+    };
+    assert_eq!(exec::validate_permit_part(&p, &mine), Ok(()));
+    for (what, other, field) in [
+        ("upload", part_permit(0xAC, 7, 0x5A, COMMIT), "upload_id"),
+        ("part", part_permit(0xAB, 8, 0x5A, COMMIT), "part_number"),
+        (
+            "generation",
+            part_permit(0xAB, 7, 0x5B, COMMIT),
+            "generation",
+        ),
+        ("a put", signed(), "target"),
+    ] {
+        assert_eq!(
+            exec::validate_permit_part(&other, &mine),
+            Err(ExecError::PermitBinding { field }),
+            "{what}"
+        );
+    }
+}
+
 #[test]
 fn every_covered_field_changes_the_tag() {
     // One mutation per covered field. The tag is recomputed honestly under the same key, so a field left out of the

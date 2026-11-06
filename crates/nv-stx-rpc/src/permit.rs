@@ -27,6 +27,8 @@ pub const PERMIT_KEY_REF_LEN: usize = 16;
 pub const PERMIT_TAG_LEN: usize = 32;
 /// `PermitTarget` kind code of a Put in the MAC input.
 const TARGET_PUT: u8 = 1;
+/// `PermitTarget` kind code of a multipart part in the MAC input (pilot).
+const TARGET_PART: u8 = 2;
 
 /// The system RNG failed while generating a permit key ([`PermitKey::generate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,10 +220,29 @@ fn auth_alg1(a: &px::PermitAuth) -> Result<(&[u8], u64), ExecError> {
 /// every integer big-endian at its stated width. `auth.alg` must be 1; `auth.value` is not covered.
 pub fn permit_mac_input(p: &px::FinalValidationPermit) -> Result<Vec<u8>, ExecError> {
     let (key_ref, key_generation) = auth_alg1(need(&p.auth, "auth")?)?;
-    let commit_id = match &need(&p.target, "target")?.kind {
-        Some(px::permit_target::Kind::Put(t)) => id(&t.commit_id, "target.commit_id")?,
+    // the target's bytes after its kind code: a Put's commit; a part's commit ‖ upload_id ‖ part_number u32 ‖
+    // generation (pilot multipart)
+    let mut target = Vec::with_capacity(1 + 3 * ID_LEN + 4);
+    match &need(&p.target, "target")?.kind {
+        Some(px::permit_target::Kind::Put(t)) => {
+            target.push(TARGET_PUT);
+            target.extend_from_slice(id(&t.commit_id, "target.commit_id")?);
+        }
+        Some(px::permit_target::Kind::Part(t)) => {
+            target.push(TARGET_PART);
+            target.extend_from_slice(id(&t.commit_id, "target.commit_id")?);
+            target.extend_from_slice(id(&t.upload_id, "target.upload_id")?);
+            if !(1..=exec::MAX_PART_NUMBER).contains(&t.part_number) {
+                return Err(ExecError::BadCode {
+                    field: "target.part_number",
+                    code: t.part_number,
+                });
+            }
+            target.extend_from_slice(&t.part_number.to_be_bytes());
+            target.extend_from_slice(id(&t.generation, "target.generation")?);
+        }
         None => return Err(ExecError::UnknownVariant { field: "target" }),
-    };
+    }
     let e = need(&p.exec, "exec")?;
     let d = need(&p.digest, "digest")?;
     if d.alg != exec::DIGEST_SHA256 {
@@ -248,8 +269,7 @@ pub fn permit_mac_input(p: &px::FinalValidationPermit) -> Result<Vec<u8>, ExecEr
     m.extend_from_slice(id(&p.permit_id, "permit_id")?);
     m.extend_from_slice(id(&p.tenant, "tenant")?);
     m.extend_from_slice(id(&p.namespace, "namespace")?);
-    m.push(TARGET_PUT);
-    m.extend_from_slice(commit_id);
+    m.extend_from_slice(&target);
     m.extend_from_slice(id(&e.worker, "exec.worker")?);
     m.extend_from_slice(&nonzero(e.instance_generation, "exec.instance_generation")?.to_be_bytes());
     m.extend_from_slice(
