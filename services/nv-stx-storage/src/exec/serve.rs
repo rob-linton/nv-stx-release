@@ -494,6 +494,13 @@ fn code(status: RpcStatus, c: nv_stx_errors::ErrorCode) -> proto::ResponseEnvelo
     failure(status, &NvStxError::builder(c).build())
 }
 
+/// The decline of a GET or PUT while no pool is open (`pools_not_open`): a dependency or startup condition, so SEAM-20's
+/// retryable `ERR_DEPENDENCY_UNAVAILABLE` (503), never `ERR_NOT_AVAILABLE` (a feature not installed: a 501 the client
+/// never retries). The lb passes this code through (#917).
+fn no_open_pool() -> proto::ResponseEnvelope {
+    code(RpcStatus::DeclinedOverload, err::ERR_DEPENDENCY_UNAVAILABLE)
+}
+
 impl SessionExec {
     /// One `Dispatch`'s authority view of `scope` (and `bucket`), read from one CP-019 snapshot.
     fn view(
@@ -525,7 +532,7 @@ impl SessionExec {
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
-            return code(RpcStatus::DeclinedOverload, err::ERR_NOT_AVAILABLE);
+            return no_open_pool();
         };
         let AdmittedTarget::Read { generation } = a.target else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
@@ -637,7 +644,7 @@ impl SessionExec {
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
-            return code(RpcStatus::DeclinedOverload, err::ERR_NOT_AVAILABLE);
+            return no_open_pool();
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         // WP-D0-15 task 5: the write's placement verdict; a refusal is logged with its stored reason, and a capacity
@@ -1335,6 +1342,23 @@ mod tests {
     use super::*;
     use nv_stx_types::id::TenantId;
     use std::cell::Cell;
+
+    /// A GET or PUT while no pool is open is declined as a dependency outage: SEAM-20 kind `dependency_unavailable`,
+    /// retried with backoff, HTTP 503; never `ERR_NOT_AVAILABLE` (`feature_not_installed`, a 501 never retried).
+    #[test]
+    fn a_decline_with_no_open_pool_is_the_retryable_503() {
+        let env = no_open_pool();
+        assert_eq!(env.status, RpcStatus::DeclinedOverload.to_wire());
+        let status = env.error.expect("the decline carries its code");
+        assert_eq!(status.code, err::ERR_DEPENDENCY_UNAVAILABLE.get());
+        assert_ne!(status.code, err::ERR_NOT_AVAILABLE.get());
+        let e = NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build();
+        assert_eq!(e.kind(), nv_stx_errors::ErrorKind::DependencyUnavailable);
+        assert_eq!(e.retry(), nv_stx_errors::RetryClass::Backoff);
+        assert_eq!(status.kind, e.kind() as u32);
+        assert_eq!(status.retry, e.retry() as u32);
+        assert_eq!(nv_stx_errors::map::problem::http_status_of(&e), 503);
+    }
 
     fn ns(b: u8) -> NamespaceId {
         NamespaceId::from_bytes([b; 16]).unwrap()
