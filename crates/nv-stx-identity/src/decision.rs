@@ -6,6 +6,9 @@
 //! rule 2 verification (CT-ID-03, CT-ID-39).
 
 pub mod codec;
+/// The admission signer prototype (WP-M0-17 task 5): the guard, then the signature; only in `verifier` builds.
+#[cfg(feature = "verifier")]
+pub mod signer;
 /// The bed admission-signers file (§3.15a, 0.22): an unsigned development trust root, only in `bed-files` builds.
 #[cfg(feature = "bed-files")]
 pub mod signers;
