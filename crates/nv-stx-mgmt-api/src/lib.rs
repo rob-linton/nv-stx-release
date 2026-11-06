@@ -14,6 +14,7 @@ pub mod auth;
 #[cfg(feature = "dev")]
 pub mod dev;
 pub mod footprint;
+pub mod health;
 pub mod meta;
 pub mod upgrade;
 

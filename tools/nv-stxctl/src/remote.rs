@@ -1,6 +1,10 @@
 //! The remote management client (WP-D0-05 PR-1; SEAM-17 §3.24.1 grammar, SEAM-13 §3.13 `mgmt-tls-v1`).
 //!
-//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> health show`
+//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] health show`
+//!
+//! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
+//!   so it is read only from a file of mode 0600 (SEAM-17 §3.24.1, INV-MGT-37), and never from argv. Without it the
+//!   request carries no `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)).
 //!
 //! - `--ca-file` is the node's `MK` certificate, the file the agent writes as `mgmt-ca.pem`. It names the
 //!   `(NodeId, fingerprint)` pin (`MgmtPin::from_mk_certificate`), and the connection is verified only by SEAM-13's
@@ -14,7 +18,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,12 +27,12 @@ use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::map::problem::Problem;
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
+use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
 /// The usage line.
-pub(crate) const USAGE: &str =
-    "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> health show";
+pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] health show";
 /// Exit 2: usage or request invalid.
 pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 1: internal or unexpected.
@@ -49,6 +53,8 @@ pub(crate) struct Remote {
     pub(crate) port: u16,
     /// The node's `MK` certificate.
     pub(crate) ca_file: PathBuf,
+    /// The session's access token, in a 0600 file.
+    pub(crate) token_file: Option<PathBuf>,
     /// The route.
     pub(crate) path: &'static str,
 }
@@ -81,13 +87,14 @@ pub(crate) fn parse_endpoint(url: &str) -> Option<(String, u16)> {
 /// # Errors
 /// A usage message.
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
-    let (mut endpoint, mut ca_file) = (None, None);
+    let (mut endpoint, mut ca_file, mut token_file) = (None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
         let slot = match a {
             "--endpoint" => &mut endpoint,
             "--ca-file" => &mut ca_file,
+            "--token-file" => &mut token_file,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -103,7 +110,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         }
     }
     let path = match words.as_slice() {
-        ["health", "show"] => "/v1/health",
+        ["health", "show"] => HEALTH_PATH,
         _ => return Err("the only command so far is `health show`".to_owned()),
     };
     let endpoint = endpoint.ok_or("--endpoint is required")?;
@@ -114,6 +121,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         host,
         port,
         ca_file,
+        token_file: token_file.map(PathBuf::from),
         path,
     })
 }
@@ -136,8 +144,34 @@ pub(crate) fn load_pin(r: &Remote) -> Result<MgmtPin, String> {
         .map_err(|_| format!("{shown} is not a node MK certificate (CN mk.<node_id>)"))
 }
 
+/// The access token in `path`: the file must be a regular file of mode 0600 or stricter, holding one token line.
+///
+/// # Errors
+/// A message naming the file, never its content.
+pub(crate) fn load_token(path: &Path) -> Result<String, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let shown = path.display();
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    // SEAM-17 INV-MGT-37: a secret comes from a TTY, a descriptor or a 0600 file, never one others can read
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{shown} must have mode 0600 (no group or other access)"
+        ));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    // one line of visible ASCII: nothing in it can end the Authorization header
+    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!("{shown} must hold exactly one token line"));
+    }
+    Ok(token.to_owned())
+}
+
 /// Sends `GET path` over the pinned connection; returns the status and body.
-fn fetch(r: &Remote, pin: MgmtPin) -> Result<(u16, Vec<u8>), String> {
+fn fetch(r: &Remote, pin: MgmtPin, token: Option<&str>) -> Result<(u16, Vec<u8>), String> {
     let mut cfg = mgmt_client_config(pin).map_err(|e| e.to_string())?;
     // the agent serves HTTP/1.1 only so far
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -159,12 +193,11 @@ fn fetch(r: &Remote, pin: MgmtPin) -> Result<(u16, Vec<u8>), String> {
     } else {
         format!("{}:{}", r.host, r.port)
     };
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nUser-Agent: nv-stxctl/{}\r\n\
-         Connection: close\r\n\r\n",
-        r.path,
-        env!("CARGO_PKG_VERSION")
-    );
+    let agent = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
+    let req = get_request(r.path, &host_header, token, agent).map_err(|e| match e {
+        RequestError::Token => "the token file holds a byte that is not visible ASCII".to_owned(),
+        RequestError::Host => format!("{host_header}: not a valid Host header"),
+    })?;
     tls.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     tls.flush().map_err(|e| e.to_string())?;
     let mut resp = Vec::new();
@@ -224,7 +257,14 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             return EXIT_USAGE;
         }
     };
-    match fetch(r, pin) {
+    let token = match r.token_file.as_deref().map(load_token).transpose() {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    match fetch(r, pin, token.as_deref()) {
         Ok((status, body)) => {
             let _ = writeln!(
                 err,

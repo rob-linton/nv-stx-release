@@ -247,15 +247,15 @@
       "interface_class": "public-management",
       "stage": "M0",
       "state": "implemented-unqualified",
-      "operations": ["local.node.claim"],
-      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once", "ct_mgt_77_the_refusals_answer_before_the_handler_and_never_burn_the_claim", "ct_mgt_77_the_connection_cap_keeps_a_slot_for_uid_0"],
+      "operations": ["local.node.claim", "discovery.health.get"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once", "ct_mgt_77_the_refusals_answer_before_the_handler_and_never_burn_the_claim", "ct_mgt_77_the_connection_cap_keeps_a_slot_for_uid_0", "ct_mgt_70_health_needs_a_session_and_answers_pass", "pinned_tls_then_401_and_foreign_pin_or_h2_refused", "the_token_file_is_0600_and_becomes_the_bearer"],
       "owner": {
         "seam": "SEAM-17",
         "provider": null
       },
       "requirement_refs": ["ADMIN §1.1 L21", "ADMIN §1.1 L46", "SEAM-17 §3.10.5"],
-      "cli_commands": ["nv-stxctl node claim", "nv-stxctl core enable", "nv-stxctl core disable"],
-      "notes": "The zero-plugin host's first claim on agent.mgmt.local (deny: non-root peer 403, a second claim; allow: uid 0 claims once). `core enable|disable` are local/offline and call no route (SEAM-17 §3.24.2). Planned: /v1/capabilities, /v1/health, /v1/readiness, /v1/openapi.json, POST /local/v1/node/claim-info, package inventory/import/install, footprint, /v1/recovery. `nv-stxctl health show` calls GET /v1/health, which is not served yet (rule 2 will report it once CLI call sites are checked)."
+      "cli_commands": ["nv-stxctl node claim", "nv-stxctl health show", "nv-stxctl core enable", "nv-stxctl core disable"],
+      "notes": "The zero-plugin host's first claim on agent.mgmt.local (deny: non-root peer 403, a second claim; allow: uid 0 claims once). GET /v1/health with a session answers {\"status\":\"pass\"} (deny: no session, another node's, a logged-out one; allow: the admin and the restricted claim session); `nv-stxctl health show --token-file` sends the token from a 0600 file. `core enable|disable` are local/offline and call no route (SEAM-17 §3.24.2). Planned: /v1/capabilities, /v1/readiness, /v1/openapi.json, POST /local/v1/node/claim-info, package inventory/import/install, footprint, /v1/recovery."
     },
     {
       "feature_id": "API-B25",
