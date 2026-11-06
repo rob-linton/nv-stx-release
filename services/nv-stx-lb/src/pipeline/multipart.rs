@@ -167,6 +167,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .begin_part(m.eh, parts, target)
                     .await
                     .map_err(exec_err)?;
+                // Per SEAM-07 §3.2 step 7, `100 Continue` only now, after storage's `Accepted` (upload-part waits for it)
+                Self::send_continue(r, body).await?;
                 let (md5, sha256, validated) = self
                     .pump(r, body, validator, left, declared, Sink::Put(&mut put))
                     .await?;
