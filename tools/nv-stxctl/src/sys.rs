@@ -407,13 +407,21 @@ mod tests {
         assert!(PREPARE_BOUND > Duration::from_secs(20));
     }
 
-    /// The production view reads the real process (no override): it runs as its own effective uid and not as
-    /// another.
+    /// The production view reads the real process (no override), against an independent oracle: where a uid map
+    /// exists it runs as its own effective uid and not as another; in a user namespace with no uid map (an empty
+    /// `/proc/self/uid_map`) ownership cannot be established, so both are refused (fail closed).
     #[test]
     fn ct_dep_81_host_proc_runs_as_its_own_uid_only() {
         let proc_ = HostProc::new(&Root::system());
         let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
-        assert_eq!(proc_.runs_as(me), Ok(()));
+        let unmapped = std::fs::read_to_string("/proc/self/uid_map")
+            .map(|m| m.trim().is_empty())
+            .unwrap_or(false);
+        if unmapped {
+            assert!(proc_.runs_as(me).is_err());
+        } else {
+            assert_eq!(proc_.runs_as(me), Ok(()));
+        }
         assert!(proc_.runs_as(me.wrapping_add(1)).is_err());
     }
 
