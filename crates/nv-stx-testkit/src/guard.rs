@@ -2344,7 +2344,7 @@ mod tests {
             reason: "everything".into(),
         }];
         let e = resolve_thermal(&fsp01_readings(), &all_out, &[], 2.0).unwrap_err();
-        // SEAM-19 0.49 (nv-stx's ruling (2)): strengthened, never weakened. The exclude rule now also names every
+        // nv-stx's ruling (2), SEAM-19 0.49: strengthened, never weakened. The exclude rule now also names every
         // fsp01 sensor with a plausible crit of its own (both ASICs, both modules, the Composite, the 16 zones), in
         // reading order, and none without one (nvme1 at 0 K, Sensor 1, the acpitz view); the empty watch set is still
         // refused.
