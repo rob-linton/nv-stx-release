@@ -3215,8 +3215,16 @@ print(json.dumps(out))
     assert_eq!(r["empty"], json!(["membw", "crypto-bench"]), "{r}");
     assert_eq!(r["none"], json!(["membw", "crypto-bench"]));
     assert_eq!(r["full"], json!([]));
-    assert_eq!(r["unlisted"], json!(["crypto-bench"]), "an unlisted tool is unchecked");
-    assert_eq!(r["noexec"], json!(["membw"]), "a `*` (binary mode) listing counts");
+    assert_eq!(
+        r["unlisted"],
+        json!(["crypto-bench"]),
+        "an unlisted tool is unchecked"
+    );
+    assert_eq!(
+        r["noexec"],
+        json!(["membw"]),
+        "a `*` (binary mode) listing counts"
+    );
     // T0's flags, on the storage host, each redirected into the outbox, with T0's per-step budgets
     let calls = r["calls"].as_array().unwrap();
     let cmd = |i: usize| calls[i][1][2].as_str().unwrap().to_owned();
