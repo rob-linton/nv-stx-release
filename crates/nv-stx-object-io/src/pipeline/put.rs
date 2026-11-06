@@ -314,7 +314,9 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
 }
 
 /// The 40-byte SEAM-04 §3.9 PROFILE_CONTEXT value: profile ID, profile version (u64 LE), trust class (u16 LE, 1 for
-/// `trusted-infrastructure`), 14 zero bytes.
+/// `trusted-infrastructure`), 6 reserved zero bytes, and the request's policy generation (u64 LE, ≥ 1 by SEAM-02
+/// INV-DM-22). The value is IN_AAD, so the generation the record was written under is bound into an encrypted
+/// record's associated data from its own stored bytes (§3.11); a reader never compares it with its own generation.
 fn profile_context(ctx: &RequestContext) -> Result<Tlv, NvStxError> {
     let p = ctx.profile();
     let trust: u16 = match p.trust_class {
@@ -326,6 +328,8 @@ fn profile_context(ctx: &RequestContext) -> Result<Tlv, NvStxError> {
     v[..16].copy_from_slice(p.profile_id.as_bytes());
     v[16..24].copy_from_slice(&p.profile_version.get().to_le_bytes());
     v[24..26].copy_from_slice(&trust.to_le_bytes());
+    // Per SEAM-04 §3.9, `policy_generation` is at bytes 32..40 (it was left 0 before 7 November 2026).
+    v[32..40].copy_from_slice(&ctx.policy_generation().get().to_le_bytes());
     Ok(Tlv {
         typ: TLV_PROFILE_CONTEXT,
         flags: TLV_CRITICAL | TLV_IN_AAD,

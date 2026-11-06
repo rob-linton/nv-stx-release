@@ -482,6 +482,15 @@ pub(crate) fn context() -> Arc<RequestContext> {
 }
 
 pub(crate) fn context_with(b: BucketContext, trust_class: TrustClass) -> Arc<RequestContext> {
+    context_at(b, trust_class, 4)
+}
+
+/// [`context_with`] at policy generation `policy`.
+pub(crate) fn context_at(
+    b: BucketContext,
+    trust_class: TrustClass,
+    policy: u64,
+) -> Arc<RequestContext> {
     let auth = AuthenticatedNamespaceAuthority::for_test(
         ns(2),
         Some(EndpointBinding {
@@ -503,7 +512,7 @@ pub(crate) fn context_with(b: BucketContext, trust_class: TrustClass) -> Arc<Req
             profile_version: ProfileVersion::new(3).unwrap(),
             trust_class,
         },
-        PolicyGeneration::new(4).unwrap(),
+        PolicyGeneration::new(policy).unwrap(),
         StorageFormatVersion(1),
         NamespaceEpoch::new(1).unwrap(),
     );
