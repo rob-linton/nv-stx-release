@@ -1,0 +1,30 @@
+x-nv-stx-seam = "SEAM-06"
+x-nv-stx-seam-version = "1.0"
+
+# SEAM-06 locking-fencing codes, domain 0x06 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); SEAM-20 §3.5 reserves
+# 0x06 for LK and names this file). PARTIAL DOMAIN. Meanings: the SEAM-06 §6.2 table; kind and retry: SEAM-20 §3.6's
+# LK rows. Only LK_NAMESPACE_EPOCH_STALE is registered, because the publication guard raises it from WP-D0-13 task 5
+# (the namespace fence and epoch check in the PUT and DELETE transactions; SEAM-06 §3.9 decision table row 1: the
+# namespace is not active or its epoch is not the pinned one). Its ordinal is its §6.2 table position, 6; the other
+# rows are held at their positions (LK_LOCK_HELD 1 … LK_FENCED 5, LK_TOKEN_INVALID 7 …) and are registered only there,
+# so completion is additive and no ordinal here moves. Effect `none`: the guard refuses inside the transaction before
+# anything commits. The S3 rendering is the kind's 503 ServiceUnavailable (SEAM-06 §6.2). The message names no tenant,
+# namespace or epoch (SEAM-20 INV-ERR-05). Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask
+# codegen` (generator `errors-registry`) validates this file (CT-ERR-01) and emits
+# crates/nv-stx-errors/src/generated/lk.rs; never edit the generated file by hand.
+
+domain = 0x06
+prefix = "LK"
+
+[[code]]
+name           = "LK_NAMESPACE_EPOCH_STALE"
+ordinal        = 6
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "lk.namespace_epoch_stale"
+message        = "The namespace is not active at the epoch this request was admitted under; nothing was written."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-06 §6.2 row 6 and §3.9 decision table row 1 (namespace not active or epoch not the pinned one: reject); SEAM-20 §3.6 LK row (stale_generation, refresh); MVP §7 L568"

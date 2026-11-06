@@ -18,9 +18,12 @@
 //! - Errors: an undetermined commit is `MD_AMBIGUOUS_COMMIT`, with the commit ID when there is a marker. A lock or
 //!   write conflict is `MD_CONFLICT`. A lost region, leader or transport is `MD_QUORUM_UNAVAILABLE` (INV-MD-18), never
 //!   success, an empty answer or a local fallback (INV-MD-19).
-//! - Guards: `HeadCondition` locks and compares the object head. NamespaceEpoch (needs SEAM-06 `namespace-fence.v1`),
-//!   PolicyGuards, BindingGeneration, ProviderProfile, QuotaReservation and RecordLive need record bodies SEAM-03 does
-//!   not register yet. They are refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
+//! - Guards: `HeadCondition` locks and compares the object head. `NamespaceEpoch` reads the NamespaceFence `0x0F`
+//!   record (SEAM-06 `namespace-fence.v1`) as a snapshot read, never a lock, and refuses an absent, stale or inactive
+//!   fence with `LK_NAMESPACE_EPOCH_STALE`. `NoWriterLock` locks the WriterLock `0x12` key in `apply`'s one batch and
+//!   refuses a present record with `ERR_FEATURE_DISABLED` (WP-D0-13 task 5). PolicyGuards, BindingGeneration,
+//!   ProviderProfile, QuotaReservation and RecordLive need record bodies SEAM-03 does not register yet. They are
+//!   refused with `ERR_FEATURE_DISABLED` (SEAM-20 OD-ERR-11), never accepted silently.
 //! - `resolve` reads the head, then the version, for `Current` and `Null`. `Id(VersionToken)` needs SEAM-02's
 //!   token-to-generation rule and is refused with `ERR_FEATURE_DISABLED`.
 //! - `read_snapshot` (SEAM-03 0.24 §3.7b) opens one read-only TiKV snapshot at the caller's timestamp or one fresh
@@ -39,17 +42,19 @@ use core::marker::PhantomData;
 use std::time::Instant;
 
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
     CommitOutcome, Guard, GuardedTxn, HeadCondition, MdError, MetadataAuthority, MetadataScope,
-    ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record, RecordKey,
-    TxnOptions, VersionRecordView, Versioned, ambiguous_commit, conflict,
+    NamespaceFenceKey, ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey,
+    Record, RecordKey, TxnOptions, VersionRecordView, Versioned, WriterLockKey, ambiguous_commit,
+    conflict,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::credential::S3CredentialBody;
+use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
 };
@@ -59,6 +64,7 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::value::{
     FLAG_EXTERNAL_BODY, ValueHeader, ValueProtection, decode_value, encode_value,
 };
+use nv_stx_types::generation::NamespaceEpoch;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
@@ -520,6 +526,27 @@ fn unsupported() -> MdError {
     NvStxError::builder(err::ERR_FEATURE_DISABLED).build()
 }
 
+/// SEAM-06 §3.9 decision table row 1: the namespace fence admits a mutation only when its record is present, `Active`
+/// and at the epoch the request was admitted under. Absent, another epoch or any other state is
+/// `LK_NAMESPACE_EPOCH_STALE`; nothing is read as a default.
+pub(crate) fn fence_admits(
+    fence: Option<&NamespaceFence>,
+    expected: NamespaceEpoch,
+) -> Result<(), MdError> {
+    let why = match fence {
+        None => "absent",
+        Some(f) if f.namespace_epoch != expected.get() => "epoch",
+        Some(f) if f.state().ok() != Some(FenceState::Active) => "state",
+        Some(_) => return Ok(()),
+    };
+    // SEAM-06 INV-LK-04: the current namespace epoch is rechecked inside the publication transaction
+    tracing::warn!(
+        cause = why,
+        "cp-019: the namespace fence refuses the mutation (absent, another epoch or not active)"
+    );
+    Err(NvStxError::builder(lk::LK_NAMESPACE_EPOCH_STALE).build())
+}
+
 fn malformed() -> MdError {
     NvStxError::builder(md::MD_VALUE_MALFORMED).build()
 }
@@ -752,6 +779,8 @@ pub struct TikvTxn<'a> {
     txn: Transaction,
     scope: MetadataScope,
     buf: WriteBuffer,
+    /// Keys `Guard::NoWriterLock` requires absent: locked and checked in `apply`'s one batch, with no write.
+    absent: Vec<Vec<u8>>,
     _p: PhantomData<&'a ()>,
 }
 
@@ -782,6 +811,7 @@ impl MetadataAuthority for TikvAuthority {
             txn,
             scope: scope.clone(),
             buf: WriteBuffer::new(&opts),
+            absent: Vec::new(),
             _p: PhantomData,
         })
     }
@@ -911,11 +941,12 @@ impl TikvTxn<'_> {
     async fn apply(&mut self) -> Result<(), MdError> {
         let muts = core::mem::take(&mut self.buf.muts);
         // first-seen order, so the first buffered key stays the transaction's primary lock
-        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(muts.len());
-        let mut seen = std::collections::HashSet::with_capacity(muts.len());
-        for m in &muts {
-            if seen.insert(m.key.as_slice()) {
-                keys.push(m.key.clone());
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(muts.len() + self.absent.len());
+        let mut seen = std::collections::HashSet::with_capacity(muts.len() + self.absent.len());
+        // SEAM-03 INV-MD-16: the NoWriterLock keys join the same locking read, so the guard costs no round trip
+        for k in muts.iter().map(|m| &m.key).chain(self.absent.iter()) {
+            if seen.insert(k.as_slice()) {
+                keys.push(k.clone());
             }
         }
         drop(seen);
@@ -927,6 +958,13 @@ impl TikvTxn<'_> {
             .into_iter()
             .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
             .collect();
+        if self.absent.iter().any(|k| stored.contains_key(k)) {
+            // WP-D0-13 task 5: a writer-lock record exists, and no lock can be honoured yet: refused, never "no lock"
+            tracing::warn!(
+                "cp-019: a writer-lock record guards this key; locks are not supported, so the write is refused"
+            );
+            return Err(unsupported());
+        }
         let mut writes = Vec::with_capacity(muts.len());
         for m in muts {
             let current = stored
@@ -1005,6 +1043,22 @@ impl GuardedTxn for TikvTxn<'_> {
                 } else {
                     Err(conflict())
                 }
+            }
+            Guard::NamespaceEpoch { expected } => {
+                // SEAM-06 INV-LK-04: §3.9 row 1 (WP-D0-13 task 5), a snapshot read, never a lock: the fence is one
+                // key per namespace, and a lock would serialise every publication of the namespace on it. Residual: an
+                // epoch advance that commits while this transaction is open is not seen here (SEAM-06 §3.17's
+                // fence-then-advance protocol closes it)
+                let fence = self
+                    .read::<NamespaceFence>(&NamespaceFenceKey, false)
+                    .await?;
+                fence_admits(fence.as_ref().map(|f| &f.record), expected)
+            }
+            Guard::NoWriterLock { bucket, key } => {
+                // SEAM-03 INV-MD-16: the lock key enters the write set; `apply` locks and checks it in its one batch
+                self.absent
+                    .push(WriterLockKey { bucket, key }.encode(&self.scope)?);
+                Ok(())
             }
             _ => Err(unsupported()),
         }

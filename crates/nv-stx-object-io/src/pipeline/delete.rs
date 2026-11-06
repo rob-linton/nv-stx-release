@@ -27,7 +27,7 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 
-use super::publication::PUBLISH_CONFLICT_RETRIES;
+use super::publication::{PUBLISH_CONFLICT_RETRIES, fence_guards};
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
 
@@ -83,6 +83,9 @@ async fn attempt<T: GuardedTxn>(
     if bucket.record.versioning != Versioning::Unversioned as i32 {
         return Err(refuse(err::ERR_UNSUPPORTED));
     }
+    // WP-D0-13 task 5: the namespace fence and the empty writer-lock read, as the PUT publication's
+    *stage = "fence";
+    fence_guards(txn, req.ctx.fencing().namespace_epoch, req.bucket, req.key).await?;
     // R2: only while the head's current generation is the bound one. No head, or no current version (a concurrent
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
     // live generation (a PUT won): IO_PUBLISH_CONFLICT, so the lb resolves again (SEAM-05 INV-IO-52: never a

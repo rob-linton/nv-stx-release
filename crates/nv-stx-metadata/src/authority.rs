@@ -29,6 +29,7 @@ use crate::error::MdCodecError;
 use crate::key::{DomainClass, KeyBuf, esc_into};
 use crate::records::credential;
 use crate::records::multipart;
+use crate::records::namespace_fence;
 use crate::records::policy_state;
 use crate::records::publication::{
     self as bodies, Body, ManifestRootRef, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -1091,6 +1092,58 @@ multipart_record!(
     FAMILY_MULTIPART_PART
 );
 
+/// NamespaceFence and WriterLock family tags (§3.4.4; SEAM-06 §3.17 and §3.9).
+pub const FAMILY_NAMESPACE_FENCE: u8 = 0x0F;
+pub const FAMILY_WRITER_LOCK: u8 = 0x12;
+
+/// NamespaceFence `0x0F` key (§3.4.4): no tuple, one record per namespace, so the scope's header is the whole key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NamespaceFenceKey;
+
+impl ReadSetKey for NamespaceFenceKey {
+    const FAMILY: u8 = FAMILY_NAMESPACE_FENCE;
+    fn tail(&self, _k: &mut KeyBuf) -> Result<(), MdError> {
+        Ok(())
+    }
+}
+
+/// WriterLock `0x12` key (§3.4.4): `(bucket_id, key:esc)`, the one lock record of an object key. No body schema exists
+/// yet, so it is read only for presence ([`Guard::NoWriterLock`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterLockKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+}
+
+impl ReadSetKey for WriterLockKey {
+    const FAMILY: u8 = FAMILY_WRITER_LOCK;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.bucket.as_bytes())?.esc(self.key.as_bytes());
+        Ok(())
+    }
+}
+
+read_set_key!(NamespaceFenceKey, WriterLockKey);
+
+impl Record for namespace_fence::NamespaceFence {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_NAMESPACE_FENCE;
+    const SCHEMA_ID: u16 = namespace_fence::NAMESPACE_FENCE_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = namespace_fence::NAMESPACE_FENCE_SCHEMA_VERSION;
+    type Key = NamespaceFenceKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            namespace_fence::NAMESPACE_FENCE_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
 /// §3.7a `HeadCondition`: MD's head-state check. The S3 `If-Match`/`If-None-Match` semantics are SEAM-07's and guard
 /// G3 is SEAM-05's; the kernel maps a `Conditional` onto this, and MD compares stored head state only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1103,12 +1156,22 @@ pub enum HeadCondition {
     Revision(u64),
 }
 
-/// §3.8 `Guard`, the §3.7a subset. Every guard key enters the transaction's write set (INV-MD-16). `WriterLock` and
-/// `UploadState` are deferred (§3.7a).
+/// §3.8 `Guard`, the §3.7a subset. Every guard key enters the transaction's write set (INV-MD-16), except the
+/// per-namespace fence (below). `WriterLock` (a held lock's `LockOwnerRef`) and `UploadState` are deferred (§3.7a).
 #[derive(Clone, Debug)]
 pub enum Guard {
+    /// The NamespaceFence `0x0F` record is present, `Active` and at `expected` (SEAM-06 §3.9 decision table row 1);
+    /// absent, another epoch or any other state refuses with `LK_NAMESPACE_EPOCH_STALE`. It is a snapshot read, never
+    /// a lock: one key per namespace, which a lock would serialise every publication of the namespace on.
     NamespaceEpoch {
         expected: NamespaceEpoch,
+    },
+    /// No WriterLock `0x12` record exists for this object key (WP-D0-13 task 5: the lock-record family read in the
+    /// guard, empty). Locks are not supported yet, so a present record refuses with `ERR_FEATURE_DISABLED`, never read
+    /// as "no lock". The key enters the write set.
+    NoWriterLock {
+        bucket: BucketId,
+        key: ObjectKey,
     },
     PolicyGuards {
         set: PolicyGuardSet,

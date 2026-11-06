@@ -745,6 +745,9 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if b.record.versioning != Versioning::Unversioned as i32 {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
+        // WP-D0-13 task 5: Complete publishes, so it carries the namespace fence and the empty writer-lock read
+        super::publication::fence_guards(txn, ctx.fencing().namespace_epoch, req.bucket, req.key)
+            .await?;
         // C1, and C7's "upload state = Initiated": read for update, so a concurrent Abort, part or Complete conflicts
         let upload = initiated_upload(txn, &upload_key, req.key).await?;
         // SEAM-05 INV-IO-24: C2, the current security requirements are rechecked, not only the initiation pin

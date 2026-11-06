@@ -41,7 +41,8 @@ use nv_stx_auth::s3cred::{
     CredentialKind, CredentialState, S3CredentialRecord, SECRET_LEN, secret_text,
 };
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BedConfigSource, DevTrustDomain, read_key_file, read_private_file, seed_credential,
+    BED_NAMESPACE_EPOCH, BedConfigSource, DevTrustDomain, read_key_file, read_private_file,
+    seed_credential,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaTls, client_config, install_crypto_provider,
@@ -466,7 +467,8 @@ fn seed_and_emit(
                 "profile_id": profile.to_text(),
                 "profile_version": 1,
                 "trust_class": "trusted-infrastructure",
-                "namespace_epoch": 1,
+                // the epoch of the NamespaceFence seed_credential writes (WP-D0-13 task 5): the two must agree
+                "namespace_epoch": BED_NAMESPACE_EPOCH,
                 "storage_format_version": 1,
                 "authz_selection": "0001",
                 "read_audit": a.read_audit,

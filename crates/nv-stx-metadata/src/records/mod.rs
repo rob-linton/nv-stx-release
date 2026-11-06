@@ -12,3 +12,5 @@ pub mod policy_state;
 pub mod credential;
 // The multipart pilot bodies: MultipartUpload 0x30 and MultipartPart 0x31 (SEAM-03 §3.6.4).
 pub mod multipart;
+// The NamespaceFence 0x0F body, SEAM-06 §3.17 `namespace-fence.v1` (WP-D0-13 task 5).
+pub mod namespace_fence;
