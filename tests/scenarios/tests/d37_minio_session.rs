@@ -20,10 +20,12 @@
 //!   the card), a lost heartbeat, the Kingston at its cut, stale or hot at the start, a wildcard bind, an
 //!   open management address, a missing guard source, survivors, a start refusal, a card that does not cool,
 //!   `critical_warning`. An oracle mismatch keeps the windows out of the statistics. A teardown that cannot finish
-//!   blocks the next `run` until `teardown` completes.
+//!   blocks the next `run` until `teardown` completes. Write-back that does not settle before an iperf3 run makes the
+//!   tier NoData (the settle gate, PUT re-run plan 2(a)-(c), 7 November 2026; PRESERVE: it settles on a quiet card
+//!   and the 1 Hz samples are kept for every iperf3 run).
 //! - **The nv-stx arm (`arm: nvstx`):** PRESERVE a full session with the decided label and comparison note, the bed
 //!   secrets read by name, the flat kit, the fsp01 hosts line added and removed, warp by the S3 name, both arm
-//!   directories removed; DENY a wildcard lb, a storage TCP row and a PD row off loopback at `listener.*`, and a TiKV
+//!   directories removed, the lb stderr and storage's spool kept in `keep/` (plan 1(b)); DENY a wildcard lb, a storage TCP row and a PD row off loopback at `listener.*`, and a TiKV
 //!   binary that is not the pin at the gate.
 //! - **Oracles from the product types:** every definition the driver wrote deserialises into
 //!   `nv_stx_testkit::guard::RunDefinition` and passes `validate_definition` with the operator's margin 2 and the
@@ -338,7 +340,27 @@ fn preserve_a_full_session_counts_and_tears_down() {
     for rid in ["t1-iperf", "t1-iperf-r", "t1-iperf-post"] {
         let r = read_json(&b.p(&format!("stub/shared/results/{rid}.json")));
         assert_eq!(r["run_id"], rid, "{r}");
+        // the write-back settle gate ran before each iperf3 run and settled on the quiet stub card; the 1 Hz samples
+        // were taken through the run (plan 2(a)-(c))
+        let st = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/{rid}-settle.txt")))
+            .unwrap();
+        assert!(st.contains("dirty_writeback_kB=120 write_B=0"), "{st}");
+        assert!(st.lines().any(|x| x == "settled=yes"), "{st}");
+        let wb =
+            std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/{rid}-wb.txt"))).unwrap();
+        assert!(
+            wb.lines().filter(|x| x.starts_with("t=")).count() >= 5,
+            "{wb}"
+        );
     }
+    let settle: Vec<_> = steps(&l, "iperf.settle");
+    assert_eq!(settle.len(), 3, "{l}");
+    assert!(
+        settle
+            .iter()
+            .all(|s| s["decision"] == "ok" && s["samples"] == 10),
+        "{settle:?}"
+    );
     // Addendum C. The stage list holds s3obj.py beside objcheck.py and the iperf3 launcher, whose PID file is in the
     // ledger before each iperf3 run (C4, C5)
     let stage = &steps(&l, "stage")[0]["card"];
@@ -1204,6 +1226,33 @@ fn deny_an_oracle_mismatch_keeps_the_windows_out_of_the_statistics() {
     for x in &w {
         assert_eq!(x["verdict"], "nodata-oracle", "{x}");
     }
+    let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+    assert!(s["rows"].as_array().unwrap().is_empty(), "{s}");
+}
+
+/// DENY: write-back that never settles (Dirty+Writeback held over the 64 MiB bar) makes the tier NoData at its
+/// first iperf3 run: no iperf3, no tier run, no window, no statistic; the session still tears down.
+#[test]
+fn deny_unsettled_write_back_makes_the_tier_nodata() {
+    let b = Bed::new("wbbusy", json!({"writeback_kb": 70000}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let l = b.ledger();
+    assert_eq!(l["teardown"], "complete", "{l}");
+    let st = steps(&l, "iperf.settle");
+    assert_eq!(st[0]["decision"], "nodata", "{l}");
+    assert_eq!(st[0]["samples"], 120, "{l}");
+    let tier = steps(&l, "tier.t1");
+    assert!(
+        tier.last().unwrap()["why"]
+            .as_str()
+            .unwrap()
+            .contains("write-back not settled"),
+        "{l}"
+    );
+    assert!(steps(&l, "window").is_empty(), "{l}");
+    assert!(!b.p("stub/shared/results/t1-iperf.json").exists());
+    assert!(!b.p("stub/shared/results/t1-minio-1.json").exists());
     let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
     assert!(s["rows"].as_array().unwrap().is_empty(), "{s}");
 }
@@ -2410,6 +2459,32 @@ fn preserve_an_nvstx_session_counts_and_tears_down() {
         );
     }
     assert!(b.p("stub/shared/results/t1-nvstx-1.json").exists());
+    // plan 1(b): the arm's lb stderr and storage's spool were kept (0600, in a 0700 keep/) after the tier's run, before
+    // the teardown removed them
+    let kept = steps(&l, "keep.nvstx-logs");
+    assert_eq!(kept[0]["decision"], "kept", "{l}");
+    assert_eq!(kept[0]["tag"], "t1-nvstx-1", "{l}");
+    let tgz = b.p(&format!(
+        "outbox/{SESSION}/keep/nvstx-logs-t1-nvstx-1.tar.gz"
+    ));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&tgz), 0o600);
+        assert_eq!(mode(tgz.parent().unwrap()), 0o700);
+    }
+    let listing = Command::new("tar").arg("-tzf").arg(&tgz).output().unwrap();
+    let names = String::from_utf8_lossy(&listing.stdout).into_owned();
+    assert!(
+        names.lines().any(|n| n.ends_with("launch/nvstx/lb.stderr")),
+        "{names}"
+    );
+    assert!(
+        names
+            .lines()
+            .any(|n| n.ends_with("nv-stx-spool/storage/log.v1.jsonl")),
+        "{names}"
+    );
     // the stage list holds the flat kit beside the binaries and the bed tools
     let stage = steps(&l, "stage")[0]["card"].as_array().unwrap().clone();
     for f in [
