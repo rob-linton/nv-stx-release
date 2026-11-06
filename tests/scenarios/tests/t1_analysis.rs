@@ -1468,9 +1468,18 @@ print(json.dumps(out))
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let r: Value = serde_json::from_slice(&o.stdout).unwrap();
     let v = |x: &Value| x.as_str().unwrap().to_owned();
-    assert!(v(&r["base"]["write"]["verdict"]).starts_with("supported"), "{r}");
-    assert!(v(&r["base"]["read"]["verdict"]).starts_with("refuted"), "{r}");
-    assert!(v(&r["base"]["read"]["verdict"]).contains("1M") && !v(&r["base"]["read"]["verdict"]).contains("4M"));
+    assert!(
+        v(&r["base"]["write"]["verdict"]).starts_with("supported"),
+        "{r}"
+    );
+    assert!(
+        v(&r["base"]["read"]["verdict"]).starts_with("refuted"),
+        "{r}"
+    );
+    assert!(
+        v(&r["base"]["read"]["verdict"]).contains("1M")
+            && !v(&r["base"]["read"]["verdict"]).contains("4M")
+    );
     assert_eq!(r["base"]["write"]["1M"]["aggregate_over_sum"], 0.75);
     assert!(v(&r["gap"]).starts_with("neither"), "{r}");
     assert!(v(&r["uneven"]).starts_with("neither"), "{r}");
@@ -1488,9 +1497,18 @@ print(json.dumps(out))
     assert!((x["write"]["ratio"].as_f64().unwrap() - 0.9).abs() < 1e-9);
     assert!((x["read"]["ratio"].as_f64().unwrap() - 2.61 / 2.899).abs() < 1e-9);
     assert_eq!(x["decides"], "nothing (A6.1)");
-    assert!(r["t0_two"]["t0"].is_null(), "T0 has no two-namespace figure: {r}");
+    assert!(
+        r["t0_two"]["t0"].is_null(),
+        "T0 has no two-namespace figure: {r}"
+    );
     assert_eq!(r["t0_arm"]["t0_instance"], "i8g.16xlarge");
     assert!((r["t0_arm"]["write"]["ratio"].as_f64().unwrap() - 1.0).abs() < 1e-9);
-    assert!(r["t0_arm"]["read"]["ratio"].is_null(), "no stage-A read figure, no ratio");
-    assert_eq!(r["t0_table_ok"], true, "the T0 table equals the committed T0 fio JSON");
+    assert!(
+        r["t0_arm"]["read"]["ratio"].is_null(),
+        "no stage-A read figure, no ratio"
+    );
+    assert_eq!(
+        r["t0_table_ok"], true,
+        "the T0 table equals the committed T0 fio JSON"
+    );
 }
