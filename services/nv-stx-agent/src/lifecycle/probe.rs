@@ -162,8 +162,9 @@ impl PlatformProber {
     }
 
     /// TEST-ONLY: the same root as [`Self::bed_probe_root`] without the injection bit, the DENY half of the card-facts
-    /// pair (the two differ in that one bit only).
-    #[cfg(test)]
+    /// pair (the two differ in that one bit only). In a `bed-probe-root` build it is also `--probe-facts --probe-root`'s
+    /// prober: the production sources below a fixture root, never the card-facts file.
+    #[cfg(any(test, feature = "bed-probe-root"))]
     pub(crate) fn uninjected_for_test(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
@@ -703,6 +704,11 @@ pub(crate) fn snapshot(p: &PlatformProber) -> Result<ProbeSnapshot, MissingFacts
     snapshot_for(p, deployment_profile())
 }
 
+/// [`snapshot`] with every fact it probed ([`report_for`] for this build's profile): the `--probe-facts` report.
+pub(crate) fn report(p: &PlatformProber) -> (Vec<FactLine>, Result<ProbeSnapshot, MissingFacts>) {
+    report_for(p, deployment_profile())
+}
+
 /// The card facts of a snapshot; all empty (and no DOCA) on a generic host, which has no card (SEAM-19 §3.28.1).
 #[derive(Default)]
 struct CardSnap {
@@ -725,8 +731,37 @@ pub(crate) fn snapshot_for(
     p: &PlatformProber,
     deployment_profile: DeploymentProfile,
 ) -> Result<ProbeSnapshot, MissingFacts> {
-    let mut missing: Vec<(&'static str, ProbeError)> = Vec::new();
-    let m = &mut missing;
+    report_for(p, deployment_profile).1
+}
+
+/// One probed fact as the snapshot read it: its name (the BOM record path where it has one) and its value in text
+/// form, or why it has none.
+pub(crate) type FactLine = (&'static str, Result<String, ProbeError>);
+
+/// [`snapshot_for`] plus every fact it probed, in probe order, from the SAME reads (one read per source, so the lines
+/// and the snapshot never disagree). The text form of a list fact (`cpu_features`) is its names joined by `,`, and of
+/// an optional one (`doca.release`, the host facts) its value or `none`.
+pub(crate) fn report_for(
+    p: &PlatformProber,
+    deployment_profile: DeploymentProfile,
+) -> (Vec<FactLine>, Result<ProbeSnapshot, MissingFacts>) {
+    let mut taken = Taken::default();
+    let snapshot = snapshot_taking(p, deployment_profile, &mut taken);
+    (taken.lines, snapshot)
+}
+
+/// The facts recorded while a snapshot is taken: every one in probe order, and the missing ones.
+#[derive(Default)]
+struct Taken {
+    lines: Vec<FactLine>,
+    missing: Vec<(&'static str, ProbeError)>,
+}
+
+fn snapshot_taking(
+    p: &PlatformProber,
+    deployment_profile: DeploymentProfile,
+    m: &mut Taken,
+) -> Result<ProbeSnapshot, MissingFacts> {
     let triple = take(m, "triple", p.triple());
     let host_class = match deployment_profile {
         DeploymentProfile::Bluefield => None,
@@ -811,7 +846,7 @@ pub(crate) fn snapshot_for(
             Some(instance_type),
             Some(cpu_model),
             Some(cpu_features),
-        ) if missing.is_empty() => Ok(ProbeSnapshot {
+        ) if m.missing.is_empty() => Ok(ProbeSnapshot {
             deployment_profile,
             host_class,
             triple,
@@ -831,20 +866,46 @@ pub(crate) fn snapshot_for(
             instance_type,
             cpu_model,
         }),
-        _ => Err(MissingFacts { facts: missing }),
+        _ => Err(MissingFacts {
+            facts: m.missing.clone(),
+        }),
     }
 }
 
-/// The value, or `None` with the fact recorded as missing (never a default in its place).
-fn take<T>(
-    missing: &mut Vec<(&'static str, ProbeError)>,
-    name: &'static str,
-    r: Result<T, ProbeError>,
-) -> Option<T> {
+/// A fact value's text form in a [`FactLine`].
+trait Shown {
+    fn shown(&self) -> String;
+}
+
+impl Shown for String {
+    fn shown(&self) -> String {
+        self.clone()
+    }
+}
+
+impl Shown for Option<String> {
+    fn shown(&self) -> String {
+        self.clone().unwrap_or_else(|| "none".to_owned())
+    }
+}
+
+impl Shown for Vec<String> {
+    fn shown(&self) -> String {
+        self.join(",")
+    }
+}
+
+/// The value, or `None` with the fact recorded as missing (never a default in its place); either way the outcome is
+/// recorded as the fact's line.
+fn take<T: Shown>(m: &mut Taken, name: &'static str, r: Result<T, ProbeError>) -> Option<T> {
     match r {
-        Ok(v) => Some(v),
+        Ok(v) => {
+            m.lines.push((name, Ok(v.shown())));
+            Some(v)
+        }
         Err(e) => {
-            missing.push((name, e));
+            m.lines.push((name, Err(e)));
+            m.missing.push((name, e));
             None
         }
     }

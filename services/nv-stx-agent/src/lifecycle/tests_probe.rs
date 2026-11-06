@@ -891,6 +891,67 @@ fn ex_d0_02_r3_admits_the_fsp01_snapshot_and_r2_refuses_it_on_the_part_number() 
     let _ = std::fs::remove_dir_all(r);
 }
 
+/// `--probe-facts`'s report (`report_for`): one line per probed fact in probe order, from the same reads as the
+/// snapshot. On the fsp01 fixture every line has a value, the card ones equal the snapshot's fields, and the snapshot
+/// completes; with the host-PF representors removed exactly `card.execution_mode` is absent in both.
+#[test]
+fn the_fact_report_lists_every_fact_in_order_from_the_snapshot_reads() {
+    let r = fsp01_card_root("cf-report");
+    let (lines, s) = super::probe::report_for(&card_prober(&r), DeploymentProfile::Bluefield);
+    let s = s.unwrap();
+    let names: Vec<&str> = lines.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        names,
+        [
+            "triple",
+            "os",
+            "os.kernel",
+            "os.glibc",
+            "os.systemd",
+            "os.cgroup_mode",
+            "cpu_features",
+            "card.part_number",
+            "card.psid",
+            "card.generation",
+            "card.execution_mode",
+            "firmware",
+            "os.bsp",
+            "doca.release",
+        ]
+    );
+    let value = |name: &str| {
+        lines
+            .iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, v)| v.clone().ok())
+            .unwrap()
+    };
+    assert_eq!(value("card.part_number"), s.card_part_number);
+    assert_eq!(value("card.psid"), s.card_psid);
+    assert_eq!(value("card.execution_mode"), s.execution_mode);
+    assert_eq!(Some(value("doca.release")), s.doca);
+    assert_eq!(value("os.kernel"), s.kernel);
+    assert_eq!(value("cpu_features"), "", "no cpuinfo: no features");
+    for dev in ["pf0hpf", "pf1hpf"] {
+        std::fs::remove_dir_all(r.join("sys/class/net").join(dev)).unwrap();
+    }
+    let (lines, s) = super::probe::report_for(&card_prober(&r), DeploymentProfile::Bluefield);
+    let missing: Vec<(&str, ProbeError)> = lines
+        .iter()
+        .filter_map(|(n, v)| v.as_ref().err().map(|e| (*n, *e)))
+        .collect();
+    assert_eq!(
+        missing,
+        [("card.execution_mode", ProbeError::Absent)],
+        "{lines:?}"
+    );
+    assert_eq!(
+        s.unwrap_err().facts,
+        [("card.execution_mode", ProbeError::Absent)]
+    );
+    let _ = std::fs::remove_dir_all(r);
+}
+
 /// EX-D0-02: with the host-PF representors removed the execution mode is absent, never `nic` or any default; a VF
 /// representor or an uplink is not a host PF; PRESERVE, one host-PF representor gives `dpu` again.
 #[test]

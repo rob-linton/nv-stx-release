@@ -2,7 +2,8 @@
 //! §3.27; plan Decision 1).
 //!
 //! Sequence, each step's failure an exit status from `nv_stx_runtime::exit` (SEAM-19 §3.5):
-//! 1. argv is exactly `--config <path>` or `--version`, else 64;
+//! 1. argv is exactly `--config <path>`, `--version` or `--probe-facts`, else 64 (`--probe-facts` is the read-only
+//!    fact report, [`probe_facts`], and runs none of the steps below: one probe snapshot to stdout, exit 0 or 78);
 //! 2. the panic policy (`Policy::Service`, SEAM-01 §3.12);
 //! 3. the runtime: 2 workers (interim; a preset CPU share later, §3.8) and a small blocking pool, because the unit
 //!    sets `TasksMax=64`; a failure is 70;
@@ -29,7 +30,7 @@
 //! stderr line is what the launcher sees.
 
 use std::ffi::OsString;
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -77,7 +78,20 @@ pub(crate) enum Command {
     Version,
     /// `--config <path>` (plus the test-only flags in a `bed-probe-root` build).
     Serve(ServeArgs),
+    /// `--probe-facts` (plus `--probe-root <dir>` in a `bed-probe-root` build): the read-only fact report.
+    ProbeFacts(ProbeFactsArgs),
 }
+
+/// The read-only fact report's inputs from argv.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProbeFactsArgs {
+    /// The probed root (test-only): `/` unless given.
+    #[cfg(feature = "bed-probe-root")]
+    pub(crate) probe_root: Option<PathBuf>,
+}
+
+/// The read-only fact report's flag.
+pub(crate) const PROBE_FACTS_FLAG: &str = "--probe-facts";
 
 /// The service's inputs from argv.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +117,7 @@ impl Display for Usage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "usage: nv-stx-agent --config <path> | --version ({})",
+            "usage: nv-stx-agent --config <path> | --version | --probe-facts ({})",
             self.0
         )
     }
@@ -118,6 +132,9 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
     let args: Vec<OsString> = args.into_iter().collect();
     if args.len() == 1 && args.first().is_some_and(|a| a == "--version") {
         return Ok(Command::Version);
+    }
+    if args.iter().any(|a| a == PROBE_FACTS_FLAG) {
+        return parse_probe_facts(&args);
     }
     let mut config = None;
     #[cfg(feature = "bed-probe-root")]
@@ -154,6 +171,107 @@ pub(crate) fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Com
     }))
 }
 
+/// `--probe-facts` exactly once and nothing else, except `--probe-root <dir>` once in a `bed-probe-root` build.
+fn parse_probe_facts(args: &[OsString]) -> Result<Command, Usage> {
+    let mut seen = false;
+    #[cfg(feature = "bed-probe-root")]
+    let mut probe_root: Option<PathBuf> = None;
+    let mut at = 0;
+    while let Some(flag) = args.get(at) {
+        at += 1;
+        match flag.to_str() {
+            Some(PROBE_FACTS_FLAG) if !seen => seen = true,
+            #[cfg(feature = "bed-probe-root")]
+            Some(PROBE_ROOT_FLAG) => {
+                let value = args
+                    .get(at)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| Usage(format!("{flag:?} needs a non-empty value")))?;
+                at += 1;
+                if probe_root.replace(PathBuf::from(value)).is_some() {
+                    return Err(Usage(format!("{flag:?} given twice")));
+                }
+            }
+            _ => {
+                return Err(Usage(format!(
+                    "unexpected argument {flag:?} with {PROBE_FACTS_FLAG}"
+                )));
+            }
+        }
+    }
+    Ok(Command::ProbeFacts(ProbeFactsArgs {
+        #[cfg(feature = "bed-probe-root")]
+        probe_root,
+    }))
+}
+
+/// `--probe-facts`: one probe snapshot, reported on stdout, read-only. No `node.toml`, preset, BOM, socket, journal,
+/// watchdog or file write: the same probes the preflight runs (`probe::report`, one read per source), then exit 0 when
+/// every required fact has a value, else 78 with the one stderr line the service main gives for missing facts.
+fn probe_facts(a: &ProbeFactsArgs) -> u8 {
+    crate::log_sink::install();
+    if let Err(e) = install_panic_policy(Policy::Service) {
+        return terminal(None, exit::INTERNAL, None, &e);
+    }
+    #[cfg(feature = "bed-probe-root")]
+    let prober = match &a.probe_root {
+        // the production card sources below a fixture root, never the bed's card-facts file: this report exists for
+        // the card dry read, whose question is what those sources give
+        Some(root) => probe::PlatformProber::uninjected_for_test(root),
+        None => probe::PlatformProber::production(),
+    };
+    #[cfg(not(feature = "bed-probe-root"))]
+    let prober = {
+        let _ = a;
+        probe::PlatformProber::production()
+    };
+    let (lines, snapshot) = probe::report(&prober);
+    let mut unprintable = false;
+    let mut out = String::new();
+    for (name, value) in &lines {
+        // writing into a String cannot fail
+        let _ = match value {
+            // every value is already bounded printable ASCII; checked again so that one fact is one line, always
+            Ok(v) if v.bytes().all(|c| (b' '..=b'~').contains(&c)) => writeln!(out, "{name}={v}"),
+            Ok(_) => {
+                unprintable = true;
+                writeln!(out, "{name} unreadable")
+            }
+            Err(why) => writeln!(out, "{name} {why}"),
+        };
+    }
+    print_report(&out);
+    match snapshot {
+        Ok(_) if !unprintable => {
+            tracing::info!(
+                out = "ok",
+                f.exit_status = exit::OK,
+                f.facts = lines.len(),
+                "probe-facts: every required fact has a value"
+            );
+            exit::OK
+        }
+        Ok(_) => terminal(
+            None,
+            exit::CONFIG,
+            None,
+            &"probe-facts: a fact value is not printable ASCII",
+        ),
+        Err(m) => {
+            let e = StartupError::Facts(m);
+            terminal(None, e.exit_code(), e.code(), &e)
+        }
+    }
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "the --probe-facts contract is a stdout report"
+)]
+fn print_report(out: &str) {
+    print!("{out}");
+}
+
 /// The service main: argv in, process exit status out.
 pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
     let a = match parse_args(args) {
@@ -161,6 +279,7 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
             print_version();
             return exit::OK;
         }
+        Ok(Command::ProbeFacts(p)) => return probe_facts(&p),
         Ok(Command::Serve(a)) => a,
         // SEAM-19 INV-DEP-30: a usage error exits 64, which the unit never restarts
         Err(e) => return terminal(None, exit::USAGE, None, &e),
