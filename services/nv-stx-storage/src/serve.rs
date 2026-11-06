@@ -427,6 +427,14 @@ async fn start_and_serve(
     let mut signals = ShutdownSignals::install().map_err(|e| internal("signals", e))?;
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
+    // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;
+    // nothing here waits for a supervisor channel
+    let node = crate::node_mode::at_start();
+    tracing::info!(
+        node.mode = node.mode.as_str(),
+        node.development_epoch = node.epoch.get(),
+        "storage: node mode from the pilot constant (no supervisor channel)"
+    );
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
@@ -521,6 +529,8 @@ async fn start_and_serve(
     };
     #[cfg(not(feature = "bed-file-identity"))]
     let base = "local startup only: no nvrpc/1 acceptor in this build (D9-1a)";
+    // the node mode storage runs under is visible in STATUS (pilot shortcut 7b.3 (1))
+    let base = format!("{base}; {}", node.status_text());
     tracing::info!(rpc = %rpc.path.display(), payload = %payload.file.path.display(), "ready (local startup)");
     // D9 E2b: the open pass starts only now, after READY=1, on the read runtime; the step-8 loop never waits for it
     #[cfg(feature = "bed-config-source")]
@@ -544,7 +554,7 @@ async fn start_and_serve(
         &mut open,
         cfg.pools.len(),
         &mut |now| {
-            let _ = notifier.status(&engines::status_text(base, now));
+            let _ = notifier.status(&engines::status_text(&base, now));
         },
         &|| {
             heartbeat.fetch_add(1, Ordering::Relaxed);
