@@ -28,6 +28,7 @@ collected on 31 October / 1 November 2026 (Appendix A has the commands).
 | Length, sha256 | 421 225 932 B, `24b73d3bc8af3258177e36242179753fa509c07b8b987b611cdf91d08c28e706` | 62 306 832 B, `29fc1334cfae384741ab27cb53df60ea8cbc1174273b395f1722319c6a9f40b9` |
 | tiup component manifest | `7327.tikv.json` (snapshot-listed version 7327) | `7875.pd.json` (version 7875) |
 | Binary, build-id | `tikv-server` 515 098 088 B, `cc138b34eebf7442973fbce6a16ac5c8b3e429ae` | `pd-server` 140 351 422 B, `d82b70cafb38fa48088be3866e8f5f22743ba0fb` |
+| Binary sha256 (6 Nov 2026, lane nv-stx; extracted from the tarballs above, size and build-id equal; `local_meta.PINS_ARM64`) | `1611b971e58e39c89a067cfc26314f2076c2035eb55fd0764822d91f83fd9fbe` | `3422e1930d45baf56401c95014aa86d17055f72d7813716a0fe60afbeb23a331` |
 | ELF | AArch64 PIE, dynamically linked, max symbol `GLIBC_2.17` | AArch64, dynamically linked, max symbol `GLIBC_2.17`, Go build with debug info |
 | `NEEDED` | `libdl.so.2`, `libgcc_s.so.1`, `libpthread.so.0`, `libm.so.6`, `libc.so.6`, `ld-linux-aarch64.so.1` | `libresolv.so.2`, `libpthread.so.0`, `libdl.so.2`, `libm.so.6`, `libc.so.6` |
 | Reported by `--version` on Ubuntu 22.04.5 aarch64 (glibc 2.35) | Release 8.5.8, commit as tag, rustc 1.95.0-nightly (2026-01-29), features `memory-engine pprof-fp jemalloc mem-profiling portable test-engine-kv-rocksdb test-engine-raft-raft-engine trace-async-tasks openssl-vendored`, profile `dist_release` | v8.5.8, commit as tag, built 2026-08-24 09:00:44 UTC; embedded etcd 3.5.15, go1.25.12 |

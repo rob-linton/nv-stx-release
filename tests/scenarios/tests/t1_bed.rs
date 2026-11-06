@@ -515,263 +515,346 @@ print(json.dumps(out))"
     std::fs::remove_dir_all(d).unwrap();
 }
 
-/// The bed procedure's nv-stx arm after the storage CLI swap (D9-1a): storage's config needs a metadata plane, and the
-/// bed's PD/TiKV is a follow-up. DENY: with no `nvstx_meta` block, `arm_start` is NoData ("no bed metadata plane yet")
-/// and the launcher is never run. PRESERVE (paired): with the block, the launcher's start is run and the arm.env
-/// written carries the PD endpoints and the storage-service, metadata and trust paths, and no credential fixture
-/// (XO Q1 (b)); Q8: the trust bundle is the session CA alone and the meta CA travels as its own file
-/// (`NVSTX_METADATA_TRUST`, `metadata-trust.pem`), so the two never cross. A recording transport, no host touched.
+/// The bed session's nv-stx arm is brought up by `bed-meta.py bring-up` on the storage host (the helper the precheck's
+/// object row shares, agreed with nv-stx2 on 6 November 2026), then started by the launcher. A recording transport
+/// answers bring-up, the digests it recorded and `seed.json`; no host is touched.
+/// - **PRESERVE:** bring-up runs on the storage host with the bed directory, `drives[0]` as the pool, this session's
+///   server leaf, the bucket `d36`, the default trust domain and no builder marker, and then the launcher's `start`.
+///   The client's credential is the seeded access key ID with the session's S3 secret, in a 0600 file. It is put on the
+///   client and chmod 600 there. The secret is on no argv.
+/// - **DENY:** each of these makes the arm NoData naming why, and the launcher never starts; none leaves a client
+///   credential:
+///   - bring-up fails;
+///   - a recorded digest is not that of the binary the precheck bound (A3.1, against the test's own sha256);
+///   - the directory was seeded with another bucket;
+///   - preflight could not stage a secret (bring-up does not run).
+/// - **warp (the XO lifted T1-37 gap 2):** the nv-stx warp oracle runs from the client host, by name, with the seeded
+///   credential, in the seeded bucket `d36` under each op's own prefix. The by-name gate's DENY half (a name that
+///   does not resolve is NoData) is `the_bed_certificate_names_the_s3_endpoint_and_clients_send_it`.
 #[test]
-fn the_nvstx_arm_needs_a_metadata_plane_and_carries_no_credential() {
-    let d = scratch("nvstx-meta");
+fn the_nvstx_arm_is_brought_up_by_bed_meta_and_binds_the_precheck_binaries() {
+    let d = scratch("nvstx-bringup");
     let r = py(&format!(
-        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
-class T:\n    def __init__(self): self.calls = []; self.puts = []\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv); return 0, '', ''\n    def put(self, h, src, dst): self.puts.append(dst)\n    def get(self, *a): pass\n\
-os.makedirs(os.path.join(d, 'pki'))\n\
-for n, body in (('pki/ca.crt', 'SESSION-CA\\n'), ('meta-ca.crt', 'META-CA\\n'), ('meta.crt', 'm'), ('meta.key', 'k'), ('lb', 'x'), ('st', 'y')):\n    open(os.path.join(d, n), 'w').write(body)\n\
-cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
-'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
-'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st')}}\n\
-out = {{}}\n\
-for key, meta in (('deny', None), ('preserve', {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), \
-'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}})):\n    if meta: cfg['nvstx_meta'] = meta\n\
-    \x20   t = T(); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)\n\
-    \x20   ok, why = r.arm_start('nvstx')\n\
-    \x20   env = os.path.join(d, 'nvstx-arm.env')\n\
-    \x20   out[key] = {{'ok': ok, 'why': why, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
-'env': open(env).read() if meta else None, 'puts': t.puts, \
-'trust': open(os.path.join(d, 'storage-trust.pem')).read() if meta else None}}\n\
-print(json.dumps(out))"
+        r##"
+import hashlib, os, stat
+import t1_bed, t1_bed_run
+D = {d:?}
+class T:
+    def __init__(self, case): self.case, self.calls, self.puts = case, [], []
+    def run(self, h, argv, timeout=0, env=None):
+        a = [str(x) for x in argv]; self.calls.append([h] + a)
+        if any(x.endswith('bed-meta.py') for x in a) and 'bring-up' in a:
+            if self.case == 'fails': return 1, '', 'bed-meta: PD + TiKV not healthy within 120 s: no store Up\n'
+            return 0, 'bed-meta: up\n{{"arm_env": "x"}}\n', ''
+        if a[:1] == ['cat'] and a[1].endswith('.sha256'):
+            role = os.path.basename(a[1])[:-len('.sha256')]
+            want = hashlib.sha256(open(os.path.join(D, role), 'rb').read()).hexdigest()
+            return 0, ('0' * 64 if self.case == 'sha' and role == 'lb' else want) + '\n', ''
+        if a[:1] == ['cat'] and a[1].endswith('seed.json'):
+            b = 'bed-goal1' if self.case == 'bucket' else 'd36'
+            return 0, json.dumps({{'credential': {{'access_key_id': 'NXSEEDED'}}, 'bucket': {{'name': b}}}}), ''
+        return 0, '', ''
+    def put(self, h, src, dst): self.puts.append([h, dst])
+    def get(self, *a): pass
+for n, body in (('lb', 'LB-BYTES'), ('storage', 'ST-BYTES')):
+    open(os.path.join(D, n), 'w').write(body)
+fd = os.open(os.path.join(D, 'nvstx-s3-test-secret-1'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.write(fd, b'SESSION-S3-SECRET\n'); os.close(fd)
+cfg = {{'hosts': {{'storage': {{'alias': 'st'}}, 'client': {{'alias': 'cl'}}}}, 'outbox': os.path.join(D, 'ob'),
+       'run_dir': D, 'remote_dir': os.path.join(D, 'rem'), 'bindir': os.path.join(D, 'bin'), 'profile': 'rehearsal',
+       'arms': ['nvstx'], 'drives': ['/x/d1', '/x/d2'], 'nvstx_launcher': '/opt/nvstx-launcher.sh',
+       'nvstx_binary': os.path.join(D, 'lb'), 'nvstx_storage_binary': os.path.join(D, 'storage')}}
+out = {{}}
+creds = os.path.join(D, 'nvstx.creds')
+for case in ('ok', 'fails', 'sha', 'bucket', 'secret'):
+    if os.path.exists(creds): os.remove(creds)
+    t = T(case); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)
+    if case == 'secret':
+        r.nvstx_error = 'the SSM value /nottracked/nv-stx/bed/dev-t1/cp019-token-root-1 could not be read (rc 1)'
+    ok, why = r.arm_start('nvstx')
+    bu = [c for c in t.calls if 'bring-up' in c]
+    out[case] = {{'ok': ok, 'why': why, 'bringup': bu[0] if bu else None,
+                 'start': [c for c in t.calls if c[1:3] == ['/opt/nvstx-launcher.sh', 'start']],
+                 'creds': open(creds).read() if os.path.exists(creds) else None,
+                 'creds_mode': oct(stat.S_IMODE(os.stat(creds).st_mode)) if os.path.exists(creds) else None,
+                 'puts': t.puts, 'chmod_client': [c for c in t.calls if c[0] == 'cl' and c[1:3] == ['chmod', '600']],
+                 'secret_on_argv': any('SESSION-S3-SECRET' in x for c in t.calls for x in c)}}
+t = T('ok'); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)
+r.missing = {{}}; r.object_ok = {{'nvstx': (True, 'green')}}
+s.session['s3_name_resolution'] = {{'ok': True}}  # the client resolves the name to the storage host
+r.oracle()
+warp = [c for c in t.calls if any(x.endswith('warp_glue.py') for x in c)]
+pick = lambda c, f: c[c.index(f) + 1] if f in c else None
+out['warp'] = [[c[0], pick(c, '--creds'), pick(c, '--host'), pick(c, '--bucket'), pick(c, '--prefix')] for c in warp]
+out['warp_step'] = [[e['step'], e['decision']] for e in s.ledger if e['step'].startswith('oracle warp')]
+print(json.dumps(out))
+"##
     ));
-    let deny = &r["deny"];
-    assert_eq!(deny["ok"], false, "{r}");
-    assert!(
-        deny["why"]
-            .as_str()
-            .unwrap()
-            .contains("no bed metadata plane yet"),
-        "{r}"
-    );
-    assert_eq!(deny["launcher"], false, "the launcher ran: {r}");
-    let pre = &r["preserve"];
-    assert_eq!(pre["launcher"], true, "{r}");
-    let env = pre["env"].as_str().unwrap();
-    let rem = d.join("rem/pki");
-    for want in [
-        "NVSTX_PD_ENDPOINTS=127.0.0.1:2379\n".to_owned(),
-        format!("NVSTX_METADATA_CERT={}/metadata.crt\n", rem.display()),
-        format!("NVSTX_METADATA_KEY={}/metadata.key\n", rem.display()),
-        format!("NVSTX_STORAGE_TRUST={}/storage-trust.pem\n", rem.display()),
-        format!(
-            "NVSTX_METADATA_TRUST={}/metadata-trust.pem\n",
-            rem.display()
-        ),
-        format!(
-            "NVSTX_STORAGE_SERVICE_CERT={}/storage-service.crt\n",
-            rem.display()
-        ),
-        format!(
-            "NVSTX_STORAGE_SERVICE_KEY={}/storage-service.key\n",
-            rem.display()
-        ),
-    ] {
-        assert!(env.contains(&want), "{want:?} not in arm.env: {env}");
-    }
-    assert!(
-        !env.contains("CRED") && !env.contains("creds"),
-        "a credential in arm.env: {env}"
-    );
-    // DENY: the meta-plane CA is no longer in storage's service-plane bundle; PRESERVE: it is put as its own file
-    assert_eq!(pre["trust"], "SESSION-CA\n", "{r}");
-    let puts: Vec<&str> = pre["puts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p.as_str().unwrap())
-        .collect();
-    assert!(
-        puts.iter().any(|p| p.ends_with("pki/metadata.key")),
-        "{puts:?}"
-    );
-    assert!(
-        puts.iter().any(|p| p.ends_with("pki/metadata-trust.pem")),
-        "{puts:?}"
-    );
-    assert!(!puts.iter().any(|p| p.contains("creds")), "{puts:?}");
-    std::fs::remove_dir_all(d).unwrap();
-}
-
-/// The bed procedure's D9-1b inputs (#576): the decision is minted per session for that session's
-/// `storage-service.crt`. A recording transport, and a fake `bed-admission-fixtures` that records its argv.
-/// - **PRESERVE:** with `nvstx_admission_tool`, the tool's `--decision` names this session's
-///   `<run_dir>/pki/storage-service.crt`, its trust domain is `dev-<16 of [a-z0-9]>` and its cluster 32 hex; arm.env
-///   carries the two admission files as storage-host paths and the topology; both files are put and chmod 600.
-///   Without the key no tool runs and arm.env carries none of them.
-/// - **DENY:** a static `nvstx_meta.admission` block is refused (NoData, no launcher run); a failing tool makes the
-///   arm NoData naming its stderr, and no launcher runs; `nvstx_admission_roles` naming a role other than storage and
-///   lb is NoData, and neither the tool nor the launcher runs.
-#[test]
-fn the_bed_mints_the_d9_1b_decision_per_session() {
-    let d = scratch("d91b");
-    let r = py(&format!(
-        "import os\nimport t1_bed, t1_bed_run\nd = {d:?}\n\
-class T:\n    def __init__(self): self.calls = []; self.puts = []\n    def run(self, h, argv, timeout=0, env=None):\n        self.calls.append(argv); return 0, '', ''\n    def put(self, h, src, dst): self.puts.append(dst)\n    def get(self, *a): pass\n\
-os.makedirs(os.path.join(d, 'pki'))\n\
-for n, body in (('pki/ca.crt', 'CA\\n'), ('pki/storage-service.crt', 'C'), ('meta-ca.crt', 'M\\n'), ('meta.crt', 'm'), ('meta.key', 'k'), ('lb', 'x'), ('st', 'y')):\n    open(os.path.join(d, n), 'w').write(body)\n\
-tool = os.path.join(d, 'fake-tool')\n\
-open(tool, 'w').write('#!/bin/sh\\nprintf \"%s\\\\n\" \"$@\" > \"$FAKE_ARGV\"\\np=; for a in \"$@\"; do [ \"$p\" = --member-key ] && : > \"$a\" && : > \"$a.made\"; p=$a; done\\n[ -n \"$FAKE_FAIL\" ] && {{ echo \"bed-admission-fixtures: refused\" >&2; exit 1; }}\\nexit 0\\n')\n\
-os.chmod(tool, 0o755)\n\
-os.environ['FAKE_ARGV'] = os.path.join(d, 'argv')\n\
-meta = {{'pd_endpoints': ['127.0.0.1:2379'], 'ca': os.path.join(d, 'meta-ca.crt'), 'cert': os.path.join(d, 'meta.crt'), 'key': os.path.join(d, 'meta.key')}}\n\
-base = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
-'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
-'nvstx_launcher': '/opt/nvstx-launcher.sh', 'nvstx_binary': os.path.join(d, 'lb'), 'nvstx_storage_binary': os.path.join(d, 'st'), 'nvstx_meta': meta}}\n\
-out = {{}}\n\
-for key, extra, fail in (('with', {{'nvstx_admission_tool': tool}}, False), ('without', {{}}, False), \
-('both', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'lb']}}, False), \
-('static', {{'nvstx_meta': dict(meta, admission={{'result': 'x', 'signers': 'y'}})}}, False), ('fail', {{'nvstx_admission_tool': tool}}, True), \
-('roles', {{'nvstx_admission_tool': tool, 'nvstx_admission_roles': ['storage', 'kms']}}, False)):\n\
-\x20   if os.path.exists(os.environ['FAKE_ARGV']): os.remove(os.environ['FAKE_ARGV'])\n\
-\x20   if os.path.exists(os.path.join(d, 'pki', 'member.key.made')): os.remove(os.path.join(d, 'pki', 'member.key.made'))\n\
-\x20   if fail: os.environ['FAKE_FAIL'] = '1'\n\
-\x20   else: os.environ.pop('FAKE_FAIL', None)\n\
-\x20   t = T(); s = t1_bed.Session('rehearsal', dict(base, **extra), transport=t); r = t1_bed_run.Run(s)\n\
-\x20   r.d9_1b_inputs(os.path.join(d, 'pki'))\n\
-\x20   member = {{'made': os.path.exists(os.path.join(d, 'pki', 'member.key.made')), 'left': os.path.exists(os.path.join(d, 'pki', 'member.key'))}}\n\
-\x20   ok, why = r.arm_start('nvstx')\n\
-\x20   env = open(os.path.join(d, 'nvstx-arm.env')).read() if ok else ''\n\
-\x20   argv = open(os.environ['FAKE_ARGV']).read().split() if os.path.exists(os.environ['FAKE_ARGV']) else []\n\
-\x20   out[key] = {{'ok': ok, 'why': why, 'argv': argv, 'launcher': any('/opt/nvstx-launcher.sh' in a for a in t.calls), \
-'env': [l for l in env.splitlines() if 'ADMISSION' in l or 'TOPOLOGY' in l], 'puts': t.puts, \
-'chmod': [c for c in t.calls if c[:2] == ['chmod', '600']], 'member': member}}\n\
-stale = [os.path.join(d, 'pki', n) for n in ('signers.cbor', 'storage-admission.cose', 'lb-admission.cose', 'member.key')]\n\
-for p in stale: open(p, 'w').write('a previous session')\n\
-r = t1_bed_run.Run(t1_bed.Session('rehearsal', dict(base, nvstx_admission_tool=tool), transport=T()))\n\
-os.environ.pop('FAKE_FAIL', None)\n\
-r.d9_1b_inputs(os.path.join(d, 'pki'))\n\
-out['stale_left'] = [os.path.basename(p) for p in stale if os.path.exists(p)]\n\
-print(json.dumps(out))"
-    ));
-    let w = &r["with"];
-    assert_eq!(w["ok"], true, "{r}");
-    let a: Vec<&str> = w["argv"]
+    let rem = d.join("rem").display().to_string();
+    let ok = &r["ok"];
+    assert_eq!(ok["ok"], true, "{r}");
+    let bu: Vec<&str> = ok["bringup"]
         .as_array()
         .unwrap()
         .iter()
         .map(|x| x.as_str().unwrap())
         .collect();
-    let arg = |f: &str| a[a.iter().position(|x| *x == f).unwrap() + 1];
-    let pki = d.join("pki").display().to_string();
-    assert_eq!(
-        arg("--decision"),
-        format!("storage:{pki}/storage-service.crt:{pki}/storage-admission.cose")
-    );
-    let td = arg("--trust-domain");
+    assert_eq!(bu[0], "st", "bring-up runs on the storage host: {bu:?}");
     assert!(
-        td.len() == 20
-            && td.starts_with("dev-")
-            && td[4..]
-                .bytes()
-                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase()),
-        "{td}"
+        bu.iter().any(|x| x.ends_with("tools/bed/bed-meta.py")),
+        "{bu:?}"
     );
-    let cl = arg("--cluster-id");
-    assert!(
-        cl.len() == 32 && cl.bytes().all(|c| c.is_ascii_hexdigit()),
-        "{cl}"
-    );
-    let rem = d.join("rem/pki").display().to_string();
-    assert_eq!(
-        w["env"],
-        json!([
-            format!("NVSTX_STORAGE_ADMISSION_RESULT={rem}/storage-admission.cose"),
-            format!("NVSTX_STORAGE_ADMISSION_SIGNERS={rem}/signers.cbor"),
-            "NVSTX_STORAGE_TOPOLOGY=bed,bed,storage-0"
-        ])
-    );
-    let puts = w["puts"].to_string();
-    assert!(
-        puts.contains("pki/storage-admission.cose") && puts.contains("pki/signers.cbor"),
-        "{puts}"
-    );
-    let chmod = w["chmod"].to_string();
-    assert!(
-        chmod.contains("pki/storage-admission.cose") && chmod.contains("pki/signers.cbor"),
-        "{chmod}"
-    );
-    // both roles: a decision per role for this session's own leaves, one signers file put once
-    let both = &r["both"];
-    assert_eq!(both["ok"], true, "{r}");
-    let decisions: Vec<&str> = both["argv"]
-        .as_array()
-        .unwrap()
-        .windows(2)
-        .filter(|w| w[0] == "--decision")
-        .map(|w| w[1].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        decisions,
-        [
-            format!("storage:{pki}/storage-service.crt:{pki}/storage-admission.cose"),
-            format!("lb:{pki}/lb-service.crt:{pki}/lb-admission.cose")
-        ]
-    );
-    assert_eq!(
-        both["env"],
-        json!([
-            format!("NVSTX_STORAGE_ADMISSION_RESULT={rem}/storage-admission.cose"),
-            format!("NVSTX_STORAGE_ADMISSION_SIGNERS={rem}/signers.cbor"),
-            "NVSTX_STORAGE_TOPOLOGY=bed,bed,storage-0",
-            format!("NVSTX_LB_ADMISSION_RESULT={rem}/lb-admission.cose"),
-            format!("NVSTX_LB_ADMISSION_SIGNERS={rem}/signers.cbor")
-        ])
-    );
-    let signers_puts = both["puts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p.as_str().unwrap().ends_with("pki/signers.cbor"))
-        .count();
-    assert_eq!(signers_puts, 1, "the shared signers file is put once: {r}");
-    // a reused run_dir: the previous session's tool outputs and member key are cleared before minting (the tool never
-    // overwrites, so a stale file would otherwise refuse the new session)
-    assert_eq!(r["stale_left"], json!([]), "{r}");
-    // the fixture member's signing key exists only for the tool's run (nv-stx3's #575 review (f)): the tool made it,
-    // and it is gone straight after, on success and on failure
-    for case in ["with", "fail"] {
-        assert_eq!(
-            r[case]["member"],
-            json!({"made": true, "left": false}),
-            "{case}: {r}"
-        );
-    }
-    let wo = &r["without"];
-    assert_eq!(wo["ok"], true, "{r}");
-    assert_eq!(wo["argv"], json!([]), "no tool without the key: {r}");
-    assert_eq!(wo["env"], json!([]), "{r}");
-    for (case, want) in [
-        ("static", "nvstx_meta.admission is refused"),
+    let arg = |f: &str| bu[bu.iter().position(|x| *x == f).unwrap() + 1];
+    let dir = d.display().to_string();
+    for (flag, want) in [
+        ("--dir", format!("{rem}/nvstx-bed")),
+        ("--tools", format!("{dir}/bin")),
+        ("--lb", format!("{dir}/lb")),
+        ("--storage", format!("{dir}/storage")),
         (
-            "fail",
-            "the admission tool exited 1: bed-admission-fixtures: refused",
+            "--admission-tool",
+            format!("{dir}/bin/bed-admission-fixtures"),
+        ),
+        ("--pool-init", format!("{dir}/bin/bed-pool-init")),
+        ("--pool-mount", "/x/d1".to_owned()),
+        ("--remote-dir", rem.clone()),
+        ("--listen", "127.0.0.1:19000".to_owned()),
+        ("--s3-name", "t1-s3.nvstx.internal".to_owned()),
+        ("--s3-cert", format!("{rem}/pki/server.crt")),
+        ("--s3-key", format!("{rem}/pki/server.key")),
+        ("--bucket", "d36".to_owned()),
+        ("--trust-domain", "dev-t1".to_owned()),
+        ("--life-h", "3.0".to_owned()),
+        ("--lane", String::new()),
+        ("--cache", format!("{rem}/tikv-pd")),
+    ] {
+        assert_eq!(arg(flag), want, "{flag}: {bu:?}");
+    }
+    assert_eq!(
+        ok["start"],
+        json!([[
+            "st",
+            "/opt/nvstx-launcher.sh",
+            "start",
+            "--remote-dir",
+            rem.as_str()
+        ]]),
+        "{r}"
+    );
+    assert_eq!(
+        ok["creds"],
+        "access_key_id=NXSEEDED\nsecret_access_key=SESSION-S3-SECRET\n"
+    );
+    assert_eq!(ok["creds_mode"], "0o600", "{r}");
+    assert_eq!(
+        ok["puts"],
+        json!([["cl", format!("{rem}/nvstx.creds")]]),
+        "{r}"
+    );
+    assert_eq!(
+        ok["chmod_client"],
+        json!([["cl", "chmod", "600", format!("{rem}/nvstx.creds")]]),
+        "{r}"
+    );
+    for (case, want) in [
+        (
+            "fails",
+            "bed-meta bring-up rc 1: bed-meta: PD + TiKV not healthy within 120 s: no store Up; NoData",
+        ),
+        (
+            "sha",
+            "A3.1: the lb binary bring-up armed is not the one the precheck bound; NoData",
+        ),
+        (
+            "bucket",
+            "the bed directory was seeded with bucket 'bed-goal1', not d36; NoData",
+        ),
+        (
+            "secret",
+            "the SSM value /nottracked/nv-stx/bed/dev-t1/cp019-token-root-1 could not be read (rc 1); NoData",
         ),
     ] {
         let c = &r[case];
         assert_eq!(c["ok"], false, "{case}: {r}");
-        assert!(c["why"].as_str().unwrap().contains(want), "{case}: {r}");
-        assert_eq!(c["launcher"], false, "{case}: the launcher ran: {r}");
+        assert_eq!(c["why"], want, "{case}: {r}");
+        assert_eq!(c["start"], json!([]), "{case}: the launcher started: {r}");
+        assert_eq!(
+            c["creds"],
+            Value::Null,
+            "{case}: a credential was made: {r}"
+        );
+        assert_eq!(c["puts"], json!([]), "{case}: a credential was put: {r}");
     }
-    // DENY: roles other than a non-empty subset of storage and lb make the arm NoData before the tool runs
-    let roles = &r["roles"];
-    assert_eq!(roles["ok"], false, "{r}");
-    assert!(
-        roles["why"].as_str().unwrap().contains(
-            "D9-1b inputs: nvstx_admission_roles ['storage', 'kms'] is not a non-empty list of storage and lb"
+    assert_eq!(r["secret"]["bringup"], Value::Null, "{r}");
+    for case in ["ok", "fails", "sha", "bucket", "secret"] {
+        assert_eq!(r[case]["secret_on_argv"], false, "{case}: {r}");
+    }
+    // warp runs on nv-stx (XO lifted T1-37 gap 2): from the client, by name, with the seeded credential, in the one
+    // seeded bucket under each op's own prefix
+    let creds = format!("{rem}/nvstx.creds");
+    assert_eq!(
+        r["warp"],
+        json!([
+            ["cl", creds, "t1-s3.nvstx.internal:19000", "d36", "d36-put"],
+            ["cl", creds, "t1-s3.nvstx.internal:19000", "d36", "d36-get"]
+        ]),
+        "{r}"
+    );
+    assert_eq!(r["warp_step"], json!([["oracle warp nvstx", "run"]]), "{r}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// The nv-stx arm's three bed secrets (bed-meta's precondition) reach `<remote_dir>/nvstx-bed/secrets/` as 0600 files.
+/// A stub `ssm-secrets.py` records its argv, and a recording transport reads what is put.
+/// - **PRESERVE (bed):** a previous session's bed directory is cleared first (launcher `stop`, `bed-meta reset`,
+///   `down`, remove). Then each secret is read from SSM by name (`get /nottracked/nv-stx/bed/<nvstx_trust_domain>/<name>
+///   --out -`), put under `secrets/` and chmod 600 there. No value is on any argv. The seal key and the token root are
+///   gone from the run dir; the S3 secret stays there, 0600, for the client's credential.
+/// - **PRESERVE (rehearsal):** no SSM read; the values are minted in the seed tool's forms (64 lowercase hex for the two
+///   keys; the S3 secret is the 40-character base64 of 30 bytes).
+/// - **DENY:** an SSM read that fails, or that prints nothing, returns the reason naming the parameter (the arm is then
+///   NoData, `the_nvstx_arm_is_brought_up_by_bed_meta_and_binds_the_precheck_binaries`). Nothing is put, and the
+///   keys already read are still removed from the run dir.
+#[test]
+fn the_nvstx_secrets_are_staged_by_ssm_name_and_never_on_argv() {
+    let d = scratch("nvstx-secrets");
+    let r = py(&format!(
+        r##"
+import base64, os, re, stat
+import t1_bed, t1_bed_run
+D = {d:?}
+stub = os.path.join(D, 'ssm_stub.py')
+open(stub, 'w').write('import os, sys\n'
+    'open(os.environ["SSM_ARGV"], "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+    'name = sys.argv[2].rsplit("/", 1)[-1]\n'
+    'if name == os.environ.get("SSM_FAIL"): raise SystemExit(1)\n'
+    'if name != os.environ.get("SSM_EMPTY"): sys.stdout.write("VALUE-" + name + "\\n")\n')
+class T:
+    def __init__(self): self.calls, self.puts = [], []
+    def run(self, h, argv, timeout=0, env=None):
+        self.calls.append([str(x) for x in argv]); return 0, '', ''
+    def put(self, h, src, dst): self.puts.append([dst, open(src).read()])
+    def get(self, *a): pass
+out = {{}}
+for case, mode, env in (('bed', 'bed', {{}}), ('fail', 'bed', {{'SSM_FAIL': 'cp019-token-root-1'}}),
+                        ('empty', 'bed', {{'SSM_EMPTY': 's3-credential-seal-1'}}), ('rehearsal', 'rehearsal', {{}})):
+    rd = os.path.join(D, case); os.makedirs(rd)
+    os.environ['SSM_ARGV'] = os.path.join(rd, 'ssm-argv')
+    for k in ('SSM_FAIL', 'SSM_EMPTY'): os.environ.pop(k, None)
+    os.environ.update(env)
+    cfg = {{'hosts': {{'storage': {{'alias': 'st'}}, 'client': {{'alias': 'cl'}}}}, 'outbox': os.path.join(rd, 'ob'),
+           'run_dir': rd, 'remote_dir': os.path.join(rd, 'rem'), 'bindir': rd, 'profile': 'rehearsal',
+           'arms': ['nvstx'], 'ssm_tool': stub, **({{'nvstx_trust_domain': 'dev-x9'}} if case == 'bed' else {{}})}}
+    t = T(); r = t1_bed_run.Run(t1_bed.Session(mode, cfg, transport=t))
+    err = r.nvstx_secrets()
+    local = {{n: os.path.join(rd, 'nvstx-' + n) for n in t1_bed_run.NVSTX_SECRETS}}
+    sec = local['s3-test-secret-1']
+    calls = [' '.join(c) for c in t.calls]
+    first = lambda pred: next((i for i, c in enumerate(t.calls) if pred(c)), None)
+    out[case] = {{'err': err, 'puts': t.puts, 'calls': t.calls,
+                 'ssm': open(os.environ['SSM_ARGV']).read().splitlines() if os.path.exists(os.environ['SSM_ARGV']) else [],
+                 'keys_left': [n for n in ('s3-credential-seal-1', 'cp019-token-root-1') if os.path.exists(local[n])],
+                 'secret': open(sec).read() if os.path.exists(sec) else None,
+                 'secret_mode': oct(stat.S_IMODE(os.stat(sec).st_mode)) if os.path.exists(sec) else None,
+                 'on_argv': any('VALUE-' in c for c in calls),
+                 'order': [first(lambda c: c[1:2] == ['stop']), first(lambda c: 'reset' in c),
+                           first(lambda c: 'down' in c), first(lambda c: c[:2] == ['rm', '-rf']),
+                           first(lambda c: c[:1] == ['mkdir'])],
+                 'forms': [bool(re.fullmatch('[0-9a-f]{{64}}', v)) if n != 's3-test-secret-1'
+                           else len(v) == 40 and len(base64.b64decode(v, validate=True)) == 30
+                           for n, v in ((p[0].rsplit('/', 1)[-1], p[1]) for p in t.puts)]}}
+print(json.dumps(out))
+"##
+    ));
+    let names = [
+        "s3-credential-seal-1",
+        "cp019-token-root-1",
+        "s3-test-secret-1",
+    ];
+    let b = &r["bed"];
+    assert_eq!(b["err"], Value::Null, "{r}");
+    assert_eq!(
+        b["ssm"],
+        json!(
+            names
+                .iter()
+                .map(|n| format!("get /nottracked/nv-stx/bed/dev-x9/{n} --out -"))
+                .collect::<Vec<_>>()
         ),
         "{r}"
     );
-    assert_eq!(roles["argv"], json!([]), "the tool ran for bad roles: {r}");
-    assert_eq!(roles["launcher"], false, "bad roles: the launcher ran: {r}");
+    let bed_rem = d.join("bed/rem/nvstx-bed").display().to_string();
+    assert_eq!(
+        b["puts"],
+        json!(
+            names
+                .iter()
+                .map(|n| json!([format!("{bed_rem}/secrets/{n}"), format!("VALUE-{n}\n")]))
+                .collect::<Vec<_>>()
+        ),
+        "{r}"
+    );
+    let mut chmod = vec![json!("chmod"), json!("600")];
+    chmod.extend(
+        names
+            .iter()
+            .map(|n| json!(format!("{bed_rem}/secrets/{n}"))),
+    );
+    assert!(
+        b["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_array().unwrap() == &chmod),
+        "the three secrets chmod 600: {r}"
+    );
+    // the previous session's directory is cleared (stop, reset, down, remove) before the new one is made
+    let order: Vec<u64> = b["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.as_u64().expect("every clearing step ran"))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}: {r}");
+    assert!(
+        b["calls"].as_array().unwrap().iter().any(|c| c
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|w| w[0] == "--dir" && w[1] == bed_rem.as_str())),
+        "bed-meta names the bed directory: {r}"
+    );
+    assert_eq!(b["keys_left"], json!([]), "{r}");
+    assert_eq!(b["secret"], "VALUE-s3-test-secret-1\n", "{r}");
+    assert_eq!(b["secret_mode"], "0o600", "{r}");
+    for (case, param, rc) in [
+        ("fail", "cp019-token-root-1", 1),
+        ("empty", "s3-credential-seal-1", 0),
+    ] {
+        let c = &r[case];
+        assert_eq!(
+            c["err"],
+            format!(
+                "the SSM value /nottracked/nv-stx/bed/dev-t1/{param} could not be read (rc {rc})"
+            ),
+            "{case}: {r}"
+        );
+        assert_eq!(c["puts"], json!([]), "{case}: a secret was put: {r}");
+        assert_eq!(
+            c["keys_left"],
+            json!([]),
+            "{case}: a key stayed in the run dir: {r}"
+        );
+    }
+    let h = &r["rehearsal"];
+    assert_eq!(h["err"], Value::Null, "{r}");
+    assert_eq!(h["ssm"], json!([]), "rehearsal reads no SSM: {r}");
+    assert_eq!(h["forms"], json!([true, true, true]), "{r}");
+    assert_eq!(h["keys_left"], json!([]), "{r}");
+    assert_eq!(h["secret_mode"], "0o600", "{r}");
+    for case in ["bed", "fail", "empty", "rehearsal"] {
+        assert_eq!(r[case]["on_argv"], false, "{case}: a value on argv: {r}");
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -1032,10 +1115,68 @@ print(json.dumps(out))"
     std::fs::remove_dir_all(d).unwrap();
 }
 
-/// B3's nv-stx arm: its S3 credential is the seeded `nvstx_s3_creds` (D-3), copied to the storage host only when it
-/// is a 0600 file, because the host copy is always chmod 600 and objcheck's own check there would then pass whatever
-/// the workstation file was. A recording transport; no host touched.
-/// - **DENY:** no `nvstx_s3_creds`, or a 0644 one: NO DATA naming the seeded credential; no file is put and objcheck
+/// The nv-stx arm's closing removes its pool, which lies on `drives[0]` outside the bed directory (review H1: a pool
+/// left behind is inherited by the next session on the host under a new identity, and storage refuses it after
+/// READY, a false red). The real `bed-meta.py reset` runs through LocalTransport on a scratch bed; the filesystem is
+/// the oracle.
+/// - **PRESERVE:** teardown removes `<drive>/nv-stx` (a real directory holding `POOL.desc`) and the bed directory,
+///   keeps MinIO's `<drive>/minio` and the mount, and records `reset_rc` 0.
+/// - **DENY:** a pool entry that is a symlink is refused by `reset` (`reset_rc` 1), and its target survives; the bed
+///   directory is still removed.
+#[test]
+fn the_nvstx_teardown_resets_the_pool_before_removing_the_bed() {
+    let d = scratch("nvstx-teardown");
+    let r = py(&format!(
+        r##"
+import os, stat
+import t1_bed, t1_bed_run
+D = {d:?}
+launcher = os.path.join(D, 'launcher.sh')
+open(launcher, 'w').write('#!/bin/sh\nexit 0\n'); os.chmod(launcher, 0o755)
+out = {{}}
+for case in ('pool', 'symlink'):
+    rd = os.path.join(D, case); rem = os.path.join(rd, 'rem'); bed = os.path.join(rem, 'nvstx-bed')
+    drive = os.path.join(rd, 'drive')
+    os.makedirs(os.path.join(bed, 'secrets')); os.makedirs(os.path.join(drive, 'minio'))
+    open(os.path.join(drive, 'minio', 'keep'), 'w').write('minio')
+    open(os.path.join(bed, 'secrets', 's3-test-secret-1'), 'w').write('x')
+    pool = os.path.join(drive, 'nv-stx')
+    if case == 'pool':
+        os.makedirs(pool); open(os.path.join(pool, 'POOL.desc'), 'w').write('d'); open(os.path.join(pool, 'seg-0'), 'w').write('s')
+        target = None
+    else:
+        target = os.path.join(rd, 'elsewhere'); os.makedirs(target)
+        open(os.path.join(target, 'POOL.desc'), 'w').write('d'); os.symlink(target, pool)
+    json.dump({{'pool_mount': drive, 'remote_dir': rem}}, open(os.path.join(bed, 'arm.json'), 'w'))
+    cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(rd, 'ob'),
+           'run_dir': rd, 'remote_dir': rem, 'bindir': rd, 'profile': 'rehearsal', 'arms': ['nvstx'],
+           'drives': [drive], 'nvstx_launcher': launcher}}
+    r = t1_bed_run.Run(t1_bed.Session('rehearsal', cfg))  # LocalTransport: the real bed-meta.py runs
+    res = r.nvstx_teardown()
+    out[case] = {{'reset_rc': res['reset_rc'], 'down_rc': res['down_rc'], 'pool_left': os.path.lexists(pool),
+                 'bed_left': os.path.lexists(bed), 'minio_kept': os.path.isfile(os.path.join(drive, 'minio', 'keep')),
+                 'target_kept': os.path.isfile(os.path.join(target, 'POOL.desc')) if target else None}}
+print(json.dumps(out))
+"##
+    ));
+    assert_eq!(
+        r["pool"],
+        json!({"reset_rc": 0, "down_rc": 0, "pool_left": false, "bed_left": false, "minio_kept": true,
+               "target_kept": null}),
+        "{r}"
+    );
+    let s = &r["symlink"];
+    assert_eq!(s["reset_rc"], 1, "a symlinked pool is refused: {r}");
+    assert_eq!(s["target_kept"], true, "the symlink's target survives: {r}");
+    assert_eq!(s["minio_kept"], true, "{r}");
+    assert_eq!(s["bed_left"], false, "{r}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+/// B3's nv-stx arm: its S3 credential is `rd/nvstx.creds`, the one arm_start made from its bring-up's seed, copied to
+/// the storage host only when it is a 0600 file, because the host copy is always chmod 600 and objcheck's own check
+/// there would then pass whatever the workstation file was. A recording transport; no host touched.
+/// - **DENY:** no `rd/nvstx.creds`, or a 0644 one: NO DATA naming the seeded credential; no file is put and objcheck
 ///   never runs.
 /// - **PRESERVE:** a 0600 one is put as `objcheck-nvstx.creds` and chmod 600 before objcheck's `put`, which names the
 ///   arm and both PIDs from the launcher (`storage=<pid>,lb=<pid>`); a red put is a product failure (nv-stx did not
@@ -1066,17 +1207,19 @@ class T:\n\
 \x20       if CASE == 'putfails': raise OSError('scp: lost connection')\n\
 \x20       self.ops.append('put ' + os.path.basename(dst))\n\
 \x20   def get(self, *a): pass\n\
-creds = {{}}\n\
-for mode in (0o600, 0o644):\n\
-\x20   p = os.path.join(d, f'c{{mode:o}}.creds')\n\
+def creds(mode):\n\
+\x20   p = os.path.join(d, 'nvstx.creds')\n\
+\x20   if os.path.exists(p): os.remove(p)\n\
+\x20   if mode is None: return\n\
 \x20   fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, b'access_key_id=NXA\\nsecret_access_key=s\\n'); os.close(fd)\n\
-\x20   os.chmod(p, mode); creds[mode] = p\n\
+\x20   os.chmod(p, mode)\n\
 cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(d, 'ob'), 'run_dir': d, \
 'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': ['nvstx'], 'drives': ['/x/d1'], \
 'nvstx_launcher': '/opt/nvstx-launcher.sh'}}\n\
 out = {{}}\n\
-for case, extra in (('absent', {{}}), ('loose', {{'nvstx_s3_creds': creds[0o644]}}), ('private', {{'nvstx_s3_creds': creds[0o600]}}), ('nopid', {{'nvstx_s3_creds': creds[0o600]}}), \
-('putfails', {{'nvstx_s3_creds': creds[0o600]}}), ('onerole', {{'nvstx_s3_creds': creds[0o600]}})):\n\
+for case, extra in (('absent', None), ('loose', 0o644), ('private', 0o600), ('nopid', 0o600), \
+('putfails', 0o600), ('onerole', 0o600)):\n\
+\x20   creds(extra); extra = {{}}\n\
 \x20   CASE = case\n\
 \x20   PIDS = {{'storage': '111\\n', 'lb': '' if case == 'nopid' else '222\\n'}}\n\
 \x20   if case == 'onerole': PIDS = {{'storage': ['111\\n', '333\\n'], 'lb': ['222\\n', '222\\n']}}  # only storage restarted\n\
@@ -1092,11 +1235,11 @@ print(json.dumps(out))"
     for (case, want) in [
         (
             "absent",
-            "no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)",
+            "no seeded nv-stx S3 credential (rd/nvstx.creds, a 0600 file from bring-up)",
         ),
         (
             "loose",
-            "no seeded nv-stx S3 credential (nvstx_s3_creds, a 0600 file; D-3)",
+            "no seeded nv-stx S3 credential (rd/nvstx.creds, a 0600 file from bring-up)",
         ),
         ("nopid", "the nvstx arm's PIDs are not known"),
         // nv-stx3's review of #581: a copy that raises is NO DATA with a verdict, never an exception out of the session
