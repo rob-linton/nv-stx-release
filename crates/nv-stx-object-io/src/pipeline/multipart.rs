@@ -72,7 +72,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::records::multipart::{
     MultipartPart, MultipartUpload, UploadState, is_part_number,
 };
-use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
+use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, PublicationMarker,
 };
@@ -281,6 +281,11 @@ pub async fn create_upload<Md: MetadataAuthority>(
             .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
             .await?
             .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+        // a bucket no longer Active (DeleteBucket committed after the lb's decision) is absent, as the PUT answers it
+        // (publication::bucket_accepts_writes): no upload is left under a Deleting bucket
+        if b.record.state != BucketState::Active as i32 {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
         if b.record.versioning != Versioning::Unversioned as i32 {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
@@ -733,6 +738,10 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
             .await?
             .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+        // as Create: a bucket no longer Active is absent, so a Complete never publishes into a Deleting bucket
+        if b.record.state != BucketState::Active as i32 {
+            return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+        }
         if b.record.versioning != Versioning::Unversioned as i32 {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }

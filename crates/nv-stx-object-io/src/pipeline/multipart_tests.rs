@@ -29,6 +29,16 @@ fn scope(ctx: &RequestContext) -> MetadataScope {
 
 /// The bucket's record, with `versioning`, as the bed seeds it.
 pub(crate) fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+    seed_bucket_in(md, ctx, versioning, BucketState::Active);
+}
+
+/// The bucket's record, with `versioning`, in lifecycle `state` (DeleteBucket rewrites it `Deleting`).
+pub(crate) fn seed_bucket_in(
+    md: &Mem,
+    ctx: &RequestContext,
+    versioning: Versioning,
+    state: BucketState,
+) {
     let b = bucket_ctx();
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),
@@ -39,7 +49,7 @@ pub(crate) fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning
         encryption_profile: b.encryption.id.as_bytes().to_vec(),
         pipeline_generation: b.pipeline_generation.get(),
         bucket_policy_generation: 1,
-        state: BucketState::Active as i32,
+        state: state as i32,
         context: b.to_cbe_vec(),
     };
     let k = BucketRecordKey { bucket: b.bucket }
@@ -666,6 +676,41 @@ fn complete_deny_small_non_final_part_is_too_small() {
     let out = complete(&md, &ctx, KEY, &[(1, E1)], 0xC5).unwrap();
     assert_eq!(out.etag, ETAG_E1.to_vec());
     assert_eq!(out.logical_length, 5);
+}
+
+/// DeleteBucket committed after the lb's decision (cp-019 `bucket_admin.rs`'s recorded race): the bucket's record is
+/// `Deleting`. DENY: a Create is the concealed not-found (as an absent bucket) and writes no upload; a Complete of an
+/// upload begun before the delete is refused the same way, publishing nothing and leaving the upload `Initiated`.
+/// PRESERVE: the same Create and Complete on an `Active` bucket commit (`create_allow_…`, `complete_allow_…`).
+#[test]
+fn deleting_bucket_refuses_create_and_complete_as_not_found() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Deleting);
+    let before = rows(&md);
+    assert_eq!(
+        create(&md, &ctx, KEY).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(rows(&md), before, "Create wrote nothing");
+
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Deleting);
+    let before = rows(&md);
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+            .unwrap_err()
+            .code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(rows(&md), before, "Complete published nothing");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    // PRESERVE, side by side: the same upload on the Active bucket completes
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
 }
 
 /// DENY: a bucket that became versioned after Create is `ERR_UNSUPPORTED` (versioned multipart is outside the pilot);
