@@ -83,7 +83,7 @@ pub(crate) mod route_put;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use credits::{CreditClass, Decline, GrantFor, SessionId, WorkerCredits};
+pub(crate) use credits::{CreditClass, Decline, GrantFor, GrantSlot, SessionId, WorkerCredits};
 
 /// SEAM-08 `exec.dedupe_entries_per_session` default (L1108).
 pub(crate) const DEDUPE_ENTRIES: usize = 2_048;
@@ -401,8 +401,8 @@ pub(crate) struct Admitted {
     pub(crate) stage_pass: Option<StagePass>,
     /// `pins.placement`, the placement generation a PUT's records are published under (D9-3 plan §3 D10).
     pub(crate) placement: u64,
-    /// The consumed grant.
-    pub(crate) grant: u64,
+    /// The consumed grant: the operation's slot in the worker's bound, freed when this admission drops.
+    pub(crate) grant: GrantSlot,
     /// The recorded dedupe entry.
     pub(crate) dedupe: DedupeKey,
     /// What the `Dispatch` names, by kind.
@@ -1125,12 +1125,12 @@ pub(crate) fn admit(
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let redeemed = s
+    let Some(grant) = s
         .session
-        .is_some_and(|session| s.credits.redeem(session, grant, what, received_at));
-    if !redeemed {
+        .and_then(|session| GrantSlot::redeem(&s.credits, session, grant, what, received_at))
+    else {
         return Err(overload(AdmitCheck::Credit));
-    }
+    };
     // x: the new execution's generation, drawn from the worker-wide counter only now: after the §3.8 checks and the
     // §3.9 dedupe (a refused Dispatch and a duplicate draw nothing), with the insert below and before `Accepted`
     // (nv-stx's ruling, D9-3 plan §21.2). A wrap refuses (the grant is then spent: unreachable in practice, 2^64 draws)
