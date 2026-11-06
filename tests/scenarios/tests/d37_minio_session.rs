@@ -663,6 +663,20 @@ fn preserve_the_margin_floor_accepts_2_and_more() {
     }
 }
 
+/// card_sudo has no default: a config without it, or with a value outside all/reads/none, is refused before any host
+/// command, so no session uses card-side sudo unless its config says so (operator q17).
+#[test]
+fn deny_a_missing_or_unknown_card_sudo() {
+    for (tag, v) in [("absent", serde_json::Value::Null), ("bad", json!("yes"))] {
+        let b = Bed::new(&format!("sudo-{tag}"), json!({"config": {"card_sudo": v}}));
+        let cfg = b.p("config.json");
+        let o = b.driver(&["defs", "--config", cfg.to_str().unwrap()], true);
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert!(text(&o).contains("card_sudo"), "{tag}: {}", text(&o));
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
+
 #[test]
 fn preserve_a_pending_marker_is_cleared_then_the_session_runs() {
     let b = Bed::new("mark", json!({"marker_pending": true}));

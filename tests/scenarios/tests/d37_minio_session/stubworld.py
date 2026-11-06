@@ -259,7 +259,7 @@ def build(d, opts):
          "mc_amd64": os.path.join(b, "mc-amd64"), "warp_amd64": os.path.join(b, "warp-amd64"),
          "card_guard": os.path.join(b, "card-guard"), "card_guard_record": os.path.join(d, "card-guard.record.json"),
          "ssm_prefix": "/nottracked/nv-stx", "thermal_margin_c": 2, "host_watch_model": "KINGSTON SNV3S1000G",
-         "profile": "rehearsal", "parity": parity,
+         "profile": "rehearsal", "parity": parity, "card_sudo": "all",
          "tiers": [{"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2,
                     "warmup_s": 0}],
          "iperf_streams": 4, "iperf_seconds": 1, "grace_s": 6, "wrapper_grace_s": 2, "clear_wait_s": 0,
