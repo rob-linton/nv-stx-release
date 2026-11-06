@@ -162,12 +162,16 @@ impl MetaError {
     /// The SEAM-20 code of a `ResolveRead` that failed this way (#735 follow-up). A missing key passes through
     /// ([`RESOLVE_MISS_CODES`]: SEAM-03 §3.16 item (f) answers an absent ObjectHead or current version
     /// `ERR_CONCEALED_NOT_FOUND`; `IO_NOT_FOUND` is the object path's own miss), so the client gets `NoSuchKey` 404. A
-    /// key of another namespace and a key that exists nowhere answer alike (SEAM-03 INV-MD-34). Every other answer is
-    /// as [`MetaError::policy_code`].
+    /// key of another namespace and a key that exists nowhere answer alike (SEAM-03 INV-MD-34). The two retryable
+    /// refusals of item (f) pass through too ([`RESOLVE_RETRY_CODES`]), each rendering its kind's `ServiceUnavailable`
+    /// 503. Every other answer is as [`MetaError::policy_code`].
     pub(crate) fn resolve_code(&self) -> ErrorCode {
         match self {
             // SEAM-07 INV-S3-14: a miss renders as the own-scope NoSuchKey, whichever namespace the key is in
             MetaError::Peer { error, .. } if RESOLVE_MISS_CODES.contains(&error.code) => error.code,
+            MetaError::Peer { error, .. } if RESOLVE_RETRY_CODES.contains(&error.code) => {
+                error.code
+            }
             other => other.policy_code(),
         }
     }
@@ -181,6 +185,14 @@ pub(crate) const LIST_PEER_CODES: [ErrorCode; 3] = [
     auz::AUZ_POLICY_CHANGED,
     auz::AUZ_TIME_UNTRUSTED,
 ];
+
+/// The retryable refusals SEAM-03 §3.16 item (f) lets a `ResolveRead` answer besides a miss: `AUZ_POLICY_CHANGED` (the
+/// verified context no longer holds at the read timestamp; OD-MD-32, `stale_generation`) and `AUZ_TIME_UNTRUSTED` (no
+/// trusted time; `freshness_unavailable`). Both render `ServiceUnavailable` 503 (SEAM-20 §3.20 kind defaults), never a
+/// 500. The pilot relay does not yet run SEAM-14 §3.11's one re-read and re-evaluation before answering
+/// `AUZ_POLICY_CHANGED`; the client's retry is a fresh request that re-reads policy.
+pub(crate) const RESOLVE_RETRY_CODES: [ErrorCode; 2] =
+    [auz::AUZ_POLICY_CHANGED, auz::AUZ_TIME_UNTRUSTED];
 
 /// (#735 follow-up) The codes a `ResolveRead` answers a missing key with: SEAM-03 §3.16 item (f)'s concealed miss and
 /// the object path's `IO_NOT_FOUND`. Both render `NoSuchKey` 404 for an object (SEAM-20 §3.20 `not_found` by resource).

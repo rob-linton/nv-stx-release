@@ -998,6 +998,74 @@ fn cp021_an_authorized_get_of_a_missing_key_is_404_no_such_key() {
     assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
 }
 
+/// #748 follow-up (real binary): an authorized GET whose `ResolveRead` storage refuses with `code` (framed as storage's
+/// acceptor frames it, `meta_status_for`) is answered `503 ServiceUnavailable` with the response's own request id, and
+/// reaches the relay exactly once.
+#[cfg(feature = "provider-cp-021")]
+fn a_retryable_resolve_refusal_is_503(tag: &str, code: nv_stx_errors::ErrorCode) {
+    use double::{Cred, CredState, Double, RESOLVE_READ};
+    let d = Arc::new(Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![(NAMESPACE, b"own".to_vec(), OWNER)],
+    ));
+    d.resolve_codes.lock().unwrap().push(code);
+    let c = case(tag, Storage::Meta(Arc::clone(&d)), free_port());
+    let mut lb = c.spawn();
+    if unmapped_in(tag) {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    let got = exchange(
+        &c,
+        ServerName::try_from(NAME).expect("name"),
+        &signed_get(SECRET),
+    );
+    let got = got.response.expect("a response then close_notify");
+    let id = request_id(&got);
+    let (h, b) = split(&got);
+    let what = code.name().unwrap_or("an unregistered code");
+    assert!(
+        h.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "{what}: {h}"
+    );
+    assert!(
+        b.contains("<Code>ServiceUnavailable</Code>")
+            && b.contains(&format!("<RequestId>{id}</RequestId>")),
+        "{what}: {b}"
+    );
+    assert_eq!(
+        d.calls(RESOLVE_READ),
+        1,
+        "{what}: the GET reached the relay"
+    );
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+}
+
+/// SEAM-03 §3.16 item (f), OD-MD-32: the verified context no longer holds at the read timestamp. Retryable 503, not 500.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn cp021_a_get_whose_policy_changed_is_503() {
+    a_retryable_resolve_refusal_is_503("l14", nv_stx_errors::auz::AUZ_POLICY_CHANGED);
+}
+
+/// SEAM-03 §3.16 item (f) step 5: storage has no trusted time. Retryable 503, not 500.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn cp021_a_get_without_trusted_time_is_503() {
+    a_retryable_resolve_refusal_is_503("l15", nv_stx_errors::auz::AUZ_TIME_UNTRUSTED);
+}
+
 /// P5-3d-2 (SEAM-07 0.7 §3.2 interim, SEAM-03 OD-MD-29): with no endpoint fixture the front end's directory is empty,
 /// so an SNI the leaf covers is a post-handshake 421, never a default namespace (DENY); the same bed with the fixture
 /// reaches the front end (PRESERVE: `ready_then_the_503_then_sigterm_stops_cleanly`'s 403).
