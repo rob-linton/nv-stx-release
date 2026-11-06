@@ -156,3 +156,73 @@ fn pem_round_trips_through_the_parser() {
         assert!(pem.lines().all(|l| l.len() <= 64));
     }
 }
+
+/// ALLOW (WP-D0-11 (d)): the first enable's J1 `dep.core.enabled` record is in the journal when `start` returns, so
+/// before the caller's `READY=1`: one frame, in the first floors' batch, that the SEAM-18 codec reads as the node's
+/// core enable by `nv-stxctl core enable`. A restart writes no second one.
+#[test]
+fn first_enable_writes_its_core_enabled_record_in_the_floors_batch() {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    use nv_stx_telemetry::audit::decode;
+    use nv_stx_telemetry::audit::kinds::DEP_CORE_ENABLED;
+    use nv_stx_telemetry::audit::proto;
+
+    use crate::journal::store::AUDIT_RECORD;
+    use nv_stx_identity::floors::RECORD_TYPE;
+
+    let d = tmp("core-audit");
+    let a = start_settled(&d.0).unwrap();
+    assert!(a.first_enable);
+    let node = *a.node_id.as_bytes();
+    {
+        let j = a.journal.lock().unwrap();
+        let frames = j.frames();
+        let audits: Vec<_> = frames
+            .iter()
+            .filter(|f| f.record_type == AUDIT_RECORD)
+            .collect();
+        assert_eq!(audits.len(), 1, "one audit record");
+        let floors = frames
+            .iter()
+            .find(|f| f.record_type == RECORD_TYPE)
+            .unwrap();
+        // one batch: the floors open it, the audit record closes it
+        assert_eq!(audits[0].seq, floors.seq + 1);
+        assert_eq!(floors.flags & FLAG_BATCH_START, FLAG_BATCH_START);
+        assert_eq!(floors.flags & FLAG_BATCH_END, 0);
+        assert_eq!(audits[0].flags & FLAG_BATCH_END, FLAG_BATCH_END);
+        let ev = decode(&audits[0].payload).unwrap();
+        let ev = ev.event();
+        assert_eq!(ev.kind_code, DEP_CORE_ENABLED);
+        assert_eq!(DEP_CORE_ENABLED, 0x000A_0001);
+        let stream = ev.stream.as_ref().unwrap();
+        assert_eq!(stream.stream_kind, proto::StreamKind::J1 as i32);
+        assert_eq!(stream.scope.as_ref().unwrap().node_id, node.to_vec());
+        assert_eq!(
+            ev.target.as_ref().unwrap().scope.as_ref().unwrap().node_id,
+            node.to_vec()
+        );
+        assert_eq!(
+            ev.actor.as_ref().unwrap().actor,
+            Some(proto::actor::Actor::System(proto::SystemActor {
+                service: "nv-stxctl core enable".into()
+            }))
+        );
+        assert_eq!(ev.action, 1);
+        assert_eq!(ev.claim_class, proto::ClaimClass::RuntimeObserved as i32);
+        assert!(ev.occurred_unix_ns > 0 && ev.details.is_none());
+    }
+    drop(a);
+
+    let b = start_settled(&d.0).unwrap();
+    assert!(!b.first_enable);
+    let j = b.journal.lock().unwrap();
+    assert_eq!(
+        j.frames()
+            .iter()
+            .filter(|f| f.record_type == AUDIT_RECORD)
+            .count(),
+        1,
+        "a restart is not a core enable"
+    );
+}

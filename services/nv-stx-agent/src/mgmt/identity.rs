@@ -43,6 +43,7 @@ use rustls::sign::CertifiedKey;
 use crate::bootstrap_store::Journal;
 use crate::identity_floors::JournalFloorStore;
 use crate::journal::store::{PersistError, Store};
+use crate::mgmt::core_audit::{self, CoreAuditError};
 
 /// The agent's state root in production (SEAM-19 §3.9: `nvstx-agent` owns `/var/lib/nv-stx/agent`).
 pub(crate) const PRODUCTION_STATE_ROOT: &str = "/var/lib/nv-stx/agent";
@@ -101,6 +102,8 @@ pub(crate) enum IdentityError {
     CaFile(io::Error),
     /// The system clock is before 1970 or out of range.
     Clock,
+    /// The first enable's `dep.core.enabled` record could not be built: nothing was activated or written.
+    Audit(CoreAuditError),
 }
 
 impl IdentityError {
@@ -137,6 +140,7 @@ impl fmt::Display for IdentityError {
             Self::Tls(e) => write!(f, "management TLS identity: {e}"),
             Self::CaFile(e) => write!(f, "cannot write {MGMT_CA_FILE}: {e}"),
             Self::Clock => f.write_str("the system clock is out of range"),
+            Self::Audit(e) => write!(f, "core enable audit: {e}"),
         }
     }
 }
@@ -218,8 +222,18 @@ pub(crate) fn start(
                     "identity floors exist but the key store holds no MK",
                 ));
             }
+            // SEAM-18 INV-TEL-02: the first enable's J1 `dep.core.enabled` record is built before MK exists and is
+            // committed in the first floors' batch (WP-D0-11 (d)): the activation and its audit record are written
+            // together or not at all, before READY=1. `now` is the leaf's clock, at second precision
+            let at = i64::try_from(now)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000_000))
+                .ok_or(IdentityError::Clock)?;
+            let audit = core_audit::record(node, at).map_err(IdentityError::Audit)?;
             let act = activate_as(store.as_ref(), node).map_err(IdentityError::Activation)?;
-            let floors = fs_.create_initial(&act).map_err(IdentityError::Floors)?;
+            let floors = fs_
+                .create_initial_with(&act, &[audit])
+                .map_err(IdentityError::Floors)?;
             (node, journal, floors, true)
         }
         (true, Some(node)) => {

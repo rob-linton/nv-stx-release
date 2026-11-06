@@ -576,6 +576,7 @@ REQ2 = bytes.fromhex("7271000000000000000000000000000d")
 REQ3 = bytes.fromhex("7271000000000000000000000000000e")
 EXEC_DISPATCH = 0x0103  # SEAM-08 0.13 §3.26: service 1 EXEC x 0x100 + method 3 Dispatch
 PRE_DISPATCH = 0xFF00  # SEAM-08 0.13 §3.26: the reserved code of a rejection before a method is decoded
+K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable's J1 record (no details)
 
 
 def eid(n):
@@ -668,6 +669,12 @@ def goldens():
     ev = _copy(g["kind-rpc-request-rejected"])
     ev.update(event_id=eid(23), occurred_unix_ns=T0 + 23, actor={"system": {"service": "nv-stx-storage"}})
     g["rpc-request-rejected-storage-peer"] = ev
+    # WP-D0-11 (d): dep.core.enabled, written by the agent with the first floors; `nv-stxctl core enable` as a system
+    # actor, action 1 = core.enable, RuntimeObserved, no details member
+    ev = base(24, K_CORE_ENABLED)
+    ev.update(actor={"system": {"service": "nv-stxctl core enable"}}, action=1,
+              target={"scope": dict(NODE_SCOPE)}, request_id=b"", claim_class=3)
+    g["kind-dep-core-enabled"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

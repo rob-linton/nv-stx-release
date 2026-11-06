@@ -903,3 +903,35 @@ fn ct_dep_86_same_key_floors_fold_to_the_last() {
         assert_eq!(s.load().unwrap(), want);
     });
 }
+
+/// DENY (WP-D0-11 (d)): a first enable whose audit record the journal refuses writes neither it nor the floors (one
+/// batch), and the start never reaches READY: the refusal is `Unavailable` (exit 70), and the restart refold finds the
+/// step-3 crash window (MK without floors), which refuses the start too, never a fresh node.
+#[test]
+fn a_refused_core_enable_audit_record_writes_no_floors_either() {
+    use crate::journal::store::AUDIT_RECORD;
+    use nv_stx_journal::frame::MAX_PAYLOAD;
+
+    let card = Card::new("core-audit-refused");
+    card.with(card.keys(), |j, s| {
+        let a = activate(&*card.fks).unwrap();
+        let before = frames_of(j);
+        // the store refuses the whole batch before any byte: one over-long audit payload
+        let refused = (AUDIT_RECORD, 1, vec![0u8; MAX_PAYLOAD + 1]);
+        assert_eq!(
+            s.create_initial_with(&a, &[refused]),
+            Err(FloorError::Unavailable)
+        );
+        assert_eq!(frames_of(j), before, "nothing half-written");
+        assert_eq!(s.load(), Err(FloorError::NotActivated));
+    });
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Damaged("an MK exists without identity floors"))
+    );
+    // the exit status of that refusal: 70, never READY
+    assert_eq!(
+        crate::mgmt::identity::IdentityError::Floors(FloorError::Unavailable).exit_code(),
+        nv_stx_runtime::exit::INTERNAL
+    );
+}

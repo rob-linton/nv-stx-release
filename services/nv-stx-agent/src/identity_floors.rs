@@ -246,9 +246,29 @@ impl JournalFloorStore {
     /// pass the open-time checks; the latched error, including the check that floors written since open fail;
     /// [`FloorError::Damaged`] when the activation is not the key store's `MK`; [`FloorError::Unavailable`] or
     /// [`FloorError::OutcomeUnknown`] from the journal.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "the service's first enable writes its audit record in this batch (create_initial_with)"
+        )
+    )]
     pub(crate) fn create_initial(
         &self,
         activated: &ActivatedIdentity,
+    ) -> Result<IdentityFloors, FloorError> {
+        self.create_initial_with(activated, &[])
+    }
+
+    /// [`Self::create_initial`], with `also` (the first enable's audit record, WP-D0-11 (d)) in the floors' batch:
+    /// both are committed by one `fdatasync`, or neither is.
+    ///
+    /// # Errors
+    /// As [`Self::create_initial`].
+    pub(crate) fn create_initial_with(
+        &self,
+        activated: &ActivatedIdentity,
+        also: &[(u16, u16, Vec<u8>)],
     ) -> Result<IdentityFloors, FloorError> {
         let mut inner = self.inner.lock().map_err(|_| FloorError::Unavailable)?;
         let journal = Arc::clone(&inner.journal);
@@ -281,7 +301,10 @@ impl JournalFloorStore {
                 field: FloorField::NodeId,
             });
         }
-        match j.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, bytes)]) {
+        let mut batch = Vec::with_capacity(also.len().saturating_add(1));
+        batch.push((RECORD_TYPE, PAYLOAD_VERSION, bytes));
+        batch.extend_from_slice(also);
+        match j.append_batch(&batch) {
             Ok(_) => {
                 inner.state = State::Ready(floors.clone());
                 inner.seen = last_folded_seq(j.frames());
