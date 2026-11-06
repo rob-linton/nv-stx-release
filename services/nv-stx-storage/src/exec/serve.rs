@@ -1137,8 +1137,8 @@ impl SessionExec {
 
 /// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an
 /// unversioned bucket names no version), etag, commit_id } }` with no audit required, or the refusal mapped as the
-/// DELETE maps its own: `ERR_UNSUPPORTED` is METHOD_UNSUPPORTED (8: a versioned bucket, a pipeline that moved, over 509
-/// parts, a zero-length part); everything else by `engine_status`: `ERR_CONCEALED_NOT_FOUND` (no such upload),
+/// DELETE maps its own: `ERR_UNSUPPORTED` is METHOD_UNSUPPORTED (8: a versioned bucket, a pipeline that moved, a
+/// zero-length part); everything else by `engine_status`: `ERR_CONCEALED_NOT_FOUND` (no such upload),
 /// `S3_PART_INVALID`, `S3_PART_ORDER_INVALID`, `S3_PART_TOO_SMALL`, `S3_ENTITY_TOO_LARGE` and `IO_PUBLISH_CONFLICT`
 /// are FAILED (23) carrying their code; `IO_INTEGRITY_FAILURE`, `IO_GENERATION_EXISTS` and `ERR_INTERNAL` are
 /// INTERNAL; `IO_COMMIT_AMBIGUOUS` (effect unknown) is OUTCOME_UNKNOWN; a store deadline or authority loss keeps its

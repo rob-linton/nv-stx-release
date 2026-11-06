@@ -10,7 +10,9 @@ use nv_stx_metadata::records::policy_state::BucketState;
 use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
 use nv_stx_types::Cbe;
 
+use crate::pipeline::manifest_walk::{Descent, Next, WalkError};
 use crate::pipeline::publication::tests::{Case, KEY, Mem, block_on, bucket_ctx, context, read};
+use nv_stx_format::manifest::{LEAF_RECORD_KIND_DATA, LeafEntry};
 
 const UPLOAD: u8 = 0x55;
 const OTHER_KEY: &[u8] = b"photos/b.jpg";
@@ -945,8 +947,8 @@ fn complete_deny_missing_part_manifest_page() {
     assert_eq!(rows(&md), before);
 }
 
-/// DENY before any transaction: a disordered list is `S3_PART_ORDER_INVALID`, more than 509 parts (one assembly page)
-/// is `ERR_UNSUPPORTED`, and an empty list is `ERR_INTERNAL`.
+/// DENY before any transaction: a disordered list is `S3_PART_ORDER_INVALID` and an empty list is `ERR_INTERNAL`. More
+/// than 509 parts is no longer refused here: it assembles into a multi-page manifest (the paged-assembly tests below).
 #[test]
 fn complete_deny_list_shape_before_any_transaction() {
     let ctx = context();
@@ -957,8 +959,7 @@ fn complete_deny_list_shape_before_any_transaction() {
     assert_eq!(code(&[(2, E2), (1, E1)]), s3::S3_PART_ORDER_INVALID);
     assert_eq!(code(&[(1, E1), (1, E1)]), s3::S3_PART_ORDER_INVALID);
     assert_eq!(code(&[(0, E1)]), s3::S3_PART_ORDER_INVALID);
-    let many: Vec<(u32, &[u8])> = (1..=510).map(|n| (n, E1)).collect();
-    assert_eq!(code(&many), err::ERR_UNSUPPORTED);
+    assert_eq!(code(&[(10_001, E1)]), s3::S3_PART_ORDER_INVALID);
     assert_eq!(code(&[]), err::ERR_INTERNAL);
     assert_eq!(md.0.lock().unwrap().begins, begins);
 }
@@ -1193,4 +1194,203 @@ fn a_part_racing_complete_never_adds_or_drops_a_listed_part() {
         panic!("an assembly root holds part entries")
     };
     assert_eq!(entries.len(), 2, "exactly the listed parts");
+}
+
+// ---------------------------------------------------------------- Complete above 509 parts (multi-page assembly)
+
+/// Part `p`'s staged manifest id: unique and non-zero, never [`COMPLETE_MANIFEST`]'s.
+fn part_manifest(p: u16) -> [u8; 16] {
+    let [hi, lo] = p.to_be_bytes();
+    let mut id = [0xB0; 16];
+    id[1] = hi;
+    id[2] = lo;
+    id
+}
+
+/// An `Initiated` upload of KEY with parts 1..=`n`, each [`MIN_PART_SIZE`] bytes with ETag E1 and its own one-leaf
+/// root page (manifest [`part_manifest`]). The parts are seeded as rows: a `part_with` candidate per part number
+/// cannot give thousands of parts distinct generations.
+fn many_parts(md: &Mem, ctx: &RequestContext, n: u16) {
+    seed_bucket(md, ctx, Versioning::Unversioned);
+    create(md, ctx, KEY).unwrap();
+    let s = ctx.scope();
+    for p in 1..=n {
+        let id = part_manifest(p);
+        let page = encode_manifest_page(
+            &ManifestPageV1 {
+                page_level: 0,
+                root: true,
+                assembly: false,
+                manifest_id: id,
+                page_number: 0,
+                logical_start: 0,
+                logical_end: MIN_PART_SIZE,
+                object_logical_length: MIN_PART_SIZE,
+                tenant_id: *s.tenant.as_bytes(),
+                namespace_id: *s.namespace.as_bytes(),
+                entries: Entries::Leaf(vec![LeafEntry {
+                    logical_offset: 0,
+                    logical_length: MIN_PART_SIZE,
+                    record_id: id,
+                    record_logical_offset: 0,
+                    record_logical_length: MIN_PART_SIZE,
+                    record_kind: LEAF_RECORD_KIND_DATA,
+                }]),
+                auth_tag: None,
+            },
+            AuthTagPolicy::Absent,
+        )
+        .unwrap();
+        let manifest = ManifestId::from_bytes(id).unwrap();
+        put_row(
+            md,
+            ctx,
+            &ManifestPageKey { manifest, page: 0 },
+            &ManifestPageBody::new(page).unwrap(),
+        );
+        put_row(
+            md,
+            ctx,
+            &part_key(p),
+            &MultipartPart {
+                part_number: u32::from(p),
+                part_generation: 1,
+                attempt: 1,
+                size: MIN_PART_SIZE,
+                etag: E1.to_vec(),
+                checksum: None,
+                staged_manifest_id: id.to_vec(),
+                receipt_set_ref: Vec::new(),
+                uploaded_ns: 1,
+            },
+        );
+    }
+}
+
+/// The assembly's page `page`, as stored.
+fn assembly_page(md: &Mem, ctx: &RequestContext, page: u32) -> ManifestPageBody {
+    let manifest = ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap();
+    read::<ManifestPageBody>(md, ctx, &ManifestPageKey { manifest, page })
+        .unwrap()
+        .record
+}
+
+/// The part entries a GET's descent hands out for the whole assembly (`range` None), with the child pages it read.
+fn walk_assembly(
+    md: &Mem,
+    ctx: &RequestContext,
+    page_count: u32,
+) -> Result<(Vec<PartEntry>, Vec<u32>), WalkError> {
+    let digest = |b: &[u8]| -> [u8; 32] { sha256(b).try_into().unwrap() };
+    let root =
+        decode_manifest_page(assembly_page(md, ctx, 0).as_bytes(), AuthTagPolicy::Absent).unwrap();
+    let mut walk = Descent::new(root, page_count, None)?;
+    let (mut parts, mut fetched) = (Vec::new(), Vec::new());
+    loop {
+        if let Some(p) = walk.take_level0() {
+            assert!(p.assembly && p.page_level == 0);
+            let Entries::Part(entries) = p.entries else {
+                panic!("a level-0 assembly page holds part entries")
+            };
+            assert!(entries.len() <= MAX_PAGE_ENTRIES);
+            parts.extend(entries);
+        }
+        match walk.next()? {
+            Next::Done => return Ok((parts, fetched)),
+            Next::Fetch(child) => {
+                fetched.push(child);
+                let body = assembly_page(md, ctx, child);
+                walk.child(body.as_bytes(), AuthTagPolicy::Absent, &digest)?;
+            }
+        }
+    }
+}
+
+/// ALLOW (SEAM-04 INV-PF-33, SEAM-05 INV-IO-04): Complete of 509 parts writes one level-0 ASSEMBLY root; above 509
+/// the parts fill level-0 ASSEMBLY pages of at most 509 entries under a level-1 root, all in the one commit, and the
+/// GET descent (the oracle: `Descent` through `verify_child`, independent of how Complete built the pages) finds
+/// every part in order, with contiguous ranges, its own manifest and the digest of its own root page. 10,000 parts
+/// (SEAM-02's bound) take 20 pages.
+#[test]
+fn complete_allow_pages_an_assembly_above_509_parts() {
+    let ctx = context();
+    let digest = |b: &[u8]| -> [u8; 32] { sha256(b).try_into().unwrap() };
+    for (n, page_count) in [(509u16, 1u32), (510, 3), (600, 3), (10_000, 21)] {
+        let md = Mem::default();
+        many_parts(&md, &ctx, n);
+        let listed: Vec<(u32, &[u8])> = (1..=u32::from(n)).map(|p| (p, E1)).collect();
+        let commits = md.0.lock().unwrap().commits;
+        let total = u64::from(n) * MIN_PART_SIZE;
+        let out = complete(&md, &ctx, KEY, &listed, 0xC5).unwrap();
+        assert_eq!(out.logical_length, total, "{n} parts");
+        assert_eq!(md.0.lock().unwrap().commits, commits + 1, "{n} parts");
+        assert_eq!(state(&md, &ctx), UploadState::Completed);
+
+        let v = read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                generation: complete_gen(),
+            },
+        )
+        .unwrap()
+        .record;
+        let root_ref = v.manifest_root.unwrap();
+        assert_eq!(root_ref.page_count, page_count, "{n} parts");
+        let root_bytes = assembly_page(&md, &ctx, 0);
+        assert_eq!(root_ref.root_digest, sha256(root_bytes.as_bytes()));
+        let root = decode_manifest_page(root_bytes.as_bytes(), AuthTagPolicy::Absent).unwrap();
+        assert!(root.root && root.assembly);
+        assert_eq!(root.page_level, u8::from(page_count > 1), "{n} parts");
+        assert_eq!(
+            (
+                root.logical_start,
+                root.logical_end,
+                root.object_logical_length
+            ),
+            (0, total, total)
+        );
+
+        let (parts, fetched) = walk_assembly(&md, &ctx, page_count).unwrap();
+        assert_eq!(fetched, (1..page_count).collect::<Vec<_>>(), "{n} parts");
+        assert_eq!(parts.len(), usize::from(n));
+        for (e, p) in parts.iter().zip(1..=n) {
+            let start = u64::from(p - 1) * MIN_PART_SIZE;
+            assert_eq!(e.part_manifest_id, part_manifest(p));
+            assert_eq!(
+                (e.logical_start, e.logical_end),
+                (start, start + MIN_PART_SIZE)
+            );
+            let manifest = ManifestId::from_bytes(part_manifest(p)).unwrap();
+            let leaf = read::<ManifestPageBody>(&md, &ctx, &ManifestPageKey { manifest, page: 0 })
+                .unwrap()
+                .record;
+            assert_eq!(e.part_root_sha256, digest(leaf.as_bytes()));
+        }
+    }
+}
+
+/// DENY (SEAM-04 INV-PF-33): a child page of a completed 600-part assembly swapped for its sibling is refused on its
+/// parent's `child_sha256` before any entry of it is read; the untouched assembly walks (ALLOW above).
+#[test]
+fn complete_deny_a_swapped_child_page_of_a_paged_assembly() {
+    let ctx = context();
+    let md = Mem::default();
+    many_parts(&md, &ctx, 600);
+    let listed: Vec<(u32, &[u8])> = (1..=600).map(|p| (p, E1)).collect();
+    complete(&md, &ctx, KEY, &listed, 0xC5).unwrap();
+    assert!(walk_assembly(&md, &ctx, 3).is_ok());
+    let manifest = ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap();
+    put_row(
+        &md,
+        &ctx,
+        &ManifestPageKey { manifest, page: 2 },
+        &assembly_page(&md, &ctx, 1),
+    );
+    assert!(matches!(
+        walk_assembly(&md, &ctx, 3),
+        Err(WalkError::Format(_))
+    ));
 }

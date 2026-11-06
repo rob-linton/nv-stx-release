@@ -52,9 +52,12 @@
 //!     `payload_sha256` (R19: absent, so a GET checks each record's CRC only);
 //!   - C8: the upload is marked `Completed` in the same transaction.
 //!
-//!   Pilot bounds, refused before any transaction: more than 509 parts (one assembly page, SEAM-04 OD-PF-07;
-//!   `ERR_UNSUPPORTED`; multi-page assemblies are out of the pilot) and, in the transaction, a zero-length final part
-//!   (a part-manifest entry cannot be empty; `ERR_UNSUPPORTED`).
+//!   Up to 509 parts the assembly is one level-0 root page. Above that (SEAM-04 §3.13, OD-PF-07: 509 entries a page)
+//!   the part entries fill level-0 ASSEMBLY pages 1..=k, 509 a page, under a level-1 root of interior entries naming
+//!   each page's number, range and SHA-256 (`page_count` k + 1). All of them are written in the commit transaction, a
+//!   number bounded by the 10,000-part limit (20 level-0 pages), never by the object's size (SEAM-05 INV-IO-04).
+//!   Pilot bound, in the transaction: a zero-length final part (a part-manifest entry cannot be empty;
+//!   `ERR_UNSUPPORTED`).
 //!
 //! Every miss of the upload (absent, another key, not `Initiated`) is the one concealed answer
 //! `ERR_CONCEALED_NOT_FOUND` (the same code as another bucket's; CP-021 renders it `NoSuchUpload`, agreed with
@@ -63,8 +66,8 @@
 use md5::{Digest as _, Md5};
 use nv_stx_errors::{NvStxError, err, io, md, s3};
 use nv_stx_format::manifest::{
-    AuthTagPolicy, Entries, MAX_PAGE_ENTRIES, ManifestPageV1, PartEntry, decode_manifest_page,
-    encode_manifest_page,
+    AuthTagPolicy, Entries, InteriorEntry, MAX_PAGE_ENTRIES, ManifestPageV1, PartEntry,
+    decode_manifest_page, encode_manifest_page,
 };
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
@@ -574,7 +577,7 @@ pub struct CompleteRequest<'a> {
     pub commit_id: CommitId,
     /// The assembly manifest's identity, storage-minted and fresh.
     pub manifest_id: ManifestId,
-    /// The client's ordered part list: 1..=509 entries in the pilot, strictly ascending.
+    /// The client's ordered part list: 1..=10,000 entries, strictly ascending.
     pub parts: &'a [ListedPart<'a>],
     /// `committed_at_ns` (informational, never a decision; SEAM-06 INV-LK-31); positive.
     pub committed_at_ns: i64,
@@ -673,11 +676,75 @@ fn complete_precheck(req: &CompleteRequest<'_>) -> Result<(), NvStxError> {
         }
         last = p.part_number;
     }
-    // SEAM-04 INV-PF-33: the pilot assembles into one root page, which holds at most 509 part entries
-    if req.parts.len() > MAX_PAGE_ENTRIES {
+    Ok(())
+}
+
+/// The encoded root page, the other pages as `(page number, page)`, and the `page_count` (the root counted).
+type AssemblyPages = (Vec<u8>, Vec<(u32, Vec<u8>)>, u32);
+
+/// C6: the assembly's manifest pages, as `(root page, [(page number, page)], page_count)`. Up to 509 part entries
+/// the root is the one level-0 ASSEMBLY page. Above that, the entries fill level-0 ASSEMBLY pages 1..=k (509 a page)
+/// under a level-1 root of interior entries, each naming its page's number, range and SHA-256.
+fn assembly_pages(
+    req: &CompleteRequest<'_>,
+    total: u64,
+    entries: Vec<PartEntry>,
+) -> Result<AssemblyPages, NvStxError> {
+    let scope = req.ctx.scope();
+    let internal = |_| refuse(err::ERR_INTERNAL);
+    let page = |level: u8, root: bool, number: u32, (lo, hi): (u64, u64), entries: Entries| {
+        encode_manifest_page(
+            &ManifestPageV1 {
+                page_level: level,
+                root,
+                assembly: true,
+                manifest_id: *req.manifest_id.as_bytes(),
+                page_number: number,
+                logical_start: lo,
+                logical_end: hi,
+                object_logical_length: total,
+                tenant_id: *scope.tenant.as_bytes(),
+                namespace_id: *scope.namespace.as_bytes(),
+                entries,
+                auth_tag: None,
+            },
+            AuthTagPolicy::Absent,
+        )
+        .map_err(|_| refuse(err::ERR_INTERNAL))
+    };
+    if entries.len() <= MAX_PAGE_ENTRIES {
+        let root = page(0, true, 0, (0, total), Entries::Part(entries))?;
+        return Ok((root, Vec::new(), 1));
+    }
+    let mut children = Vec::new();
+    let mut interior = Vec::new();
+    for (i, chunk) in entries.chunks(MAX_PAGE_ENTRIES).enumerate() {
+        let number = u32::try_from(i + 1).map_err(internal)?;
+        let (Some(first), Some(last)) = (chunk.first(), chunk.last()) else {
+            return Err(refuse(err::ERR_INTERNAL));
+        };
+        let range = (first.logical_start, last.logical_end);
+        let bytes = page(0, false, number, range, Entries::Part(chunk.to_vec()))?;
+        // SEAM-04 INV-PF-33: the parent names each child page by number, range and digest, so a reader verifies the
+        // child (`verify_child`) before it interprets it
+        let child_sha256: [u8; 32] = sha256(&bytes)
+            .try_into()
+            .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        interior.push(InteriorEntry {
+            child_page_number: number,
+            logical_start: range.0,
+            logical_end: range.1,
+            child_sha256,
+        });
+        children.push((number, bytes));
+    }
+    // 10,000 parts make 20 level-0 pages, so one level-1 root (509 entries) always holds them
+    if interior.len() > MAX_PAGE_ENTRIES {
         return Err(refuse(err::ERR_UNSUPPORTED));
     }
-    Ok(())
+    let root = page(1, true, 0, (0, total), Entries::Interior(interior))?;
+    let page_count = u32::try_from(children.len() + 1).map_err(internal)?;
+    Ok((root, children, page_count))
 }
 
 /// One attempt's assembly: the parts read (C3), checked (C4) and their page-0 digests (C5).
@@ -812,8 +879,8 @@ async fn assemble<T: GuardedTxn>(
 ///
 /// # Errors
 /// - Before any transaction: `ERR_CONCEALED_NOT_FOUND` (the context names another bucket), `S3_PART_ORDER_INVALID`
-///   (a part number outside 1..=10,000 or not strictly ascending), `ERR_UNSUPPORTED` (more than 509 parts) and
-///   `ERR_INTERNAL` (an empty list, `committed_at_ns` not positive, placement generation 0: wiring faults).
+///   (a part number outside 1..=10,000 or not strictly ascending) and `ERR_INTERNAL` (an empty list,
+///   `committed_at_ns` not positive, placement generation 0: wiring faults).
 /// - C1: `ERR_UNSUPPORTED` for a versioned or suspended bucket; `ERR_CONCEALED_NOT_FOUND` for no bucket record, or an
 ///   upload that is absent, another key's or not `Initiated`.
 /// - C2: `ERR_UNSUPPORTED` (the pipeline generation moved), `IO_INTEGRITY_FAILURE` (another encryption profile).
@@ -845,7 +912,6 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         key: req.key.clone(),
         generation: req.generation,
     };
-    let scope = ctx.scope();
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
     let mut out: Option<(u64, u64, Vec<u8>)> = None;
     let site = Site {
@@ -885,27 +951,11 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
         let a = assemble(txn, req).await?;
-        let page_bytes = encode_manifest_page(
-            &ManifestPageV1 {
-                page_level: 0,
-                root: true,
-                assembly: true,
-                manifest_id: *req.manifest_id.as_bytes(),
-                page_number: 0,
-                logical_start: 0,
-                logical_end: a.total,
-                object_logical_length: a.total,
-                tenant_id: *scope.tenant.as_bytes(),
-                namespace_id: *scope.namespace.as_bytes(),
-                entries: Entries::Part(a.entries),
-                auth_tag: None,
-            },
-            AuthTagPolicy::Absent,
-        )
-        .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // C6: the root page, and above 509 parts the level-0 pages it names
+        let (page_bytes, children, page_count) = assembly_pages(req, a.total, a.entries)?;
         let root = ManifestRootRef {
             manifest_id: req.manifest_id.as_bytes().to_vec(),
-            page_count: 1,
+            page_count,
             root_digest: sha256(&page_bytes),
             page_format_version: PAGE_FORMAT_VERSION,
         };
@@ -942,6 +992,16 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         txn.put_if_revision(&set.order_key, &set.order, None)?;
         txn.put_if_revision(&set.release_key, &set.release, None)?;
         txn.put_if_revision(&set.page_key, &set.page, None)?;
+        // SEAM-05 INV-IO-04: every page of the manifest is written in the one commit (at most 21 pages); a fresh
+        // manifest's page keys are expected absent
+        for (number, bytes) in children {
+            let body = ManifestPageBody::new(bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            let key = ManifestPageKey {
+                manifest: req.manifest_id,
+                page: number,
+            };
+            txn.put_if_revision(&key, &body, None)?;
+        }
         // C8: the upload is Completed with the publication, in the same transaction
         let mut completed = upload.record.clone();
         completed.state = UploadState::Completed as i32;
