@@ -71,14 +71,16 @@ impl HeldBytes {
     }
 
     /// The head phase resumes after reads it passed through uncharged (a request body read to its end, keep-alive):
-    /// the application took plaintext from those reads, so, as [`HeldBytes::begin_read`]'s reset after a take, rustls
-    /// held nothing at the last record boundary; what it may hold now is the record in progress, charged whole as
-    /// `record` (its header and declared body; 0 at a boundary).
+    /// the application took plaintext from those reads, so the count restarts as [`HeldBytes::begin_read`]'s reset
+    /// after a take does, and the record in progress (its undecrypted bytes) is charged whole as `record` (its header
+    /// and declared body; 0 at a boundary). Not exact: pass-through reads are not record-granular, so rustls may also
+    /// hold the plaintext of whole records it decrypted past the body's end and the application has not taken yet (at
+    /// most one pass-through read's worth, within rustls's received-plaintext limit); that residual is not charged.
     ///
     /// # Errors
     /// This tracker's refusal when that record alone reaches the bound.
     pub(crate) fn resume(&mut self, record: usize) -> Result<(), HelloRefusal> {
-        // SEAM-07 INV-S3-07: exact-or-over: the reset a plaintext take earns, then the record rustls may hold, whole
+        // SEAM-07 INV-S3-07: the reset a plaintext take earns, then the undecrypted record rustls may hold, whole
         self.held = 0;
         self.armed = false;
         self.admit(record)
