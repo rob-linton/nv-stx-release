@@ -528,7 +528,9 @@ print(json.dumps(out))"
 ///   - a recorded digest is not that of the binary the precheck bound (A3.1, against the test's own sha256);
 ///   - the directory was seeded with another bucket;
 ///   - preflight could not stage a secret (bring-up does not run).
-/// - **warp (T1-37 gap 2, XO ruling):** by default the nv-stx warp oracle is NoData naming the ruling, and no warp runs.
+/// - **warp (the XO lifted T1-37 gap 2):** the nv-stx warp oracle runs from the client host, by name, with the seeded
+///   credential, in the seeded bucket `d36` under each op's own prefix. The by-name gate's DENY half (a name that
+///   does not resolve is NoData) is `the_bed_certificate_names_the_s3_endpoint_and_clients_send_it`.
 #[test]
 fn the_nvstx_arm_is_brought_up_by_bed_meta_and_binds_the_precheck_binaries() {
     let d = scratch("nvstx-bringup");
@@ -579,10 +581,12 @@ for case in ('ok', 'fails', 'sha', 'bucket', 'secret'):
                  'secret_on_argv': any('SESSION-S3-SECRET' in x for c in t.calls for x in c)}}
 t = T('ok'); s = t1_bed.Session('rehearsal', cfg, transport=t); r = t1_bed_run.Run(s)
 r.missing = {{}}; r.object_ok = {{'nvstx': (True, 'green')}}
+s.session['s3_name_resolution'] = {{'ok': True}}  # the client resolves the name to the storage host
 r.oracle()
-out['warp'] = [[e['step'], e['decision'], e.get('note')] for e in s.ledger if e['step'].startswith('oracle warp')]
-out['warp_ran'] = any(any(x.endswith('warp_glue.py') for x in c) for c in t.calls)
-out['gap'] = t1_bed_run.WARP_NVSTX_GAP
+warp = [c for c in t.calls if any(x.endswith('warp_glue.py') for x in c)]
+pick = lambda c, f: c[c.index(f) + 1] if f in c else None
+out['warp'] = [[c[0], pick(c, '--creds'), pick(c, '--host'), pick(c, '--bucket'), pick(c, '--prefix')] for c in warp]
+out['warp_step'] = [[e['step'], e['decision']] for e in s.ledger if e['step'].startswith('oracle warp')]
 print(json.dumps(out))
 "##
     ));
@@ -685,14 +689,18 @@ print(json.dumps(out))
     for case in ["ok", "fails", "sha", "bucket", "secret"] {
         assert_eq!(r[case]["secret_on_argv"], false, "{case}: {r}");
     }
-    let gap = r["gap"].as_str().unwrap();
-    assert!(gap.contains("T1-37 gap 2"), "{gap}");
+    // warp runs on nv-stx (XO lifted T1-37 gap 2): from the client, by name, with the seeded credential, in the one
+    // seeded bucket under each op's own prefix
+    let creds = format!("{rem}/nvstx.creds");
     assert_eq!(
         r["warp"],
-        json!([["oracle warp nvstx", "NoData", gap]]),
+        json!([
+            ["cl", creds, "t1-s3.nvstx.internal:19000", "d36", "d36-put"],
+            ["cl", creds, "t1-s3.nvstx.internal:19000", "d36", "d36-get"]
+        ]),
         "{r}"
     );
-    assert_eq!(r["warp_ran"], false, "{r}");
+    assert_eq!(r["warp_step"], json!([["oracle warp nvstx", "run"]]), "{r}");
     std::fs::remove_dir_all(d).unwrap();
 }
 
@@ -1324,9 +1332,6 @@ def handshake(pki, name, leaf='server'):
     th.join(); ls.close()
     return res
 out = {{}}
-# the by-name warp path with T1-37 gap 2's gate off (its default, NoData naming the ruling, is
-# the_nvstx_arm_is_brought_up_by_bed_meta_and_binds_the_precheck_binaries's)
-t1_bed_run.WARP_NVSTX_GAP = None
 for case, kw, GETENT in (('default', {{}}, None), ('custom', {{'s3_name': 'objects.t1.internal'}}, '192.0.2.10'),
                          ('other', {{}}, '198.51.100.7'), ('stale', {{}}, ['192.0.2.10', '198.51.100.7']),
                          ('noask', {{}}, 'RC255'), ('figures', {{}}, '192.0.2.10')):
