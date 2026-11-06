@@ -453,7 +453,8 @@ impl SessionExec {
                     logical_offset: offset,
                     len,
                     window: chunk.to_vec(),
-                    crc32c: nv_stx_metadata::crc32c::crc32c(chunk),
+                    // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
+                    crc32c: nv_stx_format::crc32c::crc32c(chunk),
                 };
                 if !io.send_event(event(px::stream_event::Event::WindowPosted(posted))) {
                     return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
