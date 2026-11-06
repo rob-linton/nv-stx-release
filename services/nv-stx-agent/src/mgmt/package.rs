@@ -816,16 +816,15 @@ impl PackageHost {
             UploadState::Completing => {
                 return Answer::Refused(Refusal::problem(err::ERR_OPERATION_NOT_CANCELLABLE));
             }
-            // an open session ends only once its aborted record is durable; a settled one has its record already
-            UploadState::Open => {
+            // an open session ends only once its aborted record is durable; so does a verified one, which a restart
+            // would otherwise restore (PR-2b review H1): the record after the settled one drops it from the fold
+            UploadState::Open | UploadState::Verified => {
                 if let Err(code) = self.persist(u, ProgressState::Aborted, &u.received) {
                     return Answer::Refused(Refusal::problem(code));
                 }
             }
-            UploadState::Verified
-            | UploadState::Failed
-            | UploadState::Aborted
-            | UploadState::Expired => {}
+            // never restored at start, so nothing to journal
+            UploadState::Failed | UploadState::Aborted | UploadState::Expired => {}
         }
         if let Some(u) = inner.sessions.remove(id) {
             inner.keys.remove(&u.key);

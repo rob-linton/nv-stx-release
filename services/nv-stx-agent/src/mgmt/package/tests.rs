@@ -977,6 +977,19 @@ fn a_verified_upload_survives_a_restart() {
     assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
     assert!(p.staged_record(&digest).is_some());
     assert!(tree.join("bin/nv-stxctl-fixture").is_file());
+    // review H1: the DELETE is durable, so a second restart does not bring the session back; the artifact stays known
+    drop(h);
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
+    assert!(
+        h.packages
+            .as_ref()
+            .unwrap()
+            .staged_record(&digest)
+            .is_some()
+    );
+    assert!(tree.join("bin/nv-stxctl-fixture").is_file());
 }
 
 /// S1.7 PR-2b fail-closed start: a `staged/<digest>` tree no `0x8030` record names is removed at open, and a record
