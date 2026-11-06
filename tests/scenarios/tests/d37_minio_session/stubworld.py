@@ -139,7 +139,7 @@ def build(d, opts):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
                                   "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip"]),
-                        ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep"])):
+                        ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
         os.makedirs(os.path.join(stub, host, "home"), exist_ok=True)
@@ -220,7 +220,12 @@ def build(d, opts):
     parity = o.get("config", {}).get("parity", 2)
     exe(os.path.join(stage, "minio-baseline.sh"), f"#!/bin/sh\necho '{{\"standardSCParity\":{parity}}}'\n")
     fr = os.path.join(stub, "fsp01", "root")
-    write(os.path.join(fr, "proc", "sys", "net", "ipv4", "ip_forward"), "0\n")
+    write(os.path.join(fr, "proc", "sys", "net", "ipv4", "ip_forward"), o.get("host_ip_forward", "0") + "\n")
+    write(os.path.join(fr, "proc", "sys", "net", "ipv6", "conf", "all", "forwarding"),
+          o.get("host_ip6_forward", "0") + "\n")
+    # what `sudo -n iptables -S FORWARD` prints on fsp01 (the stub sudo below reads it)
+    write(os.path.join(sh, "iptables-forward.txt"),
+          o.get("host_forward_rules", "-P FORWARD DROP\n-A FORWARD -j DOCKER-USER\n-A FORWARD -j DOCKER-FORWARD\n"))
     write(os.path.join(fr, "proc", "self", "limits"), LIMITS.format(soft=1024, hard=o.get("host_nofile_hard",
                                                                                            1048576)))
     kh = os.path.join(fr, "sys", "class", "nvme", "nvme0")
@@ -259,7 +264,8 @@ def build(d, opts):
            "binary": {"sha256": "0" * 64 if o.get("record_bad") else sha256(os.path.join(b, "card-guard"))}}
     write(os.path.join(d, "card-guard.record.json"), json.dumps(rec))
     q4 = "Operator answers, terminal /blockers, 2026-11-05 18:33"
-    reg = {"with-row": f"| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; {q4} | teardown | - |\n",
+    row_extra = o.get("row_extra", "")
+    reg = {"with-row": f"| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; {q4}{row_extra} | teardown | - |\n",
            "no-row": "| 2026-11-05 | nv-stx2 | R07-S2 (R07, q1) | another session | teardown | - |\n",
            "no-q4": "| 2026-11-05 | nv-stx2 | R07-S1 (R07, q1) | session g1-test; no ruling | teardown | - |\n"}
     write(os.path.join(d, "register.md"), "# register\n\n" + reg[o.get("register", "with-row")])
@@ -356,6 +362,11 @@ def tool(host, name, argv):
             return 0
         if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
             return tool(host, a[0], a[1:])
+        if host == "fsp01" and a == ["iptables", "-S", "FORWARD"]:
+            bump("sudo-iptables")
+            with open(os.path.join(shared(), "iptables-forward.txt")) as f:
+                sys.stdout.write(f.read())
+            return 0
         if a[:1] == ["grep"] and a[-1].endswith("/boot/grub/grub.cfg"):
             # the root-only file is readable to sudo alone: open it for this one read, then close it again
             os.chmod(a[-1], 0o600)
