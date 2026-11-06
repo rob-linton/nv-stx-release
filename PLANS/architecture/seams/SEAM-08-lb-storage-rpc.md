@@ -203,6 +203,18 @@ protobuf body (OD-RPC-01). All integers are big-endian. Over Unix-domain sockets
 `body_len`. A local session advertises a `max_frame_body` no larger than its socket send buffer admits
 (set `SO_SNDBUF` accordingly; qualify in M0).
 
+[PROPOSED] (Clarified in place at 1.0, 7 November 2026; XO ruling.) Whatever `max_frame_body` a session agrees,
+every frame body is at most 65 536 bytes, with one exception: a `REQUEST` whose envelope is an EXEC `Dispatch`
+targeting CompleteMultipartUpload may reach the agreed `max_frame_body`, up to the 1 048 576 hard cap, so a
+10,000-part list fits in one frame. Any other frame over 65 536 bytes is `PROTOCOL_VIOLATION`. Both sides check
+it: the receiver in the session machine (`nv_stx_rpc::exec::body_within_bound`), and nv-stx-lb before it sends.
+- **Offers:** nv-stx-storage offers the hard cap. nv-stx-lb offers it on exec sessions and 65 536 on META-only sessions.
+- **Packet size:** an AF_UNIX `SOCK_SEQPACKET` packet is refused above `SO_SNDBUF` − 32 bytes, and `SO_SNDBUF` is capped
+  at twice the host's `net.core.wmem_max`. On a stock host (212 992) that is 425 952 bytes, measured 7 November 2026.
+  nv-stx-lb raises `SO_SNDBUF` on exec sessions and reads back what the kernel granted. A part list over that sending
+  cap is refused as S3 `EntityTooLarge` before any frame is sent.
+- **Follow-up:** continuation `EVENT`s of at most 64 KiB, collected to `END_STREAM`, will carry the list on any host.
+
 | Offset | Size | Field | Type | Rule |
 |---|---|---|---|---|
 | 0 | 4 | `magic` | `[u8;4]` = `4E 56 52 50` ("NVRP") | mismatch: close without reply |

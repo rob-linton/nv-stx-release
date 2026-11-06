@@ -817,7 +817,16 @@ fn the_trust_bundle_input_is_checked() {
 #[test]
 fn the_lb_offers_the_agreed_features() {
     // agreed with storage (#576): CORE_V1 required, and only it
-    let o = local_hello().expect("offer");
+    let o = local_hello(SessionKind::Exec).expect("offer");
+    // the §3.3 frame bound: an exec session offers the hard cap (a 10,000-part Complete), a META-only one 64 KiB
+    assert_eq!(o.limits.max_frame_body, HARD_MAX_FRAME_BODY);
+    assert_eq!(
+        local_hello(SessionKind::Meta)
+            .expect("offer")
+            .limits
+            .max_frame_body,
+        DEFAULT_MAX_FRAME_BODY
+    );
     assert_eq!(o.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
     assert_eq!(
         o.offer.supported(),

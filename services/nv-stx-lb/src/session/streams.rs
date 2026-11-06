@@ -172,6 +172,8 @@ pub(crate) enum EventError {
 pub(crate) struct Client {
     commands: mpsc::Sender<Command>,
     features: FeatureSet,
+    /// The largest REQUEST body this session can send: the agreed `max_frame_body` and the kernel's packet bound.
+    request_cap: u32,
 }
 
 impl core::fmt::Debug for Client {
@@ -191,6 +193,13 @@ impl Client {
     /// The session's negotiated feature set.
     pub(crate) fn features(&self) -> FeatureSet {
         self.features
+    }
+
+    /// The largest REQUEST envelope [`Client::open`] can send on this session: the agreed `max_frame_body` and the
+    /// kernel's one-packet bound, whichever is lower (a CompleteMultipartUpload checks its part list against it before
+    /// anything is sent; every other envelope is held to 64 KiB by SEAM-08 §3.3 anyway).
+    pub(crate) fn request_cap(&self) -> u32 {
+        self.request_cap
     }
 
     /// Opens a stream and sends `envelope` (an encoded `Envelope`) as its `REQUEST`; with `end_stream` the lb's half
@@ -260,7 +269,15 @@ impl Client {
     /// MED-1). The returned guard keeps the queue open.
     pub(crate) fn stalled(features: FeatureSet) -> (Client, Box<dyn core::any::Any + Send>) {
         let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
-        (Client { commands, features }, Box::new(queue))
+        let request_cap = nv_stx_rpc::exec::FRAME_BODY_MAX;
+        (
+            Client {
+                commands,
+                features,
+                request_cap,
+            },
+            Box::new(queue),
+        )
     }
 
     /// Whether `other` is a handle on the same session task.
@@ -425,6 +442,7 @@ pub(crate) fn serve(
     let client = Client {
         commands,
         features: r.negotiated.features,
+        request_cap: r.request_cap(),
     };
     (client, run(r, queue, stop))
 }
@@ -611,6 +629,7 @@ async fn cancel(conn: &mut Conn, stream: u64, body: &[u8]) -> Result<(), Session
     let Some(len) = u32::try_from(body.len())
         .ok()
         .filter(|l| *l <= limits.body_bound())
+        .filter(|_| nv_stx_rpc::exec::body_within_bound(FrameType::Cancel, body))
     else {
         return Ok(());
     };
@@ -632,9 +651,11 @@ async fn event(
     end: bool,
 ) -> Result<Result<(), EventError>, SessionError> {
     let limits = conn.session.decode_limits();
+    // SEAM-08 INV-RPC-28: an EVENT is held to 64 KiB whatever the session agreed (§3.3)
     let Some(len) = u32::try_from(body.len())
         .ok()
         .filter(|l| *l <= limits.body_bound())
+        .filter(|_| nv_stx_rpc::exec::body_within_bound(FrameType::Event, body))
     else {
         return Ok(Err(EventError::TooLarge));
     };
@@ -663,10 +684,13 @@ async fn open(
     end_stream: bool,
 ) -> Result<Result<u64, OpenError>, SessionError> {
     let limits = conn.session.decode_limits();
-    // checked before the machine opens a stream, so a refused body never leaves a stream half open
+    // checked before the machine opens a stream, so a refused body never leaves a stream half open. SEAM-08
+    // INV-RPC-28: within the agreed max_frame_body and the kernel's packet bound, and over 64 KiB only for a
+    // CompleteMultipartUpload Dispatch (§3.3), the bound storage's machine holds the lb to
     let Some(len) = u32::try_from(envelope.len())
         .ok()
-        .filter(|l| *l <= limits.body_bound())
+        .filter(|l| *l <= conn.request_cap())
+        .filter(|_| nv_stx_rpc::exec::body_within_bound(FrameType::Request, envelope))
     else {
         return Ok(Err(OpenError::TooLarge));
     };

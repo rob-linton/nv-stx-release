@@ -378,6 +378,11 @@ impl Session {
             }
             return self.violation();
         }
+        // SEAM-08 INV-RPC-28: on a session that agreed a larger max_frame_body, only a CompleteMultipartUpload
+        // Dispatch may exceed 64 KiB (§3.3); any other frame over it ends the session, on either side
+        if !crate::exec::body_within_bound(h.frame_type(), body) {
+            return self.violation();
+        }
         match h.frame_type() {
             FrameType::Hello | FrameType::HelloAck | FrameType::HelloFinish => self.violation(),
             FrameType::Ping => self.on_ping(body),

@@ -40,9 +40,9 @@ use super::relay::{Relay, Sink, body_key, body_left, code, declared_len, exec_er
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 
-/// The most bytes a `CompleteTarget` may encode to: the session's 64 KiB `max_frame_body` less room for the rest of the
-/// `Dispatch` (the capability is at most 4,096 bytes, the context, evidence and plan a few more). About 1,100 parts.
-pub(crate) const COMPLETE_TARGET_MAX: usize = 49_152;
+/// Room in a CompleteMultipartUpload `Dispatch` for everything but the part list: the capability (at most 4,096 bytes),
+/// the context, evidence, plan, pins and route, and the envelope header.
+pub(crate) const DISPATCH_HEADROOM: usize = 16_384;
 
 /// The SEAM-08 `checksum_alg` code of a checksum algorithm; [`px::CHECKSUM_ALG_NONE`] for none.
 pub(super) fn checksum_alg(a: Option<Algorithm>) -> u32 {
@@ -230,6 +230,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                 )
                 .await?;
                 let list = parse_complete(&doc)?;
+                // every stored part ETag is an MD5 (UploadPart answers one), so a listed ETag that is not 32 hex
+                // digits names no part: InvalidPart here, which also bounds what a part costs in the Dispatch
+                if !list.iter().all(|p| is_md5_hex(&p.etag)) {
+                    return Err(code(s3_codes::S3_PART_INVALID));
+                }
                 let target = px::CompleteTarget {
                     bucket,
                     key,
@@ -250,7 +255,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         })
                         .collect(),
                 };
-                fits_one_frame(&target)?;
+                fits_one_frame(&target, m.exec.request_cap())?;
                 token(none, CapKind::ObjectPublish)?;
                 let committed = m
                     .exec
@@ -280,13 +285,21 @@ impl<C: MonotonicClock> Pipeline<C> {
     }
 }
 
-/// XO ruling: a part list too large for one frame is `400 MaxMessageLengthExceeded` before anything is sent (no bigger
-/// frame).
-fn fits_one_frame(target: &px::CompleteTarget) -> Result<(), S3Error> {
-    if target.encoded_len() > COMPLETE_TARGET_MAX {
-        return Err(code(s3_codes::S3_CONTROL_TOO_LARGE));
+/// XO ruling, 7 November 2026: the part list travels in one REQUEST of up to `cap` bytes (the session's
+/// [`ExecClient::request_cap`]: SEAM-08 §3.3's 1 MiB CompleteMultipartUpload bound, or less where the host's
+/// `wmem_max` caps the packet). A list that leaves less than [`DISPATCH_HEADROOM`] is `EntityTooLarge`, before
+/// anything is sent.
+fn fits_one_frame(target: &px::CompleteTarget, cap: u32) -> Result<(), S3Error> {
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
+    if target.encoded_len().saturating_add(DISPATCH_HEADROOM) > cap {
+        return Err(code(s3_codes::S3_ENTITY_TOO_LARGE));
     }
     Ok(())
+}
+
+/// Whether `etag` (unquoted, as `parse_complete` gives it) is an MD5: 32 hex digits.
+fn is_md5_hex(etag: &str) -> bool {
+    etag.len() == 32 && etag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn object_key(key: &[u8]) -> Result<ObjectKey, S3Error> {
@@ -321,23 +334,50 @@ mod tests {
         }
     }
 
-    /// XO ruling (multipart MEDs). PRESERVE: 1,000 parts fit one frame. DENY: 1,700 parts (past the 64 KiB frame) are
-    /// `400 MaxMessageLengthExceeded` before any dispatch.
-    #[test]
-    fn a_complete_list_too_large_for_one_frame_is_400() {
-        assert!(fits_one_frame(&target(1_000)).is_ok());
-        // the CRT client lists a CRC64NVME per part (12 more bytes each): 900 parts still fit one frame
-        let mut crt = target(900);
-        for p in &mut crt.parts {
-            p.checksum_alg = px::CHECKSUM_ALG_CRC64NVME;
-            p.checksum = vec![0x69; 8];
+    fn with_checksums(mut t: px::CompleteTarget, alg: u32, len: usize) -> px::CompleteTarget {
+        for p in &mut t.parts {
+            p.checksum_alg = alg;
+            p.checksum = vec![0x69; len];
         }
-        assert!(fits_one_frame(&crt).is_ok());
-        let e = fits_one_frame(&target(1_700)).unwrap_err();
-        assert_eq!(e.error().code(), s3_codes::S3_CONTROL_TOO_LARGE);
-        let m = nv_stx_errors::registry::lookup(s3_codes::S3_CONTROL_TOO_LARGE)
+        t
+    }
+
+    /// XO ruling, 7 November 2026. ALLOW: at SEAM-08 §3.3's 1 MiB CompleteMultipartUpload bound, 10,000 parts fit
+    /// even with SHA-256 part checksums (the longest the lb sends: 32-hex ETags, 32-byte values). A stock host's
+    /// kernel packet bound (wmem_max 212,992: 425,952 bytes a packet, less the 24-byte header) still takes 10,000
+    /// parts without checksums. DENY: below the list, the kernel's cap is `EntityTooLarge` (400), before any dispatch:
+    /// 10,000 CRC32 parts there, and 1,700 parts at the 64 KiB bound a META-sized session would have.
+    #[test]
+    fn a_complete_list_over_the_sessions_cap_is_entity_too_large() {
+        let full = nv_stx_rpc::exec::COMPLETE_BODY_MAX;
+        let stock = 425_952 - 24;
+        let sha = with_checksums(target(10_000), px::CHECKSUM_ALG_SHA256, 32);
+        let crc = with_checksums(target(10_000), px::CHECKSUM_ALG_CRC32, 4);
+        assert!(fits_one_frame(&sha, full).is_ok());
+        assert!(fits_one_frame(&target(10_000), stock).is_ok());
+        let small = nv_stx_rpc::exec::FRAME_BODY_MAX;
+        for (t, cap) in [(crc, stock), (target(1_700), small)] {
+            let e = fits_one_frame(&t, cap).unwrap_err();
+            assert_eq!(e.error().code(), s3_codes::S3_ENTITY_TOO_LARGE);
+        }
+        let m = nv_stx_errors::registry::lookup(s3_codes::S3_ENTITY_TOO_LARGE)
             .and_then(|e| e.s3_override())
             .expect("an S3 rendering");
-        assert_eq!(m, ("MaxMessageLengthExceeded", 400));
+        assert_eq!(m.0, "EntityTooLarge");
+    }
+
+    /// ALLOW: a 32-hex ETag, either case. DENY (`InvalidPart` in the relay): anything else, which no stored part has.
+    #[test]
+    fn only_an_md5_etag_names_a_part() {
+        assert!(is_md5_hex("0123456789abcdef0123456789ABCDEF"));
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789abcdef0123456789abcdeg",
+            "b871e39d1a3258ca21654616395f5079-2",
+        ] {
+            assert!(!is_md5_hex(bad), "{bad}");
+        }
     }
 }
