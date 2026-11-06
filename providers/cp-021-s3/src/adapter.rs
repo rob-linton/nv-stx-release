@@ -1363,8 +1363,8 @@ impl S3ProtocolAdapter for Cp021Adapter {
         if let Some(s) = retry_after {
             headers.push(("Retry-After", s.to_string()));
         }
-        // SEAM-07 §3.22: x-nv-stx-error-code names a registered code only when the exposed list holds it, never on an
-        // InternalError, and never a code `check_exposable` refuses (INV-S3-14: credential, binding, concealed)
+        // SEAM-07 INV-S3-14: x-nv-stx-error-code (§3.22) names a registered code only when the exposed list holds it,
+        // never on an InternalError, and never a code `check_exposable` refuses (credential, binding, concealed)
         if !internal
             && EXPOSED_CODES.contains(&e.code())
             && nv_stx_s3::exposure::check_exposable(error.code_name()).is_ok()
