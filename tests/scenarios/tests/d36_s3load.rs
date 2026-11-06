@@ -212,6 +212,47 @@ fn an_intact_round_trip_is_credited_in_full() {
     assert_eq!(b.rt.block_on(driver::probe(&b.target)), Ok(200));
 }
 
+/// nv-stx-lb answers every request with a body with `Connection: close` and closes (its plan D2.5; the T1-37 dry run of
+/// 6 November 2026 saw every canary GET after the canary PUT fail "connection closed", so every s3-load row was NO
+/// DATA). The driver honours the header: the canary passes, and a PUT run against a sink that closes after each PUT
+/// is credited in full with no transport refusal and a clean read-back. The same run against a keep-alive sink is
+/// the base case (`an_intact_round_trip_is_credited_in_full`).
+#[test]
+fn a_server_that_closes_after_each_put_costs_no_refusal() {
+    let b = bed_sized(
+        Faults {
+            close_after_put: true,
+            ..Faults::default()
+        },
+        Content::Random,
+        CANARY_SIZE,
+    );
+    let mut t = b.target.clone();
+    t.health_probe = HealthProbe::Canary;
+    assert_eq!(
+        b.rt.block_on(driver::probe(&t)),
+        Ok(200),
+        "canary PUT then GET"
+    );
+    let mut c = cfg(Mode::Populate, 8, None, 2);
+    c.size = CANARY_SIZE;
+    let pop = b.rt.block_on(driver::run(t.clone(), c)).unwrap();
+    assert_eq!(
+        (pop.total.credited_objects, pop.total.refused_total()),
+        (8, 0),
+        "no transport refusal: {:?}",
+        pop.total.refused
+    );
+    assert_eq!(
+        (
+            pop.readback_checked,
+            pop.readback_failed,
+            pop.product_failure
+        ),
+        (8, 0, false)
+    );
+}
+
 /// The probe path is configurable for the MinIO arm. PRESERVE: the sink answers 400 for an unknown path (so the CLI
 /// reports NO DATA, not a pass). DENY: a path that could split the request line is refused before any connection.
 #[test]

@@ -7,6 +7,8 @@
 //! - `HEAD /health`: 200, the harness probe.
 //! - Faults (one-shot, 1-based over all requests of that kind): `flip_get` flips one byte in the middle of that GET
 //!   body; `bad_etag_put` answers that PUT with a wrong ETag.
+//! - `close_after_put` (every PUT): answers with `Connection: close` and closes the connection, as nv-stx-lb does
+//!   after any request with a body (its plan D2.5, SEAM-07 §3.2).
 
 use super::{data as gen_data, http1};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ use tokio::net::TcpListener;
 pub struct Faults {
     pub flip_get: Option<u64>,
     pub bad_etag_put: Option<u64>,
+    pub close_after_put: bool,
 }
 
 #[derive(Debug, Default)]
@@ -103,15 +106,18 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                     etag.pop();
                     etag.push(last);
                 }
-                respond(
-                    &mut c,
-                    "200 OK",
-                    vec![
-                        ("etag".into(), format!("\"{etag}\"")),
-                        ("content-length".into(), "0".into()),
-                    ],
-                )
-                .await?;
+                let mut headers = vec![
+                    ("etag".into(), format!("\"{etag}\"")),
+                    ("content-length".into(), "0".into()),
+                ];
+                if s.faults.close_after_put {
+                    headers.push(("connection".into(), "close".into()));
+                }
+                respond(&mut c, "200 OK", headers).await?;
+                if s.faults.close_after_put {
+                    c.flush().await?;
+                    return c.shutdown().await;
+                }
             }
             "GET" => {
                 let n = s.stats.gets.fetch_add(1, Ordering::Relaxed) + 1;
