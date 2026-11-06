@@ -289,13 +289,13 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             let (client, exec, task) = session::serve_exec(ready, stop_one(stop_rx.clone()));
             let mut members = vec![pipeline::exec::ExecClient::new(client.clone(), exec)];
-            let mut tasks: Vec<
-                std::pin::Pin<Box<dyn std::future::Future<Output = session::Held>>>,
-            > = vec![Box::pin(task)];
+            // each session's task on the runtime's workers (b1 GET c32: polled inline here, all 32 shared this one
+            // thread at 97% CPU and GET throughput stayed flat from c4 to c32)
+            let mut tasks = vec![tokio::spawn(task)];
             for r in more {
                 let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
                 members.push(pipeline::exec::ExecClient::new(c, e));
-                tasks.push(Box::pin(t));
+                tasks.push(tokio::spawn(t));
             }
             let Some(pool) = pipeline::exec::ExecPool::new(members) else {
                 return EXIT_SOFTWARE;
@@ -306,8 +306,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
             let first = std::future::poll_fn(move |cx| {
                 for t in &mut tasks {
-                    if let std::task::Poll::Ready(h) = t.as_mut().poll(cx) {
-                        return std::task::Poll::Ready(h);
+                    if let std::task::Poll::Ready(j) = std::pin::Pin::new(t).poll(cx) {
+                        return std::task::Poll::Ready(j.unwrap_or_else(|e| {
+                            // a session task that panicked is a lost session (exit 75)
+                            tracing::error!(error = %e, "a storage session task ended abnormally");
+                            session::Held::Lost(session::SessionError::Closed)
+                        }));
                     }
                 }
                 std::task::Poll::Pending

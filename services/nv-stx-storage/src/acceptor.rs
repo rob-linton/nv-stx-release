@@ -1742,6 +1742,10 @@ impl ConnStream<'_> {
         if !opened {
             return Ok(None);
         }
+        let what = env
+            .as_ref()
+            .and_then(|e| e.as_ref().ok())
+            .map(|e| (e.service, e.method));
         if let (Some(env), Some(host)) = (env, self.meta)
             && env.as_ref().map_or(true, |e| e.service == service::META)
         {
@@ -1752,6 +1756,13 @@ impl ConnStream<'_> {
             };
         }
         {
+            tracing::warn!(
+                stream = self.id,
+                refused = other,
+                ?what,
+                open = ?self.conn.session.open_streams(),
+                "exec: a REQUEST on another stream while a Dispatch stream is open is refused (one exec per session)"
+            );
             let busy = proto::ResponseEnvelope {
                 status: RpcStatus::DeclinedOverload.to_wire(),
                 error: Some(

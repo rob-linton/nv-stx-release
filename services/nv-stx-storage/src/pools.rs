@@ -58,22 +58,25 @@ pub(crate) const GET_READ: ReadConfig = ReadConfig {
     verify_workers: 2,
     decode_workers: 1,
     depth: 4,
-    max_streams: 4,
+    // D9-4c PILOT: 32 concurrent GET streams (T1-37's c32 tier; the lb's exec pool of 32 sessions); at 4 a fifth
+    // concurrent GET failed with ERR_RESERVE_EXHAUSTED (b1 warp get: c4 0 errors, c5 1, c8 3)
+    max_streams: 32,
     readahead: 2,
     respawn: DEFAULT_RESPAWN,
 };
 
 /// The GET engine's lease pool: `max_streams × (readahead + 1)` slots (each stream's windows in flight plus the one
-/// lease its consumer holds) of [`GET_SLOT_BYTES`], about 48 MiB allocated once. Memory is fixed whatever the object
-/// length (SEAM-05 INV-IO-40); exhaustion fails a stream and never waits. No ResourcePreset budget exists yet for it.
+/// lease its consumer holds) of [`GET_SLOT_BYTES`], 384 MiB allocated once (D9-4c; 48 MiB at 4 streams). Memory is
+/// fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a stream and never waits. No ResourcePreset
+/// budget exists yet for it.
 pub(crate) const GET_POOL: PoolConfig = PoolConfig {
-    slots: 12,
+    slots: 96,
     slot_bytes: GET_SLOT_BYTES,
     align: 4096,
 };
 
 const _: () =
-    assert!(GET_POOL.slots == 12 && GET_READ.max_streams * (GET_READ.readahead + 1) == 12);
+    assert!(GET_POOL.slots == 96 && GET_READ.max_streams * (GET_READ.readahead + 1) == 96);
 
 /// The longest one open pass may take before it is aborted (and not retried in this process).
 pub(crate) const POOL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);

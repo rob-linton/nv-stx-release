@@ -341,12 +341,14 @@ fn kernel_segment_ids_are_fresh_and_never_zero() {
     assert_ne!(a, b, "two draws are distinct");
 }
 
-/// The sizes (§2 task 8): the slot is the PUT path's record size, derived; 12 slots of it; 4 read workers.
+/// The sizes (§2 task 8): the slot is the PUT path's record size, derived; 96 slots of it (D9-4c: 32 streams); 4 read
+/// workers.
 #[test]
 fn the_get_sizes_are_derived_from_the_record_size() {
     assert_eq!(GET_SLOT_BYTES, 4 << 20);
     assert_eq!(GET_POOL.slot_bytes, EngineLimits::DEFAULT.record_size);
-    assert_eq!(GET_POOL.slots, 12);
+    assert_eq!(GET_POOL.slots, 96);
+    assert_eq!(GET_READ.max_streams, 32);
     assert_eq!(READ_WORKERS.get(), 4);
 }
 
