@@ -230,6 +230,31 @@ fn open_fail(e: OpenError) -> ExecFail {
     }
 }
 
+/// One GET window's bytes as [`GetOut`] holds them: its own buffer, or a range of the frame it arrived in (the
+/// handed-over receive buffer, marked payload so its drop skips the wipe), so the window is never copied out of the frame.
+pub(crate) enum Window {
+    Owned(Vec<u8>),
+    Frame {
+        body: crate::session::streams::Body,
+        at: std::ops::Range<usize>,
+    },
+}
+
+impl Window {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Window::Owned(v) => v,
+            Window::Frame { body, at } => body.get(at.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for Window {
+    fn from(v: Vec<u8>) -> Window {
+        Window::Owned(v)
+    }
+}
+
 /// Where a streamed GET's bytes go (D9-4d): the response head, then the body in order, always one window behind
 /// storage. A window is written only when the next one arrives, and the last only when storage's `Completed` is
 /// accepted ([`GetOut::finish`]), so a GET that fails late (a digest or a read error at the end of the object) never
@@ -240,7 +265,7 @@ pub(crate) struct GetOut<'w, W> {
     /// The framed response head, until it is written.
     head: Option<Vec<u8>>,
     /// The newest window, not yet written.
-    held: Option<Vec<u8>>,
+    held: Option<Window>,
     /// Each write (the head and a window, or the flush) has this long: a client that stops reading is cut after it,
     /// and frees its exec session (D9-4e, #794 review MED-1); one that keeps reading has no total limit.
     idle: Duration,
@@ -275,9 +300,9 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     }
 
     /// The next window: the one held before it goes to the client.
-    async fn window(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
-        match self.held.replace(bytes) {
-            Some(prev) => self.write(&prev).await,
+    async fn window(&mut self, bytes: impl Into<Window>) -> std::io::Result<()> {
+        match self.held.replace(bytes.into()) {
+            Some(prev) => self.write(prev.as_slice()).await,
             None => Ok(()),
         }
     }
@@ -299,8 +324,9 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
 
     /// Storage's `Completed` was accepted: the held window, then the flush.
     async fn finish(&mut self) -> std::io::Result<()> {
-        let last = self.held.take().unwrap_or_default();
-        self.write(&last).await?;
+        let last = self.held.take();
+        self.write(last.as_ref().map_or(&[][..], Window::as_slice))
+            .await?;
         tokio::time::timeout(self.idle, self.out.flush())
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
@@ -914,6 +940,34 @@ impl ExecClient {
             held.slot.step();
             match frame {
                 Inbound::Event { body: mut b, .. } => {
+                    // storage's own window layout: read in place, the window borrowed from the frame (no copy)
+                    if let Some((w, at)) = borrowed_window(&b) {
+                        let e = px::StreamEvent {
+                            event: Some(px::stream_event::Event::WindowPosted(w)),
+                        };
+                        // the shape rules event_of runs, on the event with its window left empty: the window's
+                        // length against `len` is check_window_bytes'
+                        exec::validate_event(&e, PLAN_WINDOW).map_err(|_| {
+                            fail(
+                                err::ERR_MALFORMED_MESSAGE,
+                                "a StreamEvent outside its shape",
+                            )
+                        })?;
+                        let Some(px::stream_event::Event::WindowPosted(w)) = e.event else {
+                            return Err(internal("a borrowed window that is not a WindowPosted"));
+                        };
+                        // object payload: its frame is dropped without the wipe (session::streams::Body)
+                        b.payload();
+                        check_window_bytes(&w, b.get(at.clone()).unwrap_or_default())?;
+                        op.on_window_posted(&w).map_err(|_| {
+                            internal("a GET window out of order or past the object")
+                        })?;
+                        // checked above (CRC, order, inside the object): only then may the client have it
+                        out.window(Window::Frame { body: b, at })
+                            .await
+                            .map_err(client_gone)?;
+                        continue;
+                    }
                     let e = event_of(&b)?;
                     if matches!(e, px::stream_event::Event::WindowPosted(_)) {
                         // object payload: its frame is dropped without the wipe (session::streams::Body)
@@ -1546,15 +1600,80 @@ fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
         .ok_or_else(|| fail(err::ERR_MALFORMED_MESSAGE, "an empty StreamEvent"))
 }
 
+/// A `StreamEvent { window_posted }` body in storage's own layout, read without copying the window: the event's
+/// fields (its `window` left empty) and where the window's bytes are in `body`. Only the layout a prost encoder writes is
+/// taken: the oneof field 3 as the whole body, then `WindowPosted`'s fields 1-5 in ascending order, each at most once,
+/// every one known, nothing after. Every such body has one decoding, and prost's decode of it gives the same fields and
+/// window bytes (`a_borrowed_window_is_prosts_decode`). Anything else is `None` and goes through prost ([`event_of`]),
+/// so an unusual but valid encoding is still read, and an invalid one still refused, exactly as before.
+fn borrowed_window(body: &[u8]) -> Option<(px::WindowPosted, std::ops::Range<usize>)> {
+    fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let byte = *b.get(*at)?;
+            *at += 1;
+            v |= u64::from(byte & 0x7F) << (7 * i);
+            if byte & 0x80 == 0 {
+                // the tenth byte carries bit 63 only
+                return (i < 9 || byte <= 1).then_some(v);
+            }
+        }
+        None
+    }
+    let u32_of = |v: u64| u32::try_from(v).ok();
+    let mut at = 0usize;
+    // StreamEvent.window_posted = 3, length-delimited, spanning the rest of the body
+    if *body.first()? != (3 << 3 | 2) {
+        return None;
+    }
+    at += 1;
+    let len = usize::try_from(varint(body, &mut at)?).ok()?;
+    if at.checked_add(len)? != body.len() {
+        return None;
+    }
+    let mut w = px::WindowPosted::default();
+    let mut window = at..at;
+    let mut last = 0u8;
+    while at < body.len() {
+        let key = varint(body, &mut at)?;
+        let (field, wire) = (u8::try_from(key >> 3).ok()?, key & 7);
+        if field <= last || field > 5 || wire != if field == 4 { 2 } else { 0 } {
+            return None;
+        }
+        last = field;
+        let v = varint(body, &mut at)?;
+        match field {
+            1 => w.seq = u32_of(v)?,
+            2 => w.logical_offset = v,
+            3 => w.len = u32_of(v)?,
+            4 => {
+                let end = at.checked_add(usize::try_from(v).ok()?)?;
+                if end > body.len() {
+                    return None;
+                }
+                window = at..end;
+                at = end;
+            }
+            _ => w.crc32c = u32_of(v)?,
+        }
+    }
+    Some((w, window))
+}
+
 /// A GET window's inline bytes: exactly `len` of them, under their CRC-32C.
 fn check_window(w: &px::WindowPosted) -> Result<(), ExecFail> {
-    if usize::try_from(w.len).ok() != Some(w.window.len()) {
+    check_window_bytes(w, &w.window)
+}
+
+/// [`check_window`] for a window whose bytes are `bytes` (borrowed from the received frame, [`borrowed_window`]).
+fn check_window_bytes(w: &px::WindowPosted, bytes: &[u8]) -> Result<(), ExecFail> {
+    if usize::try_from(w.len).ok() != Some(bytes.len()) {
         return Err(fail(
             err::ERR_MALFORMED_MESSAGE,
             "a GET window without its inline bytes",
         ));
     }
-    if Crc32c.crc32c(&w.window) != w.crc32c {
+    if Crc32c.crc32c(bytes) != w.crc32c {
         return Err(fail(
             err::ERR_MALFORMED_MESSAGE,
             "a GET window whose CRC-32C does not match",
@@ -1960,6 +2079,136 @@ mod get_out_tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// The borrowed decode against the oracle, prost's own: for every body storage's encoder (prost's) writes, the borrowed
+    /// fields and window bytes are prost's decode of it; every other layout (reordered, repeated or unknown fields, another
+    /// event, a short or long body, a value prost would truncate) is left to prost (`None`).
+    #[test]
+    fn a_borrowed_window_is_prosts_decode() {
+        let event = |w: px::WindowPosted| px::StreamEvent {
+            event: Some(px::stream_event::Event::WindowPosted(w)),
+        };
+        // (seq, logical_offset, window length, crc32c): a full window, a small one and the final short one; every field
+        // at its default (prost omits it); multi-byte varints and the extremes
+        let cases: [(u32, u64, usize, u32); 7] = [
+            (0, 0, 61_440, 0x1234_5678),
+            (1, 61_440, 100, 0x9ABC_DEF0),
+            (1_093, 67_153_920, 26_624, 0xFFFF_FFFF),
+            (0, 0, 0, 0),
+            (u32::MAX, 1 << 40, 127, 128),
+            (16_384, u64::MAX, 128, 1),
+            (7, 7, 1, 0),
+        ];
+        for (seq, logical_offset, n, crc32c) in cases {
+            let window: Vec<u8> = (0..n).map(|i| (i % 251) as u8 ^ seq as u8).collect();
+            let len = u32::try_from(n).expect("len");
+            let body = event(px::WindowPosted {
+                seq,
+                logical_offset,
+                len,
+                window: window.clone(),
+                crc32c,
+            })
+            .encode_to_vec();
+            let decoded = px::StreamEvent::decode(&body[..]).expect("prost decodes it");
+            let Some(px::stream_event::Event::WindowPosted(want)) = decoded.event else {
+                panic!("not a window");
+            };
+            let (got, at) = borrowed_window(&body).expect("storage's layout is read in place");
+            assert_eq!(&body[at.clone()], &want.window[..], "case {seq}");
+            assert_eq!(
+                got,
+                px::WindowPosted {
+                    window: Vec::new(),
+                    ..want
+                },
+                "case {seq}"
+            );
+        }
+        // DENY (left to prost): layouts storage never writes, each still prost-decodable or prost-refused as before
+        let w = |crc32c| px::WindowPosted {
+            seq: 3,
+            logical_offset: 9,
+            len: 2,
+            window: vec![0xAB, 0xCD],
+            crc32c,
+        };
+        let good = event(w(5)).encode_to_vec();
+        let mut others: Vec<Vec<u8>> = Vec::new();
+        // crc32c (5) before window (4): reordered
+        let mut m = vec![0x08, 3, 0x10, 9, 0x18, 2, 0x28, 5, 0x22, 2, 0xAB, 0xCD];
+        others.push([vec![0x1A, m.len() as u8], m.clone()].concat());
+        // seq twice: repeated
+        m = vec![
+            0x08, 3, 0x08, 4, 0x10, 9, 0x18, 2, 0x22, 2, 0xAB, 0xCD, 0x28, 5,
+        ];
+        others.push([vec![0x1A, m.len() as u8], m.clone()].concat());
+        // an unknown field 6 after crc32c
+        m = vec![
+            0x08, 3, 0x10, 9, 0x18, 2, 0x22, 2, 0xAB, 0xCD, 0x28, 5, 0x30, 1,
+        ];
+        others.push([vec![0x1A, m.len() as u8], m.clone()].concat());
+        // seq as a length-delimited field: wrong wire type
+        m = vec![0x0A, 1, 3, 0x22, 2, 0xAB, 0xCD];
+        others.push([vec![0x1A, m.len() as u8], m.clone()].concat());
+        // seq past u32 (prost would truncate it): 2^32
+        m = vec![0x08, 0x80, 0x80, 0x80, 0x80, 0x10, 0x22, 2, 0xAB, 0xCD];
+        others.push([vec![0x1A, m.len() as u8], m.clone()].concat());
+        // another event: StreamEnd
+        others.push(
+            px::StreamEvent {
+                event: Some(px::stream_event::Event::StreamEnd(px::StreamEnd {
+                    total_len: 2,
+                })),
+            }
+            .encode_to_vec(),
+        );
+        // a truncated body, a body with a trailing byte, an empty body
+        others.push(good[..good.len() - 1].to_vec());
+        others.push([good.clone(), vec![0]].concat());
+        others.push(Vec::new());
+        for (i, o) in others.iter().enumerate() {
+            assert!(
+                borrowed_window(o).is_none(),
+                "layout {i} is prost's to read"
+            );
+        }
+        // the layouts prost does read decode as before (event_of's path, unchanged)
+        assert!(px::StreamEvent::decode(&others[0][..]).is_ok());
+        assert!(px::StreamEvent::decode(&others[6][..]).is_err());
+    }
+
+    /// A window borrowed from its frame is written as the frame's bytes in that range, held one window behind like an
+    /// owned one.
+    #[test]
+    fn a_frame_window_is_written_from_its_frame() {
+        crate::session::tests::rt().block_on(async {
+            let tap = Tap::default();
+            let mut conn = tap.clone();
+            let mut out = GetOut::new(&mut conn, b"H|".to_vec());
+            let frame = |s: &[u8]| {
+                let mut b = crate::session::streams::Body::from(s.to_vec());
+                b.payload();
+                b
+            };
+            out.window(Window::Frame {
+                body: frame(b"..w0.."),
+                at: 2..4,
+            })
+            .await
+            .expect("window");
+            out.window(b"w1".to_vec()).await.expect("window");
+            out.window(Window::Frame {
+                body: frame(b"w2"),
+                at: 0..2,
+            })
+            .await
+            .expect("window");
+            assert_eq!(tap.seen(), b"H|w0w1");
+            out.finish().await.expect("finish");
+            assert_eq!(tap.seen(), b"H|w0w1w2");
+        });
     }
 
     /// D9-4d: a streamed GET stays one window behind storage. Nothing (not even the head) reaches the client before the
