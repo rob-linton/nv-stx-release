@@ -555,6 +555,16 @@ fn addendum_3_ex_d0_16_rules() {
         conf(&a, "nvstx", "get")["media_note"],
         "GET read path measured cached (A4.5)"
     );
+    // a Tier 1/2 GET reads a set below RAM with the page cache kept: never a media measure (XO ruling, 6 Nov 2026)
+    let g = conf(&a, "nvstx", "get");
+    assert_eq!(g["media_measure"], false, "{g}");
+    assert!(
+        g["media_measure_note"]
+            .as_str()
+            .unwrap()
+            .starts_with("cached GET (a set below RAM"),
+        "{g}"
+    );
     done(ob);
     let ob = outbox(
         "a3-ec2",
@@ -1004,6 +1014,59 @@ fn a4_5_the_get_read_path_is_measured_not_assumed() {
         },
         "no stage-A read ceiling",
     );
+    // a GET above the stage-A read ceiling (4.0 > 3.0) is never "meets", whatever its measured read path (XO ruling on
+    // #904's M2): disk-backed here (bar min(L, 3.0) = 3.0 would meet), cached below (L = 32 / 8 = 4.0 would meet).
+    // PRESERVE: "a45-disk" above (4.0 <= 4.1: meets), and "a45-cached" with a 3.0 ceiling keeps its defect (a slower
+    // verdict is a finding whatever served the bytes)
+    nodata(
+        "a45-above-ceiling-disk",
+        &|s, _| s["stage_a"]["read_gb_per_s"] = json!(3.0),
+        "above the stage-A read ceiling",
+    );
+    let ob = outbox(
+        "a45-above-ceiling-defect",
+        &get_cfgs(Some(7_812_500)),
+        |s| s["stage_a"]["read_gb_per_s"] = json!(3.0),
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(conf(&a, "nvstx", "get")["verdict"], "defect");
+    done(ob);
+    let ob = outbox(
+        "a45-above-ceiling-cached",
+        &get_cfgs(Some(7_812_500)),
+        |s| {
+            s["stage_a"]["read_gb_per_s"] = json!(3.0);
+            s["L_pre_gbit"] = json!(32.0);
+            s["L_post_gbit"] = json!(32.0);
+            s["tiers"][0]["L_before_gbit"] = json!(32.0);
+            s["tiers"][0]["L_after_gbit"] = json!(32.0);
+        },
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    let g = conf(&a, "nvstx", "get");
+    assert_eq!(
+        (g["get_read_path"].as_str(), g["verdict"].as_str()),
+        (Some("cached"), Some("NoData")),
+        "{g}"
+    );
+    assert_eq!(g["media_measure"], false, "{g}");
+    let above = |x: &Value| {
+        x.as_str()
+            .unwrap()
+            .contains("above the stage-A read ceiling")
+    };
+    assert!(
+        g["line_nodata"].as_array().unwrap().iter().any(above),
+        "{g}"
+    );
+    assert_ne!(
+        d37(&a, "get")["forced"],
+        json!("NoData: an arm is NoData"),
+        "D37 unchanged: {g}"
+    );
+    done(ob);
 }
 
 /// A4.5's measure called directly (`t1_analyse.get_read_path`) on hand-built samples: prints one JSON line per case.
