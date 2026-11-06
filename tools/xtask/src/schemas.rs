@@ -88,7 +88,7 @@ pub fn header_paths(doc_text: &str) -> Vec<String> {
     re.captures_iter(line).map(|c| c[1].to_owned()).collect()
 }
 
-fn expand_braces(p: &str) -> Vec<String> {
+pub(crate) fn expand_braces(p: &str) -> Vec<String> {
     match (p.find('{'), p.find('}')) {
         (Some(a), Some(b)) if a < b => p[a + 1..b]
             .split(',')
