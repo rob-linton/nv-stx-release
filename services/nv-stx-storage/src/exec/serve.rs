@@ -58,6 +58,7 @@ use tokio::runtime::Handle;
 
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
 use super::entropy::OsEntropy;
+use super::failpoint::{self, Failpoints, W6};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -213,6 +214,8 @@ pub(crate) struct ExecHost {
     put_meters: PutMeters,
     /// WP-D0-13 task 6 (basic CP-017): the PUT and DELETE arms hand superseded versions to it after their commits.
     reclaim: Arc<Reclaimer>,
+    /// D9 S1.13 bed evidence: the W6 failpoints `NVSTX_BED_FAILPOINTS` armed (none when unset).
+    failpoints: Failpoints,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
     spans: super::spans::ExecSpans,
 }
@@ -257,6 +260,7 @@ impl ExecHost {
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(Reclaimer::from_env()),
+            failpoints: Failpoints::from_env(),
             spans: super::spans::ExecSpans::default(),
         }
     }
@@ -654,7 +658,11 @@ impl SessionExec {
         let reclaim = data.store_scope(&a.ctx, cap, StoreOps::RECLAIM);
         // WP-D0-13 task 6 PR-2: the namespace goes on CP-017's sweep before any record, so its orphans are found
         self.host.reclaim.note(&a.ctx, cap);
-        let publisher = MdPublisher(self.host.meta.authority(), Some((&*self.host.reclaim, cap)));
+        let publisher = MdPublisher(
+            self.host.meta.authority(),
+            Some((&*self.host.reclaim, cap)),
+            Some(&self.host.failpoints),
+        );
         let args = PutArgs {
             session: &self.session,
             admitted: a,
@@ -910,8 +918,16 @@ impl SessionExec {
             commit_id,
         };
         let meta = self.host.meta.authority();
+        let fp = self.host.failpoints.at(&key);
         let done = self.host.rt.block_on(async {
-            match delete_current(meta, &req).await {
+            let deleted = match fp {
+                Some(p @ W6::BeforeCommit) => Err(failpoint::ambiguous(p, commit_id)),
+                Some(p @ W6::AfterCommitBeforeReply) => delete_current(meta, &req)
+                    .await
+                    .and_then(|_| Err(failpoint::ambiguous(p, commit_id))),
+                None => delete_current(meta, &req).await,
+            };
+            match deleted {
                 // SEAM-05 INV-IO-21: D9 S1.13, an undetermined DELETE is settled by its CommitId, never replayed
                 Err(e) if e.effect() == Effect::Unknown => {
                     let target = CommitTarget {

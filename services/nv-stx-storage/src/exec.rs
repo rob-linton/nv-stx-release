@@ -71,6 +71,9 @@ pub(crate) mod bucket;
 mod credits;
 mod currency;
 pub(crate) mod entropy;
+// D9 S1.13 bed evidence: SEAM-05 §3.29 W6 failpoints that leave a PUT or DELETE commit undetermined, armed by key prefix
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod failpoint;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod serve;
 // WP-D0-11 PR-4a: one span per Dispatch to the bed's storage spool
