@@ -1566,14 +1566,31 @@ fn meta_calls_take_the_sessions_in_turn() {
     let (a, _ga) = Client::stalled(features);
     let (b, _gb) = Client::stalled(features);
     let (c, _gc) = Client::stalled(features);
+    let all = [a.clone(), b.clone(), c.clone()];
     let m = MetaClient::over(vec![a, b, c]).expect("three sessions");
-    let picked: Vec<*const Client> = (0..7).map(|_| core::ptr::from_ref(m.session())).collect();
+    let picked: Vec<Client> = (0..7).map(|_| m.session()).collect();
     for (i, p) in picked.iter().enumerate() {
-        let want = m.sessions.get(i % 3).expect("in range");
-        assert!(core::ptr::eq(*p, want), "call {i} on session {}", i % 3);
+        let want = all.get(i % 3).expect("in range");
+        assert!(p.same(want), "call {i} on session {}", i % 3);
     }
     assert!(
         MetaClient::over(Vec::new()).is_none(),
         "no session, no client"
+    );
+    // a lost session's place takes its re-established successor, seen through every clone of the client (the
+    // pipeline's); there is no place 3 of three
+    let (d, _gd) = Client::stalled(features);
+    let pipeline = m.clone();
+    assert!(m.replace(1, d.clone()));
+    assert!(!m.replace(3, d.clone()), "no place 3");
+    let now: Vec<Client> = (0..3).map(|_| pipeline.session()).collect();
+    assert_eq!(
+        now.iter().filter(|s| s.same(&d)).count(),
+        1,
+        "the new session takes one place"
+    );
+    assert!(
+        !now.iter().any(|s| s.same(&all[1])),
+        "the lost session is never picked again"
     );
 }

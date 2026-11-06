@@ -57,6 +57,9 @@ const EXIT_USAGE: u8 = 64;
 const EXIT_SOFTWARE: u8 = session::EXIT_SOFTWARE;
 /// Configuration invalid: never restarted (`RestartPreventExitStatus=64 69 78`).
 const EXIT_CONFIG: u8 = 78;
+/// The wait between attempts to re-establish a storage session lost after READY.
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-021"))]
+const SESSION_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 
 // The exit status is returned from `main`, so destructors run (no `std::process::exit`, which the workspace denies:
 // services exit through nv-stx-runtime, which has no exit API yet).
@@ -282,7 +285,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
         #[cfg(feature = "provider-cp-021")]
         let held = {
             // pilot goal 1: each session's EXEC part (cap key, permit key, storage facts) goes to the relay; D9-4c: one
-            // stop reaches every session, META is spread over all of them, and the first session to end ends the lb
+            // stop reaches every session, META is spread over all of them, and a session lost after READY is
+            // re-established in its place (below)
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let stop_one = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
                 let _ = rx.wait_for(|s| *s).await;
@@ -307,29 +311,79 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let Some(meta_client) = meta::MetaClient::over(metas) else {
                 return EXIT_SOFTWARE;
             };
+            // the pipeline's pool and META client share their places with these clones, so a lost session is replaced
+            // in place while lb.s3 keeps serving
+            let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
             let serving = serve::run(bound, listener.acceptor.clone(), start.serve, Some(front));
-            let first = std::future::poll_fn(move |cx| {
-                for t in &mut tasks {
-                    if let std::task::Poll::Ready(j) = std::pin::Pin::new(t).poll(cx) {
-                        return std::task::Poll::Ready(j.unwrap_or_else(|e| {
-                            // a session task that panicked is a lost session (exit 75)
-                            tracing::error!(error = %e, "a storage session task ended abnormally");
-                            session::Held::Lost(session::SessionError::Closed)
-                        }));
+            let (me, ins, params) = (&id, &inputs, &start.session);
+            let mut stop_watch = stop_rx.clone();
+            // XO order, 6 November 2026 (S1.13: a 20 s TiKV stall timed a session out and the lb exited, so S3 stayed
+            // down): a session lost after READY no longer ends the lb. It is logged and re-established in its place,
+            // retried each second until it forms or a stop arrives; requests on it fail meanwhile and the other
+            // sessions keep serving. A stop still ends the lb (exit 0).
+            let supervise = async move {
+                loop {
+                    let (i, held) = std::future::poll_fn(|cx| {
+                        for (i, t) in tasks.iter_mut().enumerate() {
+                            if let std::task::Poll::Ready(j) = std::pin::Pin::new(t).poll(cx) {
+                                return std::task::Poll::Ready((
+                                    i,
+                                    j.unwrap_or_else(|e| {
+                                        // a session task that panicked is a lost session
+                                        tracing::error!(error = %e, "a storage session task ended abnormally");
+                                        session::Held::Lost(session::SessionError::Closed)
+                                    }),
+                                ));
+                            }
+                        }
+                        std::task::Poll::Pending
+                    })
+                    .await;
+                    let lost = match held {
+                        session::Held::Stopped => break session::Held::Stopped,
+                        session::Held::Lost(e) if *stop_watch.borrow() => break session::Held::Lost(e),
+                        session::Held::Lost(e) => e,
+                    };
+                    lost.log("ready");
+                    tracing::warn!(
+                        session = i,
+                        "storage session lost after READY: lb.s3 keeps serving and the session is re-established"
+                    );
+                    let again = loop {
+                        tokio::select! {
+                            r = session::establish(me, ins, params) => match r {
+                                Ok(r) => break Some(r),
+                                Err(e) => e.log("re-establish"),
+                            },
+                            _ = stop_watch.wait_for(|s| *s) => break None,
+                        }
+                        tokio::select! {
+                            () = tokio::time::sleep(SESSION_RETRY) => {}
+                            _ = stop_watch.wait_for(|s| *s) => break None,
+                        }
+                    };
+                    let Some(r) = again else {
+                        break session::Held::Stopped;
+                    };
+                    let (c, e, t) = session::serve_exec(r, stop_one(stop_rx.clone()));
+                    pool_places.replace(i, pipeline::exec::ExecClient::new(c.clone(), e));
+                    meta_places.replace(i, c);
+                    if let Some(slot) = tasks.get_mut(i) {
+                        *slot = tokio::spawn(t);
                     }
+                    tracing::info!(session = i, "storage session re-established");
                 }
-                std::task::Poll::Pending
-            });
+            };
             let stop_all = async move {
                 stop.await;
                 let _ = stop_tx.send(true);
             };
-            tokio::pin!(first, serving, stop_all);
+            tokio::pin!(supervise, serving, stop_all);
             let mut stopping = false;
             loop {
                 tokio::select! {
-                    h = &mut first => break h,
+                    h = &mut supervise => break h,
                     never = &mut serving => match never {},
                     () = &mut stop_all, if !stopping => stopping = true,
                 }
@@ -349,7 +403,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 EXIT_OK
             }
             session::Held::Lost(e) => {
-                // §0: never READY without a session: exit 75, systemd restarts the lb and READY is earned again
+                // §0: never READY without a session: exit 75, systemd restarts the lb and READY is earned again. With
+                // CP-021 only a session lost while stopping ends here; the zero-plugin build still exits on any loss
                 e.log("ready");
                 e.exit_code()
             }

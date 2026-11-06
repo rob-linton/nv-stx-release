@@ -306,9 +306,12 @@ impl From<OpenError> for MetaError {
 /// time. So on a single session every lb request's lookups, `ReadPolicyState` calls included, queued behind each
 /// other and behind that session's exec work. On the b1 bed, a 1 MiB PUT's authorization took 14 ms at c1 and 215 ms
 /// at c32, and the queue capped PUT near 61 obj/s.
+///
+/// Clones share the sessions: `main` keeps one to put a re-established session in a lost one's place
+/// ([`MetaClient::replace`]).
 #[derive(Clone, Debug)]
 pub(crate) struct MetaClient {
-    sessions: std::sync::Arc<[Client]>,
+    sessions: std::sync::Arc<[std::sync::RwLock<Client>]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -325,18 +328,33 @@ impl MetaClient {
             return None;
         }
         Some(MetaClient {
-            sessions: sessions.into(),
+            sessions: sessions.into_iter().map(std::sync::RwLock::new).collect(),
             next: std::sync::Arc::default(),
         })
     }
 
-    /// The session for the next call, in turn.
-    fn session(&self) -> &Client {
+    /// Puts `session` in place `i` (a re-established session in a lost one's place). `false` when there is no place
+    /// `i`.
+    pub(crate) fn replace(&self, i: usize, session: Client) -> bool {
+        let Some(place) = self.sessions.get(i) else {
+            return false;
+        };
+        *place
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+        true
+    }
+
+    /// The session for the next call, in turn (a handle: cloning a [`Client`] is cheap).
+    fn session(&self) -> Client {
         let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let n = self.sessions.len().max(1);
         self.sessions
             .get(i % n)
             .unwrap_or_else(|| unreachable!("at least one session"))
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// C2 `LookupCredential` (method 4): the date- and region-scoped signing key of one access key, checked against

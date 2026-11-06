@@ -223,9 +223,37 @@ impl core::fmt::Debug for ExecClient {
 
 /// D9-4c PILOT: the lb's storage sessions for the exec path. [`ExecPool::pick`] hands a relay the member with the
 /// fewest relays in flight (ties to the next in rotation); the relay mints and sends on that one member only.
+/// Clones share the members: `main` keeps one to put a re-established session in a lost one's place
+/// ([`ExecPool::replace`]); a relay keeps the member it picked until it is done.
 pub(crate) struct ExecPool<T = ExecClient> {
-    members: Vec<(T, std::sync::atomic::AtomicUsize)>,
-    next: std::sync::atomic::AtomicUsize,
+    members: std::sync::Arc<[Member<T>]>,
+    next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// One place in the pool: its current session and the relays in flight on that place.
+struct Member<T> {
+    now: std::sync::RwLock<std::sync::Arc<T>>,
+    load: std::sync::atomic::AtomicUsize,
+}
+
+impl<T> Member<T> {
+    fn current(&self) -> std::sync::Arc<T> {
+        std::sync::Arc::clone(
+            &self
+                .now
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+impl<T> Clone for ExecPool<T> {
+    fn clone(&self) -> Self {
+        ExecPool {
+            members: std::sync::Arc::clone(&self.members),
+            next: std::sync::Arc::clone(&self.next),
+        }
+    }
 }
 
 impl<T> core::fmt::Debug for ExecPool<T> {
@@ -238,14 +266,14 @@ impl<T> core::fmt::Debug for ExecPool<T> {
 
 /// One relay's member of the pool; its in-flight count falls when it drops.
 pub(crate) struct Picked<'a, T> {
-    member: &'a T,
+    member: std::sync::Arc<T>,
     load: &'a std::sync::atomic::AtomicUsize,
 }
 
 impl<T> core::ops::Deref for Picked<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.member
+        &self.member
     }
 }
 
@@ -264,10 +292,26 @@ impl<T> ExecPool<T> {
         Some(ExecPool {
             members: members
                 .into_iter()
-                .map(|m| (m, std::sync::atomic::AtomicUsize::new(0)))
+                .map(|m| Member {
+                    now: std::sync::RwLock::new(std::sync::Arc::new(m)),
+                    load: std::sync::atomic::AtomicUsize::new(0),
+                })
                 .collect(),
-            next: std::sync::atomic::AtomicUsize::new(0),
+            next: std::sync::Arc::default(),
         })
+    }
+
+    /// Puts `m` in place `i` (a re-established session in a lost one's place); relays already holding the old member
+    /// finish on it. `false` when there is no place `i`.
+    pub(crate) fn replace(&self, i: usize, m: T) -> bool {
+        let Some(member) = self.members.get(i) else {
+            return false;
+        };
+        *member
+            .now
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::sync::Arc::new(m);
+        true
     }
 
     /// How many sessions the pool holds.
@@ -288,15 +332,16 @@ impl<T> ExecPool<T> {
                 let l = self
                     .members
                     .get(i)
-                    .map_or(usize::MAX, |m| m.1.load(Ordering::Acquire));
+                    .map_or(usize::MAX, |m| m.load.load(Ordering::Acquire));
                 if l < best_load {
                     best = i;
                     best_load = l;
                 }
             }
-            let Some((member, load)) = self.members.get(best) else {
+            let Some(member) = self.members.get(best) else {
                 continue;
             };
+            let load = &member.load;
             // claimed only if no other relay took it since it was read; otherwise look again
             if load
                 .compare_exchange(
@@ -307,7 +352,10 @@ impl<T> ExecPool<T> {
                 )
                 .is_ok()
             {
-                return Picked { member, load };
+                return Picked {
+                    member: member.current(),
+                    load,
+                };
             }
         }
     }
@@ -1167,6 +1215,31 @@ mod pool_tests {
         let x = one.pick();
         let y = one.pick();
         assert_eq!((*x, *y), (7, 7));
+    }
+
+    /// A lost session's place takes its re-established successor, seen through every clone of the pool (the
+    /// pipeline's); a relay already holding the old member keeps it until it is done. There is no place 3 of three.
+    #[test]
+    fn a_replaced_member_is_picked_through_every_clone() {
+        let pool = ExecPool::new(vec![10_u32, 11, 12]).unwrap();
+        let pipeline = pool.clone();
+        let held = pipeline.pick();
+        let was = *held;
+        let i = [10, 11, 12].iter().position(|m| *m == was).unwrap();
+        assert!(pool.replace(i, 20));
+        assert!(!pool.replace(3, 99), "no place 3");
+        assert_eq!(*held, was, "the relay in flight keeps its member");
+        drop(held);
+        let picks: Vec<_> = (0..3).map(|_| pipeline.pick()).collect();
+        let mut now: Vec<u32> = picks.iter().map(|p| **p).collect();
+        now.sort_unstable();
+        let mut want = vec![10_u32, 11, 12];
+        want[i] = 20;
+        want.sort_unstable();
+        assert_eq!(
+            now, want,
+            "three picks in flight: one per place, the new member in the lost one's place"
+        );
     }
 }
 
