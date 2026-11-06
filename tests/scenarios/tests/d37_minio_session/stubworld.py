@@ -27,6 +27,39 @@ HERE = os.path.abspath(__file__)
 MIB = 1 << 20
 CARD_SF, HOST_SF, PORT, IFACE = "10.99.98.2", "10.99.98.1", 9000, "enp3s0f0s0"
 MGMT = ["10.99.100.2", "10.99.1.2"]
+FSP01_FILTER = """-P INPUT ACCEPT
+-P FORWARD DROP
+-P OUTPUT ACCEPT
+-N DOCKER
+-N DOCKER-BRIDGE
+-N DOCKER-CT
+-N DOCKER-FORWARD
+-N DOCKER-INTERNAL
+-N DOCKER-USER
+-N LIBVIRT_FWI
+-N LIBVIRT_FWO
+-N LIBVIRT_FWX
+-N LIBVIRT_INP
+-A INPUT -j LIBVIRT_INP
+-A INPUT -i wg0 -j ACCEPT
+-A FORWARD -j DOCKER-USER
+-A FORWARD -j DOCKER-FORWARD
+-A FORWARD -j LIBVIRT_FWX
+-A FORWARD -j LIBVIRT_FWI
+-A FORWARD -j LIBVIRT_FWO
+-A DOCKER ! -i docker0 -o docker0 -j DROP
+-A DOCKER-BRIDGE -o docker0 -j DOCKER
+-A DOCKER-CT -o docker0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A DOCKER-FORWARD -j DOCKER-CT
+-A DOCKER-FORWARD -j DOCKER-INTERNAL
+-A DOCKER-FORWARD -j DOCKER-BRIDGE
+-A DOCKER-FORWARD -i docker0 -j ACCEPT
+-A LIBVIRT_FWI -d 192.168.122.0/24 -o virbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A LIBVIRT_FWI -o virbr0 -j REJECT --reject-with icmp-port-unreachable
+-A LIBVIRT_FWO -s 192.168.122.0/24 -i virbr0 -j ACCEPT
+-A LIBVIRT_FWO -i virbr0 -j REJECT --reject-with icmp-port-unreachable
+-A LIBVIRT_FWX -i virbr0 -o virbr0 -j ACCEPT
+"""
 FPR = "SHA256:" + "A" * 43
 OVERHEAD = 1.05
 SOURCES = ["kernel-log", "nvme-smart-log", "pressure", "devlink", "units", "temperatures"]
@@ -223,9 +256,10 @@ def build(d, opts):
     write(os.path.join(fr, "proc", "sys", "net", "ipv4", "ip_forward"), o.get("host_ip_forward", "0") + "\n")
     write(os.path.join(fr, "proc", "sys", "net", "ipv6", "conf", "all", "forwarding"),
           o.get("host_ip6_forward", "0") + "\n")
-    # what `sudo -n iptables -S FORWARD` prints on fsp01 (the stub sudo below reads it)
-    write(os.path.join(sh, "iptables-forward.txt"),
-          o.get("host_forward_rules", "-P FORWARD DROP\n-A FORWARD -j DOCKER-USER\n-A FORWARD -j DOCKER-FORWARD\n"))
+    # what `sudo -n iptables -S` prints on fsp01 (the stub sudo below reads it); the default's FORWARD side is the shape
+    # read on fsp01 on 6 Nov 2026 (docker + libvirt chains, policy DROP, every ACCEPT bound to docker0 or virbr0), plus
+    # an INPUT ACCEPT that the FORWARD walk must not judge
+    write(os.path.join(sh, "iptables-forward.txt"), o.get("host_forward_rules", FSP01_FILTER) + o.get("host_forward_extra", ""))
     write(os.path.join(fr, "proc", "self", "limits"), LIMITS.format(soft=1024, hard=o.get("host_nofile_hard",
                                                                                            1048576)))
     kh = os.path.join(fr, "sys", "class", "nvme", "nvme0")
@@ -362,7 +396,7 @@ def tool(host, name, argv):
             return 0
         if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
             return tool(host, a[0], a[1:])
-        if host == "fsp01" and a == ["iptables", "-S", "FORWARD"]:
+        if host == "fsp01" and a == ["iptables", "-S"] and not m.get("iptables_unread"):
             bump("sudo-iptables")
             with open(os.path.join(shared(), "iptables-forward.txt")) as f:
                 sys.stdout.write(f.read())

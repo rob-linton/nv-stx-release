@@ -2211,9 +2211,6 @@ fn preserve_the_committed_pins_name_each_extracted_binary() {
     }
 }
 
-const WAIVER: &str =
-    "XO ruling (c), 6 Nov 2026: fsp01 ip_forward=1 (docker) waived for this session";
-
 fn host_sudo_reads(b: &Bed) -> u32 {
     std::fs::read_to_string(b.p("stub/shared/sudo-iptables"))
         .unwrap_or_default()
@@ -2222,75 +2219,76 @@ fn host_sudo_reads(b: &Bed) -> u32 {
         .unwrap_or(0)
 }
 
-/// fsp01 forwarding IPv4 with no waiver stops the session before anything is staged, and reads no host rule
-/// with sudo: the waiver is the only path to the iptables read.
+/// A non-forwarding fsp01 needs no host read: no sudo runs on the host.
 #[test]
-fn deny_host_forwarding_without_a_waiver() {
-    let b = Bed::new("fwd-nowaiver", json!({"host_ip_forward": "1"}));
+fn preserve_a_non_forwarding_fsp01_reads_no_host_rule() {
+    let b = Bed::new("fwd-off", json!({}));
     let o = b.run();
-    assert_ne!(o.status.code(), Some(0), "{}", text(&o));
-    assert_eq!(b.stop().as_deref(), Some("pre.host-forward"));
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     assert_eq!(host_sudo_reads(&b), 0);
-    assert_eq!(b.ledger()["teardown"], "complete");
+    assert!(steps(&b.ledger(), "pre.host-forward").is_empty());
 }
 
-/// A waiver quoted verbatim in the register row lets a forwarding fsp01 run while the evidence it cites holds
-/// (FORWARD policy DROP, IPv6 forwarding off), and the FORWARD chain is kept raw.
+/// fsp01 forwarding IPv4 as docker leaves it (the 6 Nov 2026 shape: FORWARD policy DROP, every ACCEPT bound to
+/// docker0 or virbr0, IPv6 forwarding off) runs, with the filter table kept raw.
 #[test]
-fn preserve_a_quoted_forwarding_waiver_with_its_evidence() {
-    let b = Bed::new(
-        "fwd-waived",
-        json!({"host_ip_forward": "1", "row_extra": format!("; {WAIVER}"),
-               "config": {"host_forward_waiver": WAIVER}}),
-    );
+fn preserve_a_forwarding_fsp01_whose_filter_binds_every_accept_to_a_local_bridge() {
+    let b = Bed::new("fwd-filtered", json!({"host_ip_forward": "1"}));
     let o = b.run();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let l = b.ledger();
     let s = steps(&l, "pre.host-forward");
     assert_eq!(s.len(), 1, "{l}");
-    assert_eq!(s[0]["decision"], "waived", "{l}");
-    assert_eq!(s[0]["waiver"], WAIVER);
+    assert_eq!(s[0]["decision"], "filtered", "{l}");
     assert_eq!(host_sudo_reads(&b), 1);
     let raw = std::fs::read_to_string(b.p(&format!("outbox/{SESSION}/raw/pre-host-forward.txt")))
         .unwrap();
     assert!(raw.contains("-P FORWARD DROP"), "{raw}");
 }
 
-/// The waiver never covers a world its evidence does not describe: a FORWARD policy other than DROP, IPv6
-/// forwarding on, or a waiver the register row does not quote each stop the session.
+/// Any way off-host traffic could be forwarded to the card stops the session: a FORWARD policy other than DROP,
+/// IPv6 forwarding on, an ACCEPT bound to no local bridge (directly, in a chain FORWARD jumps to, or with a negated
+/// bridge match), an unknown target, or a filter table that cannot be read.
 #[test]
-fn deny_a_forwarding_waiver_whose_evidence_fails() {
-    for (name, extra, row, want) in [
+fn deny_a_forwarding_fsp01_that_could_forward_off_host_traffic() {
+    for (name, extra) in [
         (
-            "accept",
+            "policy",
             json!({"host_forward_rules": "-P FORWARD ACCEPT\n"}),
-            true,
-            "pre.host-forward",
+        ),
+        ("ip6", json!({"host_ip6_forward": "1"})),
+        (
+            "unbound",
+            json!({"host_forward_extra": "-A FORWARD -i wg0 -o enp1s0f0np0 -j ACCEPT\n"}),
         ),
         (
-            "ip6",
-            json!({"host_ip6_forward": "1"}),
-            true,
-            "pre.host-forward",
+            "jumped",
+            json!({"host_forward_extra": "-A DOCKER-USER -j ACCEPT\n"}),
         ),
-        ("unquoted", json!({}), false, "gate.ruling"),
+        (
+            "negated",
+            json!({"host_forward_extra": "-A LIBVIRT_FWX ! -i docker0 -j ACCEPT\n"}),
+        ),
+        (
+            "unknown",
+            json!({"host_forward_extra": "-A FORWARD -j NFQUEUE --queue-num 0\n"}),
+        ),
+        ("unread", json!({"modes": {"iptables_unread": true}})),
     ] {
-        let mut opts = json!({"host_ip_forward": "1", "config": {"host_forward_waiver": WAIVER}});
+        let mut opts = json!({"host_ip_forward": "1"});
         for (k, v) in extra.as_object().unwrap() {
             opts[k] = v.clone();
-        }
-        if row {
-            opts["row_extra"] = json!(format!("; {WAIVER}"));
         }
         let b = Bed::new(&format!("fwd-{name}"), opts);
         let o = b.run();
         assert_ne!(o.status.code(), Some(0), "{name}: {}", text(&o));
         assert_eq!(
             b.stop().as_deref(),
-            Some(want),
+            Some("pre.host-forward"),
             "{name}: {}",
             b.stop_detail()
         );
+        assert_eq!(b.ledger()["teardown"], "complete", "{name}");
     }
 }
 
