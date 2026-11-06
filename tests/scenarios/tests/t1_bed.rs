@@ -3458,11 +3458,13 @@ import bg_sampler, t1_bed, t1_bed_run, os, subprocess, time, tempfile
 out = {}
 table = {'10': ('1', 0), '11': ('10', 500), '12': ('11', 300), '20': ('1', 100), '30': ('10', 50)}
 out['tree'] = bg_sampler.tree_ticks(['10', '30', '99'], table)
-p = subprocess.Popen(['timeout', '60', 'sh', '-c', 'i=0; while [ $i -lt 2000000 ]; do i=$((i+1)); done; sleep 60'])
+p = subprocess.Popen(['timeout', '60', 'sh', '-c', 'i=0; while [ $i -lt 2000000 ]; do i=$((i+1)); done; sleep 60'],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
 time.sleep(1.5)
 w = str(p.pid)
 out['real'] = [bg_sampler.pid_ticks(w), bg_sampler.tree_ticks([w])[w]]
-p.kill(); p.wait()
+os.killpg(p.pid, 9); p.wait()
 d = tempfile.mkdtemp()
 class T:
     def __init__(self, gone=()): self.calls, self.gone = [], gone
