@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nv_stx_scenarios::s3load::data::{self, Content};
-use nv_stx_scenarios::s3load::driver::{self, Config, Mode, Target};
+use nv_stx_scenarios::s3load::driver::{self, CANARY_SIZE, Config, HealthProbe, Mode, Target};
 use nv_stx_scenarios::s3load::sink::{self, Faults, Sink, Stats};
 use nv_stx_scenarios::s3load::tls;
 use nv_stx_scenarios::sigv4::Credentials;
@@ -53,6 +53,11 @@ fn bed(faults: Faults) -> Bed {
 
 /// A bed whose sink serves `content` on GET.
 fn bed_as(faults: Faults, content: Content) -> Bed {
+    bed_sized(faults, content, SIZE)
+}
+
+/// A bed whose sink serves `content` at `size` bytes on GET.
+fn bed_sized(faults: Faults, content: Content, size: u64) -> Bed {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -61,7 +66,7 @@ fn bed_as(faults: Faults, content: Content) -> Bed {
     let (ca, chain, key) = pki();
     let stats = Arc::new(Stats::default());
     let s = Arc::new(Sink {
-        size: SIZE,
+        size,
         faults,
         stats: stats.clone(),
         tls: tls::server(chain, key).unwrap(),
@@ -80,6 +85,7 @@ fn bed_as(faults: Faults, content: Content) -> Bed {
         region: "us-east-1".into(),
         creds: Credentials::new("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
         health_path: "/health".into(),
+        health_probe: HealthProbe::Head,
     };
     // harness health: the sink answers before any counted operation (a run that cannot reach it is NO DATA)
     assert_eq!(
@@ -233,6 +239,61 @@ fn the_health_probe_path_is_configurable_and_cannot_inject() {
         tokio::time::timeout(Duration::from_millis(300), driver::probe(&t)).await
     });
     assert!(l.accept().is_ok(), "the oracle must see a real connection");
+}
+
+/// `--health-probe canary`, for the nv-stx arm (`lb.s3` serves signed GetObject and PutObject only, no unauthenticated
+/// route). PRESERVE: against a sink sized for the canary, the probe's signed PUT and GET are both credited (200), as
+/// one PUT and one GET and no HEAD. DENY: a sink serving another size (a length mismatch), one flipping a GET byte and
+/// one answering the PUT with a wrong ETag each fail the probe, so a server that does not return what was written is
+/// never reported healthy. The HEAD form is unchanged on the same sink (PRESERVE).
+#[test]
+fn the_canary_probe_is_a_credited_signed_put_and_get() {
+    let canary = |b: &Bed| {
+        let mut t = b.target.clone();
+        t.health_probe = HealthProbe::Canary;
+        b.rt.block_on(driver::probe(&t))
+    };
+    let ok = bed_sized(Faults::default(), Content::Random, CANARY_SIZE);
+    let probes = ok.stats.probes.load(Ordering::Relaxed); // the bed's own HEAD probe
+    assert_eq!(canary(&ok), Ok(200));
+    assert_eq!(
+        (
+            ok.stats.puts.load(Ordering::Relaxed),
+            ok.stats.gets.load(Ordering::Relaxed),
+            ok.stats.probes.load(Ordering::Relaxed) - probes
+        ),
+        (1, 1, 0),
+        "one signed PUT, one signed GET, no HEAD"
+    );
+    assert_eq!(
+        ok.rt.block_on(driver::probe(&ok.target)),
+        Ok(200),
+        "HEAD unchanged"
+    );
+    // serves twice the canary's size (under the GET's 64 KiB read bound, so the refusal is the length, not transport)
+    let wrong_size = bed_sized(Faults::default(), Content::Random, 2 * CANARY_SIZE);
+    let e = canary(&wrong_size).unwrap_err();
+    assert!(e.contains("canary GET refused: LengthMismatch"), "{e}");
+    let flipped = bed_sized(
+        Faults {
+            flip_get: Some(1),
+            ..Faults::default()
+        },
+        Content::Random,
+        CANARY_SIZE,
+    );
+    let e = canary(&flipped).unwrap_err();
+    assert!(e.contains("canary GET refused: DigestMismatch"), "{e}");
+    let bad_etag = bed_sized(
+        Faults {
+            bad_etag_put: Some(1),
+            ..Faults::default()
+        },
+        Content::Random,
+        CANARY_SIZE,
+    );
+    let e = canary(&bad_etag).unwrap_err();
+    assert!(e.contains("canary PUT refused: EtagMismatch"), "{e}");
 }
 
 #[test]
