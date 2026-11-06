@@ -394,7 +394,12 @@ where
                         .encode_in(scope)
                     })
                     .collect::<Result<Vec<_>, MdError>>()?;
-                let pages = read_records::<ManifestPageBody, _>(snap, keys).await?;
+                let pages = read_records::<ManifestPageBody, _>(
+                    snap,
+                    keys,
+                    crate::authority::PAGE_VALUE_MAX,
+                )
+                .await?;
                 let mut leaves = Vec::new();
                 for (index, page) in pages.into_iter().enumerate() {
                     let bytes = page.ok_or_else(malformed)?;
@@ -426,7 +431,13 @@ where
                 .encode_in(scope)
             })
             .collect::<Result<Vec<_>, MdError>>()?;
-        for rec in read_records::<RecordDirectoryEntry, _>(snap, keys).await? {
+        for rec in read_records::<RecordDirectoryEntry, _>(
+            snap,
+            keys,
+            crate::authority::DIRECTORY_VALUE_MAX,
+        )
+        .await?
+        {
             let rec = rec.ok_or_else(malformed)?;
             if rec.protection_state != ProtectionState::Protected as i32 {
                 continue;

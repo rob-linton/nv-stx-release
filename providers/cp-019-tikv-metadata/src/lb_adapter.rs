@@ -117,15 +117,18 @@ pub trait PolicySnapshot: Send {
     ) -> impl Future<Output = Result<Option<Vec<u8>>, MdError>> + Send;
 
     /// The stored values of `keys` in the same order (`None` for a key with no record), at the snapshot's timestamp.
-    /// The default reads them one by one; a store with a batch read overrides it with one round trip per chunk
-    /// (D37: a 448-part object's read plan was 1,344 serial reads).
+    /// The default reads them one by one; a store with a batch read overrides it with one round trip per batch, sized by
+    /// `authority::batch_lens` from `max_value_len`, the largest stored value any of these keys can hold (D37: a 448-part
+    /// object's read plan was 1,344 serial reads).
     ///
     /// # Errors
     /// The store's failure class, never a short answer in place of a failure (INV-MD-19).
     fn get_many(
         &mut self,
         keys: Vec<Vec<u8>>,
+        max_value_len: usize,
     ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, MdError>> + Send {
+        let _ = max_value_len;
         async move {
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
@@ -1264,12 +1267,14 @@ async fn read_record<R: Record, P: PolicySnapshot>(
 }
 
 /// [`read_record`] for many keys at one timestamp through [`PolicySnapshot::get_many`]: the answers in `keys` order,
-/// each with every §3.5 check (INV-MD-05).
+/// each with every §3.5 check (INV-MD-05). `max_value_len`: the largest stored value an `R` can be
+/// (`authority::PAGE_VALUE_MAX`, `authority::DIRECTORY_VALUE_MAX`), which sizes the batches.
 async fn read_records<R: Record, P: PolicySnapshot>(
     snap: &mut P,
     keys: Vec<Vec<u8>>,
+    max_value_len: usize,
 ) -> Result<Vec<Option<R>>, MdError> {
-    let values = snap.get_many(keys.clone()).await?;
+    let values = snap.get_many(keys.clone(), max_value_len).await?;
     // SEAM-03 INV-MD-19: one answer per key, never a short list read as absences
     if values.len() != keys.len() {
         return Err(error(err::ERR_INTERNAL));

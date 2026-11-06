@@ -652,24 +652,51 @@ pub(crate) fn decode_record<R: Record>(key: &[u8], bytes: &[u8]) -> Result<Versi
     })
 }
 
-/// Keys per TiKV batch read in [`PolicySnapshot::get_many`]. The bound is the answer, not the request: tikv-client
-/// refuses a response over its gRPC decoding cap (4 MiB by default; [`crate::client::client_config`] keeps the
-/// default), and a refused batch would turn a readable object into a retryable store failure. With every key present
-/// at the largest key and value the store holds, 48 pairs are about 3.06 MiB
-/// (`get_many_chunk_answer_fits_the_client_response_cap`).
-const GET_MANY_CHUNK: usize = 48;
+/// What one TiKV batch read may answer: tikv-client refuses a response over its gRPC decoding cap (4 MiB by default;
+/// [`crate::client::client_config`] keeps the default), and a refused batch would turn a readable object into a
+/// retryable store failure. 64 KiB is left for the response's own framing (`batch_lens_keep_every_answer_under_the_
+/// client_cap` checks it against the client's cap).
+pub(crate) const BATCH_ANSWER_BUDGET: usize = (4 << 20) - (64 << 10);
 
 /// The framing allowance per pair in a `BatchGetResponse` (`KvPair` field tags and length prefixes, with margin).
-#[cfg(test)]
 const BATCH_PAIR_FRAMING: usize = 64;
 
-/// The largest answer one [`GET_MANY_CHUNK`] batch can draw: every key present at `MAX_KEY_LEN` with a value at
-/// `MAX_VALUE_LEN` (SEAM-03 §3.5 bounds, refused on write and read). The test checks it against the client's own cap.
-#[cfg(test)]
-const GET_MANY_CHUNK_MAX_ANSWER: usize = GET_MANY_CHUNK
-    * (nv_stx_metadata::key::MAX_KEY_LEN
-        + nv_stx_metadata::value::MAX_VALUE_LEN
-        + BATCH_PAIR_FRAMING);
+/// The most keys in one batch read, whatever their size (a bound on the request and on the work per round trip).
+pub(crate) const MAX_BATCH_KEYS: usize = 1024;
+
+/// The largest stored ManifestPage `0x20` value: a SEAM-04 page (≤ 32 KiB, R12) plus a value header allowance.
+pub(crate) const PAGE_VALUE_MAX: usize =
+    nv_stx_metadata::records::record_directory::MAX_MANIFEST_PAGE_BYTES + 1024;
+
+/// The largest stored RecordDirectory `0x22` value: R11 bounds the entry (≤ 8 placements of fixed-size fields, a
+/// 96-byte key reference, a ≤ 64-byte fingerprint, no stripe in v1); `directory_value_max_holds_a_maximal_entry`
+/// encodes the largest entry R11 admits and checks it fits with room to spare.
+pub(crate) const DIRECTORY_VALUE_MAX: usize = 3 * 1024;
+
+/// The batch sizes for reading `keys` whose stored values are at most `max_value_len` bytes each: consecutive batches in
+/// key order, each at most [`MAX_BATCH_KEYS`] keys and each with a largest possible answer (every key present at
+/// `max_value_len`) within [`BATCH_ANSWER_BUDGET`]. A part-page read gets about 120 keys a batch, a directory-row read
+/// 1,024. The one sizing rule for every CP-019 batch read (D37; nv-stx5's `complete_upload` part reads use it too).
+pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
+    let mut lens = Vec::new();
+    let (mut n, mut bytes) = (0usize, 0usize);
+    for k in keys {
+        let one = k
+            .len()
+            .saturating_add(max_value_len)
+            .saturating_add(BATCH_PAIR_FRAMING);
+        if n > 0 && (n == MAX_BATCH_KEYS || bytes.saturating_add(one) > BATCH_ANSWER_BUDGET) {
+            lens.push(n);
+            (n, bytes) = (0, 0);
+        }
+        n += 1;
+        bytes = bytes.saturating_add(one);
+    }
+    if n > 0 {
+        lens.push(n);
+    }
+    lens
+}
 
 /// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a
 /// key the store did not return. A key asked twice gets its value twice.
@@ -692,9 +719,16 @@ impl PolicySnapshot for TikvPolicySnapshot {
             .map_err(|e| map_client_error(&e, None))
     }
 
-    async fn get_many(&mut self, keys: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+    async fn get_many(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        max_value_len: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
         let mut out = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(GET_MANY_CHUNK) {
+        let mut rest = keys.as_slice();
+        for n in batch_lens(&keys, max_value_len) {
+            let (chunk, tail) = rest.split_at(n);
+            rest = tail;
             // SEAM-03 INV-MD-19: one batch read per chunk at the snapshot's timestamp; a store failure is its class
             let pairs: Vec<(Vec<u8>, Vec<u8>)> = self
                 .snap
