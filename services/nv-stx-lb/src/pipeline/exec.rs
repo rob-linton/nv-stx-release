@@ -1445,24 +1445,32 @@ fn completed(body: &[u8], what: &'static str) -> Result<px::Completed, ExecFail>
 }
 
 /// The client-facing code of a peer refusal: its `ErrorStatus` code when it carries one, else the status's own.
+///
+/// A decline (`DeclinedOverload`, `DeclinedIneligible`) keeps the registered code storage carried with it (b1,
+/// 7 November 2026: storage with no open pool declined every Dispatch `ERR_NOT_AVAILABLE`, and the lb answered
+/// reserve exhaustion, hiding the cause). Only a decline that carries no code, or one the registry cannot classify,
+/// falls back to `ERR_RESERVE_EXHAUSTED`.
 fn peer_fail(
     status: RpcStatus,
     error: Option<proto::errors::ErrorStatus>,
     rule: &'static str,
 ) -> ExecFail {
-    if matches!(
+    let declined = matches!(
         status,
         RpcStatus::DeclinedOverload | RpcStatus::DeclinedIneligible
-    ) {
-        return fail(err::ERR_RESERVE_EXHAUSTED, rule);
-    }
+    );
     let decoded = match error {
         Some(s) => {
             let len = s.encoded_len();
             decode_status(&s.into(), len, Call::Read)
         }
+        None if declined => return fail(err::ERR_RESERVE_EXHAUSTED, rule),
         None => decode_missing(Call::Read),
     };
+    // the decoded code is the wire code only when the registry classifies it, else a substitute
+    if declined && ErrorCode::from_wire(decoded.wire_code) != Some(decoded.code) {
+        return fail(err::ERR_RESERVE_EXHAUSTED, rule);
+    }
     fail(decoded.code, rule)
 }
 
@@ -1919,5 +1927,55 @@ mod get_out_tests {
             assert!(started.elapsed() >= idle);
             assert_eq!(client_gone(e).code, err::ERR_DEADLINE_EXCEEDED);
         });
+    }
+}
+
+#[cfg(test)]
+mod peer_fail_tests {
+    use nv_stx_errors::NvStxError;
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+
+    use super::*;
+
+    fn carried(code: u32) -> Option<proto::errors::ErrorStatus> {
+        Some(proto::errors::ErrorStatus {
+            code,
+            ..Default::default()
+        })
+    }
+
+    fn s3(code: ErrorCode) -> (&'static str, u16) {
+        let m = to_s3(&NvStxError::builder(code).build(), S3Resource::Object);
+        (m.code, m.http)
+    }
+
+    /// XO (7 November 2026): storage with no open pool declines every Dispatch carrying `ERR_NOT_AVAILABLE`; the lb
+    /// keeps that code, so the client gets its S3 answer, not reserve exhaustion's.
+    #[test]
+    fn a_decline_keeps_storages_carried_code() {
+        for status in [RpcStatus::DeclinedOverload, RpcStatus::DeclinedIneligible] {
+            let f = peer_fail(status, carried(err::ERR_NOT_AVAILABLE.get()), "declined");
+            assert_eq!(f.code, err::ERR_NOT_AVAILABLE, "{status:?}");
+        }
+        assert_ne!(
+            s3(err::ERR_NOT_AVAILABLE),
+            s3(err::ERR_RESERVE_EXHAUSTED),
+            "the two codes render different S3 answers, so the client can tell them apart"
+        );
+    }
+
+    /// A decline that carries no code, or one the registry cannot classify, keeps the old answer.
+    #[test]
+    fn a_decline_without_a_classifiable_code_is_reserve_exhaustion() {
+        for status in [RpcStatus::DeclinedOverload, RpcStatus::DeclinedIneligible] {
+            assert_eq!(
+                peer_fail(status, None, "declined").code,
+                err::ERR_RESERVE_EXHAUSTED
+            );
+            assert_eq!(
+                peer_fail(status, carried(u32::MAX), "declined").code,
+                err::ERR_RESERVE_EXHAUSTED
+            );
+        }
     }
 }
