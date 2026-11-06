@@ -1115,6 +1115,64 @@ print(json.dumps(out))"
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// The nv-stx arm's closing removes its pool, which lies on `drives[0]` outside the bed directory (review H1: a pool
+/// left behind is inherited by the next session on the host under a new identity, and storage refuses it after
+/// READY, a false red). The real `bed-meta.py reset` runs through LocalTransport on a scratch bed; the filesystem is
+/// the oracle.
+/// - **PRESERVE:** teardown removes `<drive>/nv-stx` (a real directory holding `POOL.desc`) and the bed directory,
+///   keeps MinIO's `<drive>/minio` and the mount, and records `reset_rc` 0.
+/// - **DENY:** a pool entry that is a symlink is refused by `reset` (`reset_rc` 1), and its target survives; the bed
+///   directory is still removed.
+#[test]
+fn the_nvstx_teardown_resets_the_pool_before_removing_the_bed() {
+    let d = scratch("nvstx-teardown");
+    let r = py(&format!(
+        r##"
+import os, stat
+import t1_bed, t1_bed_run
+D = {d:?}
+launcher = os.path.join(D, 'launcher.sh')
+open(launcher, 'w').write('#!/bin/sh\nexit 0\n'); os.chmod(launcher, 0o755)
+out = {{}}
+for case in ('pool', 'symlink'):
+    rd = os.path.join(D, case); rem = os.path.join(rd, 'rem'); bed = os.path.join(rem, 'nvstx-bed')
+    drive = os.path.join(rd, 'drive')
+    os.makedirs(os.path.join(bed, 'secrets')); os.makedirs(os.path.join(drive, 'minio'))
+    open(os.path.join(drive, 'minio', 'keep'), 'w').write('minio')
+    open(os.path.join(bed, 'secrets', 's3-test-secret-1'), 'w').write('x')
+    pool = os.path.join(drive, 'nv-stx')
+    if case == 'pool':
+        os.makedirs(pool); open(os.path.join(pool, 'POOL.desc'), 'w').write('d'); open(os.path.join(pool, 'seg-0'), 'w').write('s')
+        target = None
+    else:
+        target = os.path.join(rd, 'elsewhere'); os.makedirs(target)
+        open(os.path.join(target, 'POOL.desc'), 'w').write('d'); os.symlink(target, pool)
+    json.dump({{'pool_mount': drive, 'remote_dir': rem}}, open(os.path.join(bed, 'arm.json'), 'w'))
+    cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'outbox': os.path.join(rd, 'ob'),
+           'run_dir': rd, 'remote_dir': rem, 'bindir': rd, 'profile': 'rehearsal', 'arms': ['nvstx'],
+           'drives': [drive], 'nvstx_launcher': launcher}}
+    r = t1_bed_run.Run(t1_bed.Session('rehearsal', cfg))  # LocalTransport: the real bed-meta.py runs
+    res = r.nvstx_teardown()
+    out[case] = {{'reset_rc': res['reset_rc'], 'down_rc': res['down_rc'], 'pool_left': os.path.lexists(pool),
+                 'bed_left': os.path.lexists(bed), 'minio_kept': os.path.isfile(os.path.join(drive, 'minio', 'keep')),
+                 'target_kept': os.path.isfile(os.path.join(target, 'POOL.desc')) if target else None}}
+print(json.dumps(out))
+"##
+    ));
+    assert_eq!(
+        r["pool"],
+        json!({"reset_rc": 0, "down_rc": 0, "pool_left": false, "bed_left": false, "minio_kept": true,
+               "target_kept": null}),
+        "{r}"
+    );
+    let s = &r["symlink"];
+    assert_eq!(s["reset_rc"], 1, "a symlinked pool is refused: {r}");
+    assert_eq!(s["target_kept"], true, "the symlink's target survives: {r}");
+    assert_eq!(s["minio_kept"], true, "{r}");
+    assert_eq!(s["bed_left"], false, "{r}");
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// B3's nv-stx arm: its S3 credential is `rd/nvstx.creds`, the one arm_start made from its bring-up's seed, copied to
 /// the storage host only when it is a 0600 file, because the host copy is always chmod 600 and objcheck's own check
 /// there would then pass whatever the workstation file was. A recording transport; no host touched.
