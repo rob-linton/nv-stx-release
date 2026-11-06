@@ -702,6 +702,44 @@ fn a_session_lost_after_ready_is_re_established_and_the_lb_still_serves() {
     let _ = c.storage_report();
 }
 
+/// #830 review MED-1: a session lost after READY that cannot be re-established (storage closes its only session and
+/// accepts no other, as a rotated storage certificate would leave it) is retried only within the lb's re-establish
+/// budget (30 s). Then READY is withdrawn (`STOPPING=1`) and the lb exits 75, so its supervisor restarts it; it never
+/// stays READY and failing. Before the budget it is still running (the bounded retry of
+/// `a_session_lost_after_ready_is_re_established_and_the_lb_still_serves`).
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn a_session_not_re_established_within_its_budget_withdraws_ready_and_is_75() {
+    let mut c = case(
+        "l18",
+        Storage::Acceptor(Fault::None, After::Close),
+        free_port(),
+    );
+    let mut lb = c.spawn();
+    if unmapped_in("l18") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(c.ready(&mut lb, START_WAIT), "READY=1 first");
+    let lost_at = Instant::now();
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(
+        matches!(lb.0.try_wait(), Ok(None)),
+        "still retrying within the budget"
+    );
+    assert_eq!(
+        c.message(Duration::from_secs(45)).as_deref(),
+        Some("STOPPING=1"),
+        "READY is withdrawn once the budget is spent"
+    );
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 75);
+    assert!(
+        lost_at.elapsed() >= Duration::from_secs(25),
+        "not before the budget: {:?}",
+        lost_at.elapsed()
+    );
+    assert_eq!(c.storage_report().finish_verified, Some(true));
+}
+
 /// L4 DENY: a bad admission file is 78 before anything connects: no HELLO, so no session and no bind; never READY.
 #[test]
 fn a_bad_admission_file_is_78_with_no_hello_and_no_bind() {
