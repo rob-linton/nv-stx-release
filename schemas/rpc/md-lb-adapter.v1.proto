@@ -131,6 +131,37 @@ message LbVerifiedContext {
   bytes guards = 7;               // PolicyGuardSet, DM-CBE
 }
 
+// ListObjects (C2 method 10; XO ruling R1, 6 November 2026; SEAM-03 §3.10 ListObjectsV2 on CP-019, no capability:
+// the adapter derives the scope from the verified context, SEAM-14 OD-AUZ-33 (a)). Empty prefix, delimiter and
+// start_after mean "not given"; each is 0..=1,024 bytes of UTF-8. `continuation` is the sealed kind-1 token from the
+// previous page (opaque to nv-stx-lb). max_keys is 0..=1,000 (0: an empty, non-truncated page).
+message ListObjectsRequest {
+  LbVerifiedContext ctx = 1;
+  bytes bucket = 2;                 // BucketId, 16 bytes, non-zero
+  bytes prefix = 3;
+  bytes delimiter = 4;
+  bytes start_after = 5;
+  optional bytes continuation = 6;  // 1..=2,169 bytes when present
+  uint32 max_keys = 7;
+}
+
+// One listed object: the ObjectHead summary of its current version (§3.6.1 HeadSummary).
+message ListEntry {
+  bytes key = 1;                    // 1..=1,024 bytes of UTF-8, exact
+  uint64 logical_length = 2;
+  bytes etag = 3;                   // <= 64 bytes, as stored
+  uint64 last_modified_ms = 4;      // Unix milliseconds
+}
+
+// One page in key order. At most 1,000 entries plus common prefixes; next_continuation is present exactly when
+// is_truncated. The encoded answer fits 49,152 bytes (one 64 KiB frame with its envelope).
+message ListObjectsAnswer {
+  repeated ListEntry entries = 1;
+  repeated bytes common_prefixes = 2;   // each 1..=1,024 bytes, ending in the request's delimiter
+  bool is_truncated = 3;
+  optional bytes next_continuation = 4;
+}
+
 message ResolveReadRequest {
   LbVerifiedContext ctx = 1;      // required
   bytes bucket = 2;               // BucketId

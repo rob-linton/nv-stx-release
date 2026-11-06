@@ -1,5 +1,6 @@
 //! The C2 META service's wire rules (SEAM-08 0.7 §3.20, §3.28 "META bodies"): methods 1 `ResolveRead`,
-//! 4 `LookupCredential` and 8 `ReadPolicyState`, whose bodies are SEAM-03's `md-lb-adapter.v1` messages.
+//! 4 `LookupCredential`, 8 `ReadPolicyState` and 10 `ListObjects` (XO ruling R1, 6 November 2026), whose bodies are
+//! SEAM-03's `md-lb-adapter.v1` messages.
 //!
 //! `nv-stx-rpc` is L1 and cannot depend on `nv-stx-metadata` (L2), where SEAM-03's prost mirror lives, so it carries
 //! each body as its encoded bytes. That is wire-identical to the embedded message. These checks are structural; the
@@ -21,6 +22,9 @@ pub mod method {
     pub const LOOKUP_CREDENTIAL: u32 = 4;
     /// `ReadPolicyState` (feature bit 15 `meta.policy-state`).
     pub const READ_POLICY_STATE: u32 = 8;
+    /// `ListObjects`: one ListObjectsV2 page (XO ruling R1, 6 November 2026; the next free ID, §3.20). Like methods
+    /// 1 and 4 it needs no feature bit: no released storage serves it, and an older one answers `METHOD_UNSUPPORTED`.
+    pub const LIST_OBJECTS: u32 = 10;
 }
 
 /// `ResolveReadRequest` carriage bound.
@@ -35,6 +39,11 @@ pub const MAX_LB_READ_PLAN: usize = 16_384;
 pub const MAX_CREDENTIAL_ANSWER: usize = 16_384; // the largest valid answer is 9,683 bytes (64 + 64 IDs; SEAM-08 0.15)
 /// `PolicyStateAnswer` carriage bound (it carries SEAM-03 0.16's bucket-policy document, at most 20,480 bytes).
 pub const MAX_POLICY_STATE_ANSWER: usize = 32_768;
+/// `ListObjectsRequest` carriage bound: the context (up to 32 guard pairs), three names of at most 1,024 bytes and a
+/// sealed token of at most 2,169 bytes.
+pub const MAX_LIST_OBJECTS: usize = 8_192;
+/// `ListObjectsAnswer` carriage bound: SEAM-03's page budget, so one page fits the default 64 KiB frame body.
+pub const MAX_LIST_OBJECTS_ANSWER: usize = 48 * 1_024;
 
 /// A structurally valid META request: the method and its SEAM-03 body bytes, borrowed from the envelope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +54,8 @@ pub enum MetaRequest<'a> {
     LookupCredential(&'a [u8]),
     /// META 8: `nvstx.md.lb.v1.ReadPolicyStateRequest`, encoded.
     ReadPolicyState(&'a [u8]),
+    /// META 10: `nvstx.md.lb.v1.ListObjectsRequest`, encoded.
+    ListObjects(&'a [u8]),
 }
 
 impl core::fmt::Debug for MetaRequest<'_> {
@@ -53,6 +64,7 @@ impl core::fmt::Debug for MetaRequest<'_> {
             MetaRequest::ResolveRead(b) => write!(f, "ResolveRead({} bytes)", b.len()),
             MetaRequest::LookupCredential(b) => write!(f, "LookupCredential({} bytes)", b.len()),
             MetaRequest::ReadPolicyState(b) => write!(f, "ReadPolicyState({} bytes)", b.len()),
+            MetaRequest::ListObjects(b) => write!(f, "ListObjects({} bytes)", b.len()),
         }
     }
 }
@@ -75,7 +87,10 @@ pub fn validate_meta_envelope(
     if e.service != service::META
         || !matches!(
             e.method,
-            method::RESOLVE_READ | method::LOOKUP_CREDENTIAL | method::READ_POLICY_STATE
+            method::RESOLVE_READ
+                | method::LOOKUP_CREDENTIAL
+                | method::READ_POLICY_STATE
+                | method::LIST_OBJECTS
         )
     {
         return Err(ExecError::MethodUnsupported {
@@ -107,6 +122,10 @@ pub fn validate_meta_envelope(
             bounded(b, MAX_READ_POLICY_STATE, "read_policy_state")?;
             Ok(MetaRequest::ReadPolicyState(b))
         }
+        (method::LIST_OBJECTS, Some(Body::ListObjects(b))) => {
+            bounded(b, MAX_LIST_OBJECTS, "list_objects")?;
+            Ok(MetaRequest::ListObjects(b))
+        }
         (_, None) => Err(ExecError::Missing { field: "body" }),
         _ => Err(ExecError::BodyMismatch),
     }
@@ -131,26 +150,38 @@ pub fn take_response_body(
     }
     // The body type wipes a CredentialAnswer on drop, so its bytes are moved out in place (never destructured by
     // value), straight into a Zeroizing buffer; the emptied body is then dropped.
-    let (max, field) = match (method, r.body.as_ref()) {
-        (method::RESOLVE_READ, Some(Body::LbReadPlan(_))) => (MAX_LB_READ_PLAN, "lb_read_plan"),
+    // `may_be_empty`: an empty LIST page (no entries, not truncated) encodes as zero bytes in proto3; the member's
+    // presence is what the oneof carries
+    let (max, field, may_be_empty) = match (method, r.body.as_ref()) {
+        (method::RESOLVE_READ, Some(Body::LbReadPlan(_))) => {
+            (MAX_LB_READ_PLAN, "lb_read_plan", false)
+        }
         (method::LOOKUP_CREDENTIAL, Some(Body::CredentialAnswer(_))) => {
-            (MAX_CREDENTIAL_ANSWER, "credential_answer")
+            (MAX_CREDENTIAL_ANSWER, "credential_answer", false)
         }
         (method::READ_POLICY_STATE, Some(Body::PolicyStateAnswer(_))) => {
-            (MAX_POLICY_STATE_ANSWER, "policy_state_answer")
+            (MAX_POLICY_STATE_ANSWER, "policy_state_answer", false)
+        }
+        (method::LIST_OBJECTS, Some(Body::ListObjectsAnswer(_))) => {
+            (MAX_LIST_OBJECTS_ANSWER, "list_objects_answer", true)
         }
         (_, None) => return Err(ExecError::Missing { field: "body" }),
         // A foreign body stays in place, untouched, and is refused.
         (_, Some(_)) => return Err(ExecError::BodyMismatch),
     };
     let bytes = match r.body.as_mut() {
-        Some(Body::LbReadPlan(b) | Body::CredentialAnswer(b) | Body::PolicyStateAnswer(b)) => {
-            Zeroizing::new(core::mem::take(b))
-        }
+        Some(
+            Body::LbReadPlan(b)
+            | Body::CredentialAnswer(b)
+            | Body::PolicyStateAnswer(b)
+            | Body::ListObjectsAnswer(b),
+        ) => Zeroizing::new(core::mem::take(b)),
         _ => return Err(ExecError::Missing { field: "body" }),
     };
     r.body = None;
-    bounded(&bytes, max, field)?;
+    if !(may_be_empty && bytes.is_empty()) {
+        bounded(&bytes, max, field)?;
+    }
     Ok(bytes)
 }
 
