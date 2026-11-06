@@ -536,6 +536,255 @@ fn delete_target_both_halves() {
     );
 }
 
+fn with_target(kind: target_identity::Kind) -> Envelope {
+    let mut e = put();
+    dmut(&mut e).target = Some(TargetIdentity { kind: Some(kind) });
+    e
+}
+
+fn dispatched(e: &Envelope) -> std::result::Result<TargetKind, &'static str> {
+    match validate_envelope(e, negotiated()) {
+        Ok(ExecRequest::Dispatch(_, k)) => Ok(k),
+        Ok(_) => Err("not a dispatch"),
+        Err(r) => Err(r.name()),
+    }
+}
+
+fn audit_none() -> Option<AuditEvidence> {
+    Some(AuditEvidence {
+        required: false,
+        persisted: Vec::new(),
+    })
+}
+
+/// PILOT multipart: UploadPart is `TargetIdentity` field 4, streamed like a PUT. PRESERVE: a valid part dispatches as
+/// `TargetKind::Part`, its `Accepted` is a PUT's, and its `PartStaged` under the Accepted's commit passes. DENY: part
+/// number 0 and 10,001, a zero upload ID or generation, a release token, a `PartStaged` under another commit or with
+/// part generation 0 or no ETag, and a `Committed` answer.
+#[test]
+fn part_target_both_halves() {
+    let part = |n: u32, upload: Vec<u8>, generation: Vec<u8>| {
+        with_target(target_identity::Kind::Part(PartTarget {
+            bucket: vec![0x66; 16],
+            key: b"photos/a b.jpg".to_vec(),
+            upload_id: upload,
+            part_number: n,
+            declared_len: Some(5),
+            generation,
+        }))
+    };
+    for n in [1, 10_000] {
+        assert_eq!(
+            dispatched(&part(n, vec![0xAB; 16], vec![0x5A; 16])),
+            Ok(TargetKind::Part),
+            "part {n}"
+        );
+    }
+    for n in [0, 10_001] {
+        assert_eq!(
+            dispatched(&part(n, vec![0xAB; 16], vec![0x5A; 16])),
+            Err("BadCode"),
+            "part {n}"
+        );
+    }
+    assert_eq!(
+        dispatched(&part(1, vec![0; 16], vec![0x5A; 16])),
+        Err("BadId")
+    );
+    assert_eq!(
+        dispatched(&part(1, vec![0xAB; 16], vec![0; 16])),
+        Err("BadId")
+    );
+    let mut p = plan(false);
+    p.release_token = vec![1; 8];
+    assert_eq!(
+        validate_plan(&p, TargetKind::Part).map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    assert!(validate_plan(&plan(false), TargetKind::Part).is_ok());
+    assert!(validate_accepted(&accepted(TargetKind::Put), TargetKind::Part, &scope()).is_ok());
+    let staged = |generation: u64, etag: Vec<u8>, commit: [u8; 16]| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::PartStaged(PartStaged {
+                upload_id: vec![0xAB; 16],
+                part_number: 1,
+                part_generation: generation,
+                etag,
+                commit_id: commit.to_vec(),
+            })),
+        }),
+        audit: audit_none(),
+    };
+    let etag = b"\"5d41402abc4b2a76b9719d911017c592\"".to_vec();
+    assert!(
+        validate_completed(&staged(1, etag.clone(), COMMIT), TargetKind::Part, &COMMIT).is_ok()
+    );
+    for (what, c, name) in [
+        (
+            "other commit",
+            staged(1, etag.clone(), [0xC1; 16]),
+            "Inconsistent",
+        ),
+        ("generation 0", staged(0, etag.clone(), COMMIT), "Zero"),
+        ("no etag", staged(1, Vec::new(), COMMIT), "Length"),
+    ] {
+        assert_eq!(
+            validate_completed(&c, TargetKind::Part, &COMMIT).map_err(ExecError::name),
+            Err(name),
+            "{what}"
+        );
+    }
+    // a PUT's outcome never answers a part, nor a part's a PUT
+    let committed = Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(CommittedOutcome {
+                internal_generation: vec![0x5A; 16],
+                public_version_id: Vec::new(),
+                etag: etag.clone(),
+                commit_id: COMMIT.to_vec(),
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert_eq!(
+        validate_completed(&committed, TargetKind::Part, &COMMIT).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    assert_eq!(
+        validate_completed(&staged(1, etag, COMMIT), TargetKind::Put, &COMMIT)
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
+/// PILOT multipart: CompleteMultipartUpload is `TargetIdentity` field 5, unary. PRESERVE: an ascending part list
+/// dispatches as `TargetKind::Complete`, and its `Committed` (storage's own commit, a multipart ETag) passes. DENY: an
+/// empty list, a repeated or descending part number, a part ETag empty or over 64 bytes, a zero generation, any
+/// `Accepted`, a `Committed` with no ETag.
+#[test]
+fn complete_target_both_halves() {
+    let cp = |n: u32, etag: &[u8]| CompletedPart {
+        part_number: n,
+        etag: etag.to_vec(),
+    };
+    let complete = |parts: Vec<CompletedPart>, generation: Vec<u8>| {
+        with_target(target_identity::Kind::Complete(CompleteTarget {
+            bucket: vec![0x66; 16],
+            key: b"photos/a b.jpg".to_vec(),
+            upload_id: vec![0xAB; 16],
+            generation,
+            parts,
+        }))
+    };
+    let ok = vec![cp(1, b"\"a\""), cp(2, b"\"b\""), cp(10_000, b"\"c\"")];
+    assert_eq!(
+        dispatched(&complete(ok.clone(), vec![0x5B; 16])),
+        Ok(TargetKind::Complete)
+    );
+    for (what, parts, generation, name) in [
+        ("no parts", vec![], vec![0x5B; 16], "Missing"),
+        (
+            "repeated",
+            vec![cp(1, b"a"), cp(1, b"b")],
+            vec![0x5B; 16],
+            "Inconsistent",
+        ),
+        (
+            "descending",
+            vec![cp(2, b"a"), cp(1, b"b")],
+            vec![0x5B; 16],
+            "Inconsistent",
+        ),
+        ("part 0", vec![cp(0, b"a")], vec![0x5B; 16], "BadCode"),
+        ("empty etag", vec![cp(1, b"")], vec![0x5B; 16], "Length"),
+        (
+            "long etag",
+            vec![cp(1, &[b'e'; 65])],
+            vec![0x5B; 16],
+            "Length",
+        ),
+        ("zero generation", ok.clone(), vec![0; 16], "BadId"),
+    ] {
+        assert_eq!(
+            dispatched(&complete(parts, generation)),
+            Err(name),
+            "{what}"
+        );
+    }
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Complete, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let done = |etag: &[u8]| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Committed(CommittedOutcome {
+                internal_generation: vec![0x5B; 16],
+                public_version_id: Vec::new(),
+                etag: etag.to_vec(),
+                commit_id: vec![0xD2; 16],
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(validate_completed(&done(b"\"abc-3\""), TargetKind::Complete, &[]).is_ok());
+    assert_eq!(
+        validate_completed(&done(b""), TargetKind::Complete, &[]).map_err(ExecError::name),
+        Err("Length")
+    );
+}
+
+/// PILOT multipart: Create and Abort are `TargetIdentity` field 8, unary. PRESERVE: op 1 and op 2 dispatch as
+/// `TargetKind::Upload`, and `Meta` answers it. DENY: op 0 and 3, a zero upload ID, any `Accepted`, a `Committed`
+/// answer.
+#[test]
+fn upload_target_both_halves() {
+    let upload = |op: u32, id: Vec<u8>| {
+        with_target(target_identity::Kind::Upload(UploadTarget {
+            bucket: vec![0x66; 16],
+            key: b"photos/a b.jpg".to_vec(),
+            upload_id: id,
+            op,
+        }))
+    };
+    for op in [UPLOAD_OP_CREATE, UPLOAD_OP_ABORT] {
+        assert_eq!(
+            dispatched(&upload(op, vec![0xAB; 16])),
+            Ok(TargetKind::Upload),
+            "op {op}"
+        );
+    }
+    for op in [0, 3] {
+        assert_eq!(
+            dispatched(&upload(op, vec![0xAB; 16])),
+            Err("BadCode"),
+            "op {op}"
+        );
+    }
+    assert_eq!(dispatched(&upload(1, vec![0; 16])), Err("BadId"));
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Upload, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let meta = |id: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Meta(MetaDone { upload_id: id })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(validate_completed(&meta(vec![0xAB; 16]), TargetKind::Upload, &[]).is_ok());
+    assert_eq!(
+        validate_completed(&meta(vec![0; 16]), TargetKind::Upload, &[]).map_err(ExecError::name),
+        Err("BadId")
+    );
+    assert_eq!(
+        validate_completed(&meta(vec![0xAB; 16]), TargetKind::Complete, &[])
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
 /// `Dispatch.policy_guards` (0.14, §3.28 "The policy guard set"). The bounds are the contract's literals (32 pairs,
 /// 33,668 bytes), never the constants under test.
 #[test]

@@ -100,8 +100,44 @@ message TargetIdentity {
     ReadTarget read = 1;
     PutTarget put = 2;
     DeleteTarget delete = 3;                  // the pilot's unary key DELETE (XO ruling R2, 6 November 2026)
+    PartTarget part = 4;                      // pilot multipart: UploadPart, streamed like a PUT (§3.14, §3.15)
+    CompleteTarget complete = 5;              // pilot multipart: CompleteMultipartUpload, unary (§3.15)
+    UploadTarget upload = 8;                  // pilot multipart: CreateMultipartUpload / AbortMultipartUpload, unary
   }
-  reserved 4 to 7;                            // part, complete, copy, metadata (§3.10, §3.15)
+  reserved 6, 7;                              // copy, metadata (§3.10, §3.15)
+}
+
+// Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot
+// SEAM-02 ID kind); the lb mints it at Create. Every multipart target names the bucket and key the token binds.
+message PartTarget {
+  bytes bucket = 1;                           // 16-byte BucketId
+  bytes key = 2;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
+  bytes upload_id = 3;                        // 16-byte UploadId
+  uint32 part_number = 4;                     // 1..=10,000
+  optional uint64 declared_len = 5;           // the part's declared decoded length, as PutTarget.declared_len
+  bytes generation = 6;                       // 16-byte InternalGenerationId the part's staged records carry, lb-kernel
+                                              // minted and bound by the ObjectStage token, as PutTarget.generation
+}
+
+message CompleteTarget {
+  bytes bucket = 1;                           // 16-byte BucketId
+  bytes key = 2;                              // ObjectKey, 1..=1024 bytes
+  bytes upload_id = 3;                        // 16-byte UploadId
+  bytes generation = 4;                       // 16-byte InternalGenerationId of the assembled object, lb-kernel minted
+                                              // and bound by the ObjectPublish token
+  repeated CompletedPart parts = 5;           // the client's ordered part list, 1..=10,000, strictly ascending
+}
+
+message CompletedPart {
+  uint32 part_number = 1;                     // 1..=10,000
+  bytes etag = 2;                             // the part's ETag as UploadPart answered it, 1..=64 bytes
+}
+
+message UploadTarget {
+  bytes bucket = 1;                           // 16-byte BucketId
+  bytes key = 2;                              // ObjectKey, 1..=1024 bytes
+  bytes upload_id = 3;                        // 16-byte UploadId (minted by the lb at Create)
+  uint32 op = 4;                              // UploadOp: 1 CREATE, 2 ABORT; 0 and others are refused
 }
 
 message DeleteTarget {
@@ -197,8 +233,21 @@ message Outcome {
   oneof kind {
     CommittedOutcome committed = 1;
     ReadDone read_done = 2;
+    PartStaged part_staged = 3;               // pilot multipart: an UploadPart's committed part record (§3.9)
+    MetaDone meta = 4;                        // pilot multipart: a Create or Abort that committed (§3.9)
   }
-  reserved 3, 4;                              // part_staged, meta (§3.9)
+}
+
+message PartStaged {
+  bytes upload_id = 1;                        // 16-byte UploadId, the target's
+  uint32 part_number = 2;                     // the target's
+  uint64 part_generation = 3;                 // >= 1; a retried part number commits the next one
+  bytes etag = 4;                             // the part's ETag, 1..=64 bytes
+  bytes commit_id = 5;                        // 16-byte CommitId, equal to Accepted.commit_id
+}
+
+message MetaDone {
+  bytes upload_id = 1;                        // 16-byte UploadId, the target's
 }
 
 message CommittedOutcome {

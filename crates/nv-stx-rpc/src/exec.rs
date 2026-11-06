@@ -330,6 +330,23 @@ pub enum TargetKind {
     /// `TargetIdentity::Delete`: unary, no `Accepted` and no stream events; its `Completed` names no `Accepted`
     /// commit (XO ruling R2).
     Delete,
+    /// `TargetIdentity::Part` (pilot multipart): streamed like a PUT; its `Completed` is `PartStaged`.
+    Part,
+    /// `TargetIdentity::Complete` (pilot multipart): unary; its `Completed` is `Committed` with no `Accepted` commit.
+    Complete,
+    /// `TargetIdentity::Upload` (pilot multipart Create or Abort): unary; its `Completed` is `Meta`.
+    Upload,
+}
+
+/// The largest part number (SEAM-07 §3.15; MVP §8 L578).
+pub const MAX_PART_NUMBER: u32 = 10_000;
+
+fn part_number(n: u32, field: &'static str) -> Result<u32> {
+    if (1..=MAX_PART_NUMBER).contains(&n) {
+        Ok(n)
+    } else {
+        Err(ExecError::BadCode { field, code: n })
+    }
 }
 
 /// A structurally valid request body, borrowed from its envelope.
@@ -673,6 +690,51 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&t.generation, "target.generation")?;
             Ok(TargetKind::Delete)
         }
+        // pilot multipart (the XO's approved plan): every target names the bucket, key and upload the token binds
+        Some(px::target_identity::Kind::Part(p)) => {
+            id(&p.bucket, "target.bucket")?;
+            key(&p.key, "target.key")?;
+            id(&p.upload_id, "target.upload_id")?;
+            part_number(p.part_number, "target.part_number")?;
+            // as a PUT's: the lb-minted, token-bound generation the part's staged records carry
+            id(&p.generation, "target.generation")?;
+            Ok(TargetKind::Part)
+        }
+        Some(px::target_identity::Kind::Complete(c)) => {
+            id(&c.bucket, "target.bucket")?;
+            key(&c.key, "target.key")?;
+            id(&c.upload_id, "target.upload_id")?;
+            id(&c.generation, "target.generation")?;
+            if c.parts.is_empty() {
+                return Err(ExecError::Missing {
+                    field: "target.parts",
+                });
+            }
+            let mut last = 0;
+            for p in &c.parts {
+                // the S3 adapter answered a disordered list InvalidPartOrder before dispatch; here it is malformed
+                if part_number(p.part_number, "target.parts.part_number")? <= last {
+                    return Err(ExecError::Inconsistent {
+                        rule: "target.parts strictly ascending",
+                    });
+                }
+                last = p.part_number;
+                bounded(&p.etag, 1, MAX_ETAG, "target.parts.etag")?;
+            }
+            Ok(TargetKind::Complete)
+        }
+        Some(px::target_identity::Kind::Upload(u)) => {
+            id(&u.bucket, "target.bucket")?;
+            key(&u.key, "target.key")?;
+            id(&u.upload_id, "target.upload_id")?;
+            if u.op != px::UPLOAD_OP_CREATE && u.op != px::UPLOAD_OP_ABORT {
+                return Err(ExecError::BadCode {
+                    field: "target.op",
+                    code: u.op,
+                });
+            }
+            Ok(TargetKind::Upload)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -740,8 +802,20 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
             MAX_RELEASE_TOKEN,
             "transport.release_token",
         ),
-        TargetKind::Put | TargetKind::Delete if p.release_token.is_empty() => Ok(()),
-        TargetKind::Put | TargetKind::Delete => Err(ExecError::Unexpected {
+        TargetKind::Put
+        | TargetKind::Delete
+        | TargetKind::Part
+        | TargetKind::Complete
+        | TargetKind::Upload
+            if p.release_token.is_empty() =>
+        {
+            Ok(())
+        }
+        TargetKind::Put
+        | TargetKind::Delete
+        | TargetKind::Part
+        | TargetKind::Complete
+        | TargetKind::Upload => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -762,7 +836,8 @@ pub fn validate_accepted(
 ) -> Result<()> {
     validate_exec_ref(need(&a.exec, "exec")?, "exec")?;
     match kind {
-        TargetKind::Put => {
+        // a part streams exactly as a PUT does
+        TargetKind::Put | TargetKind::Part => {
             id(&a.commit_id, "commit_id")?;
             if a.head.is_some() {
                 return Err(ExecError::Unexpected { field: "head" });
@@ -782,8 +857,10 @@ pub fn validate_accepted(
             // internal generation and length still pin the version (the lb renders the ETag ResolveRead gave it)
             bounded(&h.etag, 0, MAX_ETAG, "head.etag")?;
         }
-        // a DELETE is unary: its only answer is the terminal response
-        TargetKind::Delete => return Err(ExecError::BodyMismatch),
+        // a DELETE, a Complete and a Create or Abort are unary: their only answer is the terminal response
+        TargetKind::Delete | TargetKind::Complete | TargetKind::Upload => {
+            return Err(ExecError::BodyMismatch);
+        }
     }
     validate_grants(&a.windows)?;
     // Every Accepted of a local_ipc plan carries the payload-channel token for its namespace (SEAM-09 §3.13)
@@ -1005,6 +1082,24 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
                 MAX_PUBLIC_VERSION_ID,
                 "public_version_id",
             )?;
+        }
+        // pilot multipart: the committed part record, under the Accepted's commit
+        (Some(px::outcome::Kind::PartStaged(s)), TargetKind::Part) => {
+            id(&s.upload_id, "upload_id")?;
+            part_number(s.part_number, "part_number")?;
+            nonzero(s.part_generation, "part_generation")?;
+            bounded(&s.etag, 1, MAX_ETAG, "etag")?;
+            id(&s.commit_id, "commit_id")?;
+            if s.commit_id.as_slice() != commit_id {
+                return Err(ExecError::Inconsistent {
+                    rule: "Completed.commit_id == Accepted.commit_id",
+                });
+            }
+        }
+        // the assembled object's publication: its generation, storage's own commit (no Accepted), the multipart ETag
+        (Some(px::outcome::Kind::Committed(o)), TargetKind::Complete) => validate_committed(o)?,
+        (Some(px::outcome::Kind::Meta(m)), TargetKind::Upload) => {
+            id(&m.upload_id, "upload_id")?;
         }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),

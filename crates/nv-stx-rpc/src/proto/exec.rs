@@ -152,7 +152,7 @@ pub struct PinnedGenerations {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3")]
+    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 8")]
     pub kind: Option<target_identity::Kind>,
 }
 
@@ -170,8 +170,93 @@ pub mod target_identity {
         /// A DELETE of one resolved generation (the pilot's unary key DELETE, XO ruling R2).
         #[prost(message, tag = "3")]
         Delete(super::DeleteTarget),
+        /// A multipart UploadPart (pilot), streamed like a PUT.
+        #[prost(message, tag = "4")]
+        Part(super::PartTarget),
+        /// A CompleteMultipartUpload (pilot), unary.
+        #[prost(message, tag = "5")]
+        Complete(super::CompleteTarget),
+        /// A CreateMultipartUpload or AbortMultipartUpload (pilot), unary.
+        #[prost(message, tag = "8")]
+        Upload(super::UploadTarget),
     }
 }
+
+/// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PartTarget {
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// 16-byte `UploadId`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub upload_id: Vec<u8>,
+    /// The part number, 1..=10,000.
+    #[prost(uint32, tag = "4")]
+    pub part_number: u32,
+    /// The part's declared decoded length, when known.
+    #[prost(uint64, optional, tag = "5")]
+    pub declared_len: Option<u64>,
+    /// 16-byte `InternalGenerationId` the part's staged records carry, lb-minted and token-bound.
+    #[prost(bytes = "vec", tag = "6")]
+    pub generation: Vec<u8>,
+}
+
+/// A CompleteMultipartUpload target (pilot).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct CompleteTarget {
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// 16-byte `UploadId`.
+    #[prost(bytes = "vec", tag = "3")]
+    pub upload_id: Vec<u8>,
+    /// 16-byte `InternalGenerationId` of the assembled object, lb-minted and token-bound.
+    #[prost(bytes = "vec", tag = "4")]
+    pub generation: Vec<u8>,
+    /// The client's ordered part list, strictly ascending.
+    #[prost(message, repeated, tag = "5")]
+    pub parts: Vec<CompletedPart>,
+}
+
+/// One entry of a CompleteMultipartUpload part list.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct CompletedPart {
+    /// The part number, 1..=10,000.
+    #[prost(uint32, tag = "1")]
+    pub part_number: u32,
+    /// The part's ETag as UploadPart answered it.
+    #[prost(bytes = "vec", tag = "2")]
+    pub etag: Vec<u8>,
+}
+
+/// A CreateMultipartUpload or AbortMultipartUpload target (pilot).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct UploadTarget {
+    /// 16-byte `BucketId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// `ObjectKey` bytes, exactly as signed.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// 16-byte `UploadId`, minted by the lb at Create.
+    #[prost(bytes = "vec", tag = "3")]
+    pub upload_id: Vec<u8>,
+    /// [`UPLOAD_OP_CREATE`] or [`UPLOAD_OP_ABORT`].
+    #[prost(uint32, tag = "4")]
+    pub op: u32,
+}
+
+/// `UploadTarget.op`: CreateMultipartUpload.
+pub const UPLOAD_OP_CREATE: u32 = 1;
+/// `UploadTarget.op`: AbortMultipartUpload.
+pub const UPLOAD_OP_ABORT: u32 = 2;
 
 /// A DELETE target: the version the DELETE token binds (XO ruling R2, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -366,7 +451,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -381,7 +466,41 @@ pub mod outcome {
         /// A completed read.
         #[prost(message, tag = "2")]
         ReadDone(super::ReadDone),
+        /// A committed multipart part record (pilot).
+        #[prost(message, tag = "3")]
+        PartStaged(super::PartStaged),
+        /// A committed multipart Create or Abort (pilot).
+        #[prost(message, tag = "4")]
+        Meta(super::MetaDone),
     }
+}
+
+/// A committed multipart part record (pilot).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PartStaged {
+    /// 16-byte `UploadId`, the target's.
+    #[prost(bytes = "vec", tag = "1")]
+    pub upload_id: Vec<u8>,
+    /// The target's part number.
+    #[prost(uint32, tag = "2")]
+    pub part_number: u32,
+    /// The part generation committed, at least 1.
+    #[prost(uint64, tag = "3")]
+    pub part_generation: u64,
+    /// The part's ETag.
+    #[prost(bytes = "vec", tag = "4")]
+    pub etag: Vec<u8>,
+    /// 16-byte `CommitId`, equal to `Accepted.commit_id`.
+    #[prost(bytes = "vec", tag = "5")]
+    pub commit_id: Vec<u8>,
+}
+
+/// A committed multipart Create or Abort (pilot).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct MetaDone {
+    /// 16-byte `UploadId`, the target's.
+    #[prost(bytes = "vec", tag = "1")]
+    pub upload_id: Vec<u8>,
 }
 
 /// A published mutation.
