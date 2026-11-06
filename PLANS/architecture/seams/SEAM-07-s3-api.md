@@ -1677,6 +1677,7 @@ matrix in M0].
 | `InvalidStorageClass` | 400 | Storage class other than `STANDARD` | `invalid_argument` | use `STANDARD` |
 | `InvalidURI` | 400 | Request target unparseable or over the URL bound | `invalid_argument` | fix the request |
 | `KeyTooLongError` | 400 | Key > 1,024 bytes | `limit_exceeded` | shorten the key |
+| `MalformedPolicy` | 400 | PutBucketPolicy document outside the SEAM-14 §3.13 grammar or its 20 KiB bound | `invalid_argument` (per-code override `S3_POLICY_MALFORMED`) | fix the document |
 | `MalformedXML` | 400 | XML parse failure, DTD/entity, depth/element bound, > 1,000 delete entries | `invalid_argument` \| `validation_failed` | fix the document |
 | `MaxMessageLengthExceeded` | 400 | Control envelope over its bound | `limit_exceeded` | split the request |
 | `MetadataTooLarge` | 400 | User metadata > 2,048 bytes | `limit_exceeded` | reduce metadata |
@@ -1757,6 +1758,7 @@ SEAM-21's `PreAuthBudgets` in `nv-stx-admission` while this seam keeps the value
 | 38 | `S3_PART_INVALID` | `invalid_argument` | `InvalidPart` | A completion names a part that is missing or whose ETag does not match (§3.15) (pilot multipart) |
 | 39 | `S3_PART_TOO_SMALL` | `limit_exceeded` | `EntityTooSmall` | A non-final part under 5 MiB at completion (§3.15) (pilot multipart) |
 | 40 | `S3_LOCATION_CONSTRAINT_INVALID` | `invalid_argument` | `InvalidLocationConstraint` | A CreateBucket `CreateBucketConfiguration` whose `LocationConstraint` is present and differs from the endpoint's `signing_region` (§3.8 row 2, OD-S3-06) (0.8) |
+| 41 | `S3_POLICY_MALFORMED` | `invalid_argument` | `MalformedPolicy` | A PutBucketPolicy document outside the SEAM-14 §3.13 `nv-stx-bucket-policy/1` grammar, or empty or over its 20 KiB bound (WP-D0-17 PR-2) |
 
 Ordinals 37-39 are raised where the fact is known: 37 by CP-021's completion-document parser, 38 and 39 by the storage
 completion that reads the parts. An unknown or foreign upload ID is the concealed not-found, rendered `NoSuchUpload`

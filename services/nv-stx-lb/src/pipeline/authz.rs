@@ -70,8 +70,22 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // pilot multipart listing (AWS): the bucket's uploads, and one upload's parts on its object
         S3OperationId::ListMultipartUploads => Some("s3:ListBucketMultipartUploads"),
         S3OperationId::ListParts => Some("s3:ListMultipartUploadParts"),
+        // WP-D0-17 PR-2: on the bucket target, decided by the bucket's owner alone (CP-018 `POLICY_ACTIONS`)
+        S3OperationId::PutBucketPolicy => Some("s3:PutBucketPolicy"),
+        S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
+        S3OperationId::DeleteBucketPolicy => Some("s3:DeleteBucketPolicy"),
         _ => None,
     }
+}
+
+/// A bucket-policy operation (WP-D0-17 PR-2): served only where the namespace selects an authorization provider.
+pub(crate) fn policy_op(op: S3OperationId) -> bool {
+    matches!(
+        op,
+        S3OperationId::PutBucketPolicy
+            | S3OperationId::GetBucketPolicy
+            | S3OperationId::DeleteBucketPolicy
+    )
 }
 
 /// A served operation on the bucket itself (no key, `AuthzTarget::Bucket`), as against one on an object.
@@ -83,6 +97,9 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::GetBucketLocation
             | S3OperationId::DeleteBucket
             | S3OperationId::ListMultipartUploads
+            | S3OperationId::PutBucketPolicy
+            | S3OperationId::GetBucketPolicy
+            | S3OperationId::DeleteBucketPolicy
     )
 }
 
@@ -420,6 +437,9 @@ pub(crate) struct Decided {
     /// The bucket's owner, from the same read (SEAM-03 `PolicyStateAnswer.bucket_owner`, fenced by its
     /// `BucketPolicy` guard): the owner-only evaluator's input, and every object's owner (ListObjectsV2 fetch-owner).
     pub(crate) bucket_owner: Option<nv_stx_types::id::PrincipalId>,
+    /// The bucket's policy document, from the same read (fenced by the same `BucketPolicy` guard); `None` when the
+    /// bucket has no policy record. Only GetBucketPolicy renders it.
+    pub(crate) bucket_policy: Option<Vec<u8>>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -470,7 +490,14 @@ pub(crate) fn decide(
     // the kernel facts: the evidence (verify's output), the verified grant, and read #2's view (R4-L2)
     let view = &answer.namespace_authority;
     let input = bind_input(parts, view)?;
-    let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
+    let choice = choose_evaluator(Some(&view.authz_selection.to_cbe_vec()));
+    // WP-D0-17 PR-2: a namespace with no authorization provider (explicit none) has no bucket policies installed; core
+    // never reads or writes one (SEAM-14 §3.11.1 rule 5), so the operations are 501, never owner-only
+    if policy_op(parts.op) && matches!(choice, Ok(EvaluatorChoice::OwnerOnly)) {
+        tracing::debug!("a bucket-policy operation in a namespace with no authorization provider");
+        return Err(err::ERR_FEATURE_NOT_INSTALLED);
+    }
+    let evaluator = evaluator_for(choice)?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
     // ListObjectsV2, HeadBucket and GetBucketLocation are bucket-row actions on the bucket (SEAM-14 §3.10); every other served
     // operation is an object's
@@ -518,6 +545,10 @@ pub(crate) fn decide(
         bucket: bucket.clone(),
         view: view.clone(),
         bucket_owner: answer.bucket_owner,
+        bucket_policy: answer
+            .bucket_policy
+            .as_ref()
+            .and_then(|p| p.document.clone()),
     })
 }
 

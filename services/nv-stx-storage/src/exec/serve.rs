@@ -20,7 +20,8 @@ use nv_stx_auth::capability::BucketAdminTarget;
 use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
 use nv_stx_cp_019_tikv_metadata::bucket_admin::{
-    CreateBucketRequest, DeleteBucketRequest, create_bucket, delete_bucket,
+    CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
+    create_bucket, delete_bucket, put_bucket_policy,
 };
 use nv_stx_encoded_store::store::{StoreOps, StoreScope};
 use nv_stx_errors::{Effect, NvStxError, err, io, md};
@@ -593,9 +594,22 @@ impl SessionExec {
             Ok(s) => s,
             Err(e) => return failure(engine_status(&e), &e),
         };
-        let name = match &admitted.capability.body().binding.target {
+        let binding = &admitted.capability.body().binding;
+        let name = match &binding.target {
             BucketAdminTarget::Create { name } => name,
-            BucketAdminTarget::Delete { bucket } => return self.delete_bucket(&md_scope, *bucket),
+            // WP-D0-17 PR-2: the verified token's operation picks the write; the target's op matched it at admission
+            BucketAdminTarget::Delete { bucket } => {
+                return match binding.operation {
+                    nv_stx_kernel::authority::op::PUT_BUCKET_POLICY => {
+                        self.put_bucket_policy(&md_scope, *bucket, &t.document)
+                    }
+                    // the owner-only document, never an absent record (an absent one would not parse under CP-018)
+                    nv_stx_kernel::authority::op::DELETE_BUCKET_POLICY => {
+                        self.put_bucket_policy(&md_scope, *bucket, OWNER_ONLY_POLICY)
+                    }
+                    _ => self.delete_bucket(&md_scope, *bucket),
+                };
+            }
         };
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         // SEAM-02 INV-DM-13: the bucket's explicit-`none` encryption profile and its security domain are fixed here,
@@ -683,6 +697,53 @@ impl SessionExec {
             Err(e) => {
                 let status = engine_status(&e);
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DeleteBucket refused");
+                failure(status, &e)
+            }
+        }
+    }
+
+    /// WP-D0-17 PR-2: the unary PutBucketPolicy or DeleteBucketPolicy of the admitted bucket. CP-019's one guarded
+    /// transaction replaces its PolicyDocument and advances its policy generation (record and stripes), so every
+    /// decision bound to the old document is refused at acceptance. Refusals: no `Active` bucket of this ID in the
+    /// namespace `ERR_CONCEALED_NOT_FOUND` (404).
+    fn put_bucket_policy(
+        &self,
+        md_scope: &MetadataScope,
+        bucket: BucketId,
+        document: &[u8],
+    ) -> proto::ResponseEnvelope {
+        let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let req = PutBucketPolicyRequest {
+            scope: md_scope,
+            bucket,
+            document,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(put_bucket_policy(self.host.meta.authority(), &req))
+        {
+            Ok(_) => {
+                tracing::info!("exec: bucket policy committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                            bucket: bucket.as_bytes().to_vec(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: bucket policy refused");
                 failure(status, &e)
             }
         }

@@ -15,6 +15,8 @@ use nv_stx_s3::adapter::{Framing, ParsedRequest, S3Error};
 use nv_stx_s3::sigv4::SigningRegion;
 
 use crate::adapter::{bucket_name, conditional, refused_on_any_op, starts_with_ci};
+use crate::checksum::Algorithm;
+use crate::delete::{BodyDigest, named_digest};
 use crate::list::iso8601_ms;
 
 /// The largest `CreateBucketConfiguration` CP-021 reads, in bytes. A body over it is `S3_XML_MALFORMED`, refused from
@@ -72,6 +74,75 @@ pub fn delete_bucket_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
         return Err(fail(nv_stx_errors::dm::DM_INVALID_NAME));
     }
     plain(req)
+}
+
+/// GetBucketPolicy's and DeleteBucketPolicy's checks (WP-D0-17 PR-2): a valid bucket name, no body, no refused header
+/// (`op::classify` admitted the query `policy` alone).
+///
+/// # Errors
+/// As [`delete_bucket_args`].
+pub fn bucket_policy_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    delete_bucket_args(req)
+}
+
+/// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
+pub const POLICY_BODY_MAX: u64 = 20 * 1024;
+
+/// What [`put_bucket_policy_args`] accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyArgs {
+    /// The declared body length, 1..=[`POLICY_BODY_MAX`].
+    pub body_len: u64,
+    /// The digest the request names over its body (`Content-MD5` or one `x-amz-checksum-*`; current AWS SDKs always
+    /// send one), compared with the whole body by [`crate::delete::check_digest`] before the document is parsed.
+    pub digest: Option<BodyDigest>,
+}
+
+/// PutBucketPolicy's head checks (WP-D0-17 PR-2), before any lookup: a valid bucket name; no header this version
+/// cannot honour; a plain body of 1..=[`POLICY_BODY_MAX`] bytes; at most one body digest, which the lb verifies
+/// (SEAM-07 INV-S3-20: never accepted unchecked). An `x-amz-sdk-checksum-algorithm` is accepted only when it names the
+/// checksum header sent. The document's grammar is the namespace's authorization provider's (CP-018), checked by the lb
+/// once the body is read.
+///
+/// # Errors
+/// `DM_INVALID_NAME`; `S3_HEADER_UNSUPPORTED` for a refused header, a checksum algorithm not served or an
+/// `x-amz-sdk-checksum-algorithm` naming another one; `S3_DIGEST_MALFORMED` for a malformed or second digest;
+/// `S3_OPERATION_UNSUPPORTED` for a chunked or aws-chunked body; `S3_MISSING_BODY` for an empty one;
+/// `S3_POLICY_MALFORMED` for one over the bound, refused from its declared length before a byte is read (SEAM-07
+/// INV-S3-11).
+pub fn put_bucket_policy_args(req: &ParsedRequest<'_>) -> Result<PolicyArgs, S3Error> {
+    if !req.bucket().is_some_and(bucket_name) {
+        return Err(fail(nv_stx_errors::dm::DM_INVALID_NAME));
+    }
+    // SEAM-07 INV-S3-22: a header this version cannot honour is refused, never ignored
+    if req.headers().iter().any(|&(n, _)| {
+        refused_on_any_op(n)
+            || conditional(n)
+            || n.eq_ignore_ascii_case(b"content-encoding")
+            || n.eq_ignore_ascii_case(b"x-amz-decoded-content-length")
+            || n.eq_ignore_ascii_case(b"x-amz-confirm-remove-self-bucket-access")
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    let body_len = match req.framing() {
+        Framing::None | Framing::Length(0) => return Err(fail(codes::S3_MISSING_BODY)),
+        Framing::Length(n) if n > POLICY_BODY_MAX => return Err(fail(codes::S3_POLICY_MALFORMED)),
+        Framing::Length(n) => n,
+        _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
+    };
+    let digest = named_digest(req)?;
+    let named = match &digest {
+        Some(BodyDigest::Checksum(alg, _)) => Some(*alg),
+        _ => None,
+    };
+    for &(n, v) in req.headers() {
+        if n.eq_ignore_ascii_case(b"x-amz-sdk-checksum-algorithm")
+            && (named.is_none() || Algorithm::from_sdk_name(v.trim_ascii()) != named)
+        {
+            return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+        }
+    }
+    Ok(PolicyArgs { body_len, digest })
 }
 
 /// A CreateBucket header this version cannot honour, other than the lock flag: the any-operation refusals, the

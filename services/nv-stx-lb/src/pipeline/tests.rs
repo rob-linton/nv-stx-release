@@ -2510,6 +2510,146 @@ fn wp_d0_17_cp018_bucket_policy_grants_and_denies_a_member() {
     );
 }
 
+/// WP-D0-17 PR-2: Put/Get/DeleteBucketPolicy, decided by bucket ownership alone (CP-018 never lets a policy grant
+/// them). ALLOW: the owner reads the stored document (200, its bytes), writes a well-formed one and deletes it
+/// (accepted: with no EXEC client that is the not-ready 503 at `Stage::Authorized`). DENY: a member whom the stored
+/// policy grants `s3:*` (403 AccessDenied on all three), the owner's key of another namespace (403
+/// InvalidAccessKeyId), a bucket only namespace B holds (404 NoSuchBucket), a malformed document (400
+/// MalformedPolicy), and every operation in a namespace with no authorization provider (501).
+#[test]
+fn wp_d0_17_bucket_policy_operations_are_the_owners_alone() {
+    assert!(authz::admit_cp018(double::cp018_release()));
+    let other = nv_stx_types::id::PrincipalId::from_bytes(OTHER)
+        .unwrap()
+        .to_text();
+    let stored = format!(
+        r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"allow","principals":[{{"principal":"{other}"}}],"actions":["s3:*"],"resources":[{{"prefix":""}}]}}]}}"#
+    )
+    .into_bytes();
+    let cp018 = || {
+        let mut w = world();
+        w.selection = Sel::Cp018;
+        w.policy_document = Some(stored.clone());
+        // a bucket name S3 accepts that only namespace B holds (the fixture's `b` is refused by its name first)
+        w.buckets.push((B, b"bonly".to_vec(), OWNER));
+        w
+    };
+    let req = |m: &'static str, bucket: &str, akid: &str, secret: &str, len: usize| {
+        let len = len.to_string();
+        let cl = [("content-length", len.as_str())];
+        let extra: &[(&str, &str)] = if m == "PUT" { &cl } else { &[] };
+        signed_query_at(
+            m,
+            NAME,
+            &format!("/{bucket}"),
+            "policy",
+            extra,
+            akid,
+            secret,
+            0,
+        )
+    };
+    let good = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec();
+    let bad = br#"{"version":"v0"}"#.to_vec();
+    // the headers a current AWS SDK sends on PutBucketPolicy (a CRC32 is required): `good`'s CRC32 is "hN8cNg=="
+    // (Python zlib.crc32, independent of the crate); "NhCmhg==" is the CRC32 of "hello"
+    let crc32_put = |value: &str| {
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own",
+            "policy",
+            &[
+                ("content-length", "52"),
+                ("x-amz-checksum-crc32", value),
+                ("x-amz-sdk-checksum-algorithm", "CRC32"),
+            ],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let (a, _, _) = answers_with_bodies(
+        "bpol-cp018",
+        cp018(),
+        vec![
+            (req("GET", "own", OWNER_KEY, SECRET, 0), vec![]),
+            (
+                req("PUT", "own", OWNER_KEY, SECRET, good.len()),
+                good.clone(),
+            ),
+            (req("DELETE", "own", OWNER_KEY, SECRET, 0), vec![]),
+            (req("PUT", "own", OWNER_KEY, SECRET, bad.len()), bad),
+            (req("GET", "own", OTHER_KEY, OTHER_SECRET, 0), vec![]),
+            (
+                req("PUT", "own", OTHER_KEY, OTHER_SECRET, good.len()),
+                good.clone(),
+            ),
+            (req("DELETE", "own", OTHER_KEY, OTHER_SECRET, 0), vec![]),
+            (req("GET", "own", FOREIGN_KEY, SECRET, 0), vec![]),
+            (req("GET", "bonly", OWNER_KEY, SECRET, 0), vec![]),
+            (crc32_put("hN8cNg=="), good.clone()),
+            (crc32_put("NhCmhg=="), good.clone()),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, &a[0].response.body),
+        (200, Stage::Served, &stored),
+        "PRESERVE the owner's GET: the stored document, byte for byte"
+    );
+    assert_authorized(&a[1], "the owner's PUT of a well-formed document");
+    assert_authorized(&a[2], "the owner's DELETE");
+    assert_refused(
+        &a[3],
+        400,
+        "MalformedPolicy",
+        "a document that does not parse",
+    );
+    assert_eq!(a[3].code, nv_stx_errors::s3::S3_POLICY_MALFORMED);
+    for (x, what) in [(&a[4], "GET"), (&a[5], "PUT"), (&a[6], "DELETE")] {
+        assert_refused(
+            x,
+            403,
+            "AccessDenied",
+            &format!("a member's {what}, though the policy grants s3:*"),
+        );
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+    }
+    assert_refused(
+        &a[7],
+        403,
+        "InvalidAccessKeyId",
+        "the owner's key of namespace B",
+    );
+    assert_refused(
+        &a[8],
+        404,
+        "NoSuchBucket",
+        "a bucket only namespace B holds",
+    );
+    assert_authorized(&a[9], "the owner's PUT with the SDK's correct CRC32");
+    assert_refused(&a[10], 400, "BadDigest", "a CRC32 that is not the body's");
+    assert_eq!(a[10].code, nv_stx_errors::s3::S3_CHECKSUM_MISMATCH);
+    // DENY: an owner-only namespace does not serve the policy operations at all
+    let (a, _, _) = answers_with_bodies(
+        "bpol-none",
+        world(),
+        vec![
+            (req("GET", "own", OWNER_KEY, SECRET, 0), vec![]),
+            (req("PUT", "own", OWNER_KEY, SECRET, good.len()), good),
+            (req("DELETE", "own", OWNER_KEY, SECRET, 0), vec![]),
+        ],
+    );
+    for x in &a {
+        assert_eq!(
+            (x.response.status, x.code),
+            (501, err::ERR_FEATURE_NOT_INSTALLED.into()),
+            "DENY {:?} in an owner-only namespace",
+            x.op
+        );
+    }
+}
+
 #[test]
 fn the_evaluator_mapping_never_falls_back_to_owner_only() {
     let code = |r: Result<_, _>| authz::evaluator_for(r).err();
@@ -2547,7 +2687,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-length", "64"),
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
-    let cases: [Case; 18] = [
+    const POLICY: Headers = &[("content-length", "64")];
+    let cases: [Case; 21] = [
+        (O::PutBucketPolicy, "PUT", "/own", "policy", POLICY),
+        (O::GetBucketPolicy, "GET", "/own", "policy", &[]),
+        (O::DeleteBucketPolicy, "DELETE", "/own", "policy", &[]),
         (O::ListBuckets, "GET", "/", "", &[]),
         (O::DeleteObjects, "POST", "/own", "delete", DEL),
         (O::CreateBucket, "PUT", "/newb", "", CL),
@@ -2620,6 +2764,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::mpl_list::uploads_args(p).map(|_| ())
             } else if p.op() == O::ListParts {
                 nv_stx_cp_021_s3::mpl_list::parts_args(p).map(|_| ())
+            } else if p.op() == O::PutBucketPolicy {
+                // WP-D0-17 PR-2: a Bucket target, never normalized: CP-021's PutBucketPolicy checks
+                nv_stx_cp_021_s3::bucket::put_bucket_policy_args(p).map(|_| ())
+            } else if matches!(p.op(), O::GetBucketPolicy | O::DeleteBucketPolicy) {
+                nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
             } else if p.op() == O::CopyObject {
                 // relayed as a GET of the source and a PUT of the destination, never normalized: CP-021's copy checks
                 nv_stx_cp_021_s3::adapter::copy_object_args(p).map(|_| ())
@@ -3001,7 +3150,8 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
         vec![
             S3OperationId::PutObject,
             S3OperationId::UploadPart,
-            S3OperationId::CompleteMultipartUpload
+            S3OperationId::CompleteMultipartUpload,
+            S3OperationId::PutBucketPolicy
         ]
     );
 }

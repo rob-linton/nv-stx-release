@@ -80,6 +80,10 @@ pub mod op {
     pub const CREATE_BUCKET: OperationCode = OperationCode(2);
     /// SEAM-07 §3.9 `DeleteBucket` (bucket ops PR2c).
     pub const DELETE_BUCKET: OperationCode = OperationCode(3);
+    /// SEAM-07 §3.9 `PutBucketPolicy` (WP-D0-17 PR-2: a kind 13 `BucketAdmin` token naming its bucket).
+    pub const PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
+    /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
+    pub const DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the

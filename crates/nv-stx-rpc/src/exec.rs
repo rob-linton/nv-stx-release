@@ -348,6 +348,12 @@ pub const MIN_BUCKET_NAME: usize = 3;
 pub const BUCKET_OPERATION_CREATE: u16 = 2;
 /// SEAM-07 §3.9 `S3OperationId` of DeleteBucket: a `Bucket` Dispatch's `op` for `DELETE`.
 pub const BUCKET_OPERATION_DELETE: u16 = 3;
+/// SEAM-07 §3.9 `S3OperationId` of PutBucketPolicy: a `Bucket` Dispatch's `op` for `PUT_POLICY`.
+pub const BUCKET_OPERATION_PUT_POLICY: u16 = 8;
+/// SEAM-07 §3.9 `S3OperationId` of DeleteBucketPolicy: a `Bucket` Dispatch's `op` for `DELETE_POLICY`.
+pub const BUCKET_OPERATION_DELETE_POLICY: u16 = 13;
+/// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
+pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
 
 /// The largest part number (SEAM-07 §3.15; MVP §8 L578).
 pub const MAX_PART_NUMBER: u32 = 10_000;
@@ -536,10 +542,12 @@ pub fn validate_dispatch(
     if let Some(px::target_identity::Kind::Bucket(b)) =
         d.target.as_ref().and_then(|t| t.kind.as_ref())
     {
-        let want: u16 = if b.op == px::BUCKET_OP_CREATE {
-            BUCKET_OPERATION_CREATE
-        } else {
-            BUCKET_OPERATION_DELETE
+        // validate_target refused every other op above
+        let want: u16 = match b.op {
+            px::BUCKET_OP_CREATE => BUCKET_OPERATION_CREATE,
+            px::BUCKET_OP_PUT_POLICY => BUCKET_OPERATION_PUT_POLICY,
+            px::BUCKET_OP_DELETE_POLICY => BUCKET_OPERATION_DELETE_POLICY,
+            _ => BUCKET_OPERATION_DELETE,
         };
         if d.op.as_slice() != want.to_be_bytes() {
             return Err(ExecError::Inconsistent {
@@ -775,7 +783,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         });
                     }
                 }
-                px::BUCKET_OP_DELETE => {
+                px::BUCKET_OP_DELETE | px::BUCKET_OP_DELETE_POLICY => {
                     id(&b.bucket, "target.bucket")?;
                     if !b.name.is_empty() {
                         return Err(ExecError::Unexpected {
@@ -783,12 +791,27 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                         });
                     }
                 }
+                // WP-D0-17 PR-2: a policy write names its bucket and carries the document, nothing else
+                px::BUCKET_OP_PUT_POLICY => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                    bounded(&b.document, 1, MAX_POLICY_DOCUMENT, "target.document")?;
+                }
                 code => {
                     return Err(ExecError::BadCode {
                         field: "target.op",
                         code,
                     });
                 }
+            }
+            if b.op != px::BUCKET_OP_PUT_POLICY && !b.document.is_empty() {
+                return Err(ExecError::Unexpected {
+                    field: "target.document",
+                });
             }
             Ok(TargetKind::Bucket)
         }

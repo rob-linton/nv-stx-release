@@ -20,7 +20,10 @@ use nv_stx_kernel::authority::{
     mint_request_context,
 };
 use nv_stx_locks::time::MonotonicClock;
-use nv_stx_rpc::exec::{BUCKET_OPERATION_CREATE, BUCKET_OPERATION_DELETE};
+use nv_stx_rpc::exec::{
+    BUCKET_OPERATION_CREATE, BUCKET_OPERATION_DELETE, BUCKET_OPERATION_DELETE_POLICY,
+    BUCKET_OPERATION_PUT_POLICY,
+};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
     Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
@@ -202,6 +205,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             op: px::BUCKET_OP_CREATE,
             name: name.to_vec(),
             bucket: Vec::new(),
+            document: Vec::new(),
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
         Ok(self.adapter.render_success(
@@ -222,6 +226,44 @@ impl<C: MonotonicClock> Pipeline<C> {
         exec: &ExecClient,
         d: Delete<'_, '_>,
     ) -> Result<S3Response, S3Error> {
+        self.bucket_write(exec, d, BucketWrite::Delete).await
+    }
+
+    /// One write to an existing, decided bucket: DeleteBucket, or (WP-D0-17 PR-2) PutBucketPolicy with its validated
+    /// document or DeleteBucketPolicy. The kernel mints the context naming the decided bucket and issues one kind 13
+    /// token of the write's operation; storage re-verifies it and runs CP-019's transaction.
+    ///
+    /// # Errors
+    /// [`S3Error`]: the kernel's refusal or storage's (409 for a non-empty bucket, 404 for one no longer there).
+    pub(super) async fn bucket_write(
+        &self,
+        exec: &ExecClient,
+        d: Delete<'_, '_>,
+        write: BucketWrite,
+    ) -> Result<S3Response, S3Error> {
+        let (operation, wire_op, target_op, document, outcome) = match write {
+            BucketWrite::Delete => (
+                cap_op::DELETE_BUCKET,
+                BUCKET_OPERATION_DELETE,
+                px::BUCKET_OP_DELETE,
+                Vec::new(),
+                SuccessOutcome::DeleteBucket,
+            ),
+            BucketWrite::PutPolicy(doc) => (
+                cap_op::PUT_BUCKET_POLICY,
+                BUCKET_OPERATION_PUT_POLICY,
+                px::BUCKET_OP_PUT_POLICY,
+                doc,
+                SuccessOutcome::PutBucketPolicy,
+            ),
+            BucketWrite::DeletePolicy => (
+                cap_op::DELETE_BUCKET_POLICY,
+                BUCKET_OPERATION_DELETE_POLICY,
+                px::BUCKET_OP_DELETE_POLICY,
+                Vec::new(),
+                SuccessOutcome::DeleteBucketPolicy,
+            ),
+        };
         let peer = exec.peer();
         let scope = *d.authority.scope();
         let bucket = d.decided.bucket.clone();
@@ -240,7 +282,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             RequestParts {
                 request_id: d.header.request_id,
                 target_scope: scope,
-                operation: cap_op::DELETE_BUCKET,
+                operation,
                 access: AccessClass::Admin,
                 bucket: Some(OwnedBucket {
                     scope: BucketScope {
@@ -261,7 +303,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             issue_bucket(&ctx, &d.decided.accepted, d.authority, b"", peer)?;
         let parts = DispatchParts {
             // a Bucket target's op is its S3OperationId, big-endian (SEAM-08 0.15)
-            op: BUCKET_OPERATION_DELETE.to_be_bytes().to_vec(),
+            op: wire_op.to_be_bytes().to_vec(),
             context: ctx.to_claim().to_cbe_vec(),
             capability: Zeroizing::new(token),
             capability_id: *capability_id.as_bytes(),
@@ -271,15 +313,66 @@ impl<C: MonotonicClock> Pipeline<C> {
             policy_guards: d.decided.accepted.guard_bytes().to_vec(),
         };
         let target = px::BucketTarget {
-            op: px::BUCKET_OP_DELETE,
+            op: target_op,
             name: Vec::new(),
             bucket: bucket.bucket.as_bytes().to_vec(),
+            document,
         };
         exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
-        Ok(self
-            .adapter
-            .render_success(SuccessOutcome::DeleteBucket, &d.header.request_id))
+        Ok(self.adapter.render_success(outcome, &d.header.request_id))
     }
+}
+
+impl<C: MonotonicClock> Pipeline<C> {
+    /// WP-D0-17 PR-2: PutBucketPolicy's body, read through CP-021's validator under the re-fetched grant `key` (CP-021's
+    /// `put_bucket_policy_args` bounded it at 20 KiB), then checked against the SEAM-14 §3.13 grammar by the namespace's
+    /// authorization provider (CP-018, the only one this lb admits), so storage never stores a document that provider
+    /// would refuse.
+    ///
+    /// # Errors
+    /// The body's [`S3Error`]; `S3_CONTENT_MD5_MISMATCH` or `S3_CHECKSUM_MISMATCH` (`400 BadDigest`) for a body that
+    /// does not match its named digest; `S3_POLICY_MALFORMED` for a document outside the grammar.
+    pub(super) async fn policy_body<R: AsyncBufRead + Unpin>(
+        &self,
+        p: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        header: &MetaHeader,
+        key: &dyn nv_stx_s3::sigv4::SigningKeyProvider,
+        body: &mut R,
+    ) -> Result<Vec<u8>, S3Error> {
+        let args = nv_stx_cp_021_s3::bucket::put_bucket_policy_args(p)?;
+        let validator = self.adapter.body_validator(p, ev, key)?;
+        let document = read_body(p, header, validator, body).await?;
+        // SEAM-07 INV-S3-20: the digest the request named (current SDKs always send one) is checked over the whole
+        // body before it is parsed: a mismatch is 400 BadDigest, never stored
+        if let Some(digest) = &args.digest {
+            nv_stx_cp_021_s3::delete::check_digest(digest, &document)?;
+        }
+        #[cfg(feature = "provider-cp-018")]
+        {
+            nv_stx_cp_018_authz::bucket_policy::BucketPolicy::parse(&document).map_err(|e| {
+                tracing::debug!(reason = ?e, "a PutBucketPolicy document outside the grammar");
+                S3Error::code(s3_codes::S3_POLICY_MALFORMED)
+            })?;
+            Ok(document)
+        }
+        // no provider linked: no namespace can select one, so authorization refused before this point
+        #[cfg(not(feature = "provider-cp-018"))]
+        {
+            let _ = document;
+            Err(S3Error::code(err::ERR_FEATURE_NOT_INSTALLED))
+        }
+    }
+}
+
+/// Which write [`Pipeline::bucket_write`] sends.
+pub(super) enum BucketWrite {
+    /// DeleteBucket.
+    Delete,
+    /// PutBucketPolicy with the document CP-018's parser accepted.
+    PutPolicy(Vec<u8>),
+    /// DeleteBucketPolicy: the bucket's document becomes the owner-only one.
+    DeletePolicy,
 }
 
 /// What one DeleteBucket carries past its bucket decision and `from_s3`.

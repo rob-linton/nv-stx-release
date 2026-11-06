@@ -98,7 +98,10 @@ pub(crate) use endpoint::EndpointDirectory;
 /// `parts_args`, and `mpl_list` answers them with one C2 page each, never relayed.
 /// CopyObject likewise (S1.13, same namespace): its oracle is CP-021's `copy_object_args`, and it is relayed as a GET of
 /// the source and a PUT of the destination (`copy`), never normalized as one operation.
-pub(crate) const SERVED: [S3OperationId; 18] = [
+/// The three bucket-policy operations are served too (WP-D0-17 PR-2): their oracles are CP-021's
+/// `put_bucket_policy_args` and `bucket_policy_args`; GetBucketPolicy is answered from the decision's read, the two
+/// writes are dispatched as `Bucket` targets, and a namespace with no authorization provider answers them 501.
+pub(crate) const SERVED: [S3OperationId; 21] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -117,7 +120,14 @@ pub(crate) const SERVED: [S3OperationId; 18] = [
     S3OperationId::ListMultipartUploads,
     S3OperationId::ListParts,
     S3OperationId::CopyObject,
+    S3OperationId::PutBucketPolicy,
+    S3OperationId::GetBucketPolicy,
+    S3OperationId::DeleteBucketPolicy,
 ];
+
+/// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
+/// `bucket_admin::OWNER_ONLY_POLICY`, which every created bucket gets), never an invented one.
+const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
 pub(crate) struct Pipeline<C = BoottimeClock> {
@@ -473,6 +483,20 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // WP-D0-17 PR-2: a policy operation's name, refused headers and body (PUT: 1..=20 KiB; GET, DELETE: none),
+        // before any lookup
+        let policy_args = match p.op() {
+            S3OperationId::PutBucketPolicy => {
+                nv_stx_cp_021_s3::bucket::put_bucket_policy_args(&p).map(|_| ())
+            }
+            S3OperationId::GetBucketPolicy | S3OperationId::DeleteBucketPolicy => {
+                nv_stx_cp_021_s3::bucket::bucket_policy_args(&p)
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = policy_args {
+            return fail(e, Stage::Parse);
+        }
         // per SEAM-07 §3.8 row 2, CreateBucket's name, refused headers, Object Lock and body bound, before any lookup
         if p.op() == S3OperationId::CreateBucket
             && let Err(e) = nv_stx_cp_021_s3::bucket::create_bucket_args(&p)
@@ -805,6 +829,72 @@ impl<C: MonotonicClock> Pipeline<C> {
                 } else {
                     None
                 };
+                // 8c'. WP-D0-17 PR-2: the bucket-policy operations, after the owner's decision (CP-018 decides them by
+                // ownership alone; a namespace with no provider was 501 in authz). GET renders the document the
+                // decision read; PUT and DELETE are one unary `Bucket` dispatch each
+                if p.op() == S3OperationId::GetBucketPolicy {
+                    let document = decided
+                        .bucket_policy
+                        .clone()
+                        .unwrap_or_else(|| OWNER_ONLY_POLICY.to_vec());
+                    let response = self
+                        .adapter
+                        .render_success(SuccessOutcome::GetBucketPolicy { document }, &request_id);
+                    return Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                        streamed: None,
+                    };
+                }
+                if authz::policy_op(p.op()) {
+                    // the document is read and checked first, so a malformed one is 400 whatever storage's state
+                    let write = if p.op() == S3OperationId::PutBucketPolicy {
+                        let Some(key) = body_key.as_ref() else {
+                            tracing::error!(
+                                "a PutBucketPolicy reached its body without a re-fetched grant"
+                            );
+                            return fail(
+                                S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                                Stage::Relay,
+                            );
+                        };
+                        // boxed to keep the request future's size bounded
+                        match Box::pin(self.policy_body(&p, ev, &header, key, body)).await {
+                            Ok(doc) => create_bucket::BucketWrite::PutPolicy(doc),
+                            Err(e) => return fail(e, Stage::Relay),
+                        }
+                    } else {
+                        create_bucket::BucketWrite::DeletePolicy
+                    };
+                    let Some(pool) = self.exec.as_ref() else {
+                        // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                        return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                    };
+                    let exec = pool.pick();
+                    let w = create_bucket::Delete {
+                        p: &p,
+                        ev,
+                        decided: &decided,
+                        authority: &authority,
+                        header: &header,
+                    };
+                    return match Box::pin(self.bucket_write(&exec, w, write)).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                            streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::Relay),
+                    };
+                }
                 // 8c. DeleteBucket (bucket ops PR2c): authorization found the bucket and its owner allowed; one unary
                 // `Bucket` dispatch, never relayed as an object operation
                 if p.op() == S3OperationId::DeleteBucket {

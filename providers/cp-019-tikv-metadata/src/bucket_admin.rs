@@ -37,8 +37,9 @@ use nv_stx_errors::{NvStxError, dm, err, md};
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
     BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, GuardedTxn, MdError,
-    MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET, PolicyStripeKey, STRIPES,
-    ScopePurpose, StripeScope, TxnOptions, bucket_content_ranges,
+    MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY,
+    OP_PUT_BUCKET_POLICY, PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions,
+    bucket_content_ranges,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::records::policy_state::{
@@ -314,6 +315,24 @@ pub struct DeleteBucketRequest<'a> {
     pub commit_id: CommitId,
 }
 
+/// A PutBucketPolicy's or DeleteBucketPolicy's metadata (WP-D0-17 PR-2), under a `BucketAdmin` scope of that
+/// operation. A delete writes [`OWNER_ONLY_POLICY`], never removes the record.
+#[derive(Debug)]
+pub struct PutBucketPolicyRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted context; its deadline bounds the transaction.
+    pub scope: &'a MetadataScope,
+    /// The bucket, resolved in the scope's namespace.
+    pub bucket: BucketId,
+    /// The SEAM-14 §3.13 document, 1..=[`MAX_POLICY_DOCUMENT`] bytes. Its grammar is the authorization provider's
+    /// (CP-018 validated it before dispatch); core checks only the bound (SEAM-14 §3.13 "Who evaluates").
+    pub document: &'a [u8],
+    /// The storage-minted commit identity the publication marker carries.
+    pub commit_id: CommitId,
+}
+
+/// The largest bucket policy document (SEAM-14 §3.13 "Limits": 20 KiB).
+pub const MAX_POLICY_DOCUMENT: usize = 20 * 1024;
+
 fn refuse(code: nv_stx_errors::ErrorCode) -> MdError {
     NvStxError::builder(code).build()
 }
@@ -455,6 +474,87 @@ pub(crate) async fn stage_delete<T: BucketAdminTxn>(
     txn.put_if_revision(&record_key, &deleting, Some(current.revision))?;
     txn.delete::<BucketNameEntry>(&name_key)?;
     Ok(marker(req.bucket, req.commit_id))
+}
+
+/// A bucket policy write's reads and writes in `txn`, nothing committed; returns the marker to commit with.
+pub(crate) async fn stage_put_policy<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &PutBucketPolicyRequest<'_>,
+) -> Result<PublicationMarker, MdError> {
+    let record_key = BucketRecordKey { bucket: req.bucket };
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is absent here,
+    // concealed exactly like a bucket that does not exist; the record is read for update, so two policy writes of one
+    // bucket conflict instead of both advancing from the same generation
+    let Some(current) = txn.get_for_update::<BucketRecord>(&record_key).await? else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // Per SEAM-14 §3.13 "Change", a policy change advances BucketPolicy(ns, bucket), so every decision, cache entry and
+    // capability bound to the old document is refused at acceptance
+    let next = current
+        .record
+        .bucket_policy_generation
+        .checked_add(1)
+        .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
+    let mut record = current.record.clone();
+    record.bucket_policy_generation = next;
+    txn.put_if_revision(&record_key, &record, Some(current.revision))?;
+    // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
+    for stripe in 0..STRIPES {
+        txn.put(
+            &PolicyStripeKey {
+                scope: StripeScope::Bucket(req.bucket),
+                stripe,
+            },
+            &PolicyStripe {
+                policy_generation: next,
+            },
+        )?;
+    }
+    txn.put(
+        &BucketPolicyDocumentKey { bucket: req.bucket },
+        &PolicyDocument {
+            document: req.document.to_vec(),
+        },
+    )?;
+    Ok(marker(req.bucket, req.commit_id))
+}
+
+/// Replaces a bucket's policy document in one guarded transaction (WP-D0-17 PR-2): the PolicyDocument `0x06`, the
+/// record's `bucket_policy_generation` and its `S` stripes, advanced together.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `PutBucketPolicy` or `DeleteBucketPolicy`,
+///   before anything is read.
+/// - `MD_BOUND_EXCEEDED`: an empty document or one over [`MAX_POLICY_DOCUMENT`], before anything is read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
+/// - `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn put_bucket_policy<A>(
+    authority: &A,
+    req: &PutBucketPolicyRequest<'_>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    if check_scope(req.scope, OP_PUT_BUCKET_POLICY).is_err() {
+        check_scope(req.scope, OP_DELETE_BUCKET_POLICY)?;
+    }
+    if req.document.is_empty() || req.document.len() > MAX_POLICY_DOCUMENT {
+        return Err(refuse(md::MD_BOUND_EXCEEDED));
+    }
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_put_policy(&mut txn, req).await {
+        Ok(m) => txn.commit(Some(m)).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
 }
 
 /// Creates a bucket's metadata in one guarded transaction (SEAM-03 0.32 §3.6.1).

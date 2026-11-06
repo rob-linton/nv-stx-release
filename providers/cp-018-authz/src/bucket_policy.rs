@@ -305,6 +305,13 @@ fn statement_applies(s: &Statement, req: &AuthzRequest) -> bool {
     }
 }
 
+/// The bucket-policy management actions (WP-D0-17 PR-2): decided by bucket ownership alone, never by the document.
+pub const POLICY_ACTIONS: &[&str] = &[
+    "s3:PutBucketPolicy",
+    "s3:GetBucketPolicy",
+    "s3:DeleteBucketPolicy",
+];
+
 /// CP-018's product evaluator: the bucket policy over the owner-only base (module docs).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProductPolicyEvaluator;
@@ -339,6 +346,29 @@ impl AuthorizationEvaluator for ProductPolicyEvaluator {
             DecisionEffect::Allow
                 | DecisionEffect::Deny(DenyReason::NotOwner | DenyReason::ActionNotPermitted)
         );
+        let complete = |d: &AuthzDecision| {
+            d.binding
+                .guards
+                .pairs()
+                .any(|(k, _)| *k == PolicyGuardKey::BucketPolicy { bucket: *bucket })
+                && d.binding.guards.pairs().count() == 4
+        };
+        // WP-D0-17 PR-2: the policy's own management is the bucket owner's alone, never the document's to grant or deny,
+        // so no policy can lock its owner out or hand its rewrite to another principal
+        if POLICY_ACTIONS.contains(&req.action.as_str())
+            && matches!(req.target, AuthzTarget::Bucket(_))
+        {
+            if consults {
+                decision.effect = if snap.bucket_owner.as_ref() != Some(&req.principal) {
+                    DecisionEffect::Deny(DenyReason::NotOwner)
+                } else if complete(&decision) {
+                    DecisionEffect::Allow
+                } else {
+                    DecisionEffect::Deny(DenyReason::GuardMissing)
+                };
+            }
+            return Ok(decision);
+        }
         let Some((_, doc)) = snap.bucket_policy.as_ref().filter(|_| consults) else {
             return Ok(decision);
         };
@@ -356,12 +386,7 @@ impl AuthorizationEvaluator for ProductPolicyEvaluator {
         }
         // a policy allow binds the guards an owner's allow binds: the stripe, both mirrors and the bucket's policy
         // guard (which fences the document); without all of them it stays denied
-        let fenced = decision
-            .binding
-            .guards
-            .pairs()
-            .any(|(k, _)| *k == PolicyGuardKey::BucketPolicy { bucket: *bucket });
-        if fenced && decision.binding.guards.pairs().count() == 4 {
+        if complete(&decision) {
             decision.effect = DecisionEffect::Allow;
         } else {
             decision.effect = DecisionEffect::Deny(DenyReason::GuardMissing);

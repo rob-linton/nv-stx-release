@@ -209,6 +209,9 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::DeleteBucket => S3OperationId::DeleteBucket,
         Op::HeadBucket => S3OperationId::HeadBucket,
         Op::GetBucketLocation => S3OperationId::GetBucketLocation,
+        Op::PutBucketPolicy => S3OperationId::PutBucketPolicy,
+        Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
+        Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
         Op::ListObjectsV2 => S3OperationId::ListObjectsV2,
         Op::PutObject => S3OperationId::PutObject,
         Op::CopyObject => S3OperationId::CopyObject,
@@ -1373,11 +1376,21 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: Vec::new(),
                 }
             }
-            SuccessOutcome::DeleteBucket => S3Response {
+            SuccessOutcome::DeleteBucket
+            | SuccessOutcome::PutBucketPolicy
+            | SuccessOutcome::DeleteBucketPolicy => S3Response {
                 status: 204,
                 headers,
                 body: Vec::new(),
             },
+            SuccessOutcome::GetBucketPolicy { document } => {
+                headers.push(("Content-Type", "application/json".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: document,
+                }
+            }
             SuccessOutcome::DeleteObjects { document } => {
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {

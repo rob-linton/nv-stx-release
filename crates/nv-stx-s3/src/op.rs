@@ -31,6 +31,12 @@ pub enum S3OperationId {
     GetBucketVersioning,
     /// 7
     PutBucketVersioning,
+    /// 8 (WP-D0-17 PR-2): `PUT /{b}?policy`, the SEAM-14 §3.13 document.
+    PutBucketPolicy,
+    /// 9 (WP-D0-17 PR-2): `GET /{b}?policy`.
+    GetBucketPolicy,
+    /// 13 (WP-D0-17 PR-2): `DELETE /{b}?policy`.
+    DeleteBucketPolicy,
     /// 10
     ListObjectsV2,
     /// 11
@@ -93,7 +99,7 @@ pub enum S3OperationId {
     GetBucketNotificationConfiguration,
 }
 
-const CODES: [(S3OperationId, u16); 37] = [
+const CODES: [(S3OperationId, u16); 40] = [
     (S3OperationId::ListBuckets, 1),
     (S3OperationId::CreateBucket, 2),
     (S3OperationId::DeleteBucket, 3),
@@ -101,6 +107,9 @@ const CODES: [(S3OperationId, u16); 37] = [
     (S3OperationId::GetBucketLocation, 5),
     (S3OperationId::GetBucketVersioning, 6),
     (S3OperationId::PutBucketVersioning, 7),
+    (S3OperationId::PutBucketPolicy, 8),
+    (S3OperationId::GetBucketPolicy, 9),
+    (S3OperationId::DeleteBucketPolicy, 13),
     (S3OperationId::ListObjectsV2, 10),
     (S3OperationId::ListObjects, 11),
     (S3OperationId::ListObjectVersions, 12),
