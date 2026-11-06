@@ -1021,7 +1021,7 @@ fn ct_s3_49_a_delete_success_is_204_with_only_the_request_id() {
 
 /// XO ruling R2. PRESERVE: a key `DeleteObject` normalizes to the current version with no arguments and no body, and
 /// `GetObject` to the current version with no range. DENY: a conditional DELETE is `501` (never an unconditional
-/// delete), and `HeadObject` is still `501`.
+/// delete). `HeadObject` normalizes too (its own test below).
 #[test]
 fn ct_s3_49_delete_object_and_get_object_normalize() {
     let a = adapter();
@@ -1048,11 +1048,8 @@ fn ct_s3_49_delete_object_and_get_object_normalize() {
     assert_eq!(rendered(&e).0, 501);
     let head = wire(&unverified("HEAD", "ep", "/bk1/k", "", &[]));
     let p = a.parse_head(&conn.ctx(), &head).unwrap();
-    let e = a
-        .normalize(&p, &evidence(PayloadMode::Unsigned))
-        .unwrap_err();
-    assert_eq!(code(&e), "S3_OPERATION_UNSUPPORTED");
-    assert_eq!(rendered(&e), (501, "NotImplemented".into()));
+    let op = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap();
+    assert_eq!(op.op, S3OperationId::HeadObject);
     let get = wire(&unverified("GET", "ep", "/bk1/k", "", &[]));
     let p = a.parse_head(&conn.ctx(), &get).unwrap();
     let op = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap();
@@ -1068,6 +1065,50 @@ fn ct_s3_49_delete_object_and_get_object_normalize() {
         .normalize_control(&p, &evidence(PayloadMode::Unsigned), b"<x/>")
         .unwrap_err();
     assert_eq!(code(&e), "S3_OPERATION_UNSUPPORTED");
+}
+
+/// HeadObject normalizes to a GET's arguments (SEAM-07 §3.9 `HeadObject(GetArgs)`). DENY: a ranged HEAD is `501`
+/// (never answered as the whole object). PRESERVE: a GET keeps its range for the lb to resolve, and an unsatisfiable
+/// one renders `416 InvalidRange` (§3.11).
+#[test]
+fn ct_s3_49_head_object_normalizes_and_a_ranged_head_is_501() {
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let head = wire(&unverified("HEAD", "ep", "/bk1/k", "", &[]));
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let op = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap();
+    assert_eq!(op.op, S3OperationId::HeadObject);
+    assert!(matches!(op.args, OperationArgs::HeadObject(g) if g.range.is_none()));
+    assert_eq!(op.body, BodyPlan::None);
+    let ranged = wire(&unverified(
+        "HEAD",
+        "ep",
+        "/bk1/k",
+        "",
+        &[("Range", "bytes=0-9")],
+    ));
+    let p = a.parse_head(&conn.ctx(), &ranged).unwrap();
+    let e = a
+        .normalize(&p, &evidence(PayloadMode::Unsigned))
+        .unwrap_err();
+    assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED");
+    assert_eq!(rendered(&e), (501, "NotImplemented".into()));
+    let get = wire(&unverified(
+        "GET",
+        "ep",
+        "/bk1/k",
+        "",
+        &[("Range", "bytes=0-9")],
+    ));
+    let p = a.parse_head(&conn.ctx(), &get).unwrap();
+    let op = a.normalize(&p, &evidence(PayloadMode::Unsigned)).unwrap();
+    assert!(matches!(
+        op.args,
+        OperationArgs::GetObject(g) if g.range == Some(nv_stx_s3::op::RangeSpec::FromTo(0, 9))
+    ));
+    let e = lookup(nv_stx_errors::dm::DM_RANGE_INVALID).unwrap();
+    let m = to_s3_entry(e, S3Resource::Object);
+    assert_eq!((m.code, m.http), ("InvalidRange", 416));
 }
 
 /// The OD-MD-33 interim (D7). DENY: each header alone, `Content-Encoding: gzip`, and `aws-chunked,gzip` are

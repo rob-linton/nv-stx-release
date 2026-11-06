@@ -844,7 +844,18 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 delete_args(req)?;
                 (OperationArgs::DeleteObject, BodyPlan::None)
             }
-            // SEAM-07 INV-S3-22: only PutObject, GetObject and DeleteObject are normalized in this version (§3.9.1)
+            // a HEAD takes a GET's headers and refusals (§3.9 `HeadObject(GetArgs)`)
+            S3OperationId::HeadObject => {
+                let head = get_args(req)?;
+                // SEAM-07 INV-S3-22: a ranged HEAD (206 on AWS) is not served yet, and never answered as the whole
+                // object
+                if head.range.is_some() {
+                    return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+                }
+                (OperationArgs::HeadObject(head), BodyPlan::None)
+            }
+            // SEAM-07 INV-S3-22: only PutObject, GetObject, HeadObject and DeleteObject are normalized in this version
+            // (§3.9.1)
             _ => return Err(fail(codes::S3_OPERATION_UNSUPPORTED)),
         };
         let (bucket, key) = target(req)?;

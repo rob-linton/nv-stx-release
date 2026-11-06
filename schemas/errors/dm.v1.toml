@@ -95,6 +95,7 @@ source         = "(MVP §8 L584); SEAM-02 §6, §3.5; SEAM-20 §3.6"
 name           = "DM_RANGE_INVALID"
 ordinal        = 7
 kind           = "invalid_argument"
+s3             = "InvalidRange"
 retry          = "no"
 retry_allowed  = ["no"]
 effect         = "none"

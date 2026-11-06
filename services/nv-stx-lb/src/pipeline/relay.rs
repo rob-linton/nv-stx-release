@@ -9,26 +9,33 @@
 //! 3. the kernel issues the capability for the session's storage worker, over the accepted decision's guard set;
 //! 4. [`exec`](super::exec) relays it (`ReserveCredits`, `Dispatch`, the body), and CP-021 renders the success.
 //!
+//! A `HeadObject` stops after step 2: it is answered from the resolved plan (length, ETag, type, time, version), with
+//! no capability and no EXEC. A GET's `Range` resolves against the plan's length into `ReadTarget.range` (`206`, or
+//! `416` when unsatisfiable).
+//!
 //! Pilot limits: a PUT body is `Content-Length` framed (no `Transfer-Encoding: chunked`); a GET's bytes are gathered
 //! whole before the response starts, so an object over [`GET_LIMIT`] is refused.
 
 use md5::{Digest as _, Md5};
 use nv_stx_auth::capability::CapKind;
-use nv_stx_errors::{ErrorCode, auz, err, io, s3 as s3_codes};
+use nv_stx_errors::{ErrorCode, auz, dm, err, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_kernel::ids;
 use nv_stx_locks::time::MonotonicClock;
-use nv_stx_metadata::lb_adapter::{LbVerifiedContext, NamespaceAuthorityView, ResolveRead};
+use nv_stx_metadata::lb_adapter::{
+    LbReadPlan, LbVerifiedContext, NamespaceAuthorityView, ResolveRead,
+};
 use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
-    Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
+    ContentRange, Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response,
+    SuccessOutcome,
 };
-use nv_stx_s3::op::{PayloadMode, S3OperationId, VerifiedRequestEvidence};
+use nv_stx_s3::op::{OperationArgs, PayloadMode, S3OperationId, VerifiedRequestEvidence};
 use nv_stx_s3::sigv4::SigningKeyProvider;
 use nv_stx_types::context::{AccessClass, ObjectTarget};
 use nv_stx_types::handle::ByteRange;
@@ -214,9 +221,58 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
 }
 
 impl<C: MonotonicClock> Pipeline<C> {
-    /// Relays one authorized GET, PUT or key DELETE; `body` is the connection, positioned after the request head. A
-    /// PUT that sent `Expect: 100-continue` gets `100 Continue` on it once storage has accepted the PUT, before any
-    /// body byte is read.
+    /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
+    fn resolve_request(r: &Relay<'_, '_>, scope: NamespaceScope, key_bytes: &[u8]) -> ResolveRead {
+        ResolveRead {
+            ctx: LbVerifiedContext {
+                endpoint: r.ev.endpoint,
+                endpoint_generation: r.ev.endpoint_generation,
+                scope,
+                principal: r.ev.principal,
+                credential: nv_stx_types::principal::CredentialRef {
+                    id: r.ev.credential,
+                    generation: r.ev.credential_generation,
+                },
+                policy_generation: r.decided.view.policy_generation,
+                guards: r.decided.accepted.guards().clone(),
+            },
+            bucket: r.decided.bucket.bucket,
+            key: key_bytes.to_vec(),
+            version: PublicVersionSelector::Current,
+            range: None,
+            window_pages: 1,
+        }
+    }
+
+    /// C2 `ResolveRead` of the key's current version, refused unless it is a released object version: a miss or a
+    /// current delete marker is `404 NoSuchKey`, an unreleased version `403`.
+    async fn resolve_current(
+        &self,
+        r: &Relay<'_, '_>,
+        eh: &MetaHeader,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+    ) -> Result<LbReadPlan, S3Error> {
+        let resolve = Self::resolve_request(r, scope, key_bytes);
+        let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
+            tracing::debug!(class = e.class(), "ResolveRead refused");
+            // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
+            code(e.resolve_code())
+        })?;
+        if plan.kind == VersionKind::DeleteMarker {
+            // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
+            return Err(code(io::IO_NOT_FOUND));
+        }
+        if plan.release_state != ReleaseState::Released {
+            // SEAM-07 INV-S3-35: a version not released is never readable
+            return Err(code(io::IO_NOT_RELEASED));
+        }
+        Ok(plan)
+    }
+
+    /// Relays one authorized GET, PUT or key DELETE, or answers a HEAD; `body` is the connection, positioned after the
+    /// request head. A PUT that sent `Expect: 100-continue` gets `100 Continue` on it once storage has accepted the PUT,
+    /// before any body byte is read.
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders.
@@ -226,10 +282,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         r: Relay<'_, '_>,
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
-        // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed. Every other operation
-        // is refused here, by name, never taken for another (a LIST would reach the PUT path)
+        // SEAM-07 INV-S3-22: (#735 review MED-3) only a GET, a PUT or a key DELETE is relayed, and a HEAD answered from
+        // its plan below. Every other operation is refused here, by name, never taken for another (a LIST would reach
+        // the PUT path)
         let (get, delete) = match r.p.op() {
-            S3OperationId::GetObject => (true, false),
+            S3OperationId::GetObject | S3OperationId::HeadObject => (true, false),
             S3OperationId::PutObject => (false, false),
             S3OperationId::DeleteObject => (false, true),
             other => {
@@ -239,8 +296,6 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         let peer = exec.peer();
         let normalized = self.adapter.normalize(r.p, r.ev)?;
-        let op =
-            nv_stx_s3::wire::encode_operation(&normalized).map_err(|_| code(err::ERR_INTERNAL))?;
         let scope = *r.authority.scope();
         let eh = MetaHeader {
             scope: envelope_scope(&scope, &r.decided.view),
@@ -251,6 +306,28 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         let key = ObjectKey::from_wire_bytes(key_bytes).map_err(|_| code(err::ERR_INTERNAL))?;
         let bucket = r.decided.bucket.clone();
+        let requested = match &normalized.args {
+            OperationArgs::GetObject(g) => g.range,
+            _ => None,
+        };
+        if let OperationArgs::HeadObject(_) = normalized.args {
+            // SEAM-05 INV-IO-29: a HEAD discloses only what the resolved, released version's plan holds: no EXEC, no
+            // capability, no bytes
+            let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let version = plan.public_version.map(|v| v.to_string());
+            return Ok(self.adapter.render_success(
+                SuccessOutcome::HeadObject {
+                    etag: &plan.etag,
+                    content_type: &plan.content_type,
+                    last_modified_ms: plan.last_modified_ms.get(),
+                    version_id: version.as_deref().map(str::as_bytes),
+                    content_length: plan.logical_length,
+                },
+                &r.header.request_id,
+            ));
+        }
+        let op =
+            nv_stx_s3::wire::encode_operation(&normalized).map_err(|_| code(err::ERR_INTERNAL))?;
         // SEAM-02 INV-DM-09: the context comes from the authority alone; the request only narrows it
         let local = LocalService {
             issuer: peer.own_admission.service,
@@ -339,27 +416,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
         };
-        if get || delete {
-            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read or delete capability exists
-            let resolve = ResolveRead {
-                ctx: LbVerifiedContext {
-                    endpoint: r.ev.endpoint,
-                    endpoint_generation: r.ev.endpoint_generation,
-                    scope,
-                    principal: r.ev.principal,
-                    credential: nv_stx_types::principal::CredentialRef {
-                        id: r.ev.credential,
-                        generation: r.ev.credential_generation,
-                    },
-                    policy_generation: r.decided.view.policy_generation,
-                    guards: r.decided.accepted.guards().clone(),
-                },
-                bucket: bucket.bucket,
-                key: key_bytes.to_vec(),
-                version: PublicVersionSelector::Current,
-                range: None,
-                window_pages: 1,
-            };
+        if delete {
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
+            let resolve = Self::resolve_request(&r, scope, key_bytes);
             let deleted = || {
                 self.adapter
                     .render_success(SuccessOutcome::DeleteObject, &r.header.request_id)
@@ -368,48 +427,53 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Ok(plan) => plan,
                 // XO ruling R2 (SEAM-07 §3.19): a DELETE of a key with no current version answers 204 after
                 // authentication and authorization, with no dispatch
-                Err(e) if delete && e.is_not_found() => return Ok(deleted()),
+                Err(e) if e.is_not_found() => return Ok(deleted()),
                 Err(e) => {
                     tracing::debug!(class = e.class(), "ResolveRead refused");
                     // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
                     return Err(code(e.resolve_code()));
                 }
             };
-            if delete {
-                if plan.kind == VersionKind::DeleteMarker {
-                    // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
-                    return Ok(deleted());
-                }
-                // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits
-                // only while it is still current, on an unversioned bucket
-                let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
-                let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
-                parts.capability = Zeroizing::new(token.into_token());
-                let target = px::DeleteTarget {
-                    bucket: bucket.bucket.as_bytes().to_vec(),
-                    key: key_bytes.to_vec(),
-                    generation: plan.generation.as_bytes().to_vec(),
-                };
-                return match exec.delete(&eh, parts, target).await {
-                    Ok(()) => Ok(deleted()),
-                    // removed between the resolution and the commit: the key is gone, as the client asked
-                    Err(e) if e.code == io::IO_NOT_FOUND => Ok(deleted()),
-                    Err(e) => Err(exec_err(e)),
-                };
-            }
             if plan.kind == VersionKind::DeleteMarker {
-                // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
-                return Err(code(io::IO_NOT_FOUND));
+                // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
+                return Ok(deleted());
             }
-            if plan.release_state != ReleaseState::Released {
-                // SEAM-07 INV-S3-35: a version not released is never readable
-                return Err(code(io::IO_NOT_RELEASED));
-            }
-            if plan.logical_length == 0 || plan.logical_length > GET_LIMIT {
+            // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits only
+            // while it is still current, on an unversioned bucket
+            let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
+            parts.capability = Zeroizing::new(token.into_token());
+            let target = px::DeleteTarget {
+                bucket: bucket.bucket.as_bytes().to_vec(),
+                key: key_bytes.to_vec(),
+                generation: plan.generation.as_bytes().to_vec(),
+            };
+            return match exec.delete(&eh, parts, target).await {
+                Ok(()) => Ok(deleted()),
+                // removed between the resolution and the commit: the key is gone, as the client asked
+                Err(e) if e.code == io::IO_NOT_FOUND => Ok(deleted()),
+                Err(e) => Err(exec_err(e)),
+            };
+        }
+        if get {
+            // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
+            let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let total = plan.logical_length;
+            // SEAM-07 §3.11: one range resolves against the pinned version's length; unsatisfiable is 416 before any
+            // transfer
+            let (first, last) = match requested {
+                None => (0, total.saturating_sub(1)),
+                Some(spec) => spec
+                    .resolve(total)
+                    .ok_or_else(|| code(dm::DM_RANGE_INVALID))?,
+            };
+            let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            let len = end.saturating_sub(first);
+            if total == 0 || len > GET_LIMIT {
                 return Err(code(err::ERR_UNSUPPORTED));
             }
-            let range =
-                ByteRange::new(0, plan.logical_length).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
+            let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead)?;
             parts.capability = Zeroizing::new(token.into_token());
             let target = px::ReadTarget {
@@ -417,18 +481,18 @@ impl<C: MonotonicClock> Pipeline<C> {
                 key: key_bytes.to_vec(),
                 generation: plan.generation.as_bytes().to_vec(),
                 range: Some(px::ByteRange {
-                    start: 0,
-                    end_exclusive: plan.logical_length,
+                    start: first,
+                    end_exclusive: end,
                 }),
             };
-            // the worker's HeadConfirm pins the generation and length; its ETag is empty in the pilot
+            // the worker's HeadConfirm pins the generation and the whole length; its ETag is empty in the pilot
             let head = ResolvedHead {
                 internal_generation: plan.generation.as_bytes().to_vec(),
-                length: plan.logical_length,
+                length: total,
                 etag: Vec::new(),
             };
             let bytes = exec
-                .get(&eh, parts, target, head, plan.logical_length)
+                .get(&eh, parts, target, head, first, len)
                 .await
                 .map_err(exec_err)?;
             let version = plan.public_version.map(|v| v.to_string());
@@ -438,8 +502,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     content_type: &plan.content_type,
                     last_modified_ms: plan.last_modified_ms.get(),
                     version_id: version.as_deref().map(str::as_bytes),
-                    // the whole object; a ranged GET is the relay's next step (HEAD/Range, lane nv-stx7)
-                    range: None,
+                    // `None` for no Range header: the whole object, 200
+                    range: requested.map(|_| ContentRange { first, last, total }),
                     body: bytes,
                 },
                 &r.header.request_id,

@@ -454,18 +454,20 @@ impl ExecClient {
     }
 
     /// One GET of `head` (the version the lb resolved): reserve, dispatch, then storage's windows, gathered into the
-    /// body. Pilot: the body is gathered whole (`expected` bytes) before the response starts.
+    /// body. `start` is the object offset of the first byte (0, or a range's first byte). Pilot: the body is gathered
+    /// whole (`expected` bytes) before the response starts.
     pub(crate) async fn get(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
         target: px::ReadTarget,
         head: ResolvedHead,
+        start: u64,
         expected: u64,
     ) -> Result<Vec<u8>, ExecFail> {
         let _slot = self.slot(h).await?;
         let until = until(h.deadline);
-        let mut op = Operation::read(h.scope.clone(), head, expected);
+        let mut op = Operation::read_range(h.scope.clone(), head, start, expected);
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, expected).await?;
         let mut stream = Owned(
             self.dispatch(h, parts, px::target_identity::Kind::Read(target), grant)

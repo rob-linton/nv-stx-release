@@ -48,7 +48,8 @@ use crate::meta::{MetaClient, MetaHeader};
 /// The SEAM-14 action of a served operation; `None` for any other (the op gate refused it before this point).
 pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     match op {
-        S3OperationId::GetObject => Some("s3:GetObject"),
+        // a HEAD reads what a GET reads, so it is the same action (AWS: HeadObject needs s3:GetObject)
+        S3OperationId::GetObject | S3OperationId::HeadObject => Some("s3:GetObject"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket is authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket => Some("s3:ListBucket"),

@@ -86,6 +86,7 @@ pub(crate) use endpoint::EndpointDirectory;
 /// operation.
 pub(crate) const SERVED: [S3OperationId; 7] = [
     S3OperationId::GetObject,
+    S3OperationId::HeadObject,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,

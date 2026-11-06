@@ -998,6 +998,36 @@ fn ct_s3_50_a_bad_list_token_is_refused_before_any_lookup() {
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
+/// HeadObject is decided as `s3:GetObject` (a HEAD discloses what a GET does): a non-owner is denied and the owner is
+/// authorized, both as head-only answers.
+#[test]
+fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
+    let other = signed_at("HEAD", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let own = signed("HEAD", "/own/k", &[]);
+    let (a, _) = answers(
+        "p-head-owner",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, other), (NAME, own)],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].code, a[0].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY a non-owner HEAD"
+    );
+    assert_eq!(a[0].op, Some(S3OperationId::HeadObject));
+    assert!(
+        a[1].head_only
+            && a[1].stage == Stage::Authorized
+            && a[1].response.status == 503
+            && a[1].code == nv_stx_errors::dep::DEP_NOT_READY,
+        "PRESERVE the owner's HEAD: authorized, got {} {:?}",
+        a[1].response.status,
+        a[1].stage
+    );
+}
+
 #[test]
 fn ct_s3_50_another_namespaces_bucket_is_an_absent_bucket() {
     // `b` exists only in B (owned by the caller there); the lb is bound to A by SNI, so `b` is absent here, byte for byte
@@ -2167,7 +2197,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         authz::action_of(S3OperationId::CreateBucket),
         Some("s3:CreateBucket")
     );
-    assert_eq!(authz::action_of(S3OperationId::HeadObject), None);
+    assert_eq!(
+        authz::action_of(S3OperationId::HeadObject),
+        Some("s3:GetObject")
+    );
 }
 
 // ---- framing --------------------------------------------------------------------------------------------------

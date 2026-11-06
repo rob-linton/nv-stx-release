@@ -350,6 +350,23 @@ fn get_happy_path_and_byte_rules() {
     op.on_window_posted(&posted(0, 3)).expect("range");
     op.on_stream_end(&StreamEnd { total_len: 3 })
         .expect("range end");
+    // SEAM-09 §3.9: a ranged GET's windows carry the object offset, from the range's first byte
+    let ranged = || {
+        let mut op = Operation::read_range(scope(), head(), 4, 5);
+        op.reserve().expect("reserve");
+        op.credit_granted(&grant()).expect("grant");
+        op.on_accepted(&accepted_read(&head())).expect("accepted");
+        op
+    };
+    let mut op = ranged();
+    op.on_window_posted(&posted(4, 2)).expect("from 4");
+    op.on_window_posted(&posted(6, 3)).expect("to 8");
+    op.on_stream_end(&StreamEnd { total_len: 5 })
+        .expect("ranged end");
+    // DENY: a window from object offset 0, or before the range, or past its end
+    assert!(ranged().on_window_posted(&posted(0, 2)).is_err(), "from 0");
+    assert!(ranged().on_window_posted(&posted(3, 2)).is_err(), "before");
+    assert!(ranged().on_window_posted(&posted(4, 6)).is_err(), "past");
 }
 
 #[test]

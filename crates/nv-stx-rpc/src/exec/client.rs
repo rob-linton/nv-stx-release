@@ -132,6 +132,8 @@ pub enum Step {
 enum Kind {
     Read {
         head: ResolvedHead,
+        /// The object offset of the first byte (SEAM-09 §3.9: `logical_offset` is the object's): 0 for a whole GET.
+        start: u64,
         expected: u64,
         client_bytes_sent: bool,
     },
@@ -162,10 +164,22 @@ pub struct Operation {
 impl Operation {
     /// A GET pinned to `head`. `expected_bytes` is the range length for a ranged GET, else `head.length`.
     pub fn read(scope: proto::EnvelopeScope, head: ResolvedHead, expected_bytes: u64) -> Self {
+        Self::read_range(scope, head, 0, expected_bytes)
+    }
+
+    /// A ranged GET pinned to `head`: `expected_bytes` bytes from object offset `start`, so the first window's
+    /// `logical_offset` is `start` (SEAM-09 §3.9: inside the authorised range).
+    pub fn read_range(
+        scope: proto::EnvelopeScope,
+        head: ResolvedHead,
+        start: u64,
+        expected_bytes: u64,
+    ) -> Self {
         Self::new(
             scope,
             Kind::Read {
                 head,
+                start,
                 expected: expected_bytes,
                 client_bytes_sent: false,
             },
@@ -461,7 +475,10 @@ impl Operation {
     /// GET: the worker posted a window (contiguous, never past the expected bytes).
     pub fn on_window_posted(&mut self, w: &px::WindowPosted) -> Result<Step, OrderError> {
         self.expect("on_window_posted", &[State::Streaming])?;
-        let Kind::Read { expected, .. } = self.kind else {
+        let Kind::Read {
+            start, expected, ..
+        } = self.kind
+        else {
             return Err(OrderError::NotNow {
                 input: "on_window_posted (PUT)",
                 state: self.state,
@@ -472,7 +489,13 @@ impl Operation {
                 rule: "a window is never empty",
             });
         }
-        self.advance(w.logical_offset, w.len, Some(expected))?;
+        let offset = w
+            .logical_offset
+            .checked_sub(start)
+            .ok_or(OrderError::Bytes {
+                rule: "logical_offset continues the stream",
+            })?;
+        self.advance(offset, w.len, Some(expected))?;
         Ok(Step::Continue)
     }
 
