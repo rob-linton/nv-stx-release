@@ -177,9 +177,8 @@ async fn begin<'m, Md: MetadataAuthority>(
     scope: &MetadataScope,
     req: &DeleteRequest<'_>,
 ) -> Result<Md::Txn<'m>, NvStxError> {
-    Ok(md
-        .begin(scope, TxnOptions::publication(req.ctx.deadline()))
-        .await?)
+    md.begin(scope, TxnOptions::publication(req.ctx.deadline()))
+        .await
 }
 
 #[cfg(test)]
