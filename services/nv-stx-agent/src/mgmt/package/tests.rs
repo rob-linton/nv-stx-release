@@ -111,7 +111,7 @@ fn host(d: &Path, facts: PlatformFacts) -> Arc<ClaimHost> {
     fs::create_dir_all(&packages).unwrap();
     let p = PackageHost::open(&packages, trust.join("policy.json"), facts, NOW_MS).unwrap();
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
-    Arc::new(h.with_packages(Arc::new(p)))
+    Arc::new(h.with_packages(Some(Arc::new(p))))
 }
 
 fn rt() -> tokio::runtime::Runtime {

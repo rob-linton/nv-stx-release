@@ -264,39 +264,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             Ok(h) => h,
             Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
         };
-    // the packages store behind the upload routes (S1.7 PR-1; SEAM-19 §3.9). Without it the agent still serves
-    // management, and the upload routes answer dependency_unavailable
+    // the packages store behind the upload routes (S1.7 PR-1)
     #[cfg(feature = "bed-probe-root")]
-    let (packages_dir, trust_policy) = a.state_root.as_ref().map_or_else(
-        || {
-            (
-                PathBuf::from(mgmt::package::PRODUCTION_PACKAGES_DIR),
-                PathBuf::from(mgmt::package::PRODUCTION_TRUST_POLICY),
-            )
-        },
-        |s| (s.join("packages"), s.join("trust").join("policy.json")),
-    );
+    let bed_state = a.state_root.as_deref();
     #[cfg(not(feature = "bed-probe-root"))]
-    let (packages_dir, trust_policy) = (
-        PathBuf::from(mgmt::package::PRODUCTION_PACKAGES_DIR),
-        PathBuf::from(mgmt::package::PRODUCTION_TRUST_POLICY),
-    );
-    let claim_host = match mgmt::package::PackageHost::open(
-        &packages_dir,
-        trust_policy,
+    let bed_state = None;
+    let claim_host = claim_host.with_packages(mgmt::package::open_for_node(
+        bed_state,
         platform,
         now.saturating_mul(1000),
-    ) {
-        Ok(p) => claim_host.with_packages(std::sync::Arc::new(p)),
-        Err(e) => {
-            tracing::warn!(
-                f.path = %packages_dir.display(),
-                error = %e,
-                "the packages store is unavailable; the upload routes answer dependency_unavailable"
-            );
-            claim_host
-        }
-    };
+    ));
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(
         || PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR),

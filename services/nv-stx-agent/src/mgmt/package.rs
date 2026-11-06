@@ -68,6 +68,36 @@ const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
 /// The artifact's file inside its upload directory.
 const ARTIFACT_FILE: &str = "artifact";
 
+/// The node's packages store (SEAM-19 §3.9): [`PRODUCTION_PACKAGES_DIR`] and [`PRODUCTION_TRUST_POLICY`], or on a bed
+/// (`bed_state`, the test-only state root) `<state>/packages` and `<state>/trust/policy.json`. `None`, with a warning,
+/// when it cannot be opened: the agent still serves management, and the upload routes answer dependency_unavailable.
+pub(crate) fn open_for_node(
+    bed_state: Option<&Path>,
+    platform: PlatformFacts,
+    wall_origin_ms: u64,
+) -> Option<Arc<PackageHost>> {
+    let (dir, trust) = bed_state.map_or_else(
+        || {
+            (
+                PathBuf::from(PRODUCTION_PACKAGES_DIR),
+                PathBuf::from(PRODUCTION_TRUST_POLICY),
+            )
+        },
+        |s| (s.join("packages"), s.join("trust").join("policy.json")),
+    );
+    match PackageHost::open(&dir, trust, platform, wall_origin_ms) {
+        Ok(p) => Some(Arc::new(p)),
+        Err(e) => {
+            tracing::warn!(
+                f.path = %dir.display(),
+                error = %e,
+                "the packages store is unavailable; the upload routes answer dependency_unavailable"
+            );
+            None
+        }
+    }
+}
+
 /// The packages store and its upload sessions.
 pub(crate) struct PackageHost {
     uploads: PathBuf,

@@ -192,8 +192,11 @@ impl ClaimHost {
     }
 
     /// The host with its packages store (S1.7 PR-1).
-    pub(crate) fn with_packages(mut self, packages: Arc<super::package::PackageHost>) -> Self {
-        self.packages = Some(packages);
+    pub(crate) fn with_packages(
+        mut self,
+        packages: Option<Arc<super::package::PackageHost>>,
+    ) -> Self {
+        self.packages = packages;
         self
     }
 
