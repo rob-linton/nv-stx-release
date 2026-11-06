@@ -251,6 +251,19 @@ fn a_server_that_closes_after_each_put_costs_no_refusal() {
         ),
         (8, 0, false)
     );
+    // the record shows the cost: one connect per PUT, since each response closed its connection
+    assert_eq!(pop.connects, 8, "connects against a closing server");
+    // and a keep-alive server is reused: at most one connect per worker (c2) for the same 8 PUTs
+    let k = bed_sized(Faults::default(), Content::Random, CANARY_SIZE);
+    let mut c = cfg(Mode::Populate, 8, None, 2);
+    c.size = CANARY_SIZE;
+    let keep = k.rt.block_on(driver::run(k.target.clone(), c)).unwrap();
+    assert_eq!(keep.total.credited_objects, 8);
+    assert!(
+        (1..=2).contains(&keep.connects),
+        "keep-alive connects {}",
+        keep.connects
+    );
 }
 
 /// The probe path is configurable for the MinIO arm. PRESERVE: the sink answers 400 for an unknown path (so the CLI

@@ -2433,3 +2433,47 @@ print(json.dumps({{'left': left, 'rc': p.returncode, 'err': p.stderr[-300:], 'ro
     }
     std::fs::remove_dir_all(d).unwrap();
 }
+
+/// The host image carries every tool preflight checks that the base image lacks (the T1-37 dry run: b1 had no iperf3
+/// or fio, so a paid launch from a bare image would refuse at preflight). Oracle: Ubuntu 22.04's base-image tools,
+/// listed here, not taken from `HOST_TOOLS`; every other tool must be a `packages:` entry of `cloud-init.yaml`.
+#[test]
+fn the_host_image_installs_every_tool_preflight_needs() {
+    const BASE_IMAGE: &[&str] = &[
+        "python3",
+        "sha256sum",
+        "tar",
+        "ss",
+        "timeout",
+        "bash",
+        "getent",
+    ];
+    let ci = std::fs::read_to_string(bed().join("cloud-init.yaml")).unwrap();
+    assert!(ci.starts_with("#cloud-config\n"), "cloud-init user data");
+    let packages: Vec<&str> = ci
+        .split("\npackages:\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .map_while(|l| l.strip_prefix("  - "))
+        .collect();
+    let tools = py("import t1_bed_run; print(json.dumps(t1_bed_run.HOST_TOOLS))");
+    let mut needed = Vec::new();
+    for (_, list) in tools.as_object().unwrap() {
+        for t in list.as_array().unwrap() {
+            let t = t.as_str().unwrap();
+            if !BASE_IMAGE.contains(&t) {
+                assert!(
+                    packages.contains(&t),
+                    "{t} is not installed by cloud-init.yaml ({packages:?})"
+                );
+                needed.push(t);
+            }
+        }
+    }
+    // PRESERVE: the rule is not vacuous; the two tools the dry run found missing are both needed and installed
+    assert!(
+        needed.contains(&"fio") && needed.contains(&"iperf3"),
+        "{needed:?}"
+    );
+}
