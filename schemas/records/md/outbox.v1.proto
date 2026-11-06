@@ -3,8 +3,9 @@
 //
 // SEAM-03 §3.6.6 / §3.6.11 (WP-D0-11 (e), XO rulings of 7 November 2026): the value bodies v1 of the namespace outbox,
 // OutboxEvent `0x70` (`schema_id` 0x030F, `schema_version` 1), keyed by `partition:u16, commit_order:u64,
-// event_id:id128`, and OutboxPartitionHead `0x71` (`schema_id` 0x0310, `schema_version` 1), keyed by `partition:u16`.
-// (0x030D and 0x030E are taken by the multipart records, nv-stx-metadata `records::multipart`.)
+// event_id:id128`, and OutboxPartitionHead `0x71` (`schema_id` 0x0310, `schema_version` 1), keyed by `partition:u16`;
+// and (slice 2) OutboxConsumer `0x72` (`schema_id` 0x0311, `schema_version` 1), keyed by `consumer_id:esc,
+// partition:u16`. (0x030D and 0x030E are taken by the multipart records, nv-stx-metadata `records::multipart`.)
 // Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership is in the §3.5 value header,
 // never in the body (INV-MD-05). The event and its partition head are written in one transaction, the head last
 // (§3.12, INV-MD-30, INV-MD-31). Field numbers are never reused.
@@ -32,4 +33,18 @@ message OutboxEvent {
 message OutboxPartitionHead {
   uint64 next_order = 1;          // the commit_order the partition's next event takes, >= 1 (§3.12: starts at 1)
   bytes last_event_id = 2;        // OutboxEventId of the event at next_order - 1, 16 B; empty only while next_order = 1
+}
+
+// 0x0311, family 0x72, keyed by `consumer_id:esc, partition:u16` (§3.6.5; WP-D0-11 (e) slice 2): one consumer's
+// registration and cursor in one partition. A mandatory consumer (`audit-sealer`, CP-005, `cp023.metering`) holds back
+// outbox trimming until it acknowledges (§3.12, INV-MD-32). The consumer advances `acked_order` in the transaction that
+// makes its result durable (for `audit-sealer`, the AuditBatch `0x90` write), under `consumer_fence`.
+message OutboxConsumer {
+  string consumer_id = 1;         // 1..=64 B ASCII, equal to the key's consumer_id (e.g. `audit-sealer`)
+  bool mandatory = 2;
+  repeated string class_filter = 3; // §3.6.6 registry names, sorted, no duplicates; empty = every authorized class
+  uint32 max_evidence_version = 4;  // <= 0xFFFF; SEAM-25 MeteringEvidence version accepted, 0 = not applicable
+  uint64 acked_order = 5;         // the last commit_order consumed in this partition; 0 = nothing consumed
+  uint64 consumer_fence = 6;      // >= 1; a consumer instance writes only under the fence it holds
+  int64 updated_ns = 7;           // advisory wall clock of the last write
 }

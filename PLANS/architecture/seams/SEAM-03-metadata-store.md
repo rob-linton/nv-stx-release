@@ -923,6 +923,8 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x31` | MultipartPart (multipart pilot #755, §3.6.4; `multipart.v1.proto` owed, bytes defined by `nv-stx-metadata` `records::multipart`) | `0x030E` | 1 | `MultipartPart` |
 | `0x70` | OutboxEvent (WP-D0-11 (e), §3.6.6; `outbox.v1.proto`) | `0x030F` | 1 | `OutboxEvent` |
 | `0x71` | OutboxPartitionHead (WP-D0-11 (e), §3.6.6; `outbox.v1.proto`) | `0x0310` | 1 | `OutboxPartitionHead` |
+| `0x72` | OutboxConsumer (WP-D0-11 (e) slice 2, §3.6.5; `outbox.v1.proto`) | `0x0311` | 1 | `OutboxConsumer` |
+| `0x90` | AuditBatch (WP-D0-11 (e) slice 2; SEAM-18 §3.8 body, verbatim, `audit-batch.v1.proto`) | `0x1201` | 1 | `AuditBatch` |
 
 [PROPOSED] (0.13, D36 WP-D0-14 B4 for WP-D0-13 S2b-2) The publication transaction also writes, at SEAM-05 E3 and E9:
 - the inline manifest page or pages of the version (ManifestPage `0x20`, `(manifest_id, page)`, §3.6.3);

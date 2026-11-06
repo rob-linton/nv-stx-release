@@ -591,16 +591,22 @@ fn schema_ids_match_the_generated_registry() {
         // WP-D0-11 (e): the outbox bodies (outbox.v1.proto)
         ns(0x70, 0x030F, "OutboxEvent"),
         ns(0x71, 0x0310, "OutboxPartitionHead"),
+        // WP-D0-11 (e) slice 2: the audit-sealer's cursor (outbox.v1.proto) and the R1 batch (SEAM-18's body, verbatim)
+        ns(0x72, 0x0311, "OutboxConsumer"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
+        ns(0x90, 0x1201, "AuditBatch"),
     ];
     assert_eq!(listed, want);
     let mut ids: Vec<u16> = listed.iter().map(|r| r.2).collect();
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), listed.len(), "duplicate schema_id");
-    // §3.5: an MD body's high byte is 0x03; only the verbatim SEAM-04 bodies (0x20, 0x25) carry 0x04
+    // §3.5: an MD body's high byte is 0x03; only the verbatim SEAM-04 bodies (0x20, 0x25) carry 0x04, and only the
+    // verbatim SEAM-18 AuditBatch (0x90) carries 0x12
     for r in &listed {
-        let ok = r.2 >> 8 == 0x03 || (r.2 >> 8 == 0x04 && matches!(r.1, 0x20 | 0x25));
+        let ok = r.2 >> 8 == 0x03
+            || (r.2 >> 8 == 0x04 && matches!(r.1, 0x20 | 0x25))
+            || (r.2 >> 8 == 0x12 && r.1 == 0x90);
         assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
     }
 }

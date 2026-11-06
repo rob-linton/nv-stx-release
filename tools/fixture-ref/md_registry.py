@@ -96,7 +96,8 @@ def doc_version():
 
 def body_schemas(fams):
     """§3.6.11 (0.9): `family -> [(schema_id, schema_version, message)]`, namespace domain. Refuses a duplicate
-    schema_id, a high byte other than SEAM-03's 0x03 (every §3.6.11 body is MD-owned), and an unregistered family."""
+    schema_id, a high byte other than SEAM-03's 0x03 (SEAM-04's 0x04 and SEAM-18's 0x12 only for their verbatim bodies),
+    and an unregistered family."""
     text = open(DOC, encoding="utf-8").read()
     s = text.split("#### 3.6.11 ", 1)[1].split("\n#### ", 1)[0].split("\n### ", 1)[0]
     tags = {f["tag"] for f in fams if f["domain"] == "namespace"}
@@ -111,6 +112,11 @@ def body_schemas(fams):
             if sid >> 8 == 0x04:
                 assert tag in (0x20, 0x25), f"schema_id 0x{sid:04X}: 0x04xx only for the verbatim SEAM-04 bodies"
                 src = "SEAM-04-persistence-format.md §3.13"
+            elif sid >> 8 == 0x12:
+                # WP-D0-11 (e) slice 2: the R1 AuditBatch 0x90 stores SEAM-18's §3.8 body verbatim, under SEAM-18's
+                # high byte 0x12 (§3.5: the owning seam's number), and nothing else may
+                assert tag == 0x90, f"schema_id 0x{sid:04X}: 0x12xx only for the verbatim SEAM-18 AuditBatch"
+                src = "schemas/telemetry/audit-batch.v1.proto"
             else:
                 assert sid >> 8 == 0x03, f"schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
                 m = re.search(r"`([a-z0-9-]+\.v1\.proto)`", c[2])
