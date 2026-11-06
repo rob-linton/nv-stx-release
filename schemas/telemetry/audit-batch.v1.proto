@@ -1,0 +1,72 @@
+// x-nv-stx-seam: SEAM-18
+// x-nv-stx-seam-version: 1.0
+//
+// nvstx.audit.v1 AuditBatch v1 (SEAM-18 §3.8), the sealed integrity batch of one audit stream: the R1 primary copy
+// (SEAM-03 AuditBatch `0x90`, `schema_id` 0x1201, `schema_version` 1, keyed by `stream_kind:u8, partition:u16,
+// batch_seq:u64`; MD stores these bytes verbatim, as it stores SEAM-04's page body) and the unit CP-006 delivers to R2.
+// Written by the stream's one registered sealer (T1: nv-stx-storage's `audit-sealer`, a mandatory outbox consumer,
+// SEAM-03 §3.12); WP-D0-11 (e) slice 2 (XO rulings of 7 November 2026).
+//
+// Rules (SEAM-18 §3.8, INV-TEL-05, INV-TEL-53):
+// - proto3, no `map` fields, fields in number order and proto3 defaults omitted, so the prost encoding is deterministic.
+//   Only canonical bytes decode (an unknown field, a default written out, fields out of order or a repeated singular
+//   field is refused), and a decoded batch is never re-encoded for storage or export.
+// - `events` (field 15) holds the exact stored event bytes (each a canonical `AuditEvent`, ≤ 12 KiB), in audit
+//   sequence order; `events_digest` = SHA-256 over `u32be(len) ‖ bytes` of each, in that order; never a re-encoding.
+// - `batch_digest` = SHA-256 over the canonical encoding of this message with only fields 1-8 set (`stream` through
+//   `prev_batch_digest`), so it covers the stream, the sequence ranges, the source range, the count and both digests.
+// - `prev_batch_digest` is the `batch_digest` of `batch_seq - 1` in the same stream, all zero (32 B) for `batch_seq` 1.
+// - `seal_input` = "nv-stx audit-seal v1" ‖ `batch_digest` ‖ `sealed_by.sealer_cert_sha256` ‖ i64be(`sealed_unix_ns`)
+//   ‖ the canonical encoding of `clock`; `signature` is ECDSA P-256/SHA-256 (DER) over it by the sealer's `svc` leaf
+//   (SEAM-13 §3.19.2 use `audit-seal`). An unsigned batch (no qualifying leaf, OD-TEL-22) has no `signature` and
+//   `sealer_cert_sha256` all zero; a reader reports it as unsigned, never as verified.
+// - Sizes: a batch closes at 256 events, or with the event that brings its events to 256 KiB or more (each event
+//   ≤ 12 KiB, so ≈ 272 KiB at most with a chain, SEAM-18 §3.8 "Size"); the whole encoded batch, chain included, ≤ 1 MiB.
+// - Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.audit.v1;
+
+import "telemetry/audit-event.v1.proto";
+
+message AuditBatch {
+  AuditStreamRef stream = 1;                    // required; T1: namespace scope, 2-byte BE partition
+  uint64 batch_seq = 2;                         // >= 1, contiguous per stream
+  uint64 first_audit_seq = 3;                   // >= 1; = the previous batch's last_audit_seq + 1
+  uint64 last_audit_seq = 4;                    // = first_audit_seq + event_count - 1
+  SourceRange source_range = 5;                 // required: the source positions this batch scanned
+  uint32 event_count = 6;                       // 1..=256, = the number of `events`
+  bytes events_digest = 7;                      // 32 B
+  bytes prev_batch_digest = 8;                  // 32 B; all zero for batch_seq 1
+  bytes batch_digest = 9;                       // 32 B
+  SealedBy sealed_by = 10;                      // required
+  int64 sealed_unix_ns = 11;                    // the sealer's clock; its quality is `clock`
+  ClockQualityStamp clock = 12;                 // required
+  bytes signature = 13;                         // DER, absent for an unsigned batch
+  repeated bytes sealer_cert_chain = 14;        // [leaf DER, svc-issuing CA DER], ≤ 4 KiB; §3.8 "Certificate archive"
+  repeated bytes events = 15;                   // the exact event bytes, audit sequence order
+}
+
+// The positions scanned, so a reader checks completeness against the source: for T1 every audit-class outbox event in
+// (partition, first_order..=last_order) appears exactly once in `events` (SEAM-18 §3.8 "Verification"). Other streams'
+// ranges are compatible additions to the oneof.
+message SourceRange {
+  oneof range {                                 // exactly one
+    OutboxRange outbox = 1;
+  }
+}
+
+message OutboxRange {
+  uint32 partition = 1;                         // <= 0xFFFF, equal to the stream's partition
+  uint64 first_order = 2;                       // >= 1
+  uint64 last_order = 3;                        // >= first_order
+}
+
+// SEAM-18 §3.8 `sealed_by`: the sealing instance (SEAM-02 `ServiceInstanceRef { node, role }`, mirrored field for field
+// as in SEAM-08's envelope, never imported), the identity key it signed with and the exact certificate.
+message SealedBy {
+  bytes node_id = 1;                            // 16 B NodeId, not all zero; required
+  uint32 role = 2;                              // SEAM-02 ServiceRole code; T1: 3 (Storage)
+  bytes identity_key_id = 3;                    // the SEAM-13 key ID of the signing leaf; empty when unsigned
+  bytes sealer_cert_sha256 = 4;                 // 32 B: SHA-256 of the signing leaf's DER; all zero when unsigned
+}
