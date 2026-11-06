@@ -21,9 +21,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use nv_stx_object_io::pipeline::export::{StageLineExporter, StageSource};
+use nv_stx_telemetry::log::{Producer, encode_event};
 use nv_stx_telemetry::stage::RunLabel;
 
 /// The spool subtree under a pool mount (SEAM-19 0.46 §3.9 spool rule).
@@ -36,6 +38,12 @@ pub(crate) const SPOOL_FILE_CAP: u64 = 4 << 20;
 pub(crate) const EXPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// The run label on every line.
 const RUN: &str = "storage";
+
+/// WP-D0-11 PR-3: the `nvstx.log.v1` file in the spool directory.
+pub(crate) const LOG_FILE: &str = "log.v1.jsonl";
+/// The size at which the log file is rotated: the log holds at most twice this, so the spool's two files together stay
+/// at most 12 MiB, inside the 16 MiB state budget (OD-TEL-17).
+pub(crate) const LOG_FILE_CAP: u64 = 2 << 20;
 
 /// The spool directory of the pool at `mount`.
 pub(crate) fn spool_dir(mount: &Path) -> PathBuf {
@@ -121,6 +129,84 @@ impl Write for SpoolFile {
     }
 }
 
+/// Where the process's `nvstx.log.v1` lines go (WP-D0-11 PR-3): stderr until [`attach_log`] names the spool, then the
+/// spool's rotated log file. A write error drops the file and the lines go back to stderr: loss stays visible.
+#[derive(Debug)]
+pub(crate) struct LogSink(Mutex<Option<SpoolFile>>);
+
+impl LogSink {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn write_line(&self, line: &[u8]) {
+        let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(f) = file.as_mut() {
+            if f.write_all(line).is_ok() {
+                return;
+            }
+            *file = None;
+        }
+        let _ = io::stderr().write_all(line);
+    }
+
+    /// Sends the following lines to the log file in `dir`.
+    ///
+    /// # Errors
+    /// The spool cannot be opened; the lines stay on stderr.
+    pub(crate) fn attach(&self, dir: &Path) -> io::Result<()> {
+        let f = SpoolFile::open(dir, LOG_FILE, LOG_FILE_CAP)?;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
+        Ok(())
+    }
+}
+
+/// The process's log sink, which the bed build's subscriber writes through.
+pub(crate) static LOG: LogSink = LogSink::new();
+
+/// Sends the process's log lines to the spool of the pool at `mount`.
+///
+/// # Errors
+/// The spool cannot be opened; the lines stay on stderr.
+pub(crate) fn attach_log(mount: &Path) -> io::Result<()> {
+    LOG.attach(&spool_dir(mount))
+}
+
+/// The bed build's subscriber layer: each event as one `nvstx.log.v1` line into a [`LogSink`] (SEAM-18 §3.4; the
+/// encoder and its sensitivity filter are `nv_stx_telemetry::log`).
+#[derive(Debug)]
+pub(crate) struct LogLayer {
+    sink: &'static LogSink,
+    start: Instant,
+}
+
+impl LogLayer {
+    pub(crate) fn new(sink: &'static LogSink) -> Self {
+        Self {
+            sink,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLayer {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "SEAM-18 §3.4 `ts` is the producer's wall clock, informational: the bed-only record says `clk` unqualified; SEAM-06 TrustedTime is not wired to the log"
+    )]
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let producer = Producer {
+            svc: "storage",
+            boot: 0,
+        };
+        let mono = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut line = String::with_capacity(512);
+        encode_event(&mut line, event, producer, SystemTime::now(), mono);
+        line.push('\n');
+        self.sink.write_line(line.as_bytes());
+    }
+}
+
 /// Starts the stage-line exporter of `sources` into the spool of the pool at `mount`, every `interval`.
 ///
 /// # Errors
@@ -201,6 +287,34 @@ mod tests {
         assert_eq!(old.len() % 30, 0);
         assert_eq!(cur.last(), Some(&(b'a' + 9)));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// PR-3: events go through the layer as `nvstx.log.v1` lines into the attached spool file, and a credential field
+    /// reaches it only as `[redacted]`.
+    #[test]
+    fn log_events_reach_the_spool_as_nvstx_log_v1_lines() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let mount = scratch("log");
+        let sink: &'static LogSink = Box::leak(Box::new(LogSink::new()));
+        sink.attach(&spool_dir(&mount)).unwrap();
+        let sub = tracing_subscriber::registry().with(LogLayer::new(sink));
+        tracing::subscriber::with_default(sub, || {
+            tracing::warn!(
+                error = "disk full",
+                credential = "AKIASECRET",
+                "the PUT was refused"
+            );
+        });
+        let text = fs::read_to_string(spool_dir(&mount).join(LOG_FILE)).unwrap();
+        let line = text.lines().next().unwrap();
+        assert!(line.starts_with("{\"schema\":\"nvstx.log.v1\""), "{line}");
+        assert!(
+            line.contains("\"sev\":\"WARN\"") && line.contains("\"svc\":\"storage\""),
+            "{line}"
+        );
+        assert!(line.contains("\"error\":\"disk full\""), "{line}");
+        assert!(!line.contains("AKIASECRET"), "{line}");
+        let _ = fs::remove_dir_all(&mount);
     }
 
     /// A symlink at the spool directory or file is refused, never followed.

@@ -63,17 +63,21 @@ fn main() -> ExitCode {
     ExitCode::from(run(std::env::args_os().skip(1)))
 }
 
-/// The bed's stderr log (XO ruling, 6 November 2026), bed builds only: a fmt subscriber on stderr whose env filter is
-/// `RUST_LOG`, else `info`. A product build installs no subscriber and links none (tests/bed_log.rs), so its events are
-/// still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
+/// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November
+/// 2026): one `nvstx.log.v1` JSON line per event (SEAM-18 §3.4), env filter `RUST_LOG`, else `info`. Lines go to
+/// stderr until the pool opens, then to the bounded file `<mount>/nv-stx-spool/storage/log.v1.jsonl`
+/// ([`pools::spool::LogSink`]). A product build installs no subscriber and links none (tests/bed_log.rs), so its events
+/// are still written nowhere until SEAM-18's `nv-stx-runtime` sink exists.
 #[cfg(feature = "bed-config-source")]
 fn install_bed_log() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     // Installed once, first thing; a failed install leaves the events unwritten, as in a product build
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(pools::spool::LogLayer::new(&pools::spool::LOG))
         .try_init();
 }
 
