@@ -248,6 +248,7 @@ fn pipeline(
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
+        exec: None,
         probe: Probe::default(),
     }
 }
@@ -302,7 +303,16 @@ fn answers_probed(
         let mut out = Vec::new();
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
-            out.push(p.answer(&facts(sni), &head, mint(), deadline).await);
+            out.push(
+                p.answer(
+                    &facts(sni),
+                    &head,
+                    mint(),
+                    deadline,
+                    &mut tokio::io::empty(),
+                )
+                .await,
+            );
         }
         let probed = Probed {
             accepted: p.probe.accepted.lock().unwrap().clone(),
@@ -968,7 +978,7 @@ fn signature_mismatch_reference(head: &[u8]) -> Answer {
         head_only: target.head_only,
         keep_alive: p.keep_alive() && matches!(p.framing(), Framing::None | Framing::Length(0)),
         stage: Stage::Authn,
-        code,
+        code: code.into(),
         op: Some(p.op()),
     }
 }
@@ -1224,11 +1234,12 @@ fn root_trace_is_the_request_id_with_namespace_scope_no_parent_no_flags() {
     }
 }
 
-/// K2 condition (2) (plan revision 5; nv-stx, SEAM-01): the lb issues no capability before P5-3d-3b. Every `.rs`
-/// file under this crate's `src/` is read at test time; none names the kernel issuer or its request type. The needles
-/// are split here so this file does not match itself. Removed in 3b, which adds the call.
+/// K2 condition (2) (plan revision 5; nv-stx, SEAM-01), as 3b (pilot goal 1) adds the call: the lb issues a capability
+/// only in the relay, after `from_s3` built the request's authority. Every `.rs` file under this crate's `src/` is read
+/// at test time; only `pipeline/relay.rs` names the kernel issuer or its request type. The needles are split here so
+/// this file does not match itself.
 #[test]
-fn p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b() {
+fn p5_3d_3b_the_lb_issues_a_capability_only_in_the_relay() {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).expect("harness: read src") {
             let p = e.unwrap().path();
@@ -1249,16 +1260,24 @@ fn p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b() {
         concat!("Issue", "Request"),
     ];
     let mut read_answer = false;
+    let mut in_relay = 0usize;
     for f in &files {
         let text = std::fs::read_to_string(f).unwrap();
-        read_answer |= text.contains("pub(crate) async fn answer(");
+        read_answer |= text.contains("pub(crate) async fn answer<");
+        let relay = f.ends_with("pipeline/relay.rs");
         for n in needles {
-            assert!(!text.contains(n), "{} names {n}", f.display());
+            if relay {
+                in_relay += usize::from(text.contains(n));
+            } else {
+                assert!(!text.contains(n), "{} names {n}", f.display());
+            }
         }
     }
-    // the scan read the real sources (the pipeline's entry point among them), so a pass is not an empty walk
+    // the scan read the real sources (the pipeline's entry point and the relay among them), so a pass is not an empty
+    // walk
     assert!(files.len() > 20, "harness: {} files", files.len());
     assert!(read_answer, "harness: the pipeline's source was not read");
+    assert_eq!(in_relay, 2, "the relay names the issuer and its request");
 }
 
 /// Fix round 3 (SEAM-14 owner review MED-3): SEAM-14 §3.8 binding check 6 at the lb. Every key here is the bucket
@@ -1538,15 +1557,15 @@ fn ct_s3_50_a_selected_or_missing_evaluator_is_never_owner_only() {
     provider.selection = Sel::Provider;
     let (a, _) = one("p-sel", provider, get_own());
     assert_eq!(
-        (a.response.status, a.code),
-        (503, auz::AUZ_EVALUATOR_UNAVAILABLE)
+        (a.response.status, a.code.error()),
+        (503, Some(auz::AUZ_EVALUATOR_UNAVAILABLE))
     );
     let mut missing = world();
     missing.selection = Sel::Missing;
     let (a, _) = one("p-sel-missing", missing, get_own());
     assert_eq!(
-        (a.response.status, a.code),
-        (503, auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        (a.response.status, a.code.error()),
+        (503, Some(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         "no field 6: malformed, CP-019's failure (fix round 3, LOW-1)"
     );
     // PRESERVE: explicit none is owner-only, which decides both ways (the owner row above)

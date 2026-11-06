@@ -768,7 +768,9 @@ pub fn validate_accepted(
             let h = need(&a.head, "head")?;
             id(&h.internal_generation, "head.internal_generation")?;
             bounded(&h.representation, 0, MAX_SMALL_REF, "head.representation")?;
-            bounded(&h.etag, 1, MAX_ETAG, "head.etag")?;
+            // (pilot, goal 1) the worker's GET engine has no ETag of its own yet: an empty one is accepted, and the
+            // internal generation and length still pin the version (the lb renders the ETag ResolveRead gave it)
+            bounded(&h.etag, 0, MAX_ETAG, "head.etag")?;
         }
     }
     validate_grants(&a.windows)?;
@@ -829,7 +831,9 @@ pub fn validate_event(e: &px::StreamEvent, window_size: u32) -> Result<()> {
             if w.len == 0 || w.len > window_size {
                 return Err(ExecError::Length { field: "len" });
             }
-            if !w.window.is_empty() {
+            // (pilot, goal 1) the bytes ride inline on the exec stream until the SEAM-09 payload channel is wired: a
+            // window is either empty (framed on the payload channel) or exactly its `len` bytes, never anything else
+            if !w.window.is_empty() && usize::try_from(w.len).ok() != Some(w.window.len()) {
                 return Err(ExecError::Unexpected { field: "window" });
             }
             // Offsets use checked 64-bit arithmetic (SEAM-08 §3.5)

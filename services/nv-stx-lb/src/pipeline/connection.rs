@@ -212,6 +212,7 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
                 buf.get(..len).unwrap_or_default(),
                 request_id,
                 deadline,
+                &mut tls,
             )
             .await;
         // the head may carry an Authorization value (secret-class, SEAM-08 INV-RPC-19): wiped after its last use. The

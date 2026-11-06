@@ -14,6 +14,7 @@ use nv_stx_locks::time::QualifiedNow;
 use nv_stx_s3::adapter::{
     BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, Fed, FinalValidation,
     Framing, ParsedParts, ParsedRequest, ProtocolAdapter, S3Error, S3ProtocolAdapter, S3Response,
+    SuccessOutcome,
 };
 use nv_stx_s3::op::{
     Addressing, AuthForm, BodyPlan, GetArgs, NormalizedOperation, OperationArgs, PayloadMode,
@@ -950,6 +951,109 @@ impl S3ProtocolAdapter for Cp021Adapter {
             body: body.into_bytes(),
         }
     }
+
+    fn render_success(&self, outcome: SuccessOutcome<'_>, request_id: &RequestId) -> S3Response {
+        // SEAM-07 INV-S3-40: every response carries x-amz-request-id, the canonical rq_ text of the RequestId
+        let mut headers = vec![("x-amz-request-id", request_id.to_text())];
+        // SEAM-07 INV-S3-39: only stored, client-facing values; a value that is not a safe header value is not rendered
+        let mut push = |name: &'static str, v: &[u8]| {
+            if let Some(s) = header_value(v) {
+                headers.push((name, s));
+            }
+        };
+        match outcome {
+            SuccessOutcome::PutObject { etag, version_id } => {
+                push("ETag", etag);
+                if let Some(v) = version_id.filter(|v| !v.is_empty()) {
+                    push("x-amz-version-id", v);
+                }
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: Vec::new(),
+                }
+            }
+            SuccessOutcome::GetObject {
+                etag,
+                content_type,
+                last_modified_ms,
+                version_id,
+                body,
+            } => {
+                push("ETag", etag);
+                if !content_type.is_empty() {
+                    push("Content-Type", content_type);
+                }
+                if let Some(v) = version_id.filter(|v| !v.is_empty()) {
+                    push("x-amz-version-id", v);
+                }
+                headers.push(("Last-Modified", http_date(last_modified_ms)));
+                headers.push(("Accept-Ranges", "bytes".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body,
+                }
+            }
+        }
+    }
+}
+
+/// A stored value as a header value: visible ASCII and spaces only, else `None` (never a CR, LF or control byte).
+fn header_value(v: &[u8]) -> Option<String> {
+    if v.iter().all(|b| *b == b' ' || b.is_ascii_graphic()) {
+        core::str::from_utf8(v).ok().map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+/// RFC 9110 §5.6.7 IMF-fixdate of Unix milliseconds (UTC), e.g. `Thu, 05 Nov 2026 23:14:00 GMT`.
+fn http_date(ms: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = ms / 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // H. Hinnant's civil_from_days, for days since 1970-01-01 (non-negative here); every step is bounded by the
+    // u64 milliseconds input, so saturating arithmetic never actually saturates
+    let z = days.saturating_add(719_468);
+    let era = z / 146_097;
+    let doe = z.saturating_sub(era.saturating_mul(146_097));
+    let yoe = doe
+        .saturating_sub(doe / 1460)
+        .saturating_add(doe / 36_524)
+        .saturating_sub(doe / 146_096)
+        / 365;
+    let doy = doe.saturating_sub(
+        yoe.saturating_mul(365)
+            .saturating_add(yoe / 4)
+            .saturating_sub(yoe / 100),
+    );
+    let mp = doy.saturating_mul(5).saturating_add(2) / 153;
+    let d = doy
+        .saturating_sub(mp.saturating_mul(153).saturating_add(2) / 5)
+        .saturating_add(1);
+    let month0 = if mp < 10 {
+        mp.saturating_add(2)
+    } else {
+        mp.saturating_sub(10)
+    };
+    let y = yoe
+        .saturating_add(era.saturating_mul(400))
+        .saturating_add(u64::from(month0 <= 1));
+    let wd = DAYS
+        .get(usize::try_from(days % 7).unwrap_or(0))
+        .copied()
+        .unwrap_or("Thu");
+    let mon = MONTHS
+        .get(usize::try_from(month0).unwrap_or(0))
+        .copied()
+        .unwrap_or("Jan");
+    format!("{wd}, {d:02} {mon} {y:04} {h:02}:{m:02}:{s:02} GMT")
 }
 
 /// The validator of a single-shot body (signed digest or `UNSIGNED-PAYLOAD`).

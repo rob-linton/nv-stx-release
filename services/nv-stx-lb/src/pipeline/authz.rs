@@ -353,6 +353,10 @@ pub(crate) struct Decided {
     pub(crate) accepted: AcceptedDecision,
     /// The cross-checked input of `AuthenticatedNamespaceAuthority::from_s3`.
     pub(crate) input: S3AuthorityInput,
+    /// The bucket's context, from the same read as the accepted guards (the request context's bucket).
+    pub(crate) bucket: nv_stx_types::context::BucketContext,
+    /// The namespace's authority view, from the same read (the EXEC envelope scope and the token's provider profile).
+    pub(crate) view: nv_stx_metadata::lb_adapter::NamespaceAuthorityView,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -508,5 +512,10 @@ pub(crate) fn decide(
     // SEAM-14 INV-AUZ-21: the kernel accepts the decision before any request context exists
     let accepted =
         accept_decision(&input, &snap.guards, &target, &action, &decision).map_err(accept_code)?;
-    Ok(Decided { accepted, input })
+    Ok(Decided {
+        accepted,
+        input,
+        bucket: bucket.clone(),
+        view: view.clone(),
+    })
 }

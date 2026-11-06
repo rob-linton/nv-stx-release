@@ -966,6 +966,10 @@ pub(crate) struct Ready {
     permit_key: Option<PermitKey>,
     /// Storage as verified at HELLO_ACK, for P5-3d-3's capability holder.
     storage: StorageFacts,
+    /// The lb's own instance as its HELLO named it (a capability's issuer, a permit's issuer).
+    own: InstanceRef,
+    /// The lb's own admission (its HELLO `admission_ref`).
+    own_admission: AdmissionRef,
 }
 
 /// What a completed handshake yields.
@@ -974,6 +978,63 @@ struct Handshake {
     cap_key: SessionCapKey,
     permit_key: Option<PermitKey>,
     storage: StorageFacts,
+    own: InstanceRef,
+}
+
+/// The part of a Ready session the session task runs ([`streams`]): the socket, the machine and the parameters.
+pub(crate) struct Live {
+    conn: Conn,
+    negotiated: Negotiated,
+}
+
+/// What the exec path takes from a Ready session before the task owns its socket (pilot, goal 1): the capability key
+/// its tokens are minted under, storage's permit key and storage's verified facts (the capability holder).
+pub(crate) struct ExecPeer {
+    /// SEAM-14 §3.15.1: the session's capability key.
+    pub(crate) cap_key: SessionCapKey,
+    /// SEAM-08 §3.6 rule 14: the session's permit key, when storage sent one.
+    pub(crate) permit_key: Option<PermitKey>,
+    /// Storage as verified at HELLO_ACK.
+    pub(crate) storage: StorageFacts,
+    /// The lb's own instance as its HELLO named it: a capability's and a permit's issuer.
+    pub(crate) own: InstanceRef,
+    /// The lb's own admission (its HELLO `admission_ref`): the request context's issuer.
+    pub(crate) own_admission: AdmissionRef,
+}
+
+impl core::fmt::Debug for ExecPeer {
+    // SEAM-08 INV-RPC-19: neither key reaches a diagnostic
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExecPeer")
+            .field("cap_key_id", &self.cap_key.key_id())
+            .field("storage", &self.storage)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Ready {
+    /// Splits the session into the task's part and the exec path's part.
+    fn split(self) -> (Live, ExecPeer) {
+        let Ready {
+            conn,
+            negotiated,
+            cap_key,
+            permit_key,
+            storage,
+            own,
+            own_admission,
+        } = self;
+        (
+            Live { conn, negotiated },
+            ExecPeer {
+                cap_key,
+                permit_key,
+                storage,
+                own,
+                own_admission,
+            },
+        )
+    }
 }
 
 // P5-3d-3 builds the capability holder (nv-stx7's K-CAP `HolderFacts`, `from_verified`) from these; until then only the
@@ -1104,6 +1165,8 @@ pub(crate) async fn establish(
                 cap_key: hs.cap_key,
                 permit_key: hs.permit_key,
                 storage: hs.storage,
+                own: hs.own,
+                own_admission: me.admission_ref,
             })
         }
     }
@@ -1189,6 +1252,12 @@ async fn handshake(
     if let Some(b) = instance_id.first_mut() {
         *b |= 1;
     }
+    let own = InstanceRef {
+        id: nv_stx_types::id::InstanceId::from_bytes(instance_id)
+            .map_err(|_| SessionError::Local("the lb's instance id"))?,
+        generation: nv_stx_types::generation::InstanceGeneration::new(BED_INSTANCE_GENERATION)
+            .ok_or(SessionError::Local("the lb's instance generation"))?,
+    };
     let share = CapKeyShare::generate().map_err(|_| SessionError::Local("cap_key_share"))?;
     let our_share = share.public_share();
 
@@ -1331,6 +1400,7 @@ async fn handshake(
         cap_key,
         permit_key: ack.permit_key,
         storage: storage.facts,
+        own,
     })
 }
 
@@ -1375,7 +1445,25 @@ pub(crate) fn serve(
     r: Ready,
     stop: impl Future<Output = ()>,
 ) -> (streams::Client, impl Future<Output = Held>) {
-    streams::serve(r, stop)
+    let (live, _exec) = r.split();
+    streams::serve(live, stop)
+}
+
+/// [`serve`], also handing the exec path its part of the session (pilot, goal 1: the S3 front end's dispatch).
+#[cfg_attr(
+    not(feature = "provider-cp-021"),
+    allow(
+        dead_code,
+        reason = "the S3 front end's start path; CP-021 builds only"
+    )
+)]
+pub(crate) fn serve_exec(
+    r: Ready,
+    stop: impl Future<Output = ()>,
+) -> (streams::Client, ExecPeer, impl Future<Output = Held>) {
+    let (live, exec) = r.split();
+    let (client, task) = streams::serve(live, stop);
+    (client, exec, task)
 }
 
 pub(crate) mod streams;

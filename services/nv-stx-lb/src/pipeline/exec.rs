@@ -1,0 +1,808 @@
+//! The lb's exec client (pilot, goal 1: one S3 PUT and one GET end to end): one `PutObject` or `GetObject` relayed to
+//! the session's storage worker over the EXEC service (SEAM-08 §3.8-§3.14), ordered by
+//! `nv_stx_rpc::exec::client::Operation`, the lb's §3.14 machine.
+//!
+//! The pilot shape, agreed with the storage loop's owners (lanes nv-stx5 and nv-stx6, 6 November 2026):
+//! - `ReserveCredits` is a unary stream; its `CreditGrant` is the `Dispatch`'s credit.
+//! - `Dispatch` opens the operation's stream. Every EVENT on it, either way, is one encoded `StreamEvent`. A GET's
+//!   half closes with its `Dispatch`; a PUT's closes with its permit.
+//! - Payload bytes ride inline in `WindowPosted.window` (at most [`INLINE_WINDOW`] bytes, CRC-32C over them) until the
+//!   SEAM-09 payload channel is wired. The session's `max_frame_body` is 64 KiB, so a window is 60 KiB.
+//! - PUT: `Accepted` grants the windows; the lb posts only on a sequence it holds; storage's `WindowReleased` +
+//!   `WindowGrant` return them; then `StreamEnd` and the signed `FinalValidationPermit`; storage answers `Completed`.
+//! - GET: storage posts its windows against the session's event credits, with no window grant from the lb, then
+//!   `StreamEnd`, then `Completed`. The lb pins the head to the generation and length it resolved.
+//! - Storage serves one exec request per session at a time, so the lb runs one operation at a time ([`ExecClient`]).
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::map::rpc::{Call, decode_missing, decode_status};
+use nv_stx_errors::{Deadline, ErrorCode, HopReserve, err};
+use nv_stx_rpc::exec::client::{Operation, ResolvedHead, Step};
+use nv_stx_rpc::exec::{self, method, service};
+use nv_stx_rpc::features::{Feature, FeatureSet};
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
+use prost::Message as _;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use zeroize::Zeroizing;
+
+use crate::meta::MetaHeader;
+use crate::session::ExecPeer;
+use crate::session::streams::{Client, EventError, Inbound, Stream};
+
+/// The most payload bytes one inline window carries: the session's 64 KiB `max_frame_body` less the `StreamEvent`
+/// framing (pilot rule agreed with storage).
+pub(crate) const INLINE_WINDOW: usize = 61_440;
+/// `TransportPlan.window_size`: `validate_plan`'s minimum, a power of two, at least [`INLINE_WINDOW`].
+const PLAN_WINDOW: u32 = 65_536;
+/// `TransportPlan.initial_window_credits`.
+const PLAN_CREDITS: u32 = 4;
+/// SEAM-09 payload class of an object body.
+const PLAN_CLASS: u32 = 0x0401;
+/// SEAM-08 §3.28 `op_class`: 1 `READ`, 2 `WRITE`.
+const OP_CLASS_READ: u32 = 1;
+const OP_CLASS_WRITE: u32 = 2;
+/// How long a send waits before trying again when the stream has no event credit left.
+const CREDIT_RETRY: Duration = Duration::from_millis(2);
+
+/// Why a relayed operation failed: the code the client's error renders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExecFail {
+    /// The registered code.
+    pub(crate) code: ErrorCode,
+    /// Why, for the one log line (never a byte of a body).
+    pub(crate) rule: &'static str,
+}
+
+fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
+    ExecFail { code, rule }
+}
+
+fn internal(rule: &'static str) -> ExecFail {
+    fail(err::ERR_INTERNAL, rule)
+}
+
+/// The parts of a `Dispatch` the pipeline builds (the kernel's context claim and capability among them).
+#[derive(Debug)]
+pub(crate) struct DispatchParts {
+    /// The encoded `NormalizedOperation` (SEAM-07 §3.9.1).
+    pub(crate) op: Vec<u8>,
+    /// The `ContextClaim`, DM-CBE.
+    pub(crate) context: Vec<u8>,
+    /// The capability token.
+    pub(crate) capability: Zeroizing<Vec<u8>>,
+    /// Its `ScopedCapabilityId`.
+    pub(crate) capability_id: [u8; 16],
+    /// The original request (SEAM-08 INV-RPC-20: byte-exact).
+    pub(crate) evidence: px::OriginalRequestEvidence,
+    /// The pinned generations.
+    pub(crate) pins: px::PinnedGenerations,
+    /// The accepted decision's guard set, as carried (SEAM-08 0.14 `policy_guards`).
+    pub(crate) policy_guards: Vec<u8>,
+}
+
+/// What a committed PUT answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Committed {
+    /// The ETag, as storage stored it (quoted).
+    pub(crate) etag: Vec<u8>,
+    /// The public version ID; empty for an unversioned bucket.
+    pub(crate) public_version_id: Vec<u8>,
+}
+
+/// The lb's exec client over its one storage session.
+pub(crate) struct ExecClient {
+    session: Client,
+    peer: ExecPeer,
+    /// Storage serves one exec request per session at a time (pilot loop): one operation at a time here.
+    one: std::sync::Arc<Mutex<()>>,
+}
+
+impl core::fmt::Debug for ExecClient {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExecClient")
+            .field("peer", &self.peer)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExecClient {
+    /// The client over `session`, with the exec part of the same session.
+    pub(crate) fn new(session: Client, peer: ExecPeer) -> ExecClient {
+        ExecClient {
+            session,
+            peer,
+            one: std::sync::Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// The session's exec facts (the capability holder, the keys).
+    pub(crate) fn peer(&self) -> &ExecPeer {
+        &self.peer
+    }
+
+    /// Takes the session's one exec slot, within `h`'s deadline.
+    async fn slot(&self, h: &MetaHeader) -> Result<OwnedMutexGuard<()>, ExecFail> {
+        let until = until(h.deadline);
+        tokio::time::timeout_at(until, self.one.clone().lock_owned())
+            .await
+            .map_err(|_| {
+                fail(
+                    err::ERR_DEADLINE_EXCEEDED,
+                    "waiting for the session's exec slot",
+                )
+            })
+    }
+
+    /// The EXEC envelope of `body`, checked by the receiver's own structural rules before anything is sent.
+    fn envelope(
+        &self,
+        h: &MetaHeader,
+        m: u32,
+        body: proto::envelope::Body,
+    ) -> Result<(Zeroizing<Vec<u8>>, Duration), ExecFail> {
+        let negotiated = self.session.features();
+        // SEAM-20 INV-ERR-19: the forwarded budget is what is left of the request's deadline after this hop's reserve
+        let budget = h
+            .deadline
+            .forward(Instant::now(), &HopReserve::STANDARD)
+            .map_err(|_| fail(err::ERR_DEADLINE_EXCEEDED, "no budget left to forward"))?;
+        let e = proto::Envelope {
+            service: service::EXEC,
+            method: m,
+            required: Some(FeatureSet::EMPTY.with(Feature::CORE_V1).into()),
+            ids: Some(proto::RequestIds {
+                request_id: h.request_id.as_bytes().to_vec(),
+                route_attempt: 1,
+                // SEAM-08 INV-RPC-08: lb to storage is depth 1
+                delegation_depth: 1,
+                commit_id: Vec::new(),
+            }),
+            scope: Some(h.scope.clone()),
+            budget_ms: budget.millis(),
+            trace: h.trace.to_vec(),
+            config_generation: h.config_generation.get(),
+            ext: Vec::new(),
+            body: Some(body),
+        };
+        // SEAM-08 INV-RPC-05: the receiver's structural rules, before anything is sent
+        if let Err(x) = exec::validate_envelope(&e, negotiated) {
+            tracing::warn!(
+                method = m,
+                rule = x.name(),
+                "an EXEC request the lb built is outside SEAM-08's shape"
+            );
+            return Err(internal("an EXEC request outside its shape"));
+        }
+        Ok((
+            Zeroizing::new(e.encode_to_vec()),
+            Duration::from_millis(u64::from(budget.millis())),
+        ))
+    }
+
+    /// `ReserveCredits` for one operation of `class` (SEAM-08 INV-RPC-09): the grant ID.
+    async fn reserve(
+        &self,
+        h: &MetaHeader,
+        op: &mut Operation,
+        class: u32,
+        est_bytes: u64,
+    ) -> Result<u64, ExecFail> {
+        op.reserve().map_err(|_| internal("reserve order"))?;
+        let body = proto::envelope::Body::ReserveCredits(px::ReserveCredits {
+            op_class: class,
+            est_bytes,
+            est_cpu_us: 0,
+            namespace: h.scope.namespace.clone(),
+        });
+        let (envelope, wait) = self.envelope(h, method::RESERVE_CREDITS, body)?;
+        let first = tokio::time::timeout(wait, async {
+            let mut s = self.session.open_unary(envelope, wait).await.map_err(|_| {
+                fail(
+                    err::ERR_TRANSPORT_LOST,
+                    "the reservation stream could not open",
+                )
+            })?;
+            s.recv().await.map_err(|_| {
+                fail(
+                    err::ERR_TRANSPORT_LOST,
+                    "the session ended during the reservation",
+                )
+            })
+        })
+        .await
+        .map_err(|_| {
+            fail(
+                err::ERR_DEADLINE_EXCEEDED,
+                "no CreditGrant within the budget",
+            )
+        })??;
+        let Inbound::Response { body, end: true } = first else {
+            return Err(internal(
+                "a reservation answered with other than its terminal RESPONSE",
+            ));
+        };
+        let r = proto::ResponseEnvelope::decode(body.as_slice()).map_err(|_| {
+            fail(
+                err::ERR_MALFORMED_MESSAGE,
+                "a CreditGrant RESPONSE that does not decode",
+            )
+        })?;
+        match (wire_status(r.status), &r.body) {
+            (RpcStatus::Ok, Some(proto::response_envelope::Body::CreditGrant(g))) => {
+                op.credit_granted(g).map_err(|_| {
+                    fail(
+                        err::ERR_MALFORMED_MESSAGE,
+                        "a CreditGrant outside its shape",
+                    )
+                })?;
+                Ok(g.grant_id)
+            }
+            (RpcStatus::Ok, _) => Err(fail(
+                err::ERR_MALFORMED_MESSAGE,
+                "an OK reservation without a CreditGrant",
+            )),
+            (status, _) => {
+                // SEAM-08 INV-RPC-08: a decline is a retryable overload for the client (one worker, no alternate)
+                let _ = op.reserve_declined(status);
+                Err(peer_fail(
+                    status,
+                    r.error,
+                    "storage declined the reservation",
+                ))
+            }
+        }
+    }
+
+    /// Sends the `Dispatch` (after a grant): the operation's stream.
+    async fn dispatch(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::target_identity::Kind,
+        grant: u64,
+        read: bool,
+    ) -> Result<Stream, ExecFail> {
+        let storage = self.peer.storage.instance;
+        let d = px::Dispatch {
+            op: parts.op,
+            context: parts.context,
+            capability: parts.capability.to_vec(),
+            capability_id: parts.capability_id.to_vec(),
+            evidence: Some(parts.evidence),
+            pins: Some(parts.pins),
+            target: Some(px::TargetIdentity { kind: Some(target) }),
+            credit: Some(px::CreditRef {
+                kind: Some(px::credit_ref::Kind::GrantId(grant)),
+            }),
+            transport: Some(px::TransportPlan {
+                kind: exec::TRANSPORT_LOCAL_IPC,
+                protection: exec::PROTECTION_LOCAL_PROCESS,
+                suite: 0,
+                window_size: PLAN_WINDOW,
+                initial_window_credits: PLAN_CREDITS,
+                class: PLAN_CLASS,
+                digest_alg: exec::DIGEST_SHA256,
+                release_token: if read { random_vec(32)? } else { Vec::new() },
+            }),
+            // SEAM-08 INV-RPC-24: the chosen worker is the session's storage instance at its HELLO generation; the
+            // pilot has one candidate (§3.11 selection over one session peer)
+            route: Some(px::RouteDecisionRecord {
+                attempt: 1,
+                chosen: Some(proto::InstanceRef {
+                    instance_id: storage.id.as_bytes().to_vec(),
+                    generation: storage.generation.get(),
+                }),
+                reason: 1,
+                band_floor_us: 0,
+                band_ceiling_us: 0,
+                candidates_considered: 1,
+                fallback: 0,
+            }),
+            policy_guards: parts.policy_guards,
+        };
+        let (envelope, _) =
+            self.envelope(h, method::DISPATCH, proto::envelope::Body::Dispatch(d))?;
+        // a GET sends nothing after its Dispatch, so its half closes with it; a PUT's stays open for its body
+        self.session.open(envelope, read).await.map_err(|_| {
+            fail(
+                err::ERR_TRANSPORT_LOST,
+                "the Dispatch stream could not open",
+            )
+        })
+    }
+
+    /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
+    /// The returned [`PutStream`] takes the body.
+    pub(crate) async fn begin_put(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        bucket: Vec<u8>,
+        key: Vec<u8>,
+        declared_len: u64,
+        generation: [u8; 16],
+    ) -> Result<PutStream, ExecFail> {
+        let slot = self.slot(h).await?;
+        let mut op = Operation::put(h.scope.clone());
+        let grant = self
+            .reserve(h, &mut op, OP_CLASS_WRITE, declared_len)
+            .await?;
+        let target = px::target_identity::Kind::Put(px::PutTarget {
+            bucket,
+            key,
+            declared_len: Some(declared_len),
+            // SEAM-08 INV-RPC-37: the lb-minted write generation the capability binds
+            generation: generation.to_vec(),
+        });
+        let stream = self.dispatch(h, parts, target, grant, false).await?;
+        let mut put = PutStream {
+            stream,
+            op,
+            grants: VecDeque::new(),
+            until: until(h.deadline),
+            scope: h.scope.clone(),
+            exec: None,
+            ended: false,
+            _slot: slot,
+        };
+        put.accepted().await?;
+        Ok(put)
+    }
+
+    /// One GET of `head` (the version the lb resolved): reserve, dispatch, then storage's windows, gathered into the
+    /// body. Pilot: the body is gathered whole (`expected` bytes) before the response starts.
+    pub(crate) async fn get(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::ReadTarget,
+        head: ResolvedHead,
+        expected: u64,
+    ) -> Result<Vec<u8>, ExecFail> {
+        let _slot = self.slot(h).await?;
+        let until = until(h.deadline);
+        let mut op = Operation::read(h.scope.clone(), head, expected);
+        let grant = self.reserve(h, &mut op, OP_CLASS_READ, expected).await?;
+        let mut stream = self
+            .dispatch(
+                h,
+                parts,
+                px::target_identity::Kind::Read(target),
+                grant,
+                true,
+            )
+            .await?;
+        let cap = usize::try_from(expected).map_err(|_| {
+            fail(
+                err::ERR_UNSUPPORTED,
+                "an object larger than this host's address space",
+            )
+        })?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(cap)
+            .map_err(|_| fail(err::ERR_RESERVE_EXHAUSTED, "no memory to gather the object"))?;
+        loop {
+            let frame = recv_until(&mut stream, until).await?;
+            match frame {
+                Inbound::Event { body: b, .. } => {
+                    let e = event_of(&b)?;
+                    match e {
+                        px::stream_event::Event::Accepted(a) => match op.on_accepted(&a) {
+                            Ok(Step::HeadersMayBeSent) => {}
+                            Ok(Step::Cancel(..)) => {
+                                return Err(internal(
+                                    "storage confirmed another head than the one resolved",
+                                ));
+                            }
+                            _ => return Err(internal("an Accepted out of order")),
+                        },
+                        px::stream_event::Event::WindowPosted(w) => {
+                            check_window(&w)?;
+                            op.on_window_posted(&w).map_err(|_| {
+                                internal("a GET window out of order or past the object")
+                            })?;
+                            body.extend_from_slice(&w.window);
+                        }
+                        px::stream_event::Event::StreamEnd(e) => {
+                            op.on_stream_end(&e).map_err(|_| {
+                                internal("a StreamEnd that is not the bytes received")
+                            })?;
+                        }
+                        ref other @ (px::stream_event::Event::WindowGrant(_)
+                        | px::stream_event::Event::WindowReleased(_)) => {
+                            op.on_window_event(other)
+                                .map_err(|_| internal("a window event out of order"))?;
+                        }
+                        px::stream_event::Event::FinalValidationPermit(_) => {
+                            return Err(internal("storage sent a permit on a GET"));
+                        }
+                    }
+                }
+                Inbound::Response { body: b, .. } => {
+                    let c = completed(&b, "the GET")?;
+                    match op.on_completed(&c) {
+                        Ok(Step::Done(px::outcome::Kind::ReadDone(_))) => return Ok(body),
+                        _ => {
+                            return Err(internal(
+                                "a GET Completed that does not close the stream it ended",
+                            ));
+                        }
+                    }
+                }
+                Inbound::Cancel { .. } => {
+                    return Err(fail(err::ERR_CANCELLED, "storage cancelled the GET"));
+                }
+            }
+        }
+    }
+}
+
+/// A PUT between `Accepted` and `Completed`: the lb posts the body window by window, then finishes it.
+pub(crate) struct PutStream {
+    stream: Stream,
+    op: Operation,
+    /// The window sequences the lb holds (granted, not yet posted).
+    grants: VecDeque<u32>,
+    until: tokio::time::Instant,
+    scope: proto::EnvelopeScope,
+    exec: Option<px::ExecutionRef>,
+    /// `StreamEnd` was sent: later grants are moot.
+    ended: bool,
+    _slot: OwnedMutexGuard<()>,
+}
+
+impl core::fmt::Debug for PutStream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PutStream")
+            .field("stream", &self.stream.id())
+            .field("bytes", &self.op.bytes())
+            .field("grants", &self.grants.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PutStream {
+    /// Waits for `Accepted` (the commit ID and the first window grants).
+    async fn accepted(&mut self) -> Result<(), ExecFail> {
+        match recv_until(&mut self.stream, self.until).await? {
+            Inbound::Event { body, .. } => match event_of(&body)? {
+                px::stream_event::Event::Accepted(a) => {
+                    self.op
+                        .on_accepted(&a)
+                        .map_err(|_| internal("an Accepted outside its shape or order"))?;
+                    self.grants.extend(a.windows.iter().map(|w| w.window_seq));
+                    self.exec = a.exec;
+                    Ok(())
+                }
+                _ => Err(internal("a PUT event before Accepted")),
+            },
+            Inbound::Response { body, .. } => {
+                let r = proto::ResponseEnvelope::decode(body.as_slice()).map_err(|_| {
+                    fail(
+                        err::ERR_MALFORMED_MESSAGE,
+                        "a Dispatch RESPONSE that does not decode",
+                    )
+                })?;
+                let status = wire_status(r.status);
+                let _ = self.op.rejected_before_accepted(status);
+                Err(peer_fail(
+                    status,
+                    r.error,
+                    "storage refused the PUT before Accepted",
+                ))
+            }
+            Inbound::Cancel { .. } => Err(fail(err::ERR_CANCELLED, "storage cancelled the PUT")),
+        }
+    }
+
+    /// Applies one storage event while the body streams (a grant, a release).
+    fn on_event(&mut self, e: &px::stream_event::Event) -> Result<(), ExecFail> {
+        match e {
+            px::stream_event::Event::WindowGrant(g) => {
+                if self.ended {
+                    // a grant storage sent before it saw StreamEnd: moot (no window follows StreamEnd)
+                    return Ok(());
+                }
+                self.op
+                    .on_window_event(e)
+                    .map_err(|_| internal("a WindowGrant out of order"))?;
+                self.grants.extend(g.grants.iter().map(|w| w.window_seq));
+                Ok(())
+            }
+            px::stream_event::Event::WindowReleased(_) => self
+                .op
+                .on_window_event(e)
+                .map(|_| ())
+                .map_err(|_| internal("a WindowReleased out of order")),
+            _ => Err(internal("a storage event the PUT stream does not take")),
+        }
+    }
+
+    /// Posts one window of decoded body bytes (1 to [`INLINE_WINDOW`] of them), waiting for a grant if none is held.
+    pub(crate) async fn post(&mut self, bytes: &[u8]) -> Result<(), ExecFail> {
+        let len = u32::try_from(bytes.len())
+            .ok()
+            .filter(|l| *l > 0 && usize::try_from(*l).is_ok_and(|l| l <= INLINE_WINDOW))
+            .ok_or_else(|| internal("a window of 0 or more than INLINE_WINDOW bytes"))?;
+        while self.grants.is_empty() {
+            match recv_until(&mut self.stream, self.until).await? {
+                Inbound::Event { body, .. } => {
+                    let e = event_of(&body)?;
+                    self.on_event(&e)?;
+                }
+                Inbound::Response { body, .. } => {
+                    let r = proto::ResponseEnvelope::decode(body.as_slice()).map_err(|_| {
+                        fail(
+                            err::ERR_MALFORMED_MESSAGE,
+                            "a PUT RESPONSE that does not decode",
+                        )
+                    })?;
+                    return Err(peer_fail(
+                        wire_status(r.status),
+                        r.error,
+                        "storage ended the PUT before its body",
+                    ));
+                }
+                Inbound::Cancel { .. } => {
+                    return Err(fail(err::ERR_CANCELLED, "storage cancelled the PUT"));
+                }
+            }
+        }
+        let seq = self
+            .grants
+            .pop_front()
+            .ok_or_else(|| internal("no window grant held"))?;
+        let offset = self.op.bytes();
+        self.op
+            .window_posted(offset, len)
+            .map_err(|_| internal("a PUT window out of order"))?;
+        let ev = event(px::stream_event::Event::WindowPosted(px::WindowPosted {
+            seq,
+            logical_offset: offset,
+            len,
+            window: bytes.to_vec(),
+            crc32c: Crc32c.crc32c(bytes),
+        }));
+        send(&self.stream, ev, false, self.until).await
+    }
+
+    /// Ends the body: `StreamEnd` and the signed permit over what was posted (`md5` and `sha256` of the decoded body,
+    /// `validated` = what CP-021's validator proved), then waits for `Completed`.
+    pub(crate) async fn finish(
+        mut self,
+        peer: &ExecPeer,
+        md5: [u8; 16],
+        sha256: [u8; 32],
+        validated: u32,
+    ) -> Result<Committed, ExecFail> {
+        let key = peer
+            .permit_key
+            .as_ref()
+            .ok_or_else(|| fail(err::ERR_UNSUPPORTED, "storage sent no permit key at HELLO"))?;
+        let commit_id = self
+            .op
+            .commit_id()
+            .ok_or_else(|| internal("finish before Accepted"))?
+            .to_vec();
+        let permit = px::FinalValidationPermit {
+            permit_id: random_vec(16)?,
+            tenant: self.scope.tenant.clone(),
+            namespace: self.scope.namespace.clone(),
+            target: Some(px::PermitTarget {
+                kind: Some(px::permit_target::Kind::Put(px::PermitPut { commit_id })),
+            }),
+            exec: self.exec.clone(),
+            actual_len: self.op.bytes(),
+            digest: Some(px::Digest {
+                alg: exec::DIGEST_SHA256,
+                value: sha256.to_vec(),
+            }),
+            content_md5: md5.to_vec(),
+            checksums: Vec::new(),
+            validated,
+            // SEAM-08 INV-RPC-06: the issuer is the lb, the session peer storage verified at HELLO
+            issuer: Some(proto::InstanceRef {
+                instance_id: peer.own.id.as_bytes().to_vec(),
+                generation: peer.own.generation.get(),
+            }),
+            auth: None,
+        };
+        let events = match self.op.finish_body(permit, key) {
+            Ok(Step::Send(events)) => events,
+            _ => return Err(internal("the permit could not be signed or bound")),
+        };
+        self.ended = true;
+        let last = events.len().saturating_sub(1);
+        for (i, e) in events.into_iter().enumerate() {
+            send(&self.stream, e, i == last, self.until).await?;
+        }
+        loop {
+            match recv_until(&mut self.stream, self.until).await? {
+                Inbound::Event { body, .. } => {
+                    let e = event_of(&body)?;
+                    self.on_event(&e)?;
+                }
+                Inbound::Response { body, .. } => {
+                    let c = completed(&body, "the PUT")?;
+                    return match self.op.on_completed(&c) {
+                        Ok(Step::Done(px::outcome::Kind::Committed(o))) => Ok(Committed {
+                            etag: o.etag,
+                            public_version_id: o.public_version_id,
+                        }),
+                        _ => Err(internal("a PUT Completed that is not its commit")),
+                    };
+                }
+                Inbound::Cancel { .. } => {
+                    // SEAM-08 INV-RPC-07: after the permit the outcome is storage's; never replayed
+                    return Err(fail(
+                        err::ERR_OUTCOME_UNKNOWN,
+                        "storage cancelled the PUT after its permit",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// The deadline as a tokio instant.
+fn until(d: Deadline) -> tokio::time::Instant {
+    let now = Instant::now();
+    let left = d.remaining(now).unwrap_or_default();
+    tokio::time::Instant::from_std(now)
+        .checked_add(left)
+        .unwrap_or_else(tokio::time::Instant::now)
+}
+
+fn event(e: px::stream_event::Event) -> px::StreamEvent {
+    px::StreamEvent { event: Some(e) }
+}
+
+/// The `StreamEvent` an EVENT carries, checked by SEAM-08's structural rules.
+fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
+    let e = px::StreamEvent::decode(body).map_err(|_| {
+        fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "an EVENT that is not a StreamEvent",
+        )
+    })?;
+    exec::validate_event(&e, PLAN_WINDOW).map_err(|_| {
+        fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "a StreamEvent outside its shape",
+        )
+    })?;
+    e.event
+        .ok_or_else(|| fail(err::ERR_MALFORMED_MESSAGE, "an empty StreamEvent"))
+}
+
+/// A GET window's inline bytes: exactly `len` of them, under their CRC-32C.
+fn check_window(w: &px::WindowPosted) -> Result<(), ExecFail> {
+    if usize::try_from(w.len).ok() != Some(w.window.len()) {
+        return Err(fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "a GET window without its inline bytes",
+        ));
+    }
+    if Crc32c.crc32c(&w.window) != w.crc32c {
+        return Err(fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "a GET window whose CRC-32C does not match",
+        ));
+    }
+    Ok(())
+}
+
+/// A RESPONSE's status; a code this build does not know is the peer's protocol violation, never success.
+fn wire_status(v: u32) -> RpcStatus {
+    RpcStatus::from_wire(v).unwrap_or(RpcStatus::ProtocolViolation)
+}
+
+/// The terminal RESPONSE: `Completed`, or the peer's refusal.
+fn completed(body: &[u8], what: &'static str) -> Result<px::Completed, ExecFail> {
+    let r = proto::ResponseEnvelope::decode(body).map_err(|_| {
+        fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "a terminal RESPONSE that does not decode",
+        )
+    })?;
+    // `Body` wipes itself on drop (a META answer may hold a secret), so `Completed` is cloned out, never moved
+    match (wire_status(r.status), &r.body) {
+        (RpcStatus::Ok, Some(proto::response_envelope::Body::Completed(c))) => Ok(c.clone()),
+        (RpcStatus::Ok, _) => Err(fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "an OK terminal RESPONSE without Completed",
+        )),
+        (status, _) => {
+            tracing::debug!(what, status = ?status, "storage refused a relayed operation");
+            Err(peer_fail(status, r.error, "storage refused the operation"))
+        }
+    }
+}
+
+/// The client-facing code of a peer refusal: its `ErrorStatus` code when it carries one, else the status's own.
+fn peer_fail(
+    status: RpcStatus,
+    error: Option<proto::errors::ErrorStatus>,
+    rule: &'static str,
+) -> ExecFail {
+    if matches!(
+        status,
+        RpcStatus::DeclinedOverload | RpcStatus::DeclinedIneligible
+    ) {
+        return fail(err::ERR_RESERVE_EXHAUSTED, rule);
+    }
+    let decoded = match error {
+        Some(s) => {
+            let len = s.encoded_len();
+            decode_status(&s.into(), len, Call::Read)
+        }
+        None => decode_missing(Call::Read),
+    };
+    fail(decoded.code, rule)
+}
+
+async fn recv_until(stream: &mut Stream, until: tokio::time::Instant) -> Result<Inbound, ExecFail> {
+    tokio::time::timeout_at(until, stream.recv())
+        .await
+        .map_err(|_| {
+            fail(
+                err::ERR_DEADLINE_EXCEEDED,
+                "storage did not answer within the request's deadline",
+            )
+        })?
+        .map_err(|_| {
+            fail(
+                err::ERR_TRANSPORT_LOST,
+                "the storage session ended mid-operation",
+            )
+        })
+}
+
+/// Sends one event, waiting out a stream with no event credit left until `until`.
+async fn send(
+    stream: &Stream,
+    e: px::StreamEvent,
+    end: bool,
+    until: tokio::time::Instant,
+) -> Result<(), ExecFail> {
+    let body = Zeroizing::new(e.encode_to_vec());
+    loop {
+        match stream.send_event(body.clone(), end).await {
+            Ok(()) => return Ok(()),
+            Err(EventError::NoCredit) => {
+                if tokio::time::Instant::now() >= until {
+                    return Err(fail(
+                        err::ERR_DEADLINE_EXCEEDED,
+                        "storage returned no event credit in time",
+                    ));
+                }
+                tokio::time::sleep(CREDIT_RETRY).await;
+            }
+            Err(EventError::TooLarge) => return Err(internal("an EVENT over max_frame_body")),
+            Err(EventError::NoStream | EventError::Lost) => {
+                return Err(fail(
+                    err::ERR_TRANSPORT_LOST,
+                    "the PUT stream ended before its body",
+                ));
+            }
+        }
+    }
+}
+
+/// `n` bytes from the CSPRNG (permit IDs, the read release token), never all zero.
+fn random_vec(n: usize) -> Result<Vec<u8>, ExecFail> {
+    use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+    let mut v = vec![0u8; n];
+    SystemRandom::new()
+        .fill(&mut v)
+        .map_err(|_| internal("the system CSPRNG"))?;
+    if let Some(b) = v.first_mut() {
+        *b |= 1;
+    }
+    Ok(v)
+}

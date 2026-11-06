@@ -118,6 +118,38 @@ pub trait S3ProtocolAdapter: ProtocolAdapter {
         target: ErrorTarget,
         request_id: &RequestId,
     ) -> S3Response;
+
+    /// The success response of a served operation (pilot, goal 1): one [`SuccessOutcome`] arm per operation, each with
+    /// `x-amz-request-id` equal to `<RequestId>` (INV-S3-40). A new operation adds an arm.
+    fn render_success(&self, outcome: SuccessOutcome<'_>, request_id: &RequestId) -> S3Response;
+}
+
+/// What a served operation answers on the wire (§3.9 `OperationOutcome`, the parts a client sees), one arm per
+/// operation. Exhaustive on purpose: an added arm must be rendered by every adapter in the same change, never by a
+/// fallback.
+#[derive(Debug)]
+pub enum SuccessOutcome<'a> {
+    /// `PutObject`: `200` with the ETag as storage stored it (already quoted) and, for a versioned bucket, the version
+    /// ID.
+    PutObject {
+        /// The stored ETag bytes, rendered verbatim.
+        etag: &'a [u8],
+        /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
+    /// `GetObject`: `200` with the version's headers and its bytes.
+    GetObject {
+        /// The stored ETag bytes, rendered verbatim.
+        etag: &'a [u8],
+        /// The stored `Content-Type`; empty: none rendered.
+        content_type: &'a [u8],
+        /// The version's last-modified time, Unix milliseconds.
+        last_modified_ms: u64,
+        /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+        /// The object's bytes.
+        body: Vec<u8>,
+    },
 }
 
 /// The endpoint's lifecycle state as the lb read it (SEAM-12 §3.8.1 `EndpointState`, copied value for value; this
