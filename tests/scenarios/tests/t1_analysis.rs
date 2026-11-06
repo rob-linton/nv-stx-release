@@ -430,6 +430,46 @@ fn session_and_arm_nodata_rules() {
     done(ob);
 }
 
+/// XO ruling of 6 November 2026 (nv-stx2's PREREGISTRATION addendum): a tier whose s3-load summary counts any refused
+/// request is NoData, with its per-reason counts kept, never scored on the requests that were credited. The same
+/// windows without the refusal are scored ("meets", the base case above).
+#[test]
+fn a_tier_with_a_refused_request_is_nodata() {
+    let mut c = base(flat(4.5, 0.01), flat(4.3, 0.01));
+    c[0].refused = json!({"status-503": 1});
+    let ob = outbox("refused1", &c, |_| {}, &[]);
+    let (_, a, _) = analyse(&ob);
+    let nv = conf(&a, "nvstx", "put");
+    assert_eq!(nv["verdict"], "NoData", "{nv}");
+    assert_eq!(
+        nv["refused"],
+        json!({"status-503": 1}),
+        "the counts are kept: {nv}"
+    );
+    assert!(
+        nv["nodata"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("1 refused request(s)")),
+        "{nv}"
+    );
+    done(ob);
+    let ob = outbox(
+        "refused0",
+        &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+        |_| {},
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(
+        conf(&a, "nvstx", "put")["verdict"],
+        "meets",
+        "no refusal: scored"
+    );
+    done(ob);
+}
+
 #[test]
 fn a_read_back_failure_is_a_defect() {
     let mut c = base(flat(4.5, 0.01), flat(4.3, 0.01));
