@@ -50,7 +50,7 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     match op {
         S3OperationId::GetObject => Some("s3:GetObject"),
         S3OperationId::PutObject => Some("s3:PutObject"),
-        // SEAM-14 §3.10: HeadBucket is authorized as s3:ListBucket on the bucket
+        // HeadBucket is authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2 | S3OperationId::HeadBucket => Some("s3:ListBucket"),
         _ => None,
     }

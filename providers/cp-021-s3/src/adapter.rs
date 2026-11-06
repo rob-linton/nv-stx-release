@@ -1027,7 +1027,8 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: document,
                 }
             }
-            // SEAM-07 §3.8 row 4: the bucket exists and the caller may list it; the region is the endpoint's
+            // HeadBucket (SEAM-07 §3.8 row 4): the bucket exists and the caller may list it; the region is the
+            // endpoint's
             SuccessOutcome::HeadBucket { region } => {
                 headers.push(("x-amz-bucket-region", region.as_str().to_owned()));
                 S3Response {
