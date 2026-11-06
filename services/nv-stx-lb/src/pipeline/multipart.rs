@@ -23,7 +23,7 @@ use nv_stx_kernel::authority::capability::{IssuedCapability, op as cap_op};
 use nv_stx_kernel::ids;
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_rpc::proto::exec as px;
-use nv_stx_s3::adapter::{Framing, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome};
+use nv_stx_s3::adapter::{S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome};
 use nv_stx_s3::op::{NormalizedOperation, OperationArgs, S3OperationId};
 use nv_stx_types::context::OperationCode;
 use nv_stx_types::handle::ByteRange;
@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 
 use super::Pipeline;
 use super::exec::{DispatchParts, ExecClient};
-use super::relay::{Relay, Sink, body_key, code, declared_len, exec_err};
+use super::relay::{Relay, Sink, body_key, body_left, code, declared_len, exec_err};
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
 
@@ -151,10 +151,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 token(range, CapKind::ObjectStage)?;
                 // SEAM-07 §3.9 "Body": the re-fetched, pinned grant, never the grant cache
                 let validator = self.adapter.body_validator(r.p, r.ev, body_key(r)?)?;
-                let Framing::Length(left) = r.p.framing() else {
-                    // pilot: a Content-Length body only
-                    return Err(code(s3_codes::S3_MISSING_CONTENT_LENGTH));
-                };
+                // #819: a Content-Length part, or an HTTP-chunked aws-chunked one with its checksum trailer (botocore's
+                // default upload-part), read until the validator reports its framed end
+                let left = body_left(r)?;
                 let target = px::PartTarget {
                     bucket,
                     key,
@@ -183,10 +182,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             OperationArgs::CompleteMultipartUpload => {
                 let upload = upload_id(r.p)?;
-                // the part list: a Content-Length body, signed as any payload, at most BODY_MAX decoded bytes
-                let Framing::Length(left) = r.p.framing() else {
-                    return Err(code(s3_codes::S3_MISSING_BODY));
-                };
+                // the part list: a body signed as any payload (a Content-Length one, or #819's HTTP-chunked aws-chunked
+                // one), at most BODY_MAX decoded bytes
+                let left = body_left(r).map_err(|_| code(s3_codes::S3_MISSING_BODY))?;
                 let declared = declared_len(r.p, r.ev)?;
                 if declared == 0 {
                     return Err(code(s3_codes::S3_MISSING_BODY));

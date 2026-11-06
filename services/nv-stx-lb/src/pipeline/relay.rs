@@ -586,7 +586,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 key: key_bytes,
                 issue: &issue_with,
             };
-            return self.multipart(m, parts, &mut entropy, body).await;
+            return self
+                .multipart(m, parts, &mut entropy, body)
+                .await
+                .map(Relayed::Response);
         }
         if delete {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
