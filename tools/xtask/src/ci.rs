@@ -2,7 +2,12 @@
 //! verification-manifest rule (CT-WS-16) and the nested `plugins/` and `fuzz/` workspaces (build only).
 //!
 //! Since SEAM-01 0.54 (CT-WS-67) a run may select steps: `--only <step>` (repeatable) or `--preflight` (the static
-//! pre-flight set, no compile step). No selection runs every step of [`STEPS`] in order, as before.
+//! pre-flight set, no compile step). `--all` runs every step of [`STEPS`] in order.
+//!
+//! PROCESS: pilot (operator decision, 6 November 2026; plan-10x-pilot-speed A1): with no flag, `ci` runs
+//! [`PILOT_STEPS`] only: the builds, the tests, check-secrets, and the dependency guards that enforce the standing
+//! aws-lc-rs-only ruling (check-deps, cargo deny). The seam, schema, layering, unsafe, codegen, coverage and evidence
+//! checks are no longer merge gates; `--all` or `--only <step>` still runs them.
 
 use crate::deps::FUZZ_DENY;
 use crate::evidence::manifests_counted;
@@ -51,19 +56,55 @@ pub const STEPS: &[&str] = &[
     "fuzz (build)",
 ];
 
+/// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
+/// (x86 on the train, aarch64 on its leg), check-secrets, and the aws-lc-rs-only dependency guards (check-deps and
+/// cargo deny, with the advisory database they read). In [`STEPS`] order.
+pub const PILOT_STEPS: &[&str] = &[
+    "fmt",
+    "clippy",
+    "clippy (feature packages, all features)",
+    "test",
+    "test (feature packages, all features)",
+    "zero-provider build",
+    "cargo deny fetch (advisory database)",
+    "check-deps",
+    "check-secrets",
+    "cargo deny",
+    "cargo deny (advisory canary)",
+    "cargo deny (plugins)",
+    "cargo deny (fuzz)",
+    "plugins (build)",
+    "fuzz (build)",
+];
+
 /// CT-WS-67: the static pre-flight set (`ci --preflight`; XO order, 4 November 2026): the cheap steps that compile
-/// nothing beyond xtask itself. The build train runs it per member before the union.
+/// nothing beyond xtask itself. The build train runs it per member before the union. Under PROCESS: pilot it holds
+/// only the static steps of [`PILOT_STEPS`].
 pub const PREFLIGHT_STEPS: &[&str] = &[
     "fmt",
-    "check-seams",
-    "check-schemas",
-    "evidence validate",
     "check-secrets",
-    "verification manifest",
     "cargo deny",
     "cargo deny (plugins)",
     "cargo deny (fuzz)",
 ];
+
+/// The steps one `ci` invocation runs: `--all` is every step (`None`); `--only`/`--preflight` as [`selection`] reads
+/// them; no flag is [`PILOT_STEPS`]. `--all` with another selection flag is refused.
+pub fn resolve(only: &[String], preflight: bool, all: bool) -> Result<Option<Vec<&'static str>>> {
+    if all {
+        if preflight || !only.is_empty() {
+            bail!("ci: --all is exclusive with --only and --preflight");
+        }
+        return Ok(None);
+    }
+    Ok(Some(selection(only, preflight)?.unwrap_or_else(|| {
+        STEPS
+            .iter()
+            .copied()
+            .filter(|s| PILOT_STEPS.contains(s))
+            .collect()
+    })))
+}
 
 /// CT-WS-67: the selection of `ci --only <step>... | --preflight`, in [`STEPS`] order; `None` is every step. The two
 /// flags are mutually exclusive, and an unknown step name is refused with the valid names.
@@ -584,8 +625,8 @@ mod tests {
         v.iter().map(|x| (*x).to_owned()).collect()
     }
 
-    /// CT-WS-67 PRESERVE: no selection is every step, and `STEPS` is the 23 steps in the order a real train run printed
-    /// them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`. The
+    /// CT-WS-67 PRESERVE: no selection is every step (what `--all` runs), and `STEPS` is the 23 steps in the order a
+    /// real train run printed them, plus the advisory-database fetch main added later (CT-WS-46), which runs just before `check-deps`. The
     /// fixture is a recorded run and stays as recorded.
     #[test]
     fn ct_ws_67_no_selection_runs_every_step_in_order() {
@@ -618,7 +659,8 @@ mod tests {
         let mut got = pf.clone();
         got.sort_unstable();
         assert_eq!(got, want);
-        assert_eq!(pf.len(), 9, "the XO's nine steps");
+        assert_eq!(pf.len(), 5, "the pilot's five static steps");
+        assert!(pf.iter().all(|n| PILOT_STEPS.contains(n)), "{pf:?}");
         for c in COMPILE_STEPS {
             assert!(!pf.contains(c), "{c} compiles and is not a static step");
             assert!(STEPS.contains(c), "{c} is a ci step");
@@ -637,6 +679,46 @@ mod tests {
         );
         let e = selection(&s(&["fmt"]), true).expect_err("both flags");
         assert!(e.to_string().contains("mutually exclusive"), "{e}");
+    }
+
+    /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets and the dependency guards, in `STEPS`
+    /// order, and none of the seam, schema, layering, unsafe, codegen, coverage or evidence checks; `--all` is every
+    /// step; `--only` and `--preflight` keep their meaning; `--all` with either is refused.
+    #[test]
+    fn pilot_default_is_builds_tests_secrets_and_dependency_guards() {
+        let got = resolve(&[], false, false)
+            .expect("no flag")
+            .expect("a selection");
+        assert_eq!(got, PILOT_STEPS, "PILOT_STEPS is in STEPS order");
+        for c in COMPILE_STEPS {
+            assert!(got.contains(c), "{c} is a build or test step and must run");
+        }
+        assert!(got.contains(&"check-secrets"));
+        for gone in [
+            "check-layers",
+            "check-seams",
+            "check-unsafe",
+            "check-schemas",
+            "codegen --check",
+            "coverage-check",
+            "evidence validate",
+            "evidence validate (benchmarks)",
+            "verification manifest",
+        ] {
+            assert!(STEPS.contains(&gone), "{gone} is still a ci step for --all");
+            assert!(!got.contains(&gone), "{gone} is not a pilot merge gate");
+        }
+        assert_eq!(resolve(&[], false, true).expect("--all"), None);
+        assert_eq!(
+            resolve(&s(&["check-seams"]), false, false).expect("--only"),
+            Some(vec!["check-seams"])
+        );
+        assert_eq!(
+            resolve(&[], true, false).expect("--preflight"),
+            selection(&[], true).expect("--preflight")
+        );
+        assert!(resolve(&s(&["fmt"]), false, true).is_err());
+        assert!(resolve(&[], true, true).is_err());
     }
 
     /// CT-WS-67: `--only` is repeatable, one exact name per flag (a name may hold a comma), and runs in `STEPS` order.
