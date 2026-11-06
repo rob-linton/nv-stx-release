@@ -36,6 +36,9 @@
     "S3_PAYLOAD_MODE_NOT_IMPLEMENTED": "0x07000021 unsupported_feature no none",
     "S3_PRESIGNED_NOT_IMPLEMENTED": "0x07000022 unsupported_feature no none",
     "S3_AUTHORITY_HEADER_UNSIGNED": "0x07000023 invalid_argument no none",
-    "S3_CHUNK_FRAMING_INVALID": "0x07000024 payload_invalid no none"
+    "S3_CHUNK_FRAMING_INVALID": "0x07000024 payload_invalid no none",
+    "S3_PART_ORDER_INVALID": "0x07000025 invalid_argument no none",
+    "S3_PART_INVALID": "0x07000026 invalid_argument no none",
+    "S3_PART_TOO_SMALL": "0x07000027 limit_exceeded no none"
   }
 }

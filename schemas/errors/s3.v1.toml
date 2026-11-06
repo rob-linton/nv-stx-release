@@ -496,3 +496,45 @@ message        = "The aws-chunked body framing is malformed."
 status         = "active"
 since          = "0.6"
 source         = "[PROPOSED] SEAM-07 §3.23 ordinal 36 (C2; reviewed by the SEAM-07 and SEAM-20 owner, 5 November 2026): malformed aws-chunked framing (a header line too long, a bad size, a bad extension, a chunk signature that is not 64 lowercase hex, a missing CRLF, bytes after the final chunk, a chunk overrunning the declared decoded length); no s3 override, the payload_invalid default InvalidRequest 400 applies (SEAM-20 §3.20)"
+
+[[code]]
+name           = "S3_PART_ORDER_INVALID"
+ordinal        = 37
+kind           = "invalid_argument"
+s3             = "InvalidPartOrder"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.part_order_invalid"
+message        = "The list of parts was not in ascending order."
+status         = "active"
+since          = "0.6"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 37 (pilot multipart, XO brief 6 November 2026): a CompleteMultipartUpload part list not strictly ascending by part number (§3.15); raised by CP-021's completion-document parser"
+
+[[code]]
+name           = "S3_PART_INVALID"
+ordinal        = 38
+kind           = "invalid_argument"
+s3             = "InvalidPart"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.part_invalid"
+message        = "One or more of the specified parts could not be found or its entity tag did not match."
+status         = "active"
+since          = "0.6"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 38 (pilot multipart): a completion names a missing part or one whose ETag does not match (§3.15); raised by the storage completion"
+
+[[code]]
+name           = "S3_PART_TOO_SMALL"
+ordinal        = 39
+kind           = "limit_exceeded"
+s3             = "EntityTooSmall"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.part_too_small"
+message        = "A part other than the last is smaller than the minimum allowed size."
+status         = "active"
+since          = "0.6"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 39 (pilot multipart): a non-final part under 5 MiB at completion (§3.15, MVP §8 L578); raised by the storage completion"
