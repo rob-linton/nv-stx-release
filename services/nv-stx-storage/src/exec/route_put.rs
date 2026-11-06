@@ -1,8 +1,9 @@
 //! D9 pilot (MASTER_PLAN "INTEGRATE FIRST"): the PUT arm of the exec server loop. One admitted PUT on one Dispatch
 //! stream, served inline on the session's thread:
 //! 1. `Accepted`, carrying [`CREDITS`] window grants (`window_seq` 0..[`CREDITS`]);
-//! 2. per inline `WindowPosted`: its CRC-32C and length checked here, its bytes written through [`PutExec::window`],
-//!    then `WindowReleased { seq }` and `WindowGrant { seq + CREDITS }`;
+//! 2. per inline `WindowPosted`: its CRC-32C and length checked here, queued for the PUT's ingest thread, then at once
+//!    `WindowReleased { seq }` (the private copy, not durability) and `WindowGrant { seq + CREDITS }`; the ingest
+//!    thread writes the windows through [`PutExec::window`] in order (D9-4h, [`ingest_body`]);
 //! 3. `StreamEnd`, then the lb's `FinalValidationPermit`, re-run over a fresh view of the PUT's scope
 //!    ([`PutExec::permit_over_reads`]) and published to the metadata store through [`MdPublisher`].
 //!
@@ -191,7 +192,8 @@ where
     S: PolicyStateStore,
     G: GuardStandIns,
     Pb: Publish,
-    E: IdEntropy,
+    // the ingest thread draws record IDs (D9-4h)
+    E: IdEntropy + Send,
 {
     let write_scope = a.scope.clone();
     let mut put = PutExec::accept(
@@ -283,7 +285,7 @@ where
     S: PolicyStateStore,
     G: GuardStandIns,
     Pb: Publish,
-    E: IdEntropy,
+    E: IdEntropy + Send,
 {
     let mut accepted = put.accepted();
     // The payload-channel token (SEAM-09 §3.13) that `validate_accepted` requires of every Accepted: the pilot carries
@@ -308,15 +310,25 @@ where
         put.session_lost();
         return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
     }
+    // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
+    // only after every window before it is written durably
+    let mut next = Some(ingest_body(put, a.session, a.rt, io)?);
     loop {
-        let Ok(ev) = io.recv_event() else {
-            put.session_lost();
-            return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
+        let ev = match next.take() {
+            Some(ev) => ev,
+            None => {
+                let Ok(ev) = io.recv_event() else {
+                    put.session_lost();
+                    return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
+                };
+                ev
+            }
         };
         match ev.event {
             Some(Event::WindowPosted(w)) => {
-                // the pilot's inline window: its own length bound and checksum, before a byte reaches the engine
-                if w.window.len() > MAX_WINDOW || crc32c(&w.window) != w.crc32c {
+                // a window after the body's end: `PutExec::window` refuses it as out of order (the in-line path of
+                // before D9-4h, kept for that refusal)
+                if !window_ok(&w) {
                     put.session_lost();
                     return Err(failure(
                         RpcStatus::PayloadInvalid,
@@ -324,14 +336,7 @@ where
                     ));
                 }
                 a.rt.block_on(put.window(a.session, &w, &w.window, Instant::now()))?;
-                let released = event(Event::WindowReleased(px::WindowReleased { seq: w.seq }));
-                let grant = event(Event::WindowGrant(px::WindowGrant {
-                    grants: vec![px::WindowGrantEntry {
-                        window_seq: w.seq.wrapping_add(CREDITS),
-                        remote_window: Vec::new(),
-                    }],
-                }));
-                if !io.send_event(released) || !io.send_event(grant) {
+                if !release_and_regrant(io, w.seq) {
                     put.session_lost();
                     return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
                 }
@@ -364,6 +369,117 @@ where
                     err::ERR_MALFORMED_MESSAGE,
                 ));
             }
+        }
+    }
+}
+
+/// D9-4h: the windows the ingest thread may hold queued behind the one it is writing, about one 4 MiB record (70 of
+/// [`MAX_WINDOW`]). While it syncs a record, the session keeps taking the lb's windows into this queue instead of
+/// stalling the stream; a full queue holds the window's release back, so the lb waits (bounded memory, never a whole
+/// object).
+const INGEST_DEPTH: usize = 72;
+
+/// The pilot's inline window: its own length bound and checksum, before a byte reaches the engine.
+fn window_ok(w: &px::WindowPosted) -> bool {
+    w.window.len() <= MAX_WINDOW && crc32c(&w.window) == w.crc32c
+}
+
+/// The window's `WindowReleased` and the grant of the next sequence number; `false` when the stream is gone.
+fn release_and_regrant(io: &mut dyn StreamIo, seq: u32) -> bool {
+    let released = event(Event::WindowReleased(px::WindowReleased { seq }));
+    let grant = event(Event::WindowGrant(px::WindowGrant {
+        grants: vec![px::WindowGrantEntry {
+            window_seq: seq.wrapping_add(CREDITS),
+            remote_window: Vec::new(),
+        }],
+    }));
+    io.send_event(released) && io.send_event(grant)
+}
+
+/// Why the session stopped handing windows to the ingest thread.
+enum BodyStop {
+    /// The first event that is not a window (normally `StreamEnd`), for the caller's loop.
+    Event(Box<px::StreamEvent>),
+    /// The stream or session ended.
+    Lost,
+    /// A window over the bound or with a wrong CRC.
+    BadWindow,
+    /// The ingest thread stopped taking windows (it refused one; its error is the answer).
+    IngestEnded,
+    /// The ingest thread could not be started.
+    NoThread,
+}
+
+/// D9-4h: the PUT body. The session thread reads each window, checks it, queues it for the ingest thread and at once
+/// releases it and grants the next one: the window is the session's private copy once decoded (SEAM-09 §3.11
+/// `WindowReleased`: "or finished its private copy"), so the lb's stream no longer waits on each record's
+/// `fdatasync`. The ingest thread runs [`PutExec::window`] on every window in order (digest, cut, durable record
+/// writes). The first other event is returned only after the ingest thread has written every queued window, so
+/// `StreamEnd` still finds every record durable (SEAM-05 §3.7; SEAM-04 INV-PF-11). A refused window ends the body
+/// with that refusal, exactly as the in-line path did.
+fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
+    put: &mut PutExec<'_, St, E>,
+    session: &ExecSession,
+    rt: &tokio::runtime::Handle,
+    io: &mut dyn StreamIo,
+) -> Result<px::StreamEvent, PutFailure> {
+    let (stop, written) = std::thread::scope(|sc| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(INGEST_DEPTH);
+        let ingest = &mut *put;
+        let worker = std::thread::Builder::new()
+            .name("put-ingest".into())
+            .spawn_scoped(sc, move || -> Result<(), PutRefused> {
+                for w in rx {
+                    rt.block_on(ingest.window(session, &w, &w.window, Instant::now()))?;
+                }
+                Ok(())
+            });
+        let Ok(worker) = worker else {
+            return (BodyStop::NoThread, Some(Ok(())));
+        };
+        let stop = loop {
+            let Ok(ev) = io.recv_event() else {
+                break BodyStop::Lost;
+            };
+            let w = match ev.event {
+                Some(Event::WindowPosted(w)) => w,
+                _ => break BodyStop::Event(Box::new(ev)),
+            };
+            if !window_ok(&w) {
+                break BodyStop::BadWindow;
+            }
+            let seq = w.seq;
+            if tx.send(w).is_err() {
+                break BodyStop::IngestEnded;
+            }
+            if !release_and_regrant(io, seq) {
+                break BodyStop::Lost;
+            }
+        };
+        // the queue closes, the ingest thread writes what it holds and ends
+        drop(tx);
+        (stop, worker.join().ok())
+    });
+    match (written, stop) {
+        // the ingest thread's refusal (it abandoned the PUT) comes first: it is about an earlier window
+        (Some(Err(r)), _) => Err(r.into()),
+        (Some(Ok(())), BodyStop::Event(ev)) => Ok(*ev),
+        (Some(Ok(())), BodyStop::Lost) => {
+            put.session_lost();
+            Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED))
+        }
+        (Some(Ok(())), BodyStop::BadWindow) => {
+            put.session_lost();
+            Err(failure(
+                RpcStatus::PayloadInvalid,
+                dm::DM_MALFORMED_ENCODING,
+            ))
+        }
+        // a panic in the ingest thread, a thread that could not start, or one that stopped without a refusal
+        (None, _) | (Some(Ok(())), BodyStop::IngestEnded | BodyStop::NoThread) => {
+            tracing::error!("storage: the PUT's ingest thread ended without an answer");
+            put.session_lost();
+            Err(failure(RpcStatus::Internal, err::ERR_INTERNAL))
         }
     }
 }
