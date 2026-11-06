@@ -67,5 +67,5 @@ pub struct RecurringFee {
     pub amount: Money,
 }
 
-/// `LEDGER_INTERVAL_MS` (§3.28): 1 h, UTC aligned.
-pub const LEDGER_INTERVAL_MS: i64 = 3_600_000;
+/// `LEDGER_INTERVAL_MS` (§3.28): 1 h, UTC aligned; the ledger identity's one definition (§3.27, `families.v1.toml`).
+pub use nv_stx_billing::family::LEDGER_INTERVAL_MS;
