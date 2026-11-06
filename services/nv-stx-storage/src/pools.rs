@@ -62,7 +62,8 @@ pub(crate) const GET_READAHEAD: usize = 4;
 /// The GET engine's read path.
 ///
 /// `read_workers` is the process-wide count of store reads in flight: each read worker runs one synchronous
-/// `read_record` under `block_in_place`, which holds one of the read runtime's blocking threads (asserted below). 16
+/// `read_record` and the record verifier in one `block_in_place`, which holds one of the read runtime's blocking
+/// threads (asserted below); the verify workers only pass the verified lease on. 16
 /// lifts c32 cold towards MinIO: b1, 6 November 2026, 64 MiB GET at c32 cold, four interleaved rounds, 2 workers 358,
 /// 246, 544 and 511 MiB/s (mean 415), 8 workers mean 598, 16 workers 611, 616, 595 and 573 (mean 599), MinIO 759 and
 /// 735; c1 cold 301 and 302 at 16 against 277 and 267 at 2. Pool memory is unchanged.
@@ -96,9 +97,9 @@ const _: () = assert!(
         && GET_POOL_BYTES == 768 << 20
 );
 
-// Every read worker and every verify worker can hold a blocking thread of the read runtime at once (each runs its
-// synchronous work under `block_in_place`; `serve::run` builds the runtime with the default cap), with room left for
-// the runtime's other blocking work.
+// Every read worker can hold a blocking thread of the read runtime at once (each runs its read and verify under
+// `block_in_place`; `serve::run` builds the runtime with the default cap), with room left for the runtime's other
+// blocking work. Verify workers are counted too, so the bound holds should verify get its own hop back.
 const _: () = assert!(
     GET_READ.read_workers + GET_READ.verify_workers
         < nv_stx_runtime::service::RuntimeSpec::DEFAULT_MAX_BLOCKING_THREADS.get()

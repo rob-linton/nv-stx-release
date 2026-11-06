@@ -55,8 +55,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{
-    EncodedRecord, EncodedStore, MAX_READ_WINDOW, PfError, ReadRequest, StoreOps, StoreScope,
-    StoredRange, VerifiedBlocks,
+    EncodedStore, MAX_READ_WINDOW, ReadRequest, StoreOps, StoreScope, StoredRange, VerifiedBlocks,
 };
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
@@ -440,36 +439,35 @@ struct Fetched {
     win: Window,
 }
 
-fn fetched_bytes(f: &Fetched) -> u64 {
-    f.lease.buf().len()
-}
-
 fn verified_bytes(v: &VerifiedLease) -> u64 {
     v.buf().len()
 }
 
-/// The store's read for one window. CP-014's `read_record` is synchronous file I/O behind an async signature (it
-/// never yields), so on the multi-thread read runtime it runs under `block_in_place`: the tasks this worker has woken
-/// (the next read worker, released from the stage's shared receiver lock) are handed to another thread instead of
-/// waiting behind the read. Without it the read stage ran one read at a time whatever `read_workers` was (b1,
-/// 6 November 2026: at most one read in flight at 32 streams; 2.4 GB/s hot and 270 MiB/s cold, 64 MiB GETs). Another
-/// runtime flavour (a current-thread test runtime) awaits the read in place.
-async fn read_off_the_worker<'b, S: EncodedStore>(
+/// The read stage: one window read and verified in one hop off the worker. CP-014's `read_record` is synchronous file
+/// I/O behind an async signature (it never yields) and the record verifier is synchronous CPU work, so on the
+/// multi-thread read runtime both run under one `block_in_place`: the tasks this worker has woken (the next read
+/// worker, released from the stage's shared receiver lock) sit in its LIFO slot, which no other worker steals, and
+/// `block_in_place` moves them to the run queue and hands the core to another thread. Without it the read stage ran
+/// one read at a time whatever `read_workers` was (b1, 6 November 2026: at most one read in flight at 32 streams).
+/// Verify had a stage and a `block_in_place` of its own until D37's follow-up: that second hand-off per window cost
+/// futex wakes and parks (b1 profile, 7 November 2026: storage's `syscall` share 4.6 % → 13.2 % with #1002), so the
+/// verify stage now passes the verified lease on. Another runtime flavour (a current-thread test runtime) runs both in
+/// place.
+async fn fetch_verified<S: EncodedStore>(
     store: &S,
-    scope: &StoreScope,
-    req: ReadRequest,
-    buf: &'b mut [u8],
-) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+    pool: &HostPool,
+    win: Window,
+) -> Result<VerifiedLease, GetError> {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| h.block_on(store.read_record(scope, req, buf)))
+            tokio::task::block_in_place(|| h.block_on(fetch(store, pool, win)).and_then(verify_now))
         }
-        _ => store.read_record(scope, req, buf).await,
+        _ => fetch(store, pool, win).await.and_then(verify_now),
     }
 }
 
-/// The read stage: a lease granted from the window's own request context, filled by `read_record` under the window's
-/// own store scope.
+/// A lease granted from the window's own request context, filled by `read_record` under the window's own store scope.
+/// [`fetch_verified`] decides which thread runs it.
 async fn fetch<S: EncodedStore>(
     store: &S,
     pool: &HostPool,
@@ -490,7 +488,8 @@ async fn fetch<S: EncodedStore>(
         let buf = lease
             .spare(want)
             .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
-        let rec = read_off_the_worker(store, &win.store_scope, win.req, buf)
+        let rec = store
+            .read_record(&win.store_scope, win.req, buf)
             .await
             .map_err(|e| {
                 // SEAM-04 INV-PF-50: a covering window longer than the read window is refused by the store; the GET
@@ -533,30 +532,9 @@ async fn fetch<S: EncodedStore>(
     })
 }
 
-/// Runs `work`, synchronous CPU work with no await point, without holding up the tasks this worker has woken. On the
-/// multi-thread read runtime it runs under `block_in_place`, as [`read_off_the_worker`] does for the read: a stage
-/// worker woken here (released from the stage's shared receiver lock) sits in this worker's LIFO slot, which no other
-/// worker steals, and `block_in_place` moves it to the run queue and hands the core to another thread. Another runtime
-/// flavour (a current-thread test runtime) runs `work` in place.
-fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(work)
-        }
-        _ => work(),
-    }
-}
-
-/// The verify stage. The record verifier (the CRC over the window's bytes) is synchronous, so it runs
-/// [`off_the_worker`]: without it verify ran one window at a time whatever `verify_workers` was (nv-stx-perf,
-/// 7 November 2026, probe W2, 64 MiB hot GET: 0.93-0.96 verifies in flight with 2, 4 and 8 workers at c16 and c32, a
-/// woken verify worker waiting 565-572 µs, one verify's 0.55 ms; about 1,700 records/s whatever the GET concurrency).
-async fn verify(f: Fetched) -> Result<VerifiedLease, GetError> {
-    off_the_worker(|| verify_now(f))
-}
-
-/// The verify stage's work: the window check, the sealed record verifier over the lease's own bytes, then the
-/// narrowing to the part sent.
+/// A fetched window's verification, run by [`fetch_verified`] in the read stage's hop: the window check, the sealed
+/// record verifier over the lease's own bytes, then the narrowing to the part sent. A refused lease goes no further,
+/// so the verify, decode and emit stages only ever see verified bytes.
 fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
     let Fetched {
         lease,
@@ -740,15 +718,17 @@ impl<M: SnapshotSource> GetEngine<M> {
         let slot_bytes = pool.config().slot_bytes;
         let path = start_read_path(
             cfg,
-            fetched_bytes,
+            verified_bytes,
             verified_bytes,
             verified_bytes,
             move |w: Window| {
                 let store = Arc::clone(&store);
                 let pool = pool.clone();
-                async move { fetch(&*store, &pool, w).await }
+                async move { fetch_verified(&*store, &pool, w).await }
             },
-            verify,
+            // the record verifier ran in the read stage's hop (`fetch_verified`); the verify stage passes the verified
+            // lease on, so its meter counts the hand-on, not the CRC (the read meter's busy time now includes it)
+            |v: VerifiedLease| async move { Ok(v) },
             |v: VerifiedLease| async move { Ok(v) },
             // a window lost to a panicking stage worker is a contained panic (SEAM-01 §3.12 `Policy::Service`): its GET
             // ends with `ERR_PANIC_CONTAINED`, or `IO_STREAM_TERMINATED` once a byte left (SEAM-20 INV-ERR-15)
