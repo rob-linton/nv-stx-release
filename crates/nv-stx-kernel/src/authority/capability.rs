@@ -5,13 +5,89 @@
 //! [`issue`] turns one kernel-minted [`RequestContext`] into one token for the storage worker the lb chose, over
 //! [`nv_stx_auth::capability::mint`]. Every field the token binds about the object, scope, operation, principal, policy
 //! generation and writer fence comes from the context, never from a caller field (SEAM-14 INV-AUZ-68). What the caller
-//! supplies is only what the context cannot hold: the holder (from its verified `nvrpc/1` session), the guard set the
-//! decision was evaluated against, the provider profile and plugin binding, the time, the lifetime, the id, and a PUT's
-//! write generation.
+//! supplies is only what the context cannot hold: the holder (from its verified `nvrpc/1` session), the kernel's
+//! [`AcceptedDecision`] (the only source of the guard set and its digest, never recomputed here) with the
+//! [`AuthenticatedNamespaceAuthority`] the context was minted from, the provider profile and plugin binding, the time,
+//! the lifetime, the id, and a PUT's write generation.
 //!
-//! The rules K1-K8 (SEAM-14 §3.15) are checked before anything is minted; a refusal is `AUZ_CAPABILITY_INVALID` with
-//! nothing minted, and one `tracing::warn!` names the rule (never token, key or guard bytes). A refusal here is an lb
-//! bug: the decision path has already allowed the request.
+//! Before the rules K1-K8 (SEAM-14 §3.15), the acceptance is checked against the request (P5-3d-3a; R4-M2): the
+//! accepted decision's principal and namespace are the authority's and the context's, and its target digest is the one
+//! recomputed here from the context's bucket and key with `nv_stx_auth::decision::target_digest`. Every refusal is
+//! `AUZ_CAPABILITY_INVALID` with nothing minted, and one `tracing::warn!` names the rule (never token, key or guard
+//! bytes). A refusal here is an lb bug: the decision path has already allowed the request.
+//!
+//! An `IssueRequest` cannot be built from an accepted decision alone; it names the authority too:
+//!
+//! ```
+//! use nv_stx_auth::capability::{CapKind, CapOps};
+//! use nv_stx_kernel::authority::capability::{HolderFacts, IssueRequest};
+//! use nv_stx_kernel::authority::{AcceptedDecision, AuthenticatedNamespaceAuthority};
+//! use nv_stx_types::context::RequestContext;
+//! use nv_stx_types::generation::ProviderProfileGeneration;
+//! use nv_stx_types::handle::ByteRange;
+//! use nv_stx_types::topology::InstanceRef;
+//! fn request<'a>(
+//!     ctx: &'a RequestContext,
+//!     accepted: &'a AcceptedDecision,
+//!     authority: &'a AuthenticatedNamespaceAuthority,
+//!     holder: HolderFacts,
+//!     issuer: InstanceRef,
+//!     range: ByteRange,
+//!     provider_profile: ProviderProfileGeneration,
+//! ) -> IssueRequest<'a> {
+//!     IssueRequest {
+//!         ctx,
+//!         accepted,
+//!         authority,
+//!         write_generation: None,
+//!         range,
+//!         kind: CapKind::ObjectRead,
+//!         ops: CapOps::READ,
+//!         holder,
+//!         issuer,
+//!         provider_profile,
+//!         plugin_binding: None,
+//!         issued_at_ms: 0,
+//!         ttl_ms: None,
+//!         io: None,
+//!     }
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! // SEAM-14 INV-AUZ-68: the compiling twin above differs only in naming the authority
+//! use nv_stx_auth::capability::{CapKind, CapOps};
+//! use nv_stx_kernel::authority::capability::{HolderFacts, IssueRequest};
+//! use nv_stx_kernel::authority::AcceptedDecision;
+//! use nv_stx_types::context::RequestContext;
+//! use nv_stx_types::generation::ProviderProfileGeneration;
+//! use nv_stx_types::handle::ByteRange;
+//! use nv_stx_types::topology::InstanceRef;
+//! fn request<'a>(
+//!     ctx: &'a RequestContext,
+//!     accepted: &'a AcceptedDecision,
+//!     holder: HolderFacts,
+//!     issuer: InstanceRef,
+//!     range: ByteRange,
+//!     provider_profile: ProviderProfileGeneration,
+//! ) -> IssueRequest<'a> {
+//!     IssueRequest {
+//!         ctx,
+//!         accepted,
+//!         write_generation: None,
+//!         range,
+//!         kind: CapKind::ObjectRead,
+//!         ops: CapOps::READ,
+//!         holder,
+//!         issuer,
+//!         provider_profile,
+//!         plugin_binding: None,
+//!         issued_at_ms: 0,
+//!         ttl_ms: None,
+//!         io: None,
+//!     }
+//! }
+//! ```
 //!
 //! **No binding escapes.** The SEAM-02 `CapabilityBinding` the token binds is built and dropped inside [`issue`]; the
 //! result holds only the id and the token bytes:
@@ -40,22 +116,21 @@
 //! ```
 
 use nv_stx_auth::capability::{
-    CapKind, CapOps, DEFAULT_TTL_MS, HolderBinding, MAX_TTL_MS, MintRequest, SessionCapKey,
-    guard_digest, mint,
+    CapKind, CapOps, DEFAULT_TTL_MS, HolderBinding, MAX_TTL_MS, MintRequest, SessionCapKey, mint,
 };
+use nv_stx_auth::decision::{AuthzTarget, target_digest};
 use nv_stx_auth::error::AuthError;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, CapabilityBinding, ObjectTarget, OperationCode, RequestContext,
 };
 use nv_stx_types::generation::{BindingGeneration, ProviderProfileGeneration};
-use nv_stx_types::guard::PolicyGuardSet;
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{BindingId, InternalGenerationId, ScopedCapabilityId};
 use nv_stx_types::scope::BucketScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef, ServiceRole};
 use nv_stx_types::version::{ObjectIdentity, ObjectVersionIdentity, PublicVersionSelector};
 
-use super::SEAL;
+use super::{AcceptedDecision, AuthenticatedNamespaceAuthority, SEAL};
 
 /// The SEAM-07 §3.9 operation codes the issuer admits (K2). The registry is SEAM-07's (`nv_stx_s3::op`); the kernel
 /// has no `nv-stx-s3` edge, so CT-AUZ-68 compares these with `S3OperationId::code()` through a dev-dependency.
@@ -152,6 +227,10 @@ pub struct HolderFacts {
 pub struct IssueRequest<'a> {
     /// The kernel-minted context the decision allowed.
     pub ctx: &'a RequestContext,
+    /// The kernel's acceptance of that decision (`accept_decision`): the only source of the guard set and its digest.
+    pub accepted: &'a AcceptedDecision,
+    /// The authority the context was minted from; the acceptance must name its principal and namespace.
+    pub authority: &'a AuthenticatedNamespaceAuthority,
     /// A PUT's fresh write generation (`ids::mint::<Lb, InternalGenerationKind>`, the same bytes as SEAM-08
     /// `PutTarget.generation`, INV-AUZ-64); `None` for every resolved kind (K1).
     pub write_generation: Option<InternalGenerationId>,
@@ -165,10 +244,8 @@ pub struct IssueRequest<'a> {
     pub holder: HolderFacts,
     /// This lb kernel's SEAM-11 instance (the token header's issuer).
     pub issuer: InstanceRef,
-    /// The guard set the decision was evaluated against (the one `ReadPolicyState` answer, never re-read).
-    pub guards: &'a PolicyGuardSet,
     /// The namespace's provider profile for `ServiceRole::Storage` (SEAM-03 `PolicyStateAnswer.namespace_authority`
-    /// field 9, `storage_provider_profile_generation`, read in the same snapshot as `guards`).
+    /// field 9, `storage_provider_profile_generation`, read in the same snapshot as the accepted guards).
     pub provider_profile: ProviderProfileGeneration,
     /// The plugin binding; `None` in the zero-plugin core.
     pub plugin_binding: Option<(BindingId, BindingGeneration)>,
@@ -265,7 +342,8 @@ pub fn issue(
             binding: &binding,
             // SEAM-14 INV-AUZ-68: the principal is the context's (K6)
             principal: ctx.principal().principal,
-            guard_digest: guard_digest(req.guards),
+            // SEAM-14 INV-AUZ-21: the digest computed once at acceptance, never recomputed or taken from a caller
+            guard_digest: req.accepted.guard_digest(),
             // SEAM-14 INV-AUZ-34: the token carries the holder's admission reference
             admission: req.holder.admission,
             ops: req.ops,
@@ -290,9 +368,10 @@ pub fn issue(
     }
 }
 
-/// K1-K8 in a fixed order; the first failure refuses. Returns the lifetime and the binding.
+/// The acceptance, then K1-K8, in a fixed order; the first failure refuses. Returns the lifetime and the binding.
 fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     let ctx = req.ctx;
+    accepted_for(req)?;
     // K2: the kind has a row, and the ops and the operation are exactly that row's
     // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST is refused in v1, whichever kind asks for it
     if req.ops.contains(CapOps::LIST) || ctx.access() == AccessClass::List {
@@ -372,6 +451,52 @@ fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
         ctx.policy_generation(),
     );
     Ok((ttl_ms, binding))
+}
+
+/// The acceptance is this request's (SEAM-14 §3.11, R4-M2): the accepted principal and namespace are the authority's
+/// and the context's, and the accepted target digest is the one recomputed from the context.
+fn accepted_for(req: &IssueRequest<'_>) -> Result<(), Refused> {
+    let (ctx, accepted, authority) = (req.ctx, req.accepted, req.authority);
+    // SEAM-14 INV-AUZ-21: the decision was accepted for the authority the context was minted from
+    if accepted.principal() != authority.principal().principal
+        || accepted.scope() != authority.scope()
+    {
+        return Err(refused(
+            "acceptance",
+            "the accepted decision names another principal or namespace than the authority",
+        ));
+    }
+    // SEAM-14 INV-AUZ-68: and for the context's principal and namespace
+    if accepted.principal() != ctx.principal().principal || accepted.scope() != ctx.scope() {
+        return Err(refused(
+            "acceptance",
+            "the accepted decision names another principal or namespace than the context",
+        ));
+    }
+    // SEAM-14 INV-AUZ-21: the target digest is recomputed from the context, never taken from the caller
+    let key = match ctx.object() {
+        Some(ObjectTarget::Unresolved { key, .. }) => Some(key),
+        Some(ObjectTarget::Resolved { version, .. }) => Some(&version.identity().object().key),
+        None => None,
+    };
+    let target = match (ctx.bucket(), key) {
+        (Some(b), Some(k)) => AuthzTarget::Object(b.bucket, k.clone()),
+        (Some(b), None) => AuthzTarget::Bucket(b.bucket),
+        (None, None) => AuthzTarget::Namespace,
+        (None, Some(_)) => {
+            return Err(refused(
+                "acceptance",
+                "the context names an object without a bucket",
+            ));
+        }
+    };
+    if accepted.target_digest() != target_digest(ctx.scope(), &target) {
+        return Err(refused(
+            "acceptance",
+            "the accepted decision is for another target than the context's",
+        ));
+    }
+    Ok(())
 }
 
 /// K1: the object and version come only from the context.

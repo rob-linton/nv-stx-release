@@ -4205,6 +4205,8 @@ pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str, &str)] = &[
         "AuthenticatedPeer",
         "for_test",
     ),
+    // D36 P5-3d-3a: the kernel's acceptance for the issuer's tests (CT-AUZ-68), behind the same kernel feature
+    ("nv-stx-kernel/test-doubles", "AcceptedDecision", "for_test"),
     (
         "nv-stx-cp-019-tikv-metadata/test-doubles",
         "LbAdapterFixture",
@@ -6696,6 +6698,10 @@ mod tests {
             (
                 "AuthenticatedPeer",
                 include_str!("../../../crates/nv-stx-kernel/src/authority.rs"),
+            ),
+            (
+                "AcceptedDecision",
+                include_str!("../../../crates/nv-stx-kernel/src/authority/accept.rs"),
             ),
             (
                 "LbAdapterFixture",

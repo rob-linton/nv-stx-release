@@ -2,11 +2,14 @@
 //!
 //! A context is derived only from an [`AuthenticatedNamespaceAuthority`], never from request parts: the request can only
 //! name what the authority already covers, so a request naming another namespace is refused (INV-DM-09). The
-//! authority value has no public constructor. The credential-binding path builds it after SigV4 or session
-//! verification (SEAM-14, CP-021). Until that path exists, only tests can build one: this crate's own, and the tests of
-//! nv-stx-storage and nv-stx-object-io through the sealed `test-doubles` feature (SEAM-01 §3.5 `[mint.dev-only]`), which
-//! `check-layers` admits only on their `[dev-dependencies]` and `xtask dist` refuses in every artifact. So no product
-//! build can fabricate an authority.
+//! authority value has one product constructor, `AuthenticatedNamespaceAuthority::from_s3`, behind the feature
+//! `capabilities` (SEAM-01 `[kernel-features]`: nv-stx-lb only). It takes an [`S3AuthorityInput`] that
+//! [`S3AuthorityInput::bind`] cross-checked after SigV4 verification, and the kernel's acceptance of that request's
+//! decision, for the same principal and namespace (SEAM-14 §3.8, §3.11, CP-021; D36 P5-3d-3a). The session path
+//! arrives with its own constructor. Otherwise only tests can build one: this crate's
+//! own, and the tests of nv-stx-storage and nv-stx-object-io through the sealed `test-doubles` feature (SEAM-01 §3.5
+//! `[mint.dev-only]`), which `check-layers` admits only on their `[dev-dependencies]` and `xtask dist` refuses in every
+//! artifact. So no product build can fabricate an authority from unchecked parts.
 //!
 //! `RequestContext::mint` and the other kernel-only constructors are compiled into every crate that links the kernel
 //! (Cargo feature unification), but since SEAM-02 0.27 each takes a `&MintToken`, and only this crate can obtain one:
@@ -17,6 +20,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nv_stx_errors::Deadline;
 use nv_stx_types::DomainError;
@@ -26,12 +30,17 @@ use nv_stx_types::context::{
     StorageFormatVersion,
 };
 use nv_stx_types::generation::{
-    EndpointGeneration, NamespaceEpoch, PlacementGeneration, PolicyGeneration, WriterFenceRef,
+    CredentialGeneration, EndpointGeneration, NamespaceEpoch, PlacementGeneration,
+    PolicyGeneration, WriterFenceRef,
 };
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{BucketId, EndpointId, NamespaceId, RequestId};
-use nv_stx_types::principal::{AuthorityScope, PrincipalContext, PrincipalHome};
-use nv_stx_types::profile::NamespaceProfileRef;
+use nv_stx_types::id::{
+    BucketId, ClusterId, CredentialId, EndpointId, NamespaceId, PrincipalId, RequestId, TenantId,
+};
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
 use nv_stx_types::scope::{BucketScope, NamespaceScope};
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
@@ -55,12 +64,99 @@ pub struct AuthenticatedNamespaceAuthority {
     policy_generation: PolicyGeneration,
     storage_format: StorageFormatVersion,
     namespace_epoch: NamespaceEpoch,
+    /// The credential the request was verified with, at the generation verified; `None` for a test authority, which no
+    /// credential verified.
+    credential: Option<(CredentialId, CredentialGeneration)>,
 }
 
 impl AuthenticatedNamespaceAuthority {
     /// The authenticated namespace.
     pub fn scope(&self) -> &NamespaceScope {
         &self.scope
+    }
+
+    /// The authenticated principal.
+    pub fn principal(&self) -> &PrincipalContext {
+        &self.principal
+    }
+
+    /// The namespace policy generation the authority was established at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+
+    /// The credential the request was verified with, and the generation verified. `None` for a test authority.
+    pub fn credential(&self) -> Option<(CredentialId, CredentialGeneration)> {
+        self.credential
+    }
+
+    /// The authority of one SigV4-verified, authorized S3 request (SEAM-14 §3.8, §3.11; D36 P5-3d-3a K-AUTH). It is the
+    /// only product constructor, and it exists only with the feature `capabilities`, which SEAM-01 `[kernel-features]`
+    /// grants to nv-stx-lb alone. The input is built only by [`S3AuthorityInput::bind`], which runs the cross-checks,
+    /// and `accepted` only by [`accept_decision`], so the type enforces the order bind → accept → authority. The
+    /// principal acts under the cluster's authority, never a node's (INV-AUZ-13).
+    ///
+    /// ```
+    /// // the compiling twin of the refusal below: the bound input and the acceptance of the same request
+    /// use nv_stx_kernel::authority::{
+    ///     AcceptedDecision, AuthenticatedNamespaceAuthority, AuthorityRefusal, S3AuthorityInput,
+    /// };
+    /// fn authority(
+    ///     input: &S3AuthorityInput,
+    ///     accepted: &AcceptedDecision,
+    /// ) -> Result<AuthenticatedNamespaceAuthority, AuthorityRefusal> {
+    ///     AuthenticatedNamespaceAuthority::from_s3(input, accepted)
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// // SEAM-14 INV-AUZ-21: no authority without the kernel's acceptance of the request's decision
+    /// use nv_stx_kernel::authority::{
+    ///     AuthenticatedNamespaceAuthority, AuthorityRefusal, S3AuthorityInput,
+    /// };
+    /// fn authority(
+    ///     input: &S3AuthorityInput,
+    /// ) -> Result<AuthenticatedNamespaceAuthority, AuthorityRefusal> {
+    ///     AuthenticatedNamespaceAuthority::from_s3(input)
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// The first failing check, in this order:
+    /// 1. [`AuthorityRefusal::DecisionMismatch`] when `accepted` is for another principal or namespace than `input`:
+    ///    an acceptance of another request never authorizes this one.
+    /// 2. [`AuthorityRefusal::PrincipalFactsMissing`] when the principal's kind or home was not served: a
+    ///    `PrincipalContext` needs both, and neither is ever defaulted, so no authority (and no request context)
+    ///    exists.
+    #[cfg(feature = "capabilities")]
+    pub fn from_s3(
+        input: &S3AuthorityInput,
+        accepted: &AcceptedDecision,
+    ) -> Result<Self, AuthorityRefusal> {
+        // SEAM-14 INV-AUZ-21: the acceptance is of this request's decision: the same principal, in the same namespace
+        if accepted.principal() != input.principal || *accepted.scope() != input.scope {
+            return Err(AuthorityRefusal::DecisionMismatch);
+        }
+        // SEAM-02 INV-DM-09: the context's principal is authenticated fact; a missing kind or home is never a default
+        let (Some(kind), Some(home)) = (input.kind, input.home) else {
+            return Err(AuthorityRefusal::PrincipalFactsMissing);
+        };
+        Ok(Self {
+            scope: input.scope,
+            endpoint: Some(input.endpoint),
+            principal: PrincipalContext {
+                principal: input.principal,
+                kind,
+                home,
+                credential: input.credential,
+                authority: input.authority,
+            },
+            profile: input.profile,
+            policy_generation: input.policy_generation,
+            storage_format: input.storage_format,
+            namespace_epoch: input.namespace_epoch,
+            credential: Some((input.credential.id, input.credential.generation)),
+        })
     }
 
     /// A test authority, built from parts no credential verified. Only tests can reach it: this crate's own, and those
@@ -87,6 +183,7 @@ impl AuthenticatedNamespaceAuthority {
             policy_generation,
             storage_format,
             namespace_epoch,
+            credential: None,
         }
     }
 }
@@ -202,6 +299,382 @@ pub fn mint_request_context(
     )?;
     Ok(Arc::new(ctx))
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// K-AUTH: the authority of one SigV4-verified S3 request (SEAM-14 §3.8 credential binding; D36 P5-3d-3a).
+// ---------------------------------------------------------------------------------------------------------------
+//
+// The kernel names no nv-stx-s3 or nv-stx-metadata type, so no new kernel edge is added (SEAM-01 §3.3). nv-stx-lb
+// copies the SEAM-07 evidence, the SEAM-03 credential answer and the SEAM-03 namespace authority view into the plain
+// facts below. Only `S3AuthorityInput::bind` turns them into an input, and `from_s3` turns only that into an authority.
+// Types cannot prove that the evidence is the output of `verify` (SEAM-07's evidence type is constructible by anyone);
+// the lb's tests drive a real `verify` for that.
+
+/// Why S3 facts do not bind into an authority. Nothing is built. Each variant names the code nv-stx-lb renders; none
+/// is new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AuthorityRefusal {
+    /// The evidence, the credential answer or the policy view names another namespace or endpoint than the endpoint
+    /// binding, or the principal's home is another tenant. Rendered `AUZ_NAMESPACE_MISMATCH` (SEAM-07 INV-S3-03).
+    NamespaceMismatch,
+    /// The credential answer names another credential or principal than the evidence. Both come from the grant the
+    /// signature was verified with, so this is an lb fault: rendered `ERR_INTERNAL` and logged at error level.
+    CredentialMismatch,
+    /// The credential answer's generation is not the evidence's: the credential changed between the two. Rendered
+    /// `AUZ_POLICY_CHANGED` (retryable).
+    CredentialGenerationMismatch,
+    /// The namespace authority view is not one a baseline broker answers: a trust class other than trusted
+    /// infrastructure, or storage format 0. SEAM-03's decode already refuses both, so this is a second fence:
+    /// rendered `ERR_INTERNAL`.
+    PolicyViewInvalid,
+    /// `AuthenticatedNamespaceAuthority::from_s3` only: the principal's kind or home was not served (SEAM-03
+    /// `CredentialAnswer` carries neither yet), so no authority and no request context is built. Rendered
+    /// `DEP_NOT_READY` (503); never a default kind or home.
+    PrincipalFactsMissing,
+    /// `AuthenticatedNamespaceAuthority::from_s3` only: the accepted decision is for another principal or namespace
+    /// than the bound input. The lb accepts the decision of the same request it bound, so this is an lb fault:
+    /// rendered `ERR_INTERNAL` and logged at error level.
+    DecisionMismatch,
+}
+
+/// What CP-021's SigV4 verification established, copied field for field from SEAM-07 `VerifiedRequestEvidence`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3EvidenceFacts {
+    /// The endpoint's tenant.
+    pub tenant: TenantId,
+    /// The endpoint's namespace.
+    pub namespace: NamespaceId,
+    /// The endpoint the request arrived on.
+    pub endpoint: EndpointId,
+    /// Its generation.
+    pub endpoint_generation: EndpointGeneration,
+    /// The credential the signature was verified with.
+    pub credential: CredentialId,
+    /// Its generation.
+    pub credential_generation: CredentialGeneration,
+    /// The credential's owner.
+    pub principal: PrincipalId,
+}
+
+/// The C2 `LookupCredential` answer the signature was verified with (SEAM-03 `CredentialAnswer`), plus the owner's
+/// kind and home, which a `PrincipalContext` needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredentialFacts {
+    /// `CredentialAnswer.credential.id`.
+    pub credential: CredentialId,
+    /// `CredentialAnswer.credential.generation`.
+    pub generation: CredentialGeneration,
+    /// `CredentialAnswer.principal`.
+    pub principal: PrincipalId,
+    /// `CredentialAnswer.namespace_id`.
+    pub namespace: NamespaceId,
+    /// The owner's kind (SEAM-02 §3.6). SEAM-03 `CredentialAnswer` does not carry it yet; `None` when the caller has no
+    /// served value, and then `AuthenticatedNamespaceAuthority::from_s3` refuses (never a default).
+    pub principal_kind: Option<PrincipalKind>,
+    /// The owner's home (SEAM-02 §3.6). A tenant home must be the endpoint's tenant (INV-DM-30); `None` as for the
+    /// kind.
+    pub principal_home: Option<PrincipalHome>,
+}
+
+/// The endpoint the request arrived on, as nv-stx-lb's endpoint directory binds it (SEAM-07 `EndpointBindingRef`). Its
+/// scope is the namespace authority of every request it resolves (SEAM-07 INV-S3-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointFacts {
+    /// The endpoint and its generation.
+    pub binding: EndpointBinding,
+    /// Its tenant and namespace.
+    pub scope: NamespaceScope,
+    /// The cluster that serves the endpoint (the lb's own). An S3 request acts under its authority, never a node's.
+    pub cluster: ClusterId,
+}
+
+/// The parts of one `ReadPolicyState` answer that the authority takes. They come from the answer's namespace authority
+/// view (SEAM-03 0.25 `NamespaceAuthorityView`) and from the request it answered. Only [`CheckedPolicyFacts::check`]
+/// turns them into facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyViewParts {
+    /// The namespace the read was made for.
+    pub scope: NamespaceScope,
+    /// The endpoint and generation the `ReadPolicyState` request named.
+    pub endpoint: EndpointBinding,
+    /// `profile_id`, `profile_version` and `trust_class`.
+    pub profile: NamespaceProfileRef,
+    /// `policy_generation`: NsPolicy stripe 0 at the read timestamp.
+    pub policy_generation: PolicyGeneration,
+    /// `storage_format_version`.
+    pub storage_format: StorageFormatVersion,
+    /// `namespace_epoch`.
+    pub namespace_epoch: NamespaceEpoch,
+}
+
+/// A namespace authority view checked against the endpoint binding. [`CheckedPolicyFacts::check`] is the only
+/// constructor, so an unchecked view cannot become one:
+///
+/// ```compile_fail
+/// // SEAM-14 INV-AUZ-18: private fields; no struct literal outside the kernel
+/// let _ = nv_stx_kernel::authority::CheckedPolicyFacts {
+///     scope: unreachable!(),
+///     endpoint: unreachable!(),
+///     profile: unreachable!(),
+///     policy_generation: unreachable!(),
+///     storage_format: unreachable!(),
+///     namespace_epoch: unreachable!(),
+/// };
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckedPolicyFacts {
+    scope: NamespaceScope,
+    endpoint: EndpointBinding,
+    profile: NamespaceProfileRef,
+    policy_generation: PolicyGeneration,
+    storage_format: StorageFormatVersion,
+    namespace_epoch: NamespaceEpoch,
+}
+
+impl CheckedPolicyFacts {
+    /// Checks a view against the endpoint the request arrived on.
+    ///
+    /// # Errors
+    /// - [`AuthorityRefusal::NamespaceMismatch`]: the read was made for another namespace, or through another endpoint
+    ///   or endpoint generation.
+    /// - [`AuthorityRefusal::PolicyViewInvalid`]: the trust class is not trusted infrastructure, or the storage format
+    ///   is 0.
+    pub fn check(
+        view: PolicyViewParts,
+        endpoint: &EndpointFacts,
+    ) -> Result<Self, AuthorityRefusal> {
+        // SEAM-14 INV-AUZ-18: the view is the endpoint's namespace, read through that endpoint at its generation
+        if view.scope != endpoint.scope || view.endpoint != endpoint.binding {
+            return Err(AuthorityRefusal::NamespaceMismatch);
+        }
+        // SEAM-02 INV-DM-11: a baseline node serves only trusted-infrastructure namespaces
+        if view.profile.trust_class != TrustClass::TrustedInfrastructure
+            || view.storage_format.0 == 0
+        {
+            return Err(AuthorityRefusal::PolicyViewInvalid);
+        }
+        Ok(Self {
+            scope: view.scope,
+            endpoint: view.endpoint,
+            profile: view.profile,
+            policy_generation: view.policy_generation,
+            storage_format: view.storage_format,
+            namespace_epoch: view.namespace_epoch,
+        })
+    }
+
+    /// The namespace the view was read for.
+    pub fn scope(&self) -> &NamespaceScope {
+        &self.scope
+    }
+
+    /// The namespace policy generation at the read timestamp.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+}
+
+/// The cross-checked input of `AuthenticatedNamespaceAuthority::from_s3`. Only [`S3AuthorityInput::bind`] builds
+/// one. It has private fields and implements neither `Default` nor `Clone`.
+///
+/// ```
+/// // the compiling twin of the refusals below: the only way in is `bind` (the way out, `from_s3`, also takes the
+/// // kernel's acceptance and exists only with the feature `capabilities`)
+/// use nv_stx_kernel::authority::{
+///     AuthorityRefusal, CheckedPolicyFacts, CredentialFacts, EndpointFacts, S3AuthorityInput,
+///     S3EvidenceFacts,
+/// };
+/// fn input(
+///     e: S3EvidenceFacts,
+///     c: CredentialFacts,
+///     p: CheckedPolicyFacts,
+///     f: EndpointFacts,
+/// ) -> Result<S3AuthorityInput, AuthorityRefusal> {
+///     S3AuthorityInput::bind(e, c, p, f)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-14 INV-AUZ-18: private fields; no struct literal outside the kernel
+/// let _ = nv_stx_kernel::authority::S3AuthorityInput {
+///     scope: unreachable!(),
+///     endpoint: unreachable!(),
+///     principal: unreachable!(),
+///     kind: unreachable!(),
+///     home: unreachable!(),
+///     credential: unreachable!(),
+///     authority: unreachable!(),
+///     profile: unreachable!(),
+///     policy_generation: unreachable!(),
+///     storage_format: unreachable!(),
+///     namespace_epoch: unreachable!(),
+/// };
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-14 INV-AUZ-18: no default input
+/// let _: nv_stx_kernel::authority::S3AuthorityInput = Default::default();
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-14 INV-AUZ-18: no copy of a bound input
+/// fn copy(
+///     input: &nv_stx_kernel::authority::S3AuthorityInput,
+/// ) -> nv_stx_kernel::authority::S3AuthorityInput {
+///     input.clone()
+/// }
+/// ```
+#[derive(Debug)]
+pub struct S3AuthorityInput {
+    scope: NamespaceScope,
+    endpoint: EndpointBinding,
+    principal: PrincipalId,
+    /// The principal's kind and home as served; `None` is carried, never defaulted (`AuthenticatedNamespaceAuthority::from_s3`
+    /// refuses it).
+    kind: Option<PrincipalKind>,
+    home: Option<PrincipalHome>,
+    /// The credential the signature was verified with, at the generation verified.
+    credential: CredentialRef,
+    authority: AuthorityScope,
+    profile: NamespaceProfileRef,
+    policy_generation: PolicyGeneration,
+    storage_format: StorageFormatVersion,
+    namespace_epoch: NamespaceEpoch,
+}
+
+impl S3AuthorityInput {
+    /// Binds the three answers of one S3 request to the endpoint it arrived on (K-AUTH conditions 2-4).
+    ///
+    /// The checks run in this order, and the first failure is returned:
+    /// 1. The namespace is the endpoint binding's. The evidence names that tenant, namespace, endpoint and endpoint
+    ///    generation. The credential answer names that namespace. The checked policy view was read for that namespace
+    ///    through that endpoint. A served tenant home is that tenant (a `System` home passes on any tenant's endpoint;
+    ///    membership is binding check 4's, outside this function). An unserved kind or home binds (logged: the
+    ///    process's first occurrence at warn, later ones at debug), and `AuthenticatedNamespaceAuthority::from_s3` then
+    ///    refuses it.
+    /// 2. The credential answer is the one the evidence was verified with: the same credential and principal, then the
+    ///    same generation.
+    /// 3. The policy view is a [`CheckedPolicyFacts`]. The type enforces this: an unchecked view cannot be passed.
+    ///
+    /// The principal acts under the cluster's authority (`endpoint.cluster`), never a node's.
+    ///
+    /// # Errors
+    /// [`AuthorityRefusal::NamespaceMismatch`], [`AuthorityRefusal::CredentialMismatch`] or
+    /// [`AuthorityRefusal::CredentialGenerationMismatch`].
+    pub fn bind(
+        evidence: S3EvidenceFacts,
+        credential: CredentialFacts,
+        policy: CheckedPolicyFacts,
+        endpoint: EndpointFacts,
+    ) -> Result<Self, AuthorityRefusal> {
+        let scope = endpoint.scope;
+        // SEAM-14 INV-AUZ-18: the namespace comes from the endpoint binding; the evidence must name it
+        if evidence.tenant != scope.tenant
+            || evidence.namespace != scope.namespace
+            || evidence.endpoint != endpoint.binding.endpoint
+            || evidence.endpoint_generation != endpoint.binding.generation
+        {
+            return Err(AuthorityRefusal::NamespaceMismatch);
+        }
+        // SEAM-14 INV-AUZ-18: the credential belongs to the endpoint's namespace
+        if credential.namespace != scope.namespace {
+            return Err(AuthorityRefusal::NamespaceMismatch);
+        }
+        // SEAM-14 INV-AUZ-18: the policy state was read for the endpoint's namespace, through that endpoint
+        if policy.scope != scope || policy.endpoint != endpoint.binding {
+            return Err(AuthorityRefusal::NamespaceMismatch);
+        }
+        // SEAM-02 INV-DM-30: a served tenant home is the endpoint's tenant; a System home is no tenant's
+        if matches!(credential.principal_home, Some(PrincipalHome::Tenant(t)) if t != scope.tenant)
+        {
+            return Err(AuthorityRefusal::NamespaceMismatch);
+        }
+        // SEAM-14 INV-AUZ-18: the credential answer is the one the evidence was verified with
+        if credential.credential != evidence.credential
+            || credential.principal != evidence.principal
+        {
+            return Err(AuthorityRefusal::CredentialMismatch);
+        }
+        if credential.generation != evidence.credential_generation {
+            return Err(AuthorityRefusal::CredentialGenerationMismatch);
+        }
+        if credential.principal_kind.is_none() || credential.principal_home.is_none() {
+            // SEAM-02 INV-DM-09: an unserved kind or home is carried as unserved, never defaulted; from_s3 refuses it.
+            // Until SEAM-03 serves them every request lands here, so only the process's first one warns (SEAM-18)
+            if first_unserved_principal_facts() {
+                tracing::warn!(
+                    principal = %evidence.principal,
+                    namespace = %scope.namespace,
+                    "principal kind/home not served; no request context can be minted (later occurrences at debug)"
+                );
+            } else {
+                tracing::debug!(
+                    principal = %evidence.principal,
+                    namespace = %scope.namespace,
+                    "principal kind/home not served; no request context can be minted"
+                );
+            }
+        }
+        Ok(Self {
+            scope,
+            endpoint: endpoint.binding,
+            principal: evidence.principal,
+            kind: credential.principal_kind,
+            home: credential.principal_home,
+            credential: CredentialRef {
+                id: evidence.credential,
+                generation: evidence.credential_generation,
+            },
+            // SEAM-14 INV-AUZ-13: an S3 request acts under the cluster's authority, never a node's
+            authority: AuthorityScope::Cluster(endpoint.cluster),
+            profile: policy.profile,
+            policy_generation: policy.policy_generation,
+            storage_format: policy.storage_format,
+            namespace_epoch: policy.namespace_epoch,
+        })
+    }
+
+    /// The bound namespace.
+    pub fn scope(&self) -> &NamespaceScope {
+        &self.scope
+    }
+
+    /// The bound principal (the evidence's).
+    pub fn principal(&self) -> PrincipalId {
+        self.principal
+    }
+
+    /// The credential the signature was verified with, at the generation verified.
+    pub fn credential(&self) -> CredentialRef {
+        self.credential
+    }
+
+    /// The namespace policy generation of the checked view.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+}
+
+/// Whether [`S3AuthorityInput::bind`] has already logged unserved principal facts in this process.
+static UNSERVED_PRINCIPAL_FACTS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// True for the process's first unserved-principal-facts occurrence only: that one is logged at warn, every later one
+/// at debug, so the interim (every request unserved until SEAM-03 serves the facts) logs one warning, not one per
+/// request, and the fact is still never silent (nv-stx7's condition).
+fn first_unserved_principal_facts() -> bool {
+    !UNSERVED_PRINCIPAL_FACTS_LOGGED.swap(true, Ordering::Relaxed)
+}
+
+/// Kernel acceptance of an authorization decision (SEAM-14 §3.11; D36 P5-3d-3a G1), behind the feature
+/// `capabilities` like every other nv-stx-auth use in the kernel.
+#[cfg(feature = "capabilities")]
+mod accept;
+#[cfg(feature = "capabilities")]
+pub use accept::{AcceptRefusal, AcceptedDecision, accept_decision};
+
+#[cfg(test)]
+mod s3_input_tests;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Re-validation of a received ContextClaim (SEAM-02 §3.13 `ContextAuthority::revalidate`; D36 D9-0).

@@ -49,7 +49,10 @@ bed-file-identity = [
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
-nv-stx-kernel = { workspace = true, features = ["keys", "buffers"] }
+# P5-3d-3a: `capabilities` for the kernel's decision acceptance (`accept_decision`, SEAM-14 §3.11), which the S3 front
+# end runs before `from_s3`; SEAM-01 `layers.toml` `[kernel-features]` grants it to nv-stx-lb. No `issue()` call is made
+# before P5-3d-3b (a unit test scans this crate's sources for one)
+nv-stx-kernel = { workspace = true, features = ["keys", "buffers", "capabilities"] }
 nv-stx-extension = { workspace = true, features = ["gate"] }
 nv-stx-extension-api = { workspace = true }
 nv-stx-rpc = { workspace = true }

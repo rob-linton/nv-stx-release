@@ -956,7 +956,10 @@ async fn s11_resolve_read(
         },
         assignments: S9Assigned,
         store: S9Store(auth),
-        guards: S9StandIns { a: na },
+        guards: S9StandIns {
+            a: na,
+            principals: Vec::new(),
+        },
         opener: (),
         clock: Fixed(now),
         ring,
@@ -1266,7 +1269,10 @@ async fn s10_bed_seed_lookup_credential(
         endpoints: S9Endpoints { a: n, b, c: None },
         assignments: S9Assigned,
         store: S9Store(auth),
-        guards: S9StandIns { a: n },
+        guards: S9StandIns {
+            a: n,
+            principals: Vec::new(),
+        },
         opener: RingSecretOpener::new([(1, ring_key.clone())])
             .map_err(|e| format!("ring: {e:?}"))?,
         clock: Fixed(date_start_ms(date).map_err(|e| format!("date: {e:?}"))? + 3_600_000),
@@ -1365,7 +1371,10 @@ async fn s10_bed_seed_lookup_credential(
 ///   credential's principal, its context is explicit `none` and its document the owner-only one (parsed: no
 ///   statement); a second credential seed in the namespace, for a second principal, leaves stripe 0's bytes unchanged;
 ///   the namespace's authorization selection chooses SEAM-14's owner-only evaluator, which over the answer's own
-///   fields allows the owner `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`;
+///   fields allows the owner `s3:GetObject`, `s3:PutObject` and `s3:ListBucket`. Since P5-3d-3a those fields include
+///   the guards, the answer's `Present` pairs. The decision is made over each principal's own decision read, which
+///   names stripe 0, the bucket guard, its credential, its mirror and the tenant mirror (the mirrors from the
+///   stand-ins); the first answer, with two stripes and no mirror, is denied `GuardMissing`;
 /// - DENY: the same evaluation for the second principal, a member of the namespace, is `NotOwner`, both over the
 ///   owner's answer and over the `ReadPolicyState` made with the member's own credential (read as a guard from its
 ///   real record, Present at 1; that answer equals the owner's in every other field);
@@ -1560,7 +1569,10 @@ async fn s12_bed_seed_bucket_policy_state(
         },
         assignments: S9Assigned,
         store: S9Store(auth),
-        guards: S9StandIns { a: e },
+        guards: S9StandIns {
+            a: e,
+            principals: vec![principal, member],
+        },
         opener: (),
         clock: (),
         ring: (),
@@ -1654,6 +1666,49 @@ async fn s12_bed_seed_bucket_policy_state(
     if got_m.guards != want_m {
         return Err(format!("member guards {:?}", got_m.guards));
     }
+    // The decision reads (P5-3d-3a, SEAM-14 §3.12). Each principal's own read names the five keys nv-stx-lb's
+    // decision read names: one namespace stripe, the bucket guard, its credential, its mirror and the tenant mirror.
+    // The two mirrors come from the stand-ins (OD-MD-29): the principal mirror at 3, the tenant mirror at 2.
+    let decision_keys = |cred: &S3CredentialRecord, p: PrincipalId| {
+        vec![
+            PolicyGuardKey::NsPolicy { stripe: 0 },
+            PolicyGuardKey::BucketPolicy { bucket },
+            PolicyGuardKey::Credential {
+                credential: cred.credential_id,
+            },
+            PolicyGuardKey::PrincipalMirror { principal: p },
+            PolicyGuardKey::TenantMirror,
+        ]
+    };
+    let mut decision_reads = Vec::new();
+    for (cred, p) in [(&rec, principal), (&rec_member, member)] {
+        let keys = decision_keys(cred, p);
+        let rps_d = request(cred, 0x45, 7, keys.clone(), Some(name.clone()))?;
+        let bytes = encode_read_policy_state(&rps_d).map_err(|e| format!("request: {e:?}"))?;
+        let got_d = adapter
+            .read_policy_state(&peer, &bytes)
+            .await
+            .map_err(|e| format!("E refused a decision read: {:?}", e.code()))?;
+        let got_d =
+            decode_policy_state_answer(&got_d, &rps_d).map_err(|e| format!("answer: {e:?}"))?;
+        let want_d = keys
+            .into_iter()
+            .zip([1u64, 1, 1, 3, 2])
+            .map(|(k, n)| {
+                NonZeroU64::new(n)
+                    .map(|g| (k, GuardRead::Present(g)))
+                    .ok_or("generation")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if got_d.guards != want_d {
+            return Err(format!("decision read guards {:?}", got_d.guards));
+        }
+        decision_reads.push(got_d);
+    }
+    let mut decision_reads = decision_reads.into_iter();
+    let (Some(got_d), Some(got_md)) = (decision_reads.next(), decision_reads.next()) else {
+        return Err("two decision reads".into());
+    };
     // SEAM-14 INV-AUZ-62: the owner-only evaluation over this real answer, as nv-stx-lb runs it after ReadPolicyState:
     // the namespace's authorization selection chooses the evaluator (only an explicit none is owner-only, rule 8), and
     // the PolicySnapshot is the answer's own fields
@@ -1686,7 +1741,19 @@ async fn s12_bed_seed_bucket_policy_state(
         let snapshot =
             |ans: &PolicyStateAnswer, p: PrincipalId| -> Result<PolicySnapshot, String> {
                 let state = ans.bucket_policy.as_ref().ok_or("no bucket policy state")?;
+                // the guards are the answer's `Present` pairs; any other answer is a failed read, never a pair
+                let pairs = ans
+                    .guards
+                    .iter()
+                    .map(|(k, r)| match r {
+                        GuardRead::Present(g) => Ok((k.clone(), *g)),
+                        other => Err(format!("guard {k:?} answered {other:?}")),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let guards = nv_stx_types::guard::PolicyGuardSet::new(pairs)
+                    .map_err(|err| format!("guard set {err:?}"))?;
                 Ok(PolicySnapshot {
+                    guards,
                     scope: e,
                     bucket: Some(bucket),
                     policy_generation: ans.namespace_authority.policy_generation,
@@ -1719,15 +1786,20 @@ async fn s12_bed_seed_bucket_policy_state(
                         .map_err(|err| format!("evaluate {err:?}"))?
                         .effect)
                 };
-            // PRESERVE: the credential's principal, the bucket's owner, over its own answer
-            if decide(&got, principal)? != DecisionEffect::Allow {
+            // PRESERVE: the credential's principal, the bucket's owner, over its own decision read
+            if decide(&got_d, principal)? != DecisionEffect::Allow {
                 return Err(format!("{action}: the owner was denied"));
             }
+            // DENY (P5-3d-3a): the owner over the first answer, which holds two stripes and no mirror, is refused
+            // GuardMissing: the evaluator never picks a stripe or allows on a partial read
+            if decide(&got, principal)? != DecisionEffect::Deny(DenyReason::GuardMissing) {
+                return Err(format!("{action}: the owner was not denied GuardMissing"));
+            }
             // DENY: the second principal of E is not the owner, over the owner's answer and over its own
-            if decide(&got, member)? != DecisionEffect::Deny(DenyReason::NotOwner) {
+            if decide(&got_d, member)? != DecisionEffect::Deny(DenyReason::NotOwner) {
                 return Err(format!("{action}: the member was not denied as NotOwner"));
             }
-            if decide(&got_m, member)? != DecisionEffect::Deny(DenyReason::NotOwner) {
+            if decide(&got_md, member)? != DecisionEffect::Deny(DenyReason::NotOwner) {
                 return Err(format!(
                     "{action}: the member, over its own answer, was not denied as NotOwner"
                 ));
@@ -1835,11 +1907,12 @@ impl ServiceAssignments for S9Assigned {
     }
 }
 
-/// The guard generations with no MD record yet (OD-MD-29): the run's credential at 3, principal `0x0F` at 9, the
-/// tenant mirror at 2, all in namespace A only.
+/// The guard generations with no MD record yet (OD-MD-29): the run's credential at 3, principal `0x0F` at 9, each of
+/// `principals` at 3 (S12's owner and member, P5-3d-3a), the tenant mirror at 2, all in namespace A only.
 #[cfg(feature = "test-doubles")]
 struct S9StandIns {
     a: NamespaceScope,
+    principals: Vec<PrincipalId>,
 }
 
 /// The run's `TikvAuthority` borrowed as the adapter's store port.
@@ -1870,7 +1943,15 @@ impl GuardStandInsSeal for S9StandIns {}
 #[cfg(feature = "test-doubles")]
 impl GuardStandIns for S9StandIns {
     fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
-        (*s == self.a && p.as_bytes() == &[0x0F; 16]).then_some(NonZeroU64::MIN.saturating_add(8))
+        if *s != self.a {
+            return None;
+        }
+        if p.as_bytes() == &[0x0F; 16] {
+            return Some(NonZeroU64::MIN.saturating_add(8));
+        }
+        self.principals
+            .contains(p)
+            .then_some(NonZeroU64::MIN.saturating_add(2))
     }
     fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
         (*s == self.a).then_some(NonZeroU64::MIN.saturating_add(1))
@@ -2061,7 +2142,10 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
         tenant: a.tenant,
         namespace: ids(NamespaceId::from_bytes(run_bytes(0x9C)?), "namespace C")?,
     };
-    let stand = S9StandIns { a };
+    let stand = S9StandIns {
+        a,
+        principals: Vec::new(),
+    };
     let adapter = LbAdapter::new(AdapterPorts {
         endpoints: S9Endpoints { a, b, c: Some(c) },
         assignments: S9Assigned,

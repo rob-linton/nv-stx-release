@@ -20,13 +20,15 @@ use nv_stx_auth::capability::{
     CapBodyClaim, CapHeader, CapKind, CapOps, CurrencyCheck, HolderContext, Refusal, RequestFacts,
     SeenTable, SessionCapKey, VerifiedCapability, device_context_digest, guard_digest, verify,
 };
+use nv_stx_auth::decision::{AuthzTarget, target_digest};
 use nv_stx_auth::error::AuthError;
 use nv_stx_errors::Deadline;
 use nv_stx_kernel::authority::capability::{
     HolderFacts, ISSUE_TABLE, IssueRequest, IssuedCapability, TargetForm, issue, op,
 };
 use nv_stx_kernel::authority::{
-    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+    AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts,
+    mint_request_context,
 };
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_types::context::{
@@ -91,8 +93,12 @@ fn range(start: u64, end: u64) -> ByteRange {
 }
 
 fn authority(n: u8) -> AuthenticatedNamespaceAuthority {
+    authority_in(ns(n))
+}
+
+fn authority_in(scope: NamespaceScope) -> AuthenticatedNamespaceAuthority {
     AuthenticatedNamespaceAuthority::for_test(
-        ns(n),
+        scope,
         Some(EndpointBinding {
             endpoint: tid(12),
             generation: EndpointGeneration::new(1).unwrap(),
@@ -310,6 +316,34 @@ fn session_key() -> SessionCapKey {
     SessionCapKey::new(77, [0x5A; 32])
 }
 
+/// The target an accepted decision names for `ctx`: its bucket and key (the lb's `AuthzTarget` of the request).
+fn target_of(ctx: &RequestContext) -> AuthzTarget {
+    let bucket = ctx.bucket().map(|b| b.bucket);
+    match (bucket, ctx.object()) {
+        (Some(b), Some(ObjectTarget::Unresolved { key, .. })) => {
+            AuthzTarget::Object(b, key.clone())
+        }
+        (Some(b), Some(ObjectTarget::Resolved { version, .. })) => {
+            AuthzTarget::Object(b, version.identity().object().key.clone())
+        }
+        (Some(b), None) => AuthzTarget::Bucket(b),
+        _ => AuthzTarget::Namespace,
+    }
+}
+
+/// The kernel's acceptance of a decision for `ctx` over `guards` (the sealed test constructor; the product path is
+/// `accept_decision`, CT-AUZ-19).
+fn accepted_for(ctx: &RequestContext, guards: &PolicyGuardSet) -> AcceptedDecision {
+    AcceptedDecision::for_test(
+        guards.clone(),
+        ctx.principal().principal,
+        *ctx.scope(),
+        target_digest(ctx.scope(), &target_of(ctx)),
+    )
+}
+
+/// The request for `ctx` with the acceptance over `guards` and the authority `ctx` was minted from. Both are leaked so
+/// the request can borrow them for the whole test (a test process only; every test body keeps its shape).
 fn request<'a>(
     ctx: &'a RequestContext,
     guards: &'a PolicyGuardSet,
@@ -318,8 +352,13 @@ fn request<'a>(
     range: ByteRange,
     write_generation: Option<InternalGenerationId>,
 ) -> IssueRequest<'a> {
+    let accepted: &'static AcceptedDecision = Box::leak(Box::new(accepted_for(ctx, guards)));
+    let authority: &'static AuthenticatedNamespaceAuthority =
+        Box::leak(Box::new(authority_in(*ctx.scope())));
     IssueRequest {
         ctx,
+        accepted,
+        authority,
         write_generation,
         range,
         kind,
@@ -329,7 +368,6 @@ fn request<'a>(
             id: tid(41),
             generation: InstanceGeneration::new(1).unwrap(),
         },
-        guards,
         provider_profile: ProviderProfileGeneration::new(3).unwrap(),
         plugin_binding: None,
         issued_at_ms: 0,
@@ -1414,4 +1452,111 @@ fn ct_auz_68_namespaces_stay_apart() {
             );
         }
     }
+}
+
+// ---- the acceptance (P5-3d-3a, SEAM-14 §3.11; R4-M2): issue() takes only an AcceptedDecision and its authority ----
+
+/// A GET request for `ctx` with an explicit acceptance and authority.
+fn with_acceptance<'a>(
+    ctx: &'a RequestContext,
+    accepted: &'a AcceptedDecision,
+    authority: &'a AuthenticatedNamespaceAuthority,
+) -> IssueRequest<'a> {
+    IssueRequest {
+        accepted,
+        authority,
+        ..request(
+            ctx,
+            Box::leak(Box::new(guards())),
+            CapKind::ObjectRead,
+            CapOps::READ,
+            range(0, 512),
+            None,
+        )
+    }
+}
+
+/// DENY: an `AcceptedDecision` for another principal, for another namespace, and for another target (another key,
+/// the bucket only); each refused with nothing minted. The target digest the issuer recomputes is compared with
+/// `target_digest` over an independently written target here, never the issuer's own derivation. PRESERVE on the same
+/// fixture: the acceptance for exactly this request issues, and the token carries the acceptance's digest.
+#[test]
+fn ct_auz_68_issue_refuses_an_acceptance_for_another_principal_scope_or_target() {
+    let ctx = Spec::get().resolved();
+    let auth = authority(NS);
+    let own_target = AuthzTarget::Object(tid(3), ObjectKey::from_wire_bytes(KEY).unwrap());
+    let acc = |principal, scope: NamespaceScope, target: &AuthzTarget| {
+        AcceptedDecision::for_test(guards(), principal, scope, target_digest(&scope, target))
+    };
+    let p = ctx.principal().principal;
+    let other_principal = acc(tid(9), ns(NS), &own_target);
+    refused(
+        &with_acceptance(&ctx, &other_principal, &auth),
+        "accepted for another principal",
+    );
+    let other_scope = acc(p, ns(OTHER_NS), &own_target);
+    refused(
+        &with_acceptance(&ctx, &other_scope, &auth),
+        "accepted in another namespace",
+    );
+    for (target, what) in [
+        (
+            AuthzTarget::Object(
+                tid(3),
+                ObjectKey::from_wire_bytes(b"photos/dog.jpg").unwrap(),
+            ),
+            "another key",
+        ),
+        (AuthzTarget::Bucket(tid(3)), "the bucket only"),
+        (
+            AuthzTarget::Object(tid(23), ObjectKey::from_wire_bytes(KEY).unwrap()),
+            "another bucket",
+        ),
+    ] {
+        refused(
+            &with_acceptance(&ctx, &acc(p, ns(NS), &target), &auth),
+            what,
+        );
+    }
+    let own = acc(p, ns(NS), &own_target);
+    let c = issued(&with_acceptance(&ctx, &own, &auth));
+    let v = at_holder(
+        c.token(),
+        &session_key(),
+        3,
+        &object(NS),
+        generation(),
+        range(0, 512),
+        op::GET_OBJECT,
+        CapOps::READ,
+    )
+    .unwrap();
+    assert_eq!(v.body().guard_digest, own.guard_digest());
+    assert_eq!(own.guard_digest(), guard_digest(&guards()));
+}
+
+/// DENY: an acceptance that matches the context, presented with the authority of another namespace (so only the
+/// authority check can refuse it). PRESERVE: the context's own authority issues.
+#[test]
+fn ct_auz_68_issue_refuses_an_acceptance_with_another_authority() {
+    let ctx = Spec::get().resolved();
+    let own_target = AuthzTarget::Object(tid(3), ObjectKey::from_wire_bytes(KEY).unwrap());
+    let acc = AcceptedDecision::for_test(
+        guards(),
+        ctx.principal().principal,
+        ns(NS),
+        target_digest(&ns(NS), &own_target),
+    );
+    refused(
+        &with_acceptance(&ctx, &acc, &authority(OTHER_NS)),
+        "the authority of another namespace",
+    );
+    assert!(
+        issue(
+            &with_acceptance(&ctx, &acc, &authority(NS)),
+            tid(99),
+            &session_key()
+        )
+        .is_ok()
+    );
 }

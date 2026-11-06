@@ -91,6 +91,34 @@ pub(crate) struct Double {
     pub(crate) short_key: bool,
     /// What it saw: (method, namespace) per request.
     pub(crate) seen: Mutex<Vec<(u32, Vec<u8>)>>,
+    /// (P5-3d-3a) Bucket IDs by name, over [`bucket_id`] (the stripe oracle's bucket IDs).
+    pub(crate) ids: Vec<(Vec<u8>, [u8; 16])>,
+    /// (P5-3d-3a) What the `n`th `ReadPolicyState` (0-based, failed ones counted) answers differently.
+    pub(crate) tweaks: Vec<(usize, Tweak)>,
+    /// (P5-3d-3a) The generation the `Credential(c)` guard is answered at.
+    pub(crate) credential_generation: u64,
+    /// (P5-3d-3a) The generation `LookupCredential` answers (the grant's, so the evidence's).
+    pub(crate) answer_generation: u64,
+    /// (P5-3d-3a) The guard keys of every `ReadPolicyState`, in order.
+    pub(crate) policy_keys: Mutex<Vec<Vec<PolicyGuardKey>>>,
+    /// (P5-3d-3a) Every envelope's (`ids.request_id`, `trace`), as the acceptor decoded them.
+    pub(crate) envelopes: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+}
+
+/// How one `ReadPolicyState` answer differs from the double's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tweak {
+    /// The named bucket answers this ID.
+    BucketId([u8; 16]),
+    /// The named bucket is absent.
+    BucketAbsent,
+    /// The named bucket has this owner.
+    Owner([u8; 16]),
+    /// The namespace authority view's policy generation (and so every `NsPolicy` stripe) is this.
+    PolicyGeneration(u64),
+    /// The `TenantMirror` guard is answered `Absent`: bytes SEAM-03's encoder refuses to write, built from its prost
+    /// mirror here, as a broken broker would send them.
+    TenantMirrorAbsent,
 }
 
 /// The validity bound of every grant the double answers (1 January 2100).
@@ -214,7 +242,29 @@ impl Double {
             answer_namespace_lookups: None,
             short_key: false,
             seen: Mutex::new(Vec::new()),
+            ids: Vec::new(),
+            tweaks: Vec::new(),
+            credential_generation: 1,
+            answer_generation: 1,
+            policy_keys: Mutex::new(Vec::new()),
+            envelopes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Records one envelope's request id and trace bytes (the harness calls it with the acceptor's decode).
+    pub(crate) fn record_envelope(&self, request_id: &[u8], trace: &[u8]) {
+        self.envelopes
+            .lock()
+            .unwrap()
+            .push((request_id.to_vec(), trace.to_vec()));
+    }
+
+    /// The ID the double answers for bucket `name` of `namespace`.
+    fn id_of(&self, namespace: &[u8], name: &[u8]) -> [u8; 16] {
+        self.ids
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or_else(|| bucket_id(namespace, name), |(_, id)| *id)
     }
 
     /// How many requests of `method` it answered.
@@ -314,7 +364,7 @@ impl Double {
             k_signing: SigningKey::new(k_signing(&secret, date, &req.region)),
             credential: CredentialRef {
                 id: CredentialId::from_bytes(cred_id(&c.akid)).expect("credential"),
-                generation: CredentialGeneration::new(1).expect("generation"),
+                generation: CredentialGeneration::new(self.answer_generation).expect("generation"),
             },
             principal: PrincipalId::from_bytes(c.principal).expect("principal"),
             namespace_id: NamespaceId::from_bytes(answer_namespace.unwrap_or(c.namespace))
@@ -349,32 +399,45 @@ impl Double {
             return failed(*code);
         }
         let req = wire::decode_read_policy_state(body).expect("harness: the lb's ReadPolicyState");
+        self.policy_keys
+            .lock()
+            .unwrap()
+            .push(req.guard_keys.clone());
+        let tweaks: Vec<Tweak> = self
+            .tweaks
+            .iter()
+            .filter(|(i, _)| *i == index)
+            .map(|(_, t)| *t)
+            .collect();
         let golden_req = wire::decode_read_policy_state(&md_golden("read-policy-state"))
             .expect("golden request");
         let base =
             wire::decode_policy_state_answer(&md_golden("policy-state-answer-owners"), &golden_req)
                 .expect("golden answer");
         let mut a: PolicyStateAnswer = base.clone();
-        let generation = a.namespace_authority.policy_generation;
-        a.guards = req
-            .guard_keys
-            .iter()
-            .map(|k| {
-                let g = match k {
-                    PolicyGuardKey::NsPolicy { .. } => generation.get(),
-                    _ => 1,
-                };
-                (
-                    k.clone(),
-                    GuardRead::Present(core::num::NonZeroU64::new(g).expect("g")),
-                )
-            })
-            .collect();
+        for t in &tweaks {
+            if let Tweak::PolicyGeneration(g) = t {
+                a.namespace_authority.policy_generation =
+                    nv_stx_types::generation::PolicyGeneration::new(*g).expect("g");
+            }
+        }
         let owner = req.bucket.as_ref().and_then(|name| {
             self.buckets
                 .iter()
                 .find(|(ns, b, _)| ns.as_slice() == namespace && b == name)
-                .map(|(_, b, o)| (bucket_id(namespace, b), *o))
+                .map(|(_, b, o)| (self.id_of(namespace, b), *o))
+        });
+        let owner = owner.and_then(|(id, o)| {
+            let mut answered = (id, o);
+            for t in &tweaks {
+                match t {
+                    Tweak::BucketId(other) => answered.0 = *other,
+                    Tweak::Owner(other) => answered.1 = *other,
+                    Tweak::BucketAbsent => return None,
+                    _ => {}
+                }
+            }
+            Some(answered)
         });
         match owner {
             Some((id, o)) => {
@@ -391,6 +454,26 @@ impl Double {
                 a.bucket_owner = None;
             }
         }
+        let generation = a.namespace_authority.policy_generation;
+        let bucket_policy = a.bucket_policy.as_ref().map(|p| p.generation.get());
+        a.guards = req
+            .guard_keys
+            .iter()
+            .map(|k| {
+                // the stripes equal the view's policy generation, the bucket guard the answered policy's generation
+                // (SEAM-03 §3.16 check_against), the credential the double's credential generation
+                let g = match k {
+                    PolicyGuardKey::NsPolicy { .. } => generation.get(),
+                    PolicyGuardKey::BucketPolicy { .. } => bucket_policy.unwrap_or(1),
+                    PolicyGuardKey::Credential { .. } => self.credential_generation,
+                    _ => 1,
+                };
+                (
+                    k.clone(),
+                    GuardRead::Present(core::num::NonZeroU64::new(g).expect("g")),
+                )
+            })
+            .collect();
         if self.selection == Sel::Provider {
             let view = wire::decode_policy_state_answer(
                 &md_golden("policy-state-answer-provider-view"),
@@ -404,6 +487,18 @@ impl Double {
         let bytes = wire::encode_policy_state_answer(&a, &req).expect("harness: a policy answer");
         let bytes = if self.selection == Sel::Missing {
             without_field(&bytes, 6)
+        } else {
+            bytes
+        };
+        let bytes = if tweaks.contains(&Tweak::TenantMirrorAbsent) {
+            // the prost mirror of SEAM-03, never its checked encoder: an Absent non-folder guard
+            let mut pb = wire::pb::PolicyStateAnswer::decode(bytes.as_slice()).expect("own bytes");
+            let tenant = nv_stx_types::Cbe::to_cbe_vec(&PolicyGuardKey::TenantMirror);
+            for g in pb.guards.iter_mut().filter(|g| g.key == tenant) {
+                g.state = wire::GUARD_ABSENT;
+                g.generation = 0;
+            }
+            pb.encode_to_vec()
         } else {
             bytes
         };
