@@ -165,6 +165,8 @@ pub(crate) fn run(args: impl IntoIterator<Item = OsString>) -> u8 {
         // SEAM-19 INV-DEP-30: a usage error exits 64, which the unit never restarts
         Err(e) => return terminal(None, exit::USAGE, None, &e),
     };
+    // WP-D0-11 task 1: every event below is one nvstx.log.v1 line (stderr until the log directory is attached)
+    crate::log_sink::install();
     if let Err(e) = install_panic_policy(Policy::Service) {
         return terminal(None, exit::INTERNAL, None, &e);
     }
@@ -210,6 +212,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .unwrap_or_else(|| PathBuf::from(mgmt::identity::PRODUCTION_STATE_ROOT));
     #[cfg(not(feature = "bed-probe-root"))]
     let root = PathBuf::from(mgmt::identity::PRODUCTION_STATE_ROOT);
+    // WP-D0-11 task 1: the log moves to its bounded file in the agent's state area; instrumentation never stops startup
+    if let Err(e) = crate::log_sink::LOG.attach(&root) {
+        tracing::warn!(error = %e, "agent: the log directory cannot be opened; log lines stay on stderr");
+    }
     // the leaf's validity starts from the system clock: the agent has no trusted time source yet (SEAM-06; a residual
     // of WP-D0-05 PR-1). A wrong clock can only make clients refuse the leaf, never accept a wrong one
     #[allow(
