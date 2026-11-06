@@ -533,9 +533,31 @@ async fn fetch<S: EncodedStore>(
     })
 }
 
-/// The verify stage: the window check, the sealed record verifier over the lease's own bytes, then the narrowing to
-/// the part sent.
+/// Runs `work`, synchronous CPU work with no await point, without holding up the tasks this worker has woken. On the
+/// multi-thread read runtime it runs under `block_in_place`, as [`read_off_the_worker`] does for the read: a stage
+/// worker woken here (released from the stage's shared receiver lock) sits in this worker's LIFO slot, which no other
+/// worker steals, and `block_in_place` moves it to the run queue and hands the core to another thread. Another runtime
+/// flavour (a current-thread test runtime) runs `work` in place.
+fn off_the_worker<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+/// The verify stage. The record verifier (the CRC over the window's bytes) is synchronous, so it runs
+/// [`off_the_worker`]: without it verify ran one window at a time whatever `verify_workers` was (nv-stx-perf,
+/// 7 November 2026, probe W2, 64 MiB hot GET: 0.93-0.96 verifies in flight with 2, 4 and 8 workers at c16 and c32, a
+/// woken verify worker waiting 565-572 µs, one verify's 0.55 ms; about 1,700 records/s whatever the GET concurrency).
 async fn verify(f: Fetched) -> Result<VerifiedLease, GetError> {
+    off_the_worker(|| verify_now(f))
+}
+
+/// The verify stage's work: the window check, the sealed record verifier over the lease's own bytes, then the
+/// narrowing to the part sent.
+fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
     let Fetched {
         lease,
         header,
