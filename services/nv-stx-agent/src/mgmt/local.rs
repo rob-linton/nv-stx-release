@@ -74,11 +74,13 @@ const FACTOR_LOCAL_PEER: u16 = 1 << 3;
 /// What the claim route needs: the node realm's claim and accounts over the host journal, and the in-memory sessions.
 pub(crate) struct ClaimHost {
     bootstrap: Bootstrap<JournalBootstrapStore>,
-    store: JournalBootstrapStore,
-    sessions: Sessions<MemSessionStore>,
-    node: NodeId,
-    realm: RealmId,
+    pub(crate) store: JournalBootstrapStore,
+    pub(crate) sessions: Sessions<MemSessionStore>,
+    pub(crate) node: NodeId,
+    pub(crate) realm: RealmId,
     policy: PasswordPolicy,
+    /// The node realm's local login (S1.5 PR-3): the authenticator over the same store, and its attempt throttle.
+    pub(crate) node_login: super::session::NodeLogin,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -163,6 +165,9 @@ impl ClaimHost {
             boot_id,
             NodeLifetimes::DEFAULT,
         );
+        let node_login =
+            super::session::NodeLogin::new(store.clone(), realm, PasswordPolicy::DEFAULT)
+                .ok_or(HostError::Entropy)?;
         Ok((
             Self {
                 bootstrap,
@@ -171,6 +176,7 @@ impl ClaimHost {
                 node,
                 realm,
                 policy: PasswordPolicy::DEFAULT,
+                node_login,
                 origin: Instant::now(),
                 wall_origin_ms,
             },
@@ -178,7 +184,8 @@ impl ClaimHost {
         ))
     }
 
-    fn now_ms(&self) -> u64 {
+    /// Milliseconds on the session clock (monotonic from start).
+    pub(crate) fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
@@ -252,11 +259,29 @@ impl ClaimHost {
     }
 
     fn issue(&self, principal: &PrincipalId, admin: &LoginName) -> Result<LoginResponse, ()> {
+        // Per SEAM-14 §3.7, minted at the generation the consume batch wrote (S4 gate S4-8), restricted (§3.19)
+        self.issue_session(
+            principal,
+            admin,
+            CredentialGeneration::FIRST,
+            Restriction::HostMaintenance,
+            Factor::LocalPeer,
+        )
+    }
+
+    /// Issues a `NodeMgmt` session for `principal` at `generation` and renders it as a `LoginResponse`.
+    pub(crate) fn issue_session(
+        &self,
+        principal: &PrincipalId,
+        login: &LoginName,
+        generation: CredentialGeneration,
+        restriction: Restriction,
+        factor: Factor,
+    ) -> Result<LoginResponse, ()> {
         let sid = CredentialId::generate(&mut entropy()).map_err(|_| ())?;
         let now = self.now_ms();
         let audience = Audience::NodeMgmt(self.node);
-        let assurance = Assurance::new(1, FACTOR_LOCAL_PEER).map_err(|_| ())?;
-        // Per SEAM-14 §3.7, minted at the generation the consume batch wrote (S4 gate S4-8), restricted (§3.19)
+        let assurance = Assurance::new(1, factor.bit()).map_err(|_| ())?;
         let issued = self
             .sessions
             .issue_restricted(
@@ -266,11 +291,11 @@ impl ClaimHost {
                 audience,
                 assurance,
                 PrincipalStanding {
-                    credential_generation: CredentialGeneration::FIRST,
+                    credential_generation: generation,
                     policy_generation: 0,
                 },
                 now,
-                Restriction::HostMaintenance,
+                restriction,
             )
             .map_err(|_| ())?;
         let refresh = issued.refresh.ok_or(())?;
@@ -278,23 +303,81 @@ impl ClaimHost {
         Ok(LoginResponse {
             access_token: Secret::new(issued.access.text()),
             refresh_token: Secret::new(refresh.text()),
-            session: SessionView {
-                session_id: sid.to_text(),
-                principal: PrincipalRef {
-                    principal_id: principal.to_text(),
-                    login: admin.as_str().to_owned(),
-                },
-                issuer: format!("nv-stx-node:{}", self.node.to_text()),
-                audience: audience.text(),
-                mechanism: "local".to_owned(),
-                assurance: vec!["local_peer".to_owned()],
-                created_at: self.wall(now)?,
-                access_expires_at: self.wall(now.saturating_add(l.access_ms()))?,
-                refresh_expires_at: self.wall(now.saturating_add(l.absolute_ms()))?,
-                policy_generation: 0,
-                restricted_host_maintenance: true,
-            },
+            session: self.session_view(
+                sid,
+                principal,
+                login,
+                vec![factor.name().to_owned()],
+                (
+                    now,
+                    now.saturating_add(l.access_ms()),
+                    now.saturating_add(l.absolute_ms()),
+                ),
+                restriction,
+            )?,
         })
+    }
+
+    /// The SEAM-17 §3.10.2 view of a session; `times` are (created, access expiry, absolute expiry) on the session
+    /// clock.
+    pub(crate) fn session_view(
+        &self,
+        sid: CredentialId,
+        principal: &PrincipalId,
+        login: &LoginName,
+        assurance: Vec<String>,
+        times: (u64, u64, u64),
+        restriction: Restriction,
+    ) -> Result<SessionView, ()> {
+        Ok(SessionView {
+            session_id: sid.to_text(),
+            principal: PrincipalRef {
+                principal_id: principal.to_text(),
+                login: login.as_str().to_owned(),
+            },
+            issuer: format!("nv-stx-node:{}", self.node.to_text()),
+            audience: Audience::NodeMgmt(self.node).text(),
+            mechanism: "local".to_owned(),
+            assurance,
+            created_at: self.wall(times.0)?,
+            access_expires_at: self.wall(times.1)?,
+            refresh_expires_at: self.wall(times.2)?,
+            policy_generation: 0,
+            restricted_host_maintenance: restriction == Restriction::HostMaintenance,
+        })
+    }
+}
+
+/// The factor a session was issued on (SEAM-14 §3.6 `FactorSet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Factor {
+    /// Bit 0, a verified local password.
+    Password,
+    /// Bit 3, a uid-0 peer on `agent.mgmt.local`.
+    LocalPeer,
+}
+
+impl Factor {
+    fn bit(self) -> u16 {
+        match self {
+            Self::Password => 1,
+            Self::LocalPeer => FACTOR_LOCAL_PEER,
+        }
+    }
+    /// The factor's name in `SessionView.assurance`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::LocalPeer => "local_peer",
+        }
+    }
+    /// The factors of a session's bits, by name.
+    pub(crate) fn names(bits: u16) -> Vec<String> {
+        [Self::Password, Self::LocalPeer]
+            .into_iter()
+            .filter(|f| bits & f.bit() != 0)
+            .map(|f| f.name().to_owned())
+            .collect()
     }
 }
 
@@ -312,21 +395,21 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    fn problem(code: ErrorCode) -> Self {
+    pub(crate) fn problem(code: ErrorCode) -> Self {
         Self::Problem {
             code,
             status: None,
             field: None,
         }
     }
-    fn status(code: ErrorCode, status: u16) -> Self {
+    pub(crate) fn status(code: ErrorCode, status: u16) -> Self {
         Self::Problem {
             code,
             status: Some(status),
             field: None,
         }
     }
-    fn field(name: &'static str) -> Self {
+    pub(crate) fn field(name: &'static str) -> Self {
         Self::Problem {
             code: mgt::MGT_FIELD_INVALID,
             status: None,
@@ -582,13 +665,13 @@ fn valid_idempotency_key(k: &str) -> bool {
 }
 
 /// The header lines after the request line, names lowercased.
-struct Headers(Vec<(String, String)>);
+pub(crate) struct Headers(Vec<(String, String)>);
 
 impl Headers {
-    fn has(&self, name: &str) -> bool {
+    pub(crate) fn has(&self, name: &str) -> bool {
         self.0.iter().any(|(n, _)| n == name)
     }
-    fn all(&self, name: &str) -> Vec<&str> {
+    pub(crate) fn all(&self, name: &str) -> Vec<&str> {
         self.0
             .iter()
             .filter(|(n, _)| n == name)
@@ -598,7 +681,7 @@ impl Headers {
 }
 
 /// `None` for any malformed header line (no colon, an empty or non-token name, obs-fold, non-ASCII).
-fn parse_headers(head: &[u8]) -> Option<Headers> {
+pub(crate) fn parse_headers(head: &[u8]) -> Option<Headers> {
     let text = std::str::from_utf8(head).ok()?;
     let mut out = Vec::new();
     for line in text.split("\r\n").skip(1) {
@@ -619,10 +702,21 @@ fn parse_headers(head: &[u8]) -> Option<Headers> {
     Some(Headers(out))
 }
 
-fn response(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+pub(crate) fn response(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    response_with(status, reason, content_type, "", body)
+}
+
+/// A response with `extra` header lines (each ending in CRLF) before the blank line.
+pub(crate) fn response_with(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra: &str,
+    body: &[u8],
+) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
-         cache-control: no-store\r\nconnection: close\r\n\r\n",
+         cache-control: no-store\r\n{extra}connection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -630,14 +724,19 @@ fn response(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u
     out
 }
 
-fn reason(status: u16) -> &'static str {
+pub(crate) fn reason(status: u16) -> &'static str {
     match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Content Too Large",
         422 => "Unprocessable Content",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
@@ -651,6 +750,23 @@ fn problem(
     field: Option<&'static str>,
     request_id: &str,
 ) -> Option<Vec<u8>> {
+    let (status, body) = problem_body(code, status, field, request_id, None)?;
+    Some(response(
+        status,
+        reason(status),
+        "application/problem+json",
+        &body,
+    ))
+}
+
+/// The status and SEAM-20 §3.21 problem document of `code`; `after_ms` fills `retry.after_ms`.
+pub(crate) fn problem_body(
+    code: ErrorCode,
+    status: Option<u16>,
+    field: Option<&'static str>,
+    request_id: &str,
+    after_ms: Option<u64>,
+) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
     let kind = entry.kind().public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
@@ -665,7 +781,7 @@ fn problem(
         request_id: request_id.to_owned(),
         retry: ProblemRetry {
             class: entry.retry(),
-            after_ms: None,
+            after_ms,
         },
         effect: entry.effect(),
         reconcile: None,
@@ -680,6 +796,7 @@ fn problem(
                     schema_digest: String::new(),
                     constraint: match f {
                         "password" => "15-256 bytes of UTF-8".to_owned(),
+                        "mechanism" => "\"local\"".to_owned(),
                         _ => {
                             "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
                         }
@@ -693,13 +810,7 @@ fn problem(
         origin: None,
         vendor: None,
     };
-    let body = serde_json::to_vec(&p).ok()?;
-    Some(response(
-        status,
-        reason(status),
-        "application/problem+json",
-        &body,
-    ))
+    Some((status, serde_json::to_vec(&p).ok()?))
 }
 
 #[cfg(test)]

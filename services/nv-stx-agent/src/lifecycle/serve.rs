@@ -355,8 +355,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         None => None,
     };
     // the listener runs until the service returns; the runtime's shutdown drops it and every connection
-    let _server = tokio::spawn(mgmt::listener::serve(listeners, tls));
-    let _local = tokio::spawn(mgmt::local::serve(local, std::sync::Arc::new(claim_host)));
+    // one host for both sockets: the claim's account and sessions are the ones login, me and logout see
+    let claim_host = std::sync::Arc::new(claim_host);
+    let _server = tokio::spawn(mgmt::listener::serve(
+        listeners,
+        tls,
+        std::sync::Arc::clone(&claim_host),
+    ));
+    let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
     let _node = node;
     let _ownership = ownership;
     loop {

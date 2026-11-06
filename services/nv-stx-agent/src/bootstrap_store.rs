@@ -44,7 +44,7 @@ use nv_stx_auth::node::journal::{
 };
 use nv_stx_journal::frame::Frame;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, NodeId, RealmId};
+use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
@@ -296,6 +296,28 @@ impl JournalBootstrapStore {
                 .claim
                 .as_ref()
                 .map_or(inner.node_realm, |c| c.realm))
+        })
+    }
+
+    /// The active account of `principal` in the node realm: its login, credential generation and node roles
+    /// (S1.5 PR-3: the session's current standing at every use, SEAM-14 §3.7, and the `/v1/me` body). A disabled or
+    /// revoked account, or one of another principal, is `None`.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] while the handle is damaged or the journal read-only.
+    pub(crate) fn active_account_of(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<(LoginName, CredentialGeneration, Vec<String>)>, StoreError> {
+        self.with(|inner, _| {
+            Ok(inner
+                .fold
+                .accounts
+                .iter()
+                .rev()
+                .find(|a| a.record.principal_id == principal)
+                .filter(|a| a.record.state == CredentialState::Active)
+                .map(|a| (a.login.clone(), a.record.generation, a.roles.clone())))
         })
     }
 

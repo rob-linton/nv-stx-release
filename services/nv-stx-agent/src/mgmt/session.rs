@@ -1,0 +1,466 @@
+//! The node realm's session routes on `agent.mgmt` (SEAM-17 §3.10.1; SEAM-14 §3.4, §3.5.1, §3.7; WP-D0-05 S1.5 PR-3):
+//! `POST /v1/auth/sessions` (local password login), `GET /v1/me` (interim body, XO ruling Q3) and
+//! `DELETE /v1/auth/sessions/current` (logout).
+//!
+//! - **Authority.** The accepting listener's authority picks the realm, never the body or a header (SEAM-17 OD-MGT-01;
+//!   agreed with S1.17 task 4): `agent.mgmt` is [`Authority::Node`]. [`authenticator_for`] gives the node realm's
+//!   local authenticator for `Node` and `AUZ_DEPENDENCY_UNAVAILABLE` for `Cluster`, with nothing read or written, and
+//!   neither arm falls back to the other.
+//! - **Login.** The throttle, one hash permit, then the verify (SEAM-14 §3.5.1). Every failure is one `AUZ_LOGIN_FAILED`
+//!   after one computation. A success issues an unrestricted `NodeMgmt` session (S4-14) whose factor is `password`.
+//! - **Bearer.** Every other route needs `Authorization: Bearer nvx1a_…` verified for `NodeMgmt(<this node>)`. Anything
+//!   else, including an S3 SigV4 `Authorization`, gets the §3.8 401 `AUZ_TOKEN_INVALID` (CT-AUZ-12, management half). A
+//!   verified caller on an unknown route gets the concealed 404.
+//! - **Framing.** One request per connection; the head at most the listener's 16 KiB, the body by `Content-Length` only
+//!   and at most 16 KiB.
+//!
+//! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; login and
+//! logout are logged with `tracing`, not audited (the J1 writer); the throttle's source key is an interim encoding of
+//! the peer address (SEAM-21 `SourceKey` is owed).
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Instant;
+
+use nv_stx_auth::AuthError;
+use nv_stx_auth::local::{
+    AccountKey, Attempt, AttemptLimiter, LocalAccountAuthenticator, LocalCredentialStore,
+    LocalVerified, LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, SecretBytes,
+};
+use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, VerifiedSession};
+use nv_stx_errors::{ErrorCode, auz, err};
+use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginRequest, ME_PATH, MeView, SESSIONS_PATH};
+use nv_stx_types::id::RealmId;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use super::listener::{MAX_HEAD_BYTES, request_id, request_line};
+use super::local::{
+    ClaimHost, Factor, Headers, MAX_BODY_BYTES, Refusal, parse_headers, problem_body, reason,
+    response, response_with,
+};
+use crate::bootstrap_store::JournalBootstrapStore;
+
+/// The authority of the listener a login arrived on (SEAM-17 OD-MGT-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Authority {
+    /// `agent.mgmt` (SEAM-12 0x0001): the node realm.
+    Node,
+    /// `agent.mgmt.cluster` (SEAM-12 0x0007): the cluster realm, not on this host yet.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "agent.mgmt.cluster is not bound yet; the arm is the S1.17 hook"
+        )
+    )]
+    Cluster,
+}
+
+/// A realm's local-password login, as the session routes see it.
+pub(crate) trait LocalLogin: Send + Sync {
+    /// Verifies `secret` for `login` from `source` (the throttle's source key) in the SEAM-14 §3.5.1 order.
+    ///
+    /// # Errors
+    /// `AUZ_LOGIN_FAILED`, `AUZ_RATE_LIMITED` or `AUZ_DEPENDENCY_UNAVAILABLE`, as [`AuthError`].
+    fn login(
+        &self,
+        login: &LoginName,
+        secret: &SecretBytes,
+        source: &[u8],
+    ) -> Result<LocalVerified, AuthError>;
+}
+
+/// The node realm's local login: the authenticator over the host-journal store and its attempt throttle.
+pub(crate) struct NodeLogin {
+    auth: LocalAccountAuthenticator<JournalBootstrapStore>,
+    limiter: AttemptLimiter,
+    realm: RealmId,
+}
+
+impl std::fmt::Debug for NodeLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeLogin").finish_non_exhaustive()
+    }
+}
+
+impl NodeLogin {
+    /// The login over `store` in `realm`; `None` if the dummy verifier or the throttle key cannot be made.
+    pub(crate) fn new(
+        store: JournalBootstrapStore,
+        realm: RealmId,
+        policy: PasswordPolicy,
+    ) -> Option<Self> {
+        Some(Self {
+            auth: LocalAccountAuthenticator::new(store, policy).ok()?,
+            limiter: AttemptLimiter::new().ok()?,
+            realm,
+        })
+    }
+
+    /// Hash computations so far (tests: one per login, real or dummy).
+    #[cfg(test)]
+    pub(crate) fn computed(&self) -> u64 {
+        self.auth.hash_stats().computed
+    }
+}
+
+impl LocalLogin for NodeLogin {
+    fn login(
+        &self,
+        login: &LoginName,
+        secret: &SecretBytes,
+        source: &[u8],
+    ) -> Result<LocalVerified, AuthError> {
+        // SEAM-14 INV-AUZ-41: the throttle key is exactly the account verified (the authenticator refuses any other)
+        let key = AccountKey {
+            authority: self.auth.store().store_scope(),
+            realm: self.realm,
+            mechanism: MECHANISM_LOCAL,
+            login: login.as_str(),
+        };
+        let attempt = Attempt::account(key, source, LoginChannel::Remote)?;
+        let outcome = self.auth.login(
+            &self.limiter,
+            &attempt,
+            self.realm,
+            login,
+            secret,
+            &Instant::now,
+        );
+        for e in &outcome.audit {
+            // the mgt.session.login_throttled audit record is owed with the J1 writer
+            tracing::warn!(event = ?e, "login throttle entered backoff");
+        }
+        outcome.result
+    }
+}
+
+/// The local authenticator of `authority`'s realm (agreed with S1.17 task 4).
+///
+/// # Errors
+/// `AUZ_DEPENDENCY_UNAVAILABLE` for [`Authority::Cluster`]: this host has no cluster realm. Nothing is read or written,
+/// and the node realm is never used in its place.
+pub(crate) fn authenticator_for(
+    host: &ClaimHost,
+    authority: Authority,
+) -> Result<&dyn LocalLogin, AuthError> {
+    match authority {
+        Authority::Node => Ok(&host.node_login),
+        // SEAM-14 INV-AUZ-05: a missing realm fails its flow closed, never falling back to another
+        Authority::Cluster => Err(AuthError::DependencyUnavailable),
+    }
+}
+
+/// The throttle's source key for a peer address: interim, `[4, a, b, c, d]` or `[6, the /64 prefix]` (SEAM-21
+/// `SourceKey` is owed).
+pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
+    match peer.ip() {
+        IpAddr::V4(a) => [&[4u8][..], &a.octets()].concat(),
+        IpAddr::V6(a) => [&[6u8][..], a.octets().get(..8).unwrap_or_default()].concat(),
+    }
+}
+
+/// One parsed request.
+struct Request {
+    method: String,
+    target: String,
+    headers: Headers,
+    body: Vec<u8>,
+}
+
+/// What a route answered.
+enum Answer {
+    Json(u16, Vec<u8>),
+    NoContent,
+    Refused(Refusal),
+    /// `AUZ_RATE_LIMITED` with its `Retry-After`.
+    Throttled(u32),
+    /// The §3.8 401 with `www-authenticate: Bearer`.
+    Unauthenticated(ErrorCode),
+}
+
+/// Answers one request on an accepted `agent.mgmt` connection from `source`, then closes it.
+pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    host: &Arc<ClaimHost>,
+) {
+    let answer = match read(s).await {
+        Ok(rq) => route(rq, source, host).await,
+        Err(r) => Answer::Refused(r),
+    };
+    let Some(rq) = request_id() else {
+        let _ = s.shutdown().await;
+        return;
+    };
+    let bytes = match answer {
+        Answer::Json(status, body) => {
+            Some(response(status, reason(status), "application/json", &body))
+        }
+        Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
+        Answer::Refused(Refusal::Close) => None,
+        Answer::Refused(Refusal::Problem {
+            code,
+            status,
+            field,
+        }) => problem_body(code, status, field, &rq, None)
+            .map(|(st, b)| response(st, reason(st), "application/problem+json", &b)),
+        Answer::Throttled(after_s) => problem_body(
+            auz::AUZ_RATE_LIMITED,
+            None,
+            None,
+            &rq,
+            Some(u64::from(after_s).saturating_mul(1000)),
+        )
+        .map(|(st, b)| {
+            response_with(
+                st,
+                reason(st),
+                "application/problem+json",
+                &format!("retry-after: {after_s}\r\n"),
+                &b,
+            )
+        }),
+        Answer::Unauthenticated(code) => {
+            problem_body(code, Some(401), None, &rq, None).map(|(st, b)| {
+                response_with(
+                    st,
+                    reason(st),
+                    "application/problem+json",
+                    "www-authenticate: Bearer\r\n",
+                    &b,
+                )
+            })
+        }
+    };
+    if let Some(b) = bytes {
+        let _ = s.write_all(&b).await;
+    }
+    let _ = s.shutdown().await;
+}
+
+/// Reads one request: the head (a malformed request line closes with nothing rendered, as before PR-3), then the body
+/// by `Content-Length`.
+async fn read<S: AsyncRead + Unpin>(s: &mut S) -> Result<Request, Refusal> {
+    // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        if buf.len() >= MAX_HEAD_BYTES {
+            return Err(Refusal::Close);
+        }
+        let n = s.read(&mut chunk).await.map_err(|_| Refusal::Close)?;
+        if n == 0 {
+            return Err(Refusal::Close);
+        }
+        buf.extend_from_slice(chunk.get(..n).ok_or(Refusal::Close)?);
+    };
+    if head_end > MAX_HEAD_BYTES {
+        return Err(Refusal::Close);
+    }
+    let head = buf.get(..head_end).ok_or(Refusal::Close)?;
+    let (method, target) = request_line(head).ok_or(Refusal::Close)?;
+    let (method, target) = (method.to_owned(), target.to_owned());
+    let malformed = || Refusal::problem(err::ERR_MALFORMED_MESSAGE);
+    let headers = parse_headers(head).ok_or_else(malformed)?;
+    if headers.has("transfer-encoding") || headers.has("expect") {
+        return Err(malformed());
+    }
+    let declared = match headers.all("content-length").as_slice() {
+        [] => 0,
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+            .parse::<usize>()
+            .map_err(|_| Refusal::status(err::ERR_LIMIT_EXCEEDED, 413))?,
+        _ => return Err(malformed()),
+    };
+    if declared > MAX_BODY_BYTES {
+        return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    let mut body: Vec<u8> = buf
+        .get(head_end.saturating_add(4)..)
+        .unwrap_or_default()
+        .to_vec();
+    while body.len() < declared {
+        let n = s.read(&mut chunk).await.map_err(|_| Refusal::Close)?;
+        if n == 0 {
+            return Err(Refusal::Close);
+        }
+        body.extend_from_slice(chunk.get(..n).ok_or(Refusal::Close)?);
+    }
+    // a byte received after the declared body (a pipelined request)
+    if body.len() != declared {
+        return Err(malformed());
+    }
+    Ok(Request {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+async fn route(rq: Request, source: Vec<u8>, host: &Arc<ClaimHost>) -> Answer {
+    // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
+    if rq.method == "POST" && rq.target == SESSIONS_PATH {
+        return login(&rq, source, host).await;
+    }
+    let session = match bearer(&rq.headers, host) {
+        Ok(s) => s,
+        // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again
+        Err(code) if code == auz::AUZ_DEPENDENCY_UNAVAILABLE => {
+            return Answer::Refused(Refusal::problem(code));
+        }
+        Err(code) => return Answer::Unauthenticated(code),
+    };
+    match (rq.method.as_str(), rq.target.as_str()) {
+        ("GET", ME_PATH) => me(&session, host),
+        ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host),
+        // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
+        _ => Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+}
+
+/// The code a session refusal renders: a dependency failure is 503, everything else the 401 of its own code.
+fn session_refusal(e: AuthError) -> ErrorCode {
+    match e {
+        AuthError::TokenExpired => auz::AUZ_TOKEN_EXPIRED,
+        AuthError::SessionRevoked => auz::AUZ_SESSION_REVOKED,
+        AuthError::PrincipalInactive => auz::AUZ_PRINCIPAL_INACTIVE,
+        AuthError::DependencyUnavailable => auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        _ => auz::AUZ_TOKEN_INVALID,
+    }
+}
+
+/// The verified session of the request's one `Authorization: Bearer` header.
+fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSession, ErrorCode> {
+    // SEAM-14 INV-AUZ-14: only a management bearer token is a management credential; a SigV4 or any other scheme is
+    // refused like a missing one (CT-AUZ-12)
+    let token = match headers.all("authorization").as_slice() {
+        [one] => match one.split_once(' ') {
+            Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") && !t.is_empty() => t,
+            _ => return Err(auz::AUZ_TOKEN_INVALID),
+        },
+        _ => return Err(auz::AUZ_TOKEN_INVALID),
+    };
+    let standing = |p| {
+        host.store.active_account_of(p).map(|a| {
+            a.map(|(_, generation, _)| PrincipalStanding {
+                credential_generation: generation,
+                policy_generation: 0,
+            })
+        })
+    };
+    // SEAM-14 INV-AUZ-49: verified for this node's NodeMgmt audience; another node's or audience's token is refused
+    host.sessions
+        .verify_access(
+            token,
+            &Audience::NodeMgmt(host.node),
+            &standing,
+            host.now_ms(),
+        )
+        .map_err(session_refusal)
+}
+
+async fn login(rq: &Request, source: Vec<u8>, host: &Arc<ClaimHost>) -> Answer {
+    let malformed = || Answer::Refused(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
+    // one JSON object (serde would also take the array form of a struct)
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&rq.body) else {
+        return malformed();
+    };
+    if !value.is_object() {
+        return malformed();
+    }
+    let Ok(req) = serde_json::from_value::<LoginRequest>(value) else {
+        return malformed();
+    };
+    if req.mechanism != MECHANISM_LOCAL {
+        return Answer::Refused(Refusal::field("mechanism"));
+    }
+    // SEAM-14 INV-AUZ-41: a name that cannot exist is the same failure as an unknown one
+    let Ok(name) = LoginName::new(&req.username) else {
+        return Answer::Refused(Refusal::problem(auz::AUZ_LOGIN_FAILED));
+    };
+    let secret = SecretBytes::submitted(req.password.expose().as_bytes());
+    let h = Arc::clone(host);
+    let verified = tokio::task::spawn_blocking(move || {
+        let l = authenticator_for(&h, Authority::Node)?;
+        l.login(&name, &secret, &source).map(|v| (v, name))
+    })
+    .await
+    .unwrap_or(Err(AuthError::DependencyUnavailable));
+    match verified {
+        Ok((v, name)) => match host.issue_session(
+            &v.principal_id,
+            &name,
+            v.generation,
+            Restriction::None,
+            Factor::Password,
+        ) {
+            Ok(r) => {
+                // the mgt.session.login audit record is owed with the J1 writer
+                tracing::info!(
+                    f.principal_id = %v.principal_id.to_text(),
+                    f.session_id = %r.session.session_id,
+                    "node login on agent.mgmt"
+                );
+                serde_json::to_vec(&r).map_or_else(
+                    |_| Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+                    |b| Answer::Json(201, b),
+                )
+            }
+            Err(()) => Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+        },
+        Err(AuthError::RateLimited { retry_after_s }) => Answer::Throttled(retry_after_s),
+        Err(AuthError::LoginFailed) => Answer::Refused(Refusal::problem(auz::AUZ_LOGIN_FAILED)),
+        Err(_) => Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// `GET /v1/me`: self-service, so also the claim's restricted session (SEAM-14 OD-AUZ-35 (a)).
+fn me(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let unavailable = || Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    let Ok(Some((login, _, roles))) = host.store.active_account_of(v.principal_id) else {
+        return unavailable();
+    };
+    let Ok(session) = host.session_view(
+        v.session_id,
+        &v.principal_id,
+        &login,
+        Factor::names(v.assurance.factors()),
+        (
+            v.auth_time_ms,
+            v.access_expires_at_ms,
+            v.absolute_expires_at_ms,
+        ),
+        v.restriction,
+    ) else {
+        return unavailable();
+    };
+    let body = MeView {
+        principal_id: v.principal_id.to_text(),
+        login: login.as_str().to_owned(),
+        audience: v.audience.text(),
+        roles,
+        session,
+    };
+    serde_json::to_vec(&body).map_or_else(|_| unavailable(), |b| Answer::Json(200, b))
+}
+
+/// `DELETE /v1/auth/sessions/current`: revokes the presented session.
+fn logout(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    match host.sessions.revoke(v.session_id, RevokeReason::Logout) {
+        Ok(_) => {
+            // the mgt.session.logout audit record is owed with the J1 writer
+            tracing::info!(f.session_id = %v.session_id.to_text(), "node logout on agent.mgmt");
+            Answer::NoContent
+        }
+        Err(_) => Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+#[cfg(test)]
+mod tests;
