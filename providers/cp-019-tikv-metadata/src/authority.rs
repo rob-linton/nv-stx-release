@@ -563,7 +563,7 @@ impl PolicySnapshot for TikvPolicySnapshot {
         end: Vec<u8>,
         limit: u32,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
-        // SEAM-03 INV-MD-07 INV-MD-19: a bounded forward range at the snapshot's timestamp; a store failure is its
+        // SEAM-03 INV-MD-19: a bounded forward range at the snapshot's timestamp (INV-MD-07); a store failure is its
         // class, never a short answer
         let pairs = self
             .snap

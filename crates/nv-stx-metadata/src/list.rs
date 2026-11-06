@@ -123,7 +123,7 @@ impl HeadScan {
     pub fn resume_start(&self, resume: &[u8], flags: ResumeFlags) -> Result<Vec<u8>, MdError> {
         let mut pos = self.family.clone();
         pos.extend_from_slice(resume);
-        // SEAM-03 INV-MD-02 INV-MD-27: the token can only move within the request's bucket, never select a scope
+        // SEAM-03 INV-MD-02: the token can only move within the request's bucket, never select a scope (INV-MD-27)
         if !pos.starts_with(&self.h) || pos.len() <= self.h.len() {
             return Err(token_invalid());
         }
@@ -166,7 +166,7 @@ pub fn query_fingerprint_input(prefix: &[u8], delimiter: &[u8], encoding_url: bo
 /// # Errors
 /// `MD_VALUE_MALFORMED` for an object head without its summary or with a negative time.
 pub fn visible(head: &ObjectHead) -> Result<Option<(u64, Vec<u8>, u64)>, MdError> {
-    // SEAM-03 §3.10 step 3: a head whose current is a delete marker, or empty (deleted), is skipped
+    // Per SEAM-03 §3.10 step 3, a head whose current is a delete marker, or empty (deleted), is skipped
     if head.current.is_empty() || head.current_kind != EntryKind::Object as i32 {
         return Ok(None);
     }

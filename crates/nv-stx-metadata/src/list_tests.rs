@@ -239,7 +239,7 @@ fn the_query_fingerprint_input_separates_prefix_from_delimiter() {
         query_fingerprint_input(b"ab", b"", false),
         query_fingerprint_input(b"a", b"b", false)
     );
-    // SEAM-07 §3.13: encoding-type is a fingerprint input
+    // Per SEAM-07 §3.13, encoding-type is a fingerprint input
     assert_ne!(
         query_fingerprint_input(b"p/", b"/", false),
         query_fingerprint_input(b"p/", b"/", true)

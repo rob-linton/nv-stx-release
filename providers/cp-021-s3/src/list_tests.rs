@@ -62,7 +62,7 @@ fn query_values_decode_once_and_default() {
     assert_eq!(a.max_keys, 7);
     assert_eq!(a.continuation.as_deref(), Some(&b"foobar"[..]));
     assert!(a.encoding_url);
-    // SEAM-07 §3.13: above 1,000 is clamped, 0 is an empty page, leading zeros are a number
+    // Per SEAM-07 §3.13, above 1,000 is clamped, 0 is an empty page, leading zeros are a number
     for (q, n) in [
         ("max-keys=5000", 1_000),
         ("max-keys=99999999999999999999", 1_000),

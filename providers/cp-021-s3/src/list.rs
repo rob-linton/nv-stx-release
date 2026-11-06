@@ -144,7 +144,7 @@ fn max_keys(raw: &[u8]) -> Result<u16, S3Error> {
     if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
         return Err(S3Error::code(s3_codes::S3_URI_INVALID));
     }
-    // SEAM-07 §3.13: above 1,000 is clamped, never refused
+    // Per SEAM-07 §3.13, above 1,000 is clamped, never refused
     let mut n: u16 = 0;
     for d in raw {
         n = n

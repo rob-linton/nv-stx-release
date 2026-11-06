@@ -181,7 +181,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         r: Relay<'_, '_>,
         body: &mut R,
     ) -> Result<S3Response, S3Error> {
-        // SEAM-07 INV-S3-22 (#735 review MED-3): only a GET or a PUT is relayed. Every other operation is refused here,
+        // SEAM-07 INV-S3-22: only a GET or a PUT is relayed (#735 review MED-3). Every other operation is refused here,
         // by name, never taken for a PUT (a DELETE would relay as a zero-byte PUT, a LIST would reach the PUT path)
         let get = match r.p.op() {
             S3OperationId::GetObject => true,

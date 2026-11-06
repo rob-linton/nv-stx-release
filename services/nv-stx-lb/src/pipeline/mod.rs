@@ -338,7 +338,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Stage::OpGate,
             );
         }
-        // SEAM-07 §3.13: the ListObjectsV2 query (an over-long token included) is refused before any metadata call
+        // Per SEAM-07 §3.13, the ListObjectsV2 query (an over-long token included) is refused before any metadata call
         let list_args = if p.op() == S3OperationId::ListObjectsV2 {
             match nv_stx_cp_021_s3::list::list_v2_args(&p) {
                 Ok(a) => Some(a),

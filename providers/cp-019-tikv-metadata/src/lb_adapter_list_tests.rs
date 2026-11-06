@@ -323,7 +323,7 @@ fn deny_a_token_for_another_principal_query_or_bucket_before_any_read() {
     let mut other_principal = req("", "", 1);
     other_principal.ctx = ctx(0x0E, 4);
     let mut other_query = req("photos/", "", 1);
-    // SEAM-07 §3.13: encoding-type is a fingerprint input, so the same token under url encoding is another query
+    // Per SEAM-07 §3.13, encoding-type is a fingerprint input, so the same token under url encoding is another query
     let mut other_encoding = req("", "", 1);
     other_encoding.encoding_url = true;
     let mut other_bucket = req("", "", 1);

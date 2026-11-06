@@ -164,7 +164,7 @@ async fn attempt(
     let Some(found) = first.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
     };
-    // SEAM-14 §3.12: every NsPolicy stripe carries the one generation; only a publication needs its key's stripe (its
+    // Per SEAM-14 §3.12, every NsPolicy stripe carries the one generation; only a publication needs its key's stripe (its
     // write set conflicts there), so a bucket operation (LIST, no key, no write set) binds stripe 0, the one CP-019 reads
     let stripe = key.map_or(0, |k| stripe_of(&found, k));
     let req2 = request(decision_keys(ev, found, stripe));
@@ -471,7 +471,7 @@ pub(crate) fn decide(
     .map_err(authority_code)?;
     let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
-    // SEAM-14 §3.10: ListObjectsV2 is a bucket-row action on the bucket; every other served operation is an object's
+    // Per SEAM-14 §3.10, ListObjectsV2 is a bucket-row action on the bucket; every other served operation is an object's
     let target = if parts.op == S3OperationId::ListObjectsV2 {
         if parts.key.is_some() {
             return Err(internal("a bucket operation with a key"));

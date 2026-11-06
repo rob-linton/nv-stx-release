@@ -153,7 +153,7 @@ where
         end: Vec<u8>,
     ) -> Result<Page, MdError> {
         let mut b = PageBuilder::new(scan, &req.prefix, &req.delimiter, req.max_keys);
-        // SEAM-07 §3.13: `max-keys=0` is an empty, non-truncated page, with no read
+        // Per SEAM-07 §3.13, `max-keys=0` is an empty, non-truncated page, with no read
         if req.max_keys == 0 {
             return b.finish(None);
         }
