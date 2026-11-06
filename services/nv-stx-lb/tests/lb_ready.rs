@@ -776,6 +776,77 @@ fn split(response: &[u8]) -> (String, String) {
     (h.to_owned(), b.to_owned())
 }
 
+/// b1 warp at concurrency 2 (lane nv-stx5): storage shed a `ReadPolicyState` with `ERR_RESERVE_EXHAUSTED` (its session
+/// admission was full) and the real binary answered 500 `InternalError`. Now the overload passes through: the shed GET
+/// is a retryable 503 `ServiceUnavailable` that never reaches the relay, and the next GET, with storage no longer
+/// shedding, is authorized and relayed.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn cp021_a_shed_policy_read_is_503_not_500() {
+    use double::{Cred, CredState, Double, READ_POLICY_STATE, RESOLVE_READ};
+    use nv_stx_errors::err;
+    let mut d = Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![(NAMESPACE, b"own".to_vec(), OWNER)],
+    );
+    d.policy_codes = vec![err::ERR_RESERVE_EXHAUSTED];
+    let d = Arc::new(d);
+    let c = case("l-shed", Storage::Meta(Arc::clone(&d)), free_port());
+    let mut lb = c.spawn();
+    if unmapped_in("l-shed") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    let shed = exchange(
+        &c,
+        ServerName::try_from(NAME).expect("name"),
+        &signed_get(SECRET),
+    );
+    let shed = shed.response.expect("a response then close_notify");
+    let id = request_id(&shed);
+    let (h, b) = split(&shed);
+    assert!(
+        h.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+        "the shed read: {h}"
+    );
+    assert!(
+        b.contains("<Code>ServiceUnavailable</Code>")
+            && b.contains(&format!("<RequestId>{id}</RequestId>")),
+        "the shed read: {b}"
+    );
+    assert_eq!(
+        d.calls(READ_POLICY_STATE),
+        1,
+        "the shed read is not retried"
+    );
+    assert_eq!(
+        d.calls(RESOLVE_READ),
+        0,
+        "a shed GET never reaches the relay"
+    );
+    let next = exchange(
+        &c,
+        ServerName::try_from(NAME).expect("name"),
+        &signed_get(SECRET),
+    );
+    let (h, _) = split(&next.response.expect("a response then close_notify"));
+    assert!(h.starts_with("HTTP/1.1 503 "), "the relay's answer: {h}");
+    assert_eq!(d.calls(READ_POLICY_STATE), 3, "the next GET is authorized");
+    assert_eq!(d.calls(RESOLVE_READ), 1, "the next GET reaches the relay");
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+}
+
 /// P5-3d-2 (CT-S3-50, real binary; XO condition 3 PRESERVE): the dev bed starts with the bed clock
 /// (`clock="system-bed"`, SEAM-06 OD-LK-25) and serves `lb.s3` through the S3 front end. On one bed and one double:
 /// - DENY: the request signed with the wrong secret is 403 `SignatureDoesNotMatch`, and it never reaches

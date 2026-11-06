@@ -1258,6 +1258,41 @@ fn policy_code_passes_only_the_closed_set() {
     assert_eq!(got.1, Some(err::ERR_INTERNAL));
 }
 
+/// b1 warp at concurrency 2 (lane nv-stx5): storage shed a `ReadPolicyState` with `ERR_RESERVE_EXHAUSTED` and the client
+/// got 500. The overload refusal passes through `policy_code` and the list path that delegates to it, so it renders a
+/// retryable 503; an answer outside the contract is still `ERR_INTERNAL`.
+#[test]
+fn an_overload_refusal_passes_as_itself_not_internal() {
+    let rps = wire::decode_read_policy_state(&md_golden("read-policy-state")).expect("golden rps");
+    let (got, _, _) = with_meta(
+        "m-policy-overload",
+        |s| {
+            let mut sc = Script::meta(
+                s,
+                vec![
+                    Answer::Code(err::ERR_RESERVE_EXHAUSTED),
+                    Answer::Code(auz::AUZ_CREDENTIAL_UNKNOWN),
+                ],
+            );
+            sc.policy_state = true;
+            sc
+        },
+        async move |m| {
+            let a = m.read_policy_state(&header(NS, 1), &rps).await.err();
+            let b = m.read_policy_state(&header(NS, 2), &rps).await.err();
+            (
+                a.as_ref().map(|e| (e.policy_code(), e.list_code())),
+                b.map(|e| e.policy_code()),
+            )
+        },
+    );
+    assert_eq!(
+        got.0,
+        Some((err::ERR_RESERVE_EXHAUSTED, err::ERR_RESERVE_EXHAUSTED))
+    );
+    assert_eq!(got.1, Some(err::ERR_INTERNAL));
+}
+
 /// Fix round 3b (SEAM-14 owner condition 2), kept by fix round 3e: the live META path tells a foreign-namespace
 /// `CredentialAnswer` (answered as an unknown key, with the rate-limited alarm) from any other unusable answer (503) by
 /// matching the decoder's reject. This pins that the decoder still refuses it with that exact rule, so the unknown-key
