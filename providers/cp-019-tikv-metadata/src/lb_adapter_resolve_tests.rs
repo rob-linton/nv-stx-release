@@ -14,7 +14,9 @@ use crate::test_doubles::{FixtureParts, LbAdapterFixture, MemPolicyStore};
 use crate::token_seal::{Expect, RingKeyState};
 use core::task::{Context, Poll, Waker};
 use nv_stx_auth::s3cred::date_start_ms;
-use nv_stx_format::manifest::{LeafEntry, ManifestPageV1, PartEntry, encode_manifest_page};
+use nv_stx_format::manifest::{
+    InteriorEntry, LeafEntry, ManifestPageV1, PartEntry, encode_manifest_page,
+};
 use nv_stx_metadata::authority::Record;
 use nv_stx_metadata::lb_adapter::{LbVerifiedContext, ResolveRead};
 use nv_stx_metadata::records::publication::{ManifestRootRef, MetadataEntry, Representation};
@@ -171,6 +173,29 @@ fn page(owner: &NamespaceScope, len: u64) -> ManifestPageV1 {
             leaf(half, len - half, RECORD_2),
         ]),
         auth_tag: None,
+    }
+}
+
+/// The level-1 Interior root of a multi-page manifest (the writer's shape: page 0 names child pages 1..k)
+fn interior_root(owner: &NamespaceScope, len: u64) -> ManifestPageV1 {
+    let half = len / 2;
+    ManifestPageV1 {
+        page_level: 1,
+        entries: Entries::Interior(vec![
+            InteriorEntry {
+                child_page_number: 1,
+                logical_start: 0,
+                logical_end: half,
+                child_sha256: [0x31; 32],
+            },
+            InteriorEntry {
+                child_page_number: 2,
+                logical_start: half,
+                logical_end: len,
+                child_sha256: [0x32; 32],
+            },
+        ]),
+        ..page(owner, len)
     }
 }
 
@@ -606,6 +631,7 @@ fn preserve_a_multi_page_manifest_resolves_with_page_0_hints_only_and_seals_its_
     let fx = fixture();
     let mut o = object(a());
     o.page_count = 3;
+    o.page = Some(interior_root(&a(), 4_000));
     let ad = adapter(&fx, store_with(&[o]));
     let p = ask(&ad, &lb(), &req()).unwrap();
     assert_eq!(p.kind, VersionKind::Object);
@@ -809,13 +835,23 @@ fn deny_layouts_outside_the_skeleton_and_bad_pages() {
     };
     // (a manifest_root naming no page cannot be stored: the publication body codec refuses page_count 0 on write)
     // a multi-page manifest's root page is still verified before page-0 hints are answered (OD-MD-29)
+    // the root's shape disagrees with the page count, both ways (SEAM-04 INV-PF-33): a Leaf root naming 3 pages, and an
+    // Interior root of a one-page manifest
+    let mut leaf_multi = object(a());
+    leaf_multi.page_count = 3;
+    check(leaf_multi, md::MD_VALUE_MALFORMED);
+    let mut interior_single = object(a());
+    interior_single.page = Some(interior_root(&a(), 4_000));
+    check(interior_single, md::MD_VALUE_MALFORMED);
     let mut multi_digest = object(a());
     multi_digest.page_count = 3;
+    multi_digest.page = Some(interior_root(&a(), 4_000));
     multi_digest.digest_override = Some([0x35; 32]);
     check(multi_digest, md::MD_VALUE_MALFORMED);
     let mut multi_foreign = object(a());
     multi_foreign.page_count = 3;
-    multi_foreign.page = Some(page(&b(), 4_000));
+    // an Interior root of namespace B: only the owner check (INV-MD-05) refuses it, not the shape check
+    multi_foreign.page = Some(interior_root(&b(), 4_000));
     check(multi_foreign, md::MD_VALUE_MALFORMED);
     let mut digest = object(a());
     digest.digest_override = Some([0x35; 32]);
