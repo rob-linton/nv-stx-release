@@ -71,12 +71,13 @@ const USAGE: &str = "usage: cargo xtask <command>
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   package-core --agent DIR --helper DIR --ctl DIR --out DIR --source-date-epoch N [--version V]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16)
-  ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--full] [--parallel]
+  ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--full] [--parallel] [--nextest]
                                     the pilot gates (builds, tests, check-secrets, dependency guards); --all every
                                     gate; --only runs the named steps (repeatable, one exact name each),
                                     --preflight the static pre-flight set (no compile step) (CT-WS-67); the tests
                                     cover the changed packages and their reverse deps (--full: the workspace);
-                                    --parallel runs the feature-package tests beside the default tests";
+                                    --parallel runs the feature-package tests beside the default tests;
+                                    --nextest runs the tests under cargo-nextest, then the doctests";
 
 /// Repository root (two levels above this crate's directory).
 ///
@@ -242,6 +243,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                     select,
                     full: has("--full"),
                     parallel: has("--parallel"),
+                    nextest: has("--nextest"),
                 },
             )
         }

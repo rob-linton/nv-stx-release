@@ -44,7 +44,7 @@ impl Drop for Dirs {
 }
 fn dirs(tag: &str) -> Dirs {
     static N: AtomicU32 = AtomicU32::new(0);
-    let p = std::env::temp_dir().join(format!(
+    let p = super::tests::scratch_root().join(format!(
         "nvstx-compact-{}-{}-{tag}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
