@@ -1911,6 +1911,36 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
         }
     }
 
+    fn keepalive(&mut self, slice: Duration) -> Result<(), crate::exec::route_put::StreamClosed> {
+        use crate::exec::route_put::StreamClosed;
+        let end = Instant::now() + slice;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            // the timer first: it sends the PING that keeps our own view of the lb fresh, and closes on a silent lb
+            let now = self.conn.now();
+            let timer = self.conn.session.poll(now);
+            if self.conn.exec(timer) {
+                return Err(StreamClosed);
+            }
+            let ms = i64::try_from(left.as_millis())
+                .unwrap_or(POLL_SLICE_MS)
+                .clamp(1, POLL_SLICE_MS);
+            match poll_in(self.conn.sock.as_fd(), ms) {
+                // one frame: a PING is answered by the machine; an EVENT of this stream waits in `pending`
+                Ok(true) => {
+                    if let Some(ev) = self.pump()? {
+                        self.pending.push_back(ev);
+                    }
+                }
+                Ok(false) => {}
+                Err(_) => return Err(StreamClosed),
+            }
+        }
+    }
+
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
         let body = ev.encode_to_vec();
         let Ok(len) = u32::try_from(body.len()) else {
@@ -2577,5 +2607,190 @@ mod tests {
         );
         assert!(waited >= Duration::from_millis(700), "waited {waited:?}");
         assert!(took < Duration::from_secs(3), "took {took:?}");
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    use nv_stx_rpc::frame::DEFAULT_MAX_FRAME_BODY;
+
+    /// The two machines in Ready without the identity exchange (the session rules, not the identities, are under test).
+    #[cfg(feature = "bed-config-source")]
+    fn ready_machine(side: Side, config: SessionConfig) -> Session {
+        let hdr = |t| FrameHeader::new(t, 0, 0, 0, DecodeLimits::PRE_HELLO).expect("hdr");
+        let mut s = Session::new(side, config, 0);
+        let first = if side == Side::Acceptor {
+            FrameType::Hello
+        } else {
+            FrameType::HelloAck
+        };
+        assert!(s.on_frame(hdr(first), b"", 1).is_empty());
+        if side == Side::Initiator {
+            s.send_finish(vec![0x30; 72]).expect("finish");
+        }
+        let negotiated = hello::Negotiated {
+            major: 1,
+            features: FeatureSet::EMPTY.with(Feature::CORE_V1),
+            limits: Limits {
+                max_frame_body: DEFAULT_MAX_FRAME_BODY,
+                max_streams: 8,
+                initial_event_credits: 16,
+            },
+        };
+        s.hello_verified(negotiated, 2).expect("hello verified");
+        if side == Side::Acceptor {
+            assert!(s.on_frame(hdr(FrameType::HelloFinish), b"", 2).is_empty());
+            s.finish_verified(2).expect("finish verified");
+        }
+        assert_eq!(s.phase(), Phase::Ready);
+        s
+    }
+
+    /// What the lb side saw while it drove its machine.
+    #[cfg(feature = "bed-config-source")]
+    #[derive(Debug, Default)]
+    struct LbSaw {
+        closed: bool,
+        pongs: u32,
+        answered: bool,
+    }
+
+    /// Drives the lb's machine (PING every 50 ms, closing after 3 missed intervals) over `sock` for up to `dur`, until
+    /// its session closes or storage's RESPONSE arrives.
+    #[cfg(feature = "bed-config-source")]
+    fn drive_lb(sock: &SeqpacketSocket, s: &mut Session, dur: Duration) -> LbSaw {
+        let start = Instant::now();
+        let mut saw = LbSaw::default();
+        let mut buf = vec![0u8; HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize + 1];
+        let run = |actions: Vec<Action>, saw: &mut LbSaw| {
+            for a in actions {
+                match a {
+                    Action::Send { header, body } => {
+                        let _ = sock.send(&[&header.encode()[..], &body].concat());
+                    }
+                    Action::Close { .. } | Action::PeerError { .. } => saw.closed = true,
+                    _ => {}
+                }
+            }
+        };
+        while start.elapsed() < dur && !saw.closed && !saw.answered {
+            let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            run(s.poll(now), &mut saw);
+            if matches!(poll_in(sock.as_fd(), 5), Ok(true)) {
+                let Ok(n) = sock.recv(&mut buf) else {
+                    saw.closed = true;
+                    break;
+                };
+                let Ok((h, body)) = frame::decode_datagram(&buf[..n], s.decode_limits()) else {
+                    saw.closed = true;
+                    break;
+                };
+                match h.frame_type() {
+                    FrameType::Pong => saw.pongs += 1,
+                    FrameType::Response => saw.answered = true,
+                    _ => {}
+                }
+                let body = body.to_vec();
+                run(s.on_frame(h, &body, now), &mut saw);
+            }
+        }
+        saw
+    }
+
+    /// One exec stream from a liveness-strict lb while storage's operation takes 400 ms (8 of the lb's 50 ms PING
+    /// intervals); `serve` runs it through `exec::serve::serving`, else on the session thread as before the fix.
+    #[cfg(feature = "bed-config-source")]
+    fn slow_operation(tag: &str, serve: bool) -> LbSaw {
+        let (me, peer) = pair(tag);
+        let lb_config = SessionConfig {
+            ping_interval_ms: 50,
+            ping_miss_limit: 3,
+            ..SessionConfig::default()
+        };
+        let mut lb = ready_machine(Side::Initiator, lb_config);
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let lb_side = std::thread::spawn(move || drive_lb(&peer, &mut lb, Duration::from_secs(2)));
+
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let node = NodeId::from_bytes([0x1E; 16]).expect("node");
+        let service = ServiceInstanceRef {
+            node,
+            role: nv_stx_types::topology::ServiceRole::Lb,
+        };
+        let keys = ReadyKeys {
+            cap_key: None,
+            permit_key: None,
+            lb: LbExecPeer {
+                service,
+                admission: nv_stx_types::context::AdmissionRef {
+                    admission: nv_stx_types::id::AdmissionId::from_bytes([0x1F; 16])
+                        .expect("admission"),
+                    generation: nv_stx_types::generation::AdmissionGeneration::new(2)
+                        .expect("generation"),
+                    service,
+                },
+                instance: proto::InstanceRef {
+                    instance_id: vec![0x1C; 16],
+                    generation: 1,
+                },
+                namespaces: nv_stx_identity::decision::codec::NamespaceScope::Pool,
+            },
+            negotiated: FeatureSet::EMPTY.with(Feature::CORE_V1),
+            lb_node: node,
+        };
+        let op = || std::thread::sleep(Duration::from_millis(400));
+        {
+            let mut io = ConnStream {
+                conn: &mut conn,
+                id,
+                stop: &stop,
+                meta: None,
+                keys: &keys,
+                pending: std::collections::VecDeque::new(),
+            };
+            if serve {
+                assert_eq!(crate::exec::serve::serving(&mut io, op), Some(()));
+            } else {
+                op();
+            }
+        }
+        let resp = proto::ResponseEnvelope {
+            status: RpcStatus::Ok.to_wire(),
+            error: None,
+            required: None,
+            body: None,
+        };
+        let _ = send_terminal(&mut conn, id, &resp);
+        lb_side.join().expect("the lb side")
+    }
+
+    /// XO order, 7 November 2026 (the >20 s Complete answered 503 after it committed). PRESERVE: while storage's
+    /// operation runs through `serving` for 8 of the lb's PING intervals, storage answers every PING, the lb's session
+    /// stays up and the lb gets the answer. DENY (the bug, paired): the same operation on the session thread answers no
+    /// PING, and the lb's liveness ends the session before the answer.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_slow_operation_keeps_the_session_alive_only_while_storage_serves_it() {
+        let served = slow_operation("live-served", true);
+        assert!(!served.closed, "{served:?}");
+        assert!(served.answered, "{served:?}");
+        assert!(served.pongs >= 3, "{served:?}");
+        let blocked = slow_operation("live-blocked", false);
+        assert!(blocked.closed, "{blocked:?}");
+        assert!(!blocked.answered, "{blocked:?}");
     }
 }

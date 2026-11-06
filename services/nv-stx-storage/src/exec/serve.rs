@@ -1115,6 +1115,7 @@ impl SessionExec {
         list: &[px::CompletedPart],
         generation: InternalGenerationId,
         upload_id: UploadId,
+        io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let (Some(bucket), Ok(key)) = (
             <[u8; 16]>::try_from(t.bucket.as_slice())
@@ -1154,12 +1155,40 @@ impl SessionExec {
             committed_at_ns,
             placement_generation: a.placement,
         };
-        let done = self
-            .host
-            .rt
-            .block_on(complete_upload(self.host.meta.authority(), &req));
-        complete_answer(done)
+        // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
+        // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
+        // under a Complete that then commits (the client got 503 for a committed 6,600-part upload)
+        let host = &self.host;
+        let done = serving(io, || {
+            host.rt
+                .block_on(complete_upload(host.meta.authority(), &req))
+        });
+        match done {
+            Some(done) => complete_answer(done),
+            None => code(RpcStatus::Internal, err::ERR_INTERNAL),
+        }
     }
+}
+
+/// How long [`serving`] serves the session between checks of its operation.
+const KEEPALIVE_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `op` on a scoped thread while this (the session's) thread keeps serving the session through
+/// [`StreamIo::keepalive`], and returns its result; `None` if it panicked. When the stream or the session ends meanwhile
+/// the operation still runs to its end (a commit is never abandoned half way), and its answer goes nowhere.
+pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + Send) -> Option<T> {
+    std::thread::scope(|s| {
+        let running = s.spawn(op);
+        while !running.is_finished() {
+            if io.keepalive(KEEPALIVE_SLICE).is_err() {
+                tracing::warn!(
+                    "storage: the stream ended while its operation ran; it runs to its end"
+                );
+                break;
+            }
+        }
+        running.join().ok()
+    })
 }
 
 /// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an
@@ -1381,7 +1410,7 @@ impl SessionExec {
                     upload_id,
                 },
             ) => match collect_parts(t, io) {
-                Ok(parts) => self.complete(&admitted, t, &parts, generation, upload_id),
+                Ok(parts) => self.complete(&admitted, t, &parts, generation, upload_id, io),
                 Err((status, c)) => code(status, c),
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
