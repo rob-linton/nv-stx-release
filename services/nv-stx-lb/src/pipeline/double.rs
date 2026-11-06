@@ -31,6 +31,8 @@ use prost::Message as _;
 pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 /// `ReadPolicyState`.
 pub(crate) const READ_POLICY_STATE: u32 = 8;
+/// `ListObjects`: the call of an authorized ListObjectsV2 (XO ruling R1).
+pub(crate) const LIST_OBJECTS: u32 = 10;
 
 /// A credential's state at the double.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +181,19 @@ fn ok(body: proto::response_envelope::Body) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// The double holds no objects: every `ListObjects` it is asked (a well-formed one) answers the empty, untruncated page.
+fn list_page(body: &[u8]) -> Vec<u8> {
+    wire::decode_list_objects(body).expect("harness: the lb's ListObjects");
+    let a = nv_stx_metadata::lb_adapter::ListObjectsAnswer {
+        entries: Vec::new(),
+        common_prefixes: Vec::new(),
+        is_truncated: false,
+        next_continuation: None,
+    };
+    let bytes = wire::encode_list_objects_answer(&a).expect("harness: a list answer");
+    ok(proto::response_envelope::Body::ListObjectsAnswer(bytes))
+}
+
 /// A `FAILED` `ResponseEnvelope` carrying `code`'s `ErrorStatus` (nv-stx-errors' encoder).
 pub(crate) fn failed(code: ErrorCode) -> Vec<u8> {
     proto::ResponseEnvelope {
@@ -296,6 +311,7 @@ impl Double {
             s.iter().filter(|(m, _)| *m == READ_POLICY_STATE).count()
         };
         match method {
+            LIST_OBJECTS => list_page(body),
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
             m => panic!("harness: META method {m}"),

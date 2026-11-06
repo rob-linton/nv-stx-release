@@ -639,7 +639,7 @@ fn ct_s3_50_list_a_non_owner_is_denied_and_the_owner_is_authorized() {
     use nv_stx_types::PolicyGuardKey as K;
     let list =
         |akid, secret| signed_query_at("GET", NAME, "/own", "list-type=2", &[], akid, secret, 0);
-    let (a, _) = answers(
+    let (a, d, p) = answers_probed(
         "p-list",
         world(),
         directory(NAME),
@@ -651,13 +651,38 @@ fn ct_s3_50_list_a_non_owner_is_denied_and_the_owner_is_authorized() {
     );
     assert_refused(&a[0], 403, "AccessDenied", "a non-owner LIST");
     assert_eq!(a[0].code, auz::AUZ_DENIED);
-    assert_authorized(&a[1], "the bucket owner's LIST");
     assert_eq!(a[1].op, Some(S3OperationId::ListObjectsV2));
-    let (a, _, p) = one_probed("p-list-set", world(), list(OWNER_KEY, SECRET));
-    assert_authorized(&a, "the owner");
+    assert_list_answered(&a[1], &d, p.authorities, "the bucket owner's LIST");
+    let (a, d, p) = one_probed("p-list-set", world(), list(OWNER_KEY, SECRET));
+    assert_list_answered(&a, &d, p.authorities, "the owner");
     let keys: Vec<K> = p.accepted[0].iter().map(|(k, _)| k.clone()).collect();
     assert_eq!(keys.len(), 5, "{keys:?}");
     assert!(keys.contains(&K::NsPolicy { stripe: 0 }), "{keys:?}");
+}
+
+/// The owner's LIST past authorization. With an authority (`from_s3` built one: the principal's facts are served,
+/// #738) it is one C2 `ListObjects` and a served `200` `ListBucketResult` (the double's empty page); without one, the
+/// not-ready `503` and no `ListObjects` call. The probe, not the answer, decides which applies.
+fn assert_list_answered(a: &Answer, d: &Double, authorities: usize, what: &str) {
+    let lists = d.calls(double::LIST_OBJECTS);
+    if authorities == 0 {
+        assert_authorized(a, what);
+        assert_eq!(lists, 0, "{what}: no ListObjects without an authority");
+        return;
+    }
+    assert_eq!(
+        (a.response.status, a.stage, a.code.error()),
+        (200, Stage::Served, None),
+        "PRESERVE {what}: served, got {:?}",
+        a.code.name()
+    );
+    assert_eq!(a.response.header("content-type"), Some("application/xml"));
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    assert!(
+        body.contains("<ListBucketResult") && body.contains("<KeyCount>0</KeyCount>"),
+        "{body}"
+    );
+    assert_eq!(lists, 1, "{what}: exactly one ListObjects");
 }
 
 /// SEAM-07 §3.13: a continuation token that cannot be one is refused 400 before any metadata call.
