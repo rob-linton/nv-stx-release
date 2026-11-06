@@ -16,12 +16,13 @@ use std::sync::Mutex;
 
 use nv_stx_errors::{ErrorCode, NvStxError};
 use nv_stx_metadata::lb_adapter::{
-    CredentialAnswer, GuardRead, PolicyStateAnswer, SigningKey, wire,
+    CredentialAnswer, GuardRead, MembershipFact, PolicyStateAnswer, SigningKey, wire,
 };
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{BucketId, CredentialId, NamespaceId, PrincipalId};
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::Selection;
 use nv_stx_types::{CredentialRef, PolicyGuardKey};
 use prost::Message as _;
@@ -381,6 +382,12 @@ impl Double {
                     )
                 }),
             not_after_ms: NOT_AFTER_MS,
+            // the principal's facts (#719): an active member, and the PrincipalMirror generation this double answers
+            // for every non-NsPolicy guard in ReadPolicyState below
+            principal_kind: PrincipalKind::LocalUser,
+            principal_home: PrincipalHome::System,
+            membership: MembershipFact::Active,
+            principal_mirror_generation: core::num::NonZeroU64::MIN,
         };
         let bytes = wire::encode_credential_answer(&a).expect("harness: a credential answer");
         let bytes = if self.short_key {

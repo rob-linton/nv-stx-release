@@ -1742,6 +1742,10 @@ impl crate::signing::CredentialFetch for Scripted {
             namespace_id: NamespaceId::from_bytes(A).unwrap(),
             restriction: None,
             not_after_ms: double::NOT_AFTER_MS,
+            principal_kind: nv_stx_types::principal::PrincipalKind::LocalUser,
+            principal_home: nv_stx_types::principal::PrincipalHome::System,
+            membership: nv_stx_metadata::lb_adapter::MembershipFact::Active,
+            principal_mirror_generation: core::num::NonZeroU64::MIN,
         })
     }
 }

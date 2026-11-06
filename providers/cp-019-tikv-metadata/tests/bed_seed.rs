@@ -40,13 +40,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use nv_stx_identity::names::svc_uri_of;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{
+    AdapterPorts, LbAdapter, PolicySnapshot, PolicyStateStore,
+};
+use nv_stx_identity::names::{LeafUsage, VerifiedLeaf, svc_uri_of};
+use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential, MembershipFact, wire};
+use nv_stx_types::generation::EndpointGeneration;
 use nv_stx_types::id::{ClusterId, EndpointId, NodeId};
+use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
+use nv_stx_types::{ServiceInstanceRef, ServiceRole};
 use rcgen::string::Ia5String;
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
+use rustls::pki_types::UnixTime;
 
 /// A private 0700 directory, removed on drop.
 struct Dir(PathBuf);
@@ -922,6 +931,42 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
         f["token_root"][0]["key_file"],
         i.token.display().to_string()
     );
+    // (SEAM-03 0.32) PRESERVE through the real adapter: the fragment the tool emitted, loaded as storage loads it,
+    // answers the reported key with the seeded principal's facts. This is the proof that the tool writes them;
+    // bed_source_tests' hand copy of the shape is not
+    let want_tenant: TenantId = report["tenant"].as_str().unwrap().parse().unwrap();
+    let akid = report["access_key_id"].as_str().unwrap().to_owned();
+    let ans = bed_lookup(&i, text.as_bytes(), rec.1.lock().unwrap().clone(), &akid);
+    assert_eq!(
+        ans.principal,
+        report["principal"].as_str().unwrap().parse().unwrap()
+    );
+    assert_eq!(
+        (ans.principal_kind, ans.principal_home, ans.membership),
+        (
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(want_tenant),
+            MembershipFact::Active
+        )
+    );
+    // (SEAM-03 0.32 §12 D13) field 10 is the seeded row's own generation
+    assert_eq!(
+        Some(ans.principal_mirror_generation.get()),
+        f["namespaces"][0]["principal_mirrors"][0]["generation"].as_u64()
+    );
+    // DENY (bed membership): the same row edited to inactive loads, and its answer carries Inactive (the bed parser
+    // cannot map every row to Active); the row's generation, edited to 77, is the one answered
+    let mut inactive = f.clone();
+    inactive["namespaces"][0]["principal_mirrors"][0]["membership"] = "inactive".into();
+    inactive["namespaces"][0]["principal_mirrors"][0]["generation"] = 77.into();
+    let ans = bed_lookup(
+        &i,
+        &serde_json::to_vec(&inactive).unwrap(),
+        rec.1.lock().unwrap().clone(),
+        &akid,
+    );
+    assert_eq!(ans.membership, MembershipFact::Inactive);
+    assert_eq!(ans.principal_mirror_generation.get(), 77);
     // a second run onto the same fragment path is refused before anything is written (the file is never replaced)
     let (code2, _, err2) = {
         let (mut o, mut e) = (Vec::new(), Vec::new());
@@ -934,6 +979,91 @@ fn preserve_the_success_path_reports_ids_only_and_emits_a_loadable_fragment() {
         1,
         "nothing written by the refused second run"
     );
+}
+
+/// The recorded store as the adapter's read-only store port (the public `PolicyStateStore`/`PolicySnapshot` traits; no
+/// test-doubles fixture involved): one snapshot is a copy of the committed rows.
+struct StoredPolicy(support::Stored);
+
+struct StoredSnapshot(support::Stored);
+
+impl PolicySnapshot for StoredSnapshot {
+    async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(self.0.get(&key).cloned())
+    }
+}
+
+impl PolicyStateStore for StoredPolicy {
+    type Snapshot = StoredSnapshot;
+    async fn snapshot(&self) -> Result<StoredSnapshot, MdError> {
+        Ok(StoredSnapshot(self.0.clone()))
+    }
+}
+
+/// Loads `fragment` under the trust domain of `i`'s verified meta-plane leaf (what nv-stx-storage does in a bed
+/// build), serves CP-019's real `LbAdapter` from it over `stored`, and asks `LookupCredential` for `akid` at the
+/// fragment's endpoint, today's date, from the assigned LB node; the decoded answer.
+fn bed_lookup(
+    i: &Inputs,
+    fragment: &[u8],
+    stored: support::Stored,
+    akid: &str,
+) -> CredentialAnswer {
+    let chain = seed::certs(&i.cert).unwrap();
+    let anchors = seed::certs(&i.ca).unwrap();
+    let leaf =
+        VerifiedLeaf::verify(&chain, &anchors, UnixTime::now(), LeafUsage::ClientAuth).unwrap();
+    let domain = bed_source::DevTrustDomain::from_verified(&leaf, None).unwrap();
+    let shared = bed_source::SharedBedSource::new(
+        bed_source::BedConfigSource::from_json(fragment, &domain).unwrap(),
+    );
+    let scope = {
+        let f: serde_json::Value = serde_json::from_slice(fragment).unwrap();
+        NamespaceScope {
+            tenant: f["namespaces"][0]["tenant"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+            namespace: f["namespaces"][0]["namespace"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        }
+    };
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: shared.clone(),
+        assignments: shared.clone(),
+        store: StoredPolicy(stored),
+        guards: shared.clone(),
+        opener: shared.clone(),
+        clock: bed_source::BedHostClock,
+        ring: shared.clone(),
+        holders: shared.clone(),
+        cluster: shared.source().cluster(),
+    });
+    // today's date on the host clock, the clock BedHostClock reads
+    let days = UnixTime::now().as_secs() / 86_400;
+    let (y, m, d) = pki::civil_from_days(i64::try_from(days).unwrap());
+    let date: [u8; 8] = format!("{y:04}{m:02}{d:02}")
+        .into_bytes()
+        .try_into()
+        .unwrap();
+    let req = wire::encode_lookup_credential(&LookupCredential {
+        endpoint: EndpointId::from_bytes([0x45; 16]).unwrap(),
+        endpoint_generation: EndpointGeneration::new(7).unwrap(),
+        access_key_id: akid.as_bytes().to_vec(),
+        date,
+        region: "us-east-1".to_string(),
+    })
+    .unwrap();
+    let lb = ServiceInstanceRef {
+        node: NodeId::from_bytes([0x4C; 16]).unwrap(),
+        role: ServiceRole::Lb,
+    };
+    let bytes = support::block_on(adapter.lookup_credential(&lb, &req)).unwrap();
+    wire::decode_credential_answer(&bytes, &scope.namespace).unwrap()
 }
 
 #[test]

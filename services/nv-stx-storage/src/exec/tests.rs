@@ -2058,6 +2058,7 @@ mod bed_view {
             now_ms: 0,
             ring_key: zeroize::Zeroizing::new([0x6b; 32]),
             principal_mirrors: vec![],
+            principal_facts: vec![],
             tenant_mirrors: vec![],
             namespace_owners: vec![],
             namespace_authorities: vec![(

@@ -174,7 +174,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
     })
 }
 
-fn certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+pub(crate) fn certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let v = CertificateDer::pem_file_iter(path)
         .map_err(|_| format!("{} is not readable PEM", path.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -449,7 +449,15 @@ fn seed_and_emit(
             "tenant": scope.tenant.to_text(),
             "namespace": scope.namespace.to_text(),
             "tenant_mirror": 1,
-            "principal_mirrors": [{ "principal": principal.to_text(), "generation": 1 }],
+            // (SEAM-03 0.32) the seeded principal's facts, every one explicit: a local user of the seeded tenant
+            // (the tenant root, so homed in that tenant, INV-DM-30), membership active
+            "principal_mirrors": [{
+                "principal": principal.to_text(),
+                "generation": 1,
+                "kind": "local-user",
+                "home": format!("tenant:{}", scope.tenant.to_text()),
+                "membership": "active",
+            }],
             "owner": principal.to_text(),
             "default_bucket_profile": "none",
             // (SEAM-03 0.25, OD-MD-36) every field explicit; a fresh namespace's first values, the explicit none

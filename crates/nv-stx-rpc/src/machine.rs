@@ -415,9 +415,9 @@ impl Session {
         let Ok(g) = proto::GoAway::decode(body) else {
             return self.violation();
         };
-        if GoAwayReason::from_wire(g.reason).is_none() {
+        let Some(reason) = GoAwayReason::from_wire(g.reason) else {
             return self.violation();
-        }
+        };
         let last = g.last_accepted_stream;
         // It names one of our streams (or none), never one we have not opened yet.
         if last != 0 && (!self.side.opens(last) || last > self.last_local) {
@@ -437,7 +437,14 @@ impl Session {
         for id in &unprocessed {
             self.remove_stream(*id);
         }
-        let budget = u64::from(g.drain_budget_ms.min(self.config.session_drain_ms));
+        // §3.6 rule 11 (0.15): REVOKED drains with budget 0 whatever drain_budget_ms the frame carries; the receiver
+        // never relies on the sender's 0 (an in-flight re-run is SEAM-14 INV-AUZ-30's next revalidation and fails
+        // closed). Every other reason keeps min(sent, rpc.session_drain_ms).
+        let budget = if reason == GoAwayReason::Revoked {
+            0
+        } else {
+            u64::from(g.drain_budget_ms.min(self.config.session_drain_ms))
+        };
         let deadline = now_ms.saturating_add(budget);
         self.drain_deadline_ms = Some(self.drain_deadline_ms.map_or(deadline, |d| d.min(deadline)));
         self.phase = Phase::Draining;

@@ -71,8 +71,8 @@ use tikv_client::{CheckLevel, TransactionClient, TransactionOptions};
 use {
     core::num::{NonZeroU16, NonZeroU64},
     nv_stx_cp_019_tikv_metadata::lb_adapter::{
-        AdapterPorts, EndpointDirectory, GuardStandIns, LbAdapter, NamespaceAuthorityStandIn,
-        PolicyStateStore, ServiceAssignments,
+        AdapterPorts, EndpointDirectory, FencedFacts, GuardStandIns, LbAdapter,
+        NamespaceAuthorityStandIn, PolicyStateStore, PrincipalFacts, ServiceAssignments,
     },
     nv_stx_cp_019_tikv_metadata::test_doubles::GuardStandInsSeal,
     nv_stx_metadata::authority::{
@@ -81,7 +81,8 @@ use {
     },
     nv_stx_metadata::lb_adapter::wire::{decode_policy_state_answer, encode_read_policy_state},
     nv_stx_metadata::lb_adapter::{
-        BucketPolicyState, GuardRead, NamespaceAuthorityView, ReadAudit, ReadPolicyState,
+        BucketPolicyState, GuardRead, MembershipFact, NamespaceAuthorityView, ReadAudit,
+        ReadPolicyState,
     },
     nv_stx_metadata::records::credential::{
         CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
@@ -1318,6 +1319,26 @@ async fn s10_bed_seed_lookup_credential(
     if ans.credential.id != cred || ans.credential.generation.get() != 4 {
         return Err(format!("credential ref {:?}", ans.credential));
     }
+    // PRESERVE (SEAM-03 0.32): the answer carries the principal's facts the stand-in holds for N, over the real store
+    if (ans.principal_kind, ans.principal_home, ans.membership)
+        != (
+            PrincipalKind::LocalUser,
+            PrincipalHome::Tenant(n.tenant),
+            MembershipFact::Active,
+        )
+    {
+        return Err(format!(
+            "principal facts {:?} {:?} {:?}",
+            ans.principal_kind, ans.principal_home, ans.membership
+        ));
+    }
+    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row (the stand-in's 9)
+    if ans.principal_mirror_generation.get() != 9 {
+        return Err(format!(
+            "principal_mirror_generation {}",
+            ans.principal_mirror_generation
+        ));
+    }
     // PRESERVE: ReadPolicyState answers the stored generation through 0x45 -> 0x08
     let rps = ReadPolicyState {
         endpoint: ids(EndpointId::from_bytes([0x45; 16]), "endpoint")?,
@@ -1916,7 +1937,8 @@ impl ServiceAssignments for S9Assigned {
 }
 
 /// The guard generations with no MD record yet (OD-MD-29): the run's credential at 3, principal `0x0F` at 9, each of
-/// `principals` at 3 (S12's owner and member, P5-3d-3a), the tenant mirror at 2, all in namespace A only.
+/// `principals` at 3 (S12's owner and member, P5-3d-3a), the tenant mirror at 2, all in namespace A only; (SEAM-03 0.32)
+/// principal `0x0F`'s facts in A only: a local user homed in A's tenant, membership active.
 #[cfg(feature = "test-doubles")]
 struct S9StandIns {
     a: NamespaceScope,
@@ -1960,6 +1982,17 @@ impl GuardStandIns for S9StandIns {
         self.principals
             .contains(p)
             .then_some(NonZeroU64::MIN.saturating_add(2))
+    }
+    // (SEAM-03 0.32) the same row's facts, with the mirror generation above that fences them (§12 D13: one row)
+    fn principal_facts(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<FencedFacts> {
+        (*s == self.a && p.as_bytes() == &[0x0F; 16]).then_some(FencedFacts {
+            facts: PrincipalFacts {
+                kind: PrincipalKind::LocalUser,
+                home: PrincipalHome::Tenant(self.a.tenant),
+                membership: MembershipFact::Active,
+            },
+            mirror_generation: NonZeroU64::MIN.saturating_add(8),
+        })
     }
     fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
         (*s == self.a).then_some(NonZeroU64::MIN.saturating_add(1))

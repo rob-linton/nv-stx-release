@@ -115,6 +115,7 @@ fn fixture_with(holders: Vec<(NodeId, InstanceRef)>) -> LbAdapterFixture {
         now_ms: now(),
         ring_key: zeroize::Zeroizing::new([0x6B; 32]),
         principal_mirrors: vec![],
+        principal_facts: vec![],
         tenant_mirrors: vec![],
         namespace_owners: vec![],
         // ReadPolicyState (which M9 compares against) refuses a namespace with no authority stand-in since SEAM-03
