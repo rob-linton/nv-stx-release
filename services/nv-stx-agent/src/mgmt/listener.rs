@@ -156,7 +156,12 @@ async fn handle(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, host: A
     // the request deadline covers the whole request and the handler, as the head deadline did before
     let _ = tokio::time::timeout(
         HEAD_TIMEOUT,
-        session::respond(&mut tls, session::source_key(peer), &host),
+        session::respond(
+            &mut tls,
+            session::source_key(peer),
+            &host,
+            session::Authority::Node,
+        ),
     )
     .await;
 }

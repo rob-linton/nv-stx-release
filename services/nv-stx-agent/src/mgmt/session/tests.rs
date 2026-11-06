@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use nv_stx_types::id::NodeId;
+use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::id::{CredentialId, NodeId, PrincipalId};
 
 use super::*;
 use crate::bootstrap_store::Journal;
@@ -85,9 +86,14 @@ where
 
 /// One `agent.mgmt` request.
 fn ask(h: &Arc<ClaimHost>, request: &[u8]) -> (u16, String, String) {
+    ask_on(h, Authority::Node, request)
+}
+
+/// One request on a listener of `authority`.
+fn ask_on(h: &Arc<ClaimHost>, authority: Authority, request: &[u8]) -> (u16, String, String) {
     let h = Arc::clone(h);
     rt().block_on(exchange(request, move |mut s| async move {
-        respond(&mut s, SOURCE.to_vec(), &h).await;
+        respond(&mut s, SOURCE.to_vec(), &h, authority).await;
     }))
 }
 
@@ -335,6 +341,110 @@ fn authenticator_for_cluster_is_unavailable_and_never_the_node_realm() {
         h.store.active_account_of(v.principal_id),
         Ok(Some(_))
     ));
+}
+
+/// The product realm double: answers every login with `answer` and counts the calls.
+struct ProductRealm {
+    answer: fn() -> Result<LocalVerified, AuthError>,
+    calls: AtomicU32,
+}
+
+impl LocalLogin for ProductRealm {
+    fn login(&self, _: &LoginName, _: &SecretBytes, _: &[u8]) -> Result<LocalVerified, AuthError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        (self.answer)()
+    }
+}
+
+/// A host for node `last` whose product realm is `product` (`None`: no product realm).
+fn host_with_product(d: &Path, last: u8, product: Option<Arc<ProductRealm>>) -> Arc<ClaimHost> {
+    let j: Arc<Mutex<dyn Journal>> =
+        Arc::new(Mutex::new(Store::open_settled(d, [last; 16]).unwrap()));
+    let mut h = ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0;
+    h.product_login = product.map(|p| p as Arc<dyn LocalLogin>);
+    Arc::new(h)
+}
+
+/// Every file under `d` with its bytes: the host journal as it is on disk.
+fn journal_bytes(d: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut dirs = vec![d.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// S1.17 task 4 (SEAM-14 INV-AUZ-03, INV-AUZ-04; the unit half of CT-AUZ-03). DENY: a login on a `Cluster` listener with
+/// no product realm, a product realm that is unavailable, or one that verifies gets 503 `AUZ_DEPENDENCY_UNAVAILABLE`. That
+/// holds even when the request carries the node administrator's real password. No node hash is computed, the host
+/// journal's bytes are unchanged, no session is issued, and the node token is refused on the `Cluster` listener.
+/// PRESERVE: on the same host, the node login on `agent.mgmt` still issues a session that `GET /v1/me` accepts.
+#[test]
+fn product_realm_login_fails_closed_and_node_login_still_works() {
+    let unavailable: fn() -> Result<LocalVerified, AuthError> =
+        || Err(AuthError::DependencyUnavailable);
+    let verifies: fn() -> Result<LocalVerified, AuthError> = || {
+        Ok(LocalVerified {
+            principal_id: PrincipalId::from_bytes(*node(0x11).as_bytes()).unwrap(),
+            credential_id: CredentialId::from_bytes(*node(0x22).as_bytes()).unwrap(),
+            generation: CredentialGeneration::new(1).unwrap(),
+            must_change: false,
+        })
+    };
+    for (tag, answer) in [
+        ("none", None),
+        ("unavailable", Some(unavailable)),
+        ("verifies", Some(verifies)),
+    ] {
+        let d = tmp(tag);
+        let product = answer.map(|answer| {
+            Arc::new(ProductRealm {
+                answer,
+                calls: AtomicU32::new(0),
+            })
+        });
+        let h = host_with_product(&d.0, 9, product.clone());
+        claim(&h, "admin");
+        let journal = journal_bytes(&d.0);
+        let sessions = h.sessions.count().unwrap();
+        let hashes = h.node_login.computed();
+
+        let (status, _, body) =
+            ask_on(&h, Authority::Cluster, &login_request("local", "admin", PW));
+        assert_eq!(status, 503, "{tag}: {body}");
+        assert_eq!(detail(&body), "AUZ_DEPENDENCY_UNAVAILABLE", "{tag}");
+        assert!(!body.contains("access_token"), "{tag}: {body}");
+        assert_eq!(h.node_login.computed(), hashes, "{tag}: no node hash");
+        assert_eq!(h.sessions.count().unwrap(), sessions, "{tag}: no session");
+        assert_eq!(journal_bytes(&d.0), journal, "{tag}: journal unchanged");
+        if let Some(p) = &product {
+            assert_eq!(
+                p.calls.load(Ordering::Relaxed),
+                1,
+                "{tag}: product realm asked once"
+            );
+        }
+
+        // PRESERVE: the node login and its session still work on agent.mgmt
+        let token = login(&h, "admin");
+        assert_eq!(h.node_login.computed() - hashes, 1, "{tag}");
+        let me = with_auth("GET", ME_PATH, Some(&format!("Bearer {token}")));
+        let (status, _, body) = ask(&h, &me);
+        assert_eq!(status, 200, "{tag}: {body}");
+        // DENY: a node session is no credential on the Cluster listener
+        let (status, _, body) = ask_on(&h, Authority::Cluster, &me);
+        assert_eq!(status, 503, "{tag}: {body}");
+        assert_eq!(detail(&body), "AUZ_DEPENDENCY_UNAVAILABLE", "{tag}");
+    }
 }
 
 /// Login request refusals: another mechanism is 422 on `mechanism`; the array form and an unknown member are

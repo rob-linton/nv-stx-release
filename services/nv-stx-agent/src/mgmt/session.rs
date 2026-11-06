@@ -4,8 +4,13 @@
 //!
 //! - **Authority.** The accepting listener's authority picks the realm, never the body or a header (SEAM-17 OD-MGT-01;
 //!   agreed with S1.17 task 4): `agent.mgmt` is [`Authority::Node`]. [`authenticator_for`] gives the node realm's
-//!   local authenticator for `Node` and `AUZ_DEPENDENCY_UNAVAILABLE` for `Cluster`, with nothing read or written, and
-//!   neither arm falls back to the other.
+//!   local authenticator for `Node`, and for `Cluster` the product realm's login (`ClaimHost::product_login`, reached
+//!   through CP-023 only) or `AUZ_DEPENDENCY_UNAVAILABLE` without one. Neither arm falls back to the other.
+//! - **Product realm (S1.17 task 4; SEAM-14 INV-AUZ-03, INV-AUZ-04).** A `Cluster` login is checked only by the
+//!   product realm. When that realm is missing or unavailable, the answer is 503 `AUZ_DEPENDENCY_UNAVAILABLE`, nothing
+//!   is written to the host journal, and the node accounts are never consulted. This host cannot issue a cluster
+//!   session, so a verified product login also gets 503 and never a `NodeMgmt` session. Every other route on a `Cluster`
+//!   listener gets the same 503.
 //! - **Login.** The throttle, one hash permit, then the verify (SEAM-14 §3.5.1). Every failure is one `AUZ_LOGIN_FAILED`
 //!   after one computation. A success issues an unrestricted `NodeMgmt` session (S4-14) whose factor is `password`.
 //! - **Bearer.** Every other route needs `Authorization: Bearer nvx1a_…` verified for `NodeMgmt(<this node>)`. Anything
@@ -139,16 +144,19 @@ impl LocalLogin for NodeLogin {
 /// The local authenticator of `authority`'s realm (agreed with S1.17 task 4).
 ///
 /// # Errors
-/// `AUZ_DEPENDENCY_UNAVAILABLE` for [`Authority::Cluster`]: this host has no cluster realm. Nothing is read or written,
-/// and the node realm is never used in its place.
+/// `AUZ_DEPENDENCY_UNAVAILABLE` for [`Authority::Cluster`] when the host has no product realm. Nothing is read or
+/// written, and the node realm is never used in its place.
 pub(crate) fn authenticator_for(
     host: &ClaimHost,
     authority: Authority,
 ) -> Result<&dyn LocalLogin, AuthError> {
     match authority {
         Authority::Node => Ok(&host.node_login),
-        // SEAM-14 INV-AUZ-05: a missing realm fails its flow closed, never falling back to another
-        Authority::Cluster => Err(AuthError::DependencyUnavailable),
+        // SEAM-14 INV-AUZ-04: a missing product realm fails the tenant login closed, never falling back to node accounts
+        Authority::Cluster => host
+            .product_login
+            .as_deref()
+            .ok_or(AuthError::DependencyUnavailable),
     }
 }
 
@@ -180,14 +188,15 @@ enum Answer {
     Unauthenticated(ErrorCode),
 }
 
-/// Answers one request on an accepted `agent.mgmt` connection from `source`, then closes it.
+/// Answers one request from `source` on a connection accepted by a listener of `authority`, then closes it.
 pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
+    authority: Authority,
 ) {
     let answer = match read(s).await {
-        Ok(rq) => route(rq, source, host).await,
+        Ok(rq) => route(rq, source, host, authority).await,
         Err(r) => Answer::Refused(r),
     };
     let Some(rq) = request_id() else {
@@ -303,10 +312,19 @@ async fn read<S: AsyncRead + Unpin>(s: &mut S) -> Result<Request, Refusal> {
     })
 }
 
-async fn route(rq: Request, source: Vec<u8>, host: &Arc<ClaimHost>) -> Answer {
+async fn route(
+    rq: Request,
+    source: Vec<u8>,
+    host: &Arc<ClaimHost>,
+    authority: Authority,
+) -> Answer {
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if rq.method == "POST" && rq.target == SESSIONS_PATH {
-        return login(&rq, source, host).await;
+        return login(&rq, source, host, authority).await;
+    }
+    // SEAM-14 INV-AUZ-04: there is no cluster session verifier on this host, and a node token is no cluster credential
+    if matches!(authority, Authority::Cluster) {
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
     }
     let session = match bearer(&rq.headers, host) {
         Ok(s) => s,
@@ -365,7 +383,12 @@ fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSession, ErrorC
         .map_err(session_refusal)
 }
 
-async fn login(rq: &Request, source: Vec<u8>, host: &Arc<ClaimHost>) -> Answer {
+async fn login(
+    rq: &Request,
+    source: Vec<u8>,
+    host: &Arc<ClaimHost>,
+    authority: Authority,
+) -> Answer {
     let malformed = || Answer::Refused(Refusal::problem(err::ERR_MALFORMED_MESSAGE));
     // one JSON object (serde would also take the array form of a struct)
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&rq.body) else {
@@ -387,11 +410,16 @@ async fn login(rq: &Request, source: Vec<u8>, host: &Arc<ClaimHost>) -> Answer {
     let secret = SecretBytes::submitted(req.password.expose().as_bytes());
     let h = Arc::clone(host);
     let verified = tokio::task::spawn_blocking(move || {
-        let l = authenticator_for(&h, Authority::Node)?;
+        let l = authenticator_for(&h, authority)?;
         l.login(&name, &secret, &source).map(|v| (v, name))
     })
     .await
     .unwrap_or(Err(AuthError::DependencyUnavailable));
+    // SEAM-14 INV-AUZ-04: a product-realm principal never gets a node session; the cluster issuer is not on this host
+    if matches!(authority, Authority::Cluster) && verified.is_ok() {
+        tracing::warn!("product-realm login verified, but this host has no cluster session issuer");
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    }
     match verified {
         Ok((v, name)) => match host.issue_session(
             &v.principal_id,
