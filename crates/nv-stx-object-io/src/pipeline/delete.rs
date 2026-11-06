@@ -1,0 +1,187 @@
+//! The pilot's DELETE (XO ruling R2, 6 November 2026; SEAM-14 OD-AUZ-34): the storage half of a key DELETE.
+//!
+//! One guarded CP-019 transaction removes the current version of a key, and commits only when both hold:
+//! - the bucket is unversioned (`BucketRecord.versioning == Unversioned`), so the DELETE removes the null version and
+//!   never creates a delete marker;
+//! - the head's current generation is the one the DELETE token binds, so a token never removes a version it did not
+//!   resolve.
+//!
+//! It removes the ObjectHead, the ObjectVersion, its order row and its release row. The manifest page, the
+//! RecordDirectory entries and the payload records stay for reclamation (CP-017, not yet built). The commit carries a
+//! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
+//! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
+//! event is not written yet.
+
+use nv_stx_errors::{NvStxError, err, io, md};
+use nv_stx_metadata::authority::{
+    BucketRecordKey, CommitOutcome, GuardedTxn, MetadataAuthority, MetadataScope, ObjectHeadKey,
+    ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions, VersionReleaseRowKey,
+};
+use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
+use nv_stx_metadata::records::publication::{
+    MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder, PublicationMarker,
+    VersionReleaseRow,
+};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId};
+use nv_stx_types::name::ObjectKey;
+
+use super::publication::PUBLISH_CONFLICT_RETRIES;
+
+const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
+
+/// One DELETE of the version a DELETE token binds.
+#[derive(Clone, Copy, Debug)]
+pub struct DeleteRequest<'a> {
+    /// The kernel-minted context of the DELETE (its scope and bucket).
+    pub ctx: &'a RequestContext,
+    /// The bucket the DELETE names; must be the context's.
+    pub bucket: BucketId,
+    /// The key.
+    pub key: &'a ObjectKey,
+    /// The generation the token binds: the version current when the lb resolved the DELETE.
+    pub generation: InternalGenerationId,
+    /// The DELETE's own commit identity, storage-minted and fresh.
+    pub commit_id: CommitId,
+}
+
+/// A committed DELETE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    /// The generation removed.
+    pub generation: InternalGenerationId,
+    /// The commit timestamp.
+    pub commit_ts: u64,
+}
+
+fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
+    NvStxError::builder(code).origin(ORIGIN).build()
+}
+
+/// One attempt's reads, checks and buffered deletes. Lock order: the head, then the version key, as a publication.
+async fn attempt<T: GuardedTxn>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    head_key: &ObjectHeadKey,
+    version_key: &ObjectVersionKey,
+) -> Result<(), NvStxError> {
+    // R2: only an unversioned bucket, where a key DELETE removes the null version; never a marker. Unspecified is not
+    // unversioned
+    let bucket = txn
+        .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+        .await?
+        .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
+    if bucket.record.versioning != Versioning::Unversioned as i32 {
+        return Err(refuse(err::ERR_UNSUPPORTED));
+    }
+    // R2: only while the head's current generation is the bound one. No head, or no current version (a concurrent
+    // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
+    // live generation (a PUT won): IO_PUBLISH_CONFLICT, so the lb resolves again (SEAM-05 INV-IO-52: never a
+    // precondition failure)
+    match txn.get_for_update::<ObjectHead>(head_key).await? {
+        None => return Err(refuse(io::IO_NOT_FOUND)),
+        Some(h) if h.record.current.is_empty() => return Err(refuse(io::IO_NOT_FOUND)),
+        Some(h) if h.record.current != req.generation.as_bytes().as_slice() => {
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
+        Some(_) => {}
+    }
+    let version = txn
+        .get_for_update::<ObjectVersion>(version_key)
+        .await?
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    txn.delete::<ObjectHead>(head_key)?;
+    txn.delete::<ObjectVersion>(version_key)?;
+    txn.delete::<ObjectVersionOrder>(&ObjectVersionOrderKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version_seq: version.record.version_seq,
+    })?;
+    txn.delete::<VersionReleaseRow>(&VersionReleaseRowKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    })?;
+    // the head was read for update, so a concurrent PUT conflicts this commit and the loop re-evaluates both checks
+    Ok(())
+}
+
+/// Removes the current version of `req.key` under ruling R2 (module doc).
+///
+/// # Errors
+/// - `ERR_CONCEALED_NOT_FOUND`: the context names another bucket, or the bucket has no record.
+/// - `ERR_UNSUPPORTED`: the bucket is not unversioned.
+/// - `IO_NOT_FOUND`: the key has no head, or no current version.
+/// - `IO_PUBLISH_CONFLICT`: another generation is current, or still conflicting after [`PUBLISH_CONFLICT_RETRIES`]
+///   retries.
+/// - `ERR_INTERNAL`: the head names a version that has no record.
+/// - Any other store error, unchanged; an undetermined commit is passed through as the store reports it.
+pub async fn delete_current<Md: MetadataAuthority>(
+    md: &Md,
+    req: &DeleteRequest<'_>,
+) -> Result<DeleteOutcome, NvStxError> {
+    // SEAM-05 INV-IO-14: the DELETE never leaves the context's bucket, so never its namespace
+    match req.ctx.bucket() {
+        Some(b) if b.bucket == req.bucket => {}
+        _ => return Err(refuse(err::ERR_CONCEALED_NOT_FOUND)),
+    }
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
+    let head_key = ObjectHeadKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+    };
+    let version_key = ObjectVersionKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    };
+    let marker = PublicationMarker {
+        commit_id: req.commit_id.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: req.bucket.as_bytes().to_vec(),
+        key: req.key.as_bytes().to_vec(),
+        generation: req.generation.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
+    let mut retries = 0u32;
+    loop {
+        let mut txn = begin(md, &scope, req).await?;
+        match attempt(&mut txn, req, &head_key, &version_key).await {
+            Ok(()) => match txn.commit(Some(marker.clone())).await {
+                Ok(CommitOutcome::Committed { commit_ts }) => {
+                    return Ok(DeleteOutcome {
+                        generation: req.generation,
+                        commit_ts,
+                    });
+                }
+                Err(e) if e.code() == md::MD_CONFLICT => {}
+                Err(e) => return Err(e),
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                if e.code() != md::MD_CONFLICT {
+                    return Err(e);
+                }
+            }
+        }
+        if retries >= PUBLISH_CONFLICT_RETRIES {
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
+        retries += 1;
+    }
+}
+
+async fn begin<'m, Md: MetadataAuthority>(
+    md: &'m Md,
+    scope: &MetadataScope,
+    req: &DeleteRequest<'_>,
+) -> Result<Md::Txn<'m>, NvStxError> {
+    Ok(md
+        .begin(scope, TxnOptions::publication(req.ctx.deadline()))
+        .await?)
+}
+
+#[cfg(test)]
+#[path = "delete_tests.rs"]
+mod tests;

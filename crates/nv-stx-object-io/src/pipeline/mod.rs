@@ -24,6 +24,7 @@
 pub mod batch;
 #[cfg(test)]
 pub(crate) mod capture;
+pub mod delete;
 pub mod digest;
 pub mod durable;
 pub mod engine;

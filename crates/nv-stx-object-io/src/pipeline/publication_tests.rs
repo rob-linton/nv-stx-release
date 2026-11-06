@@ -89,6 +89,8 @@ struct Op {
     expect: Expect,
     /// An ObjectHead's `head_revision` (R8).
     head_revision: Option<u64>,
+    /// A delete of the row (the pilot DELETE's removals).
+    remove: bool,
 }
 
 pub(crate) struct MemTxn {
@@ -211,6 +213,7 @@ impl MemTxn {
             body,
             expect,
             head_revision,
+            remove: false,
         });
         Ok(())
     }
@@ -240,8 +243,16 @@ impl GuardedTxn for MemTxn {
     ) -> Result<(), NvStxError> {
         self.queue(k, v, expected.map_or(Expect::Absent, Expect::Revision))
     }
-    fn delete<R: Record>(&mut self, _k: &R::Key) -> Result<(), NvStxError> {
-        Err(refuse(err::ERR_UNSUPPORTED))
+    fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), NvStxError> {
+        let key = k.encode(&self.scope)?;
+        self.ops.push(Op {
+            key,
+            body: Vec::new(),
+            expect: Expect::Any,
+            head_revision: None,
+            remove: true,
+        });
+        Ok(())
     }
     async fn guard(&mut self, g: Guard) -> Result<(), NvStxError> {
         match g {
@@ -306,6 +317,10 @@ impl GuardedTxn for MemTxn {
             marker_row = Some((key, body));
         }
         for op in self.ops {
+            if op.remove {
+                s.rows.remove(&op.key);
+                continue;
+            }
             let rev = s.rows.get(&op.key).map_or(1, |(_, r)| r + 1);
             s.rows.insert(op.key, (op.body, rev));
         }
