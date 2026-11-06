@@ -1024,7 +1024,11 @@ impl Conn {
         let (head, tail) = buf.split_at(split);
         self.send_logged(
             header,
-            &[IoSlice::new(head), IoSlice::new(w.window), IoSlice::new(tail)],
+            &[
+                IoSlice::new(head),
+                IoSlice::new(w.window),
+                IoSlice::new(tail),
+            ],
         )
     }
 
@@ -1987,7 +1991,11 @@ impl WindowRef<'_> {
         v(u64::from(self.seq))
             + v(self.logical_offset)
             + v(u64::from(self.len))
-            + if n == 0 { 0 } else { 1 + Self::varint_len(n as u64) + n }
+            + if n == 0 {
+                0
+            } else {
+                1 + Self::varint_len(n as u64) + n
+            }
             + v(u64::from(self.crc32c))
     }
 
@@ -2004,7 +2012,11 @@ impl WindowRef<'_> {
         let key = |field: u32, wire: u32| (field << 3 | wire) as u8;
         out.push(key(Self::EVENT_FIELD, 2));
         Self::put_varint(self.message_len() as u64, out);
-        for (field, x) in [(1, u64::from(self.seq)), (2, self.logical_offset), (3, u64::from(self.len))] {
+        for (field, x) in [
+            (1, u64::from(self.seq)),
+            (2, self.logical_offset),
+            (3, u64::from(self.len)),
+        ] {
             if x != 0 {
                 out.push(key(field, 0));
                 Self::put_varint(x, out);
@@ -2766,11 +2778,7 @@ mod tests {
     fn deny_a_send_whose_peer_never_reads_past_the_idle_bound() {
         let (me, _peer) = full_pair("stalled");
         let start = Instant::now();
-        let got = send_packet(
-            &me,
-            &[IoSlice::new(b"the end")],
-            Duration::from_millis(700),
-        );
+        let got = send_packet(&me, &[IoSlice::new(b"the end")], Duration::from_millis(700));
         let took = start.elapsed();
         // DENY: no room for the whole idle bound: the send fails as the slice's timeout, not sooner, and not much later
         let (e, waited) = got.expect_err("a peer that never reads");

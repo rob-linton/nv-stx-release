@@ -133,7 +133,10 @@ fn a_vectored_send_is_one_packet_of_its_parts_in_order_or_nothing() {
         IoSlice::new(b"tail"),
     ];
     c.send_vectored(&parts).expect("send_vectored");
-    assert!(c.try_send_vectored(&[IoSlice::new(b"second")]).expect("try_send_vectored"));
+    assert!(
+        c.try_send_vectored(&[IoSlice::new(b"second")])
+            .expect("try_send_vectored")
+    );
     let n = s.recv(&mut buf).expect("recv");
     let mut want = b"head".to_vec();
     want.extend_from_slice(&body);
@@ -143,10 +146,13 @@ fn a_vectored_send_is_one_packet_of_its_parts_in_order_or_nothing() {
     assert_eq!(&buf[..n], b"second");
     // DENY: parts that total nothing are refused (they would read as a close), by both calls.
     for r in [
-        c.send_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])]).map(|()| true),
+        c.send_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])])
+            .map(|()| true),
         c.try_send_vectored(&[]),
     ] {
-        assert!(matches!(r, Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+        assert!(
+            matches!(r, Err(SeqpacketError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
     }
     // DENY: a full socket answers `false` and sends nothing in part: only whole packets are queued.
     let half = vec![0xC3u8; 30_720];

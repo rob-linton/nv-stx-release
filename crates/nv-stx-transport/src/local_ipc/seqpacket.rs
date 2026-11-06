@@ -126,7 +126,11 @@ impl SeqpacketSocket {
     }
 
     /// One `sendmsg` of `parts` as one packet: `Ok(false)` on `EAGAIN`, an error for an empty total or a short send.
-    fn sendmsg_whole(&self, parts: &[IoSlice<'_>], flags: SendFlags) -> Result<bool, SeqpacketError> {
+    fn sendmsg_whole(
+        &self,
+        parts: &[IoSlice<'_>],
+        flags: SendFlags,
+    ) -> Result<bool, SeqpacketError> {
         let total = parts
             .iter()
             .try_fold(0usize, |n, p| n.checked_add(p.len()))
