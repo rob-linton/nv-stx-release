@@ -93,7 +93,6 @@ fn malformed_values_are_refused_with_their_code() {
         ("prefix=%G1", c::S3_URI_INVALID),
         ("prefix=%FF", c::S3_KEY_INVALID),
         (long.as_str(), c::S3_KEY_TOO_LONG),
-        ("fetch-owner=true", c::S3_OPERATION_UNSUPPORTED),
         ("continuation-token=", md::MD_TOKEN_INVALID),
         ("continuation-token=Zg%3D%3D", md::MD_TOKEN_INVALID),
         ("continuation-token=Zh", md::MD_TOKEN_INVALID),
@@ -267,4 +266,49 @@ fn a_page_outside_its_shape_is_never_rendered() {
     assert_eq!(e.error().code(), internal);
     // PRESERVE: the same page at max-keys 2
     assert!(list_document(b"own", &args("max-keys=2"), &ok).is_ok());
+}
+
+#[test]
+fn fetch_owner_names_the_owner_in_every_object_and_only_when_asked() {
+    let page = ListV2Page {
+        entries: vec![entry(b"a"), entry(b"b")],
+        common_prefixes: vec![b"p/".to_vec()],
+        is_truncated: false,
+        next_continuation: None,
+    };
+    assert!(args("list-type=2&fetch-owner=true").fetch_owner);
+    assert!(!args("list-type=2&fetch-owner=false").fetch_owner);
+    assert!(!args("list-type=2").fetch_owner);
+    // PRESERVE: fetch-owner=true names the owner in each Contents (not in CommonPrefixes), the ID escaped as text
+    let r = list_document_for(
+        b"own",
+        &args("list-type=2&fetch-owner=true"),
+        &page,
+        Some("pr_owner&1"),
+    )
+    .expect("rendered");
+    let b = body(&r);
+    assert_eq!(
+        b.matches(
+            "<StorageClass>STANDARD</StorageClass><Owner><ID>pr_owner&amp;1</ID></Owner></Contents>"
+        )
+        .count(),
+        2,
+        "{b}"
+    );
+    assert!(
+        b.contains("<CommonPrefixes><Prefix>p/</Prefix></CommonPrefixes>"),
+        "{b}"
+    );
+    // fetch-owner=false (or absent) never names one, even when the caller has it
+    for q in ["list-type=2&fetch-owner=false", "list-type=2"] {
+        let r = list_document_for(b"own", &args(q), &page, Some("pr_owner")).expect("rendered");
+        assert!(!body(&r).contains("<Owner>"), "{q}");
+    }
+    // DENY (INV-S3-22): fetch-owner=true with no owner to name is refused, never a page without it
+    for owner in [None, Some("")] {
+        let e = list_document_for(b"own", &args("list-type=2&fetch-owner=true"), &page, owner)
+            .expect_err("no owner");
+        assert_eq!(e.error().code(), nv_stx_errors::err::ERR_INTERNAL);
+    }
 }

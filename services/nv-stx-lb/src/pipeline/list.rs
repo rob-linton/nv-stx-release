@@ -3,7 +3,7 @@
 //! rechecks the accepted guards in its snapshot and seals the continuation token; CP-021's `list_document` builds and
 //! checks the `ListBucketResult`, and `render_success` frames it (SEAM-07 §3.13).
 
-use nv_stx_cp_021_s3::list::{ListV2Args, ListV2Entry, ListV2Page, list_document};
+use nv_stx_cp_021_s3::list::{ListV2Args, ListV2Entry, ListV2Page, list_document_for};
 use nv_stx_errors::md;
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_metadata::lb_adapter::{LIST_TOKEN_MAX, LbVerifiedContext, ListObjects};
@@ -93,7 +93,20 @@ impl<C: MonotonicClock> Pipeline<C> {
             is_truncated: a.is_truncated,
             next_continuation: a.next_continuation,
         };
-        let document = list_document(l.bucket_name, l.args, &page)?;
+        // fetch-owner=true: every object's owner is the bucket's (no object ACLs; S3's BucketOwnerEnforced), the
+        // owner the accepted decision was read with in this request's namespace, never one the request names
+        let owner = if l.args.fetch_owner {
+            let Some(o) = l.decided.bucket_owner else {
+                tracing::error!(
+                    "a ListObjectsV2 with fetch-owner was decided without its bucket owner"
+                );
+                return Err(S3Error::code(nv_stx_errors::err::ERR_INTERNAL));
+            };
+            Some(o.to_string())
+        } else {
+            None
+        };
+        let document = list_document_for(l.bucket_name, l.args, &page, owner.as_deref())?;
         Ok(self.adapter.render_success(
             SuccessOutcome::ListObjectsV2 { document },
             &l.header.request_id,
