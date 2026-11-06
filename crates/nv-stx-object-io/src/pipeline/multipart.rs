@@ -458,14 +458,15 @@ pub async fn commit_part<Md: MetadataAuthority>(
         part: req.part_number,
     };
     let commit_ts = run(md, staged.ctx, &marker, staged.commit_id, site, async |txn| {
-        // The upload is read without a lock. Locking it made every concurrent part of one upload queue on its one
-        // record, and the stock aws-cli's ten parts in flight then failed IO_PUBLISH_CONFLICT (bed, 7 November 2026).
-        // A part commit writes only its own keys: the part, a fresh manifest page and fresh directory rows. So an
-        // Abort or Complete that commits between this read and this commit serializes after the part; neither reads
-        // those keys, except that Complete reads each listed part for update and conflicts with a re-upload of one.
-        // Such a part is unreferenced staging under a closed upload, never visible: every reader of a part reads its
-        // upload first and refuses one that is not Initiated (S3 says the same: parts in flight during an Abort may
-        // succeed). A part that begins after the Abort or Complete commits reads the closed upload and is refused.
+        // A new part number reads the upload without a lock. Locking it made every concurrent part of one upload queue
+        // on its one record, and the stock aws-cli's ten parts in flight then failed IO_PUBLISH_CONFLICT (bed, 7
+        // November 2026). Such a part writes only its own keys: the part, a fresh manifest page and fresh directory
+        // rows. An Abort or Complete that commits between this read and this commit reads none of them (Complete reads
+        // only the listed parts, and a new number is not among them, or Complete would have found it absent), so it
+        // serializes after the part. The part is then unreferenced staging under a closed upload, never visible: every
+        // reader of a part reads its upload first and refuses one that is not Initiated (S3 says the same of parts in
+        // flight during an Abort). A part that begins after the Abort or Complete commits is refused. A re-upload
+        // locks the upload below.
         let upload = initiated_upload(txn, &upload_key, key, UploadRead::Snapshot).await?;
         // a part whose checksum names another algorithm than the upload requested at Create is refused, never stored
         // under the upload (S3: the upload's checksum type is fixed at Create)
@@ -474,6 +475,13 @@ pub async fn commit_part<Md: MetadataAuthority>(
             return Err(refuse(s3::S3_CHECKSUM_MISMATCH));
         }
         let previous = txn.get_for_update::<MultipartPart>(&part_key).await?;
+        // SEAM-05 INV-IO-24: a re-upload replaces a part that a Complete may have listed and already published. The
+        // unlocked read above may predate that Complete, so a re-upload reads the upload again, locked and current,
+        // and is refused once the upload is no longer Initiated. Re-uploads are rare, so the common path stays
+        // lock-free.
+        if previous.is_some() {
+            initiated_upload(txn, &upload_key, key, UploadRead::ForUpdate).await?;
+        }
         let (generation, base) = match &previous {
             None => (1, None),
             Some(p) => {

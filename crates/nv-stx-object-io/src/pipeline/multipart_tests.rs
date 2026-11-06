@@ -1160,6 +1160,21 @@ fn a_part_racing_complete_never_adds_or_drops_a_listed_part() {
     assert_eq!(rows(&md), before, "the conflicted re-upload wrote nothing");
     // part 3 is not listed: it commits beside the Complete
     part_with(&md, &ctx, 3, (0x24, 0x34), 9, E1).unwrap();
+    // the Complete also holds the upload. A re-upload reads it locked (its unlocked read may predate the Complete),
+    // so it is refused and writes nothing, while a new part number still commits without that lock
+    md.0.lock()
+        .unwrap()
+        .held
+        .insert(upload_key().encode(&s).unwrap());
+    let before = rows(&md);
+    assert_eq!(
+        part_with(&md, &ctx, 3, (0x25, 0x35), 9, E1)
+            .unwrap_err()
+            .code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert_eq!(rows(&md), before, "the re-upload wrote nothing");
+    part_with(&md, &ctx, 4, (0x26, 0x36), 9, E1).unwrap();
     md.0.lock().unwrap().held.clear();
     let out = complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
     assert_eq!(out.etag, ETAG_E1_E2.to_vec());
