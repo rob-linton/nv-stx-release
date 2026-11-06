@@ -84,6 +84,9 @@ pub(crate) trait DataSink: Send + Sync {
     fn stage_sources(&self) -> Vec<StageSource> {
         Vec::new()
     }
+
+    /// Writes the sink's Dispatch spans to the spool of the pool at `mount` (WP-D0-11 PR-4a). Nothing by default.
+    fn attach_spans(&self, _mount: &Path) {}
 }
 
 /// One namespace's allocation on the open pool, from its `ALLOC.desc`.
@@ -156,6 +159,8 @@ pub(crate) struct ExecHost {
     put_meters: PutMeters,
     /// WP-D0-13 task 6 (basic CP-017): the PUT and DELETE arms hand superseded versions to it after their commits.
     reclaim: Arc<Reclaimer>,
+    /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
+    spans: super::spans::ExecSpans,
 }
 
 impl ExecHost {
@@ -195,6 +200,7 @@ impl ExecHost {
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
             reclaim: Arc::new(Reclaimer::from_env()),
+            spans: super::spans::ExecSpans::default(),
         }
     }
 }
@@ -235,6 +241,10 @@ impl DataSink for ExecHost {
 
     fn stage_sources(&self) -> Vec<StageSource> {
         self.put_meters.sources().to_vec()
+    }
+
+    fn attach_spans(&self, mount: &Path) {
+        self.spans.attach(mount);
     }
 }
 
@@ -1114,6 +1124,27 @@ impl ExecConn for SessionExec {
     }
 
     fn dispatch(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        kind: TargetKind,
+        io: &mut dyn StreamIo,
+    ) -> proto::ResponseEnvelope {
+        // WP-D0-11 PR-4a: one span per answered Dispatch; the answer itself is never changed
+        let (start_ns, started) = (unix_ns(), Instant::now());
+        let answer = self.dispatch_traced(env, d, kind, io);
+        let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.host
+            .spans
+            .record(&super::spans::line(env, op, start_ns, took, &answer));
+        answer
+    }
+}
+
+impl SessionExec {
+    /// The Dispatch itself: admission, then the target's arm.
+    fn dispatch_traced(
         &mut self,
         env: &proto::Envelope,
         d: &px::Dispatch,
