@@ -5,11 +5,13 @@ written from the seam text with Python's fractions module, no float.
 Usage: python3 -I tools/fixture-ref/bil_rating_rate.py > schemas/records/bil/fixtures/rating/v1-rate.txt
 
 The algorithm, step by step (§3.16.2): segments cover the period; q_i = usage + corrections per (meter, interval), a
-negative net counted as 0; the allowance (sum of entitlements) is consumed in interval order; an interval in a segment
-whose version has no component for the meter is not charged and does not advance the tier position; PerUnit prices
+negative net counted as 0; an interval in a segment whose version has no component for the meter is not charged and
+consumes neither the allowance nor tier position; the allowance (sum of entitlements) is consumed in interval order on
+priced intervals; PerUnit prices
 at one price; Graduated splits each interval across tiers (tier k covers cumulative (prev bound, bound] in base
-units, bound = up_to_pricing_units x base units per pricing unit), position carried across segments; Volume prices
-the period total at the first tier whose bound >= total, under the last segment whose version prices the meter;
+units, bound = up_to_pricing_units x base units per pricing unit), position carried across segments; Volume takes the
+index k of the first tier whose bound >= the period total, under the last segment whose version prices the meter, and
+prices each segment's quantity at its own version's tier k (clamped to that version's highest tier);
 one exact amount per (meter, segment, tier), rounded once with that segment version's line rounding; the first
 segment's recurring fees; money adjustments by ID; lines ordered (kind, meter id, segment start, tier index), stable.
 
@@ -64,12 +66,14 @@ def rate(case):
         volume = any(k and k[0] == "vol" for k in kinds)
         for t in sorted(t for (mm, t) in q if mm == m):
             qi = max(q[(m, t)], 0)
+            seg = seg_of(t)
+            comp = kinds[seg]
+            if comp is None:
+                continue  # owner ruling: an unpriced interval consumes neither allowance nor tier position
             take = min(qi, left)
             left -= take
             rest = qi - take
-            seg = seg_of(t)
-            comp = kinds[seg]
-            if comp is None or rest == 0:
+            if rest == 0:
                 continue
             if comp[0] in ("per", "vol"):
                 acc[(seg, 0)] = acc.get((seg, 0), 0) + rest
@@ -91,7 +95,12 @@ def rate(case):
                 seg = max(k for k, c in enumerate(kinds) if c)
                 tiers = kinds[seg][1]
                 k = next(k for k, (_, up) in enumerate(tiers) if up is None or total <= up * basis)
-                acc = {(seg, k): total}
+                # owner ruling: each segment at its own version's tier k, clamped to its highest tier
+                per = {}
+                for (s, _), n in acc.items():
+                    ks = min(k, len(kinds[s][1]) - 1)
+                    per[(s, ks)] = per.get((s, ks), 0) + n
+                acc = per
         for (seg, k), n in sorted(acc.items()):
             comp = kinds[seg]
             value, scale = comp[1] if comp[0] == "per" else comp[1][k][0]
