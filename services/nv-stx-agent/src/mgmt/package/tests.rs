@@ -129,7 +129,15 @@ fn ask_with(h: &Arc<ClaimHost>, request: Vec<u8>, local_uid: Option<u32>) -> (u1
         let task = tokio::spawn(async move {
             match local_uid {
                 Some(uid) => local::respond(&mut server, uid, &h).await,
-                None => session::respond(&mut server, vec![4, 192, 0, 2, 7], &h).await,
+                None => {
+                    session::respond(
+                        &mut server,
+                        vec![4, 192, 0, 2, 7],
+                        &h,
+                        session::Authority::Node,
+                    )
+                    .await
+                }
             }
         });
         client.write_all(&request).await.unwrap();
