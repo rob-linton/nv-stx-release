@@ -425,9 +425,9 @@ fn a_symlink_out_of_the_probe_root_is_refused() {
     let _ = std::fs::remove_dir_all(outside);
 }
 
-/// The XO's fail-closed rule: the card facts have no ruled production source, so on a host with every OS fact readable
-/// the snapshot still refuses, naming ALL the card facts at once; on an empty root every fact is named. Never a
-/// default. `cpu_features` with no cpuinfo is no features (fail closed at step 5), so it is never named.
+/// The XO's fail-closed rule: on an empty root every fact is named at once, by the injected prober and by the
+/// production card prober (no injection bit) alike; never a default. Host-independent: no probe reads the build host's
+/// `/`. `cpu_features` with no cpuinfo is no features (fail closed at step 5), so it is never named.
 #[test]
 fn the_snapshot_names_every_missing_fact_at_once() {
     let empty = root("empty");
@@ -456,19 +456,15 @@ fn the_snapshot_names_every_missing_fact_at_once() {
         shown.contains("card.psid (absent)") && shown.contains("os.kernel (absent)"),
         "{shown}"
     );
-    let _ = std::fs::remove_dir_all(empty);
 
-    // the production prober is the same code over `/`: the part number and DOCA have no source of the BOM's form, so
-    // they are absent on any host (the other card facts depend on the host's sysfs: the tests below pin them)
-    let prod = snapshot(&PlatformProber::production()).unwrap_err();
-    for fact in ["card.part_number", "doca.release"] {
-        assert!(
-            prod.facts
-                .iter()
-                .any(|(n, why)| *n == fact && *why == ProbeError::Absent),
-            "{fact}: {prod}"
-        );
-    }
+    // the production card prober (no injection bit: every card fact from the card's own files, in every build) over
+    // the same empty root, never over the build host's `/`, whose sysfs and DMI vary by host: it too names every fact
+    // at once, all absent, and invents none
+    let e = snapshot(&PlatformProber::uninjected_for_test(&empty)).unwrap_err();
+    let uninjected: Vec<&str> = e.facts.iter().map(|(n, _)| *n).collect();
+    assert_eq!(uninjected, names, "{e}");
+    assert!(e.facts.iter().all(|(_, why)| *why == ProbeError::Absent));
+    let _ = std::fs::remove_dir_all(empty);
 }
 
 const CARD_NAMES: [&str; 7] = [
@@ -627,14 +623,20 @@ fn fsp01_card_root(tag: &str) -> PathBuf {
     }
     let r = root(tag);
     fsp01_like(&r);
-    copy_tree(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/card-facts-fsp01/sys"),
-        &r.join("sys"),
-    );
+    for top in ["sys", "opt"] {
+        copy_tree(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/card-facts-fsp01")
+                .join(top),
+            &r.join(top),
+        );
+    }
     for f in [
         "sys/class/infiniband/mlx5_3/fw_ver",
         "sys/class/net/pf0hpf/phys_port_name",
         "sys/devices/virtual/dmi/id/bios_version",
+        "sys/devices/virtual/dmi/id/product_sku",
+        "opt/mellanox/doca/VERSION",
     ] {
         assert!(
             r.join(f).is_file(),
@@ -649,12 +651,52 @@ fn card_prober(r: &Path) -> PlatformProber {
     PlatformProber::uninjected_for_test(r)
 }
 
-/// EX-D0-02: on fsp01's captured sysfs the five card facts with a plain-file source come out in exactly the r2 BOM's
-/// form (the oracle is the committed BOM, never the probe or the fixture), and the part number and DOCA stay absent
-/// even though DMI `product_sku` is there: its form is not the BOM's, and none is normalised. The snapshot then names
-/// exactly those two (exit 78).
+/// The two values the redacted unprivileged fsp01 capture of 6 November 2026 recorded for the part number and DOCA
+/// (`evidence/runs/ex-d0-02-card-facts-fsp01-20261106/card-facts-unpriv.txt`), read by plain text search: the
+/// `product_sku: ` line of the `== dmi` block, and the content line `cat` printed after the listing of the DOCA
+/// install directory, the last line before `== dmi`. Independent of the probes and of the fixture files.
+mod capture {
+    pub(super) struct Facts {
+        pub(super) product_sku: String,
+        pub(super) doca_version: String,
+    }
+    pub(super) fn read() -> Facts {
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "../../evidence/runs/ex-d0-02-card-facts-fsp01-20261106/card-facts-unpriv.txt",
+            ),
+        )
+        .unwrap_or_else(|e| panic!("harness: the fsp01 capture is not readable (NO DATA): {e}"));
+        let lines: Vec<&str> = text.lines().collect();
+        let sku: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("product_sku: "))
+            .collect();
+        assert_eq!(sku.len(), 1, "harness: one product_sku line (NO DATA)");
+        let dmi = lines
+            .iter()
+            .position(|l| *l == "== dmi")
+            .expect("harness: no `== dmi` block (NO DATA)");
+        // the listing shows a root-owned 0644 `VERSION` of 9 bytes (8 characters and the newline)
+        assert!(
+            lines[..dmi].iter().any(|l| l.starts_with("-rw-r--r--")
+                && l.contains(" root root    9 ")
+                && l.ends_with(" VERSION")),
+            "harness: the capture lists no root-owned 0644 9-byte VERSION (NO DATA)"
+        );
+        Facts {
+            product_sku: sku[0].to_owned(),
+            doca_version: lines[dmi - 1].to_owned(),
+        }
+    }
+}
+
+/// EX-D0-02: on fsp01's captured files all seven card facts come out: the five sysfs ones in exactly the r2 BOM's form
+/// (oracle: the committed BOM), the part number as DMI `product_sku` and DOCA as the install's `VERSION` (oracle: the
+/// capture's own lines, since r2 records the VPD part-number form, which is never compared, XO ruling (b) of
+/// 7 November 2026). The snapshot then completes.
 #[test]
-fn ex_d0_02_fsp01s_sysfs_gives_the_bom_form_of_five_card_facts() {
+fn ex_d0_02_fsp01s_files_give_all_seven_card_facts() {
     let r = fsp01_card_root("cf-fsp01");
     let p = card_prober(&r);
     let bom = oracle::read();
@@ -674,23 +716,118 @@ fn ex_d0_02_fsp01s_sysfs_gives_the_bom_form_of_five_card_facts() {
         ("MT_0000000884", "32.50.1002", "bf3", "dpu", "4.16.0.14075"),
         "harness: r2 BOM card facts"
     );
-    let sku = std::fs::read_to_string(r.join("sys/devices/virtual/dmi/id/product_sku")).unwrap();
-    assert_ne!(
-        sku.trim_end(),
-        bom.part_number,
-        "harness: the DMI SKU form differs from the BOM's"
+    let cap = capture::read();
+    assert_eq!(
+        (cap.product_sku.as_str(), cap.doca_version.as_str()),
+        ("900-9D3B6-00CV-AA0", "3.5.0098"),
+        "harness: capture part number and DOCA"
     );
-    assert_eq!(p.card("part_number"), Err(ProbeError::Absent));
+    assert_eq!(p.card("part_number").unwrap(), cap.product_sku);
+    assert_eq!(p.card("doca").unwrap(), cap.doca_version);
+    // the capture's DOCA is the BOM's `doca.release`; its SKU is not the r2 BOM's VPD form, and is not mapped to it
+    assert_eq!(cap.doca_version, bom.doca, "harness: capture DOCA = BOM");
+    assert_ne!(p.card("part_number").unwrap(), bom.part_number);
+    let s = snapshot(&p).unwrap();
+    assert_eq!(s.card_part_number, cap.product_sku);
+    assert_eq!(s.doca.as_deref(), Some(cap.doca_version.as_str()));
+    assert_eq!(
+        (
+            s.card_psid.as_str(),
+            s.firmware.as_str(),
+            s.card_generation.as_str(),
+            s.execution_mode.as_str(),
+            s.bsp.as_str()
+        ),
+        (
+            bom.psid.as_str(),
+            bom.firmware.as_str(),
+            bom.generation.as_str(),
+            bom.execution_mode.as_str(),
+            bom.bsp.as_str()
+        )
+    );
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02 DENY: a DOCA `VERSION` outside `<digits>(.<digits>)+` (the dpkg-style `3.5.0098-1`, a prefix, an empty
+/// segment, inner or extra whitespace, a second line, over 64 bytes) is unreadable, never cut into the release; a
+/// missing file is absent. PRESERVE: the captured content, with or without its newline, gives the release.
+#[test]
+fn ex_d0_02_a_doca_version_not_in_release_form_is_unreadable() {
+    let r = fsp01_card_root("cf-doca");
+    let p = card_prober(&r);
+    let f = "opt/mellanox/doca/VERSION";
+    assert_eq!(p.card("doca").unwrap(), "3.5.0098");
+    for bad in [
+        &b"3.5.0098-1\n"[..],
+        b"3.5.0098-1",
+        b"v3.5.0098\n",
+        b"3\n",
+        b"3..5\n",
+        b".3.5\n",
+        b"3.5.\n",
+        b"3.5.0098 \n",
+        b"3.5.0098\n\n",
+        b"3.5.0098\r\n",
+        b"\n",
+        b"",
+    ] {
+        put(&r, f, bad);
+        assert_eq!(
+            p.card("doca"),
+            Err(ProbeError::Unreadable),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    let long = format!("{}\n", ["1"; 33].join("."));
+    assert_eq!(long.len(), 66, "harness: 65-byte value");
+    put(&r, f, long.as_bytes());
+    assert_eq!(p.card("doca"), Err(ProbeError::Unreadable));
+    let at_cap = format!("{}.12\n", ["1"; 31].join("."));
+    assert_eq!(at_cap.len(), 65, "harness: 64-byte value");
+    put(&r, f, at_cap.as_bytes());
+    assert_eq!(p.card("doca").unwrap(), at_cap.trim_end());
+    put(&r, f, b"3.5.0098");
+    assert_eq!(p.card("doca").unwrap(), "3.5.0098");
+    std::fs::remove_file(r.join(f)).unwrap();
     assert_eq!(p.card("doca"), Err(ProbeError::Absent));
     let e = snapshot(&p).unwrap_err();
-    assert_eq!(
-        e.facts,
-        [
-            ("card.part_number", ProbeError::Absent),
-            ("doca.release", ProbeError::Absent)
-        ],
-        "{e}"
-    );
+    assert_eq!(e.facts, [("doca.release", ProbeError::Absent)], "{e}");
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// EX-D0-02 DENY: no DMI `product_sku` is an absent part number, never a default and never the VPD form; an empty,
+/// over-long or non-printable one is unreadable. PRESERVE: the captured SKU gives the part number.
+#[test]
+fn ex_d0_02_without_a_product_sku_the_part_number_is_absent() {
+    let r = fsp01_card_root("cf-sku");
+    let p = card_prober(&r);
+    let f = "sys/devices/virtual/dmi/id/product_sku";
+    assert_eq!(p.card("part_number").unwrap(), "900-9D3B6-00CV-AA0");
+    for bad in [
+        &b"\n"[..],
+        b"",
+        b"900-9D3B6\t00CV-AA0\n",
+        b"900-9D3B6-00CV-AA0\n\n",
+        &[b'9'; 65][..],
+    ] {
+        put(&r, f, bad);
+        assert_eq!(
+            p.card("part_number"),
+            Err(ProbeError::Unreadable),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    put(&r, f, &[b'9'; 64]);
+    assert_eq!(p.card("part_number").unwrap(), "9".repeat(64));
+    std::fs::remove_file(r.join(f)).unwrap();
+    assert_eq!(p.card("part_number"), Err(ProbeError::Absent));
+    let e = snapshot(&p).unwrap_err();
+    assert_eq!(e.facts, [("card.part_number", ProbeError::Absent)], "{e}");
+    // the other DMI facts do not depend on it
+    assert_eq!(p.card("bsp").unwrap(), "4.16.0.14075");
     let _ = std::fs::remove_dir_all(r);
 }
 
@@ -829,17 +966,25 @@ fn ex_d0_02_class_directories_are_bounded_and_stay_below_the_root() {
 fn ex_d0_02_the_bed_file_wins_only_for_the_injected_prober() {
     let r = fsp01_card_root("cf-bed");
     let bom = oracle::read();
-    let text =
-        card_facts_text(&bom).replace(&format!("firmware={}", bom.firmware), "firmware=99.99.9999");
+    let text = card_facts_text(&bom)
+        .replace(&format!("firmware={}", bom.firmware), "firmware=99.99.9999")
+        .replace(
+            &format!("part_number={}", bom.part_number),
+            "part_number=900-TEST-FILE",
+        );
     assert!(
-        text.contains("firmware=99.99.9999\n"),
-        "harness: file firmware"
+        text.contains("firmware=99.99.9999\n") && text.contains("part_number=900-TEST-FILE\n"),
+        "harness: file firmware and part number"
     );
     put(&r, "nv-stx-test/card-facts", text.as_bytes());
     assert_eq!(injected(&r).card("firmware").unwrap(), "99.99.9999");
+    assert_eq!(injected(&r).card("part_number").unwrap(), "900-TEST-FILE");
     assert_eq!(snapshot(&injected(&r)).unwrap().firmware, "99.99.9999");
     assert_eq!(card_prober(&r).card("firmware").unwrap(), bom.firmware);
-    assert_eq!(card_prober(&r).card("part_number"), Err(ProbeError::Absent));
+    assert_eq!(
+        card_prober(&r).card("part_number").unwrap(),
+        capture::read().product_sku
+    );
     let _ = std::fs::remove_dir_all(r);
 }
 

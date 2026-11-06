@@ -35,10 +35,14 @@
 //!   - BSP: the DMI `bios_version` (`4.16.0.14075`);
 //!   - execution mode: `dpu` when some `/sys/class/net/*/phys_port_name` is a host-PF representor `c<N>pf<M>`
 //!     (this Arm is the eswitch manager of a host), else absent, never `nic` by default;
-//!   - part number and DOCA: absent. The plain-file sources do not give the BOM's form (DMI `product_sku` is
-//!     `900-9D3B6-00CV-AA0`, the BOM's `card.part_number` is mlxconfig's `900-9D3B6-00CV-A_Ax`; the dpkg
-//!     `doca-runtime` version is `1-3.5.0098-1.26.07…`, the BOM's `doca.release` is `3.5.0098`), and neither is
-//!     normalised by guess.
+//!   - part number: the DMI `product_sku` (`900-9D3B6-00CV-AA0`; the XO's ruling (b) of 7 November 2026: the
+//!     unprivileged DMI form is the compared one, mlxconfig's VPD form `900-9D3B6-00CV-A_Ax` is never read or
+//!     derived), one value of at most [`MAX_FACT`] printable-ASCII bytes;
+//!   - DOCA: the content of the DOCA install's root-owned 0644 `/opt/mellanox/doca/VERSION` (`3.5.0098`), at most
+//!     [`MAX_FACT`] bytes and exactly `<digits>(.<digits>)+`, else unreadable, never normalised (the dpkg
+//!     `doca-runtime` version `1-3.5.0098-1.26.07…` is not read);
+//!
+//!   both trimmed of one trailing newline only, an empty value unreadable, a missing file absent.
 //!
 //!   The functions must agree: a disagreement is [`ProbeError::Unreadable`], never "first wins". In a build with the
 //!   sealed test feature `bed-probe-root` the injected prober reads all seven from a fixture file below its root
@@ -101,6 +105,10 @@ const MAX_TABLE: u64 = 4 << 20;
 const MAX_LIBC: u64 = 16 << 20;
 /// The most entries a sysfs class directory (`/sys/class/infiniband`, `/sys/class/net`) may hold; more is unreadable.
 const MAX_CLASS_ENTRIES: usize = 1024;
+/// The longest part number or DOCA release, in bytes (after one trailing newline is removed); longer is unreadable.
+const MAX_FACT: usize = 64;
+/// The DOCA install's release file (root-owned 0644 on fsp01, content `3.5.0098`).
+const DOCA_VERSION_FILE: &str = "/opt/mellanox/doca/VERSION";
 
 /// `hca_type` → (the DMI `product_name`'s first word, the BOM `card.generation`). The device ID is NVIDIA's: "`bf-dev`
 /// is 41686 for BlueField-2 or 41692 for BlueField-3" (BSP 4.16.0 "Updating Platform Firmware",
@@ -381,9 +389,9 @@ impl PlatformProber {
             .ok_or(ProbeError::Unreadable)
     }
 
-    /// One card fact from the card's own sysfs files below the root (module doc, "the card facts"). In a build with the
-    /// sealed `bed-probe-root` feature the injected prober reads it from the test-only card-facts file below its root
-    /// instead, and that file wins there only.
+    /// One card fact from the card's own sysfs and DOCA files below the root (module doc, "the card facts"). In a
+    /// build with the sealed `bed-probe-root` feature the injected prober reads it from the test-only card-facts file
+    /// below its root instead, and that file wins there only.
     pub(crate) fn card(&self, key: &'static str) -> Result<String, ProbeError> {
         #[cfg(feature = "bed-probe-root")]
         if self.injected {
@@ -396,9 +404,27 @@ impl PlatformProber {
             "generation" => self.generation(),
             "execution_mode" => self.execution_mode(),
             "bsp" => self.dmi("bios_version"),
-            // `part_number` and `doca`: no plain-file source gives the BOM's form (module doc), so absent, never a
-            // normalised guess
+            "part_number" => self.part_number(),
+            "doca" => self.doca_release(),
             _ => Err(ProbeError::Absent),
+        }
+    }
+
+    /// The part number: the DMI `product_sku`, as it is (module doc). Never mlxconfig's VPD form, never derived.
+    fn part_number(&self) -> Result<String, ProbeError> {
+        let t = self.read_text("/sys/devices/virtual/dmi/id/product_sku", MAX_SMALL)?;
+        bounded_fact(&t)
+    }
+
+    /// The DOCA release: the content of [`DOCA_VERSION_FILE`], exactly `<digits>(.<digits>)+`.
+    fn doca_release(&self) -> Result<String, ProbeError> {
+        let v = bounded_fact(&self.read_text(DOCA_VERSION_FILE, MAX_SMALL)?)?;
+        // SEAM-19 INV-DEP-12: a release outside the dotted-digits form (`3.5.0098-1`, `v3.5`) is unreadable, never
+        // cut or normalised into one, so the BOM's exact-string preflight never matches a value the file does not hold
+        if is_dotted_release(&v) {
+            Ok(v)
+        } else {
+            Err(ProbeError::Unreadable)
         }
     }
 
@@ -859,6 +885,32 @@ fn one_token(s: &str) -> Result<String, ProbeError> {
     } else {
         Err(ProbeError::Unreadable)
     }
+}
+
+/// A part number or DOCA release as its file holds it: one trailing newline removed (nothing else), then non-empty,
+/// at most [`MAX_FACT`] bytes, printable ASCII only; else unreadable (never an empty fact, never trimmed further).
+fn bounded_fact(t: &str) -> Result<String, ProbeError> {
+    let v = t.strip_suffix('\n').unwrap_or(t);
+    if !v.is_empty() && v.len() <= MAX_FACT && v.bytes().all(|c| (b' '..=b'~').contains(&c)) {
+        Ok(v.to_owned())
+    } else {
+        Err(ProbeError::Unreadable)
+    }
+}
+
+/// Exactly `^[0-9]+(\.[0-9]+)+$`: two or more non-empty digit runs joined by single dots.
+fn is_dotted_release(v: &str) -> bool {
+    let mut parts = v.split('.');
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let first = parts.next().is_some_and(all_digits);
+    let mut rest = 0usize;
+    for p in parts {
+        if !all_digits(p) {
+            return false;
+        }
+        rest += 1;
+    }
+    first && rest >= 1
 }
 
 /// A host-PF representor's `phys_port_name`, exactly `c<N>pf<M>` (`c1pf0`); a VF or SF representor (`c1pf0vf0`,
