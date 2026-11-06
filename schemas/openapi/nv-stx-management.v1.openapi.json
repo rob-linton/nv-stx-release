@@ -92,6 +92,10 @@
         "required": ["status"],
         "properties": {"status": {"type": "string", "enum": ["pass", "fail"]}}
       },
+      "FootprintReport": {
+        "type": "object",
+        "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)"
+      },
       "ClaimRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -242,6 +246,21 @@
         "responses": {
           "200": {"description": "Verdict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealthView"}}}},
           "401": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/footprint": {
+      "get": {
+        "operationId": "node.footprint.get",
+        "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted node.admin session",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "responses": {
+          "200": {"description": "footprint-report.v1", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FootprintReport"}}}},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         }
       }

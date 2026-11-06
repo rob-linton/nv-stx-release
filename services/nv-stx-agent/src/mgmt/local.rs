@@ -34,9 +34,11 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::AuthError;
 use nv_stx_auth::local::{LoginName, PasswordPolicy, SecretBytes};
 use nv_stx_auth::node::bootstrap::{Bootstrap, BootstrapEvent, BootstrapStore, ClaimProof};
+use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
     Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Restriction, Sessions,
+    VerifiedSession,
 };
 use nv_stx_errors::map::problem::{
     CONCEALED_CODES, FieldError, Problem, ProblemRetry, http_status_for,
@@ -89,6 +91,8 @@ pub(crate) struct ClaimHost {
     pub(crate) product_login: Option<Arc<dyn super::session::LocalLogin>>,
     /// The packages store behind the upload routes (S1.7 PR-1); `None` when it could not be opened at start.
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
+    /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
+    pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -189,6 +193,7 @@ impl ClaimHost {
                 node_login,
                 product_login: None,
                 packages: None,
+                footprint: None,
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
@@ -204,6 +209,31 @@ impl ClaimHost {
     ) -> Self {
         self.packages = packages;
         self
+    }
+
+    /// The host with its footprint report (EX-D0-11).
+    pub(crate) fn with_footprint(
+        mut self,
+        footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    ) -> Self {
+        self.footprint = footprint;
+        self
+    }
+
+    /// The node-administration rule of the upload and footprint routes: the claim's restricted host-maintenance
+    /// session is refused, and only an active account holding `node.admin` passes (SEAM-14 INV-AUZ-13).
+    ///
+    /// # Errors
+    /// `AUZ_DENIED`, or `AUZ_DEPENDENCY_UNAVAILABLE` when the account store cannot be read.
+    pub(crate) fn require_node_admin(&self, session: &VerifiedSession) -> Result<(), Refusal> {
+        if session.restriction == Restriction::HostMaintenance {
+            return Err(Refusal::problem(auz::AUZ_DENIED));
+        }
+        match self.store.active_account_of(session.principal_id) {
+            Ok(Some((_, _, roles))) if roles.iter().any(|r| r == NODE_ADMIN_ROLE) => Ok(()),
+            Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
+            Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+        }
     }
 
     /// Milliseconds on the session clock (monotonic from start).
