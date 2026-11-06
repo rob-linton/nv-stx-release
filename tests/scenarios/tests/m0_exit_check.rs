@@ -1,0 +1,221 @@
+//! WP-M0-24's exit-row checker (`tests/benchmarks/m0/exit/m0_exit_check.py`) judged on the committed F02 map and on
+//! synthetic maps whose expected results are worked out by hand from M0-HARDWARE-SDK-FEASIBILITY.md §8.2 and the
+//! checker's stated rules, never from the tool's own output. The falsification case is the one the WP names: a NoData
+//! record and an fsp01 NVMe-oF record linked to EX-M0-08's BF4 half must never make that half Pass.
+#![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn script() -> PathBuf {
+    repo().join("tests/benchmarks/m0/exit/m0_exit_check.py")
+}
+
+/// A fresh scratch root for one case (pid and name keep cases and lanes on a shared `/tmp` apart).
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("m0-exit-check-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("runs")).unwrap();
+    std::fs::write(d.join("doc.md"), "a linked document\n").unwrap();
+    d
+}
+
+fn record(root: &Path, name: &str, rec: Value) -> String {
+    let rel = format!("runs/{name}.json");
+    std::fs::write(root.join(&rel), serde_json::to_vec(&rec).unwrap()).unwrap();
+    rel
+}
+
+fn card(outcome: &str, limitations: &[&str]) -> Value {
+    json!({"outcome": outcome, "level": "real-card", "topology": [{"card": "fsp01-bf3", "role": "combined"}],
+           "dev_limitations": limitations})
+}
+
+fn doc_half() -> Value {
+    json!({"name": "only", "column": "development", "required_level": "document", "forbidden": [], "records": [],
+           "documents": ["doc.md"], "missing": "", "not_selected": ""})
+}
+
+/// 27 rows that each Pass on a document, with EX-M0-08 replaced by `row8_halves`, and every SG in state `sg`.
+fn map(root: &Path, row8_halves: Value, sg: &str) -> PathBuf {
+    let rows: Vec<Value> = (1..=27)
+        .map(|i| {
+            let halves = if i == 8 {
+                row8_halves.clone()
+            } else {
+                json!([doc_half()])
+            };
+            json!({"id": format!("EX-M0-{i:02}"), "title": "t", "halves": halves})
+        })
+        .collect();
+    let sgs: Vec<Value> = (1..=3)
+        .map(|i| json!({"id": format!("SG-{i}"), "state": sg}))
+        .collect();
+    let m = json!({"format": "nv-stx.m0.exit-map.v1", "stop_go": sgs, "rows": rows});
+    let p = root.join("map.json");
+    std::fs::write(&p, serde_json::to_vec(&m).unwrap()).unwrap();
+    p
+}
+
+fn bf4_half(records: Vec<String>, missing: &str) -> Value {
+    json!({"name": "bf4", "column": "qualification", "required_level": "real-card",
+           "forbidden": ["data-disk-nvme-of-host-exported"], "records": records, "documents": [],
+           "missing": missing, "not_selected": ""})
+}
+
+/// Runs the checker; returns (exit code, parsed report or Null, stderr).
+fn check(args: &[&Path]) -> (i32, Value, String) {
+    let mut c = Command::new("python3");
+    c.arg("-I").arg(script());
+    if let [root, map] = args {
+        c.arg("--root").arg(root).arg("--map").arg(map);
+    }
+    let o = c.output().expect("python3 runs");
+    let rep = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+    (
+        o.status.code().unwrap_or(-1),
+        rep,
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+fn row<'a>(rep: &'a Value, id: &str) -> &'a Value {
+    rep["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn the_committed_map_reads_and_says_hold_with_the_bf4_storage_half_not_passed() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(rep["verdict"], "HOLD");
+    let counts = &rep["counts"];
+    let total: u64 = ["Pass", "Partial", "Fail", "Absent", "NOT_SELECTED"]
+        .iter()
+        .map(|k| counts[k].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, 27);
+    assert_eq!(row(&rep, "EX-M0-25")["result"], "NOT_SELECTED");
+    let bf4 = &row(&rep, "EX-M0-08")["halves"][1];
+    assert_eq!(bf4["name"], "bf4");
+    assert_ne!(bf4["result"], "Pass");
+    assert_eq!(rep["stop_go"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_clean_card_pass_on_every_row_with_every_sg_passed_is_go() {
+    let d = scratch("go");
+    let r = record(&d, "clean", card("Pass", &["single-card"]));
+    let m = map(&d, json!([bf4_half(vec![r], "")]), "pass");
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    assert_eq!(row(&rep, "EX-M0-08")["result"], "Pass");
+    assert_eq!(rep["counts"]["Pass"], 27);
+    assert_eq!(rep["verdict"], "GO");
+}
+
+#[test]
+fn nodata_and_an_nvme_of_record_never_pass_the_bf4_half() {
+    let d = scratch("falsify");
+    let nd = record(&d, "nodata", card("NoData", &[]));
+    let hf = record(&d, "harness", card("HarnessFailure", &[]));
+    let of = record(
+        &d,
+        "fsp01-nvmeof",
+        card("Pass", &["single-card", "data-disk-nvme-of-host-exported"]),
+    );
+    // Without a named missing item the half has nothing that counts: Absent.
+    let m = map(
+        &d,
+        json!([bf4_half(vec![nd.clone(), hf.clone(), of.clone()], "")]),
+        "pass",
+    );
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-M0-08")["halves"][0];
+    assert_eq!(h["result"], "Absent");
+    assert_eq!(h["counted"].as_array().unwrap().len(), 0);
+    assert_eq!(h["no_data"].as_array().unwrap().len(), 2);
+    assert_eq!(h["rejected"].as_array().unwrap().len(), 1);
+    assert!(
+        h["rejected"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("data-disk-nvme-of-host-exported")
+    );
+    assert_eq!(rep["verdict"], "HOLD");
+    // With the hardware named as missing: Partial, still never Pass.
+    let m = map(
+        &d,
+        json!([bf4_half(vec![nd, hf, of], "H3 with H1")]),
+        "pass",
+    );
+    let (_, rep, _) = check(&[&d, &m]);
+    assert_eq!(row(&rep, "EX-M0-08")["result"], "Partial");
+    assert_eq!(rep["verdict"], "HOLD");
+}
+
+#[test]
+fn generic_host_evidence_never_satisfies_a_card_half() {
+    let d = scratch("generic");
+    let r = record(
+        &d,
+        "ec2",
+        json!({"outcome": "Pass", "level": "generic-host",
+                                    "topology": [{"card": "x86-host", "role": "combined"}]}),
+    );
+    let m = map(&d, json!([bf4_half(vec![r], "")]), "pass");
+    let (_, rep, _) = check(&[&d, &m]);
+    let h = &row(&rep, "EX-M0-08")["halves"][0];
+    assert_eq!(h["result"], "Absent");
+    assert!(
+        h["rejected"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("does not satisfy real-card")
+    );
+}
+
+#[test]
+fn a_product_failure_fails_the_row_and_revises() {
+    let d = scratch("fail");
+    let ok = record(&d, "ok", card("Pass", &[]));
+    let bad = record(&d, "bad", card("ProductFailure", &[]));
+    let m = map(&d, json!([bf4_half(vec![ok, bad], "")]), "pass");
+    let (_, rep, _) = check(&[&d, &m]);
+    assert_eq!(row(&rep, "EX-M0-08")["result"], "Fail");
+    assert_eq!(rep["verdict"], "REVISE");
+}
+
+#[test]
+fn a_failed_stop_go_revises_and_a_pending_one_holds() {
+    let d = scratch("sg");
+    let ok = record(&d, "ok", card("Pass", &[]));
+    let m = map(&d, json!([bf4_half(vec![ok.clone()], "")]), "fail");
+    assert_eq!(check(&[&d, &m]).1["verdict"], "REVISE");
+    let m = map(&d, json!([bf4_half(vec![ok], "")]), "pending");
+    assert_eq!(check(&[&d, &m]).1["verdict"], "HOLD");
+}
+
+#[test]
+fn a_missing_link_is_no_data_never_absent() {
+    let d = scratch("missing");
+    let m = map(
+        &d,
+        json!([bf4_half(vec!["runs/not-there.json".into()], "")]),
+        "pass",
+    );
+    let (rc, rep, err) = check(&[&d, &m]);
+    assert_eq!(rc, 3);
+    assert_eq!(rep, Value::Null);
+    assert!(err.contains("NO DATA"), "stderr: {err}");
+}
