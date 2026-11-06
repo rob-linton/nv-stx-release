@@ -991,6 +991,23 @@ impl PolicySnapshot for StoredSnapshot {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         Ok(self.0.get(&key).cloned())
     }
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let n = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(self
+            .0
+            .range(start..end)
+            .take(n)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
+    }
 }
 
 impl PolicyStateStore for StoredPolicy {
