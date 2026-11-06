@@ -373,6 +373,9 @@ pub(crate) struct Decided {
     pub(crate) bucket: nv_stx_types::context::BucketContext,
     /// The namespace's authority view, from the same read (the EXEC envelope scope and the token's provider profile).
     pub(crate) view: nv_stx_metadata::lb_adapter::NamespaceAuthorityView,
+    /// The bucket's owner, from the same read (SEAM-03 `PolicyStateAnswer.bucket_owner`, fenced by its
+    /// `BucketPolicy` guard): the owner-only evaluator's input, and every object's owner (ListObjectsV2 fetch-owner).
+    pub(crate) bucket_owner: Option<nv_stx_types::id::PrincipalId>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -470,6 +473,7 @@ pub(crate) fn decide(
         input,
         bucket: bucket.clone(),
         view: view.clone(),
+        bucket_owner: answer.bucket_owner,
     })
 }
 

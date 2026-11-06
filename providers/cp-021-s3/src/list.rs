@@ -6,9 +6,12 @@
 //! (INV-S3-12); here it is only base64url text on the wire, decoded strictly and re-encoded canonically for the echo.
 //!
 //! Refusals use registered codes only: a token that is too long or not base64url is `MD_TOKEN_INVALID` (400
-//! `InvalidArgument`, the one token answer, INV-S3-13); `fetch-owner=true` is `S3_OPERATION_UNSUPPORTED` (501, no owner
-//! is served yet, INV-S3-22); any other malformed value is `S3_URI_INVALID`, a name over 1,024 bytes `S3_KEY_TOO_LONG`,
-//! and one that is not UTF-8 `S3_KEY_INVALID`.
+//! `InvalidArgument`, the one token answer, INV-S3-13); any other malformed value is `S3_URI_INVALID`, a name over
+//! 1,024 bytes `S3_KEY_TOO_LONG`, and one that is not UTF-8 `S3_KEY_INVALID`.
+//!
+//! `fetch-owner=true` (minio-go and warp send it by default) renders each object's `<Owner><ID>`: the bucket owner's
+//! principal ID (§3.13 "the owner principal's opaque ID"). nv-stx has no object ACLs, so every object is owned by its
+//! bucket's owner, as S3's default `BucketOwnerEnforced` object ownership has it. No display name is rendered.
 
 use nv_stx_errors::{err, md, s3 as s3_codes};
 use nv_stx_s3::adapter::{ParsedRequest, S3Error};
@@ -37,6 +40,8 @@ pub struct ListV2Args {
     pub max_keys: u16,
     /// `encoding-type=url`.
     pub encoding_url: bool,
+    /// `fetch-owner=true`: each object names its owner.
+    pub fetch_owner: bool,
 }
 
 impl core::fmt::Debug for ListV2Args {
@@ -52,6 +57,7 @@ impl core::fmt::Debug for ListV2Args {
             )
             .field("max_keys", &self.max_keys)
             .field("encoding_url", &self.encoding_url)
+            .field("fetch_owner", &self.fetch_owner)
             .finish()
     }
 }
@@ -78,6 +84,7 @@ pub fn parse_query(raw: &[u8]) -> Result<ListV2Args, S3Error> {
         continuation: None,
         max_keys: PAGE_MAX,
         encoding_url: false,
+        fetch_owner: false,
     };
     for p in raw.split(|b| *b == b'&').filter(|p| !p.is_empty()) {
         let (name, value) = match p.iter().position(|b| *b == b'=') {
@@ -114,9 +121,8 @@ pub fn parse_query(raw: &[u8]) -> Result<ListV2Args, S3Error> {
                 }
             }
             b"fetch-owner" => match decode_once(value).map_err(|_| uri())?.as_slice() {
-                b"false" => {}
-                // SEAM-07 INV-S3-22: no owner is served yet, so the mode is an explicit 501, never a page without it
-                b"true" => return Err(S3Error::code(s3_codes::S3_OPERATION_UNSUPPORTED)),
+                b"false" => a.fetch_owner = false,
+                b"true" => a.fetch_owner = true,
                 _ => return Err(uri()),
             },
             // op::classify admits no other name; one here is a defect, refused, never ignored
@@ -262,17 +268,32 @@ pub struct ListV2Page {
     pub next_continuation: Option<Vec<u8>>,
 }
 
-/// The `ListBucketResult` document of `page` for the request whose bucket and query values are `bucket` and `args`;
-/// `render_success` frames it (`SuccessOutcome::ListObjectsV2`: `200`, `x-amz-request-id`, `Content-Type`).
+/// [`list_document_for`] with no owner to name (a `fetch-owner=true` request is then `ERR_INTERNAL`).
 ///
 /// # Errors
-/// `S3_KEY_INVALID` when the page is not encoded and a name holds a character XML 1.0 cannot carry (OD-S3-14's
-/// default: the client asks again with `encoding-type=url`); `ERR_INTERNAL` for a page outside its shape (more items
-/// than `max-keys`, a token without truncation, a bucket name, ETag or time that cannot be rendered).
+/// As [`list_document_for`].
 pub fn list_document(
     bucket: &[u8],
     args: &ListV2Args,
     page: &ListV2Page,
+) -> Result<Vec<u8>, S3Error> {
+    list_document_for(bucket, args, page, None)
+}
+
+/// The `ListBucketResult` document of `page` for the request whose bucket and query values are `bucket` and `args`;
+/// `render_success` frames it (`SuccessOutcome::ListObjectsV2`: `200`, `x-amz-request-id`, `Content-Type`). With
+/// `fetch-owner=true` each `Contents` names `owner_id`, the bucket owner's principal ID (the module documentation).
+///
+/// # Errors
+/// `S3_KEY_INVALID` when the page is not encoded and a name holds a character XML 1.0 cannot carry (OD-S3-14's
+/// default: the client asks again with `encoding-type=url`); `ERR_INTERNAL` for a page outside its shape (more items
+/// than `max-keys`, a token without truncation, a bucket name, ETag or time that cannot be rendered) or for
+/// `fetch-owner=true` with no owner to name (never a page without it, INV-S3-22).
+pub fn list_document_for(
+    bucket: &[u8],
+    args: &ListV2Args,
+    page: &ListV2Page,
+    owner_id: Option<&str>,
 ) -> Result<Vec<u8>, S3Error> {
     let internal = |what: &'static str| {
         tracing::error!(
@@ -292,6 +313,12 @@ pub fn list_document(
     if page.is_truncated != page.next_continuation.is_some() {
         return Err(internal("truncation"));
     }
+    // SEAM-07 INV-S3-22: fetch-owner=true is answered with the owner, never with a page that silently omits it
+    let owner = match (args.fetch_owner, owner_id) {
+        (true, Some(id)) if !id.is_empty() => Some(id),
+        (true, _) => return Err(internal("owner")),
+        (false, _) => None,
+    };
     let bucket = core::str::from_utf8(bucket).map_err(|_| internal("bucket"))?;
     let url = args.encoding_url;
     let mut b = String::with_capacity(count.saturating_mul(256).saturating_add(512));
@@ -343,9 +370,15 @@ pub fn list_document(
         b.push_str("</LastModified><ETag>");
         crate::adapter::xml_text(etag, &mut b);
         b.push_str(&format!(
-            "</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+            "</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass>",
             e.size
         ));
+        if let Some(id) = owner {
+            b.push_str("<Owner><ID>");
+            crate::adapter::xml_text(id, &mut b);
+            b.push_str("</ID></Owner>");
+        }
+        b.push_str("</Contents>");
     }
     for p in &page.common_prefixes {
         b.push_str("<CommonPrefixes><Prefix>");

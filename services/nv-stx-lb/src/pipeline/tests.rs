@@ -687,6 +687,91 @@ fn ct_s3_50_list_a_non_owner_is_denied_and_the_owner_is_authorized() {
     assert!(keys.contains(&K::NsPolicy { stripe: 0 }), "{keys:?}");
 }
 
+/// ListObjectsV2 `fetch-owner=true` (minio-go and warp send it by default): every listed object names the bucket's
+/// owner, the principal the decision's policy answer read in the endpoint's namespace (no object ACLs; S3's
+/// BucketOwnerEnforced). PRESERVE: the owner's listing names its own principal ID in each `Contents`, and
+/// `fetch-owner=false` names none. DENY (tenancy): another principal of the namespace, the owner's key of another
+/// namespace, and a bucket of another namespace are refused before any `ListObjects`, so no owner is ever named to them.
+#[test]
+fn ct_s3_50_fetch_owner_names_the_bucket_owner_and_never_to_another_tenant() {
+    let list = |path: &str, query: &str, akid, secret| {
+        signed_query_at("GET", NAME, path, query, &[], akid, secret, 0)
+    };
+    let mut d = world();
+    d.list_entry = true;
+    let (a, d, p) = answers_probed(
+        "p-list-owner",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (
+                NAME,
+                list("/own", "fetch-owner=true&list-type=2", OWNER_KEY, SECRET),
+            ),
+            (
+                NAME,
+                list("/own", "fetch-owner=false&list-type=2", OWNER_KEY, SECRET),
+            ),
+            (
+                NAME,
+                list(
+                    "/own",
+                    "fetch-owner=true&list-type=2",
+                    OTHER_KEY,
+                    OTHER_SECRET,
+                ),
+            ),
+            (
+                NAME,
+                list("/own", "fetch-owner=true&list-type=2", FOREIGN_KEY, SECRET),
+            ),
+            (
+                NAME,
+                list("/b", "fetch-owner=true&list-type=2", OWNER_KEY, SECRET),
+            ),
+        ],
+    );
+    assert!(
+        p.authorities > 0,
+        "the probe built an authority: the listing is served"
+    );
+    let owner = PrincipalId::from_bytes(OWNER).unwrap().to_string();
+    let body = |i: usize| String::from_utf8(a[i].response.body.clone()).unwrap();
+    // PRESERVE: the owner, fetch-owner=true: 200 and the listed object names the bucket owner
+    assert_eq!((a[0].response.status, a[0].stage), (200, Stage::Served));
+    assert!(
+        body(0).contains(&format!("<Key>{}</Key>", double::LIST_ENTRY_KEY))
+            && body(0).contains(&format!(
+                "<StorageClass>STANDARD</StorageClass><Owner><ID>{owner}</ID></Owner></Contents>"
+            )),
+        "{}",
+        body(0)
+    );
+    // PRESERVE: fetch-owner=false lists the same object and names no owner
+    assert_eq!((a[1].response.status, a[1].stage), (200, Stage::Served));
+    assert!(
+        body(1).contains("<Contents>") && !body(1).contains("<Owner>"),
+        "{}",
+        body(1)
+    );
+    // DENY: another principal is refused; the owner's key of another namespace and another namespace's bucket answer
+    // as unknown (never this bucket's owner)
+    assert_refused(&a[2], 403, "AccessDenied", "a non-owner's fetch-owner LIST");
+    for (i, what) in [
+        (3, "the owner's key of namespace B"),
+        (4, "namespace B's bucket"),
+    ] {
+        assert_ne!(a[i].response.status, 200, "{what}");
+        assert!(!body(i).contains("<Owner>"), "{what}: {}", body(i));
+    }
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        2,
+        "only the owner's two listings reach ListObjects"
+    );
+}
+
 /// The owner's LIST past authorization. With an authority (`from_s3` built one: the principal's facts are served,
 /// #738) it is one C2 `ListObjects` and a served `200` `ListBucketResult` (the double's empty page); without one, the
 /// not-ready `503` and no `ListObjects` call. The probe, not the answer, decides which applies.

@@ -126,6 +126,8 @@ pub(crate) struct Double {
     pub(crate) namespace_owner: Option<Option<[u8; 16]>>,
     /// `ResolveRead` answers [`resolved_plan`] (a released 5-byte version); otherwise the availability failure.
     pub(crate) serves_plan: bool,
+    /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
+    pub(crate) list_entry: bool,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -202,10 +204,23 @@ fn ok(body: proto::response_envelope::Body) -> Vec<u8> {
 }
 
 /// The double holds no objects: every `ListObjects` it is asked (a well-formed one) answers the empty, untruncated page.
-fn list_page(body: &[u8]) -> Vec<u8> {
+/// The key of the one object a `list_entry` double lists.
+pub(crate) const LIST_ENTRY_KEY: &str = "listed/k";
+
+fn list_page(body: &[u8], one: bool) -> Vec<u8> {
     wire::decode_list_objects(body).expect("harness: the lb's ListObjects");
+    let entries = if one {
+        vec![nv_stx_metadata::lb_adapter::ListEntry {
+            key: LIST_ENTRY_KEY.as_bytes().to_vec(),
+            logical_length: 5,
+            etag: PLAN_ETAG.as_bytes().to_vec(),
+            last_modified_ms: 1_762_000_000_000,
+        }]
+    } else {
+        Vec::new()
+    };
     let a = nv_stx_metadata::lb_adapter::ListObjectsAnswer {
-        entries: Vec::new(),
+        entries,
         common_prefixes: Vec::new(),
         is_truncated: false,
         next_continuation: None,
@@ -317,6 +332,7 @@ impl Double {
             resolve_codes: Mutex::new(Vec::new()),
             namespace_owner: None,
             serves_plan: false,
+            list_entry: false,
         }
     }
 
@@ -370,7 +386,7 @@ impl Double {
             s.iter().filter(|(m, _)| *m == READ_POLICY_STATE).count()
         };
         match method {
-            LIST_OBJECTS => list_page(body),
+            LIST_OBJECTS => list_page(body, self.list_entry),
             LIST_BUCKETS => self.list_buckets(namespace, body),
             RESOLVE_READ if self.serves_plan => resolved_plan(body),
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
