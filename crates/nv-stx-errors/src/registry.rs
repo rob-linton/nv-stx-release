@@ -459,8 +459,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/md/codes.v1.json"),
                 "MD_",
                 0x03u8,
-                // 21 since SEAM-03 0.17 / SEAM-20 0.19 (MD_GUARD_KEY_UNKNOWN)
-                21usize,
+                // 21 since SEAM-03 0.17 / SEAM-20 0.19 (MD_GUARD_KEY_UNKNOWN); 24 since SEAM-03 0.32 / SEAM-20 0.29
+                // (MD_BUCKET_EXISTS, MD_BUCKET_OWNED, MD_BUCKET_NOT_EMPTY)
+                24usize,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/pf/codes.v1.json"),

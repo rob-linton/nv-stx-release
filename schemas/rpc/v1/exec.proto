@@ -103,8 +103,17 @@ message TargetIdentity {
     PartTarget part = 4;                      // pilot multipart: UploadPart, streamed like a PUT (§3.14, §3.15)
     CompleteTarget complete = 5;              // pilot multipart: CompleteMultipartUpload, unary (§3.15)
     UploadTarget upload = 8;                  // pilot multipart: CreateMultipartUpload / AbortMultipartUpload, unary
+    BucketTarget bucket = 9;                  // bucket ops: CreateBucket (PR2b) / DeleteBucket (PR2c), unary
   }
   reserved 6, 7;                              // copy, metadata (§3.10, §3.15)
+}
+
+// Bucket ops (XO-approved plan, 6 November 2026). Carries a SEAM-14 kind 13 BucketAdmin token whose binding names the
+// same target; storage mints the BucketId of a created bucket (SEAM-02 §3.2 BucketKind is storage-issued).
+message BucketTarget {
+  uint32 op = 1;                              // BucketOp: 1 CREATE, 2 DELETE; 0 and others are refused
+  bytes name = 2;                             // CREATE: the bucket name, 3..=63 bytes exactly as signed; empty for DELETE
+  bytes bucket = 3;                           // DELETE: 16-byte BucketId; empty for CREATE
 }
 
 // Pilot multipart (the XO's approved plan, 6 November 2026). An UploadId is 16 opaque CSPRNG bytes (the pilot
@@ -238,7 +247,13 @@ message Outcome {
     ReadDone read_done = 2;
     PartStaged part_staged = 3;               // pilot multipart: an UploadPart's committed part record (§3.9)
     MetaDone meta = 4;                        // pilot multipart: a Create or Abort that committed (§3.9)
+    BucketDone bucket = 5;                    // bucket ops: a CreateBucket or DeleteBucket that committed
   }
+}
+
+message BucketDone {
+  bytes bucket = 1;                           // 16-byte BucketId: the one storage minted (CREATE) or the target's (DELETE)
+  bytes commit_id = 2;                        // 16-byte CommitId, storage-minted for this transaction
 }
 
 message PartStaged {

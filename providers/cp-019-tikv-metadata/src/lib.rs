@@ -6,6 +6,7 @@
 //! D36 WP-D0-14 S2-min-a adds `authority`: `TikvAuthority`, the SEAM-03 0.11 §3.7a `MetadataAuthority`/`GuardedTxn`
 //! subset over that client.
 //! D36 D12 part 2a adds `lb_adapter`: the nv-stx-lb metadata adapter server (SEAM-03 §3.16), `LookupCredential` first.
+//! Bucket ops PR2b adds `bucket_admin`: CreateBucket and DeleteBucket metadata (SEAM-03 0.32 §3.6.1).
 //! The XO's Q1 (b) ruling (SEAM-03 0.21, OD-MD-29) adds `bed_source`, the bed-only metadata source, behind the
 //! `bed-config-source` feature. C1's in-language proof: in a build without the feature the module does not exist, so
 //! this snippet must fail to compile; with the feature it must compile (each build checks its own half).
@@ -21,6 +22,8 @@ pub mod authority;
 /// The bed-only metadata source (SEAM-03 OD-MD-29; the XO's Q1 (b) ruling): only with the `bed-config-source` feature.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
+/// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
+pub mod bucket_admin;
 pub mod client;
 pub mod lb_adapter;
 /// The read-only snapshot of one read, `MetadataAuthority::read_snapshot` (SEAM-03 §3.7b, 0.24; D36 X5-c2).

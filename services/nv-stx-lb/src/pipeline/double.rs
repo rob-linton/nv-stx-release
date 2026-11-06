@@ -121,6 +121,9 @@ pub(crate) struct Double {
     /// What the first `ResolveRead` calls answer, in order, framed as storage frames a META failure
     /// ([`refusal`]); the later ones answer `ERR_DEPENDENCY_UNAVAILABLE`.
     pub(crate) resolve_codes: Mutex<Vec<ErrorCode>>,
+    /// (bucket ops PR2b) The namespace owner every `ReadPolicyState` answers instead of the golden answer's; `None`
+    /// keeps the golden one.
+    pub(crate) namespace_owner: Option<Option<[u8; 16]>>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -296,6 +299,7 @@ impl Double {
             policy_keys: Mutex::new(Vec::new()),
             envelopes: Mutex::new(Vec::new()),
             resolve_codes: Mutex::new(Vec::new()),
+            namespace_owner: None,
         }
     }
 
@@ -510,6 +514,9 @@ impl Double {
             wire::decode_policy_state_answer(&md_golden("policy-state-answer-owners"), &golden_req)
                 .expect("golden answer");
         let mut a: PolicyStateAnswer = base.clone();
+        if let Some(owner) = self.namespace_owner {
+            a.namespace_owner = owner.map(|o| PrincipalId::from_bytes(o).expect("owner"));
+        }
         for t in &tweaks {
             if let Tweak::PolicyGeneration(g) = t {
                 a.namespace_authority.policy_generation =

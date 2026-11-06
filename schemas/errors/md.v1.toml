@@ -2,7 +2,7 @@ x-nv-stx-seam = "SEAM-03"
 x-nv-stx-seam-version = "0.31"
 
 # SEAM-03 metadata-store codes, domain 0x03 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a)).
-# Meanings and table order: SEAM-03 §6 (ordinals 1-21 in that order; 21 since SEAM-03 0.17). Kind, retry and effect: SEAM-20 §3.6 MD table
+# Meanings and table order: SEAM-03 §6 (ordinals 1-24 in that order; 21 since SEAM-03 0.17; 22-24 since 0.32). Kind, retry and effect: SEAM-20 §3.6 MD table
 # (MD_VALUE_MALFORMED on the MD_OWNERSHIP_MISMATCH / MD_KEY_MALFORMED row: integrity_failure / no / none, accepting
 # SEAM-03 §6's proposal). Names, ordinals and kinds are append-only (INV-ERR-03).
 # Concealed rendering of MD_SCOPE_VIOLATION and MD_OWNERSHIP_MISMATCH is the renderers' job (SEAM-20 §3.9).
@@ -284,3 +284,44 @@ message        = "A requested policy guard has no record in this namespace; refr
 status         = "active"
 since          = "0.17"
 source         = "SEAM-03 §6, §3.16 skeleton item (d) (0.17; nv-stx owner ruling of 3 November 2026: a caller-named ID with no record is a uniform concealed refusal, not corruption); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_BUCKET_EXISTS"
+ordinal        = 22
+kind           = "already_exists"
+s3             = "BucketAlreadyExists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.bucket_exists"
+message        = "The bucket name is already taken in this namespace."
+status         = "active"
+since          = "0.32"
+source         = "SEAM-03 §6, §3.6.1 (0.32: CreateBucket, the name is a bucket of another owner; S3 BucketAlreadyExists); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_BUCKET_OWNED"
+ordinal        = 23
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.bucket_owned"
+message        = "The bucket already exists and is owned by the caller."
+status         = "active"
+since          = "0.32"
+source         = "SEAM-03 §6, §3.6.1 (0.32: CreateBucket, the name is already the caller's bucket; S3 BucketAlreadyOwnedByYou); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_BUCKET_NOT_EMPTY"
+ordinal        = 24
+kind           = "state_conflict"
+s3             = "BucketNotEmpty"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "md.bucket_not_empty"
+message        = "The bucket holds objects or multipart uploads and cannot be deleted."
+status         = "active"
+since          = "0.32"
+source         = "SEAM-03 §6, §3.6.1 (0.32: DeleteBucket on a bucket with an object head or a multipart upload; S3 409 BucketNotEmpty); SEAM-20 §3.6"

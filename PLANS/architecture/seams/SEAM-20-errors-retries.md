@@ -483,6 +483,8 @@ hand-written golden fixture `schemas/errors/fixtures/io/codes.v1.json`, which pi
 | `MD_OUTBOX_BACKPRESSURE` | `overloaded` | `backoff` | `none` | |
 | `MD_DEADLINE` | `deadline_exceeded` | `backoff` | `none` | If the commit request was sent, `MD_AMBIGUOUS_COMMIT` is raised instead |
 | `MD_GUARD_KEY_UNKNOWN` | `stale_generation` | `refresh` | `none` | (0.19) C2 `ReadPolicyState` only: a key naming a caller-chosen ID has no record in the namespace (SEAM-03 §3.16 skeleton item (d)); one concealed refusal for foreign, deleted and invented IDs; the LB refreshes its view and retries once, then fails the request closed as its own decision. Never `integrity_failure`: that stays `MD_VALUE_MALFORMED` for a present record that fails its checks |
+| `MD_BUCKET_EXISTS`, `MD_BUCKET_OWNED` | `already_exists` | `no` | `none` | (0.29) CreateBucket (SEAM-03 0.32 §3.6.1): the name is taken in the namespace, by another owner's bucket (`MD_BUCKET_EXISTS`, S3 `BucketAlreadyExists`) or by the caller's own (`MD_BUCKET_OWNED`, S3 `BucketAlreadyOwnedByYou`, the kind default). `MD_BUCKET_EXISTS` carries the per-code `s3 = "BucketAlreadyExists"` override (a SEAM-07 §3.23 `already_exists` catalogue code, 409) |
+| `MD_BUCKET_NOT_EMPTY` | `state_conflict` | `no` | `none` | (0.29) DeleteBucket (SEAM-03 0.32 §3.6.1): the bucket holds an object head or a multipart upload; the per-code `s3 = "BucketNotEmpty"` override (a SEAM-07 §3.23 `state_conflict` catalogue code, 409; the kind default is 400 `InvalidRequest`) |
 
 **PF (SEAM-04 §6)**:
 

@@ -1,0 +1,263 @@
+//! Bucket ops (PR2b, CreateBucket): admission of a `Dispatch` whose target is SEAM-08 `TargetIdentity::Bucket`
+//! (EXEC tag 9), carrying a SEAM-14 kind 13 `BucketAdmin` token. The rows run in [`super::admit`]'s order, with the
+//! object rows replaced by their bucket forms:
+//!
+//! 0 an authority; 1 the namespace is the peer's (SEAM-08 INV-RPC-01); a, c the route names this worker at its current
+//! generation and the pinned namespace epoch is current (INV-RPC-24); b0 the claim decodes; b1 the claim's operation is
+//! the target's (`CreateBucket` 2); b `verify_bucket_admin` (SEAM-14 §3.15 steps 1-7, INV-AUZ-32) against the target the
+//! envelope names; d `revalidate` mints a fresh context (SEAM-02 INV-DM-09); d2 the context is the envelope's (scope,
+//! request, no bucket and no object for a create; profile, policy, format and epoch current); d3 the token's binding
+//! names this context (worker, operation, policy, principal; INV-AUZ-31); e the Write grant is consumed last
+//! (INV-RPC-09).
+//!
+//! No dedupe entry is recorded: a repeated route attempt reaches CP-019's own name check, which answers
+//! `MD_BUCKET_OWNED` for the bucket the first attempt created, never a second bucket.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use nv_stx_auth::capability::{
+    BucketAdminTarget, BucketBodyClaim, BucketCurrencyCheck, BucketRequestFacts, CapHeader,
+    VerifiedBucketAdmin, verify_bucket_admin,
+};
+use nv_stx_auth::error::AuthError;
+use nv_stx_errors::{Deadline, RemainingBudget, md};
+use nv_stx_kernel::authority::{self, LiveAuthority};
+use nv_stx_rpc::proto;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::Cbe;
+use nv_stx_types::context::{ContextClaim, RequestContext};
+use nv_stx_types::id::ScopedCapabilityId;
+
+use super::credits::{CreditClass, GrantFor};
+use super::{
+    AdmitCheck, AuthoritySource, ExecAuthority, ExecSession, Refused, capability_invalid,
+    capability_refusal, concealed, envelope_scope, holder_ctx, id16, overload, refused,
+    revalidate_refusal, stale, structure,
+};
+
+/// A `Bucket` target that passed every row.
+#[derive(Debug)]
+pub(crate) struct BucketAdmitted {
+    /// The context `revalidate` minted, with this worker as issuer.
+    pub(crate) ctx: Arc<RequestContext>,
+    /// The verified token.
+    pub(crate) capability: VerifiedBucketAdmin,
+    /// The consumed grant.
+    pub(crate) grant: u64,
+}
+
+/// Steps 6 and 7 for a `BucketAdmin` token at this worker: the holder admission is this worker's, the namespace's
+/// policy generation is the token's, and the guard digest is current. For a create there is no bucket, so the digest
+/// is the carried set's (the lb's kernel bound it; PILOT, as [`super::bed_authority::PilotView`] does for an object).
+pub(crate) struct BucketCurrency<'a> {
+    /// The worker's authority.
+    pub(crate) authority: &'a dyn ExecAuthority,
+    /// This worker's current admission.
+    pub(crate) local_admission: nv_stx_types::context::AdmissionRef,
+    /// The digest of the `Dispatch`'s carried `policy_guards`; `None` refuses step 6.
+    pub(crate) carried_guards: Option<[u8; 16]>,
+    /// The session's revocation list.
+    pub(crate) revoked: &'a std::collections::BTreeSet<[u8; 16]>,
+}
+
+impl BucketCurrencyCheck for BucketCurrency<'_> {
+    // SEAM-14 INV-AUZ-32: step 6, every bound generation is current; a failed read refuses (fail closed)
+    fn is_current(&self, _: &CapHeader, body: &BucketBodyClaim) -> Result<bool, AuthError> {
+        if body.admission != self.local_admission {
+            return Ok(false);
+        }
+        let Some(ns) = self.authority.namespace(&body.binding.scope) else {
+            return Ok(false);
+        };
+        if body.binding.policy != ns.policy_generation {
+            return Ok(false);
+        }
+        let digest = match &body.binding.target {
+            BucketAdminTarget::Create { .. } => self
+                .carried_guards
+                .ok_or(AuthError::DependencyUnavailable)?,
+            BucketAdminTarget::Delete { bucket } => self
+                .authority
+                .guard_digest(&body.binding.scope, *bucket)
+                .map_err(|_| AuthError::DependencyUnavailable)?,
+        };
+        Ok(digest == body.guard_digest)
+    }
+
+    // SEAM-14 INV-AUZ-32: step 7, a revoked token is refused
+    fn is_revoked(&self, id: &ScopedCapabilityId) -> Result<bool, AuthError> {
+        Ok(self.revoked.contains(id.as_bytes()))
+    }
+}
+
+/// The target the envelope names, in the token's terms. PR2b serves `CREATE` only; `DELETE` (PR2c) is refused as a
+/// request form this release does not serve, before any live read.
+fn target_of(t: &px::BucketTarget) -> Result<BucketAdminTarget, Refused> {
+    match t.op {
+        px::BUCKET_OP_CREATE => Ok(BucketAdminTarget::Create {
+            name: t.name.clone(),
+        }),
+        px::BUCKET_OP_DELETE => Err(refused(
+            AdmitCheck::Structure,
+            RpcStatus::MethodUnsupported,
+            nv_stx_errors::err::ERR_UNSUPPORTED,
+            false,
+        )),
+        _ => Err(structure()),
+    }
+}
+
+/// Admits a `Bucket` `Dispatch` (rows in the module doc's order); the first refusal ends it with nothing executed.
+pub(crate) fn admit_bucket(
+    s: &mut ExecSession,
+    authority: AuthoritySource<'_>,
+    carried_guards: Option<[u8; 16]>,
+    env: &proto::Envelope,
+    d: &px::Dispatch,
+    t: &px::BucketTarget,
+    received_at: Instant,
+) -> Result<BucketAdmitted, Refused> {
+    // 0: SEAM-14 INV-AUZ-48: nothing stands in for a missing authority
+    let Some(source) = authority else {
+        return Err(refused(
+            AdmitCheck::Authority,
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+            false,
+        ));
+    };
+    let (Some(ids), Some(wire)) = (env.ids.as_ref(), env.scope.as_ref()) else {
+        return Err(structure());
+    };
+    let scope = envelope_scope(wire).ok_or_else(structure)?;
+    // 1: SEAM-08 INV-RPC-01, before anything about the scope is read
+    if !s.peer.authorizes(&scope.namespace) {
+        return Err(concealed(AdmitCheck::Namespace));
+    }
+    let target = target_of(t)?;
+    // a: SEAM-08 INV-RPC-24, the route names this worker at its current generation
+    let chosen = d
+        .route
+        .as_ref()
+        .and_then(|r| r.chosen.as_ref())
+        .ok_or_else(structure)?;
+    if chosen.instance_id.as_slice() != s.local.instance.id.as_bytes()
+        || chosen.generation != s.local.instance.generation.get()
+    {
+        return Err(stale(AdmitCheck::Route));
+    }
+    // c: SEAM-08 INV-RPC-24, the pinned namespace epoch is current
+    let pins = d.pins.as_ref().ok_or_else(structure)?;
+    let Some(live) = source.namespace(&scope) else {
+        return Err(concealed(AdmitCheck::Epoch));
+    };
+    if pins.namespace_epoch != live.namespace_epoch.get()
+        || wire.namespace_epoch != live.namespace_epoch.get()
+    {
+        return Err(stale(AdmitCheck::Epoch));
+    }
+    // b0
+    let claim = ContextClaim::from_cbe_slice(&d.context).map_err(|_| {
+        refused(
+            AdmitCheck::ClaimDecode,
+            RpcStatus::ProtocolViolation,
+            nv_stx_errors::dm::DM_MALFORMED_ENCODING,
+            false,
+        )
+    })?;
+    // b1: SEAM-14 INV-AUZ-31, the claim's operation is the one the target names
+    let operation = match target {
+        BucketAdminTarget::Create { .. } => authority::op::CREATE_BUCKET,
+        BucketAdminTarget::Delete { .. } => authority::op::DELETE_BUCKET,
+    };
+    if claim.operation != operation {
+        return Err(capability_invalid(AdmitCheck::TokenBinding));
+    }
+    // b: SEAM-14 §3.15 steps 1-7 against the request the envelope names
+    let holder = holder_ctx(s.cap_key.as_ref(), &s.local, s.now_ns(received_at))
+        .ok_or_else(|| capability_invalid(AdmitCheck::Capability))?;
+    let facts = BucketRequestFacts {
+        scope: &scope,
+        target: &target,
+        operation,
+    };
+    let currency = BucketCurrency {
+        authority: source,
+        local_admission: s.local.service.admission,
+        carried_guards,
+        revoked: &s.revoked,
+    };
+    // SEAM-14 INV-AUZ-32: verified at every process boundary, in the fixed step order
+    let cap = verify_bucket_admin(&d.capability, &holder, &facts, &currency, &mut s.seen)
+        .map_err(capability_refusal)?;
+    if cap.header().capability_id.as_bytes().as_slice() != d.capability_id.as_slice() {
+        return Err(capability_invalid(AdmitCheck::Capability));
+    }
+    // d: SEAM-02 INV-DM-09, a claim is re-validated and a fresh context minted, never converted
+    let budget = RemainingBudget::from_millis(env.budget_ms).ok_or_else(structure)?;
+    let live_authority: &dyn LiveAuthority = source;
+    let ctx = authority::revalidate(
+        &claim,
+        &s.peer,
+        live_authority,
+        &s.local.service,
+        Deadline::from_wire(budget, received_at),
+    )
+    .map_err(revalidate_refusal)?;
+    // d2: SEAM-08 INV-RPC-01, the context is the envelope's; a create names no bucket and no object
+    let bucket_ok = match target {
+        BucketAdminTarget::Create { .. } => ctx.bucket().is_none(),
+        BucketAdminTarget::Delete { bucket } => ctx.bucket().map(|b| b.bucket) == Some(bucket),
+    };
+    if *ctx.scope() != scope
+        || ctx.request_id().as_bytes().as_slice() != ids.request_id.as_slice()
+        || !bucket_ok
+        || ctx.object().is_some()
+    {
+        return Err(concealed(AdmitCheck::ContextBinding));
+    }
+    let profile = ctx.profile();
+    if profile.profile_id.as_bytes().as_slice() != wire.profile_id.as_slice()
+        || profile.profile_version.get() != wire.profile_version
+        || ctx.policy_generation().get() != wire.policy_generation
+        || u32::from(ctx.storage_format().0) != wire.storage_format_version
+        || ctx.fencing().namespace_epoch.get() != wire.namespace_epoch
+    {
+        return Err(stale(AdmitCheck::ContextBinding));
+    }
+    // d3: SEAM-14 INV-AUZ-31, the token's binding names this context
+    let binding = &cap.body().binding;
+    let bound = binding.scope == *ctx.scope()
+        && binding.operation == ctx.operation()
+        && binding.worker == s.local.service.issuer
+        && binding.policy == ctx.policy_generation()
+        && cap.body().principal == ctx.principal().principal;
+    if !bound {
+        return Err(capability_invalid(AdmitCheck::TokenBinding));
+    }
+    // e: SEAM-08 INV-RPC-09, the grant is consumed last, so no refusal above spends one; a bucket op pays from Write
+    let request_id = id16(&ids.request_id).ok_or_else(structure)?;
+    let grant = match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
+        Some(px::credit_ref::Kind::GrantId(g)) => *g,
+        None => return Err(structure()),
+    };
+    let what = GrantFor {
+        scope,
+        class: CreditClass::Write,
+        request_id,
+        route_attempt: ids.route_attempt,
+    };
+    let redeemed = s
+        .session
+        .is_some_and(|session| s.credits.redeem(session, grant, what, received_at));
+    if !redeemed {
+        return Err(overload(AdmitCheck::Credit));
+    }
+    Ok(BucketAdmitted {
+        ctx,
+        capability: cap,
+        grant,
+    })
+}

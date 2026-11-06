@@ -189,6 +189,7 @@ fn scope(tenant: u8, namespace: u8) -> MetadataScope {
         policy_generation: PolicyGeneration::new(4).unwrap(),
         namespace_epoch: NamespaceEpoch::new(2).unwrap(),
         deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+        bucket_admin: None,
     })
 }
 

@@ -24,7 +24,8 @@ use nv_stx_auth::decision::{AuthzTarget, target_digest};
 use nv_stx_auth::error::AuthError;
 use nv_stx_errors::Deadline;
 use nv_stx_kernel::authority::capability::{
-    HolderFacts, ISSUE_TABLE, IssueRequest, IssuedCapability, TargetForm, issue, op,
+    BucketIssueRequest, HolderFacts, ISSUE_TABLE, IssueRequest, IssuedCapability, TargetForm,
+    issue, issue_bucket_admin, op,
 };
 use nv_stx_kernel::authority::{
     AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts,
@@ -1731,4 +1732,148 @@ fn ct_auz_68_issue_refuses_an_acceptance_with_another_authority() {
         )
         .is_ok()
     );
+}
+
+// ---- bucket ops PR2b: kind 13 BucketAdmin (CreateBucket) ----------------------------------------------------------
+
+/// A kernel-minted CreateBucket context in namespace `n`: `access`, `operation`, and a bucket only when `with_bucket`.
+fn create_ctx(
+    n: u8,
+    operation: OperationCode,
+    access: AccessClass,
+    with_bucket: bool,
+) -> RequestContext {
+    let parts = RequestParts {
+        request_id: tid(11),
+        target_scope: ns(n),
+        operation,
+        access,
+        bucket: with_bucket.then(|| OwnedBucket {
+            scope: BucketScope {
+                ns: ns(n),
+                bucket: tid(3),
+            },
+            context: bucket_ctx(),
+        }),
+        object: None,
+        authorized_range: None,
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    };
+    (*mint_request_context(&authority(n), &local(ServiceRole::Lb), parts).unwrap()).clone()
+}
+
+fn ns_guards() -> PolicyGuardSet {
+    PolicyGuardSet::new(vec![(
+        PolicyGuardKey::NsPolicy { stripe: 7 },
+        NonZeroU64::new(5).unwrap(),
+    )])
+    .unwrap()
+}
+
+fn issue_create(
+    ctx: &RequestContext,
+    acc: &AcceptedDecision,
+    auth: &AuthenticatedNamespaceAuthority,
+    h: HolderFacts,
+) -> Result<IssuedCapability, AuthError> {
+    issue_bucket_admin(
+        &BucketIssueRequest {
+            ctx,
+            accepted: acc,
+            authority: auth,
+            name: b"new-bucket",
+            holder: h,
+            issuer: InstanceRef {
+                id: tid(41),
+                generation: InstanceGeneration::new(1).unwrap(),
+            },
+            issued_at_ms: 0,
+            ttl_ms: None,
+        },
+        tid(99),
+        &session_key(),
+    )
+}
+
+/// PRESERVE: the CreateBucket token issued from a kernel-minted namespace context equals the independent reference
+/// (`token-kcap-bucket-create`), and the operation code is SEAM-07's.
+#[test]
+fn ct_auz_68_bucket_admin_create_token_equals_the_independent_reference() {
+    assert_eq!(op::CREATE_BUCKET.0, S3OperationId::CreateBucket.code());
+    assert_eq!(op::DELETE_BUCKET.0, S3OperationId::DeleteBucket.code());
+    let ctx = create_ctx(NS, op::CREATE_BUCKET, AccessClass::Admin, false);
+    let acc = accepted_for(&ctx, &ns_guards());
+    let t = issue_create(&ctx, &acc, &authority(NS), holder()).unwrap();
+    assert_eq!(t.token(), vector("token-kcap-bucket-create"));
+}
+
+/// DENY, each against the PRESERVE above: another operation, another access class, a context naming a bucket, an
+/// acceptance for a bucket target or for another namespace's authority, and a holder that is not a storage worker.
+#[test]
+fn ct_auz_68_bucket_admin_refuses_what_is_not_a_namespace_create() {
+    let refuse = |ctx: &RequestContext,
+                  acc: &AcceptedDecision,
+                  auth: &AuthenticatedNamespaceAuthority,
+                  h: HolderFacts,
+                  why: &str| {
+        assert_eq!(
+            issue_create(ctx, acc, auth, h).map(|_| ()),
+            Err(AuthError::CapabilityInvalid),
+            "{why}"
+        );
+    };
+    let put = create_ctx(NS, op::PUT_OBJECT, AccessClass::Admin, false);
+    refuse(
+        &put,
+        &accepted_for(&put, &ns_guards()),
+        &authority(NS),
+        holder(),
+        "PutObject",
+    );
+    let write = create_ctx(NS, op::CREATE_BUCKET, AccessClass::Write, false);
+    refuse(
+        &write,
+        &accepted_for(&write, &ns_guards()),
+        &authority(NS),
+        holder(),
+        "Write access",
+    );
+    let bucketed = create_ctx(NS, op::CREATE_BUCKET, AccessClass::Admin, true);
+    refuse(
+        &bucketed,
+        &accepted_for(&bucketed, &ns_guards()),
+        &authority(NS),
+        holder(),
+        "a context naming a bucket",
+    );
+    let ctx = create_ctx(NS, op::CREATE_BUCKET, AccessClass::Admin, false);
+    let for_bucket = AcceptedDecision::for_test(
+        ns_guards(),
+        ctx.principal().principal,
+        ns(NS),
+        target_digest(&ns(NS), &AuthzTarget::Bucket(tid(3))),
+    );
+    refuse(
+        &ctx,
+        &for_bucket,
+        &authority(NS),
+        holder(),
+        "an acceptance for a bucket target",
+    );
+    let acc = accepted_for(&ctx, &ns_guards());
+    refuse(
+        &ctx,
+        &acc,
+        &authority(OTHER_NS),
+        holder(),
+        "another namespace's authority",
+    );
+    let mut lb = holder();
+    lb.service.role = ServiceRole::Lb;
+    lb.admission.service = lb.service;
+    refuse(&ctx, &acc, &authority(NS), lb, "an lb holder");
+    // the paired PRESERVE on the same fixture
+    assert!(issue_create(&ctx, &acc, &authority(NS), holder()).is_ok());
 }

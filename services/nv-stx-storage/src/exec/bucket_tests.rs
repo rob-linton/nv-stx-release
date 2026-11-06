@@ -1,0 +1,247 @@
+//! Bucket ops PR2b: admission of a `Bucket` (CreateBucket) `Dispatch`, both halves. A child of `exec::tests`, so it
+//! shares that file's fixture (the d91 oracle's values); the tokens come from the same independent reference
+//! (`tools/fixture-ref/d91_dispatch_admission_ref.py`, `token-bucket-*`).
+
+use super::*;
+use crate::exec::bucket::{BucketAdmitted, admit_bucket};
+use nv_stx_auth::capability::BucketAdminTarget;
+use nv_stx_kernel::authority::op;
+
+const NAME: &[u8] = b"new-bucket";
+
+/// The lb's CreateBucket claim in namespace `n`: no bucket, no object (the bucket does not exist yet).
+fn create_claim(n: u8) -> ContextClaim {
+    let parts = RequestParts {
+        request_id: tid(REQUEST),
+        target_scope: ns(n),
+        operation: op::CREATE_BUCKET,
+        access: AccessClass::Admin,
+        bucket: None,
+        object: None,
+        authorized_range: None,
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    };
+    let ctx = mint_request_context(&lb_authority(n), &lb_service(), parts).unwrap();
+    ContextClaim::from_cbe_slice(&ctx.to_claim().to_cbe_vec()).unwrap()
+}
+
+fn create_env(n: u8, claim: &ContextClaim, token: &str, grant: u64, op: u32) -> proto::Envelope {
+    let mut d = dispatch(claim, v(token), grant, true);
+    d.transport = Some(plan(false));
+    // a Bucket Dispatch's op is the target's S3OperationId (SEAM-08 0.15)
+    d.op = if op == px::BUCKET_OP_DELETE {
+        nv_stx_rpc::exec::BUCKET_OPERATION_DELETE
+            .to_be_bytes()
+            .to_vec()
+    } else {
+        nv_stx_rpc::exec::BUCKET_OPERATION_CREATE
+            .to_be_bytes()
+            .to_vec()
+    };
+    d.target = Some(px::TargetIdentity {
+        kind: Some(px::target_identity::Kind::Bucket(px::BucketTarget {
+            op,
+            name: if op == px::BUCKET_OP_CREATE {
+                NAME.to_vec()
+            } else {
+                vec![]
+            },
+            bucket: if op == px::BUCKET_OP_CREATE {
+                vec![]
+            } else {
+                raw(BUCKET).to_vec()
+            },
+        })),
+    });
+    wrap(n, 1, Body::Dispatch(d), nv_stx_rpc::exec::method::DISPATCH)
+}
+
+impl Fx {
+    fn admit_bucket(
+        &mut self,
+        env: &proto::Envelope,
+        carried: Option<[u8; 16]>,
+        at: Instant,
+    ) -> Result<BucketAdmitted, Refused> {
+        let req = validate_envelope(env, negotiated()).expect("structurally valid");
+        let ExecRequest::Dispatch(d, kind) = req else {
+            panic!("a Dispatch");
+        };
+        assert_eq!(kind, TargetKind::Bucket);
+        let Some(px::target_identity::Kind::Bucket(t)) =
+            d.target.as_ref().and_then(|t| t.kind.as_ref())
+        else {
+            panic!("a Bucket target");
+        };
+        let live = self.live.clone();
+        let source: AuthoritySource<'_> = live.as_deref().map(|l| l as &dyn ExecAuthority);
+        admit_bucket(&mut self.s, source, carried, env, d, t, at)
+    }
+}
+
+const CARRIED: Option<[u8; 16]> = Some([0x11; 16]);
+
+#[track_caller]
+fn bucket_deny(
+    r: Result<BucketAdmitted, Refused>,
+    check: AdmitCheck,
+    status: RpcStatus,
+    code: ErrorCode,
+) {
+    let e = match r {
+        Err(e) => e,
+        Ok(a) => panic!("admitted: {a:?}"),
+    };
+    assert_eq!(e.check, check, "{e:?}");
+    assert_eq!(e.status, status, "{e:?}");
+    assert_eq!(e.error.code(), code, "{e:?}");
+}
+
+#[test]
+fn bucket_create_preserve_the_owner_token_admits_in_its_namespace() {
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-bucket-create-a",
+        g,
+        px::BUCKET_OP_CREATE,
+    );
+    let a = fx.admit_bucket(&env, CARRIED, fx.t0).expect("admitted");
+    assert_eq!(a.ctx.operation(), op::CREATE_BUCKET);
+    assert!(a.ctx.bucket().is_none());
+    assert_eq!(*a.ctx.scope(), ns(A));
+    assert_eq!(
+        a.capability.body().binding.target,
+        BucketAdminTarget::Create {
+            name: NAME.to_vec()
+        }
+    );
+    assert_eq!(a.grant, g);
+}
+
+#[test]
+fn bucket_create_deny_another_namespaces_token_or_principal() {
+    // the paired PRESERVE is bucket_create_preserve_the_owner_token_admits_in_its_namespace (same fixture)
+    let mut fx = Fx::std();
+    // SEAM-14 INV-AUZ-31: namespace B's token presented in an envelope (and claim) for A
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-bucket-create-b",
+        g,
+        px::BUCKET_OP_CREATE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::Capability,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    // and A's token in an envelope for B (the peer is authorized for both)
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(B, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        B,
+        &create_claim(B),
+        "token-bucket-create-a",
+        g,
+        px::BUCKET_OP_CREATE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::Capability,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    // a token minted for another principal than the context's
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-bucket-create-a-principal-other",
+        g,
+        px::BUCKET_OP_CREATE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::TokenBinding,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+}
+
+#[test]
+fn bucket_create_deny_an_unauthorized_namespace_a_missing_guard_set_or_an_object_token() {
+    // a namespace the peer is not authorized for is concealed before anything is read
+    let mut fx = Fx::from(Spec {
+        peer: vec![B],
+        ..spec()
+    });
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-bucket-create-a",
+        1,
+        px::BUCKET_OP_CREATE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::Namespace,
+        RpcStatus::NamespaceMismatch,
+        dm::DM_OWNERSHIP,
+    );
+    // no carried guard set: step 6 cannot read currency and refuses (fail closed)
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-bucket-create-a",
+        g,
+        px::BUCKET_OP_CREATE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, None, fx.t0),
+        AdmitCheck::Capability,
+        RpcStatus::AuthorityUnavailable,
+        auz::AUZ_DEPENDENCY_UNAVAILABLE,
+    );
+    // an object token is never a bucket token
+    let mut fx = Fx::std();
+    let g = fx.reserve_class(A, 1, 2, fx.t0).unwrap().grant_id;
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-put-stage-a",
+        g,
+        px::BUCKET_OP_CREATE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::Capability,
+        RpcStatus::CapabilityInvalid,
+        auz::AUZ_CAPABILITY_INVALID,
+    );
+    // DeleteBucket is PR2c's: refused before any live read
+    let mut fx = Fx::std();
+    let env = create_env(
+        A,
+        &create_claim(A),
+        "token-bucket-create-a",
+        1,
+        px::BUCKET_OP_DELETE,
+    );
+    bucket_deny(
+        fx.admit_bucket(&env, CARRIED, fx.t0),
+        AdmitCheck::Structure,
+        RpcStatus::MethodUnsupported,
+        err::ERR_UNSUPPORTED,
+    );
+    assert_eq!(fx.reads(), 0);
+}

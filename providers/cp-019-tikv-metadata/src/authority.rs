@@ -44,7 +44,7 @@ use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
     CommitOutcome, Guard, GuardedTxn, HeadCondition, MdError, MetadataAuthority, MetadataScope,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record, RecordKey,
-    TxnOptions, VersionRecordView, Versioned, ambiguous_commit, conflict,
+    TxnOptions, VersionRecordView, Versioned, ambiguous_commit, bucket_content_ranges, conflict,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -59,7 +59,7 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::value::{
     FLAG_EXTERNAL_BODY, ValueHeader, ValueProtection, decode_value, encode_value,
 };
-use nv_stx_types::id::{CommitId, InternalGenerationId, NamespaceId, TenantId};
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, NamespaceId, TenantId};
 use nv_stx_types::{NamespaceScope, PublicVersionSelector, VersionKind};
 use tikv_client::{CheckLevel, TimestampExt, Transaction, TransactionClient, TransactionOptions};
 
@@ -967,6 +967,25 @@ impl GuardedTxn for TikvTxn<'_> {
             .rollback()
             .await
             .map_err(|e| map_client_error(&e, None))
+    }
+}
+
+impl crate::bucket_admin::BucketAdminTxn for TikvTxn<'_> {
+    async fn bucket_has_content(&mut self, bucket: &BucketId) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-07: both bounds come from the codec under this transaction's own scope, one bucket's
+        // 0x10 and 0x30 ranges; at most one key each (INV-MD-08). A tikv-client transactional scan reads at the
+        // transaction's start timestamp (bucket_admin's module docs state the residual this leaves)
+        for r in bucket_content_ranges(&self.scope, bucket)? {
+            let mut keys = self
+                .txn
+                .scan_keys(r.start..r.end, 1)
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            if keys.next().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

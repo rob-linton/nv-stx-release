@@ -839,6 +839,145 @@ fn list_buckets_with_a_body_is_refused_before_any_lookup() {
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
+/// A signed CreateBucket of `/newb` with an empty body.
+fn create_bucket(akid: &str, secret: &str) -> Vec<u8> {
+    signed_at(
+        "PUT",
+        NAME,
+        "/newb",
+        &[("content-length", "0")],
+        akid,
+        secret,
+        0,
+    )
+}
+
+/// CreateBucket (bucket ops PR2b; SEAM-14 §3.11.1 OD-AUZ-30): `s3:CreateBucket` on the namespace target.
+/// PRESERVE: the namespace owner's create passes the decision and the kernel's acceptance (only an accepted decision
+/// reaches `Stage::Authorized`; with no EXEC client that is the not-ready 503), after one namespace read naming no
+/// bucket, in the endpoint's namespace.
+/// DENY: a member who is not the namespace owner, a restricted key of the owner, and any caller when the read answered
+/// no owner are refused 403 `AUZ_DENIED` at authorization, before any dispatch; a key of namespace B on A's endpoint
+/// never authenticates there.
+#[test]
+fn create_bucket_is_allowed_to_the_namespace_owner_only() {
+    let mut d = world();
+    d.namespace_owner = Some(Some(OWNER));
+    let (a, d) = answers(
+        "p-mb",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, create_bucket(OWNER_KEY, SECRET)),
+            (NAME, create_bucket(OTHER_KEY, OTHER_SECRET)),
+            (NAME, create_bucket(GET_ONLY_KEY, SECRET)),
+            (NAME, create_bucket(FOREIGN_KEY, SECRET)),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code, a[0].op),
+        (
+            503,
+            Stage::Authorized,
+            dep::DEP_NOT_READY.into(),
+            Some(S3OperationId::CreateBucket)
+        ),
+        "PRESERVE the namespace owner: accepted, got {:?}",
+        a[0].code.name()
+    );
+    for (x, what) in a[1..3].iter().zip([
+        "a member who is not the owner",
+        "the owner's restricted key",
+    ]) {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    // SEAM-07 INV-S3-03: namespace B's key on A's endpoint is an unknown key there
+    assert_refused(&a[3], 403, "InvalidAccessKeyId", "a key of namespace B");
+    assert_eq!(a[3].code, auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+    use nv_stx_types::PolicyGuardKey as K;
+    let keys = d.policy_keys.lock().unwrap();
+    assert!(
+        keys.iter()
+            .all(|k| !k.iter().any(|k| matches!(k, K::BucketPolicy { .. }))),
+        "a create's read names no bucket: {keys:?}"
+    );
+    drop(keys);
+    // no owner answered: nobody is the owner (SEAM-14 INV-AUZ-62: an absent owner never matches)
+    let mut d = world();
+    d.namespace_owner = Some(None);
+    let (a, _) = one("p-mb-noowner", d, create_bucket(OWNER_KEY, SECRET));
+    assert_refused(&a, 403, "AccessDenied", "no namespace owner answered");
+    assert_eq!(a.stage, Stage::Authz);
+}
+
+/// CreateBucket's own checks run before any lookup (SEAM-07 §3.8 row 2, CP-021's `create_bucket_args`): a name
+/// outside the S3 rule is 400, an Object Lock create is 501 (never a bucket created unlocked).
+#[test]
+fn create_bucket_checks_are_refused_before_any_lookup() {
+    let bad_name = signed_at(
+        "PUT",
+        NAME,
+        "/Bad_Name",
+        &[("content-length", "0")],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-mb-name", world(), bad_name);
+    assert_eq!(
+        (a.response.status, a.stage),
+        (400, Stage::Parse),
+        "{:?}",
+        a.code.name()
+    );
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+    let locked = signed_at(
+        "PUT",
+        NAME,
+        "/newb",
+        &[
+            ("content-length", "0"),
+            ("x-amz-bucket-object-lock-enabled", "true"),
+        ],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-mb-lock", world(), locked);
+    assert_eq!(
+        (a.response.status, a.stage),
+        (501, Stage::Parse),
+        "{:?}",
+        a.code.name()
+    );
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+}
+
+/// A taken name, as storage answers it (SEAM-08 0.15: `FAILED` with the MD code), renders 409: the caller's own bucket
+/// `BucketAlreadyOwnedByYou`, another principal's in the namespace `BucketAlreadyExists` (SEAM-07 §3.23).
+#[test]
+fn create_bucket_taken_names_render_409() {
+    use nv_stx_errors::map::s3::{S3Resource, to_s3};
+    for (c, want) in [
+        (
+            nv_stx_errors::md::MD_BUCKET_OWNED,
+            "BucketAlreadyOwnedByYou",
+        ),
+        (nv_stx_errors::md::MD_BUCKET_EXISTS, "BucketAlreadyExists"),
+    ] {
+        let e = S3Error::code(c);
+        let m = to_s3(e.error(), S3Resource::Bucket);
+        assert_eq!((m.code, m.http), (want, 409), "{}", e.code_name());
+    }
+}
+
 /// SEAM-07 §3.13: a continuation token that cannot be one is refused 400 before any metadata call.
 #[test]
 fn ct_s3_50_a_bad_list_token_is_refused_before_any_lookup() {
@@ -1976,6 +2115,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::adapter::head_bucket_args(p)
             } else if p.op() == O::ListBuckets {
                 nv_stx_cp_021_s3::bucket::list_buckets_args(p)
+            } else if p.op() == O::CreateBucket {
+                // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
+                nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())
             } else {
                 adapter.normalize(p, &ev).map(|_| ())
             };
@@ -2020,6 +2162,10 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
     assert_eq!(
         authz::action_of(S3OperationId::DeleteObject),
         Some("s3:DeleteObject")
+    );
+    assert_eq!(
+        authz::action_of(S3OperationId::CreateBucket),
+        Some("s3:CreateBucket")
     );
     assert_eq!(authz::action_of(S3OperationId::HeadObject), None);
 }

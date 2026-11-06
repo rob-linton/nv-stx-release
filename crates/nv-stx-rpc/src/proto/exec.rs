@@ -152,7 +152,7 @@ pub struct PinnedGenerations {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 8")]
+    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 8, 9")]
     pub kind: Option<target_identity::Kind>,
 }
 
@@ -179,8 +179,30 @@ pub mod target_identity {
         /// A CreateMultipartUpload or AbortMultipartUpload (pilot), unary.
         #[prost(message, tag = "8")]
         Upload(super::UploadTarget),
+        /// A CreateBucket or DeleteBucket (bucket ops), unary.
+        #[prost(message, tag = "9")]
+        Bucket(super::BucketTarget),
     }
 }
+
+/// A CreateBucket or DeleteBucket target (bucket ops; SEAM-14 kind 13 token).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct BucketTarget {
+    /// [`BUCKET_OP_CREATE`] or [`BUCKET_OP_DELETE`].
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+    /// CREATE: the bucket name bytes, exactly as signed; empty for DELETE.
+    #[prost(bytes = "vec", tag = "2")]
+    pub name: Vec<u8>,
+    /// DELETE: 16-byte `BucketId`; empty for CREATE.
+    #[prost(bytes = "vec", tag = "3")]
+    pub bucket: Vec<u8>,
+}
+
+/// `BucketTarget.op`: CreateBucket.
+pub const BUCKET_OP_CREATE: u32 = 1;
+/// `BucketTarget.op`: DeleteBucket.
+pub const BUCKET_OP_DELETE: u32 = 2;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -455,7 +477,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -476,7 +498,21 @@ pub mod outcome {
         /// A committed multipart Create or Abort (pilot).
         #[prost(message, tag = "4")]
         Meta(super::MetaDone),
+        /// A committed CreateBucket or DeleteBucket (bucket ops).
+        #[prost(message, tag = "5")]
+        Bucket(super::BucketDone),
     }
+}
+
+/// A committed CreateBucket or DeleteBucket.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct BucketDone {
+    /// 16-byte `BucketId`: storage-minted (CREATE) or the target's (DELETE).
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// 16-byte storage-minted `CommitId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub commit_id: Vec<u8>,
 }
 
 /// A committed multipart part record (pilot).

@@ -55,6 +55,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
+        // SEAM-14 OD-AUZ-30: on the namespace target, allowed only for the namespace owner (§3.11.1)
+        S3OperationId::CreateBucket => Some("s3:CreateBucket"),
         _ => None,
     }
 }
@@ -665,7 +667,7 @@ pub(crate) fn decide_namespace(
     }
     check_fences(parts, answer)?;
     let action_text = action_of(parts.op)
-        .filter(|a| *a == "s3:ListBuckets")
+        .filter(|a| matches!(*a, "s3:ListBuckets" | "s3:CreateBucket"))
         .ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: check 6 with no answered bucket: every restricted credential is denied, rendered as the
     // evaluator's deny (SEAM-14 0.27: a per-candidate filter by r.buckets would be a later widening)
@@ -740,5 +742,43 @@ impl NamespaceDecided {
             Err(AcceptRefusal::NotAllowed(_)) => Ok(false),
             Err(other) => Err(accept_code(other)),
         }
+    }
+
+    /// CreateBucket's decision (bucket ops PR2b): `s3:CreateBucket` on the `Namespace` target with the namespace read's
+    /// guards, its owner and the caller's membership, accepted by the kernel against the bound input. The new name is
+    /// not part of the target: the decision is the caller's right to create in this namespace (OD-AUZ-30).
+    ///
+    /// # Errors
+    /// `AUZ_DENIED` (the evaluator's deny: not the namespace owner, or no owner read), `AUZ_EVALUATOR_UNAVAILABLE`,
+    /// `AUZ_POLICY_CHANGED` (a decision not bound to the read) or `ERR_INTERNAL` (another action).
+    pub(crate) fn accept_create(&self) -> Result<AcceptedDecision, ErrorCode> {
+        if self.action.as_str() != "s3:CreateBucket" {
+            tracing::error!("a namespace decision for another action reached CreateBucket");
+            return Err(err::ERR_INTERNAL);
+        }
+        let scope = *self.input.scope();
+        let principal = self.input.principal();
+        let target = AuthzTarget::Namespace;
+        let req = AuthzRequest {
+            scope,
+            principal,
+            action: self.action.clone(),
+            target: target.clone(),
+        };
+        let snap = PolicySnapshot {
+            scope,
+            bucket: None,
+            policy_generation: self.input.policy_generation(),
+            bucket_owner: None,
+            namespace_owner: self.namespace_owner,
+            bucket_policy: None,
+            // SEAM-14 INV-AUZ-62: membership only for the verified principal (the grant's namespace is the endpoint's)
+            namespace_member: Some(principal),
+            guards: self.guards.clone(),
+        };
+        let decision = evaluate(self.evaluator.as_ref(), &req, &snap)?;
+        // SEAM-14 INV-AUZ-21: the kernel accepts the decision before any request context exists
+        accept_decision(&self.input, &snap.guards, &target, &self.action, &decision)
+            .map_err(accept_code)
     }
 }

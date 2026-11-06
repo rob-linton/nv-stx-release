@@ -65,6 +65,8 @@ use nv_stx_types::{Cbe, DomainError};
 
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod bed_authority;
+// bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
+pub(crate) mod bucket;
 // D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
 mod credits;
 mod currency;

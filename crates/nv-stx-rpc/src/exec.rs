@@ -336,7 +336,18 @@ pub enum TargetKind {
     Complete,
     /// `TargetIdentity::Upload` (pilot multipart Create or Abort): unary; its `Completed` is `Meta`.
     Upload,
+    /// `TargetIdentity::Bucket` (bucket ops CreateBucket or DeleteBucket): unary; its `Completed` is `Bucket`.
+    Bucket,
 }
+
+/// S3 bucket names are 3-63 bytes (SEAM-02 §3.3); the full character rule is CP-021's and CP-019's.
+pub const MAX_BUCKET_NAME: usize = 63;
+/// See [`MAX_BUCKET_NAME`].
+pub const MIN_BUCKET_NAME: usize = 3;
+/// SEAM-07 §3.9 `S3OperationId` of CreateBucket: a `Bucket` Dispatch's `op` (2 bytes, big-endian) for `CREATE`.
+pub const BUCKET_OPERATION_CREATE: u16 = 2;
+/// SEAM-07 §3.9 `S3OperationId` of DeleteBucket: a `Bucket` Dispatch's `op` for `DELETE`.
+pub const BUCKET_OPERATION_DELETE: u16 = 3;
 
 /// The largest part number (SEAM-07 §3.15; MVP §8 L578).
 pub const MAX_PART_NUMBER: u32 = 10_000;
@@ -520,6 +531,22 @@ pub fn validate_dispatch(
     validate_evidence(need(&d.evidence, "evidence")?)?;
     validate_pins(need(&d.pins, "pins")?, scope)?;
     let kind = validate_target(need(&d.target, "target")?)?;
+    // bucket ops: SEAM-07 v1 has no NormalizedOperation form for a key-less operation, so a Bucket Dispatch's `op` is
+    // its 2-byte big-endian S3OperationId (CreateBucket 2, DeleteBucket 3), and it must be the target's
+    if let Some(px::target_identity::Kind::Bucket(b)) =
+        d.target.as_ref().and_then(|t| t.kind.as_ref())
+    {
+        let want: u16 = if b.op == px::BUCKET_OP_CREATE {
+            BUCKET_OPERATION_CREATE
+        } else {
+            BUCKET_OPERATION_DELETE
+        };
+        if d.op.as_slice() != want.to_be_bytes() {
+            return Err(ExecError::Inconsistent {
+                rule: "a Bucket Dispatch's op is its target's S3OperationId",
+            });
+        }
+    }
     match need(&d.credit, "credit")?.kind {
         Some(px::credit_ref::Kind::GrantId(g)) => {
             nonzero(g, "credit.grant_id")?;
@@ -737,6 +764,34 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&u.generation, "target.generation")?;
             Ok(TargetKind::Upload)
         }
+        // bucket ops: a CREATE names only the name (storage mints the BucketId), a DELETE only the bucket
+        Some(px::target_identity::Kind::Bucket(b)) => {
+            match b.op {
+                px::BUCKET_OP_CREATE => {
+                    bounded(&b.name, MIN_BUCKET_NAME, MAX_BUCKET_NAME, "target.name")?;
+                    if !b.bucket.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.bucket",
+                        });
+                    }
+                }
+                px::BUCKET_OP_DELETE => {
+                    id(&b.bucket, "target.bucket")?;
+                    if !b.name.is_empty() {
+                        return Err(ExecError::Unexpected {
+                            field: "target.name",
+                        });
+                    }
+                }
+                code => {
+                    return Err(ExecError::BadCode {
+                        field: "target.op",
+                        code,
+                    });
+                }
+            }
+            Ok(TargetKind::Bucket)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -809,6 +864,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Part
         | TargetKind::Complete
         | TargetKind::Upload
+        | TargetKind::Bucket
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -817,7 +873,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Delete
         | TargetKind::Part
         | TargetKind::Complete
-        | TargetKind::Upload => Err(ExecError::Unexpected {
+        | TargetKind::Upload
+        | TargetKind::Bucket => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -860,7 +917,7 @@ pub fn validate_accepted(
             bounded(&h.etag, 0, MAX_ETAG, "head.etag")?;
         }
         // a DELETE, a Complete and a Create or Abort are unary: their only answer is the terminal response
-        TargetKind::Delete | TargetKind::Complete | TargetKind::Upload => {
+        TargetKind::Delete | TargetKind::Complete | TargetKind::Upload | TargetKind::Bucket => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -1139,6 +1196,11 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         (Some(px::outcome::Kind::Committed(o)), TargetKind::Complete) => validate_committed(o)?,
         (Some(px::outcome::Kind::Meta(m)), TargetKind::Upload) => {
             id(&m.upload_id, "upload_id")?;
+        }
+        // bucket ops: the bucket and storage's own commit (unary, no Accepted)
+        (Some(px::outcome::Kind::Bucket(b)), TargetKind::Bucket) => {
+            id(&b.bucket, "bucket")?;
+            id(&b.commit_id, "commit_id")?;
         }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),

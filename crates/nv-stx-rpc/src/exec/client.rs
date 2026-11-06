@@ -143,6 +143,9 @@ enum Kind {
     Delete {
         generation: Vec<u8>,
     },
+    /// Bucket ops: a unary CreateBucket or DeleteBucket (`TargetIdentity::Bucket`): no `Accepted`, no stream event,
+    /// then `Completed` with `BucketDone`.
+    Bucket,
 }
 
 /// One relayed operation on the lb (§3.14).
@@ -186,6 +189,11 @@ impl Operation {
         Self::new(scope, Kind::Delete { generation })
     }
 
+    /// A unary bucket operation (bucket ops PR2b: CreateBucket).
+    pub fn bucket(scope: proto::EnvelopeScope) -> Self {
+        Self::new(scope, Kind::Bucket)
+    }
+
     fn new(scope: proto::EnvelopeScope, kind: Kind) -> Self {
         Self {
             kind,
@@ -217,6 +225,7 @@ impl Operation {
             Kind::Read { .. } => TargetKind::Read,
             Kind::Put { .. } => TargetKind::Put,
             Kind::Delete { .. } => TargetKind::Delete,
+            Kind::Bucket => TargetKind::Bucket,
         }
     }
 
@@ -323,7 +332,7 @@ impl Operation {
             }
             Kind::Put { .. } => Ok(self.finish(State::Streaming, Step::Continue)),
             // validate_accepted refuses every Accepted of a DELETE (unary); never reached
-            Kind::Delete { .. } => Err(OrderError::Invalid(ExecError::BodyMismatch)),
+            Kind::Delete { .. } | Kind::Bucket => Err(OrderError::Invalid(ExecError::BodyMismatch)),
         }
     }
 
@@ -507,7 +516,7 @@ impl Operation {
             Kind::Read { .. } => State::StreamEnded,
             Kind::Put { .. } => State::PermitSent,
             // unary: the terminal answer to the Dispatch itself
-            Kind::Delete { .. } => State::Dispatched,
+            Kind::Delete { .. } | Kind::Bucket => State::Dispatched,
         };
         self.expect("on_completed", &[ready])?;
         let commit_id = self.commit_id().unwrap_or_default().to_vec();
@@ -560,7 +569,10 @@ impl Operation {
 
     /// The upload body failed validation (§3.17 row 2): the worker abandons and never publishes.
     pub fn payload_invalid(&mut self) -> Result<Step, OrderError> {
-        if matches!(self.kind, Kind::Read { .. } | Kind::Delete { .. }) {
+        if matches!(
+            self.kind,
+            Kind::Read { .. } | Kind::Delete { .. } | Kind::Bucket
+        ) {
             return Err(OrderError::NotNow {
                 input: "payload_invalid (no upload body)",
                 state: self.state,
@@ -606,6 +618,11 @@ impl Operation {
             // A DELETE never leaves Dispatched but to a terminal state
             (Kind::Delete { .. }, s) => Err(OrderError::NotNow {
                 input: "session_lost (DELETE)",
+                state: s,
+            }),
+            // A bucket operation likewise; a re-sent CreateBucket that had committed answers MD_BUCKET_OWNED
+            (Kind::Bucket, s) => Err(OrderError::NotNow {
+                input: "session_lost (bucket)",
                 state: s,
             }),
             // Row 6: payload windows sent and no permit: the lb never buffers the body to replay it.

@@ -76,6 +76,10 @@ pub mod op {
     pub const COMPLETE_MULTIPART_UPLOAD: OperationCode = OperationCode(33);
     /// SEAM-07 §3.9 `AbortMultipartUpload`.
     pub const ABORT_MULTIPART_UPLOAD: OperationCode = OperationCode(34);
+    /// SEAM-07 §3.9 `CreateBucket` (bucket ops PR2b: a SEAM-14 kind 13 `BucketAdmin` token).
+    pub const CREATE_BUCKET: OperationCode = OperationCode(2);
+    /// SEAM-07 §3.9 `DeleteBucket` (bucket ops PR2c).
+    pub const DELETE_BUCKET: OperationCode = OperationCode(3);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -1358,6 +1362,8 @@ mod tests {
             ScopePurpose::Restore,
             ScopePurpose::GcPlanning,
             ScopePurpose::MeteringReconcile,
+            // 0.32: BucketAdmin comes only from for_bucket_admin, which checks the operation
+            ScopePurpose::BucketAdmin,
         ] {
             let e = MetadataScope::from_verified(&ctx, purpose).unwrap_err();
             assert_eq!(
@@ -1366,6 +1372,52 @@ mod tests {
                 "{purpose:?}"
             );
         }
+    }
+
+    /// SEAM-03 0.32 §3.6.1, kernel side: `MetadataScope::for_bucket_admin` over kernel-minted contexts. PRESERVE: a
+    /// CreateBucket (op 2, no bucket in the context) and a DeleteBucket (op 3) context each give a `BucketAdmin` scope
+    /// that takes every field from the context as `from_verified` does, the operation included. DENY: the same
+    /// context with PutObject (op 20) or ListBuckets (op 1) is refused with `MD_SCOPE_VIOLATION`.
+    #[test]
+    fn md_scope_for_bucket_admin_admits_create_and_delete_only() {
+        use nv_stx_metadata::authority::{
+            AuthorityKind, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET, ScopePurpose,
+        };
+        use nv_stx_metadata::key::DomainClass;
+        let a = authority(2, 7);
+        let with_op = |op: u16, access: AccessClass| {
+            let mut p = parts(2);
+            p.operation = OperationCode(op);
+            p.access = access;
+            mint_request_context(&a, &local(), p).unwrap()
+        };
+        // independent oracle: SEAM-07 §3.9's codes, written as literals
+        assert_eq!(OP_CREATE_BUCKET, OperationCode(2));
+        assert_eq!(OP_DELETE_BUCKET, OperationCode(3));
+        for op in [2u16, 3] {
+            let ctx = with_op(op, AccessClass::Write);
+            assert!(ctx.bucket().is_none(), "the create context names no bucket");
+            let s = MetadataScope::for_bucket_admin(&ctx).unwrap();
+            assert_eq!(s.purpose(), ScopePurpose::BucketAdmin, "op {op}");
+            assert_eq!(s.operation(), Some(OperationCode(op)));
+            assert_eq!(s.tenant_id(), Some(ctx.scope().tenant));
+            assert_eq!(s.namespace_id(), Some(ctx.scope().namespace));
+            assert_eq!(s.principal(), ctx.principal());
+            assert_eq!(s.policy_generation(), ctx.policy_generation());
+            assert_eq!(s.namespace_epoch(), ctx.fencing().namespace_epoch);
+            assert_eq!(s.deadline(), ctx.deadline());
+            assert_eq!(s.authority(), AuthorityKind::Kernel);
+            assert_eq!(s.domain(), DomainClass::Namespace);
+        }
+        for op in [20u16, 1, 0, 4] {
+            let ctx = with_op(op, AccessClass::Write);
+            let e = MetadataScope::for_bucket_admin(&ctx).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION, "op {op}");
+        }
+        // from_verified carries the context's operation too (PRESERVE pair of the field)
+        let put = with_op(20, AccessClass::Write);
+        let s = MetadataScope::from_verified(&put, ScopePurpose::ObjectIo).unwrap();
+        assert_eq!(s.operation(), Some(OperationCode(20)));
     }
 
     /// SEAM-02 CT-DM-13, the re-validation half (D36 D9-0): `revalidate` over claims that crossed the wire.

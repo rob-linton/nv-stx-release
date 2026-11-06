@@ -1,0 +1,669 @@
+//! Bucket ops PR2b unit half (SEAM-03 0.32 §3.6.1): CreateBucket and DeleteBucket over a TEST-ONLY in-memory
+//! `MetadataAuthority` (never integration evidence, INV-MD-46). The double keeps CP-019's commit rules: a write commit
+//! needs a marker, the marker is insert-if-absent, `check_bucket_context_coupling` runs over the whole write set, and
+//! every expectation is checked against the stored revision before anything is applied (all or nothing). Values go
+//! through CP-019's own reader (`decode_record`, owner stamp included).
+//!
+//! - create PRESERVE: rows readable, owner set, name resolves, 16 stripes at generation 1, owner-only document;
+//! - create DENY: the same name again (same owner `MD_BUCKET_OWNED`, another owner `MD_BUCKET_EXISTS`), a bad name
+//!   (`DM_INVALID_NAME`), a concurrent second create of the name (`MD_CONFLICT`); PRESERVE pair: the same name in
+//!   another namespace succeeds (SEAM-02 INV-DM-04, names are per namespace);
+//! - delete PRESERVE: an empty bucket becomes `Deleting`, its name entry goes and the name is creatable again; a head
+//!   of another bucket does not block it;
+//! - delete DENY: one object head or one multipart upload (`MD_BUCKET_NOT_EMPTY`, nothing changed), another
+//!   namespace's bucket of the same ID (`ERR_CONCEALED_NOT_FOUND`, the owner's bucket untouched), a bucket already
+//!   `Deleting`;
+//! - scope DENY: an `ObjectIo` scope, a `BucketAdmin` scope of PutObject, and each operation's scope on the other
+//!   entry point are `MD_SCOPE_VIOLATION` before any transaction begins.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::authority::{CoupledWrite, Expect, check_bucket_context_coupling, next_revision};
+use crate::lb_adapter::{PolicySnapshot, ScanPairs};
+use crate::read_snapshot::ScopedSnapshot;
+use core::task::{Context, Poll, Waker};
+use nv_stx_errors::{Deadline, ErrorCode};
+use nv_stx_metadata::authority::{
+    MultipartUploadKey, ObjectHeadKey, ObjectSelector, PublicationMarkerKey, Record, RecordKey,
+    TestScopeParts, VersionRecordView, Versioned, bucket_content_ranges,
+};
+use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
+use nv_stx_types::generation::{CredentialGeneration, NamespaceEpoch, PolicyGeneration};
+use nv_stx_types::id::{ClusterId, CredentialId, NamespaceId, TenantId, UploadId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = core::pin::pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+fn code<T: core::fmt::Debug>(r: Result<T, MdError>) -> ErrorCode {
+    r.unwrap_err().code()
+}
+
+/// A raw snapshot the bucket-admin paths never open (the double refuses `read_snapshot`).
+struct NoSnap;
+
+impl PolicySnapshot for NoSnap {
+    async fn get(&mut self, _key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+    async fn scan(
+        &mut self,
+        _start: Vec<u8>,
+        _end: Vec<u8>,
+        _limit: u32,
+    ) -> Result<ScanPairs, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+}
+
+/// The in-memory store: encoded values (header and body) by key.
+#[derive(Default)]
+struct Mem {
+    rows: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    begins: AtomicUsize,
+}
+
+impl Mem {
+    fn snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.rows.lock().unwrap().clone()
+    }
+    fn get<R: Record>(&self, scope: &MetadataScope, k: &R::Key) -> Option<Versioned<R>> {
+        let key = k.encode(scope).unwrap();
+        let bytes = self.rows.lock().unwrap().get(&key).cloned()?;
+        Some(crate::authority::decode_record::<R>(&key, &bytes).unwrap())
+    }
+    /// A raw row the probe sees (its value is never decoded by the bucket-admin paths).
+    fn insert_raw(&self, key: Vec<u8>) {
+        self.rows.lock().unwrap().insert(key, vec![1]);
+    }
+}
+
+struct Write {
+    key: Vec<u8>,
+    put: Option<(ValueHeader, Vec<u8>)>,
+    expect: Expect,
+}
+
+struct MemTxn<'a> {
+    mem: &'a Mem,
+    scope: MetadataScope,
+    writes: Vec<Write>,
+}
+
+impl MemTxn<'_> {
+    fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        let key = k.encode(&self.scope)?;
+        let bytes = self.mem.rows.lock().unwrap().get(&key).cloned();
+        bytes
+            .map(|b| crate::authority::decode_record::<R>(&key, &b))
+            .transpose()
+    }
+
+    fn queue<R: Record>(
+        &mut self,
+        k: &R::Key,
+        v: Option<&R>,
+        expect: Expect,
+    ) -> Result<(), MdError> {
+        let key = k.encode(&self.scope)?;
+        let put = match v {
+            Some(v) => {
+                let mut body = Vec::new();
+                v.encode_body(&mut body)?;
+                let header = ValueHeader {
+                    domain: R::DOMAIN,
+                    family: R::FAMILY,
+                    protection: ValueProtection::None,
+                    schema_id: R::SCHEMA_ID,
+                    schema_version: R::SCHEMA_VERSION,
+                    flags: 0,
+                    owner_tenant: *self.scope.tenant_id().unwrap().as_bytes(),
+                    owner_namespace: *self.scope.namespace_id().unwrap().as_bytes(),
+                    record_revision: 0,
+                    required_caps: Vec::new(),
+                    ext: Vec::new(),
+                };
+                Some((header, body))
+            }
+            None => None,
+        };
+        self.writes.push(Write { key, put, expect });
+        Ok(())
+    }
+}
+
+impl GuardedTxn for MemTxn<'_> {
+    fn start_ts(&self) -> u64 {
+        1
+    }
+    async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        self.read(k)
+    }
+    async fn get_for_update<R: Record>(
+        &mut self,
+        k: &R::Key,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        self.read(k)
+    }
+    fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
+        self.queue(k, Some(v), Expect::Any)
+    }
+    fn put_if_revision<R: Record>(
+        &mut self,
+        k: &R::Key,
+        v: &R,
+        expected: Option<u64>,
+    ) -> Result<(), MdError> {
+        self.queue(
+            k,
+            Some(v),
+            expected.map_or(Expect::Absent, Expect::Revision),
+        )
+    }
+    fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
+        self.queue::<R>(k, None, Expect::Any)
+    }
+    async fn guard(&mut self, _g: nv_stx_metadata::authority::Guard) -> Result<(), MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+    async fn commit(mut self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError> {
+        // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13)
+        if marker.is_none() && !self.writes.is_empty() {
+            return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
+        }
+        if let Some(m) = &marker {
+            let id = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
+            self.queue(
+                &PublicationMarkerKey { commit: id },
+                Some(m),
+                Expect::Absent,
+            )?;
+        }
+        check_bucket_context_coupling(self.writes.iter().map(|w| {
+            CoupledWrite {
+                key: w.key.as_slice(),
+                put: w
+                    .put
+                    .as_ref()
+                    .map(|(h, b)| (h.schema_version, b.as_slice())),
+            }
+        }))?;
+        let mut rows = self.mem.rows.lock().unwrap();
+        let mut staged = rows.clone();
+        for w in self.writes {
+            let (kh, _) = validate_key(&w.key)?;
+            let current = staged
+                .get(&w.key)
+                .map(|b| decode_value(&kh, b, &[]).map(|v| v.header.record_revision))
+                .transpose()?;
+            let next = next_revision(current, w.expect)?;
+            match w.put {
+                Some((mut h, body)) => {
+                    h.record_revision = next;
+                    staged.insert(w.key, encode_value(&kh, &h, &body)?);
+                }
+                None => {
+                    staged.remove(&w.key);
+                }
+            }
+        }
+        *rows = staged;
+        Ok(CommitOutcome::Committed { commit_ts: 2 })
+    }
+    async fn rollback(self) -> Result<(), MdError> {
+        Ok(())
+    }
+}
+
+impl sealed::Sealed for MemTxn<'_> {}
+
+impl BucketAdminTxn for MemTxn<'_> {
+    async fn bucket_has_content(&mut self, bucket: &BucketId) -> Result<bool, MdError> {
+        let rows = self.mem.rows.lock().unwrap();
+        for r in bucket_content_ranges(&self.scope, bucket)? {
+            if rows.range(r.start..r.end).next().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl MetadataAuthority for Mem {
+    type Txn<'a> = MemTxn<'a>;
+    type Snapshot<'a> = ScopedSnapshot<NoSnap>;
+
+    async fn read_snapshot(
+        &self,
+        _scope: &MetadataScope,
+        _at: Option<nv_stx_metadata::authority::ReadTs>,
+    ) -> Result<ScopedSnapshot<NoSnap>, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+
+    async fn begin(&self, scope: &MetadataScope, opts: TxnOptions) -> Result<MemTxn<'_>, MdError> {
+        opts.check()?;
+        self.begins.fetch_add(1, Ordering::SeqCst);
+        Ok(MemTxn {
+            mem: self,
+            scope: scope.clone(),
+            writes: Vec::new(),
+        })
+    }
+
+    async fn resolve(
+        &self,
+        _scope: &MetadataScope,
+        _sel: &ObjectSelector,
+    ) -> Result<VersionRecordView, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+}
+
+/// A scope of namespace `ns` (tenant 1) for principal `who`: `BucketAdmin` of `op`, or `ObjectIo` for `None`.
+fn scope(ns: u8, who: u8, op: Option<OperationCode>) -> MetadataScope {
+    let tenant = TenantId::from_bytes([1; 16]).unwrap();
+    MetadataScope::for_test(TestScopeParts {
+        tenant,
+        namespace: NamespaceId::from_bytes([ns; 16]).unwrap(),
+        principal: PrincipalContext {
+            principal: PrincipalId::from_bytes([who; 16]).unwrap(),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(tenant),
+            credential: CredentialRef {
+                id: CredentialId::from_bytes([7; 16]).unwrap(),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+        },
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        namespace_epoch: NamespaceEpoch::new(2).unwrap(),
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+        bucket_admin: op,
+    })
+}
+
+fn bucket(b: u8) -> BucketId {
+    BucketId::from_bytes([b; 16]).unwrap()
+}
+
+fn commit(c: u8) -> CommitId {
+    CommitId::from_bytes([c; 16]).unwrap()
+}
+
+fn create<'a>(s: &'a MetadataScope, b: u8, name: &'a [u8], c: u8) -> CreateBucketRequest<'a> {
+    CreateBucketRequest {
+        scope: s,
+        bucket: bucket(b),
+        name,
+        encryption_profile: BucketEncryptionProfileId::from_bytes([0x40; 16]).unwrap(),
+        security_domain: SecurityDomainId::from_bytes([0x41; 16]).unwrap(),
+        created_at_ns: 1_700_000_000_000_000_000,
+        commit_id: commit(c),
+    }
+}
+
+fn delete(s: &MetadataScope, b: u8, c: u8) -> DeleteBucketRequest<'_> {
+    DeleteBucketRequest {
+        scope: s,
+        bucket: bucket(b),
+        commit_id: commit(c),
+    }
+}
+
+const A: u8 = 0x2A;
+const B: u8 = 0x2B;
+const OWNER: u8 = 6;
+const OTHER: u8 = 9;
+
+#[test]
+fn create_bucket_writes_the_bucket_rows() {
+    let mem = Mem::default();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&s, 0x30, b"photos", 0x50))).unwrap();
+    // PRESERVE: the name resolves to the bucket, owned by the creating principal
+    let entry = mem
+        .get::<BucketNameEntry>(
+            &s,
+            &BucketNameKey {
+                name: b"photos".to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(catalog_bucket(&entry.record).unwrap(), bucket(0x30));
+    assert_eq!(entry.record.owner_principal, vec![OWNER; 16]);
+    assert_eq!(entry.record.generation, 1);
+    let rec = mem
+        .get::<BucketRecord>(
+            &s,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Active as i32);
+    assert_eq!(rec.record.name, b"photos".to_vec());
+    assert_eq!(rec.record.owner_principal, vec![OWNER; 16]);
+    assert_eq!(rec.record.bucket_policy_generation, 1);
+    assert_eq!(rec.revision, 1);
+    for stripe in 0..STRIPES {
+        let st = mem
+            .get::<PolicyStripe>(
+                &s,
+                &PolicyStripeKey {
+                    scope: StripeScope::Bucket(bucket(0x30)),
+                    stripe,
+                },
+            )
+            .unwrap();
+        assert_eq!(st.record.policy_generation, 1, "stripe {stripe}");
+    }
+    let doc = mem
+        .get::<PolicyDocument>(
+            &s,
+            &BucketPolicyDocumentKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(doc.record.document, OWNER_ONLY_POLICY.to_vec());
+    // the commit's marker carries the caller's CommitId
+    let m = mem
+        .get::<PublicationMarker>(
+            &s,
+            &PublicationMarkerKey {
+                commit: commit(0x50),
+            },
+        )
+        .unwrap();
+    assert_eq!(m.record.outcome, MarkerOutcome::Committed as i32);
+    // 0x02 + 0x03 + 16 stripes + 0x06 + the marker, nothing else
+    assert_eq!(mem.snapshot().len(), 20);
+}
+
+#[test]
+fn create_bucket_refuses_a_taken_name_by_owner() {
+    let mem = Mem::default();
+    let mine = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&mine, 0x30, b"photos", 0x50))).unwrap();
+    let before = mem.snapshot();
+    // DENY: the caller's own bucket again, under a new bucket ID
+    assert_eq!(
+        code(block_on(create_bucket(
+            &mem,
+            &create(&mine, 0x31, b"photos", 0x51)
+        ))),
+        md::MD_BUCKET_OWNED
+    );
+    // DENY: another principal of the same namespace
+    let theirs = scope(A, OTHER, Some(OP_CREATE_BUCKET));
+    assert_eq!(
+        code(block_on(create_bucket(
+            &mem,
+            &create(&theirs, 0x32, b"photos", 0x52)
+        ))),
+        md::MD_BUCKET_EXISTS
+    );
+    assert_eq!(mem.snapshot(), before, "a refused create wrote something");
+    // PRESERVE pair: another name in the same namespace is free
+    block_on(create_bucket(&mem, &create(&theirs, 0x33, b"videos", 0x53))).unwrap();
+}
+
+#[test]
+fn create_bucket_names_are_per_namespace() {
+    let mem = Mem::default();
+    let a = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let b = scope(B, OTHER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&a, 0x30, b"photos", 0x50))).unwrap();
+    // PRESERVE (SEAM-02 INV-DM-04): the same name in another namespace is another key and succeeds
+    block_on(create_bucket(&mem, &create(&b, 0x31, b"photos", 0x51))).unwrap();
+    let name = BucketNameKey {
+        name: b"photos".to_vec(),
+    };
+    let in_a = mem.get::<BucketNameEntry>(&a, &name).unwrap().record;
+    let in_b = mem.get::<BucketNameEntry>(&b, &name).unwrap().record;
+    assert_eq!(catalog_bucket(&in_a).unwrap(), bucket(0x30));
+    assert_eq!(catalog_bucket(&in_b).unwrap(), bucket(0x31));
+}
+
+#[test]
+fn create_bucket_refuses_an_invalid_name_before_any_transaction() {
+    let mem = Mem::default();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    for bad in [
+        &b"ab"[..],
+        b"Photos",
+        b"-photos",
+        b"pho..tos",
+        b"192.168.0.1",
+        &[b'a'; 64],
+    ] {
+        assert_eq!(
+            code(block_on(create_bucket(&mem, &create(&s, 0x30, bad, 0x50)))),
+            dm::DM_INVALID_NAME
+        );
+    }
+    assert_eq!(mem.begins.load(Ordering::SeqCst), 0);
+    assert!(mem.snapshot().is_empty());
+    // PRESERVE pair: a valid name with dots and dashes
+    block_on(create_bucket(&mem, &create(&s, 0x30, b"my.photo-s3", 0x50))).unwrap();
+}
+
+#[test]
+fn concurrent_creates_of_one_name_commit_once() {
+    let mem = Mem::default();
+    let s = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let (r1, r2) = (
+        create(&s, 0x30, b"photos", 0x50),
+        create(&s, 0x31, b"photos", 0x51),
+    );
+    // both stage against the same (absent) name before either commits
+    let mut t1 = block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+    let mut t2 = block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
+    let m1 = block_on(stage_create(&mut t1, &r1)).unwrap();
+    let m2 = block_on(stage_create(&mut t2, &r2)).unwrap();
+    block_on(t1.commit(Some(m1))).unwrap();
+    // DENY: the second commit's insert-if-absent name entry conflicts; it never overwrites the first
+    assert_eq!(code(block_on(t2.commit(Some(m2)))), md::MD_CONFLICT);
+    let entry = mem
+        .get::<BucketNameEntry>(
+            &s,
+            &BucketNameKey {
+                name: b"photos".to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(catalog_bucket(&entry.record).unwrap(), bucket(0x30));
+    assert!(
+        mem.get::<BucketRecord>(
+            &s,
+            &BucketRecordKey {
+                bucket: bucket(0x31)
+            }
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn delete_bucket_frees_an_empty_bucket() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    // a head of ANOTHER bucket and of the same bucket ID in another namespace never block the delete
+    mem.insert_raw(
+        ObjectHeadKey {
+            bucket: bucket(0x31),
+            key: ObjectKey::from_wire_bytes(b"a").unwrap(),
+        }
+        .encode(&d)
+        .unwrap(),
+    );
+    mem.insert_raw(
+        ObjectHeadKey {
+            bucket: bucket(0x30),
+            key: ObjectKey::from_wire_bytes(b"a").unwrap(),
+        }
+        .encode(&scope(B, OWNER, None))
+        .unwrap(),
+    );
+    block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60))).unwrap();
+    // PRESERVE: the record is Deleting, its name entry is gone
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
+    assert_eq!(rec.revision, 2);
+    let name = BucketNameKey {
+        name: b"photos".to_vec(),
+    };
+    assert!(mem.get::<BucketNameEntry>(&d, &name).is_none());
+    assert!(
+        mem.get::<PublicationMarker>(
+            &d,
+            &PublicationMarkerKey {
+                commit: commit(0x60)
+            }
+        )
+        .is_some()
+    );
+    // DENY: a bucket already Deleting is not found again
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x61)))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // PRESERVE: the freed name is creatable again, as a new bucket
+    block_on(create_bucket(&mem, &create(&c, 0x32, b"photos", 0x62))).unwrap();
+    let again = mem.get::<BucketNameEntry>(&c, &name).unwrap().record;
+    assert_eq!(catalog_bucket(&again).unwrap(), bucket(0x32));
+}
+
+#[test]
+fn delete_bucket_refuses_a_bucket_with_an_object_head() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    mem.insert_raw(
+        ObjectHeadKey {
+            bucket: bucket(0x30),
+            key: ObjectKey::from_wire_bytes(b"cat.jpg").unwrap(),
+        }
+        .encode(&d)
+        .unwrap(),
+    );
+    let before = mem.snapshot();
+    // DENY: one head is enough; nothing changes
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60)))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
+#[test]
+fn delete_bucket_refuses_a_bucket_with_a_multipart_upload() {
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    mem.insert_raw(
+        MultipartUploadKey {
+            bucket: bucket(0x30),
+            upload: UploadId::from_bytes([0x55; 16]).unwrap(),
+        }
+        .encode(&d)
+        .unwrap(),
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&d, 0x30, 0x60)))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    assert_eq!(mem.snapshot(), before);
+}
+
+#[test]
+fn delete_bucket_never_reaches_another_namespace() {
+    let mem = Mem::default();
+    let owner_create = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(
+        &mem,
+        &create(&owner_create, 0x30, b"photos", 0x50),
+    ))
+    .unwrap();
+    let before = mem.snapshot();
+    // DENY: namespace B names A's bucket ID; its keys derive from B, so the bucket is concealed as absent
+    let foreign = scope(B, OWNER, Some(OP_DELETE_BUCKET));
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&foreign, 0x30, 0x60)))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // the same answer as a bucket ID that exists nowhere
+    assert_eq!(
+        code(block_on(delete_bucket(&mem, &delete(&foreign, 0x3F, 0x61)))),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(mem.snapshot(), before, "A's bucket was touched");
+    // PRESERVE pair: A's own scope deletes it
+    let owner_delete = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(delete_bucket(&mem, &delete(&owner_delete, 0x30, 0x62))).unwrap();
+}
+
+#[test]
+fn bucket_admin_refuses_a_scope_of_another_purpose_or_operation() {
+    let mem = Mem::default();
+    let object_io = scope(A, OWNER, None);
+    let put_object = scope(A, OWNER, Some(OperationCode(20)));
+    let create_scope = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let delete_scope = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    // DENY: create under ObjectIo, a BucketAdmin scope of PutObject, and the delete operation's scope
+    for s in [&object_io, &put_object, &delete_scope] {
+        assert_eq!(
+            code(block_on(create_bucket(
+                &mem,
+                &create(s, 0x30, b"photos", 0x50)
+            ))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    // DENY: delete under ObjectIo, PutObject, and the create operation's scope
+    for s in [&object_io, &put_object, &create_scope] {
+        assert_eq!(
+            code(block_on(delete_bucket(&mem, &delete(s, 0x30, 0x60)))),
+            md::MD_SCOPE_VIOLATION
+        );
+    }
+    // nothing began, nothing was written
+    assert_eq!(mem.begins.load(Ordering::SeqCst), 0);
+    assert!(mem.snapshot().is_empty());
+    // PRESERVE pair: each operation's own scope runs
+    block_on(create_bucket(
+        &mem,
+        &create(&create_scope, 0x30, b"photos", 0x50),
+    ))
+    .unwrap();
+    block_on(delete_bucket(&mem, &delete(&delete_scope, 0x30, 0x60))).unwrap();
+    assert_eq!(mem.begins.load(Ordering::SeqCst), 2);
+}

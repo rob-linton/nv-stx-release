@@ -536,6 +536,41 @@ impl ExecClient {
         }
     }
 
+    /// One CreateBucket (bucket ops PR2b): reserve a Write grant, then a unary `Dispatch` with the `Bucket` target
+    /// whose only answer is `Completed` with `BucketDone`. Never replayed: a lost session or a deadline is a retryable
+    /// refusal, and a client retry of a create that had committed answers 409 BucketAlreadyOwnedByYou.
+    pub(crate) async fn bucket(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::BucketTarget,
+    ) -> Result<px::BucketDone, ExecFail> {
+        let _slot = self.slot(h).await?;
+        let until = until(h.deadline);
+        let mut op = Operation::bucket(h.scope.clone());
+        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
+        let mut stream = Owned(
+            self.dispatch(h, parts, px::target_identity::Kind::Bucket(target), grant)
+                .await?,
+        );
+        match recv_until(&mut stream, until).await? {
+            Inbound::Response { body, .. } => {
+                let c = completed(&body, "the bucket operation")?;
+                match op.on_completed(&c) {
+                    Ok(Step::Done(px::outcome::Kind::Bucket(done))) => Ok(done),
+                    _ => Err(internal("a bucket Completed outside its shape")),
+                }
+            }
+            Inbound::Event { .. } => Err(internal(
+                "storage sent a stream event on a bucket operation",
+            )),
+            Inbound::Cancel { .. } => Err(fail(
+                err::ERR_CANCELLED,
+                "storage cancelled the bucket operation",
+            )),
+        }
+    }
+
     /// One key DELETE of `target.generation`, the current version the lb resolved (XO ruling R2): reserve, then a
     /// unary `Dispatch` whose only answer is `Completed`. The pilot never replays it: a lost session or a deadline is a
     /// retryable refusal, and the client's retry resolves again.

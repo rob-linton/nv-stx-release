@@ -1,0 +1,423 @@
+//! CreateBucket and DeleteBucket metadata (SEAM-03 0.32 §3.6.1; bucket ops PR2b): the two `BucketAdmin`
+//! transactions, each one guarded transaction committed with a publication marker that carries the caller's
+//! storage-minted `CommitId` (the reconcile identity of SEAM-20 INV-ERR-13, as object-io's DELETE does).
+//!
+//! - [`create_bucket`] writes BucketNameCatalog `0x02`, BucketRecord `0x03` (`Active`, generation 1), the bucket's `S`
+//!   PolicyStripes `0x05` and its owner-only PolicyDocument `0x06`, each insert-if-absent, the same record set the bed
+//!   seed writes (one shared builder, [`new_bucket_records`]). The name entry is read for update, so of two concurrent
+//!   creates of one name exactly one commits and the other conflicts (`MD_CONFLICT`) or, once the first has committed,
+//!   sees the name taken. A taken name is `MD_BUCKET_OWNED` when the existing bucket's owner is the caller and
+//!   `MD_BUCKET_EXISTS` otherwise. Names are unique per namespace (SEAM-02 INV-DM-04): the same name in another
+//!   namespace is another key and never collides. The owner is the scope's principal (the creator becomes the owner,
+//!   ADMIN §4 L146). The encryption profile is the explicit `none` with the caller's IDs, the namespace-default
+//!   stand-in of SEAM-07 OD-S3-28 (a), as the bed source's `default_bucket_profile` holds it.
+//! - [`delete_bucket`] reads the bucket's `0x03` for update in the scope's namespace. A missing record or one that is
+//!   not `Active` is `ERR_CONCEALED_NOT_FOUND`: keys derive from the scope, so another namespace's bucket of the same
+//!   ID is simply absent (the tenancy property). Then a bounded emptiness probe (at most one key per range) over the
+//!   bucket's ObjectHead `0x10` and MultipartUpload `0x30` ranges; any row is `MD_BUCKET_NOT_EMPTY` with nothing
+//!   written. Otherwise the record is rewritten `Deleting` and the name entry deleted (freeing the name), in one commit,
+//!   which CP-019's §3.6.1 coupling check requires anyway.
+//!
+//! **Out of scope:** the BucketIdTombstone `0x04`, the `Deleting` → `Tombstoned` step and the reclaim of the bucket's
+//! stripes and policy document (SEAM-03 §3.20) come later; a `Deleting` bucket keeps those records.
+//!
+//! **The probe's snapshot (a known residual).** The probe reads at the transaction's start timestamp
+//! ([`BucketAdminTxn::bucket_has_content`]); `GuardedTxn` has no scan (§3.7a). A PUT that commits a head after that
+//! timestamp writes no key this transaction writes or locks, so the commit does not conflict with it: a PUT racing
+//! DeleteBucket can publish into a `Deleting` bucket. The fix is a RecordLive guard on the bucket record in
+//! publication (SEAM-05); accepted by the XO, not fixed here.
+//!
+//! **Retries.** Neither transaction retries: `MD_CONFLICT` reaches the caller, which owns the one retry layer (SEAM-20
+//! §3.10). An undetermined commit is `MD_AMBIGUOUS_COMMIT` carrying the `CommitId`, reconciled by reading the marker.
+
+use core::future::Future;
+
+use nv_stx_errors::{NvStxError, dm, err, md};
+use nv_stx_metadata::MdCodecError;
+use nv_stx_metadata::authority::{
+    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, GuardedTxn, MdError,
+    MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET, PolicyStripeKey, STRIPES,
+    ScopePurpose, StripeScope, TxnOptions,
+};
+use nv_stx_metadata::records::policy_state::{
+    BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
+};
+use nv_stx_metadata::records::publication::{MarkerOutcome, PolicyStripe, PublicationMarker};
+use nv_stx_types::context::OperationCode;
+use nv_stx_types::generation::{BucketGeneration, PipelineGeneration};
+use nv_stx_types::id::{
+    BucketEncryptionProfileId, BucketId, CommitId, PrincipalId, SecurityDomainId,
+};
+use nv_stx_types::{BucketContext, BucketEncryptionSummary, Cbe, EncryptionSummary, Selection};
+
+/// The bucket policy document a new bucket gets: SEAM-14 `bucket-policy.v1` with no statement, so nothing grants
+/// beyond the owner-only evaluator's owner rule. Never a permissive default.
+pub const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
+
+/// The bucket-name rule (SEAM-02 §3.3 `BucketName`): 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no
+/// `..`, `.-` or `-.`, and not formatted as an IPv4 address. A pure function with no locale or Unicode tables, so the
+/// seed tool and the library give the same verdict.
+#[must_use]
+pub fn is_bucket_name(name: &[u8]) -> bool {
+    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
+    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let has = |pair: &[u8; 2]| name.windows(2).any(|w| w == pair);
+    let ipv4 = {
+        let mut parts = 0usize;
+        let all_digits = name.split(|c| *c == b'.').all(|p| {
+            parts += 1;
+            !p.is_empty() && p.iter().all(u8::is_ascii_digit)
+        });
+        all_digits && parts == 4
+    };
+    (3..=63).contains(&name.len())
+        && name.iter().all(inner)
+        && edge(name.first())
+        && edge(name.last())
+        && !has(b"..")
+        && !has(b".-")
+        && !has(b"-.")
+        && !ipv4
+}
+
+/// One new bucket's identity, every ID drawn by the caller (CP-019 mints nothing, SEAM-01 INV-WS-40).
+pub(crate) struct NewBucket<'a> {
+    pub(crate) bucket: BucketId,
+    /// Already checked against [`is_bucket_name`] by the caller, with the caller's own refusal.
+    pub(crate) name: &'a [u8],
+    pub(crate) owner: PrincipalId,
+    pub(crate) encryption_profile: BucketEncryptionProfileId,
+    pub(crate) security_domain: SecurityDomainId,
+    pub(crate) created_at_ns: i64,
+}
+
+/// The typed records of one new bucket, all at generation 1 (its `S` stripes are [`PolicyStripe`]s at 1 too).
+pub(crate) struct NewBucketRecords {
+    pub(crate) catalog: BucketNameEntry,
+    pub(crate) record: BucketRecord,
+    pub(crate) document: PolicyDocument,
+}
+
+/// The records of a new bucket, shared by [`create_bucket`] and the bed seed (`bed_source::bucket_rows`).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` if a generation 1 cannot be formed (never, for the constants used).
+pub(crate) fn new_bucket_records(b: &NewBucket<'_>) -> Result<NewBucketRecords, MdError> {
+    // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
+    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out
+    let context = BucketContext {
+        bucket: b.bucket,
+        bucket_generation: BucketGeneration::new(1)
+            .ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
+        pipeline_generation: PipelineGeneration::new(1)
+            .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: b.encryption_profile,
+            mode: EncryptionSummary::None,
+            security_domain: b.security_domain,
+        },
+    };
+    Ok(NewBucketRecords {
+        catalog: BucketNameEntry {
+            bucket_id: b.bucket.as_bytes().to_vec(),
+            owner_principal: b.owner.as_bytes().to_vec(),
+            generation: 1,
+            encryption_profile: b.encryption_profile.as_bytes().to_vec(),
+        },
+        record: BucketRecord {
+            bucket_id: b.bucket.as_bytes().to_vec(),
+            name: b.name.to_vec(),
+            owner_principal: b.owner.as_bytes().to_vec(),
+            created_at_ns: b.created_at_ns,
+            versioning: Versioning::Unversioned as i32,
+            encryption_profile: b.encryption_profile.as_bytes().to_vec(),
+            pipeline_generation: 1,
+            // SEAM-03 INV-MD-16: the bucket's one policy generation, the value of every one of its S stripes
+            bucket_policy_generation: 1,
+            state: BucketState::Active as i32,
+            context: context.to_cbe_vec(),
+        },
+        document: PolicyDocument {
+            document: OWNER_ONLY_POLICY.to_vec(),
+        },
+    })
+}
+
+/// The bucket a catalog entry names.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a `bucket_id` that is not a bucket ID.
+pub(crate) fn catalog_bucket(entry: &BucketNameEntry) -> Result<BucketId, MdError> {
+    let id: [u8; 16] = entry
+        .bucket_id
+        .as_slice()
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not 16 bytes"))?;
+    Ok(BucketId::from_bytes(id)
+        .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not an ID"))?)
+}
+
+mod sealed {
+    /// Seals [`super::BucketAdminTxn`]: only CP-019 decides which transactions can probe a bucket's content.
+    pub trait Sealed {}
+}
+
+/// A `GuardedTxn` that can run DeleteBucket's emptiness probe: CP-019's `TikvTxn` (and, in this crate's tests, an
+/// in-memory double). Sealed; it names no raw range, only the bucket, whose ranges come from the transaction's own
+/// scope (`nv_stx_metadata::authority::bucket_content_ranges`, SEAM-03 INV-MD-07).
+pub trait BucketAdminTxn: GuardedTxn + Send + sealed::Sealed {
+    /// Whether `bucket` has any ObjectHead `0x10` or MultipartUpload `0x30` row in the transaction's namespace, read
+    /// at the transaction's start timestamp, at most one key per range.
+    ///
+    /// # Errors
+    /// The store's failure class (never `false` in place of a failure, INV-MD-19).
+    fn bucket_has_content(
+        &mut self,
+        bucket: &BucketId,
+    ) -> impl Future<Output = Result<bool, MdError>> + Send;
+}
+
+impl sealed::Sealed for crate::authority::TikvTxn<'_> {}
+
+/// A CreateBucket's metadata, under a `BucketAdmin` scope of operation `CreateBucket`.
+#[derive(Debug)]
+pub struct CreateBucketRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted CreateBucket context; its principal becomes the owner
+    /// and its deadline bounds the transaction.
+    pub scope: &'a MetadataScope,
+    /// The new bucket's ID, storage-minted.
+    pub bucket: BucketId,
+    /// The bucket name (SEAM-02 §3.3; refused with `DM_INVALID_NAME` when it breaks the rule).
+    pub name: &'a [u8],
+    /// The explicit-`none` encryption profile's ID and security domain, storage-minted (OD-S3-28 (a) stand-in).
+    pub encryption_profile: BucketEncryptionProfileId,
+    pub security_domain: SecurityDomainId,
+    /// The creation time, as BucketRecord stores it.
+    pub created_at_ns: i64,
+    /// The storage-minted commit identity the publication marker carries.
+    pub commit_id: CommitId,
+}
+
+/// A DeleteBucket's metadata, under a `BucketAdmin` scope of operation `DeleteBucket`.
+#[derive(Debug)]
+pub struct DeleteBucketRequest<'a> {
+    /// `MetadataScope::for_bucket_admin` of the kernel-minted DeleteBucket context; its deadline bounds the
+    /// transaction.
+    pub scope: &'a MetadataScope,
+    /// The bucket to delete, resolved in the scope's namespace.
+    pub bucket: BucketId,
+    /// The storage-minted commit identity the publication marker carries.
+    pub commit_id: CommitId,
+}
+
+fn refuse(code: nv_stx_errors::ErrorCode) -> MdError {
+    NvStxError::builder(code).build()
+}
+
+/// SEAM-03 §3.6.1 (0.32): a bucket-admin transaction runs only under a `BucketAdmin` scope of its own operation.
+fn check_scope(scope: &MetadataScope, op: OperationCode) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: the purpose and operation come from the kernel-minted context only; any other scope opens
+    // nothing
+    if scope.purpose() != ScopePurpose::BucketAdmin || scope.operation() != Some(op) {
+        return Err(refuse(md::MD_SCOPE_VIOLATION));
+    }
+    Ok(())
+}
+
+/// The publication marker of a bucket-admin commit: the caller's `CommitId`, outcome `Committed`. The marker body
+/// names an object publication (bucket, key, generation); a bucket-admin commit has no object, so its key is empty and
+/// its `generation` carries the bucket's ID bytes (the body requires a non-zero 16-byte value there). A reconciler
+/// reads only whether the `CommitId`'s marker exists.
+fn marker(bucket: BucketId, commit_id: CommitId) -> PublicationMarker {
+    PublicationMarker {
+        commit_id: commit_id.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: Vec::new(),
+        generation: bucket.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    }
+}
+
+fn integrity(what: &'static str) -> MdError {
+    // SEAM-18 INV-TEL-10: the bucket name is customer data and is never logged; the check names itself
+    tracing::error!(check = what, "bucket admin found malformed bucket state");
+    MdCodecError::ValueMalformed(what).into()
+}
+
+/// CreateBucket's reads and writes in `txn`, every write queued and nothing committed; returns the marker to commit
+/// with.
+pub(crate) async fn stage_create<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &CreateBucketRequest<'_>,
+) -> Result<PublicationMarker, MdError> {
+    let owner = req.scope.principal().principal;
+    let name_key = BucketNameKey {
+        name: req.name.to_vec(),
+    };
+    // SEAM-02 INV-DM-04: a bucket name is unique in its namespace; the entry is read for update, so a concurrent
+    // create of the same name conflicts instead of both committing
+    if let Some(entry) = txn.get_for_update::<BucketNameEntry>(&name_key).await? {
+        let existing = catalog_bucket(&entry.record)?;
+        let Some(rec) = txn
+            .get::<BucketRecord>(&BucketRecordKey { bucket: existing })
+            .await?
+        else {
+            return Err(integrity("a catalog entry names a bucket with no record"));
+        };
+        let rec = rec.record;
+        // SEAM-03 INV-MD-38: the catalog and the record agree (assemble_bucket's rule), or the state is corrupt
+        if rec.bucket_id != entry.record.bucket_id
+            || rec.name != req.name
+            || rec.owner_principal != entry.record.owner_principal
+        {
+            return Err(integrity(
+                "a catalog entry disagrees with its bucket record",
+            ));
+        }
+        return Err(if rec.owner_principal.as_slice() == owner.as_bytes() {
+            refuse(md::MD_BUCKET_OWNED)
+        } else {
+            refuse(md::MD_BUCKET_EXISTS)
+        });
+    }
+    let new = new_bucket_records(&NewBucket {
+        bucket: req.bucket,
+        name: req.name,
+        owner,
+        encryption_profile: req.encryption_profile,
+        security_domain: req.security_domain,
+        created_at_ns: req.created_at_ns,
+    })?;
+    // SEAM-03 INV-MD-16: every record is insert-if-absent, so a reused bucket ID conflicts instead of overwriting
+    txn.put_if_revision(&name_key, &new.catalog, None)?;
+    txn.put_if_revision(&BucketRecordKey { bucket: req.bucket }, &new.record, None)?;
+    // SEAM-03 INV-MD-16 OD-MD-07: the bucket's S stripes exist by construction (§3.8 (b1)), all at generation 1
+    for stripe in 0..STRIPES {
+        txn.put_if_revision(
+            &PolicyStripeKey {
+                scope: StripeScope::Bucket(req.bucket),
+                stripe,
+            },
+            &PolicyStripe {
+                policy_generation: 1,
+            },
+            None,
+        )?;
+    }
+    txn.put_if_revision(
+        &BucketPolicyDocumentKey { bucket: req.bucket },
+        &new.document,
+        None,
+    )?;
+    Ok(marker(req.bucket, req.commit_id))
+}
+
+/// DeleteBucket's reads and writes in `txn`, every write queued and nothing committed; returns the marker to commit
+/// with.
+pub(crate) async fn stage_delete<T: BucketAdminTxn>(
+    txn: &mut T,
+    req: &DeleteBucketRequest<'_>,
+) -> Result<PublicationMarker, MdError> {
+    let record_key = BucketRecordKey { bucket: req.bucket };
+    // SEAM-03 INV-MD-02: the key derives from the scope, so another namespace's bucket of this ID is absent here,
+    // concealed exactly like a bucket that does not exist (SEAM-20 §3.9)
+    let Some(current) = txn.get_for_update::<BucketRecord>(&record_key).await? else {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    if current.record.state != BucketState::Active as i32 {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // SEAM-03 INV-MD-08: the emptiness probe is bounded to one key per range
+    if txn.bucket_has_content(&req.bucket).await? {
+        return Err(refuse(md::MD_BUCKET_NOT_EMPTY));
+    }
+    let name_key = BucketNameKey {
+        name: current.record.name.clone(),
+    };
+    // SEAM-03 INV-MD-38: the name entry deleted must be this bucket's, never another bucket's of the same name
+    match txn.get_for_update::<BucketNameEntry>(&name_key).await? {
+        Some(entry) if entry.record.bucket_id == current.record.bucket_id => {}
+        Some(_) => {
+            return Err(integrity(
+                "an Active bucket's name entry names another bucket",
+            ));
+        }
+        None => return Err(integrity("an Active bucket has no name entry")),
+    }
+    let mut deleting = current.record.clone();
+    deleting.state = BucketState::Deleting as i32;
+    // SEAM-03 INV-MD-38: §3.6.1, the Active -> Deleting commit releases the name in the same transaction
+    txn.put_if_revision(&record_key, &deleting, Some(current.revision))?;
+    txn.delete::<BucketNameEntry>(&name_key)?;
+    Ok(marker(req.bucket, req.commit_id))
+}
+
+/// Creates a bucket's metadata in one guarded transaction (SEAM-03 0.32 §3.6.1).
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `CreateBucket`, before anything is read.
+/// - `DM_INVALID_NAME`: the name breaks SEAM-02 §3.3, before anything is read.
+/// - `MD_BUCKET_OWNED` / `MD_BUCKET_EXISTS`: the name is already a bucket of the caller / of another owner.
+/// - `MD_CONFLICT`: a concurrent create of the name, or a reused bucket ID.
+/// - `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn create_bucket<A>(
+    authority: &A,
+    req: &CreateBucketRequest<'_>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_CREATE_BUCKET)?;
+    // SEAM-02 INV-DM-04: only a name the SEAM-02 rule admits ever forms a catalog key
+    if !is_bucket_name(req.name) {
+        return Err(refuse(dm::DM_INVALID_NAME));
+    }
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_create(&mut txn, req).await {
+        Ok(m) => txn.commit(Some(m)).await,
+        Err(e) => {
+            // the stage's refusal wins; a failed rollback leaves locks to their TTL
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// Deletes a bucket's metadata in one guarded transaction (SEAM-03 0.32 §3.6.1): `Active` → `Deleting`, name freed.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: the scope is not `BucketAdmin` with operation `DeleteBucket`, before anything is read.
+/// - `ERR_CONCEALED_NOT_FOUND`: no `Active` bucket of this ID in the scope's namespace.
+/// - `MD_BUCKET_NOT_EMPTY`: the bucket has an object head or a multipart upload; nothing is written.
+/// - `MD_VALUE_MALFORMED`: the bucket's name entry is missing or names another bucket.
+/// - `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the `CommitId`, or the store's failure class.
+pub async fn delete_bucket<A>(
+    authority: &A,
+    req: &DeleteBucketRequest<'_>,
+) -> Result<CommitOutcome, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: BucketAdminTxn,
+{
+    check_scope(req.scope, OP_DELETE_BUCKET)?;
+    let mut txn = authority
+        .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
+        .await?;
+    match stage_delete(&mut txn, req).await {
+        Ok(m) => txn.commit(Some(m)).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "bucket_admin_tests.rs"]
+mod tests;

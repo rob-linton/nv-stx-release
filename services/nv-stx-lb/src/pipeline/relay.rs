@@ -51,7 +51,7 @@ use crate::session::ExecPeer;
 pub(crate) const GET_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// SEAM-07 §3.3's body progress deadline: the longest a PUT body may go without a byte.
-const BODY_PROGRESS: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const BODY_PROGRESS: std::time::Duration = std::time::Duration::from_secs(60);
 /// The interim response to `Expect: 100-continue` (RFC 9110 §15.2.1), sent once storage has accepted the PUT.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
@@ -78,7 +78,7 @@ fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
 }
 
-fn exec_err(e: ExecFail) -> S3Error {
+pub(super) fn exec_err(e: ExecFail) -> S3Error {
     tracing::warn!(
         err.code = e.code.name(),
         rule = e.rule,
@@ -88,7 +88,7 @@ fn exec_err(e: ExecFail) -> S3Error {
 }
 
 /// A refused mint: `ScopeMismatch` is the concealed `403` (SEAM-02 INV-DM-18), anything else an internal error.
-fn domain(e: DomainError) -> S3Error {
+pub(super) fn domain(e: DomainError) -> S3Error {
     if e == DomainError::ScopeMismatch {
         code(auz::AUZ_DENIED)
     } else {
@@ -115,7 +115,10 @@ pub(super) fn envelope_scope(
 }
 
 /// The original request, byte-exact (SEAM-08 INV-RPC-20).
-fn evidence(p: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> px::OriginalRequestEvidence {
+pub(super) fn evidence(
+    p: &ParsedRequest<'_>,
+    ev: &VerifiedRequestEvidence,
+) -> px::OriginalRequestEvidence {
     let names: Vec<Vec<u8>> = ev
         .signed_headers
         .iter()
@@ -157,8 +160,42 @@ fn pins(d: &Decided, config: u64) -> px::PinnedGenerations {
     }
 }
 
+/// CreateBucket's kind 13 `BucketAdmin` token for the session's storage worker (bucket ops PR2b). Issued here, the lb's
+/// one issuance site, and only after `from_s3` built `authority` from the accepted namespace-target decision.
+///
+/// # Errors
+/// `AUZ_CAPABILITY_INVALID` when the kernel refuses (its rule is logged), `ERR_INTERNAL` for an entropy failure.
+pub(super) fn issue_create(
+    ctx: &nv_stx_types::context::RequestContext,
+    accepted: &nv_stx_kernel::authority::AcceptedDecision,
+    authority: &AuthenticatedNamespaceAuthority,
+    name: &[u8],
+    peer: &ExecPeer,
+) -> Result<(nv_stx_types::id::ScopedCapabilityId, Vec<u8>), S3Error> {
+    let capability_id = ids::mint::<ids::Lb, ScopedCapabilityKind>(&mut Entropy::new())
+        .map_err(|_| code(err::ERR_INTERNAL))?;
+    // SEAM-14 INV-AUZ-68: issued only here, from the kernel-minted context and the accepted decision
+    let token = capability::issue_bucket_admin(
+        &capability::BucketIssueRequest {
+            ctx,
+            accepted,
+            authority,
+            name,
+            holder: holder(peer),
+            issuer: peer.own,
+            // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
+            issued_at_ms: 0,
+            ttl_ms: None,
+        },
+        capability_id,
+        &peer.cap_key,
+    )
+    .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))?;
+    Ok((capability_id, token.into_token()))
+}
+
 /// The capability holder: the session's storage worker, as verified at HELLO_ACK (SEAM-14 §3.15, K3).
-fn holder(peer: &ExecPeer) -> HolderFacts {
+pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
     let s = &peer.storage;
     HolderFacts {
         instance: s.instance,

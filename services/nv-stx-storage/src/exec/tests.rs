@@ -2988,3 +2988,6 @@ fn a_wrapping_execution_generation_refuses() {
 
 #[path = "put_tests.rs"]
 mod put_tests;
+
+#[path = "bucket_tests.rs"]
+mod bucket_tests;

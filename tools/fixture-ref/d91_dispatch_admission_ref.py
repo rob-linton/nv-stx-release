@@ -120,6 +120,34 @@ def token(kind="ObjectRead", ops=OPS["READ"], ns=NS_A, cap_id=CAP_ID, generation
     return header + body + tag
 
 
+OP_CREATE_BUCKET = 2                                             # SEAM-07 §3.9 CreateBucket
+BUCKET_ADMIN_OPS = 1 << 8                                        # CapOps bit 8 (bucket ops PR2b)
+BUCKET_NAME = b"new-bucket"
+
+
+def bucket_token(ns=NS_A, name=BUCKET_NAME, op=OP_CREATE_BUCKET, principal=PRINCIPAL, policy=POLICY):
+    # Bucket ops PR2b: a kind 13 BucketAdmin token; its body binds BucketAdminBinding v1 (SEAM-14 block 0x1403):
+    # NamespaceScope, target Create { name } (tag 1, bytes16), operation, worker, policy
+    header = u16(0x1401) + u16(1)
+    header += u8(1) + u8(13) + u16(0)                            # version, kind 13, flags
+    header += CAP_ID + u8(0)                                     # capability_id, parent: None
+    header += instance_ref(0x29, 1)                              # issuer (the lb kernel)
+    header += instance_ref(0x28, 3) + DEVICE                     # holder: instance, device context digest
+    header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
+    binding = u16(0x1403) + u16(1) + TENANT + ns
+    binding += u8(1) + u16(len(name)) + name
+    binding += u16(op) + service_instance_ref(WORKER_NODE, ROLE_STORAGE) + u64(policy)
+    body = u16(0x1402) + u16(1) + binding
+    body += principal
+    body += bytes([0x11]) * 16                                   # guard digest
+    body += ident(0x0A) + u64(2) + service_instance_ref(WORKER_NODE, ROLE_STORAGE)   # holder AdmissionRef
+    body += u32(BUCKET_ADMIN_OPS)
+    body += u8(0)                                                # io: None
+    body += u32(0)                                               # ExtensionContext: no entries
+    tag = hmac.new(KEY, b"NXCAP1" + header + body, hashlib.sha256).digest()
+    return header + body + tag
+
+
 def render():
     lines = [
         "# D36 D9-1 dispatch admission vectors, written by tools/fixture-ref/d91_dispatch_admission_ref.py "
@@ -153,6 +181,10 @@ def render():
         "token-complete-publish-a=" + token(kind="ObjectPublish", ops=OPS["PUBLISH"], op=OP_COMPLETE_MPU).hex(),
         "token-complete-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"],
                                           op=OP_COMPLETE_MPU).hex(),
+        # Bucket ops PR2b: namespace A's (and B's) CreateBucket token for "new-bucket", and A's for principal 09
+        "token-bucket-create-a=" + bucket_token().hex(),
+        "token-bucket-create-b=" + bucket_token(ns=NS_B).hex(),
+        "token-bucket-create-a-principal-other=" + bucket_token(principal=PRINCIPAL_OTHER).hex(),
     ]
     return "\n".join(lines) + "\n"
 

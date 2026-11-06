@@ -94,6 +94,48 @@ def capability_binding(op, range_end=1024, fence=None):
     return out
 
 
+BUCKET_ADMIN = 1 << 8                                            # CapOps bit 8 (bucket ops PR2b)
+
+
+def bucket_admin_binding(op, name=None, bucket=None, namespace=2, policy=9):
+    # BucketAdminBinding v1, SEAM-14 block struct 0x1403: scope, target, operation, worker, policy
+    out = u16(0x1403) + u16(1)
+    out += ident(1) + ident(namespace)                           # NamespaceScope: tenant, namespace
+    if name is not None:
+        out += u8(1) + u16(len(name)) + name                     # target Create { name }, bytes16
+    else:
+        out += u8(2) + bucket                                    # target Delete { bucket }
+    out += u16(op)                                               # OperationCode
+    out += service_instance_ref(5, ROLE_STORAGE)                 # worker
+    out += u64(policy)                                           # policy
+    return out
+
+
+def header_bytes(kind):
+    device = device_context_digest(ident(5), ident(6), bytes([7]) * 32)
+    header = u16(0x1401) + u16(1)
+    header += u8(1) + u8(kind) + u16(0)                          # version, kind, flags
+    header += ident(99) + u8(0)                                  # capability_id, parent: None
+    header += instance_ref(41, 1)                                # issuer
+    header += instance_ref(40, 3) + device                       # holder: instance, device context digest
+    header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
+    return header
+
+
+def bucket_token(binding, guard=bytes([0x11]) * 16, kind=13, ops=BUCKET_ADMIN, io_flag=0):
+    header = header_bytes(kind)
+    body = u16(0x1402) + u16(1)
+    body += binding
+    body += ident(8)                                             # principal
+    body += guard                                                # guard_digest
+    body += ident(10) + u64(2) + service_instance_ref(5, ROLE_STORAGE)   # AdmissionRef
+    body += u32(ops)
+    body += u8(io_flag)                                          # io: None
+    body += u32(0)                                               # ExtensionContext: no entries
+    tag = hmac.new(KEY, b"NXCAP1" + header + body, hashlib.sha256).digest()
+    return header + body + tag
+
+
 def token(kind, ops, op, guard=bytes([0x11]) * 16, range_end=1024, fence=None):
     device = device_context_digest(ident(5), ident(6), bytes([7]) * 32)
     header = u16(0x1401) + u16(1)
@@ -132,6 +174,20 @@ def render():
                                                guard=guard_digest(guard_set(pairs)), fence=7).hex(),
         "token-kcap-get-read-ranged=" + token(1, OPS["READ"], 21,
                                               guard=guard_digest(guard_set(pairs)), range_end=512).hex(),
+        # Bucket ops PR2b, kind 13 BucketAdmin: CreateBucket (op 2) of "new-bucket" in namespace 2 for the holder above.
+        # The DENY twins differ in exactly one field: another name, namespace, operation or policy generation inside
+        # the MACed binding; an object kind's ops (READ) on kind 13; an io field present; and kind 1 carrying a bucket
+        # binding (which `verify` and `verify_bucket_admin` must both refuse).
+        "token-bucket-create=" + bucket_token(bucket_admin_binding(2, name=b"new-bucket")).hex(),
+        "token-bucket-create-ns-other=" + bucket_token(bucket_admin_binding(2, name=b"new-bucket",
+                                                                            namespace=12)).hex(),
+        "token-bucket-create-ops-read=" + bucket_token(bucket_admin_binding(2, name=b"new-bucket"),
+                                                       ops=OPS["READ"]).hex(),
+        "token-bucket-create-io=" + bucket_token(bucket_admin_binding(2, name=b"new-bucket"), io_flag=1).hex(),
+        "token-bucket-create-as-kind1=" + bucket_token(bucket_admin_binding(2, name=b"new-bucket"), kind=1,
+                                                       ops=OPS["READ"]).hex(),
+        "token-kcap-bucket-create=" + bucket_token(bucket_admin_binding(2, name=b"new-bucket"),
+                                                   guard=guard_digest(guard_set([ns_policy_pair(7, 5)]))).hex(),
     ]
     return "\n".join(lines) + "\n"
 

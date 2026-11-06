@@ -792,6 +792,113 @@ fn upload_target_both_halves() {
     );
 }
 
+/// Bucket ops: CreateBucket and DeleteBucket are `TargetIdentity` field 9, unary. PRESERVE: a CREATE naming a 3- and a
+/// 63-byte name and a DELETE naming a bucket dispatch as `TargetKind::Bucket`, and `Bucket` answers it. DENY: op 0 and
+/// 3, a 2- or 64-byte name, a CREATE that also names a bucket, a DELETE with a zero bucket or a name, any `Accepted`, a
+/// zero minted bucket or commit, and a `Meta` answer.
+#[test]
+fn bucket_target_both_halves() {
+    let bucket = |op: u32, name: &[u8], id: Vec<u8>| {
+        let mut e = with_target(target_identity::Kind::Bucket(BucketTarget {
+            op,
+            name: name.to_vec(),
+            bucket: id,
+        }));
+        // the op is the target's S3OperationId (CreateBucket 2, DeleteBucket 3)
+        dmut(&mut e).op = if op == BUCKET_OP_DELETE {
+            BUCKET_OPERATION_DELETE.to_be_bytes().to_vec()
+        } else {
+            BUCKET_OPERATION_CREATE.to_be_bytes().to_vec()
+        };
+        e
+    };
+    for name in [&b"abc"[..], &[b'a'; 63][..]] {
+        assert_eq!(
+            dispatched(&bucket(BUCKET_OP_CREATE, name, vec![])),
+            Ok(TargetKind::Bucket)
+        );
+    }
+    assert_eq!(
+        dispatched(&bucket(BUCKET_OP_DELETE, b"", vec![0x66; 16])),
+        Ok(TargetKind::Bucket)
+    );
+    for op in [0, 3] {
+        assert_eq!(
+            dispatched(&bucket(op, b"new-bucket", vec![])),
+            Err("BadCode"),
+            "op {op}"
+        );
+    }
+    for name in [&b"ab"[..], &[b'a'; 64][..]] {
+        assert_eq!(
+            dispatched(&bucket(BUCKET_OP_CREATE, name, vec![])),
+            Err("Length")
+        );
+    }
+    assert_eq!(
+        dispatched(&bucket(BUCKET_OP_CREATE, b"new-bucket", vec![0x66; 16])),
+        Err("Unexpected")
+    );
+    assert_eq!(
+        dispatched(&bucket(BUCKET_OP_DELETE, b"", vec![0; 16])),
+        Err("BadId")
+    );
+    assert_eq!(
+        dispatched(&bucket(BUCKET_OP_DELETE, b"new-bucket", vec![0x66; 16])),
+        Err("Unexpected")
+    );
+    // the op names another operation than the target: a CREATE carrying DeleteBucket's code, or a normalized form
+    let mut e = bucket(BUCKET_OP_CREATE, b"new-bucket", vec![]);
+    dmut(&mut e).op = BUCKET_OPERATION_DELETE.to_be_bytes().to_vec();
+    assert_eq!(dispatched(&e), Err("Inconsistent"));
+    dmut(&mut e).op = vec![1; 40];
+    assert_eq!(dispatched(&e), Err("Inconsistent"));
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Bucket, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    let done = |id: Vec<u8>, commit: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                bucket: id,
+                commit_id: commit,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert!(
+        validate_completed(
+            &done(vec![0x66; 16], vec![0x77; 16]),
+            TargetKind::Bucket,
+            &[]
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        validate_completed(&done(vec![0; 16], vec![0x77; 16]), TargetKind::Bucket, &[])
+            .map_err(ExecError::name),
+        Err("BadId")
+    );
+    assert_eq!(
+        validate_completed(&done(vec![0x66; 16], vec![]), TargetKind::Bucket, &[])
+            .map_err(ExecError::name),
+        Err("BadId")
+    );
+    let meta = Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Meta(MetaDone {
+                upload_id: vec![0xAB; 16],
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert_eq!(
+        validate_completed(&meta, TargetKind::Bucket, &[]).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
 /// `Dispatch.policy_guards` (0.14, §3.28 "The policy guard set"). The bounds are the contract's literals (32 pairs,
 /// 33,668 bytes), never the constants under test.
 #[test]

@@ -57,7 +57,8 @@ test_id!(
     CredentialId,
     ClusterId,
     ManifestId,
-    RecordId
+    RecordId,
+    UploadId
 );
 
 fn id<T: TestId>(b: u8) -> T {
@@ -127,6 +128,7 @@ fn t1_scope_isolation_both_halves() {
         ScopePurpose::Restore,
         ScopePurpose::GcPlanning,
         ScopePurpose::MeteringReconcile,
+        ScopePurpose::BucketAdmin,
     ] {
         assert_eq!(code(&scope(0x2A, p).unwrap_err()), md::MD_SCOPE_VIOLATION);
     }
@@ -1363,6 +1365,7 @@ fn ct_md_66_open_refusals_and_store_failures_are_never_an_empty_answer() {
         ScopePurpose::Restore,
         ScopePurpose::GcPlanning,
         ScopePurpose::MeteringReconcile,
+        ScopePurpose::BucketAdmin,
     ] {
         let mut other = s.clone();
         other.purpose = p;
@@ -1484,4 +1487,57 @@ fn ct_md_66_a_forged_read_ts_never_holds_past_max_snapshot_hold() {
     assert!(snap.scope().deadline() >= Deadline::after(opened_before, MAX_SNAPSHOT_HOLD));
     // and the ReadTs it mints in turn carries the clamped bound, not the forged one
     assert!(snap.read_ts().hold_until <= bound);
+}
+
+#[test]
+fn bucket_content_ranges_cover_one_bucket_in_one_namespace() {
+    // The DeleteBucket probe ranges (per SEAM-03 0.32 §3.6.1), spelled out byte for byte from §3.4.4 (an independent
+    // reading of the key table): [H, strinc(H)) for H = header ‖ family ‖ bucket_id, families 0x10 and 0x30
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let bucket = id::<BucketId>(0x30);
+    let [heads, uploads] = bucket_content_ranges(&s, &bucket).unwrap();
+    let h = |family: u8, last: u8| {
+        let mut k = vec![0x01, 0x30];
+        k.extend_from_slice(&[1; 16]);
+        k.extend_from_slice(&[0x2A; 16]);
+        k.push(family);
+        k.extend_from_slice(&[0x30; 15]);
+        k.push(last);
+        k
+    };
+    assert_eq!(heads.start, h(0x10, 0x30));
+    assert_eq!(heads.end, h(0x10, 0x31));
+    assert_eq!(uploads.start, h(0x30, 0x30));
+    assert_eq!(uploads.end, h(0x30, 0x31));
+    // PRESERVE: a head and an upload key of that bucket lie inside their ranges
+    let head = ObjectHeadKey {
+        bucket,
+        key: okey(b"a"),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(heads.start <= head && head < heads.end);
+    let upload = MultipartUploadKey {
+        bucket,
+        upload: id(0x55),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(uploads.start <= upload && upload < uploads.end);
+    // DENY: the same bucket's head under another namespace's scope, and another bucket's head, lie outside
+    let other = scope(0x2B, ScopePurpose::ObjectIo).unwrap();
+    let foreign = ObjectHeadKey {
+        bucket,
+        key: okey(b"a"),
+    }
+    .encode(&other)
+    .unwrap();
+    assert!(!(heads.start <= foreign && foreign < heads.end));
+    let neighbour = ObjectHeadKey {
+        bucket: id(0x31),
+        key: okey(b"a"),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(!(heads.start <= neighbour && neighbour < heads.end));
 }

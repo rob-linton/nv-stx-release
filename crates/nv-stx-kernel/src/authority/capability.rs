@@ -118,7 +118,8 @@
 //! ```
 
 use nv_stx_auth::capability::{
-    CapKind, CapOps, DEFAULT_TTL_MS, HolderBinding, MAX_TTL_MS, MintRequest, SessionCapKey, mint,
+    BucketAdminBinding, BucketAdminTarget, BucketMintRequest, CapKind, CapOps, DEFAULT_TTL_MS,
+    HolderBinding, MAX_TTL_MS, MintRequest, SessionCapKey, mint, mint_bucket_admin,
 };
 use nv_stx_auth::decision::{AuthzTarget, target_digest};
 use nv_stx_auth::error::AuthError;
@@ -367,7 +368,7 @@ pub fn issue(
 /// The acceptance, then K1-K8, in a fixed order; the first failure refuses. Returns the lifetime and the binding.
 fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     let ctx = req.ctx;
-    accepted_for(req)?;
+    accepted_for(ctx, req.accepted, req.authority)?;
     // K2: the kind has a row, and the ops and the operation are exactly that row's
     // SEAM-14 INV-AUZ-68 OD-AUZ-33: LIST is refused in v1, whichever kind asks for it
     if req.ops.contains(CapOps::LIST) || ctx.access() == AccessClass::List {
@@ -395,29 +396,8 @@ fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     if ctx.issuer().role != ServiceRole::Lb {
         return Err(refused("K8", "the context was not minted by an lb kernel"));
     }
-    // K3: the holder is one admitted storage worker with a device context
-    // SEAM-14 INV-AUZ-34: the holder's admission is its own service's
-    if req.holder.service != req.holder.admission.service {
-        return Err(refused(
-            "K3",
-            "the holder's admission names another service",
-        ));
-    }
-    if req.holder.service.role != ServiceRole::Storage {
-        return Err(refused("K3", "the holder is not a storage worker"));
-    }
-    // SEAM-14 INV-AUZ-31: the holder's device context is bound; an empty one binds nothing
-    if req.holder.device_context_digest == [0u8; 16] {
-        return Err(refused(
-            "K3",
-            "the holder's device context digest is all zero",
-        ));
-    }
-    // K4: the lifetime; `issued_at_ms` is passed through unchanged and no clock is read here
-    let ttl_ms = req.ttl_ms.unwrap_or(DEFAULT_TTL_MS);
-    if ttl_ms == 0 || ttl_ms > MAX_TTL_MS {
-        return Err(refused("K4", "the lifetime is outside 1..=300,000 ms"));
-    }
+    check_holder(&req.holder)?;
+    let ttl_ms = check_ttl(req.ttl_ms)?;
     // K8: the range lies within the context's authorized range (the `narrowed` rule, SEAM-02 INV-DM-09)
     // SEAM-14 INV-AUZ-68: a token never widens the context's range
     if ctx
@@ -449,10 +429,164 @@ fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     Ok((ttl_ms, binding))
 }
 
+/// K3: the holder is one admitted storage worker with a device context.
+fn check_holder(holder: &HolderFacts) -> Result<(), Refused> {
+    // SEAM-14 INV-AUZ-34: the holder's admission is its own service's
+    if holder.service != holder.admission.service {
+        return Err(refused(
+            "K3",
+            "the holder's admission names another service",
+        ));
+    }
+    if holder.service.role != ServiceRole::Storage {
+        return Err(refused("K3", "the holder is not a storage worker"));
+    }
+    // SEAM-14 INV-AUZ-31: the holder's device context is bound; an empty one binds nothing
+    if holder.device_context_digest == [0u8; 16] {
+        return Err(refused(
+            "K3",
+            "the holder's device context digest is all zero",
+        ));
+    }
+    Ok(())
+}
+
+/// K4: the lifetime; `issued_at_ms` is passed through unchanged and no clock is read here.
+fn check_ttl(ttl_ms: Option<u32>) -> Result<u32, Refused> {
+    let ttl_ms = ttl_ms.unwrap_or(DEFAULT_TTL_MS);
+    if ttl_ms == 0 || ttl_ms > MAX_TTL_MS {
+        return Err(refused("K4", "the lifetime is outside 1..=300,000 ms"));
+    }
+    Ok(ttl_ms)
+}
+
+/// One `BucketAdmin` (kind 13) issuance (bucket ops PR2b): as [`IssueRequest`], with no object, range, generation,
+/// provider profile or plugin binding (a bucket has none). The scope, operation, principal and policy come from `ctx`.
+#[derive(Debug)]
+pub struct BucketIssueRequest<'a> {
+    /// The kernel-minted context the decision allowed (`CreateBucket`: no bucket and no object).
+    pub ctx: &'a RequestContext,
+    /// The kernel's acceptance of that decision: the only source of the guard set and its digest.
+    pub accepted: &'a AcceptedDecision,
+    /// The authority the context was minted from.
+    pub authority: &'a AuthenticatedNamespaceAuthority,
+    /// `CreateBucket`'s name from the request path, exactly as signed: the one field a context cannot hold (the
+    /// bucket does not exist yet). The decision is on the namespace target, so the name confers nothing; the holder
+    /// compares it with its own target and CP-019 checks the S3 name rule before any write.
+    pub name: &'a [u8],
+    /// The holder (K3).
+    pub holder: HolderFacts,
+    /// This lb kernel's SEAM-11 instance.
+    pub issuer: InstanceRef,
+    /// The caller's SEAM-06 trusted time, else 0 (OD-AUZ-05).
+    pub issued_at_ms: u64,
+    /// The lifetime; `None` is the default 30 s (K4).
+    pub ttl_ms: Option<u32>,
+}
+
+/// The checks of [`issue_bucket_admin`], in order; the first failure refuses. Returns the lifetime.
+fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<u32, Refused> {
+    let ctx = req.ctx;
+    accepted_for(ctx, req.accepted, req.authority)?;
+    if ctx.operation() != op::CREATE_BUCKET {
+        return Err(refused("K2", "the context's operation is not CreateBucket"));
+    }
+    if ctx.access() != AccessClass::Admin {
+        return Err(refused("K8", "the context's access class is not Admin"));
+    }
+    // SEAM-14 INV-AUZ-68: a create's context names neither a bucket nor an object (the target is the namespace)
+    if ctx.bucket().is_some() || ctx.object().is_some() {
+        return Err(refused(
+            "K1",
+            "a CreateBucket context names a bucket or an object",
+        ));
+    }
+    if ctx.issuer().role != ServiceRole::Lb {
+        return Err(refused("K8", "the context was not minted by an lb kernel"));
+    }
+    check_holder(&req.holder)?;
+    check_ttl(req.ttl_ms)
+}
+
+/// Issues one `BucketAdmin` token for `CreateBucket` (kind 13, ops exactly `BUCKET_ADMIN`). The rules, in order: the
+/// acceptance is this request's (its target the namespace, recomputed from the context); K2 the context's operation is
+/// `CreateBucket`; K8 its access class is `Admin`; K1 it names no bucket and no object; K8 it was minted by an lb
+/// kernel; K3 the holder; K4 the lifetime. `DeleteBucket` (PR2c) has no row yet and is refused.
+///
+/// # Errors
+/// `AUZ_CAPABILITY_INVALID`, with nothing minted, when a rule refuses or a field is outside `mint_bucket_admin`'s
+/// bounds (a name of 0 or more than 63 bytes).
+// SEAM-14 INV-AUZ-68: a capability is issued only by the kernel, from a kernel-minted context
+pub fn issue_bucket_admin(
+    req: &BucketIssueRequest<'_>,
+    capability_id: ScopedCapabilityId,
+    key: &SessionCapKey,
+) -> Result<IssuedCapability, AuthError> {
+    let ttl_ms = match check_bucket(req) {
+        Ok(t) => t,
+        Err(r) => {
+            tracing::warn!(
+                rule = r.rule,
+                reason = r.reason,
+                request_id = %req.ctx.request_id(),
+                "SEAM-14 capability issuance refused"
+            );
+            return Err(AuthError::CapabilityInvalid);
+        }
+    };
+    let ctx = req.ctx;
+    // K6: every scope field from the context, the worker from the holder, the name from the request
+    let binding = BucketAdminBinding {
+        scope: *ctx.scope(),
+        target: BucketAdminTarget::Create {
+            name: req.name.to_vec(),
+        },
+        operation: ctx.operation(),
+        worker: req.holder.service,
+        policy: ctx.policy_generation(),
+    };
+    let minted = mint_bucket_admin(
+        &BucketMintRequest {
+            capability_id,
+            issuer: req.issuer,
+            holder: HolderBinding {
+                instance: req.holder.instance,
+                device_context_digest: req.holder.device_context_digest,
+            },
+            issued_at_ms: req.issued_at_ms,
+            ttl_ms,
+            binding: &binding,
+            principal: ctx.principal().principal,
+            // SEAM-14 INV-AUZ-21: the digest computed once at acceptance, never recomputed or taken from a caller
+            guard_digest: req.accepted.guard_digest(),
+            admission: req.holder.admission,
+        },
+        key,
+    );
+    match minted {
+        Ok(token) => Ok(IssuedCapability {
+            id: capability_id,
+            token,
+        }),
+        Err(e) => {
+            tracing::warn!(
+                rule = "mint",
+                reason = "a field is outside the token's bounds",
+                request_id = %ctx.request_id(),
+                "SEAM-14 capability issuance refused"
+            );
+            Err(e)
+        }
+    }
+}
+
 /// The acceptance is this request's (SEAM-14 §3.11, R4-M2): the accepted principal and namespace are the authority's
 /// and the context's, and the accepted target digest is the one recomputed from the context.
-fn accepted_for(req: &IssueRequest<'_>) -> Result<(), Refused> {
-    let (ctx, accepted, authority) = (req.ctx, req.accepted, req.authority);
+fn accepted_for(
+    ctx: &RequestContext,
+    accepted: &AcceptedDecision,
+    authority: &AuthenticatedNamespaceAuthority,
+) -> Result<(), Refused> {
     // SEAM-14 INV-AUZ-21: the decision was accepted for the authority the context was minted from
     if accepted.principal() != authority.principal().principal
         || accepted.scope() != authority.scope()

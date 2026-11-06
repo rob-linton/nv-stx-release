@@ -94,14 +94,12 @@ use nv_stx_metadata::authority::{
     PolicyStripeKey, STRIPES, StripeScope,
 };
 use nv_stx_metadata::lb_adapter::{MembershipFact, ReadAudit};
-use nv_stx_metadata::records::policy_state::{
-    BucketNameEntry, BucketRecord, BucketState, PolicyDocument, Versioning,
-};
+use nv_stx_metadata::records::policy_state::{BucketNameEntry, BucketRecord};
 use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcIdsError, ProcessIds};
 use nv_stx_types::generation::{
-    BucketGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch, PipelineGeneration,
-    ProfileVersion, ProviderProfileGeneration,
+    EndpointGeneration, InstanceGeneration, NamespaceEpoch, ProfileVersion,
+    ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, ClusterId, CredentialId, EndpointId, InstanceId,
@@ -110,7 +108,6 @@ use nv_stx_types::id::{
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
 use nv_stx_types::topology::InstanceRef;
-use nv_stx_types::{BucketContext, BucketEncryptionSummary, EncryptionSummary};
 use nv_stx_types::{Cbe, NamespaceScope, ProviderRef, Selection, ServiceInstanceRef};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -1115,35 +1112,9 @@ pub async fn seed_credential(
     }
 }
 
-/// The bucket policy document the bucket seed writes: SEAM-14 `bucket-policy.v1` with no statement, so nothing grants
-/// beyond the owner-only evaluator's owner rule. Never a permissive default.
-pub const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
-
-/// The bucket-name rule (SEAM-02 §3.3 `BucketName`): 3-63 bytes of `[a-z0-9.-]`, alphanumeric at both ends, no
-/// `..`, `.-` or `-.`, and not formatted as an IPv4 address. A pure function with no locale or Unicode tables, so the
-/// seed tool and the library give the same verdict.
-#[must_use]
-pub fn is_bucket_name(name: &[u8]) -> bool {
-    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
-    let edge = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let has = |pair: &[u8; 2]| name.windows(2).any(|w| w == pair);
-    let ipv4 = {
-        let mut parts = 0usize;
-        let all_digits = name.split(|c| *c == b'.').all(|p| {
-            parts += 1;
-            !p.is_empty() && p.iter().all(u8::is_ascii_digit)
-        });
-        all_digits && parts == 4
-    };
-    (3..=63).contains(&name.len())
-        && name.iter().all(inner)
-        && edge(name.first())
-        && edge(name.last())
-        && !has(b"..")
-        && !has(b".-")
-        && !has(b"-.")
-        && !ipv4
-}
+// The owner-only document and the bucket-name rule are the product's (`bucket_admin`, CreateBucket), shared with the
+// bed seed so both give the same verdict and write the same bytes
+pub use crate::bucket_admin::{OWNER_ONLY_POLICY, is_bucket_name};
 
 /// One bed bucket to write: every ID drawn by the caller from the OS random source, never derived.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1192,41 +1163,19 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
         );
     }
     let s = &seed.scope;
-    // SEAM-02 INV-DM-13: the encryption profile is the explicit `none` with its security domain, fixed at creation
-    // SEAM-02 INV-DM-14: compression and deduplication are persisted explicitly as `none`, never left out
-    let context = BucketContext {
+    // the one builder of a new bucket's records, shared with the product's CreateBucket (bucket_admin)
+    let crate::bucket_admin::NewBucketRecords {
+        catalog,
+        record,
+        document,
+    } = crate::bucket_admin::new_bucket_records(&crate::bucket_admin::NewBucket {
         bucket: seed.bucket,
-        bucket_generation: BucketGeneration::new(1)
-            .ok_or(MdCodecError::ValueMalformed("bucket generation"))?,
-        pipeline_generation: PipelineGeneration::new(1)
-            .ok_or(MdCodecError::ValueMalformed("pipeline generation"))?,
-        deduplication: Selection::None,
-        compression: Selection::None,
-        encryption: BucketEncryptionSummary {
-            id: seed.encryption_profile,
-            mode: EncryptionSummary::None,
-            security_domain: seed.security_domain,
-        },
-    };
-    let catalog = BucketNameEntry {
-        bucket_id: seed.bucket.as_bytes().to_vec(),
-        owner_principal: seed.owner.as_bytes().to_vec(),
-        generation: 1,
-        encryption_profile: seed.encryption_profile.as_bytes().to_vec(),
-    };
-    let record = BucketRecord {
-        bucket_id: seed.bucket.as_bytes().to_vec(),
-        name: seed.name.clone(),
-        owner_principal: seed.owner.as_bytes().to_vec(),
+        name: &seed.name,
+        owner: seed.owner,
+        encryption_profile: seed.encryption_profile,
+        security_domain: seed.security_domain,
         created_at_ns: seed.created_at_ns,
-        versioning: Versioning::Unversioned as i32,
-        encryption_profile: seed.encryption_profile.as_bytes().to_vec(),
-        pipeline_generation: 1,
-        // SEAM-03 INV-MD-16: the bucket's one policy generation, the value of every one of its S stripes below
-        bucket_policy_generation: 1,
-        state: BucketState::Active as i32,
-        context: context.to_cbe_vec(),
-    };
+    })?;
     let k02 = BucketNameKey {
         name: seed.name.clone(),
     }
@@ -1261,13 +1210,7 @@ pub fn bucket_rows(seed: &BucketSeed) -> Result<Vec<Row>, MdError> {
         bucket: seed.bucket,
     }
     .encode_in(s)?;
-    let v06 = crate::record_value::encode_owned(
-        s,
-        &k06,
-        &PolicyDocument {
-            document: OWNER_ONLY_POLICY.to_vec(),
-        },
-    )?;
+    let v06 = crate::record_value::encode_owned(s, &k06, &document)?;
     rows.push((k06, v06));
     Ok(rows)
 }
@@ -1295,13 +1238,7 @@ pub async fn seed_bucket_in<T: SeedTxn>(
     // SEAM-02 INV-DM-04: a bucket name is unique in its namespace; a taken name is reported, never written over
     if let Some(v) = txn.get(&name_key).await? {
         let entry = crate::authority::decode_record::<BucketNameEntry>(&name_key, &v)?.record;
-        let id: [u8; 16] = entry
-            .bucket_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not 16 bytes"))?;
-        let existing = BucketId::from_bytes(id)
-            .map_err(|_| MdCodecError::ValueMalformed("catalog bucket_id is not an ID"))?;
+        let existing = crate::bucket_admin::catalog_bucket(&entry)?;
         return Ok(BucketSeedOutcome::NameTaken(existing));
     }
     for (k, v) in rows {

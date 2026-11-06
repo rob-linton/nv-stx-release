@@ -16,13 +16,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use nv_stx_auth::capability::BucketAdminTarget;
 use nv_stx_cp_014_xfs_store::lifecycle::OpenPool;
 use nv_stx_cp_019_tikv_metadata::bed_source::SharedBedSource;
+use nv_stx_cp_019_tikv_metadata::bucket_admin::{CreateBucketRequest, create_bucket};
 use nv_stx_encoded_store::store::{StoreOps, StoreScope};
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_identity::decision::codec::NamespaceScope as DecisionNamespaces;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_metadata::authority::MetadataScope;
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
 use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck};
@@ -38,8 +41,8 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::{AdmissionRef, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    AllocationId, BucketId, CommitKind, InstanceId, InternalGenerationId, ManifestKind,
-    NamespaceId, NodeId, UploadId,
+    AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
+    InternalGenerationId, ManifestKind, NamespaceId, NodeId, SecurityDomainKind, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -516,6 +519,96 @@ impl SessionExec {
         }
     }
 
+    /// Bucket ops PR2b: the unary CreateBucket. Admission ([`super::bucket::admit_bucket`]) verifies the kind 13 token
+    /// against the target and re-mints the context; then storage mints the `BucketId` and the `CommitId` (SEAM-02 §3.2:
+    /// both storage-issued) and CP-019's one guarded transaction writes the bucket's rows, owned by the requesting
+    /// principal. Refusals: the name taken by this principal `MD_BUCKET_OWNED`, by another `MD_BUCKET_EXISTS` (FAILED
+    /// with the code, rendered 409 by the lb).
+    fn bucket(
+        &mut self,
+        env: &proto::Envelope,
+        d: &px::Dispatch,
+        t: &px::BucketTarget,
+        scope: NamespaceScope,
+        received_at: Instant,
+    ) -> proto::ResponseEnvelope {
+        let view = self.view(scope, None);
+        let carried = carried_guard_digest(&d.policy_guards);
+        let pilot = view.as_ref().map(|v| PilotView::new(v, carried));
+        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
+        let admitted = match super::bucket::admit_bucket(
+            &mut self.session,
+            authority,
+            carried,
+            env,
+            d,
+            t,
+            received_at,
+        ) {
+            Ok(a) => a,
+            Err(r) => {
+                tracing::info!(check = ?r.check, status = r.status.name(), code = %r.error.code(), "exec: bucket Dispatch refused");
+                return r.to_response();
+            }
+        };
+        let BucketAdminTarget::Create { name } = &admitted.capability.body().binding.target else {
+            // admit_bucket serves CREATE only (DELETE is PR2c's)
+            return code(RpcStatus::MethodUnsupported, err::ERR_UNSUPPORTED);
+        };
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        // SEAM-02 INV-DM-13: the bucket's explicit-`none` encryption profile and its security domain are fixed here,
+        // at creation (OD-S3-28 (a): no namespace default profile exists yet)
+        let (Ok(bucket), Ok(commit_id), Ok(encryption_profile), Ok(security_domain)) = (
+            ids::mint::<Storage, BucketKind>(&mut OsEntropy::new()),
+            ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()),
+            ids::mint::<Storage, BucketEncryptionProfileKind>(&mut OsEntropy::new()),
+            ids::mint::<Storage, SecurityDomainKind>(&mut OsEntropy::new()),
+        ) else {
+            return code(RpcStatus::Internal, err::ERR_INTERNAL);
+        };
+        let md_scope = match MetadataScope::for_bucket_admin(&admitted.ctx) {
+            Ok(s) => s,
+            Err(e) => return failure(engine_status(&e), &e),
+        };
+        // the record's creation time is informational (S3 CreationDate); no decision reads it
+        let created_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
+        let req = CreateBucketRequest {
+            scope: &md_scope,
+            bucket,
+            name,
+            encryption_profile,
+            security_domain,
+            created_at_ns,
+            commit_id,
+        };
+        match self
+            .host
+            .rt
+            .block_on(create_bucket(self.host.meta.authority(), &req))
+        {
+            Ok(_) => {
+                tracing::info!("exec: CreateBucket committed");
+                ok_with(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::Bucket(px::BucketDone {
+                            bucket: bucket.as_bytes().to_vec(),
+                            commit_id: commit_id.as_bytes().to_vec(),
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: Vec::new(),
+                    }),
+                }))
+            }
+            Err(e) => {
+                let status = engine_status(&e);
+                tracing::info!(status = status.name(), code = %e.code(), "exec: CreateBucket refused");
+                failure(status, &e)
+            }
+        }
+    }
+
     /// PILOT (XO ruling R2): the unary key DELETE. object-io's `delete_current` removes the head and its version rows in
     /// one transaction, only on an unversioned bucket and only while the head still names `generation`, under a fresh
     /// storage-minted `CommitId`. Refusals: a versioned bucket `ERR_UNSUPPORTED` (8); another generation current
@@ -806,6 +899,10 @@ impl ExecConn for SessionExec {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
         let target = d.target.as_ref().and_then(|t| t.kind.as_ref());
+        // bucket ops PR2b: a CreateBucket names no bucket yet, so its view is the namespace's alone
+        if let Some(px::target_identity::Kind::Bucket(t)) = target {
+            return self.bucket(env, d, t, scope, received_at);
+        }
         let bucket_wire = match target {
             Some(px::target_identity::Kind::Read(t)) => &t.bucket,
             Some(px::target_identity::Kind::Put(t)) => &t.bucket,
@@ -813,7 +910,10 @@ impl ExecConn for SessionExec {
             Some(px::target_identity::Kind::Part(t)) => &t.bucket,
             Some(px::target_identity::Kind::Upload(t)) => &t.bucket,
             Some(px::target_identity::Kind::Complete(t)) => &t.bucket,
-            None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+            // answered above
+            Some(px::target_identity::Kind::Bucket(_)) | None => {
+                return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+            }
         };
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()

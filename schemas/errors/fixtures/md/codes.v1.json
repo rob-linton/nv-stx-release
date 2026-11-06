@@ -22,6 +22,9 @@
     "MD_FEED_GAP": "0x03000012 stale_generation after_change none",
     "MD_OUTBOX_BACKPRESSURE": "0x03000013 overloaded backoff none",
     "MD_DEADLINE": "0x03000014 deadline_exceeded backoff none",
-    "MD_GUARD_KEY_UNKNOWN": "0x03000015 stale_generation refresh none"
+    "MD_GUARD_KEY_UNKNOWN": "0x03000015 stale_generation refresh none",
+    "MD_BUCKET_EXISTS": "0x03000016 already_exists no none",
+    "MD_BUCKET_OWNED": "0x03000017 already_exists no none",
+    "MD_BUCKET_NOT_EMPTY": "0x03000018 state_conflict no none"
   }
 }

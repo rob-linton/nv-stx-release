@@ -7,9 +7,9 @@
 //! 1. the endpoint, from the TLS SNI only, in the bed's endpoint directory ([`endpoint`]; no alias: 421);
 //! 2. CP-021's `parse_head` (Host equal to SNI, endpoint state, the unsigned `x-nv-stx-*` header, scope, addressing,
 //!    classification);
-//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket and ListBuckets go further,
-//!    every other operation is 501 before any lookup (D3); a ListObjectsV2 query and HeadBucket's and ListBuckets'
-//!    checks are parsed here, before any lookup (SEAM-07 §3.13, §3.8 rows 1 and 4);
+//! 3. the op gate: only GetObject, PutObject, DeleteObject, ListObjectsV2, HeadBucket, ListBuckets and CreateBucket go
+//!    further, every other operation is 501 before any lookup (D3); a ListObjectsV2 query and HeadBucket's,
+//!    ListBuckets' and CreateBucket's checks are parsed here, before any lookup (SEAM-07 §3.13, §3.8 rows 1, 2 and 4);
 //! 4. qualified time ([`clock`]; none: 503 `AUZ_TIME_UNTRUSTED`) and CP-021's `precheck_time`;
 //! 5. authentication ([`authn`]): the grant through C2 `LookupCredential`, `verify` against it pinned, one refetch on a
 //!    signature mismatch;
@@ -28,7 +28,9 @@
 //!    ListObjectsV2 is never relayed: [`list`] answers it with one C2 `ListObjects` page (XO ruling R1). Nor is a
 //!    HeadBucket: authorization already found the bucket (absent: `ERR_CONCEALED_NOT_FOUND`, 404 `NoSuchBucket`), so
 //!    an authority answers it 200 with no further call. A ListBuckets names no bucket: [`list_buckets`] answers it
-//!    after one namespace `ReadPolicyState`, one C2 `ListBuckets` and `s3:ListBuckets` evaluated per bucket.
+//!    after one namespace `ReadPolicyState`, one C2 `ListBuckets` and `s3:ListBuckets` evaluated per bucket. A
+//!    CreateBucket names no existing bucket: [`create_bucket`] decides `s3:CreateBucket` on the namespace target after
+//!    the same namespace read, issues a kind 13 `BucketAdmin` token and dispatches the `Bucket` target to storage.
 //!
 //! No per-connection state outlives its connection and nothing durable is held here (SEAM-07 INV-S3-27).
 
@@ -55,6 +57,7 @@ pub(crate) mod authn;
 pub(crate) mod authz;
 pub(crate) mod clock;
 pub(crate) mod connection;
+mod create_bucket;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
@@ -78,14 +81,17 @@ pub(crate) use endpoint::EndpointDirectory;
 /// ListObjectsV2 is served too (XO ruling R1): its oracle is CP-021's `list_v2_args`, since `normalize` keeps object
 /// operations only and LIST never reaches the relay. HeadBucket likewise (warp's `BucketExists`): its oracle is
 /// CP-021's `head_bucket_args`. ListBuckets is served too (bucket ops PR2a): its oracle is CP-021's
-/// `list_buckets_args`, and it is answered by C2 `ListBuckets`, never relayed.
-pub(crate) const SERVED: [S3OperationId; 6] = [
+/// `list_buckets_args`, and it is answered by C2 `ListBuckets`, never relayed. CreateBucket likewise (bucket ops PR2b):
+/// its oracle is CP-021's `create_bucket_args`, and it is dispatched as a `Bucket` target, never as a normalized
+/// operation.
+pub(crate) const SERVED: [S3OperationId; 7] = [
     S3OperationId::GetObject,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
     S3OperationId::HeadBucket,
     S3OperationId::ListBuckets,
+    S3OperationId::CreateBucket,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -373,6 +379,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         {
             return fail(e, Stage::Parse);
         }
+        // per SEAM-07 §3.8 row 2, CreateBucket's name, refused headers, Object Lock and body bound, before any lookup
+        if p.op() == S3OperationId::CreateBucket
+            && let Err(e) = nv_stx_cp_021_s3::bucket::create_bucket_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -405,8 +417,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
         let ev = &verified.evidence;
         // 6. Authorization
-        // 6a. ListBuckets: a namespace read naming no bucket, one C2 list and a per-bucket evaluation; never relayed
-        if p.op() == S3OperationId::ListBuckets {
+        // 6a. ListBuckets: a namespace read naming no bucket, one C2 list and a per-bucket evaluation; never relayed.
+        // CreateBucket: the same namespace read, then the namespace-target decision and one `Bucket` dispatch
+        if matches!(
+            p.op(),
+            S3OperationId::ListBuckets | S3OperationId::CreateBucket
+        ) {
             let parts = authz::DecideParts {
                 endpoint: &ep.binding,
                 cluster: self.cluster,
@@ -424,6 +440,38 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Ok(d) => d,
                 Err(code) => return fail(S3Error::code(code), Stage::Authz),
             };
+            if p.op() == S3OperationId::CreateBucket {
+                // SEAM-14 OD-AUZ-30: only the namespace owner may create, decided and accepted before any dispatch
+                let accepted = match decided.accept_create() {
+                    Ok(a) => a,
+                    Err(code) => return fail(S3Error::code(code), Stage::Authz),
+                };
+                let Some(pool) = self.exec.as_ref() else {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                };
+                // D9-4c: one session for the create; its capability is minted under that session's key
+                let exec = pool.pick();
+                let c = create_bucket::Create {
+                    p: &p,
+                    ev,
+                    decided: &decided,
+                    accepted: &accepted,
+                    header: &header,
+                    region: &ep.region,
+                };
+                return match self.create_bucket(&exec, c, body).await {
+                    Ok(response) => Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                    },
+                    Err(e) => fail(e, Stage::Relay),
+                };
+            }
             let l = list_buckets::BucketList {
                 ev,
                 decided: &decided,

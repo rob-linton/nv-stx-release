@@ -163,6 +163,7 @@ fn scope(tenant: u8, namespace: u8) -> Result<MetadataScope, String> {
         policy_generation: PolicyGeneration::new(4).ok_or("policy generation")?,
         namespace_epoch: NamespaceEpoch::new(2).ok_or("namespace epoch")?,
         deadline: Deadline::after(Instant::now(), Duration::from_secs(60)),
+        bucket_admin: None,
     }))
 }
 

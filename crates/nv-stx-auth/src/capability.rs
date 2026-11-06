@@ -27,12 +27,13 @@ use nv_stx_types::context::{
     AdmissionRef, CapabilityBindingClaim, ExtensionContext, OperationCode,
 };
 use nv_stx_types::error::DomainError;
-use nv_stx_types::generation::ExecutionGeneration;
+use nv_stx_types::generation::{ExecutionGeneration, PolicyGeneration};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
-    AdmissionId, InternalGenerationId, NodeId, PrincipalId, ScopedCapabilityId,
+    AdmissionId, BucketId, InternalGenerationId, NodeId, PrincipalId, ScopedCapabilityId,
 };
-use nv_stx_types::topology::InstanceRef;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
 use nv_stx_types::version::ObjectIdentity;
 use zeroize::Zeroizing;
 
@@ -72,6 +73,10 @@ pub enum CapKind {
     MetadataRead = 4,
     /// 5.
     ObjectDelete = 5,
+    /// 13, lb kernel → storage worker: create or delete one bucket (`CreateBucket` / `DeleteBucket`). Its body binds a
+    /// [`BucketAdminBinding`] (struct `0x1403`) instead of the SEAM-02 `CapabilityBinding`, because a bucket has no
+    /// key or generation; only [`verify_bucket_admin`] accepts it, and [`verify`] refuses it.
+    BucketAdmin = 13,
 }
 
 impl CapKind {
@@ -82,6 +87,7 @@ impl CapKind {
             3 => Self::ObjectPublish,
             4 => Self::MetadataRead,
             5 => Self::ObjectDelete,
+            13 => Self::BucketAdmin,
             _ => return None,
         })
     }
@@ -94,6 +100,7 @@ impl CapKind {
             Self::ObjectPublish => CapOps::PUBLISH.0,
             Self::MetadataRead => CapOps::HEAD.0 | CapOps::LIST.0,
             Self::ObjectDelete => CapOps::DELETE.0,
+            Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
         })
     }
 }
@@ -119,7 +126,9 @@ impl CapOps {
     pub const LIST: Self = Self(1 << 6);
     /// Bit 7.
     pub const HEAD: Self = Self(1 << 7);
-    const KNOWN: u32 = 0xFF;
+    /// Bit 8: create or delete a bucket (kind 13 only; the token's operation says which).
+    pub const BUCKET_ADMIN: Self = Self(1 << 8);
+    const KNOWN: u32 = 0x1FF;
 
     /// The union of two sets.
     pub const fn with(self, other: Self) -> Self {
@@ -411,6 +420,45 @@ fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// The DM-CBE `CapHeader` both minters write, after the shared field checks (ops for the kind, a non-zero device
+/// digest).
+#[cfg(feature = "mint")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the header's fields in their declared order, shared by mint and mint_bucket_admin"
+)]
+fn encode_header(
+    kind: CapKind,
+    renewable: bool,
+    capability_id: &ScopedCapabilityId,
+    issuer: &InstanceRef,
+    holder: &HolderBinding,
+    key: &SessionCapKey,
+    issued_at_ms: u64,
+    ttl_ms: u32,
+    ops: CapOps,
+) -> Result<Vec<u8>, AuthError> {
+    check_ops(kind, ops)?;
+    // SEAM-14 INV-AUZ-31: the holder's device context is bound; an empty one binds nothing
+    if holder.device_context_digest == [0u8; 16] {
+        return Err(invalid());
+    }
+    let mut h = Writer::new();
+    h.struct_header(header_code()?, 1);
+    h.u8(CAPABILITY_VERSION);
+    h.u8(kind as u8);
+    h.u16(if renewable { 0b10 } else { 0 });
+    capability_id.encode(&mut h);
+    h.option::<ScopedCapabilityId>(None);
+    issuer.encode(&mut h);
+    holder.instance.encode(&mut h);
+    h.raw(&holder.device_context_digest);
+    h.u32(key.key_id);
+    h.u64(issued_at_ms);
+    h.u32(ttl_ms);
+    Ok(h.into_bytes())
+}
+
 /// Builds a token under `key`.
 ///
 /// # Errors
@@ -423,25 +471,21 @@ pub fn mint(req: &MintRequest<'_>, key: &SessionCapKey) -> Result<Vec<u8>, AuthE
     if req.ttl_ms == 0 || req.ttl_ms > MAX_TTL_MS {
         return Err(invalid());
     }
-    check_ops(req.kind, req.ops)?;
-    // SEAM-14 INV-AUZ-31: the holder's device context is bound; an empty one binds nothing
-    if req.holder.device_context_digest == [0u8; 16] {
+    // a BucketAdmin token binds a bucket, never an object version (mint_bucket_admin)
+    if req.kind == CapKind::BucketAdmin {
         return Err(invalid());
     }
-    let mut h = Writer::new();
-    h.struct_header(header_code()?, 1);
-    h.u8(CAPABILITY_VERSION);
-    h.u8(req.kind as u8);
-    h.u16(if req.renewable { 0b10 } else { 0 });
-    req.capability_id.encode(&mut h);
-    h.option::<ScopedCapabilityId>(None);
-    req.issuer.encode(&mut h);
-    req.holder.instance.encode(&mut h);
-    h.raw(&req.holder.device_context_digest);
-    h.u32(key.key_id);
-    h.u64(req.issued_at_ms);
-    h.u32(req.ttl_ms);
-    let header = h.into_bytes();
+    let header = encode_header(
+        req.kind,
+        req.renewable,
+        &req.capability_id,
+        &req.issuer,
+        &req.holder,
+        key,
+        req.issued_at_ms,
+        req.ttl_ms,
+        req.ops,
+    )?;
 
     let mut b = Writer::new();
     b.struct_header(body_code()?, 1);
@@ -866,6 +910,10 @@ fn run(
     }
     let mut r = Reader::new(token);
     let header = decode_header(&mut r)?;
+    // a BucketAdmin token binds no object: only verify_bucket_admin accepts it
+    if header.kind == CapKind::BucketAdmin {
+        return Err(invalid().into());
+    }
     let header_end = token.len() - r.remaining();
     let body = decode_body(&mut r, header.kind)?;
     let body_end = token.len() - r.remaining();
@@ -893,42 +941,8 @@ fn run(
             None
         }
     };
-    // step 2: the MAC under this session's key, constant time
-    let (h, rest) = token.split_at(header_end);
-    let (b, _) = rest.split_at(body_end - header_end);
-    if header.session_key_id != holder.key.key_id || !holder.key.verify_tag(h, b, tag) {
-        return Err(invalid().into());
-    }
-    // step 3a: this worker and its device context; a mismatch is a security event
-    if header.holder.instance.id != holder.instance.id
-        || header.holder.device_context_digest != holder.device_context_digest
-    {
-        return Err(Refusal {
-            error: invalid(),
-            security_event: true,
-        });
-    }
-    // step 3b: the holder's current instance generation
-    if header.holder.instance.generation != holder.instance.generation {
-        return Err(AuthError::StaleGeneration.into());
-    }
-    // step 4 (the head only; SEAM-14 0.25: the PUBLISH re-run never repeats it): lifetime from first sight on this
-    // worker's monotonic clock, and trusted time when both sides have it
     let head = seen.is_some();
-    if let Some(seen) = seen {
-        let first = seen.first_seen(&header.capability_id, holder.now_ns, header.ttl_ms)?;
-        let ttl_ns = u64::from(header.ttl_ms).saturating_mul(1_000_000);
-        if holder.now_ns.saturating_sub(first) > ttl_ns {
-            return Err(invalid().into());
-        }
-        let trusted_expired = holder.trusted_now_ms.is_some_and(|now_ms| {
-            header.issued_at_ms != 0
-                && header.issued_at_ms.saturating_add(u64::from(header.ttl_ms)) < now_ms
-        });
-        if trusted_expired {
-            return Err(invalid().into());
-        }
-    }
+    session_steps(token, header_end, body_end, tag, &header, holder, seen)?;
     // step 5: the request lies within the token
     let claim = &body.binding;
     if claim.object != *request.object
@@ -960,8 +974,385 @@ fn run(
     })
 }
 
+/// Steps 2, 3a, 3b and (with a first-seen table) 4, shared by every kind's verification.
+fn session_steps(
+    token: &[u8],
+    header_end: usize,
+    body_end: usize,
+    tag: &[u8],
+    header: &CapHeader,
+    holder: &HolderContext<'_>,
+    seen: Option<&mut SeenTable>,
+) -> Result<(), Refusal> {
+    // step 2: the MAC under this session's key, constant time
+    let (h, rest) = token.split_at(header_end);
+    let (b, _) = rest.split_at(body_end - header_end);
+    if header.session_key_id != holder.key.key_id || !holder.key.verify_tag(h, b, tag) {
+        return Err(invalid().into());
+    }
+    // step 3a: this worker and its device context; a mismatch is a security event
+    if header.holder.instance.id != holder.instance.id
+        || header.holder.device_context_digest != holder.device_context_digest
+    {
+        return Err(Refusal {
+            error: invalid(),
+            security_event: true,
+        });
+    }
+    // step 3b: the holder's current instance generation
+    if header.holder.instance.generation != holder.instance.generation {
+        return Err(AuthError::StaleGeneration.into());
+    }
+    // step 4 (the head only; SEAM-14 0.25: the PUBLISH re-run never repeats it): lifetime from first sight on this
+    // worker's monotonic clock, and trusted time when both sides have it
+    if let Some(seen) = seen {
+        let first = seen.first_seen(&header.capability_id, holder.now_ns, header.ttl_ms)?;
+        let ttl_ns = u64::from(header.ttl_ms).saturating_mul(1_000_000);
+        if holder.now_ns.saturating_sub(first) > ttl_ns {
+            return Err(invalid().into());
+        }
+        let trusted_expired = holder.trusted_now_ms.is_some_and(|now_ms| {
+            header.issued_at_ms != 0
+                && header.issued_at_ms.saturating_add(u64::from(header.ttl_ms)) < now_ms
+        });
+        if trusted_expired {
+            return Err(invalid().into());
+        }
+    }
+    Ok(())
+}
+
 fn within(inner: ByteRange, outer: ByteRange) -> bool {
     outer.start() <= inner.start() && inner.end_exclusive() <= outer.end_exclusive()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Kind 13, BucketAdmin (bucket ops PR2b): the token that lets one storage worker create (or, with PR2c, delete) one
+// bucket. The header, the MAC, the holder, the lifetime and the revocation steps are the object kinds' own; only the
+// binding differs, because a bucket has no key, generation or byte range.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// DM-CBE struct code of `BucketAdminBinding v1` (SEAM-14 block, first code of the reserved `0x1403-0x14FF` range).
+pub const BUCKET_ADMIN_BINDING_CODE: u16 = 0x1403;
+/// Schema version of `BucketAdminBinding`.
+pub const BUCKET_ADMIN_BINDING_VERSION: u16 = 1;
+/// S3 bucket names are 3-63 bytes (SEAM-02 §3.3); a binding never carries more.
+pub const MAX_BUCKET_NAME_LEN: usize = 63;
+
+/// The bucket a `BucketAdmin` token names.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BucketAdminTarget {
+    /// `CreateBucket` of this name (wire tag 1). Storage mints the `BucketId`, so the request can name only the name.
+    Create {
+        /// The exact name bytes from the request path (1-63 bytes; the full S3 rule is checked by the parser and by
+        /// CP-019 before any write).
+        name: Vec<u8>,
+    },
+    /// `DeleteBucket` of this bucket (wire tag 2), resolved by the issuer's policy read.
+    Delete {
+        /// The bucket.
+        bucket: BucketId,
+    },
+}
+
+impl core::fmt::Debug for BucketAdminTarget {
+    /// The name is tenant data: only its length shows (MVP §16 L1089).
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Create { name } => write!(f, "Create(<name len={}>)", name.len()),
+            Self::Delete { bucket } => f.debug_tuple("Delete").field(bucket).finish(),
+        }
+    }
+}
+
+/// What a `BucketAdmin` token binds (struct `0x1403` v1, the first field of its `CapBody`): the namespace, the target,
+/// the operation (SEAM-07 §3.9: `CreateBucket` 2, `DeleteBucket` 3), the worker and the policy generation. Decoded at
+/// the holder as a claim and compared field by field with the request ([`verify_bucket_admin`] step 5) and with the
+/// worker's re-minted context; it authorizes nothing by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketAdminBinding {
+    /// Tenant and namespace.
+    pub scope: NamespaceScope,
+    /// The bucket.
+    pub target: BucketAdminTarget,
+    /// The operation.
+    pub operation: OperationCode,
+    /// The worker the token is for.
+    pub worker: ServiceInstanceRef,
+    /// The namespace policy generation of the decision.
+    pub policy: PolicyGeneration,
+}
+
+fn bucket_binding_code() -> Result<StructCode, AuthError> {
+    StructCode::new(BUCKET_ADMIN_BINDING_CODE).map_err(|_| invalid())
+}
+
+impl BucketAdminBinding {
+    #[cfg(feature = "mint")]
+    fn encode(&self, w: &mut Writer) -> Result<(), AuthError> {
+        w.struct_header(bucket_binding_code()?, BUCKET_ADMIN_BINDING_VERSION);
+        self.scope.encode(w);
+        match &self.target {
+            BucketAdminTarget::Create { name } => {
+                if name.is_empty() || name.len() > MAX_BUCKET_NAME_LEN {
+                    return Err(invalid());
+                }
+                w.u8(1);
+                w.bytes16(name).map_err(|_| invalid())?;
+            }
+            BucketAdminTarget::Delete { bucket } => {
+                w.u8(2);
+                bucket.encode(w);
+            }
+        }
+        self.operation.encode(w);
+        self.worker.encode(w);
+        self.policy.encode(w);
+        Ok(())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, AuthError> {
+        if r.struct_header(bucket_binding_code()?).map_err(dm)? != BUCKET_ADMIN_BINDING_VERSION {
+            return Err(invalid());
+        }
+        let scope = NamespaceScope::decode(r).map_err(dm)?;
+        let target = match r.u8().map_err(dm)? {
+            1 => {
+                let name = r.bytes16().map_err(dm)?;
+                if name.is_empty() || name.len() > MAX_BUCKET_NAME_LEN {
+                    return Err(invalid());
+                }
+                BucketAdminTarget::Create {
+                    name: name.to_vec(),
+                }
+            }
+            2 => BucketAdminTarget::Delete {
+                bucket: BucketId::decode(r).map_err(dm)?,
+            },
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            scope,
+            target,
+            operation: OperationCode::decode(r).map_err(dm)?,
+            worker: ServiceInstanceRef::decode(r).map_err(dm)?,
+            policy: PolicyGeneration::decode(r).map_err(dm)?,
+        })
+    }
+}
+
+/// What the issuing kernel puts in a `BucketAdmin` token. The binding's fields come from the kernel-minted context
+/// (and, for `Create`, the request's name); only the kernel enables `mint`.
+#[cfg(feature = "mint")]
+#[derive(Debug)]
+pub struct BucketMintRequest<'a> {
+    /// Fresh CSPRNG ID, minted by the kernel.
+    pub capability_id: ScopedCapabilityId,
+    /// The issuing kernel's instance.
+    pub issuer: InstanceRef,
+    /// The holder.
+    pub holder: HolderBinding,
+    /// Issuer trusted time, or 0 when untrusted (OD-AUZ-05).
+    pub issued_at_ms: u64,
+    /// Lifetime, 1..=300,000 ms.
+    pub ttl_ms: u32,
+    /// What the token binds.
+    pub binding: &'a BucketAdminBinding,
+    /// The validated principal.
+    pub principal: PrincipalId,
+    /// [`guard_digest`] of the decision's guard set.
+    pub guard_digest: [u8; 16],
+    /// The holder's current admission.
+    pub admission: AdmissionRef,
+}
+
+/// Builds a `BucketAdmin` (kind 13) token under `key`: ops exactly `BUCKET_ADMIN`, no `io`, not renewable.
+///
+/// # Errors
+/// `AUZ_CAPABILITY_INVALID` for a field out of its bounds (ttl, an all-zero device digest, a name of 0 or more than 63
+/// bytes) or a token above 4,096 bytes.
+// SEAM-14 INV-AUZ-34: only the kernel mints (feature `mint`, SEAM-01 [mint] "*/mint")
+#[cfg(feature = "mint")]
+pub fn mint_bucket_admin(
+    req: &BucketMintRequest<'_>,
+    key: &SessionCapKey,
+) -> Result<Vec<u8>, AuthError> {
+    if req.ttl_ms == 0 || req.ttl_ms > MAX_TTL_MS {
+        return Err(invalid());
+    }
+    let header = encode_header(
+        CapKind::BucketAdmin,
+        false,
+        &req.capability_id,
+        &req.issuer,
+        &req.holder,
+        key,
+        req.issued_at_ms,
+        req.ttl_ms,
+        CapOps::BUCKET_ADMIN,
+    )?;
+    let mut b = Writer::new();
+    b.struct_header(body_code()?, 1);
+    req.binding.encode(&mut b)?;
+    req.principal.encode(&mut b);
+    b.raw(&req.guard_digest);
+    req.admission.encode(&mut b);
+    b.u32(CapOps::BUCKET_ADMIN.0);
+    b.u8(0);
+    ExtensionContext::empty().encode(&mut b);
+    let body = b.into_bytes();
+    let tag = key.tag(&header, &body);
+    let mut out = Vec::with_capacity(header.len() + body.len() + TAG_LEN);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(tag.as_ref());
+    // SEAM-14 INV-AUZ-31: the issuer never sends what the holder refuses (step 1 bound)
+    if out.len() > MAX_TOKEN_LEN {
+        return Err(invalid());
+    }
+    Ok(out)
+}
+
+/// A decoded `BucketAdmin` body (step 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketBodyClaim {
+    /// The binding as claimed by the token.
+    pub binding: BucketAdminBinding,
+    /// Principal.
+    pub principal: PrincipalId,
+    /// Guard set digest.
+    pub guard_digest: [u8; 16],
+    /// Holder admission.
+    pub admission: AdmissionRef,
+    /// Ops (exactly `BUCKET_ADMIN`).
+    pub ops: CapOps,
+}
+
+fn decode_bucket_body(r: &mut Reader<'_>) -> Result<BucketBodyClaim, AuthError> {
+    if r.struct_header(body_code()?).map_err(dm)? != 1 {
+        return Err(invalid());
+    }
+    let binding = BucketAdminBinding::decode(r)?;
+    let principal = PrincipalId::decode(r).map_err(dm)?;
+    let guard_digest = r.array::<16>().map_err(dm)?;
+    let admission = AdmissionRef::decode(r).map_err(dm)?;
+    let ops = CapOps(r.u32().map_err(dm)?);
+    check_ops(CapKind::BucketAdmin, ops)?;
+    // a bucket operation carries no SEAM-05 io fields
+    if r.u8().map_err(dm)? != 0 {
+        return Err(invalid());
+    }
+    // SEAM-02 INV-DM-10: an extension entry this version cannot carry is refused, never skipped
+    ExtensionContext::decode(r).map_err(dm)?;
+    Ok(BucketBodyClaim {
+        binding,
+        principal,
+        guard_digest,
+        admission,
+        ops,
+    })
+}
+
+/// The bucket request the holder is about to execute (step 5).
+#[derive(Debug)]
+pub struct BucketRequestFacts<'a> {
+    /// The envelope's tenant and namespace.
+    pub scope: &'a NamespaceScope,
+    /// The bucket the request names.
+    pub target: &'a BucketAdminTarget,
+    /// The operation.
+    pub operation: OperationCode,
+}
+
+/// Steps 6 and 7 for a `BucketAdmin` token (as [`CurrencyCheck`]); an error is a failed read and refuses.
+pub trait BucketCurrencyCheck {
+    /// Admission, policy generation and guard digest are current.
+    ///
+    /// # Errors
+    /// A failed read of current authority.
+    fn is_current(&self, header: &CapHeader, body: &BucketBodyClaim) -> Result<bool, AuthError>;
+    /// The token is on the session's revocation list.
+    ///
+    /// # Errors
+    /// A failed read of the revocation list.
+    fn is_revoked(&self, id: &ScopedCapabilityId) -> Result<bool, AuthError>;
+}
+
+/// A `BucketAdmin` token that passed every step. Built only by [`verify_bucket_admin`]; not `Clone`.
+#[derive(Debug)]
+pub struct VerifiedBucketAdmin {
+    header: CapHeader,
+    body: BucketBodyClaim,
+}
+
+impl VerifiedBucketAdmin {
+    /// The verified header.
+    pub fn header(&self) -> &CapHeader {
+        &self.header
+    }
+
+    /// The verified body.
+    pub fn body(&self) -> &BucketBodyClaim {
+        &self.body
+    }
+}
+
+/// SEAM-14 §3.15 verification of a `BucketAdmin` (kind 13) token at the holder, steps 1-7 in the object kinds' order;
+/// the first failure refuses with no partial result. Step 5: the token's scope, target and operation equal the
+/// request's, and its ops are `BUCKET_ADMIN`. Any other kind is refused at step 1.
+///
+/// # Errors
+/// Step 1, 2, 3a, 4, 5, 7: `AUZ_CAPABILITY_INVALID` (3a with `security_event`); step 3b, 6: `AUZ_STALE_GENERATION`;
+/// a failed read in step 6 or 7 refuses with that error.
+pub fn verify_bucket_admin(
+    token: &[u8],
+    holder: &HolderContext<'_>,
+    request: &BucketRequestFacts<'_>,
+    currency: &dyn BucketCurrencyCheck,
+    seen: &mut SeenTable,
+) -> Result<VerifiedBucketAdmin, Refusal> {
+    // step 1: bounded decode, before any parsing
+    if token.len() > MAX_TOKEN_LEN || token.len() < TAG_LEN {
+        return Err(invalid().into());
+    }
+    let mut r = Reader::new(token);
+    let header = decode_header(&mut r)?;
+    if header.kind != CapKind::BucketAdmin {
+        return Err(invalid().into());
+    }
+    let header_end = token.len() - r.remaining();
+    let body = decode_bucket_body(&mut r)?;
+    let body_end = token.len() - r.remaining();
+    let tag = r.take(TAG_LEN).map_err(dm)?;
+    r.finish().map_err(dm)?;
+    // steps 2-4
+    session_steps(
+        token,
+        header_end,
+        body_end,
+        tag,
+        &header,
+        holder,
+        Some(seen),
+    )?;
+    // step 5: the request is exactly the token's
+    let claim = &body.binding;
+    if claim.scope != *request.scope
+        || claim.target != *request.target
+        || claim.operation != request.operation
+        || body.ops != CapOps::BUCKET_ADMIN
+    {
+        return Err(invalid().into());
+    }
+    // step 6: admission, policy and guard digest current; a failed read refuses
+    if !currency.is_current(&header, &body)? {
+        return Err(AuthError::StaleGeneration.into());
+    }
+    // step 7: not revoked; a failed read refuses
+    if currency.is_revoked(&header.capability_id)? {
+        return Err(invalid().into());
+    }
+    Ok(VerifiedBucketAdmin { header, body })
 }
 
 /// SEAM-14 0.25 (D36 D9-3b): the head's `StagePass` (unit tests, because the seed is private). The tokens are the

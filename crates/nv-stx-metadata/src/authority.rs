@@ -3,7 +3,8 @@
 //! `TxnOptions`, `ObjectSelector`, `VersionRecordView` and the `MetadataAuthority`/`GuardedTxn` traits.
 //!
 //! Deferred by §3.7a and never stood in for: `Guard::WriterLock` (SEAM-06 `LockOwnerRef`), `TxnOptions.idempotency`
-//! (SEAM-20 `IdempotencyRef`), `MetadataScope.capability`, the non-`ObjectIo` purposes, `scan`/`emit`, and the query,
+//! (SEAM-20 `IdempotencyRef`), `MetadataScope.capability`, the purposes other than `ObjectIo` and (0.32)
+//! `BucketAdmin`, `scan`/`emit`, and the query,
 //! snapshot, outbox, metering and health methods. Trace context is not a scope field (§3.7a, 0.11): in process it is
 //! the current `tracing` span (SEAM-18 §3.13).
 //!
@@ -14,7 +15,7 @@
 use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
-use nv_stx_types::context::RequestContext;
+use nv_stx_types::context::{OperationCode, RequestContext};
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
@@ -227,7 +228,9 @@ pub fn ambiguous_commit(commit: &CommitId) -> MdError {
         .build()
 }
 
-/// §3.3 `ScopePurpose`: why a scope was built. Only `ObjectIo` is in the §3.7a subset.
+/// §3.3 `ScopePurpose`: why a scope was built. Append-only. The §3.7a subset builds `ObjectIo`
+/// ([`MetadataScope::from_verified`]) and, since 0.32, `BucketAdmin` ([`MetadataScope::for_bucket_admin`]: CP-019's
+/// CreateBucket and DeleteBucket transactions only, per SEAM-03 §3.6.1).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopePurpose {
@@ -240,7 +243,13 @@ pub enum ScopePurpose {
     Restore = 7,
     GcPlanning = 8,
     MeteringReconcile = 9,
+    BucketAdmin = 10,
 }
+
+/// SEAM-07 §3.9 `CreateBucket`, the operation a `BucketAdmin` scope may carry for a create.
+pub const OP_CREATE_BUCKET: OperationCode = OperationCode(2);
+/// SEAM-07 §3.9 `DeleteBucket`, the operation a `BucketAdmin` scope may carry for a delete.
+pub const OP_DELETE_BUCKET: OperationCode = OperationCode(3);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -262,7 +271,8 @@ pub const OBJECT_IO_BUDGET: QueryBudget = QueryBudget {
     max_millis: 200,
 };
 
-/// §3.3 `MetadataScope`, the §3.7a subset: a namespace-domain `ObjectIo` scope. The fields are private: a scope is
+/// §3.3 `MetadataScope`, the §3.7a subset: a namespace-domain `ObjectIo` scope, or (0.32) a `BucketAdmin` scope for
+/// CreateBucket and DeleteBucket ([`MetadataScope::for_bucket_admin`]). The fields are private: a scope is
 /// built only from a kernel-minted `RequestContext` ([`MetadataScope::from_verified`]), never from a request field
 /// (INV-MD-02). `capability` and `restore_id` are deferred (§3.7a). There is no `trace` field: CP-019 parents its spans
 /// from the current `tracing` span, because the kernel → CP-019 hop is in-process (§3.7a 0.11; SEAM-18 §3.13).
@@ -278,6 +288,8 @@ pub struct MetadataScope {
     namespace_epoch: NamespaceEpoch,
     budget: QueryBudget,
     deadline: Deadline,
+    /// The context's SEAM-07 §3.9 operation (`None` only for a `for_test` `ObjectIo` scope, which no context made).
+    operation: Option<OperationCode>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -300,31 +312,62 @@ pub struct TestScopeParts {
     pub policy_generation: PolicyGeneration,
     pub namespace_epoch: NamespaceEpoch,
     pub deadline: Deadline,
+    /// `None`: an `ObjectIo` scope with no operation (every test scope before 0.32). `Some(op)`: a `BucketAdmin` scope
+    /// carrying `op` unchecked, so CP-019's tests can also forge a `BucketAdmin` scope with a wrong operation and
+    /// prove its own refusal (a product scope checks the operation in [`MetadataScope::for_bucket_admin`]).
+    pub bucket_admin: Option<OperationCode>,
 }
 
 impl MetadataScope {
     /// The scope of a kernel-minted request context (SEAM-02 §3.13). Every field comes from `ctx`: its namespace scope,
-    /// principal, policy generation, namespace epoch (its fencing) and deadline.
+    /// principal, policy generation, namespace epoch (its fencing), deadline and operation.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (the other purposes are deferred, §3.7a).
+    /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (`BucketAdmin` is built only by
+    /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a).
     pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
-        let s = ctx.scope();
-        Self::from_parts(
-            ScopeParts {
-                tenant: s.tenant,
-                namespace: s.namespace,
-                principal: *ctx.principal(),
-                policy_generation: ctx.policy_generation(),
-                namespace_epoch: ctx.fencing().namespace_epoch,
-                deadline: ctx.deadline(),
-            },
-            purpose,
-        )
+        let mut scope = Self::from_parts(Self::parts_of(ctx), purpose)?;
+        scope.operation = Some(ctx.operation());
+        Ok(scope)
     }
 
-    /// A test scope that no kernel minted: `ObjectIo`, with every field from `p` (§3.7a, 0.12).
+    /// The `BucketAdmin` scope of a kernel-minted CreateBucket or DeleteBucket context (SEAM-03 §3.6.1, 0.32): every
+    /// field from `ctx` exactly as [`MetadataScope::from_verified`] takes them, purpose `BucketAdmin`. The context may
+    /// name no bucket (a CreateBucket context names none yet); the scope never needs one.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` unless `ctx.operation()` is SEAM-07 §3.9 `CreateBucket` ([`OP_CREATE_BUCKET`], 2) or
+    /// `DeleteBucket` ([`OP_DELETE_BUCKET`], 3).
+    pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
+        let op = ctx.operation();
+        // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the two bucket-admin operations of a kernel-minted
+        // context; any other operation's context never opens a bucket-admin transaction
+        if op != OP_CREATE_BUCKET && op != OP_DELETE_BUCKET {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::build(
+            Self::parts_of(ctx),
+            ScopePurpose::BucketAdmin,
+            Some(op),
+        ))
+    }
+
+    /// The fields every product scope takes from a kernel-minted context.
+    fn parts_of(ctx: &RequestContext) -> ScopeParts {
+        let s = ctx.scope();
+        ScopeParts {
+            tenant: s.tenant,
+            namespace: s.namespace,
+            principal: *ctx.principal(),
+            policy_generation: ctx.policy_generation(),
+            namespace_epoch: ctx.fencing().namespace_epoch,
+            deadline: ctx.deadline(),
+        }
+    }
+
+    /// A test scope that no kernel minted, with every field from `p` (§3.7a, 0.12): `ObjectIo` when
+    /// `p.bucket_admin` is `None`, else (0.32) `BucketAdmin` carrying that operation unchecked.
     ///
     /// Exists only with the `test-doubles` feature, for CP-019's real-TiKV test (a provider cannot reach the kernel's
     /// `mint_request_context`, SEAM-01 §3.3). Never a product path and never evidence of authority.
@@ -332,25 +375,33 @@ impl MetadataScope {
     // `xtask dist` refuses it in any artifact graph (INV-WS-15)
     #[cfg(feature = "test-doubles")]
     pub fn for_test(p: TestScopeParts) -> Self {
-        Self {
-            domain: DomainClass::Namespace,
-            tenant: p.tenant,
-            namespace: p.namespace,
-            principal: p.principal,
-            authority: AuthorityKind::Kernel,
-            purpose: ScopePurpose::ObjectIo,
-            policy_generation: p.policy_generation,
-            namespace_epoch: p.namespace_epoch,
-            budget: OBJECT_IO_BUDGET,
-            deadline: p.deadline,
-        }
+        let purpose = match p.bucket_admin {
+            None => ScopePurpose::ObjectIo,
+            Some(_) => ScopePurpose::BucketAdmin,
+        };
+        Self::build(
+            ScopeParts {
+                tenant: p.tenant,
+                namespace: p.namespace,
+                principal: p.principal,
+                policy_generation: p.policy_generation,
+                namespace_epoch: p.namespace_epoch,
+                deadline: p.deadline,
+            },
+            purpose,
+            p.bucket_admin,
+        )
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
         if purpose != ScopePurpose::ObjectIo {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        Ok(Self {
+        Ok(Self::build(p, purpose, None))
+    }
+
+    fn build(p: ScopeParts, purpose: ScopePurpose, operation: Option<OperationCode>) -> Self {
+        Self {
             domain: DomainClass::Namespace,
             tenant: p.tenant,
             namespace: p.namespace,
@@ -361,7 +412,13 @@ impl MetadataScope {
             namespace_epoch: p.namespace_epoch,
             budget: OBJECT_IO_BUDGET,
             deadline: p.deadline,
-        })
+            operation,
+        }
+    }
+
+    /// The context's SEAM-07 §3.9 operation (`None` only for a test `ObjectIo` scope that no context made).
+    pub fn operation(&self) -> Option<OperationCode> {
+        self.operation
     }
 
     pub fn domain(&self) -> DomainClass {
@@ -981,6 +1038,27 @@ impl ReadSetKey for MultipartPartKey {
 }
 
 read_set_key!(MultipartUploadKey, MultipartPartKey);
+
+/// The DeleteBucket emptiness probe ranges (§3.6.1, 0.32): every ObjectHead `0x10` and every MultipartUpload `0x30`
+/// row of `bucket` under `scope`, each `[H, strinc(H))` where `H` is the scope's family header and the bucket, so
+/// both ends lie inside the scope's namespace (INV-MD-07) and a foreign namespace's rows are never in range.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` from the codec.
+pub fn bucket_content_ranges(
+    scope: &MetadataScope,
+    bucket: &BucketId,
+) -> Result<[crate::key::KeyRange; 2], MdError> {
+    let range = |family: u8| -> Result<crate::key::KeyRange, MdError> {
+        // SEAM-03 INV-MD-07: the probe's bounds are built by the codec under the scope's header, never open-ended
+        let mut k = scope.key(family)?;
+        k.id(bucket.as_bytes())?;
+        let start = k.finish()?;
+        let end = crate::key::strinc(&start)?;
+        Ok(crate::key::KeyRange { start, end })
+    };
+    Ok([range(FAMILY_OBJECT_HEAD)?, range(FAMILY_MULTIPART_UPLOAD)?])
+}
 
 macro_rules! multipart_record {
     ($body:ty, $key:ty, $family:expr) => {

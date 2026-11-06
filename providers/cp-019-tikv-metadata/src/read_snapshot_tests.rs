@@ -168,6 +168,7 @@ fn scope_until(tenant: u8, namespace: u8, budget: Duration) -> MetadataScope {
         policy_generation: PolicyGeneration::new(4).unwrap(),
         namespace_epoch: NamespaceEpoch::new(2).unwrap(),
         deadline: Deadline::after(Instant::now(), budget),
+        bucket_admin: None,
     })
 }
 

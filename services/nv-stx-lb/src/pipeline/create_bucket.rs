@@ -1,0 +1,208 @@
+//! CreateBucket past authentication (bucket ops PR2b, XO ruling of 6 November 2026): `aws s3api create-bucket`.
+//!
+//! 1. The namespace decision ([`super::authz::decide_namespace`], one `ReadPolicyState` naming no bucket), then
+//!    `s3:CreateBucket` on the `Namespace` target, accepted by the kernel
+//!    ([`super::authz::NamespaceDecided::accept_create`]): only the namespace owner is allowed (SEAM-14 OD-AUZ-30).
+//! 2. The body (at most 1,024 bytes, already bounded by CP-021's `create_bucket_args`) through CP-021's body validator,
+//!    so a signed payload hash is checked, then `create_bucket_config` (a location constraint other than the endpoint's
+//!    region is refused).
+//! 3. The kernel mints the context (operation `CreateBucket`, access `Admin`, no bucket, no object) and issues one
+//!    kind 13 `BucketAdmin` token for the session's storage worker, naming the bucket exactly as signed.
+//! 4. One unary EXEC `Dispatch` with the `Bucket` target (SEAM-08 0.15); storage re-verifies, mints the `BucketId` and
+//!    commits the bucket in one CP-019 transaction. A taken name is storage's `MD_BUCKET_OWNED` (409
+//!    BucketAlreadyOwnedByYou) or `MD_BUCKET_EXISTS` (409 BucketAlreadyExists).
+//! 5. CP-021 renders `200` with `Location: /{bucket}`.
+
+use nv_stx_errors::{err, s3 as s3_codes};
+use nv_stx_kernel::authority::capability::op as cap_op;
+use nv_stx_kernel::authority::{
+    AcceptedDecision, AuthenticatedNamespaceAuthority, LocalService, RequestParts,
+    mint_request_context,
+};
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_rpc::exec::BUCKET_OPERATION_CREATE;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_s3::adapter::{
+    Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
+};
+use nv_stx_s3::op::VerifiedRequestEvidence;
+use nv_stx_s3::sigv4::SigningRegion;
+use nv_stx_types::Cbe as _;
+use nv_stx_types::context::AccessClass;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
+use zeroize::Zeroizing;
+
+use super::Pipeline;
+use super::authz::{self, NamespaceDecided};
+use super::exec::{DispatchParts, ExecClient};
+use super::relay::{BODY_PROGRESS, domain, envelope_scope, evidence, exec_err, issue_create};
+use crate::meta::MetaHeader;
+
+/// What one CreateBucket carries past its namespace decision.
+pub(super) struct Create<'r, 'p> {
+    /// The parsed request.
+    pub(super) p: &'r ParsedRequest<'p>,
+    /// The verified request.
+    pub(super) ev: &'r VerifiedRequestEvidence,
+    /// The namespace decision (action `s3:CreateBucket`).
+    pub(super) decided: &'r NamespaceDecided,
+    /// The kernel's acceptance of the namespace-target decision ([`NamespaceDecided::accept_create`]).
+    pub(super) accepted: &'r AcceptedDecision,
+    /// The request's META header (its scope is replaced by the decision's).
+    pub(super) header: &'r MetaHeader,
+    /// The endpoint's signing region (the only location constraint accepted).
+    pub(super) region: &'r SigningRegion,
+}
+
+fn internal(what: &str) -> S3Error {
+    tracing::error!(what, "a CreateBucket cannot be formed");
+    S3Error::code(err::ERR_INTERNAL)
+}
+
+/// The generations a create pins (SEAM-08 §3.8): the decision's view, and generation 1 for the bucket pipeline the
+/// bucket will be created at; the bed has no placement, topology or binding counters (generation 1, as the HELLO).
+fn pins(d: &NamespaceDecided, config: u64) -> px::PinnedGenerations {
+    px::PinnedGenerations {
+        bucket_pipeline: 1,
+        provider_profile: d.view.storage_provider_profile_generation.get(),
+        policy: d.view.policy_generation.get(),
+        binding: 1,
+        placement: 1,
+        topology: 1,
+        configuration: config,
+        namespace_epoch: d.view.namespace_epoch.get(),
+        lock_policy: None,
+        writer_fence: Vec::new(),
+    }
+}
+
+/// Reads and validates the whole `CreateBucketConfiguration` body (CP-021 bounded it at 1,024 bytes).
+async fn read_body<R: AsyncBufRead + Unpin>(
+    c: &Create<'_, '_>,
+    validator: Box<dyn nv_stx_s3::adapter::BodyValidator>,
+    body: &mut R,
+) -> Result<Vec<u8>, S3Error> {
+    let mut validator = validator;
+    let mut left = match c.p.framing() {
+        Framing::None => 0,
+        Framing::Length(n) => n,
+        // CP-021's create_bucket_args refused every other framing
+        _ => return Err(S3Error::code(s3_codes::S3_MISSING_CONTENT_LENGTH)),
+    };
+    let mut decoded = Vec::new();
+    let mut out = [0u8; 1024];
+    while left > 0 {
+        // SEAM-07 INV-S3-07: a stalled body is bounded by the body progress deadline and the request's own
+        let wait = c
+            .header
+            .deadline
+            .remaining(std::time::Instant::now())
+            .unwrap_or_default()
+            .min(BODY_PROGRESS);
+        let chunk = tokio::time::timeout(wait, body.fill_buf())
+            .await
+            .map_err(|_| S3Error::code(s3_codes::S3_BODY_PROGRESS_TIMEOUT))?
+            .map_err(|_| S3Error::code(s3_codes::S3_INCOMPLETE_BODY))?;
+        if chunk.is_empty() {
+            return Err(S3Error::code(s3_codes::S3_INCOMPLETE_BODY));
+        }
+        let take = usize::try_from(left).map_or(chunk.len(), |l| l.min(chunk.len()));
+        let wire = chunk.get(..take).unwrap_or_default();
+        let mut used = 0usize;
+        while used < wire.len() {
+            let fed = validator.feed(wire.get(used..).unwrap_or_default(), &mut out)?;
+            decoded.extend_from_slice(out.get(..fed.produced).unwrap_or_default());
+            used = used.saturating_add(fed.consumed);
+            if fed.consumed == 0 && fed.produced == 0 {
+                break;
+            }
+        }
+        body.consume(used);
+        left = left.saturating_sub(u64::try_from(used).unwrap_or(u64::MAX));
+        if used == 0 {
+            return Err(S3Error::code(s3_codes::S3_INCOMPLETE_BODY));
+        }
+    }
+    // SEAM-07 INV-S3-20: the framing, the length and the signed payload hash validated before the body counts
+    let fin = validator.finish()?;
+    if fin.decoded_length != u64::try_from(decoded.len()).unwrap_or(u64::MAX) {
+        return Err(S3Error::code(s3_codes::S3_INCOMPLETE_BODY));
+    }
+    Ok(decoded)
+}
+
+impl<C: MonotonicClock> Pipeline<C> {
+    /// One CreateBucket answer, in the endpoint's namespace.
+    ///
+    /// # Errors
+    /// [`S3Error`]: the decision's refusal (403 for anyone but the namespace owner), the body's, the kernel's, or
+    /// storage's (409 for a taken name).
+    pub(super) async fn create_bucket<R: AsyncBufRead + Unpin>(
+        &self,
+        exec: &ExecClient,
+        c: Create<'_, '_>,
+        body: &mut R,
+    ) -> Result<S3Response, S3Error> {
+        let Some(name) = c.p.bucket() else {
+            return Err(internal(
+                "a CreateBucket without a bucket passed parse_head",
+            ));
+        };
+        let accepted = c.accepted;
+        let validator = self.adapter.body_validator(c.p, c.ev, &self.keys)?;
+        let config = read_body(&c, validator, body).await?;
+        nv_stx_cp_021_s3::bucket::create_bucket_config(&config, c.region)?;
+        let authority = AuthenticatedNamespaceAuthority::from_s3(&c.decided.input, accepted)
+            .map_err(|r| S3Error::code(authz::authority_code(r)))?;
+        let peer = exec.peer();
+        let scope = *authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &c.decided.view),
+            ..c.header.clone()
+        };
+        let local = LocalService {
+            issuer: peer.own_admission.service,
+            admission: peer.own_admission,
+        };
+        // SEAM-02 INV-DM-09: the context comes from the authority alone; a create names no bucket and no object
+        let ctx = mint_request_context(
+            &authority,
+            &local,
+            RequestParts {
+                request_id: c.header.request_id,
+                target_scope: scope,
+                operation: cap_op::CREATE_BUCKET,
+                access: AccessClass::Admin,
+                bucket: None,
+                object: None,
+                authorized_range: None,
+                writer: None,
+                placement: None,
+                deadline: c.header.deadline,
+            },
+        )
+        .map_err(domain)?;
+        let (capability_id, token) = issue_create(&ctx, accepted, &authority, name, peer)?;
+        let parts = DispatchParts {
+            // a Bucket target's op is its S3OperationId, big-endian (SEAM-08 0.15)
+            op: BUCKET_OPERATION_CREATE.to_be_bytes().to_vec(),
+            context: ctx.to_claim().to_cbe_vec(),
+            capability: Zeroizing::new(token),
+            capability_id: *capability_id.as_bytes(),
+            evidence: evidence(c.p, c.ev),
+            pins: pins(c.decided, c.header.config_generation.get()),
+            // SEAM-14 INV-AUZ-68: the accepted decision's guard set, exactly as accepted
+            policy_guards: accepted.guard_bytes().to_vec(),
+        };
+        let target = px::BucketTarget {
+            op: px::BUCKET_OP_CREATE,
+            name: name.to_vec(),
+            bucket: Vec::new(),
+        };
+        exec.bucket(&eh, parts, target).await.map_err(exec_err)?;
+        Ok(self.adapter.render_success(
+            SuccessOutcome::CreateBucket { bucket: name },
+            &c.header.request_id,
+        ))
+    }
+}

@@ -2876,6 +2876,9 @@ Error codes [PROPOSED]: meanings are this seam's; `ErrorKind` and `RetryClass` a
 | `MD_OUTBOX_BACKPRESSURE` | Namespace outbox budget full | `overloaded` | `backoff` | `SlowDown` 503 / 503 |
 | `MD_DEADLINE` | Deadline expired before completion | `deadline_exceeded` | `backoff` | `ServiceUnavailable` 503 / 504 |
 | `MD_GUARD_KEY_UNKNOWN` (0.17) | A `ReadPolicyState` key naming a caller-chosen ID has no record in the namespace (foreign, deleted or invented alike; §3.16 skeleton item (d) step 5) | `stale_generation` | `refresh` (the LB refreshes its view and retries once) | Not client-facing (C2 only); after the refresh, the LB fails the request closed as its own SEAM-14 decision |
+| `MD_BUCKET_EXISTS` (0.32) | CreateBucket: the name's BucketNameCatalog `0x02` entry exists in the namespace and names a bucket of another owner (§3.6.1) | `already_exists` | `no` | S3 `BucketAlreadyExists` 409 (the fragment's per-code `s3` override of SEAM-07 §3.23's catalogue code; the kind default is `BucketAlreadyOwnedByYou`) / 409 |
+| `MD_BUCKET_OWNED` (0.32) | CreateBucket: the name is already a bucket of the calling principal in the namespace (§3.6.1) | `already_exists` | `no` | S3 `BucketAlreadyOwnedByYou` 409 / 409 |
+| `MD_BUCKET_NOT_EMPTY` (0.32) | DeleteBucket: the bucket holds at least one ObjectHead `0x10` or MultipartUpload `0x30` row at the transaction's read timestamp (§3.6.1) | `state_conflict` | `no` | S3 `BucketNotEmpty` 409 (the fragment's per-code `s3` override of SEAM-07 §3.23's catalogue code; the kind default is `InvalidRequest` 400) / 409 |
 
 | Situation | Behaviour | Tag |
 |---|---|---|
