@@ -1,5 +1,5 @@
 // x-nv-stx-seam: SEAM-03
-// x-nv-stx-seam-version: 0.25
+// x-nv-stx-seam-version: 0.31
 //
 // SEAM-03 §3.6.1 / §3.6.11 (0.16): the value bodies v1 of the `ReadPolicyState` read set (§3.16):
 // BucketNameCatalog `0x02` (`schema_id` 0x0308), BucketRecord `0x03` (0x0309), PolicyDocument `0x06` (0x030A, bucket
