@@ -1,6 +1,7 @@
 //! The M0 §6.2 deny patterns for committed evidence (WP-M0-02 task 3, F40), shared by `cargo xtask check-secrets`
 //! (the CI gate over `evidence/`) and the run publisher (`publish`), so both enforce one list. A scan reports the
-//! pattern name and the line number only, never the matched text.
+//! pattern name and the line number only, never the matched text. One scan is the publisher's alone:
+//! [`scan_hardware_ids`] (a six-octet MAC address), which `check-secrets` does not run over committed evidence.
 
 use regex::Regex;
 
@@ -80,6 +81,63 @@ pub fn scan_identifiers(text: &str) -> Vec<(&'static str, usize)> {
     }
 }
 
+fn is_hex(b: Option<&u8>) -> bool {
+    b.is_some_and(u8::is_ascii_hexdigit)
+}
+
+fn is_sep(b: Option<&u8>) -> bool {
+    matches!(b, Some(b':' | b'-'))
+}
+
+/// A standalone octet (two hex digits with no letter or digit before them) followed by a separator ends at `end`.
+fn standalone_octet_before(l: &[u8], end: usize) -> bool {
+    // `end` is the index of the separator; the octet is l[end-2..end]
+    end >= 2
+        && is_hex(l.get(end - 2))
+        && is_hex(l.get(end - 1))
+        && (end == 2 || !l[end - 3].is_ascii_alphanumeric())
+}
+
+/// Scans one text for hardware identifiers that no published run may carry: a MAC address, the XO's redaction ruling
+/// of 4 November 2026 (M0 §6.2's deny list, `tests/benchmarks/m0/probe/redact.py` rule `mac-address`, whose
+/// boundaries this mirrors): exactly six octets with one consistent `:` or `-` separator, not part of a longer octet
+/// run (a 32-octet fingerprint, an eight-octet ID), and not hidden by a label before it (`mac:`) or a suffix after it
+/// (`-eth0`). Returns ("mac-address", line number) once per line, never the matched text. EX-D0-02 step 01's
+/// platform snapshot (6 November 2026) printed 14 card MACs and published with `secrets_removed: true`.
+pub fn scan_hardware_ids(text: &str) -> Vec<(&'static str, usize)> {
+    let mut hits = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let l = line.as_bytes();
+        let found = (0..l.len().saturating_sub(16)).any(|i| {
+            let w = &l[i..i + 17];
+            let sep = w[2];
+            let shape = (0..6)
+                .all(|k| w[3 * k].is_ascii_hexdigit() && w[3 * k + 1].is_ascii_hexdigit())
+                && (sep == b':' || sep == b'-')
+                && (1..5).all(|k| w[3 * k + 2] == sep);
+            if !shape {
+                return false;
+            }
+            // before: no hex digit, and no standalone octet plus separator (the tail of a longer run)
+            let before_ok = i == 0
+                || (!l[i - 1].is_ascii_hexdigit()
+                    && !(is_sep(l.get(i - 1)) && standalone_octet_before(l, i - 1)));
+            // after: no hex digit, and no separator plus an octet that ends at a non-alphanumeric or the line end
+            let j = i + 17;
+            let longer_after = is_sep(l.get(j))
+                && is_hex(l.get(j + 1))
+                && is_hex(l.get(j + 2))
+                && l.get(j + 3).is_none_or(|c| !c.is_ascii_alphanumeric());
+            let after_ok = !is_hex(l.get(j)) && !longer_after;
+            before_ok && after_ok
+        });
+        if found {
+            hits.push(("mac-address", n + 1));
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +170,54 @@ mod tests {
     fn hits_and_clean_text() {
         assert_eq!(scan("ok\npassword=x\n"), vec![("password-assignment", 2)]);
         assert!(scan(r#"{"schema": "nv-stx.evidence.run.v1", "outcome": "Pass"}"#).is_empty());
+    }
+
+    /// The 4 November 2026 MAC rule: MACs are found on the right lines (either separator, upper or lower case, behind a
+    /// label, before a suffix). Times, fingerprints and package versions are clean. The MAC-derived forms that
+    /// redact.py's later rules catch (an EUI-64 IPv6 address, an eight-octet ID, a seven-octet client-id, mixed
+    /// separators) are outside this rule, so this scan does not refuse them (a stated gap, not a clean bill).
+    #[test]
+    fn mac_addresses_hit_and_near_misses_do_not() {
+        // RFC 7042 documentation values (00-00-5E-00-53-00..FF), never a capture; built from parts.
+        let m = |s: &str| ["00", "00", "5e", "00", "53", "01"].join(s);
+        let text = format!(
+            "nic p0 {}\nmac:{}\nlink {}-eth0\n{}\nclean 12:34:56\n",
+            m(":"),
+            m(":"),
+            m("-"),
+            m(":").to_uppercase()
+        );
+        assert_eq!(
+            scan_hardware_ids(&text),
+            vec![
+                ("mac-address", 1),
+                ("mac-address", 2),
+                ("mac-address", 3),
+                ("mac-address", 4)
+            ]
+        );
+        let fp32 = ["ab"; 32].join(":");
+        let eight = format!("{}:01:02", m(":"));
+        let seven = format!("01:{}", m(":"));
+        let mixed = "00:00-5e:00:53:01";
+        let clean = format!(
+            "sha256 Fingerprint={fp32}\n\
+             pkg doca-devel 1-3.5.0098-1.26.07.0.7.7.bf.4.16.0.14075\n2026-11-06T17:22:32Z\n"
+        );
+        assert!(
+            scan_hardware_ids(&clean).is_empty(),
+            "{:?}",
+            scan_hardware_ids(&clean)
+        );
+        // outside this rule (redact.py's eui64-ipv6, eight-octet-id, mac-in-run, mac-mixed-sep): not refused here
+        let outside = format!(
+            "inet6 fe80::200:5eff:fe00:5301/64\nguid {eight}\nclient-id {seven}\n{mixed}\n"
+        );
+        assert!(
+            scan_hardware_ids(&outside).is_empty(),
+            "{:?}",
+            scan_hardware_ids(&outside)
+        );
     }
 
     /// CT-WS-57 (pattern half): instance IDs are found on the right lines, and look-alikes are not.

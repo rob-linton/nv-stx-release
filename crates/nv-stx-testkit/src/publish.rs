@@ -5,7 +5,9 @@
 //! - Every text file and the record are scanned with the shared deny patterns (`crate::secrets`, M0 §6.2). Any hit
 //!   refuses publication and names the file and line, never the match. `secrets_removed` is set only after a clean
 //!   scan. Since SEAM-01 0.22 the same holds for the identifier patterns (`crate::secrets::IDENTIFIER_PATTERNS`,
-//!   INV-WS-58), with no grandfathering for a new run.
+//!   INV-WS-58), with no grandfathering for a new run. A six-octet MAC address refuses it too
+//!   (`crate::secrets::scan_hardware_ids`, the XO's redaction ruling of 4 November 2026); other MAC-derived forms
+//!   and serials are not checked here.
 //! - A published run directory is never rewritten (M0 F76). The directory is staged and renamed into place, so a
 //!   failure leaves nothing half-published.
 //! - The final record must pass `evidence::validate`.
@@ -23,6 +25,12 @@ fn refuse_matches(e: &mut Vec<String>, file: &str, text: &str) {
     for (pat, line) in crate::secrets::scan_identifiers(text) {
         e.push(format!(
             "{file}:{line}: identifier pattern `{pat}` (name the machine by role, for example `x86-builder`)"
+        ));
+    }
+    // the XO's redaction ruling of 4 November 2026 (M0 §6.2): a six-octet MAC address never leaves in a published run
+    for (pat, line) in crate::secrets::scan_hardware_ids(text) {
+        e.push(format!(
+            "{file}:{line}: hardware identifier `{pat}` (redact it before publication)"
         ));
     }
 }
@@ -319,6 +327,42 @@ mod tests {
         assert!(
             publish(&r, record(), &[good]).is_ok(),
             "PRESERVE: the clean blob publishes"
+        );
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// A planted MAC address in a run's blob refuses publication and writes nothing (EX-D0-02 step 01 published 14
+    /// card MACs with `secrets_removed: true`); the same output with the MAC masked publishes.
+    #[test]
+    fn mac_address_in_a_blob_refuses_publication() {
+        let r = root("mac");
+        // an RFC 7042 documentation value, never a capture
+        let mac = ["00", "00", "5e", "00", "53", "01"].join(":");
+        let bad = Blob {
+            name: "workload.stdout".into(),
+            bytes: format!("EX02 inventory OBSERVED platform: nic p0 {mac}\n").into_bytes(),
+        };
+        let err = publish(&r, record(), &[bad]).unwrap_err();
+        assert!(
+            err.iter()
+                .any(|e| e == "workload.stdout:1: hardware identifier `mac-address` (redact it before publication)"),
+            "DENY: {err:?}"
+        );
+        assert!(
+            err.iter().all(|e| !e.contains(&mac)),
+            "the match is never printed"
+        );
+        assert!(
+            !r.join("evidence/runs/fx-publish").exists(),
+            "nothing published"
+        );
+        let good = Blob {
+            name: "workload.stdout".into(),
+            bytes: b"EX02 inventory OBSERVED platform: nic p0 <redacted-mac>\n".to_vec(),
+        };
+        assert!(
+            publish(&r, record(), &[good]).is_ok(),
+            "PRESERVE: the masked blob publishes"
         );
         let _ = std::fs::remove_dir_all(r);
     }
