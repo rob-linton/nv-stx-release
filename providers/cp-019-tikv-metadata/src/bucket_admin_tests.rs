@@ -991,6 +991,8 @@ fn put_bucket_policy_never_reaches_another_namespace_or_scope() {
     );
 }
 
-// CreatePrincipal's unit half reuses this in-memory authority (S1.14 task 3)
+// CreatePrincipal's unit half reuses this in-memory authority (S1.14 task 3). `#[cfg(test)]` on the declaration
+// itself, so SEAM-01's check-layers (INV-WS-40) sees the file as dev-only code
+#[cfg(test)]
 #[path = "principal_admin_tests.rs"]
 mod principal_admin;
