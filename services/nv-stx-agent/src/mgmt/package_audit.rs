@@ -41,7 +41,7 @@ pub(crate) enum Terminal<'a> {
     Verified,
     /// Rejected, with the session's failure code (a SEAM-20 code name).
     Rejected(&'a str),
-    /// Deleted by its owner before a terminal state.
+    /// Deleted by its owner: an open session, or a verified one it forgets.
     Aborted,
 }
 

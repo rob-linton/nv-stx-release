@@ -68,6 +68,10 @@ pub(crate) trait Journal: Send {
     fn state_share(&self) -> Option<(u64, u64)> {
         None
     }
+    /// The node this journal belongs to, whose scope its J1 audit events carry; `None` for a test double.
+    fn node_id(&self) -> Option<[u8; 16]> {
+        None
+    }
     /// Appends one SEAM-18 audit event not tied to a state mutation as its own batch: the agent's [`Store`] admits it
     /// up to `mutation-floor` ([`Store::append_audit_event`]), where an ordinary batch is already refused. A test
     /// double without tiers appends it as an ordinary one-record batch.
@@ -78,6 +82,9 @@ pub(crate) trait Journal: Send {
 }
 
 impl Journal for Store {
+    fn node_id(&self) -> Option<[u8; 16]> {
+        Some(Store::node_id(self))
+    }
     fn append_audit_event(&mut self, ev: &DecodedAuditEvent) -> Result<u64, PersistError> {
         Store::append_audit_event(self, ev)
     }

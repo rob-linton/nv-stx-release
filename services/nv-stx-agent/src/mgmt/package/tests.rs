@@ -431,6 +431,143 @@ fn a_signed_artifact_is_verified_and_staged_inert() {
     );
 }
 
+#[cfg(feature = "bed-probe-root")]
+/// Every batch of the journal that holds an audit record: its record types, its `0x0031` record and its decoded
+/// audit event.
+fn audit_batches(
+    store: &Arc<Mutex<Store>>,
+) -> Vec<(
+    Vec<u16>,
+    Option<UploadProgressRecord>,
+    nv_stx_telemetry::audit::proto::AuditEvent,
+)> {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let s = store.lock().unwrap();
+    let (mut out, mut batch) = (Vec::new(), Vec::new());
+    for f in s.frames() {
+        if f.flags & FLAG_BATCH_START != 0 {
+            batch.clear();
+        }
+        batch.push(f.clone());
+        if f.flags & FLAG_BATCH_END == 0 {
+            continue;
+        }
+        let types: Vec<u16> = batch.iter().map(|f| f.record_type).collect();
+        let progress = batch
+            .iter()
+            .find(|f| f.record_type == progress::RECORD_TYPE)
+            .map(|f| progress::decode(&f.payload, f.payload_version).unwrap());
+        for a in batch
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        {
+            let ev = nv_stx_telemetry::audit::decode(&a.payload).unwrap();
+            out.push((types.clone(), progress.clone(), ev.event().clone()));
+        }
+    }
+    out
+}
+
+/// ALLOW and DENY (WP-D0-11 residual (1), SEAM-18 OD-TEL-23): an upload session's terminal state is journalled with its
+/// J1 `ext.package.*` record in the same batch, the session's owner as the actor and the session as the target:
+/// verified (with its `0x8030` record), rejected (the failure code the API shows) and deleted while open. A delete by a
+/// session that may not upload (the claim's restricted session) is refused and writes no record.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn terminal_states_write_their_audit_record_in_the_same_batch() {
+    use nv_stx_telemetry::audit::kinds::{
+        EXT_PACKAGE_REJECTED, EXT_PACKAGE_UPLOAD_ABORTED, EXT_PACKAGE_VERIFIED,
+    };
+    use nv_stx_telemetry::audit::proto::{actor::Actor as A, audit_outcome::Outcome};
+    let d = tmp("audit");
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+    let (restricted, admin) = tokens(&h);
+    let signed = fixture("valid-signed-fixture.nvx");
+    let v = upload(
+        &h,
+        &admin,
+        "ik_audit_signed_0123456",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, signed.len()),
+        &signed,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    let unsigned = fixture("unsigned-production.nvx");
+    let r = upload(
+        &h,
+        &admin,
+        "ik_audit_unsigned_01234",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, unsigned.len()),
+        &unsigned,
+    );
+    assert_eq!(r["state"], "failed", "{r}");
+    let open = reserved(
+        &h,
+        &admin,
+        "ik_audit_open_012345678",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, signed.len()),
+    );
+    let before = audit_batches(&store).len();
+    // DENY: the restricted session may not delete it; nothing is audited
+    assert_eq!(delete(&h, &restricted, &open), 403);
+    assert_eq!(audit_batches(&store).len(), before);
+    // ALLOW: its owner deletes it
+    assert_eq!(delete(&h, &admin, &open), 204);
+
+    let got: Vec<_> = audit_batches(&store)
+        .into_iter()
+        .filter(|(_, _, ev)| ev.kind_code >> 16 == 0x0008)
+        .collect();
+    assert_eq!(got.len(), 3, "one record per terminal state");
+    let staged_rec = staged_rec::RECORD_TYPE;
+    let audit = crate::journal::store::AUDIT_RECORD;
+    let expect = [
+        (
+            EXT_PACKAGE_VERIFIED,
+            vec![staged_rec, progress::RECORD_TYPE, audit],
+            ProgressState::Verified,
+            v["upload_id"].clone(),
+            None,
+        ),
+        (
+            EXT_PACKAGE_REJECTED,
+            vec![progress::RECORD_TYPE, audit],
+            ProgressState::Failed,
+            r["upload_id"].clone(),
+            r["failure"]["code"].as_str(),
+        ),
+        (
+            EXT_PACKAGE_UPLOAD_ABORTED,
+            vec![progress::RECORD_TYPE, audit],
+            ProgressState::Aborted,
+            serde_json::json!(open),
+            None,
+        ),
+    ];
+    for ((types, progress, ev), (kind, want_types, state, id, code)) in got.iter().zip(expect) {
+        assert_eq!(ev.kind_code, kind);
+        assert_eq!(
+            types, &want_types,
+            "the state and its audit record are one batch"
+        );
+        let p = progress.as_ref().unwrap();
+        assert_eq!(p.state, state);
+        assert_eq!(p.upload_id.to_text(), id.as_str().unwrap());
+        // the actor is the session's owner, the target the session
+        assert!(matches!(&ev.actor.as_ref().unwrap().actor,
+            Some(A::Principal(a)) if a.principal_id == p.owner.as_bytes().to_vec() && a.realm == "local"));
+        let t = ev.target.as_ref().unwrap();
+        assert_eq!(
+            (t.resource_kind.as_str(), t.resource_id.clone()),
+            ("package_upload", p.upload_id.as_bytes().to_vec())
+        );
+        match (&ev.outcome.as_ref().unwrap().outcome, code) {
+            (Some(Outcome::Failed(f)), Some(c)) => assert_eq!(f.error_code, c),
+            (Some(Outcome::Succeeded(_)), None) => {}
+            other => panic!("outcome {other:?}"),
+        }
+    }
+}
+
 /// Steps 4 and 1 run only after trust is admitted, so this needs the fixture policy: a `bed-probe-root` build.
 #[cfg(feature = "bed-probe-root")]
 #[test]

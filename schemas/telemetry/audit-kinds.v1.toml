@@ -226,7 +226,8 @@ details_schema = "none"
 owner_seam     = "SEAM-16"
 arch_source    = "MVP §16 L1087 (security audit); MKT §8 L269 (package lifecycle audited); ADMIN §3 L106 (every administrative mutation is audited)"
 
-# `upload_aborted`: the session's owner deleted (aborted) it before a terminal state; nothing is staged.
+# `upload_aborted`: the session's owner deleted it: an open session (aborted, nothing staged) or a verified one (the
+# session forgotten, its staged tree kept).
 [[kind]]
 code           = 0x00080003
 name           = "ext.package.upload_aborted"
