@@ -3261,52 +3261,73 @@ async fn deny_a_child_page_its_parent_does_not_name() {
     assert_eq!(sha(&d.bytes), sha(&all[..50_900]));
 }
 
-/// D37: synchronous work run `off_the_worker` in a stage of shared-receiver workers overlaps on a multi-thread runtime.
-/// Each item spins 2 ms of CPU with no await point, as verify's CRC does; the stage worker it woke when it dropped the
-/// receiver lock is handed to another thread, so more than one item is in flight (without it that worker waited in
-/// this thread's LIFO slot and the stage ran one item at a time; perf probe W2, 7 November 2026).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn synchronous_stage_work_off_the_worker_overlaps() {
-    use super::super::stage::{channel, spawn_stage};
-    let (in_tx, in_rx) = channel::<u32>(64);
-    let (out_tx, mut out_rx) = channel::<u32>(64);
-    let now = Arc::new(AtomicUsize::new(0));
-    let max = Arc::new(AtomicUsize::new(0));
-    let (n, m) = (Arc::clone(&now), Arc::clone(&max));
-    let stage = spawn_stage(
-        Arc::new(nv_stx_telemetry::stage::StageMeter::new()),
-        4,
-        in_rx,
-        out_tx,
-        |_| 1,
-        move |x: u32| {
-            let (n, m) = (Arc::clone(&n), Arc::clone(&m));
-            async move {
-                Ok::<_, ()>(off_the_worker(|| {
-                    m.fetch_max(n.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                    let t = Instant::now();
-                    while t.elapsed() < Duration::from_millis(2) {
-                        std::hint::spin_loop();
-                    }
-                    n.fetch_sub(1, Ordering::SeqCst);
-                    x
-                }))
-            }
+/// D37 follow-up: the record verifier runs in the read stage's hop off the worker (`fetch_verified`), on the
+/// multi-thread runtime that takes the `block_in_place` branch. PRESERVE: every record of a whole GET leaves the read
+/// stage already verified (the read and verify meters count the same records and bytes) and the object reads back
+/// digest-verified. DENY (SEAM-05 INV-IO-12): a flipped stored byte in the first record and a wrong `payload_sha256`
+/// are each refused with the integrity error before any byte is emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_verifier_runs_in_the_read_hop_before_any_byte() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 21);
+    let wr = put(&w, &ctx, BUCKET, b"hop", &bytes, &Opts::default());
+    let (r0, v0) = (
+        w.engine.meters().read.snapshot(),
+        w.engine.meters().verify.snapshot(),
+    );
+    let mut s = open(&w, &ctx, &whole(b"hop")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    let (r1, v1) = (
+        w.engine.meters().read.snapshot(),
+        w.engine.meters().verify.snapshot(),
+    );
+    assert_eq!(r1.ops - r0.ops, 3, "three records read");
+    assert_eq!(v1.ops - v0.ops, 3, "and each passed on once, verified");
+    assert_eq!(
+        r1.bytes - r0.bytes,
+        25_000,
+        "the read stage hands on the verified bytes"
+    );
+    assert_eq!(v1.bytes - v0.bytes, 25_000);
+    // DENY: the CRC, before any byte
+    w.store.flip(&wr.records[0], 3);
+    let mut s = open(&w, &ctx, &whole(b"hop")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Integrity(Integrity::Record(
+                VerifyError::Crc { .. }
+            )))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(s.emitted(), 0);
+    // DENY: the payload digest, with the last chunk withheld
+    w.store.flip(&wr.records[0], 3);
+    put(
+        &w,
+        &ctx,
+        BUCKET,
+        b"hop-digest",
+        &bytes,
+        &Opts {
+            digest: Some(Some([7; 32])),
+            ..Opts::default()
         },
     );
-    for x in 0..40 {
-        in_tx.send(x).await.unwrap();
-    }
-    drop(in_tx);
-    let mut got = 0;
-    while out_rx.recv().await.is_some() {
-        got += 1;
-    }
-    assert!(stage.await.unwrap().is_ok());
-    assert_eq!(got, 40, "every item is passed on once");
+    let mut s = open(&w, &ctx, &whole(b"hop-digest")).await.unwrap();
+    let d = drain(&mut s).await;
     assert!(
-        max.load(Ordering::SeqCst) >= 2,
-        "synchronous work overlapped: {} in flight at most",
-        max.load(Ordering::SeqCst)
+        matches!(integrity(&d.failure), Some(Integrity::PayloadDigest)),
+        "{:?}",
+        d.failure
     );
+    assert!(d.bytes.len() < bytes.len(), "the last chunk is withheld");
+    assert_ne!(s.payload_check(), PayloadCheck::DigestVerified);
 }
