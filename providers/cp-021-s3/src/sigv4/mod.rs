@@ -194,7 +194,7 @@ impl<'a> AuthHeader<'a> {
         self.signed_headers
     }
 
-    fn is_signed(&self, name: &[u8]) -> bool {
+    pub(crate) fn is_signed(&self, name: &[u8]) -> bool {
         self.signed_headers
             .split(|&c| c == b';')
             .any(|s| s.eq_ignore_ascii_case(name))

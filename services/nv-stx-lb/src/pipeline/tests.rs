@@ -604,19 +604,12 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 
 #[test]
 fn ct_s3_50_an_unserved_operation_is_501_before_any_lookup() {
-    // CopyObject (a PUT with `x-amz-copy-source`) is not PutObject and is not served
-    let copy = signed_at(
-        "PUT",
-        NAME,
-        "/own/k",
-        &[("content-length", "0"), ("x-amz-copy-source", "/own/src")],
-        OWNER_KEY,
-        SECRET,
-        0,
-    );
-    let (a, d) = one("p-del", world(), copy);
-    assert_refused(&a, 501, "NotImplemented", "CopyObject");
-    assert_eq!(a.stage, Stage::OpGate);
+    // GetObjectTagging (a GET with `tagging`) is not GetObject and is not served (with CopyObject served, every
+    // operation CP-021 classifies is in SERVED, so the unserved one is refused at parse, still before any lookup)
+    let tagging = signed_query_at("GET", NAME, "/own/k", "tagging", &[], OWNER_KEY, SECRET, 0);
+    let (a, d) = one("p-del", world(), tagging);
+    assert_refused(&a, 501, "NotImplemented", "GetObjectTagging");
+    assert_eq!(a.stage, Stage::Parse);
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
     let (a, _) = one("p-del-ok", world(), get_own());
     assert_authorized(&a, "GetObject");
@@ -2578,6 +2571,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::mpl_list::uploads_args(p).map(|_| ())
             } else if p.op() == O::ListParts {
                 nv_stx_cp_021_s3::mpl_list::parts_args(p).map(|_| ())
+            } else if p.op() == O::CopyObject {
+                // relayed as a GET of the source and a PUT of the destination, never normalized: CP-021's copy checks
+                nv_stx_cp_021_s3::adapter::copy_object_args(p).map(|_| ())
             } else {
                 adapter.normalize(p, &ev).map(|_| ())
             };
@@ -3520,6 +3516,19 @@ fn delete_objects(bucket: &str, akid: &str, secret: &str, body: &[u8], md5: &str
     )
 }
 
+/// A signed CopyObject of `src` (the `x-amz-copy-source` value) onto `dst` (the request path).
+fn copy_head(akid: &str, secret: &str, src: &str, dst: &str) -> Vec<u8> {
+    signed_at(
+        "PUT",
+        NAME,
+        dst,
+        &[("content-length", "0"), ("x-amz-copy-source", src)],
+        akid,
+        secret,
+        0,
+    )
+}
+
 /// The probe's accepted pair lists, one per accepted decision.
 type AcceptedPairs = Vec<Vec<(nv_stx_types::PolicyGuardKey, u64)>>;
 
@@ -3689,4 +3698,152 @@ fn delete_objects_body_refusals_come_before_any_decision() {
         d.policy_keys.lock().unwrap().is_empty(),
         "no ReadPolicyState for a refused body"
     );
+}
+
+fn resolve_calls(d: &Double) -> usize {
+    d.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| *m == double::RESOLVE_READ)
+        .count()
+}
+
+/// CopyObject (S1.13, SEAM-07 INV-S3-16): the source read (`s3:GetObject`) and the destination write (`s3:PutObject`)
+/// are decided separately, both buckets inside the endpoint's namespace, and the source is resolved only after both.
+/// DENY: a non-owner (its source read), another principal's source bucket, another principal's destination bucket, a key
+/// restricted to `s3:GetObject` (its destination write), and a source bucket of another namespace, which answers 404
+/// byte for byte as a bucket that exists nowhere. None of them resolves the source. PRESERVE: the owner's copy across
+/// its two buckets is authorized: both decisions pass, the source resolves once, and the request reaches the EXEC
+/// step (the 503 of no storage session in this harness).
+#[test]
+fn ct_s3_16_copy_decides_source_and_destination_separately_in_the_endpoints_namespace() {
+    let mut d = world().serving_plan();
+    d.buckets.push((A, b"theirs".to_vec(), OTHER));
+    // the caller's own bucket in namespace B (a valid name, so the copy source passes its form check)
+    d.buckets.push((B, b"inb".to_vec(), OWNER));
+    let (a, d) = answers(
+        "p-copy",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (
+                NAME,
+                copy_head(OTHER_KEY, OTHER_SECRET, "/own/src", "/own/dst"),
+            ),
+            (
+                NAME,
+                copy_head(OWNER_KEY, SECRET, "/theirs/src", "/own/dst"),
+            ),
+            (
+                NAME,
+                copy_head(OWNER_KEY, SECRET, "/own/src", "/theirs/dst"),
+            ),
+            (
+                NAME,
+                copy_head(GET_ONLY_KEY, SECRET, "/own/src", "/own/dst"),
+            ),
+            (NAME, copy_head(OWNER_KEY, SECRET, "/inb/src", "/own/dst")),
+            (
+                NAME,
+                copy_head(OWNER_KEY, SECRET, "/nowhere/src", "/own/dst"),
+            ),
+            (NAME, copy_head(OWNER_KEY, SECRET, "/own/src", "/own2/dst")),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner's source read");
+    assert_refused(&a[1], 403, "AccessDenied", "another principal's source");
+    assert_refused(
+        &a[2],
+        403,
+        "AccessDenied",
+        "another principal's destination",
+    );
+    assert_refused(
+        &a[3],
+        403,
+        "AccessDenied",
+        "a GetObject-only key's destination write",
+    );
+    for denied in &a[..4] {
+        assert_eq!(denied.code, auz::AUZ_DENIED);
+    }
+    assert_eq!(a[4].code, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(a[4].response.status, 404);
+    assert_eq!(
+        masked(&a[4]),
+        masked(&a[5]),
+        "a source bucket of another namespace answers as an absent one"
+    );
+    assert_authorized(&a[6], "the owner's copy within its namespace");
+    assert_eq!(
+        resolve_calls(&d),
+        1,
+        "only the allowed copy resolves its source"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope binds A"
+    );
+}
+
+/// CopyObject's source counts only when signed (XO, #818; SEAM-07 INV-S3-02). DENY: a validly signed copy whose
+/// `x-amz-copy-source` was added after signing (outside `SignedHeaders`, as a proxy could inject it) is 403
+/// SignatureDoesNotMatch at the op gate, with no credential lookup, no decision and no resolution. PRESERVE: the same
+/// copy with the source signed is authorized.
+#[test]
+fn ct_s3_16_an_unsigned_copy_source_is_refused_before_any_lookup() {
+    let mut unsigned = signed_at(
+        "PUT",
+        NAME,
+        "/own/dst",
+        &[("content-length", "0")],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let at = unsigned.len() - 2;
+    unsigned.splice(at..at, b"x-amz-copy-source: /own/src\r\n".iter().copied());
+    let (a, d) = one("p-copy-unsigned", world().serving_plan(), unsigned);
+    assert_refused(&a, 403, "SignatureDoesNotMatch", "an unsigned copy source");
+    assert_eq!(a.code, s3_codes::S3_SIGNATURE_MISMATCH);
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        0,
+        "refused before any lookup"
+    );
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 0);
+    assert_eq!(resolve_calls(&d), 0);
+    let (a, d) = one(
+        "p-copy-signed",
+        world().serving_plan(),
+        copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
+    );
+    assert_authorized(&a, "a signed copy source");
+    assert_eq!(resolve_calls(&d), 1);
+}
+
+/// CopyObject's source is resolved from metadata alone: DENY a missing source key is 404 `NoSuchKey` (no EXEC session
+/// needed, as a HEAD's miss); PRESERVE the same copy of a released source is authorized.
+#[test]
+fn ct_s3_16_a_missing_copy_source_is_no_such_key() {
+    let d = world();
+    d.resolve_codes
+        .lock()
+        .unwrap()
+        .push(err::ERR_CONCEALED_NOT_FOUND);
+    let (a, _) = one(
+        "p-copy-miss",
+        d,
+        copy_head(OWNER_KEY, SECRET, "/own/gone", "/own/dst"),
+    );
+    assert_refused(&a, 404, "NoSuchKey", "a missing source key");
+    let (a, d) = one(
+        "p-copy-ok",
+        world().serving_plan(),
+        copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
+    );
+    assert_authorized(&a, "a released source");
+    assert_eq!(resolve_calls(&d), 1);
 }

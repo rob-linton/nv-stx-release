@@ -298,6 +298,16 @@ pub enum SuccessOutcome<'a> {
     /// `DeleteObject` of an unversioned bucket's key (XO ruling R2): `204` with no body and no version header, also
     /// for a key that did not exist (S3 semantics).
     DeleteObject,
+    /// `CopyObject` (§3.16, same namespace): `200` with the `CopyObjectResult` document (the destination's ETag and
+    /// time), sent only once the destination is committed.
+    CopyObject {
+        /// The destination's ETag as storage stored it (already quoted).
+        etag: &'a [u8],
+        /// The destination's last-modified time, Unix milliseconds.
+        last_modified_ms: u64,
+        /// The destination's public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
 }
 
 /// The endpoint's lifecycle state as the lb read it (SEAM-12 §3.8.1 `EndpointState`, copied value for value; this

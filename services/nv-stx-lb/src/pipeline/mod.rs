@@ -57,6 +57,7 @@ pub(crate) mod authn;
 pub(crate) mod authz;
 pub(crate) mod clock;
 pub(crate) mod connection;
+mod copy;
 mod counted;
 mod create_bucket;
 mod delete_objects;
@@ -95,7 +96,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// `NoSuchUpload`, never 501), and the relay hands them to `multipart`.
 /// The two pilot multipart listings are served like LIST: their oracles are CP-021's `mpl_list::uploads_args` and
 /// `parts_args`, and `mpl_list` answers them with one C2 page each, never relayed.
-pub(crate) const SERVED: [S3OperationId; 17] = [
+/// CopyObject likewise (S1.13, same namespace): its oracle is CP-021's `copy_object_args`, and it is relayed as a GET of
+/// the source and a PUT of the destination (`copy`), never normalized as one operation.
+pub(crate) const SERVED: [S3OperationId; 18] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -113,6 +116,7 @@ pub(crate) const SERVED: [S3OperationId; 17] = [
     S3OperationId::AbortMultipartUpload,
     S3OperationId::ListMultipartUploads,
     S3OperationId::ListParts,
+    S3OperationId::CopyObject,
 ];
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -484,6 +488,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
+        // Per SEAM-07 §3.16, CopyObject's source form, refused headers and body, before any lookup
+        let copy_source = if p.op() == S3OperationId::CopyObject {
+            match nv_stx_cp_021_s3::adapter::copy_object_args(&p) {
+                Ok(s) => Some(s),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -614,6 +627,30 @@ impl<C: MonotonicClock> Pipeline<C> {
                     streamed: None,
                 },
                 Err(e) => fail(e, Stage::List),
+            };
+        }
+        // 6b. CopyObject: two decisions (source read, destination write), then a GET and a PUT of its own
+        if let Some(source) = copy_source.as_ref() {
+            let c = copy::Copy {
+                p: &p,
+                endpoint: &ep.binding,
+                ev,
+                grant: verified.grant,
+                restriction: verified.restriction.as_ref(),
+                header: &header,
+                source,
+            };
+            return match self.copy(c).await {
+                Ok(response) => Answer {
+                    response,
+                    head_only: target.head_only,
+                    keep_alive,
+                    stage: Stage::Served,
+                    code: AnswerCode(None),
+                    op: Some(p.op()),
+                    streamed: None,
+                },
+                Err((e, stage)) => fail(e, stage),
             };
         }
         let Some(bucket) = p.bucket() else {

@@ -1,0 +1,485 @@
+//! Same-namespace CopyObject (S1.13, WP-D0-13 task 4; SEAM-07 §3.16): a read of the source and a write of the
+//! destination, each authorized, minted, issued and relayed as its own operation, through the paths a GET and a PUT
+//! take. No record is shared between the two (no reuse pin exists yet, SEAM-05 INV-IO-13): the destination is a fresh
+//! version with its own generation, written by the storage PUT path and its publication gates (§3.16 "COPY passes the
+//! destination PUT gates").
+//!
+//! 1. CP-021's `copy_object_args` checked the source's form before any lookup (the op gate).
+//! 2. Both buckets resolve inside the request's own namespace (the SNI binding's): a source in another namespace is
+//!    never named, so it is not found (SEAM-07 INV-S3-16, "No native cross-namespace copy").
+//! 3. Two decisions: `s3:GetObject` on the source key, `s3:PutObject` on the destination key, each read, decided and
+//!    accepted on its own (SEAM-14 §3.10; MVP §7 L528 "evaluated separately"), and two authorities.
+//! 4. The source's current version is resolved (C2), its bytes read under an `ObjectRead` token for that generation.
+//! 5. The destination is written under an `ObjectStage` token and a fresh lb-minted generation, then committed with
+//!    the permit over the bytes read (their MD5 and SHA-256).
+//!
+//! Pilot limits: the bytes are gathered whole, so a source over [`COPY_LIMIT`] is refused (`501`); CopyObject's own
+//! limit (5 GiB, OD-S3-20) is above it.
+
+use md5::{Digest as _, Md5};
+use nv_stx_auth::capability::CapKind;
+use nv_stx_cp_021_s3::adapter::CopySource;
+use nv_stx_cp_021_s3::ingest::IngestHasher;
+use nv_stx_errors::{dep, err, io};
+use nv_stx_kernel::authority::capability::op as cap_op;
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_kernel::ids;
+use nv_stx_locks::time::MonotonicClock;
+use nv_stx_metadata::lb_adapter::LbReadPlan;
+use nv_stx_rpc::exec::client::ResolvedHead;
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_s3::adapter::{
+    ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
+};
+use nv_stx_s3::op::{
+    BodyPlan, Conditions, GetArgs, NormalizedOperation, OperationArgs, PutArgs, S3OperationId,
+    VerifiedRequestEvidence,
+};
+use nv_stx_s3::sigv4::EndpointBindingRef;
+use nv_stx_types::context::{AccessClass, ObjectTarget, RequestContext};
+use nv_stx_types::handle::ByteRange;
+use nv_stx_types::id::{
+    InternalGenerationId, InternalGenerationKind, RequestKind, ScopedCapabilityKind,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::scope::BucketScope;
+use nv_stx_types::{Cbe as _, PublicVersionSelector};
+use zeroize::Zeroizing;
+
+use super::authn::GrantFacts;
+use super::authz::{self, Decided};
+use super::exec::{DispatchParts, ExecClient, GetOut, INLINE_WINDOW};
+use super::relay::{
+    Relay, VALIDATED_FRAMING_LENGTH, domain, envelope_scope, evidence, exec_err, issue_object, pins,
+};
+use super::{Pipeline, Stage};
+
+/// The largest source a pilot copy gathers whole (the GET's former whole-object bound; a GET now streams).
+pub(crate) const COPY_LIMIT: u64 = 256 * 1024 * 1024;
+use crate::meta::MetaHeader;
+use crate::serve::respond::Entropy;
+
+/// One CopyObject past authentication.
+pub(super) struct Copy<'a, 'p> {
+    /// The parsed request (the destination is its bucket and key).
+    pub(super) p: &'a ParsedRequest<'p>,
+    /// The endpoint the request arrived on.
+    pub(super) endpoint: &'a EndpointBindingRef,
+    /// CP-021's evidence.
+    pub(super) ev: &'a VerifiedRequestEvidence,
+    /// The verified grant's binding.
+    pub(super) grant: GrantFacts,
+    /// The verified grant's restriction.
+    pub(super) restriction: Option<&'a nv_stx_s3::sigv4::CredentialRestrictionView>,
+    /// The request's META header.
+    pub(super) header: &'a MetaHeader,
+    /// The source CP-021 parsed at the op gate.
+    pub(super) source: &'a CopySource,
+}
+
+/// One side of a copy: its decision and the authority built from it.
+struct Side {
+    decided: Decided,
+    authority: AuthenticatedNamespaceAuthority,
+}
+
+type Failed = (S3Error, Stage);
+
+fn at(stage: Stage) -> impl Fn(S3Error) -> Failed {
+    move |e| (e, stage)
+}
+
+fn internal(stage: Stage) -> Failed {
+    (S3Error::code(err::ERR_INTERNAL), stage)
+}
+
+impl<C: MonotonicClock> Pipeline<C> {
+    /// One decision and its authority, for `op` on `bucket`/`key` in the request's namespace (mod.rs steps 6-7).
+    async fn copy_side(
+        &self,
+        c: &Copy<'_, '_>,
+        op: S3OperationId,
+        bucket: &[u8],
+        key: &[u8],
+    ) -> Result<Side, Failed> {
+        let parts = authz::DecideParts {
+            endpoint: c.endpoint,
+            cluster: self.cluster,
+            op,
+            key: Some(key),
+            evidence: c.ev,
+            grant: c.grant,
+            restriction: c.restriction,
+        };
+        // SEAM-14 INV-AUZ-21: each side is read, decided and accepted on its own, in the endpoint's namespace
+        let decided =
+            match authz::read_policy_state(&self.meta, c.header, c.ev, bucket, Some(key)).await {
+                Ok(answer) => authz::decide(&parts, &answer),
+                Err(code) => Err(code),
+            }
+            .map_err(|code| (S3Error::code(code), Stage::Authz))?;
+        let authority = AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted)
+            .map_err(|r| {
+                let code = authz::authority_code(r);
+                let stage = if code == dep::DEP_NOT_READY {
+                    Stage::Authorized
+                } else {
+                    Stage::Authz
+                };
+                (S3Error::code(code), stage)
+            })?;
+        Ok(Side { decided, authority })
+    }
+
+    /// One CopyObject: both decisions, then the read and the write on one EXEC session.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders, with the stage it failed at.
+    pub(super) async fn copy(&self, c: Copy<'_, '_>) -> Result<S3Response, Failed> {
+        let (Some(dst_bucket), Some(dst_key)) = (c.p.bucket(), c.p.key()) else {
+            tracing::error!("a CopyObject without a destination passed parse_head");
+            return Err(internal(Stage::Authz));
+        };
+        // SEAM-07 INV-S3-16: source read and destination write are authorized separately, both decided before any
+        // byte moves
+        let src = self
+            .copy_side(
+                &c,
+                S3OperationId::GetObject,
+                &c.source.bucket,
+                &c.source.key,
+            )
+            .await?;
+        let dst = self
+            .copy_side(&c, S3OperationId::PutObject, dst_bucket, dst_key)
+            .await?;
+        // the source version, pinned from metadata alone (a miss is NoSuchKey with no EXEC session, as a HEAD's)
+        let plan = self
+            .copy_source_plan(&c, &src)
+            .await
+            .map_err(at(Stage::Relay))?;
+        let Some(pool) = self.exec.as_ref() else {
+            // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+            return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
+        };
+        let exec = pool.pick();
+        let bytes = self
+            .copy_read(&exec, &c, &src, &plan)
+            .await
+            .map_err(at(Stage::Relay))?;
+        let committed = self
+            .copy_write(&exec, &c, &dst, dst_bucket, dst_key, &bytes)
+            .await
+            .map_err(at(Stage::Relay))?;
+        // the qualified time after the commit; the stored time is storage's, at most this request's duration apart
+        let now = self
+            .clock
+            .as_ref()
+            .and_then(super::clock::BedClock::now)
+            .and_then(|n| u64::try_from(n.upper().as_millis()).ok())
+            .ok_or_else(|| internal(Stage::Served))?;
+        let version = (!committed.public_version_id.is_empty())
+            .then_some(committed.public_version_id.as_slice());
+        Ok(self.adapter.render_success(
+            SuccessOutcome::CopyObject {
+                etag: &committed.etag,
+                last_modified_ms: now,
+                version_id: version,
+            },
+            &c.header.request_id,
+        ))
+    }
+
+    /// The request context of one side: from that side's authority alone, for its bucket and key (SEAM-02 INV-DM-09),
+    /// under the request id and deadline of `header`, the side's own envelope header.
+    fn copy_context(
+        header: &MetaHeader,
+        side: &Side,
+        exec: &ExecClient,
+        key: &ObjectKey,
+        read: bool,
+    ) -> Result<std::sync::Arc<RequestContext>, S3Error> {
+        let peer = exec.peer();
+        let scope = *side.authority.scope();
+        let bucket = side.decided.bucket.clone();
+        mint_request_context(
+            &side.authority,
+            &LocalService {
+                issuer: peer.own_admission.service,
+                admission: peer.own_admission,
+            },
+            RequestParts {
+                request_id: header.request_id,
+                target_scope: scope,
+                operation: if read {
+                    cap_op::GET_OBJECT
+                } else {
+                    cap_op::PUT_OBJECT
+                },
+                access: if read {
+                    AccessClass::Read
+                } else {
+                    AccessClass::Write
+                },
+                bucket: Some(OwnedBucket {
+                    scope: BucketScope {
+                        ns: scope,
+                        bucket: bucket.bucket,
+                    },
+                    context: bucket,
+                }),
+                object: Some(ObjectTarget::Unresolved {
+                    key: key.clone(),
+                    selector: PublicVersionSelector::Current,
+                }),
+                authorized_range: None,
+                writer: None,
+                placement: None,
+                deadline: header.deadline,
+            },
+        )
+        .map_err(domain)
+    }
+
+    /// The dispatch parts of one side, its operation and its capability.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one issuance's inputs, each from its own source"
+    )]
+    fn copy_parts(
+        c: &Copy<'_, '_>,
+        side: &Side,
+        exec: &ExecClient,
+        ctx: &RequestContext,
+        op: &NormalizedOperation,
+        kind: CapKind,
+        generation: (Option<InternalGenerationId>, Option<InternalGenerationId>),
+        range: ByteRange,
+    ) -> Result<DispatchParts, S3Error> {
+        let peer = exec.peer();
+        let encoded =
+            nv_stx_s3::wire::encode_operation(op).map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let capability_id = ids::mint::<ids::Lb, ScopedCapabilityKind>(&mut Entropy::new())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        // this side's authority was built by `from_s3` from its own accepted decision (`copy_side`)
+        let token = issue_object(
+            ctx,
+            &side.decided,
+            &side.authority,
+            peer,
+            capability_id,
+            generation,
+            range,
+            kind,
+        )?;
+        Ok(DispatchParts {
+            op: encoded,
+            context: ctx.to_claim().to_cbe_vec(),
+            capability: Zeroizing::new(token.into_token()),
+            capability_id: *capability_id.as_bytes(),
+            evidence: evidence(c.p, c.ev),
+            pins: pins(&side.decided, c.header.config_generation.get()),
+            // SEAM-14 INV-AUZ-68: this side's accepted guard set, exactly as accepted
+            policy_guards: side.decided.accepted.guard_bytes().to_vec(),
+        })
+    }
+
+    /// The source's current version (C2), refused unless it is a released object version within the pilot's limit.
+    async fn copy_source_plan(&self, c: &Copy<'_, '_>, src: &Side) -> Result<LbReadPlan, S3Error> {
+        let scope = *src.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &src.decided.view),
+            ..c.header.clone()
+        };
+        let r = Relay {
+            p: c.p,
+            ev: c.ev,
+            decided: &src.decided,
+            authority: &src.authority,
+            header: c.header,
+            key: None,
+            // the relay writes no response head for a copy
+            close: false,
+        };
+        // SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"): a released object version,
+        // else NoSuchKey or 403, before a read capability exists
+        let plan = self.resolve_current(&r, &eh, scope, &c.source.key).await?;
+        if plan.logical_length > COPY_LIMIT {
+            return Err(S3Error::code(err::ERR_UNSUPPORTED));
+        }
+        Ok(plan)
+    }
+
+    /// The source's pinned version, read whole (SEAM-05 INV-IO-28: one pinned generation).
+    async fn copy_read(
+        &self,
+        exec: &ExecClient,
+        c: &Copy<'_, '_>,
+        src: &Side,
+        plan: &LbReadPlan,
+    ) -> Result<Vec<u8>, S3Error> {
+        let key = ObjectKey::from_wire_bytes(&c.source.key)
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let total = plan.logical_length;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        // SEAM-08 §3.9: ReserveCredits and Dispatch are idempotent on (request_id, route_attempt), so the source read
+        // is a delegated request of its own: a request id the lb mints for it, never the client's, which the
+        // destination write carries (the bed showed the write's reservation declined when both shared it). The
+        // trace stays the client request's
+        let read_id = ids::mint::<ids::Lb, RequestKind>(&mut Entropy::new())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        tracing::debug!(
+            req = %c.header.request_id.to_text(),
+            read = %read_id.to_text(),
+            "copy: the source read's request"
+        );
+        let scope = *src.authority.scope();
+        let eh = MetaHeader {
+            request_id: read_id,
+            scope: envelope_scope(&scope, &src.decided.view),
+            ..c.header.clone()
+        };
+        let ctx = Self::copy_context(&eh, src, exec, &key, true)?;
+        let bucket = String::from_utf8(c.source.bucket.clone())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let op = NormalizedOperation {
+            op: S3OperationId::GetObject,
+            request_id: read_id,
+            evidence: c.ev.clone(),
+            bucket,
+            key,
+            version: PublicVersionSelector::Current,
+            args: OperationArgs::GetObject(GetArgs { range: None }),
+            body: BodyPlan::None,
+            required_capabilities: Vec::new(),
+            conditions: Conditions::default(),
+        };
+        let range = ByteRange::new(0, total).ok_or_else(|| S3Error::code(err::ERR_INTERNAL))?;
+        let parts = Self::copy_parts(
+            c,
+            src,
+            exec,
+            &ctx,
+            &op,
+            CapKind::ObjectRead,
+            (None, Some(plan.generation)),
+            range,
+        )?;
+        let target = px::ReadTarget {
+            bucket: src.decided.bucket.bucket.as_bytes().to_vec(),
+            key: c.source.key.clone(),
+            generation: plan.generation.as_bytes().to_vec(),
+            range: Some(px::ByteRange {
+                start: 0,
+                end_exclusive: total,
+            }),
+        };
+        let head = ResolvedHead {
+            internal_generation: plan.generation.as_bytes().to_vec(),
+            length: total,
+            etag: Vec::new(),
+        };
+        // the source's bytes are buffered (no response head): they become the destination's body, never the client's
+        let mut bytes = Vec::new();
+        let mut out = GetOut::new(&mut bytes, Vec::new());
+        exec.get(&eh, parts, target, head, 0, total, &mut out)
+            .await
+            .map_err(exec_err)?;
+        if u64::try_from(bytes.len()).ok() != Some(total) {
+            tracing::error!("a copy source read returned another length than its pinned version's");
+            return Err(S3Error::code(io::IO_INTEGRITY_FAILURE));
+        }
+        Ok(bytes)
+    }
+
+    /// The destination, written through the storage PUT path with a fresh generation and committed with the permit
+    /// over exactly `bytes`.
+    async fn copy_write(
+        &self,
+        exec: &ExecClient,
+        c: &Copy<'_, '_>,
+        dst: &Side,
+        bucket_name: &[u8],
+        key_bytes: &[u8],
+        bytes: &[u8],
+    ) -> Result<super::exec::Committed, S3Error> {
+        let peer = exec.peer();
+        let key =
+            ObjectKey::from_wire_bytes(key_bytes).map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let scope = *dst.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &dst.decided.view),
+            ..c.header.clone()
+        };
+        let len = u64::try_from(bytes.len()).map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let ctx = Self::copy_context(&eh, dst, exec, &key, false)?;
+        let bucket = String::from_utf8(bucket_name.to_vec())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let op = NormalizedOperation {
+            op: S3OperationId::PutObject,
+            request_id: c.header.request_id,
+            evidence: c.ev.clone(),
+            bucket,
+            key,
+            version: PublicVersionSelector::Current,
+            args: OperationArgs::PutObject(PutArgs {
+                content_length: len,
+                content_md5: None,
+                content_type: None,
+                user_metadata: Vec::new(),
+            }),
+            body: BodyPlan::Relay {
+                declared_length: len,
+            },
+            required_capabilities: Vec::new(),
+            conditions: Conditions::default(),
+        };
+        // SEAM-08 INV-RPC-37: the lb kernel mints the destination's generation with its token, never reused from the
+        // source (SEAM-05 INV-IO-03)
+        let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut Entropy::new())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let range = ByteRange::new(0, len).ok_or_else(|| S3Error::code(err::ERR_INTERNAL))?;
+        let parts = Self::copy_parts(
+            c,
+            dst,
+            exec,
+            &ctx,
+            &op,
+            CapKind::ObjectStage,
+            (Some(generation), None),
+            range,
+        )?;
+        let mut put = exec
+            .begin_put(
+                &eh,
+                parts,
+                dst.decided.bucket.bucket.as_bytes().to_vec(),
+                key_bytes.to_vec(),
+                len,
+                *generation.as_bytes(),
+            )
+            .await
+            .map_err(exec_err)?;
+        let mut md5 = Md5::new();
+        let mut sha = IngestHasher::new(false);
+        for window in bytes.chunks(INLINE_WINDOW) {
+            md5.update(window);
+            sha.absorb(window);
+            put.post(window).await.map_err(exec_err)?;
+        }
+        let (sha256, hashed) = sha.finish();
+        if hashed != len {
+            return Err(S3Error::code(err::ERR_INTERNAL));
+        }
+        let md5: [u8; 16] = <[u8; 16]>::try_from(md5.finalize().as_slice())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        // SEAM-05 INV-IO-19: the permit carries the length and digest of exactly the bytes posted; storage matches its own
+        put.finish(peer, md5, sha256, VALIDATED_FRAMING_LENGTH)
+            .await
+            .map_err(exec_err)
+    }
+}

@@ -69,7 +69,7 @@ pub(super) const BODY_PROGRESS: std::time::Duration = BODY_IDLE;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// SEAM-05 `ValidatedChecks` (SEAM-08 permit `validated`): framing complete, declared length == actual length.
-const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
+pub(super) const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
 /// `STREAM_SIGNATURE`: every aws-chunked chunk signature checked.
 const VALIDATED_STREAM_SIGNATURE: u32 = 0b0100;
 /// `TRAILER` and `CHECKSUMS`: an aws-chunked `-TRAILER` body's trailer parsed (and, signed, its signature checked) and
@@ -317,6 +317,59 @@ pub(super) fn issue_bucket(
     Ok((capability_id, token.into_token()))
 }
 
+/// One object capability (a kind of the kernel's issue table) for the session's storage worker, over `decided`'s
+/// accepted guard set: the lb's one object issuance site, called by the relay and by CopyObject's two sides, each only
+/// after `from_s3` built `authority` from that same decision.
+///
+/// # Errors
+/// `AUZ_CAPABILITY_INVALID` when the kernel refuses, `ERR_INTERNAL` for a kind outside the table.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one issuance's inputs, each from its own source"
+)]
+pub(super) fn issue_object(
+    ctx: &nv_stx_types::context::RequestContext,
+    decided: &Decided,
+    authority: &AuthenticatedNamespaceAuthority,
+    peer: &ExecPeer,
+    capability_id: nv_stx_types::id::ScopedCapabilityId,
+    (write, read): (
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<nv_stx_types::id::InternalGenerationId>,
+    ),
+    range: ByteRange,
+    kind: CapKind,
+) -> Result<capability::IssuedCapability, S3Error> {
+    // a row is the kind's for this operation: ObjectStage serves a PUT and three multipart steps
+    let ops = capability::issue_row(kind, ctx.operation())
+        .map(|row| row.ops)
+        .ok_or_else(|| code(err::ERR_INTERNAL))?;
+    // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
+    capability::issue(
+        &IssueRequest {
+            ctx,
+            accepted: &decided.accepted,
+            authority,
+            write_generation: write,
+            read_generation: read,
+            range,
+            kind,
+            ops,
+            holder: holder(peer),
+            issuer: peer.own,
+            provider_profile: decided.view.storage_provider_profile_generation,
+            plugin_binding: None,
+            // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
+            issued_at_ms: 0,
+            ttl_ms: None,
+            io: None,
+        },
+        capability_id,
+        &peer.cap_key,
+    )
+    .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
+}
+
 /// The capability holder: the session's storage worker, as verified at HELLO_ACK (SEAM-14 §3.15, K3).
 pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
     let s = &peer.storage;
@@ -358,7 +411,7 @@ impl<C: MonotonicClock> Pipeline<C> {
 
     /// C2 `ResolveRead` of the key's current version, refused unless it is a released object version: a miss or a
     /// current delete marker is `404 NoSuchKey`, an unreleased version `403`.
-    async fn resolve_current(
+    pub(super) async fn resolve_current(
         &self,
         r: &Relay<'_, '_>,
         eh: &MetaHeader,
@@ -547,34 +600,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                           read: Option<nv_stx_types::id::InternalGenerationId>,
                           range: ByteRange,
                           kind: CapKind| {
-            // a row is the kind's for this operation: ObjectStage serves a PUT and three multipart steps
-            let ops = capability::issue_row(kind, ctx.operation())
-                .map(|row| row.ops)
-                .ok_or_else(|| code(err::ERR_INTERNAL))?;
-            // SEAM-14 INV-AUZ-21: issued only here, after `from_s3` built the authority from the accepted decision
-            capability::issue(
-                &IssueRequest {
-                    ctx: &ctx,
-                    accepted: &r.decided.accepted,
-                    authority: r.authority,
-                    write_generation: write,
-                    read_generation: read,
-                    range,
-                    kind,
-                    ops,
-                    holder: holder(peer),
-                    issuer: peer.own,
-                    provider_profile: r.decided.view.storage_provider_profile_generation,
-                    plugin_binding: None,
-                    // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
-                    issued_at_ms: 0,
-                    ttl_ms: None,
-                    io: None,
-                },
+            issue_object(
+                &ctx,
+                r.decided,
+                r.authority,
+                peer,
                 capability_id,
-                &peer.cap_key,
+                (write, read),
+                range,
+                kind,
             )
-            .map_err(|_| code(auz::AUZ_CAPABILITY_INVALID))
         };
         if multipart.is_some() {
             let m = super::multipart::Step {
