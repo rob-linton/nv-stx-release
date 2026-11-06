@@ -1880,6 +1880,52 @@ struct MetaInflight {
     pending: usize,
 }
 
+/// Where one started META call's response goes. Dropped unsent (the host dropped its `done` without calling it, as a
+/// panicking task does while it unwinds), it answers the stream `ERR_INTERNAL`: a client stream never hangs on a call
+/// that cannot finish, and the session's count of unanswered calls still goes down (pilot review M2).
+struct MetaAnswer {
+    to: Option<(
+        std::sync::mpsc::Sender<MetaDoneItem>,
+        Arc<std::os::unix::net::UnixStream>,
+    )>,
+    stream_id: u64,
+    wire: u32,
+}
+
+impl MetaAnswer {
+    fn send(mut self, served: Result<Zeroizing<Vec<u8>>, MetaFailure>) {
+        let Some((tx, waker)) = self.to.take() else {
+            return;
+        };
+        let encoded = meta_encode(meta_outcome(self.wire, served));
+        // a session that ended dropped its receiver: the response is wiped with the failed send
+        if tx.send((self.stream_id, encoded)).is_ok() {
+            // one pending byte is enough to wake the session; a full pipe already will
+            let _ = std::io::Write::write(&mut &*waker, &[1]);
+        }
+    }
+}
+
+impl Drop for MetaAnswer {
+    fn drop(&mut self) {
+        if self.to.is_some() {
+            tracing::error!(
+                stream = self.stream_id,
+                method = self.wire,
+                "storage: a META call ended without an answer; the stream is answered ERR_INTERNAL"
+            );
+            let unsent = MetaAnswer {
+                to: self.to.take(),
+                stream_id: self.stream_id,
+                wire: self.wire,
+            };
+            unsent.send(Err(MetaFailure::Failed(
+                NvStxError::builder(err::ERR_INTERNAL).build(),
+            )));
+        }
+    }
+}
+
 /// How long a stopping session waits for its unanswered META calls (the host's own per-call bound).
 const META_DRAIN: Duration = Duration::from_secs(5);
 
@@ -1912,23 +1958,18 @@ impl MetaInflight {
             Ok(c) => c,
             Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
         };
-        let tx = self.tx.clone();
-        let waker = Arc::clone(&self.waker);
-        let wire = call.wire_method;
+        let answer = MetaAnswer {
+            to: Some((self.tx.clone(), Arc::clone(&self.waker))),
+            stream_id,
+            wire: call.wire_method,
+        };
         self.pending = self.pending.saturating_add(1);
         Arc::clone(host).spawn_meta(
             call.peer,
             call.method,
             call.body,
             call.budget,
-            Box::new(move |served| {
-                let encoded = meta_encode(meta_outcome(wire, served));
-                // a session that ended dropped its receiver: the response is wiped with the failed send
-                if tx.send((stream_id, encoded)).is_ok() {
-                    // one pending byte is enough to wake the session; a full pipe already will
-                    let _ = std::io::Write::write(&mut &*waker, &[1]);
-                }
-            }),
+            Box::new(move |served| answer.send(served)),
         );
         true
     }
@@ -3397,6 +3438,77 @@ mod tests {
             let expected = want.remove(&h.stream_id()).expect("one answer per stream");
             assert_eq!(r.body, Some(Body::LbReadPlan(expected)));
         }
+    }
+
+    /// Pilot review M2 (XO): a META task that panics never leaves its stream hanging. The host's task panics while it
+    /// holds `done`; the stream is answered `ERR_INTERNAL` (status non-OK, no body), and the session's count of
+    /// unanswered calls goes back to zero.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_panicking_meta_task_answers_its_stream_err_internal() {
+        struct Panics;
+        impl MetaServe for Panics {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                _: u16,
+                _: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                panic!("the adapter panics");
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let (me, peer) = pair("meta-panics");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let env = envelope(meta::method::RESOLVE_READ, b"x".to_vec()).encode_to_vec();
+        let len = u32::try_from(env.len()).expect("len");
+        let req =
+            FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &env[..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let host: Arc<dyn MetaServe> = Arc::new(Panics);
+        let mut q = MetaInflight::new().expect("the wake pair");
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        let env = proto::Envelope::decode(conn.body(n));
+        conn.wipe(n);
+        assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        let packet = recv_packet(&peer);
+        let (h, body) = frame::decode_datagram(&packet, lb.decode_limits()).expect("frame");
+        assert_eq!((h.frame_type(), h.stream_id()), (FrameType::Response, id));
+        let r = decode(body);
+        assert_ne!(r.status, RpcStatus::Ok.to_wire());
+        assert_eq!(code_of(&r), "ERR_INTERNAL");
+        assert!(r.body.is_none());
     }
 
     /// A Ready-free connection for the send-path tests (no session state is read by a send).
