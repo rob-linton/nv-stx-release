@@ -121,7 +121,13 @@ pub(super) fn accepted_for(principal: PrincipalId, scope: NamespaceScope) -> Acc
         std::num::NonZeroU64::new(CREDENTIAL_GEN).unwrap(),
     )])
     .unwrap();
-    AcceptedDecision::for_test(guards, principal, scope, [0; 32])
+    AcceptedDecision::for_test(
+        guards,
+        principal,
+        scope,
+        [0; 32],
+        "s3:GetObject".parse().unwrap(),
+    )
 }
 
 /// The fixture request's acceptance: its principal, in namespace NS.
