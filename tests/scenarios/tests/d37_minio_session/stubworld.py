@@ -172,7 +172,7 @@ def build(d, opts):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
                                   "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip"]),
-                        ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo"])):
+                        ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo", "getent"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
         os.makedirs(os.path.join(stub, host, "home"), exist_ok=True)
@@ -323,6 +323,10 @@ def build(d, opts):
         # stage A on (D1): a pinned dummy fio on the workstation; the card runs the stub `fio` staged in its place
         exe(os.path.join(b, "fio"), "#!/bin/sh\necho fio-dummy\n")
         c.update({"fio": os.path.join(b, "fio"), "fio_sha256": sha256(os.path.join(b, "fio"))})
+    write(os.path.join(fr, "etc", "hosts"), "127.0.0.1 localhost\n" + o.get("hosts_extra", "")
+          + ("::1 ip6-localhost" if o.get("hosts_no_eol") else ""))  # H2: a last line with no newline
+    if o.get("arm") == "nvstx":
+        nvstx_build(d, o, c, b, stage, sh)
     os.makedirs(c["local_tmp"], exist_ok=True)
     if o.get("local_tmp_exists"):
         # a directory of the same name that this session did not create: refused, and never removed
@@ -335,6 +339,51 @@ def build(d, opts):
     if o.get("pool_hold"):
         write(c["pool_hold"], json.dumps({"why": "an earlier session"}))
     write(os.path.join(d, "config.json"), json.dumps(c, indent=1))
+
+
+NVSTX_NAME = "g1-test.nvstx.internal"
+NVSTX_SSM = "/nottracked/nv-stx/bed/dev-t1"
+NVSTX_SECRET_VALUES = {"s3-credential-seal-1": "a1" * 32, "cp019-token-root-1": "b2" * 32,
+                       "s3-test-secret-1": "StubS3TestSecretValue0000000000000000000"}
+NVSTX_KEY_ID = "NXSTUBKEYID000000000"
+
+
+def nvstx_build(d, o, c, b, stage, sh):
+    """The nv-stx arm's bed (`arm: nvstx`): the config's arm keys (the MinIO keys removed), dummy binaries with release
+    aarch64 bin records, pinned stand-ins for PD and TiKV (the pins file names them), the bed tools, the three bed
+    secrets in the stub parameter store, an R07-S2 register row, and the stub wrapper, launcher and bed-meta staged in
+    place of the real ones on the card."""
+    for k in ("minio_arm64", "mc_arm64", "mc_amd64"):
+        c.pop(k, None)
+    for n in ("nv-stx-lb", "nv-stx-storage", "pd-server", "tikv-server"):
+        exe(os.path.join(b, n), f"#!/bin/sh\necho {n}\n")
+    for role in ("lb", "storage"):
+        rec = {"profile": "release", "artifact_kind": "bin", "package": f"nv-stx-{role}",
+               "target": "aarch64-unknown-linux-gnu", "features": ["bed-file-identity", "generic"],
+               "binary": {"sha256": sha256(os.path.join(b, f"nv-stx-{role}"))}}
+        write(os.path.join(d, f"{role}.record.json"), json.dumps(rec))
+    tools = os.path.join(b, "bed-tools")
+    for t in ("bed-seed-credential", "bed-seed-bucket", "bed-meta-probe", "bed-pool-init", "bed-admission-fixtures"):
+        exe(os.path.join(tools, t), f"#!/bin/sh\necho {t}\n")
+    pins = json.load(open(os.path.join(d, "pins.json")))
+    pins["pd arm64"] = sha256(os.path.join(b, "pd-server"))
+    pins["tikv arm64"] = "0" * 64 if o.get("nvstx_pin_bad") else sha256(os.path.join(b, "tikv-server"))
+    write(os.path.join(d, "pins.json"), json.dumps(pins))
+    store = os.path.join(sh, "ssm", NVSTX_SSM.strip("/"))
+    for n, v in NVSTX_SECRET_VALUES.items():
+        write(os.path.join(store, n), v + "\n", 0o600)
+    q4 = "Operator answers, terminal /blockers, 2026-11-05 18:33"
+    write(os.path.join(d, "register.md"),
+          f"# register\n\n| 2026-11-06 | nv-stx2 | R07-S2 (R07, q1) | session g1-test; {q4} | teardown | - |\n")
+    c.update({"arm": "nvstx", "register_row": "R07-S2", "lb_arm64": os.path.join(b, "nv-stx-lb"),
+              "lb_record": os.path.join(d, "lb.record.json"), "storage_arm64": os.path.join(b, "nv-stx-storage"),
+              "storage_record": os.path.join(d, "storage.record.json"), "bed_tools_arm64": tools,
+              "pd_arm64": os.path.join(b, "pd-server"), "tikv_arm64": os.path.join(b, "tikv-server"),
+              "s3_name": NVSTX_NAME, "nvstx_ssm_prefix": NVSTX_SSM})
+    exe(os.path.join(stage, "nvstx-guarded.sh"), f"#!/bin/sh\nexec python3 -I '{HERE}' nvstx-wrapper \"$@\"\n")
+    exe(os.path.join(stage, "nvstx-launcher.sh"), f"#!/bin/sh\nexec python3 -I '{HERE}' launcher \"$@\"\n")
+    write(os.path.join(stage, "bed-meta.py"), "import subprocess, sys\n"
+          f"sys.exit(subprocess.call([sys.executable, '-I', '{HERE}', 'bedmeta', *sys.argv[1:]]))\n")
 
 
 # ---------------------------------------------------------------------------------------------------------- tools
@@ -353,7 +402,11 @@ def tool(host, name, argv):
     elif name == "ntpq":
         print("leap=00, stratum=3, peer=4242, refid=x" if "rv" in argv else f"*{HOST_SF} .GPS. 1 u 1 64 377 0.1")
     elif name == "pgrep":
-        pass
+        # H1: a server of the nv-stx arm that survives every stop (an NVMe-oF D state), seen by name only
+        # (the teardown's check, `-u <uid>`; step 2's stale-server check has no -u and still reads none)
+        if host == "card" and modes().get("nvstx_survivor") and "-u" in argv \
+                and any("nv-stx-storage" in a for a in argv):
+            print("4242")
     elif name == "ss":
         if "state" in argv and "established" in argv:
             return 0
@@ -371,6 +424,14 @@ def tool(host, name, argv):
                 continue  # a killed listener's socket is gone, as on the card
             if port is None or f":{port} " in ln:
                 print(ln)
+    elif name == "getent":
+        # `getent hosts NAME` from the stub host's own etc/hosts (never the workstation's)
+        with open(os.path.join(os.environ["MINIO_G1_STUB"], "root", "etc", "hosts")) as f:
+            hits = [ln.split()[0] for ln in f.read().splitlines()
+                    if len(argv) == 2 and argv[1] in ln.split("#", 1)[0].split()[1:]]
+        for h in hits:
+            print(f"{h}       {argv[1]}")
+        return 0 if hits else 2
     elif name == "ip":
         return ip(host, argv, m)
     elif name == "sleep":
@@ -396,6 +457,14 @@ def tool(host, name, argv):
             return 0
         if a[:1] and a[0] in ("nvme", "rdma", "ovs-vsctl", "journalctl"):
             return tool(host, a[0], a[1:])
+        if host == "fsp01" and a[:2] == ["tee", "-a"] and len(a) == 3 and a[2].endswith("/etc/hosts"):
+            bump("sudo-hosts-add")
+            with open(a[2], "a") as f:
+                f.write(sys.stdin.read())
+            return 0
+        if host == "fsp01" and a[:2] == ["sed", "-i"] and len(a) == 4 and a[3].endswith("/etc/hosts"):
+            bump("sudo-hosts-del")
+            return subprocess.call(["sed", "-i", a[2], a[3]])
         if host == "fsp01" and a == ["iptables", "-S"] and not m.get("iptables_unread"):
             bump("sudo-iptables")
             with open(os.path.join(shared(), "iptables-forward.txt")) as f:
@@ -718,6 +787,135 @@ def wrapper(argv):
     return 0
 
 
+def nvstx_wrapper(argv):
+    """The stub nvstx-guarded.sh: four sleeper processes stand for the lb, storage, PD and TiKV, each in its own session
+    (as the real ones are, outside card-guard's process group), with the pid files the real launcher and bed-meta write,
+    the wrapper's nvstx.pids, bed-meta's seed.json and creds, and the listening rows captured on the T1-37 storage host
+    (the lb on the SF address; PD on three 127.0.0.1 ports; TiKV twice on [::ffff:127.0.0.1]; storage none). Modes:
+    `nvstx_wildcard` (the lb on 0.0.0.0), `nvstx_extra` ({"bind", "role"}: one more row held by that role's pid)."""
+    log("card", "nvstx-guarded", argv)
+    a, i = {}, 0
+    while i < len(argv):
+        if argv[i] == "--wipe":
+            i += 1
+            continue
+        a[argv[i]] = argv[i + 1] if i + 1 < len(argv) else ""
+        i += 2
+    rid, run, bed, listen = a["--run-id"], a["--run-dir"], a["--bed"], a["--listen"]
+    m = modes()
+    rec = os.path.join(run, f"wrapper-{rid}.json")
+    pids = {}
+
+    def record(end, code):
+        write(rec, json.dumps({"schema": "nv-stx.d37.nvstx-guarded.v1", "run_id": rid, "end": end, "exit": code,
+                               "listen": listen, "pids": pids, "test_mode": bool(m.get("wrapper_test_mode"))}))
+    for n in NVSTX_SECRET_VALUES:
+        p = os.path.join(bed, "secrets", n)
+        if not os.path.isfile(p) or os.stat(p).st_mode & 0o077:
+            record("nodata", 3)
+            return 3
+    kids = {}
+    for role in ("lb", "storage", "pd", "tikv"):
+        kids[role] = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(3600)", role, run],
+                                      start_new_session=True)
+        pids[role] = kids[role].pid
+    write(os.path.join(bed, "launch", "nvstx", "lb.pid"), f"{pids['lb']}\n")
+    write(os.path.join(bed, "launch", "nvstx", "storage.pid"), f"{pids['storage']}\n")
+    write(os.path.join(bed, "pd.pid"), f"{pids['pd']}\n")
+    write(os.path.join(bed, "tikv.pid"), f"{pids['tikv']}\n")
+    write(os.path.join(bed, "seed.json"), json.dumps({"credential": {"access_key_id": NVSTX_KEY_ID}}))
+    write(os.path.join(bed, "creds"), f"access_key_id={NVSTX_KEY_ID}\nsecret_access_key="
+          f"{NVSTX_SECRET_VALUES['s3-test-secret-1']}\n", 0o600)
+    write(os.path.join(run, "nvstx.pids"), "".join(f"{r}={p}\n" for r, p in pids.items()))
+    port = listen.rsplit(":", 1)[1]
+    bind = f"0.0.0.0:{port}" if m.get("nvstx_wildcard") else listen
+    rows = [f"LISTEN 0 1024 {bind} 0.0.0.0:* users:((\"nv-stx-lb\",pid={pids['lb']},fd=41))"]
+    rows += [f"LISTEN 0 4096 127.0.0.1:{p} 0.0.0.0:* users:((\"pd-server\",pid={pids['pd']},fd={fd}))"
+             for p, fd in ((23891, 6), (23892, 3), (37131, 32))]
+    rows += [f"LISTEN 0 4096 [::ffff:127.0.0.1]:20361 *:* users:((\"tikv-server\",pid={pids['tikv']},fd={fd}))"
+             for fd in (351, 353)]
+    if m.get("nvstx_extra"):
+        x = m["nvstx_extra"]
+        rows.append(f"LISTEN 0 4096 {x['bind']} 0.0.0.0:* users:((\"x\",pid={pids[x['role']]},fd=99))")
+    lp = os.path.join(shared(), "card-listen.txt")
+    with open(lp, "a") as f:
+        f.write("".join(r + "\n" for r in rows))
+
+    def clean():
+        for k in kids.values():
+            k.terminate()
+            k.wait()
+        with open(lp) as f:
+            keep = [ln for ln in f.read().splitlines() if ln.strip() and ln not in rows]
+        with open(lp, "w") as f:
+            f.write("".join(r + "\n" for r in keep))
+
+    def on_term(signum, frame):
+        clean()
+        record("guard-signal", 143)
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    marker = os.path.join(run, f"stop-{rid}")
+    while not os.path.exists(marker):
+        time.sleep(0.2)
+    clean()
+    record("marker", 0)
+    return 0
+
+
+def pid_alive(p):
+    """A live process (a zombie of the stub wrapper's own children counts as gone, as `kill -0` after a reap would)."""
+    try:
+        with open(f"/proc/{p}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def stub_kill(pidfile):
+    try:
+        with open(pidfile) as f:
+            p = int(f.read().strip())
+    except (OSError, ValueError):
+        return
+    if pid_alive(p):
+        try:
+            os.kill(p, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def launcher(argv):
+    """The stub nvstx-launcher.sh: `health` (lb and storage alive), `pid --role R`, `stop` (both, by pid file)."""
+    log("card", "nvstx-launcher", argv)
+    cmd, arm = argv[0], os.path.join(argv[argv.index("--remote-dir") + 1], "nvstx")
+    if cmd == "health":
+        for r in ("lb", "storage"):
+            try:
+                with open(os.path.join(arm, f"{r}.pid")) as f:
+                    if not pid_alive(int(f.read().strip())):
+                        return 1
+            except (OSError, ValueError):
+                return 1
+        return 0
+    if cmd == "stop":
+        for r in ("lb", "storage"):
+            stub_kill(os.path.join(arm, f"{r}.pid"))
+        return 0
+    return 0
+
+
+def bedmeta(argv):
+    """The stub bed-meta.py: `down` SIGTERMs PD and TiKV by their pid files; every other subcommand is a no-op."""
+    log("card", "bed-meta", argv)
+    d = argv[argv.index("--dir") + 1]
+    if argv[0] == "down":
+        for r in ("pd", "tikv"):
+            stub_kill(os.path.join(d, f"{r}.pid"))
+    return 0
+
+
 # ---------------------------------------------------------------------------------------------------------- guard
 def guard(argv):
     log("card", "card-guard", argv)
@@ -888,6 +1086,19 @@ def ssm(argv):
     Every value pushed is also kept in <stub>/shared/ssm-pushed/ so a test can scan for it after the delete."""
     cmd = argv[0]
     log("local", "ssm", argv)
+    if cmd == "get":
+        # `get FULL_NAME --out FILE`: the value into a new 0600 file, never to stdout (the nv-stx arm's bed secrets)
+        src = os.path.join(shared(), "ssm", argv[1].strip("/"))
+        out = argv[argv.index("--out") + 1]
+        if not os.path.isfile(src) or os.path.exists(out):
+            print(f"stub ssm: {argv[1]} not found or {out} exists", file=sys.stderr)
+            return 1
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(src, "rb") as f:
+            os.write(fd, f.read())
+        os.close(fd)
+        print(f"wrote {out} (0600)")
+        return 0
     prefix = argv[argv.index("--prefix") + 1] if "--prefix" in argv else "/nottracked/default"
     store = os.path.join(shared(), "ssm", prefix.strip("/"))
     if cmd == "push":
@@ -937,6 +1148,12 @@ def main():
         return guard(rest)
     if cmd == "wrapper":
         return wrapper(rest)
+    if cmd == "nvstx-wrapper":
+        return nvstx_wrapper(rest)
+    if cmd == "launcher":
+        return launcher(rest)
+    if cmd == "bedmeta":
+        return bedmeta(rest)
     if cmd == "glue":
         return glue(rest)
     if cmd == "ssm":
