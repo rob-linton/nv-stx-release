@@ -636,6 +636,36 @@ fn b1_like(root: &Path) {
     put(root, "proc/cpuinfo", cpu.as_bytes());
 }
 
+/// The build's OWN `snapshot` follows the build's profile (PR-1b review HIGH: the bed tests that exercise the card path
+/// through the binary compile only with `bed-probe-root`, which ci enables only together with `generic`). In a
+/// `bluefield` build (ci's default test step) it probes and requires exactly the seven card facts; nothing else is
+/// missing on the fsp01-like root, and no host fact is asked for.
+#[cfg(not(feature = "generic"))]
+#[test]
+fn the_bluefield_build_snapshot_probes_and_requires_the_card_facts() {
+    let r = root("build-bluefield");
+    fsp01_like(&r);
+    let e = super::probe::snapshot(&PlatformProber::uninjected_for_test(&r)).unwrap_err();
+    let names: Vec<&str> = e.facts.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, CARD_NAMES, "{e}");
+    assert!(e.facts.iter().all(|(_, why)| *why == ProbeError::Absent));
+    let _ = std::fs::remove_dir_all(r);
+}
+
+/// The same in a `generic` build (ci's `--all-features` step): the build's own `snapshot` is the host one, reads the
+/// host facts and asks for no card fact.
+#[cfg(feature = "generic")]
+#[test]
+fn the_generic_build_snapshot_reads_the_host_facts_and_no_card_facts() {
+    let r = root("build-generic");
+    b1_like(&r);
+    let s = super::probe::snapshot(&PlatformProber::uninjected_for_test(&r)).unwrap();
+    assert_eq!(s.deployment_profile, DeploymentProfile::GenericHost);
+    assert_eq!(s.instance_type.as_deref(), Some("c7i.16xlarge"));
+    assert_eq!((s.card_psid.as_str(), s.doca.as_deref()), ("", None));
+    let _ = std::fs::remove_dir_all(r);
+}
+
 /// Ubuntu 22.04 keeps `libsystemd-shared` in `/usr/lib/systemd/`: found there, one version across both directories,
 /// two distinct versions ambiguous, neither directory absent.
 #[test]
