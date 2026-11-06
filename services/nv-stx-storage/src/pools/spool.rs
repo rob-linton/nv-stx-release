@@ -3,7 +3,8 @@
 //! it the spool, is on the bed's local NVMe).
 //!
 //! Once the GET engine is hosted over the pool at `<mount>`, an exporter thread writes the read path's stage lines
-//! (Read, Verify, Decode, Emit) every [`EXPORT_INTERVAL`] to `<mount>/nv-stx-spool/storage/stage-meter.v1.jsonl`.
+//! (Read, Verify, Decode, Emit) and (PR-2a) the PUT arm's (Stage, Publish), under the run label `storage`, every
+//! [`EXPORT_INTERVAL`] to `<mount>/nv-stx-spool/storage/stage-meter.v1.jsonl`.
 //! - Bounded: the file is rotated to `<file>.1` (replacing it) before a write that would take it past
 //!   [`SPOOL_FILE_CAP`], so the stage spool holds at most twice the cap, inside the 16 MiB state budget's split
 //!   (OD-TEL-17). A tick's lines are written in one call, so a rotation never splits a tick.
@@ -34,7 +35,7 @@ pub(crate) const SPOOL_FILE_CAP: u64 = 4 << 20;
 /// How often the exporter writes a tick.
 pub(crate) const EXPORT_INTERVAL: Duration = Duration::from_secs(10);
 /// The run label on every line.
-const RUN: &str = "storage-get";
+const RUN: &str = "storage";
 
 /// The spool directory of the pool at `mount`.
 pub(crate) fn spool_dir(mount: &Path) -> PathBuf {

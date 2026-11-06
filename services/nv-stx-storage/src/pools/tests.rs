@@ -725,10 +725,27 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     let mount = std::env::temp_dir().join(format!("nvstx-pools-spool-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&mount);
     std::fs::create_dir_all(&mount).unwrap();
+    // PR-2a: the sink's PUT-side meters go to the same spool
+    struct PutSide(crate::exec::route_put::PutMeters);
+    impl crate::exec::serve::DataSink for PutSide {
+        fn hosted(
+            &self,
+            _: Arc<dyn std::any::Any + Send + Sync>,
+            _: Arc<dyn std::any::Any + Send + Sync>,
+        ) {
+        }
+        fn stage_sources(&self) -> Vec<nv_stx_object_io::pipeline::export::StageSource> {
+            self.0.sources().to_vec()
+        }
+    }
+    let put = crate::exec::route_put::PutMeters::default();
+    put.publish.record(4096, Duration::from_millis(1));
     let mut o = get_opening(
         &[(A, Act::Open)],
         &[A],
-        GetHost::new(NoMeta, Handle::current()).with_spool(Some(mount.clone())),
+        GetHost::new(NoMeta, Handle::current())
+            .with_spool(Some(mount.clone()))
+            .with_sink(Some(Arc::new(PutSide(put)))),
     );
     let r = run_until(&mut o, 1, Duration::from_secs(2)).await;
     assert_eq!(
@@ -741,9 +758,22 @@ async fn an_opened_pool_writes_its_stage_lines_to_the_spool() {
     assert!(keep.is::<(Arc<GetEngine<NoMeta>>, StageLineExporter)>());
     let text = std::fs::read_to_string(spool_dir(&mount).join(STAGE_FILE)).unwrap();
     let stages: Vec<Stage> = text.lines().map(|l| parse_line(l).unwrap().stage).collect();
-    for s in [Stage::Read, Stage::Verify, Stage::Decode, Stage::Emit] {
+    for s in [
+        Stage::Read,
+        Stage::Verify,
+        Stage::Decode,
+        Stage::Emit,
+        Stage::Stage,
+        Stage::Publish,
+    ] {
         assert!(stages.contains(&s), "{s:?} in {text}");
     }
+    let publish = text
+        .lines()
+        .map(|l| parse_line(l).unwrap())
+        .find(|l| l.stage == Stage::Publish)
+        .unwrap();
+    assert_eq!(publish.counters.bytes, 4096);
     drop(keep);
     let _ = std::fs::remove_dir_all(&mount);
 }

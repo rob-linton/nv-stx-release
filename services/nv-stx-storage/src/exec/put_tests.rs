@@ -1606,7 +1606,7 @@ mod bed_rerun {
         use nv_stx_rpc::proto::exec::stream_event::Event;
 
         use crate::exec::route_put::{
-            CREDITS, PutArgs, PutFailure, StreamClosed, StreamIo, route_put_with,
+            CREDITS, PutArgs, PutFailure, PutMeters, StreamClosed, StreamIo, route_put_with,
         };
         use nv_stx_kms_client::KeyProviderHandle;
 
@@ -1654,6 +1654,16 @@ mod bed_rerun {
             publisher: &Pub,
             bucket: Option<BucketContext>,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            serve_metered(script, publisher, bucket, &PutMeters::default())
+        }
+
+        /// [`serve_on`] recording on `meters`.
+        fn serve_metered(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+            meters: &PutMeters,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
             let mut sp = spec();
@@ -1687,6 +1697,7 @@ mod bed_rerun {
                     publisher,
                     rt: rt.handle(),
                     keys: &KeyProviderHandle::Absent,
+                    meters,
                 },
                 script,
                 Seq(0xC1),
@@ -1700,6 +1711,33 @@ mod bed_rerun {
                 ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
                 ev(Event::FinalValidationPermit(permit_abc())),
             ]);
+        }
+
+        /// WP-D0-11 PR-2a: a completed PUT records its window on `Stage::Stage` and its body on `Stage::Publish`; a
+        /// refused one records no publish.
+        #[test]
+        fn a_completed_put_is_metered_on_stage_and_publish() {
+            let meters = PutMeters::default();
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve_metered(&mut s, &publisher, None, &meters);
+            assert!(r.is_ok());
+            let (stage, publish) = (meters.stage.snapshot(), meters.publish.snapshot());
+            assert_eq!((stage.bytes, stage.ops), (3, 1));
+            assert_eq!((publish.bytes, publish.ops), (3, 1));
+            let stages: Vec<_> = meters.sources().iter().map(|s| s.stage.name()).collect();
+            assert_eq!(stages, ["stage", "publish"]);
+
+            let refused = PutMeters::default();
+            let mut s = Script::default();
+            s.inbox.extend([
+                window(b"abc", crc32c(b"abc")),
+                ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+            ]);
+            let (r, _) = serve_metered(&mut s, &publisher, None, &refused);
+            assert!(r.is_err());
+            assert_eq!(refused.publish.snapshot().ops, 0);
         }
 
         /// SEAM-15 INV-KEY-01 / WP-D0-13 task 7, ALLOW: with the `Absent` key provider a PUT to a raw bucket (profile
