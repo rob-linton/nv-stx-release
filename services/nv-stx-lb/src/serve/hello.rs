@@ -401,6 +401,8 @@ struct HeadPhase {
     header_charged: bool,
     /// Bytes of the current record's body still to come (meaningful once the header is complete).
     body_left: usize,
+    /// Bytes passed through uncharged while open ([`HeadPhase::follow`]): the tracker resumes at re-entry.
+    followed: bool,
 }
 
 impl HeadPhase {
@@ -416,6 +418,64 @@ impl HeadPhase {
             header_at: b.header_at,
             header_charged: b.header_charged,
             body_left: b.body_left,
+            followed: false,
+        }
+    }
+
+    /// (keep-alive) Follows the record framing of `bytes` passed through while open (a request body), charging
+    /// nothing: they are read after the head, by a request that is being served. The cursor stays at the true record
+    /// position, so the next head re-enters at an exact boundary ([`HeadPhase::resume`]).
+    fn follow(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            self.followed = true;
+            if self.header_at < RECORD_HEADER {
+                // a record's header counts as charged from its first byte, as in `consumed`
+                self.header_charged = true;
+                let n = RECORD_HEADER.saturating_sub(self.header_at).min(rest.len());
+                let (head, tail) = rest.split_at(n);
+                if let Some(dst) = self
+                    .header
+                    .get_mut(self.header_at..self.header_at.saturating_add(n))
+                {
+                    dst.copy_from_slice(head);
+                }
+                self.header_at = self.header_at.saturating_add(n);
+                rest = tail;
+                if self.header_at == RECORD_HEADER {
+                    let [_, _, _, l0, l1] = self.header;
+                    self.body_left = usize::from(u16::from_be_bytes([l0, l1]));
+                    if self.body_left == 0 {
+                        self.record_done();
+                    }
+                }
+            } else {
+                let n = self.body_left.min(rest.len());
+                self.body_left = self.body_left.saturating_sub(n);
+                rest = rest.get(n..).unwrap_or_default();
+                if self.body_left == 0 {
+                    self.record_done();
+                }
+            }
+        }
+    }
+
+    /// (keep-alive) Re-enters after [`HeadPhase::follow`]: the tracker resumes with the record in progress charged
+    /// whole, or the refusal is decided and every later read fails with it.
+    fn resume(&mut self) {
+        if !core::mem::take(&mut self.followed) {
+            return;
+        }
+        let record = if self.header_at == 0 {
+            0
+        } else if self.header_at < RECORD_HEADER {
+            RECORD_HEADER
+        } else {
+            let [_, _, _, l0, l1] = self.header;
+            RECORD_HEADER.saturating_add(usize::from(u16::from_be_bytes([l0, l1])))
+        };
+        if let Err(r) = self.held.resume(record) {
+            self.refused.get_or_insert(r);
         }
     }
 
@@ -497,8 +557,9 @@ enum Phase {
     /// Until the head is read: record-granular reads, within the held-bytes bound.
     Head(HeadPhase),
     /// After the head: a pass-through. (P5-3d-2) The head phase is kept, paused, with its tracker and record cursor,
-    /// so a keep-alive connection's next head re-enters it ([`Replay::head_again`]); a read while open drops it,
-    /// since the cursor no longer follows the records, and the connection can then read no further head.
+    /// so a keep-alive connection's next head re-enters it ([`Replay::head_again`]). A read while open (a request
+    /// body) is followed by the cursor, uncharged ([`HeadPhase::follow`]); `None` only transiently, while the phase is
+    /// swapped.
     Open(Option<HeadPhase>),
 }
 
@@ -525,7 +586,8 @@ impl Phase {
                 h.consumed(bytes);
                 held::note_read(bytes.len());
             }
-            Phase::Open(_) => {}
+            Phase::Open(Some(h)) => h.follow(bytes),
+            Phase::Open(None) => {}
         }
     }
 }
@@ -596,8 +658,9 @@ impl<S> Replay<S> {
 
     /// (P5-3d-2) Re-enters the head phase before a keep-alive connection's next head: the same tracker, with what it
     /// holds, and the same record cursor (SEAM-07 §3.3 "rustls receive-buffer use before the SigV4 verdict", 0.5:
-    /// every head read is pre-authentication). `false` when no head phase can be re-entered (still in the handshake,
-    /// or a read passed through while open): the caller then reads no further head and closes.
+    /// every head read is pre-authentication); after a body passed through, the tracker resumes ([`HeadPhase::resume`]).
+    /// `false` when no head phase can be re-entered (still in the handshake): the caller then reads no further head and
+    /// closes.
     #[cfg_attr(
         not(feature = "provider-cp-021"),
         allow(
@@ -608,7 +671,10 @@ impl<S> Replay<S> {
     pub(crate) fn head_again(&mut self) -> bool {
         match core::mem::replace(&mut self.phase, Phase::Open(None)) {
             // SEAM-07 INV-S3-07: the bound holds for every head of a connection, never only the first
-            Phase::Open(Some(h)) | Phase::Head(h) => {
+            Phase::Open(Some(mut h)) | Phase::Head(mut h) => {
+                // SEAM-07 INV-S3-07: after a body passed through, the tracker resumes with the record in progress
+                // charged whole; a record that alone reaches the bound refuses the next head
+                h.resume();
                 self.phase = Phase::Head(h);
                 true
             }
@@ -671,10 +737,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {
             this.phase.consumed(chunk);
             return Poll::Ready(Ok(()));
         }
-        if let Phase::Open(paused) = &mut this.phase {
-            // a read the head phase does not follow: its record cursor is lost, so no further head is read
-            *paused = None;
-            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Phase::Open(_) = &this.phase {
+            // a pass-through read (a request body): the paused head phase follows its record framing, uncharged, so a
+            // keep-alive connection's next head re-enters at an exact record boundary
+            let before = buf.filled().len();
+            let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+            if let Poll::Ready(Ok(())) = polled {
+                this.phase
+                    .consumed(buf.filled().get(before..).unwrap_or_default());
+            }
+            return polled;
         }
         let dst = buf.initialize_unfilled_to(limit);
         let mut sub = ReadBuf::new(dst);
@@ -1170,5 +1242,73 @@ mod tests {
         let (got, err) = drain(&mut r, 4096);
         assert!(err.is_none());
         assert_eq!(got, two);
+    }
+
+    /// Reads `head` (record-granular), passes `body` through while open, then re-enters for the next head and drains
+    /// the rest: whether it re-entered, what the rest gave and how it ended.
+    fn keep_alive_run(
+        wire: &[u8],
+        head: usize,
+        body: usize,
+        below: usize,
+    ) -> (bool, Vec<u8>, Option<io::Error>) {
+        let p: [u8; PREFIX_LEN] = wire.get(..PREFIX_LEN).expect("p").try_into().expect("p");
+        let mut r = Replay::new(p, wire.get(PREFIX_LEN..).expect("rest")).held_below(below);
+        r.handshake_done();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("harness: runtime");
+        rt.block_on(async {
+            use tokio::io::AsyncReadExt as _;
+            let mut h = vec![0u8; head];
+            r.read_exact(&mut h).await.expect("head");
+            r.head_done();
+            // the body in one large buffer, as the relay reads it: the reads pass through, never record-granular
+            let mut b = vec![0u8; body];
+            r.read_exact(&mut b).await.expect("body");
+        });
+        let again = r.head_again();
+        let (rest, err) = drain(&mut r, 4096);
+        (again, rest, err)
+    }
+
+    /// Keep-alive after a request body (D36): reads passed through while open keep the head phase's record cursor, so
+    /// the next head re-enters at the true record position, under the held-bytes bound (SEAM-07 INV-S3-07).
+    /// PRESERVE: the body ends at a record boundary, or inside a record that fits the bound: the next head is read.
+    /// DENY: the body ends inside a record that alone reaches the bound: the next head's first read is refused
+    /// `head_held_bytes`, as the head phase refuses such a record.
+    #[test]
+    fn a_body_read_while_open_keeps_the_cursor_and_the_next_head_stays_bounded() {
+        let head = record(23, 200);
+        let body = [record(23, 3_000), record(23, 1_000)].concat();
+        let next = record(23, 300);
+        let wire = [head.as_slice(), &body, &next].concat();
+        let (again, rest, err) = keep_alive_run(&wire, head.len(), body.len(), 4_096);
+        assert!(again, "PRESERVE: the head phase re-enters after a body");
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(
+            rest, next,
+            "PRESERVE: the next head, whole, at a record boundary"
+        );
+
+        // the body ends 10 bytes into a record (its header and 5 body bytes): the rest of that record and the next
+        let tail = record(23, 2_000);
+        let wire = [head.as_slice(), &body, &tail, &next].concat();
+        let (again, rest, err) = keep_alive_run(&wire, head.len(), body.len() + 10, 4_096);
+        assert!(again);
+        assert!(err.is_none(), "{err:?}");
+        let mut want = tail.get(10..).expect("tail").to_vec();
+        want.extend_from_slice(&next);
+        assert_eq!(
+            rest, want,
+            "PRESERVE: mid-record, charged whole (2,005 < 4,096)"
+        );
+
+        let big = record(23, 4_091);
+        let wire = [head.as_slice(), &body, &big, &next].concat();
+        let (again, rest, err) = keep_alive_run(&wire, head.len(), body.len() + 10, 4_096);
+        assert!(again);
+        assert!(rest.is_empty(), "DENY: nothing more handed on");
+        assert_eq!(refusal(&err), Some(HelloRefusal::HeadHeldBytes), "{err:?}");
     }
 }

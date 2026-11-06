@@ -70,6 +70,20 @@ impl HeldBytes {
         }
     }
 
+    /// The head phase resumes after reads it passed through uncharged (a request body read to its end, keep-alive):
+    /// the application took plaintext from those reads, so, as [`HeldBytes::begin_read`]'s reset after a take, rustls
+    /// held nothing at the last record boundary; what it may hold now is the record in progress, charged whole as
+    /// `record` (its header and declared body; 0 at a boundary).
+    ///
+    /// # Errors
+    /// This tracker's refusal when that record alone reaches the bound.
+    pub(crate) fn resume(&mut self, record: usize) -> Result<(), HelloRefusal> {
+        // SEAM-07 INV-S3-07: exact-or-over: the reset a plaintext take earns, then the record rustls may hold, whole
+        self.held = 0;
+        self.armed = false;
+        self.admit(record)
+    }
+
     /// A read is about to hand rustls bytes; `at_boundary` when it starts a record whose header is not yet charged.
     ///
     /// rustls processes every complete record after each read, so the record that armed the reset has been processed
