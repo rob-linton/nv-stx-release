@@ -1035,3 +1035,142 @@ fn concurrent_multiparts_of_two_keys_create_and_complete_in_one_attempt() {
     assert_eq!(rows(&md), before);
     assert_eq!(state(&md, &ctx), UploadState::Initiated);
 }
+
+/// The bed finding of 7 November 2026: the stock aws-cli keeps ten parts of one upload in flight, every part commit read
+/// the upload for update, and so they queued on its one record and failed `IO_PUBLISH_CONFLICT` (503 SlowDown). While the
+/// upload's record is held locked (as an in-flight part held it before this change, or as an Abort or Complete holds it),
+/// 32 part commits of that upload each commit in one attempt, and Complete then publishes all 32.
+#[test]
+fn thirty_two_concurrent_parts_of_one_upload_each_commit_in_one_attempt() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let held = upload_key().encode(&scope(&ctx)).unwrap();
+    md.0.lock().unwrap().held.insert(held.clone());
+    let (begins, commits) = {
+        let s = md.0.lock().unwrap();
+        (s.begins, s.commits)
+    };
+    for n in 1..=32u8 {
+        // the fixture numbers a case's records by generation mod 16, so each part gets its own record here
+        let mut case = Case::new(0x20 + n, 0x40 + n, &[MIN_PART_SIZE]);
+        case.receipts[0].record_id =
+            nv_stx_types::id::RecordId::from_bytes([0x40 + n; 16]).unwrap();
+        let mut staged = case.req(&ctx);
+        staged.etag = E1.to_vec();
+        let out = block_on(commit_part(
+            &md,
+            &PartCommitRequest {
+                staged: &staged,
+                upload_id: upload_id(),
+                part_number: u16::from(n),
+                checksum_alg: 0,
+                checksum: None,
+            },
+        ))
+        .unwrap();
+        assert_eq!(out.part_generation, 1);
+    }
+    {
+        let s = md.0.lock().unwrap();
+        assert_eq!(
+            (s.begins - begins, s.commits - commits),
+            (32, 32),
+            "one attempt per part"
+        );
+    }
+    md.0.lock().unwrap().held.remove(&held);
+    let listed: Vec<(u32, &[u8])> = (1..=32).map(|n| (n, E1)).collect();
+    let out = complete(&md, &ctx, KEY, &listed, 0xC5).unwrap();
+    assert_eq!(out.logical_length, 32 * MIN_PART_SIZE);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
+/// A part racing an Abort (SEAM-05 INV-IO-23). An Abort that commits between the part's reads and its commit serializes
+/// after the part, because neither reads what the other writes. The part is then unreferenced staging under the aborted
+/// upload and never visible: Complete is refused and publishes nothing. A part that begins after the Abort is refused
+/// and writes nothing.
+#[test]
+fn a_part_racing_abort_commits_before_it_or_is_refused_after_it_and_is_never_visible() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let k = upload_key().encode(&scope(&ctx)).unwrap();
+    let mut aborted = read::<MultipartUpload>(&md, &ctx, &upload_key())
+        .unwrap()
+        .record;
+    aborted.state = UploadState::Aborted as i32;
+    let mut body = Vec::new();
+    aborted.encode_body(&mut body).unwrap();
+    // the Abort commits at the start of the part's commit, after the part read the upload Initiated
+    let at = md.0.lock().unwrap().commits + 1;
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == at {
+            let rev = rows.get(&k).map_or(1, |(_, r)| r + 1);
+            rows.insert(k.clone(), (body.clone(), rev));
+        }
+    }));
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).unwrap();
+    md.0.lock().unwrap().before_commit = None;
+    assert_eq!(state(&md, &ctx), UploadState::Aborted);
+    // never visible: the aborted upload completes nothing
+    let before = rows(&md);
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1)], 0xC5)
+            .unwrap_err()
+            .code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    // a part that begins after the Abort is refused
+    assert_eq!(
+        part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2)
+            .unwrap_err()
+            .code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(rows(&md), before, "nothing written after the Abort");
+}
+
+/// A part racing Complete. Complete holds each listed part locked (C3), so a re-upload of a listed part conflicts and,
+/// after its bounded and backed-off retries, is refused `IO_PUBLISH_CONFLICT`, writing nothing. A part number Complete
+/// does not list commits beside it. Complete then publishes exactly the listed parts with the ETags it verified: never
+/// a missing or an extra part.
+#[test]
+fn a_part_racing_complete_never_adds_or_drops_a_listed_part() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let s = scope(&ctx);
+    // an in-flight Complete of [1, 2] holds both listed parts
+    for n in [1u16, 2] {
+        md.0.lock()
+            .unwrap()
+            .held
+            .insert(part_key(n).encode(&s).unwrap());
+    }
+    let before = rows(&md);
+    assert_eq!(
+        part_with(&md, &ctx, 2, (0x23, 0x33), 9, E1)
+            .unwrap_err()
+            .code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert_eq!(rows(&md), before, "the conflicted re-upload wrote nothing");
+    // part 3 is not listed: it commits beside the Complete
+    part_with(&md, &ctx, 3, (0x24, 0x34), 9, E1).unwrap();
+    md.0.lock().unwrap().held.clear();
+    let out = complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    assert_eq!(out.etag, ETAG_E1_E2.to_vec());
+    assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
+    let p = decode_manifest_page(
+        page_of(&md, &ctx, COMPLETE_MANIFEST).as_bytes(),
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    let Entries::Part(entries) = p.entries else {
+        panic!("an assembly root holds part entries")
+    };
+    assert_eq!(entries.len(), 2, "exactly the listed parts");
+}

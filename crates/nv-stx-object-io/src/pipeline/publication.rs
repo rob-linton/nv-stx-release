@@ -1065,7 +1065,7 @@ impl Pacer for TokioPacer {
 
 /// SEAM-20 §3.12 `io.publish_conflict` before retry `n` (1-based): uniform in `[0, min(8 ms, 1 ms × 2^(n-1))]`, from
 /// the workspace's one crypto API (SEAM-01 INV-WS-10); an RNG failure is an error, never an unjittered retry.
-fn backoff(n: u32) -> Result<Duration, NvStxError> {
+pub(crate) fn backoff(n: u32) -> Result<Duration, NvStxError> {
     let ceiling = BACKOFF_INITIAL_US
         .checked_shl(n.saturating_sub(1))
         .map_or(BACKOFF_CAP_US, |c| c.min(BACKOFF_CAP_US));
@@ -1074,7 +1074,7 @@ fn backoff(n: u32) -> Result<Duration, NvStxError> {
     Ok(Duration::from_micros(u64::from_le_bytes(b) % (ceiling + 1)))
 }
 
-fn deadline_exceeded() -> NvStxError {
+pub(crate) fn deadline_exceeded() -> NvStxError {
     NvStxError::builder(err::ERR_DEADLINE_EXCEEDED)
         .origin(ORIGIN)
         .build()
