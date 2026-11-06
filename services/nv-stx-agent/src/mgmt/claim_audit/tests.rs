@@ -121,3 +121,20 @@ fn the_table_is_bounded_and_overflows_into_one_key() {
     );
     assert!(g.spill.is_none());
 }
+
+/// A record that was not written moves its refusal and its count into the key's open window, so the next window's
+/// record carries them (none dropped uncounted).
+#[test]
+fn an_unwritten_record_carries_its_count_forward() {
+    let mut f = RefusalFold::default();
+    assert_eq!(f.note(1000, 0), Some(0));
+    f.unwritten(1000, 0);
+    assert_eq!(f.note(1000, 1), None);
+    assert_eq!(
+        f.note(1000, FOLD_WINDOW_MS),
+        Some(2),
+        "the unwritten refusal and the folded one"
+    );
+    f.unwritten(1000, 2);
+    assert_eq!(f.note(1000, 2 * FOLD_WINDOW_MS), Some(3));
+}

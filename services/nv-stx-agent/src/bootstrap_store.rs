@@ -52,7 +52,9 @@ use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
-use crate::journal::store::{PersistError, Store};
+use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
+
+use crate::journal::store::{AUDIT_RECORD, PersistError, Store};
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
 pub(crate) trait Journal: Send {
@@ -66,9 +68,26 @@ pub(crate) trait Journal: Send {
     fn state_share(&self) -> Option<(u64, u64)> {
         None
     }
+    /// The node this journal belongs to, whose scope its J1 audit events carry; `None` for a test double.
+    fn node_id(&self) -> Option<[u8; 16]> {
+        None
+    }
+    /// Appends one SEAM-18 audit event not tied to a state mutation as its own batch: the agent's [`Store`] admits it
+    /// up to `mutation-floor` ([`Store::append_audit_event`]), where an ordinary batch is already refused. A test
+    /// double without tiers appends it as an ordinary one-record batch.
+    fn append_audit_event(&mut self, ev: &DecodedAuditEvent) -> Result<u64, PersistError> {
+        let version = u16::try_from(SCHEMA_VERSION).map_err(|_| PersistError::Invalid)?;
+        self.append_batch(&[(AUDIT_RECORD, version, ev.bytes().to_vec())])
+    }
 }
 
 impl Journal for Store {
+    fn node_id(&self) -> Option<[u8; 16]> {
+        Some(Store::node_id(self))
+    }
+    fn append_audit_event(&mut self, ev: &DecodedAuditEvent) -> Result<u64, PersistError> {
+        Store::append_audit_event(self, ev)
+    }
     fn state_share(&self) -> Option<(u64, u64)> {
         let u = self.usage();
         Some((u.journal_used, u.budgets.journal))
@@ -282,7 +301,9 @@ impl JournalBootstrapStore {
         crate::mgmt::claim_audit::unix_ns(self.wall_origin_ms.checked_add(mono)?)
     }
 
-    /// Appends the J1 record of `e` as its own batch (a refusal, which changes no state).
+    /// Appends the J1 record of `e` as an audit-only event (a refusal, which changes no state), through
+    /// [`Journal::append_audit_event`]: admitted at `mutation-floor`, so a refusal is still recorded when the audit
+    /// share is nearly full (SEAM-18 §3.7, §3.9).
     ///
     /// # Errors
     /// `Unavailable` when the record cannot be built or the handle is damaged; the journal's persistence error.
@@ -291,9 +312,18 @@ impl JournalBootstrapStore {
         e: crate::mgmt::claim_audit::ClaimEvent,
     ) -> Result<(), StoreError> {
         let at = self.now_unix_ns().ok_or(StoreError::Unavailable)?;
-        let rec = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
+        let (_, _, bytes) = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
             .map_err(|_| StoreError::Unavailable)?;
-        self.with(|inner, j| append(inner, j, &[rec]))
+        let ev = decode(&bytes).map_err(|_| StoreError::Unavailable)?;
+        self.with(|inner, j| {
+            j.append_audit_event(&ev).map(|_| ()).map_err(|e| {
+                let mapped = persist_error(&e);
+                if mapped == StoreError::OutcomeUnknown {
+                    inner.damaged = true;
+                }
+                mapped
+            })
+        })
     }
 
     /// The node realm persisted in `journal`, read before any handle exists so the agent reuses it at every start and

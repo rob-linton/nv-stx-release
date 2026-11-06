@@ -73,6 +73,7 @@ use tokio::io::AsyncRead;
 use crate::bootstrap_store::Journal;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistPhase;
+use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
@@ -456,22 +457,56 @@ impl PackageHost {
         state: ProgressState,
         received: &[ByteRange],
     ) -> Result<(), ErrorCode> {
+        self.persist_with(u, state, received, None)
+    }
+
+    /// [`Self::persist`] of a terminal state with its J1 audit record (WP-D0-11, [`super::package_audit`]) in the same
+    /// batch: the state and its audit record are durable together or not at all. A record that cannot be built writes
+    /// nothing (`ERR_INTERNAL`).
+    fn persist_with(
+        &self,
+        u: &Upload,
+        state: ProgressState,
+        received: &[ByteRange],
+        audit: Option<Terminal<'_>>,
+    ) -> Result<(), ErrorCode> {
         let payload = self.progress_payload(u, state, received)?;
         let mut journal = self
             .journal
             .lock()
             .map_err(|_| mgt::MGT_LOCAL_PERSIST_FAILED)?;
+        let mut batch = vec![(progress::RECORD_TYPE, progress::PAYLOAD_VERSION, payload)];
+        if let Some(t) = audit {
+            batch.push(self.audit_record(&*journal, u, t)?);
+        }
         // SEAM-19 INV-DEP-09: one change is one batch, acknowledged only after its fdatasync
-        journal
-            .append_batch(&[(progress::RECORD_TYPE, progress::PAYLOAD_VERSION, payload)])
-            .map(|_| ())
+        journal.append_batch(&batch).map(|_| ()).map_err(|e| {
+            tracing::warn!(
+                f.upload_id = %u.upload_id.to_text(),
+                error = %e,
+                "package upload: the 0x0031 record was not journalled"
+            );
+            e.code(PersistPhase::Append)
+        })
+    }
+
+    /// The J1 audit record of `u` reaching `t`, on the journal's node at the agent's clock.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL`: a journal with no node, a clock past `i64`, no event ID, or an event the codec refuses.
+    fn audit_record(
+        &self,
+        journal: &dyn Journal,
+        u: &Upload,
+        t: Terminal<'_>,
+    ) -> Result<(u16, u16, Vec<u8>), ErrorCode> {
+        let node = journal.node_id().ok_or(err::ERR_INTERNAL)?;
+        let at = super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+            .ok_or(err::ERR_INTERNAL)?;
+        super::package_audit::record(node, at, *u.owner.as_bytes(), *u.upload_id.as_bytes(), t)
             .map_err(|e| {
-                tracing::warn!(
-                    f.upload_id = %u.upload_id.to_text(),
-                    error = %e,
-                    "package upload: the 0x0031 record was not journalled"
-                );
-                e.code(PersistPhase::Append)
+                tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package upload: no audit record");
+                err::ERR_INTERNAL
             })
     }
 
@@ -565,6 +600,11 @@ impl PackageHost {
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
+        // WP-D0-11: the ext.package.verified record closes the same batch
+        let audit = self
+            .audit_record(&*journal, u, Terminal::Verified)
+            .map_err(|c| failed(c, not_journalled))?;
+        batch.push(audit);
         // SEAM-19 INV-DEP-09: the staged record and the verified session are one batch, one fdatasync
         if let Err(e) = journal.append_batch(&batch) {
             tracing::warn!(
@@ -819,7 +859,12 @@ impl PackageHost {
             // an open session ends only once its aborted record is durable; so does a verified one, which a restart
             // would otherwise restore (PR-2b review H1): the record after the settled one drops it from the fold
             UploadState::Open | UploadState::Verified => {
-                if let Err(code) = self.persist(u, ProgressState::Aborted, &u.received) {
+                if let Err(code) = self.persist_with(
+                    u,
+                    ProgressState::Aborted,
+                    &u.received,
+                    Some(Terminal::Aborted),
+                ) {
                     return Answer::Refused(Refusal::problem(code));
                 }
             }
@@ -1004,10 +1049,16 @@ impl PackageHost {
             .spawn(move || host.verify(&upload));
         if spawned.is_err() {
             // unjournalled, a restart finds the session completing with its bytes intact and resumes it open
-            let _ = self.persist(u, ProgressState::Failed, &u.received);
+            let code = name(err::ERR_INTERNAL);
+            let _ = self.persist_with(
+                u,
+                ProgressState::Failed,
+                &u.received,
+                Some(Terminal::Rejected(&code)),
+            );
             u.state = UploadState::Failed;
             u.failure = Some(UploadFailure {
-                code: name(err::ERR_INTERNAL),
+                code,
                 step: None,
                 detail: "the verification could not start".to_owned(),
             });
@@ -1034,7 +1085,12 @@ impl PackageHost {
         let outcome = match outcome {
             Ok(s) => self.journal_verified(u, staged, s),
             Err(f) => {
-                let _ = self.persist(u, ProgressState::Failed, &u.received);
+                let _ = self.persist_with(
+                    u,
+                    ProgressState::Failed,
+                    &u.received,
+                    Some(Terminal::Rejected(&f.code)),
+                );
                 Err(f)
             }
         };
