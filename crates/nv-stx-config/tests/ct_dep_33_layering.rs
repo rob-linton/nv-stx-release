@@ -568,7 +568,7 @@ fn ct_dep_33_node_toml_is_the_l3_input() {
     );
     assert_eq!(
         values[&k("resources.preset")],
-        ConfigValue::String("empty-core@1".into())
+        ConfigValue::String("empty-core@2".into())
     );
     assert_eq!(values[&k("resources.state_budget_bytes")], int(16_777_216));
     assert_eq!(

@@ -93,11 +93,12 @@ fn every_bootstrap_failure_is_a_configuration_error_exit_78() {
     let _ = std::fs::remove_file(p);
 }
 
-/// The fsp01 BOM, revision 2 (r1 plus the `card.slug` binding; r1 stays frozen for its benchmark pins).
+/// The fsp01 BOM, revision 3 (r2 with `card.part_number` in the DMI `product_sku` form, #1008), which the default
+/// preset `empty-core@2` binds. r1 and r2 stay frozen (their pins, and `empty-core@1`).
 /// (The BOM parser's independence from the record is CT-DEP-43's, in nv-stx-config; here the values only seed a probe.)
 fn fsp01_bom() -> BomExpectation {
     BomExpectation::from_json(
-        &std::fs::read_to_string(root().join("evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw"))
+        &std::fs::read_to_string(root().join("evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw"))
             .unwrap(),
     )
     .unwrap()
@@ -237,8 +238,8 @@ fn a_generic_bom_admits_the_generic_host_and_never_a_card_and_vice_versa() {
 }
 
 /// The preset the core package ships (`packaging/core/share`, installed at `preset::PRODUCTION_SHARE_DIR` by
-/// `xtask package-core`): a fresh install with a minimal `node.toml` selects `empty-core@1` by default, which resolves
-/// (no exit 78) to the BOM byte-identical to the committed fsp01 r2 record, and that BOM admits the fsp01 card. DENY: a
+/// `xtask package-core`): a fresh install with a minimal `node.toml` selects `empty-core@2` by default, which resolves
+/// (no exit 78) to the BOM byte-identical to the committed fsp01 r3 record, and that BOM admits the fsp01 card. DENY: a
 /// card the BOM does not qualify is refused with 69, and a shipped BOM whose bytes no longer match its digest with 78.
 #[test]
 fn the_shipped_default_preset_admits_fsp01_and_refuses_another_card_or_a_changed_bom() {
@@ -248,15 +249,15 @@ fn the_shipped_default_preset_admits_fsp01_and_refuses_another_card_or_a_changed
     let p = temp("shipped-preset", minimal.as_bytes());
     let selected = load(&p).unwrap().config.resources.preset;
     let _ = std::fs::remove_file(p);
-    assert_eq!(selected.to_string(), "empty-core@1");
+    assert_eq!(selected.to_string(), "empty-core@2");
     let bom = super::preset::resolve(&share, &selected).unwrap_or_else(|e| panic!("exit 78: {e}"));
     // the independent oracle: the committed evidence record, never the shipped copy
     assert_eq!(bom, fsp01_bom());
-    let digest = "040bc8c16077fba497b278b9c6861685365afda3f217f312e74bbd981979cfe0";
+    let digest = "c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a";
     let shipped = share.join(format!("bom/{digest}.json"));
     assert_eq!(
         std::fs::read(&shipped).unwrap(),
-        std::fs::read(root().join("evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw")).unwrap()
+        std::fs::read(root().join("evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw")).unwrap()
     );
     let snap = fsp01_snapshot();
     assert!(admit(&bom, &snap).is_ok());
@@ -271,12 +272,12 @@ fn the_shipped_default_preset_admits_fsp01_and_refuses_another_card_or_a_changed
     std::fs::create_dir_all(dir.join("presets")).unwrap();
     std::fs::create_dir_all(dir.join("bom")).unwrap();
     std::fs::copy(
-        share.join("presets/empty-core@1.json"),
-        dir.join("presets/empty-core@1.json"),
+        share.join("presets/empty-core@2.json"),
+        dir.join("presets/empty-core@2.json"),
     )
     .unwrap();
     let text = std::fs::read_to_string(&shipped).unwrap();
-    assert!(text.contains("6.8.0-1030-bluefield"), "harness: r2 kernel");
+    assert!(text.contains("6.8.0-1030-bluefield"), "harness: r3 kernel");
     std::fs::write(
         dir.join(format!("bom/{digest}.json")),
         text.replace("6.8.0-1030-bluefield", "6.8.0-1031-bluefield"),
