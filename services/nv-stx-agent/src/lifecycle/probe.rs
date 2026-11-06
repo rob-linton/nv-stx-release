@@ -23,7 +23,9 @@
 //! - os: `<ID>-<VERSION_ID>` from os-release, valid under the manifest `target.os` grammar
 //!   (`nv_stx_package::manifest::valid_target_os`); not a preflight dimension, it feeds `PlatformFacts.os`;
 //! - triple: the compile-time architecture; deployment profile: the build's `generic` feature;
-//! - `cpu_features`: not probed in this version (an empty list, owed);
+//! - `cpu_features`: the `flags` (x86_64) or `Features` (aarch64) line of `/proc/cpuinfo`, the flags every processor
+//!   reports, mapped to the manifest's feature names by the table beside [`normalise_cpu_features`]; an unlisted flag
+//!   is ignored, and no cpuinfo is no features;
 //! - card part number, PSID, generation, execution mode, firmware, BSP and DOCA: no ruled unprivileged source, so
 //!   [`ProbeError::Absent`], and every node exits 78 naming them. Only the sealed test feature `bed-probe-root` reads
 //!   them from a fixture file below an injected root ([`PlatformProber::bed_probe_root`], SEAM-01 §3.5).
@@ -334,6 +336,20 @@ impl PlatformProber {
         }
     }
 
+    /// The CPU features (`PlatformFacts.cpu_features`): this build's architecture's flags line of `/proc/cpuinfo`,
+    /// normalised by [`normalise_cpu_features`]. No cpuinfo is no features (an artifact naming any is then refused
+    /// at step 5), never a guessed list; an unreadable or oversized one is a missing fact.
+    pub(crate) fn cpu_features(&self) -> Result<Vec<String>, ProbeError> {
+        let Some(arch) = CpuArch::of_build() else {
+            return Ok(Vec::new());
+        };
+        match self.read_text("/proc/cpuinfo", MAX_TABLE) {
+            Ok(t) => Ok(normalise_cpu_features(&t, arch)),
+            Err(ProbeError::Absent) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The Rust target triple of this build (a closed list, `TargetTriple`).
     pub(crate) fn triple(&self) -> Result<String, ProbeError> {
         let t = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
@@ -381,6 +397,147 @@ impl PlatformProber {
             _ => Err(ProbeError::Ambiguous),
         }
     }
+}
+
+/// The architecture whose `/proc/cpuinfo` flags line is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuArch {
+    /// x86_64: the `flags` line.
+    X86_64,
+    /// aarch64: the `Features` line (the kernel's hwcap names).
+    Aarch64,
+}
+
+impl CpuArch {
+    /// This build's architecture; none outside the closed triple list.
+    fn of_build() -> Option<Self> {
+        match std::env::consts::ARCH {
+            "x86_64" => Some(Self::X86_64),
+            "aarch64" => Some(Self::Aarch64),
+            _ => None,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::X86_64 => "flags",
+            Self::Aarch64 => "Features",
+        }
+    }
+
+    fn table(self) -> &'static [(&'static [&'static str], &'static str)] {
+        match self {
+            Self::X86_64 => X86_64_FEATURES,
+            Self::Aarch64 => AARCH64_FEATURES,
+        }
+    }
+}
+
+/// x86_64 kernel flags → manifest `target.cpu_features` names. The manifest names are the Rust target-feature names
+/// the SEAM-19 artifact fixtures use (`sse4.2`, `avx2`, `aes`); a name is given only when every listed flag is set.
+/// A flag not in the table is ignored, never mapped by guess.
+const X86_64_FEATURES: &[(&[&str], &str)] = &[
+    (&["adx"], "adx"),
+    (&["aes"], "aes"),
+    (&["avx"], "avx"),
+    (&["avx2"], "avx2"),
+    (&["avx512_bf16"], "avx512bf16"),
+    (&["avx512_bitalg"], "avx512bitalg"),
+    (&["avx512bw"], "avx512bw"),
+    (&["avx512cd"], "avx512cd"),
+    (&["avx512dq"], "avx512dq"),
+    (&["avx512f"], "avx512f"),
+    (&["avx512_fp16"], "avx512fp16"),
+    (&["avx512ifma"], "avx512ifma"),
+    (&["avx512vbmi"], "avx512vbmi"),
+    (&["avx512_vbmi2"], "avx512vbmi2"),
+    (&["avx512vl"], "avx512vl"),
+    (&["avx512_vnni"], "avx512vnni"),
+    (&["avx512_vpopcntdq"], "avx512vpopcntdq"),
+    (&["avx_vnni"], "avxvnni"),
+    (&["bmi1"], "bmi1"),
+    (&["bmi2"], "bmi2"),
+    (&["cx16"], "cmpxchg16b"),
+    (&["f16c"], "f16c"),
+    (&["fma"], "fma"),
+    (&["fxsr"], "fxsr"),
+    (&["gfni"], "gfni"),
+    (&["movbe"], "movbe"),
+    (&["pclmulqdq"], "pclmulqdq"),
+    (&["pni"], "sse3"),
+    (&["popcnt"], "popcnt"),
+    (&["rdrand"], "rdrand"),
+    (&["rdseed"], "rdseed"),
+    (&["sha_ni"], "sha"),
+    (&["sse"], "sse"),
+    (&["sse2"], "sse2"),
+    (&["sse4_1"], "sse4.1"),
+    (&["sse4_2"], "sse4.2"),
+    (&["sse4a"], "sse4a"),
+    (&["ssse3"], "ssse3"),
+    (&["vaes"], "vaes"),
+    (&["vpclmulqdq"], "vpclmulqdq"),
+    (&["xsave"], "xsave"),
+    (&["xsavec"], "xsavec"),
+    (&["xsaveopt"], "xsaveopt"),
+    (&["xsaves"], "xsaves"),
+];
+
+/// aarch64 hwcap names → manifest names, under the same rule. The Rust name can need several hwcaps: `aes` is AES
+/// and PMULL, `sha2` is SHA-1 and SHA-256, `sha3` is SHA-3 and SHA-512, `neon` is FP and AdvSIMD, `fp16` is the
+/// scalar and vector half-precision pair.
+const AARCH64_FEATURES: &[(&[&str], &str)] = &[
+    (&["aes", "pmull"], "aes"),
+    (&["asimddp"], "dotprod"),
+    (&["asimdrdm"], "rdm"),
+    (&["atomics"], "lse"),
+    (&["bf16"], "bf16"),
+    (&["crc32"], "crc"),
+    (&["dcpodp"], "dpb2"),
+    (&["dcpop"], "dpb"),
+    (&["fcma"], "fcma"),
+    (&["flagm"], "flagm"),
+    (&["fp", "asimd"], "neon"),
+    (&["fphp", "asimdhp"], "fp16"),
+    (&["i8mm"], "i8mm"),
+    (&["ilrcpc"], "rcpc2"),
+    (&["jscvt"], "jsconv"),
+    (&["lrcpc"], "rcpc"),
+    (&["paca"], "paca"),
+    (&["pacg"], "pacg"),
+    (&["sha1", "sha2"], "sha2"),
+    (&["sha3", "sha512"], "sha3"),
+    (&["sve"], "sve"),
+    (&["sve2"], "sve2"),
+];
+
+/// The manifest feature names a `/proc/cpuinfo` text supports on `arch`, sorted and unique. With several processors
+/// only flags every processor reports count; no flags line at all is no features.
+pub(crate) fn normalise_cpu_features(cpuinfo: &str, arch: CpuArch) -> Vec<String> {
+    let mut common: Option<BTreeSet<&str>> = None;
+    for line in cpuinfo.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.trim_end() != arch.key() {
+            continue;
+        }
+        let flags: BTreeSet<&str> = v.split_ascii_whitespace().collect();
+        common = Some(match common {
+            None => flags,
+            Some(c) => c.intersection(&flags).copied().collect(),
+        });
+    }
+    let Some(flags) = common else {
+        return Vec::new();
+    };
+    let names: BTreeSet<&str> = arch
+        .table()
+        .iter()
+        .filter(|(need, _)| need.iter().all(|f| flags.contains(f)))
+        .map(|(_, name)| *name)
+        .collect();
+    names.into_iter().map(str::to_owned).collect()
 }
 
 /// The deployment profile of this build (SEAM-19 §3.28): the `generic` feature set is `generic-host`.
@@ -437,6 +594,7 @@ pub(crate) fn snapshot_for(
     let glibc = take(m, "os.glibc", p.glibc());
     let systemd = take(m, "os.systemd", p.systemd());
     let cgroup_mode = take(m, "os.cgroup_mode", p.cgroup_mode());
+    let cpu_features = take(m, "cpu_features", p.cpu_features());
     let (card, instance_type, cpu_model) = match deployment_profile {
         DeploymentProfile::Bluefield => {
             let part_number = take(m, "card.part_number", p.card("part_number"));
@@ -494,6 +652,7 @@ pub(crate) fn snapshot_for(
         card,
         instance_type,
         cpu_model,
+        cpu_features,
     ) {
         (
             Some(triple),
@@ -505,12 +664,12 @@ pub(crate) fn snapshot_for(
             Some(card),
             Some(instance_type),
             Some(cpu_model),
+            Some(cpu_features),
         ) if missing.is_empty() => Ok(ProbeSnapshot {
             deployment_profile,
             host_class,
             triple,
-            // not probed in this version (SEAM-19 §3.27, 0.29); documented as owed, never a guessed list
-            cpu_features: Vec::new(),
+            cpu_features,
             os,
             kernel,
             glibc,

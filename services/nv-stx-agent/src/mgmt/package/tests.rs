@@ -18,6 +18,7 @@ use super::*;
 use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::lifecycle::facts::binary_abis;
+use crate::lifecycle::probe::{CpuArch, normalise_cpu_features};
 use crate::mgmt::{local, session};
 
 const PW: &str = "correct horse battery staple";
@@ -671,36 +672,75 @@ fn step_6_admits_the_binary_abi_and_refuses_another() {
     // generic-x86-64-valid declares abi.mgmt_api 1.0. ALLOW: the agent's own ABI set (MGMT_API_ABI) passes step 6,
     // so in production it is refused only later, at step 10 (no release signature); DENY: a node implementing only
     // mgmt_api 2.0 refuses it at step 6
-    let artifact = fixture("generic-x86-64-valid.nvx");
-    let policy_bytes = fixture("policy-fixture.json");
-    let trust = TrustPolicy::from_json(&policy_bytes).unwrap();
-    let run = |facts: &PlatformFacts, mode: AdmissionMode| {
-        let p = VerificationPolicy {
-            mode,
-            trust: Some(&trust),
-            platform: facts,
-            staging_budget_bytes: STAGING_BUDGET,
-            expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
-            now_unix_s: Some(NOW_MS / 1000),
-        };
-        verify_stream(
-            artifact.as_slice(),
-            &p,
-            &mut nv_stx_package::verify::DiscardSink,
-        )
-    };
-    let dev = AdmissionMode::Development {
-        epoch: std::num::NonZeroU64::new(1).unwrap(),
-    };
-    assert!(run(&generic_facts(), dev).is_ok());
-    let r = run(&generic_facts(), AdmissionMode::Production).unwrap_err();
-    let r = r.rejection().unwrap();
-    assert_eq!((r.code.as_str(), r.step()), ("DEP_SIGNATURE_REQUIRED", 10));
+    assert_eq!(verify_generic(&generic_facts(), dev()), None);
+    assert_eq!(
+        verify_generic(&generic_facts(), AdmissionMode::Production),
+        Some(("DEP_SIGNATURE_REQUIRED", 10))
+    );
     let mut other = generic_facts();
     other.installed_abis = [("mgmt_api".to_owned(), vec!["2.0".to_owned()])]
         .into_iter()
         .collect();
-    let r = run(&other, dev).unwrap_err();
-    let r = r.rejection().unwrap();
-    assert_eq!((r.code.as_str(), r.step()), ("DEP_ABI_INCOMPATIBLE", 6));
+    assert_eq!(
+        verify_generic(&other, dev()),
+        Some(("DEP_ABI_INCOMPATIBLE", 6))
+    );
+}
+
+#[test]
+fn step_5_checks_the_probed_cpu_features() {
+    // generic-x86-64-valid requires sse4.2. ALLOW: the features the probe normalises from b1's recorded cpuinfo
+    // (`sse4_2` → `sse4.2`) pass step 5, so in production it is refused only later, at step 10; DENY: the same
+    // cpuinfo without `sse4_2` refuses it at step 5 DEP_TARGET_MISMATCH
+    let b1 = include_str!("../../../tests/data/cpuinfo-b1-c7i-2cpu.txt");
+    let probed = |cpuinfo: &str| PlatformFacts {
+        cpu_features: normalise_cpu_features(cpuinfo, CpuArch::X86_64),
+        ..generic_facts()
+    };
+    assert_eq!(verify_generic(&probed(b1), dev()), None);
+    assert_eq!(
+        verify_generic(&probed(b1), AdmissionMode::Production),
+        Some(("DEP_SIGNATURE_REQUIRED", 10))
+    );
+    let without = b1.replace(" sse4_2 ", " ");
+    assert_ne!(without, b1);
+    let facts = probed(&without);
+    assert!(facts.cpu_features.iter().any(|f| f == "avx2"));
+    assert!(!facts.cpu_features.iter().any(|f| f == "sse4.2"));
+    assert_eq!(
+        verify_generic(&facts, dev()),
+        Some(("DEP_TARGET_MISMATCH", 5))
+    );
+}
+
+fn dev() -> AdmissionMode {
+    AdmissionMode::Development {
+        epoch: std::num::NonZeroU64::new(1).unwrap(),
+    }
+}
+
+/// generic-x86-64-valid through `verify_stream` on `facts` under the fixture trust policy: `None` if accepted, else
+/// the refusal's code and step.
+fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'static str, u8)> {
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let trust = TrustPolicy::from_json(&fixture("policy-fixture.json")).unwrap();
+    let p = VerificationPolicy {
+        mode,
+        trust: Some(&trust),
+        platform: facts,
+        staging_budget_bytes: STAGING_BUDGET,
+        expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
+        now_unix_s: Some(NOW_MS / 1000),
+    };
+    match verify_stream(
+        artifact.as_slice(),
+        &p,
+        &mut nv_stx_package::verify::DiscardSink,
+    ) {
+        Ok(_) => None,
+        Err(e) => {
+            let r = e.rejection().unwrap();
+            Some((r.code.as_str(), r.step()))
+        }
+    }
 }
