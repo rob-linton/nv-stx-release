@@ -859,7 +859,11 @@ const CHILD_TEST: &str = "sandbox::spawn::tests::exec_child";
 #[test]
 fn exec_child() {
     let args: Vec<String> = std::env::args().collect();
-    if !(args.iter().any(|a| a == "--exact") && args.iter().any(|a| a == CHILD_TEST)) {
+    // cargo-nextest runs every test as `<binary> --exact <name>` too, with `NEXTEST` set; the real child is exec'd
+    // with an empty environment, so `NEXTEST` tells the test runner's call from the spawned worker's
+    if !(args.iter().any(|a| a == "--exact") && args.iter().any(|a| a == CHILD_TEST))
+        || std::env::var_os("NEXTEST").is_some()
+    {
         return;
     }
     // after the real exec: fd 3 (not CLOEXEC) is open, fds 4 and 5 (CLOEXEC) are gone

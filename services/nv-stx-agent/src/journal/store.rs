@@ -2067,9 +2067,21 @@ mod tests {
             let _ = fs::remove_file(&self.0);
         }
     }
+    /// Where the journal tests put their stores: `/dev/shm` (tmpfs) when the host has one, else the temp dir. Every
+    /// batch still ends in its `fdatasync` and every assertion is unchanged; on tmpfs the sync is not a disk flush, so
+    /// the Q9 fills (one synced commit per batch, to the first refusal) take about 1 s instead of 145 s on the x86
+    /// builder's EBS root (plan §7d item 2, measured 6 November 2026). No journal test reads the filesystem type.
+    pub(super) fn scratch_root() -> PathBuf {
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            shm.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        }
+    }
     fn tmp(tag: &str) -> TmpDir {
         static N: AtomicU32 = AtomicU32::new(0);
-        let p = std::env::temp_dir().join(format!(
+        let p = scratch_root().join(format!(
             "nvstx-journal-{}-{}-{tag}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)

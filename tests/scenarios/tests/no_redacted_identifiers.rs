@@ -101,26 +101,42 @@ fn no_tracked_file_names_a_redacted_identifier() {
         "HARNESS: git ls-files listed only {} files",
         files.len()
     );
-    let mut found = Vec::new();
-    for f in files {
+    // every tracked file is scanned exactly as before, split over worker threads (plan §7d item 2: one thread hashed
+    // every token of the tree in 55 s on the x86 builder)
+    let check = |f: &[u8]| -> Vec<String> {
         let rel = String::from_utf8_lossy(f).into_owned();
         let path = root.join(&rel);
         let Ok(meta) = std::fs::metadata(&path) else {
-            continue; // deleted in the working tree
+            return Vec::new(); // deleted in the working tree
         };
         if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-            continue;
+            return Vec::new();
         }
         let bytes = std::fs::read(&path).unwrap();
         if bytes.contains(&0) {
-            continue; // binary content
+            return Vec::new(); // binary content
         }
-        for (line, label) in scan(&String::from_utf8_lossy(&bytes), &deny) {
-            if label != "canary" || rel != "tests/scenarios/tests/no_redacted_identifiers.rs" {
-                found.push(format!("{rel}:{line} {label}"));
-            }
-        }
-    }
+        scan(&String::from_utf8_lossy(&bytes), &deny)
+            .into_iter()
+            .filter(|(_, label)| {
+                label != "canary" || rel != "tests/scenarios/tests/no_redacted_identifiers.rs"
+            })
+            .map(|(line, label)| format!("{rel}:{line} {label}"))
+            .collect()
+    };
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+    let per = files.len().div_ceil(workers);
+    let mut found: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = files
+            .chunks(per)
+            .map(|chunk| s.spawn(|| chunk.iter().flat_map(|f| check(f)).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    found.sort();
     assert!(
         found.is_empty(),
         "tracked files name a redacted identifier (replace it with a placeholder; the name lives in SSM): {found:?}"

@@ -483,7 +483,30 @@ mod tests {
     #[test]
     #[allow(clippy::print_stderr)] // reports why the refusal half could not run on a host without a memlock limit
     fn arena_refuses_beyond_memlock_limit() {
-        let lim = rustix::process::getrlimit(rustix::process::Resource::Memlock);
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        // Plan §7d item 2: the case runs against a soft limit of at most 8 MiB, lowered for this process and restored
+        // on drop (lowering the soft limit needs no privilege). The refused arena's drop zeroizes the whole unlocked
+        // mapping, so at the x86 builder's 15.5 GiB limit this one test spent 81 s faulting in pages. The other arenas
+        // in this crate are at most 64 KiB, so a concurrent test in the same process still fits.
+        struct Restore(Rlimit);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = setrlimit(Resource::Memlock, self.0);
+            }
+        }
+        let host = getrlimit(Resource::Memlock);
+        let _restore = Restore(host);
+        if host.current.is_some_and(|c| c > 8 << 20) {
+            setrlimit(
+                Resource::Memlock,
+                Rlimit {
+                    current: Some(8 << 20),
+                    maximum: host.maximum,
+                },
+            )
+            .expect("HARNESS: lowering the soft memlock limit needs no privilege");
+        }
+        let lim = getrlimit(Resource::Memlock);
         let Some(soft) = lim.current else {
             eprintln!("memlock limit unlimited here; the refusal half cannot be exercised");
             return;

@@ -30,6 +30,50 @@ pub struct Opts {
     pub full: bool,
     /// `--parallel`: the feature-package tests run beside the default tests, in their own target directory.
     pub parallel: bool,
+    /// `--nextest` (plan §7d item 1): the test steps run their unit and integration tests under cargo-nextest, every
+    /// test in its own process across the builder's cores, then the doctests with `cargo test --doc` (nextest runs
+    /// none). The same packages, features and tests as `cargo test`; the build train and its backstop pass it.
+    pub nextest: bool,
+}
+
+/// §7d item 1: a `cargo test` argument list (`test`, then cargo's own flags and `-p`s) as cargo-nextest's
+/// (`nextest run`, the same flags). `--no-tests=warn`: a scoped package with no test is not a failure, as under cargo
+/// test. `--test-threads` is `RUST_TEST_THREADS` (remote-cargo sets it to the slot's 16), else nextest's default.
+pub(crate) fn nextest_args(test_args: &[String], threads: Option<&str>) -> Vec<String> {
+    let mut v: Vec<String> = vec!["nextest".into(), "run".into()];
+    v.extend(test_args.iter().skip(1).cloned());
+    v.push("--no-tests=warn".into());
+    if let Some(t) = threads.filter(|t| t.parse::<u32>().is_ok_and(|n| n > 0)) {
+        v.push(format!("--test-threads={t}"));
+    }
+    v
+}
+
+/// §7d item 1: the doctest half of a test step under `--nextest`: `cargo test --doc` with the step's flags, its `-p`
+/// list cut to the packages that have a library (`cargo test --doc -p <bin-only>` is an error, "no library targets").
+/// `None` when a scoped step has no library package, so there is no doctest to run.
+pub(crate) fn doctest_args(
+    test_args: &[String],
+    has_lib: &dyn Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    let mut v: Vec<String> = vec!["test".into(), "--doc".into()];
+    let mut scoped = 0;
+    let mut kept = 0;
+    let mut it = test_args.iter().skip(1);
+    while let Some(a) = it.next() {
+        if a == "-p" {
+            let Some(p) = it.next() else { break };
+            scoped += 1;
+            if has_lib(p) {
+                kept += 1;
+                v.push("-p".into());
+                v.push(p.clone());
+            }
+        } else {
+            v.push(a.clone());
+        }
+    }
+    (scoped == 0 || kept > 0).then_some(v)
 }
 
 /// PROCESS: pilot §7c item 1: a changed path outside every root-workspace package that no root-workspace test can
@@ -448,24 +492,47 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         .filter(|p| scope.as_ref().is_none_or(|s| s.contains(*p)))
         .cloned()
         .collect();
+    // §7d item 1: under `--nextest` each test step runs `cargo nextest run` and then its doctests; a package the
+    // metadata does not know counts as having a library, so cargo, not this filter, decides
+    let threads = std::env::var("RUST_TEST_THREADS").ok();
+    let has_lib = |p: &str| {
+        ws.as_ref().and_then(|w| w.pkgs.get(p)).is_none_or(|k| {
+            k.targets.iter().any(|t| {
+                t.kind
+                    .iter()
+                    .any(|k| matches!(k.as_str(), "lib" | "rlib" | "dylib" | "proc-macro"))
+            })
+        })
+    };
+    let test_cmds = |args: &[String]| -> Vec<Vec<String>> {
+        if !o.nextest {
+            return vec![args.to_vec()];
+        }
+        let mut v = vec![nextest_args(args, threads.as_deref())];
+        v.extend(doctest_args(args, &has_lib));
+        v
+    };
     // §7c item 4: `--parallel` starts the feature-package tests now, beside the default tests, in their own target
     // directory (two cargo builds cannot share one); their output is printed in their own step
     let mut feature_job = None;
     if o.parallel && TEST_STEPS.iter().all(|s| r.selected(s)) && !feature_test_pkgs.is_empty() {
-        let args = feature_step_args(FeatureStep::Test, &feature_test_pkgs);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut cmds = test_cmds(&feature_step_args(FeatureStep::Test, &feature_test_pkgs));
+        let first = cmds.remove(0);
+        let first: Vec<&str> = first.iter().map(String::as_str).collect();
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| root.join("target"));
         std::fs::create_dir_all(&target)?;
         let log = target.join("ci-feature-tests.log");
         let out = std::fs::File::create(&log)?;
-        let child = cargo(root, &args, j)
-            .env("CARGO_TARGET_DIR", target.join("ci-feature-tests"))
+        let feature_target = target.join("ci-feature-tests");
+        let child = cargo(root, &first, j)
+            .env("CARGO_TARGET_DIR", &feature_target)
             .stdout(out.try_clone()?)
             .stderr(out)
             .spawn()?;
-        feature_job = Some((child, log));
+        // the doctests (under --nextest) run after it, in the same target directory, in the step itself
+        feature_job = Some((child, log, feature_target, cmds));
     }
     r.step("clippy (feature packages, all features)", || {
         let clippy_args = feature_step_args(FeatureStep::Clippy, &feature_pkgs);
@@ -480,23 +547,37 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
             );
             return Ok(true);
         }
-        let args = scoped_test_args(&scope);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        run_status(&mut cargo(root, &args, j))
+        let mut ok = true;
+        for args in test_cmds(&scoped_test_args(&scope)) {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            ok &= run_status(&mut cargo(root, &args, j))?;
+        }
+        Ok(ok)
     })?;
     // CT-WS-47 (0.26): the tests of feature-gated code run too. The workspace test above unifies only the
     // features some member enables, so a test behind a feature nobody enables in a default build (`nv-stx-attest-tpm`'s
     // `verify`, which only the verifier's `generic` set enables; until SEAM-13 0.25 `nv-stx-identity`'s `verify-tpm`)
     // never ran in ci; the same package list as the lint, from the same function, so the two cannot drift.
     r.step("test (feature packages, all features)", || {
-        if let Some((mut child, log)) = feature_job.take() {
+        if let Some((mut child, log, feature_target, rest)) = feature_job.take() {
             let st = child.wait()?;
             print!("{}", std::fs::read_to_string(&log).unwrap_or_default());
-            return Ok(st.success());
+            let mut ok = st.success();
+            for args in rest {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                ok &= run_status(cargo(root, &args, j).env("CARGO_TARGET_DIR", &feature_target))?;
+            }
+            return Ok(ok);
         }
-        let test_args = feature_step_args(FeatureStep::Test, &feature_test_pkgs);
-        let test_args: Vec<&str> = test_args.iter().map(String::as_str).collect();
-        Ok(feature_test_pkgs.is_empty() || run_status(&mut cargo(root, &test_args, j))?)
+        if feature_test_pkgs.is_empty() {
+            return Ok(true);
+        }
+        let mut ok = true;
+        for args in test_cmds(&feature_step_args(FeatureStep::Test, &feature_test_pkgs)) {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            ok &= run_status(&mut cargo(root, &args, j))?;
+        }
+        Ok(ok)
     })?;
     // CT-WS-60 R4 (SEAM-01 0.44; the verifier since 0.50): every data service and the verifier build with no
     // provider, one invocation each so no other package's features unify in; the core-only artifacts link none at all
@@ -780,6 +861,86 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    /// §7d item 1: under `--nextest` a test step keeps cargo test's packages, features and flags; only the runner
+    /// changes, plus the doctests nextest does not run, for the packages that have a library.
+    #[test]
+    fn a_nextest_step_runs_the_same_packages_and_then_their_doctests() {
+        let scoped = s(&[
+            "test",
+            "--locked",
+            "--no-fail-fast",
+            "-p",
+            "lib-a",
+            "-p",
+            "bin-b",
+        ]);
+        assert_eq!(
+            nextest_args(&scoped, Some("16")),
+            s(&[
+                "nextest",
+                "run",
+                "--locked",
+                "--no-fail-fast",
+                "-p",
+                "lib-a",
+                "-p",
+                "bin-b",
+                "--no-tests=warn",
+                "--test-threads=16"
+            ])
+        );
+        // a bad or missing thread count leaves nextest's default
+        assert_eq!(
+            nextest_args(&scoped, Some("x")).last().map(String::as_str),
+            Some("--no-tests=warn")
+        );
+        assert_eq!(
+            nextest_args(&scoped, None).last().map(String::as_str),
+            Some("--no-tests=warn")
+        );
+        let has_lib = |p: &str| p != "bin-b";
+        assert_eq!(
+            doctest_args(&scoped, &has_lib),
+            Some(s(&[
+                "test",
+                "--doc",
+                "--locked",
+                "--no-fail-fast",
+                "-p",
+                "lib-a"
+            ]))
+        );
+        // only bin-only packages in scope: no doctest run (cargo would refuse it)
+        let bins = s(&["test", "--locked", "--no-fail-fast", "-p", "bin-b"]);
+        assert_eq!(doctest_args(&bins, &has_lib), None);
+        // the whole workspace and the feature step keep their flags
+        let ws = s(DEFAULT_TEST_ARGS);
+        assert_eq!(
+            doctest_args(&ws, &has_lib),
+            Some(s(&[
+                "test",
+                "--doc",
+                "--workspace",
+                "--locked",
+                "--no-fail-fast"
+            ]))
+        );
+        let feat = feature_step_args(FeatureStep::Test, &s(&["lib-a"]));
+        assert_eq!(
+            nextest_args(&feat, None),
+            s(&[
+                "nextest",
+                "run",
+                "--locked",
+                "--all-features",
+                "--no-fail-fast",
+                "-p",
+                "lib-a",
+                "--no-tests=warn"
+            ])
+        );
     }
 
     /// CT-WS-67 PRESERVE: no selection is every step (what `--all` runs), and `STEPS` is the 23 steps in the order a
