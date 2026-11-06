@@ -362,6 +362,12 @@ where
         // selects any eligible worker). The root page is verified above; storage's GET reads the full manifest under
         // its own snapshot (SEAM-05 §3.21), and the token seals the real page count
         if root.page_count > 1 {
+            // SEAM-04 INV-PF-33: the root's shape agrees with the page count: a multi-page manifest has an Interior
+            // root (page_level ≥ 1, which the page decoder ties to the Interior form); a Leaf or Part root naming more
+            // pages is malformed state (the converse, an Interior root of a one-page manifest, is refused below)
+            if !matches!(p.entries, Entries::Interior(_)) {
+                return Err(malformed());
+            }
             let summary = PageSummary {
                 page: 0,
                 logical_start: 0,
