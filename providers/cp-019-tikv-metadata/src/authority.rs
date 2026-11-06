@@ -698,17 +698,22 @@ pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
     lens
 }
 
-/// The batches of a transaction's [`GuardedTxn::get_many`]: the distinct keys of `keys` in ascending byte order, in
-/// chunks of at most [`GET_MANY_CHUNK`] (the answer bound). The sort fixes the lock order of a locking read whatever the
-/// caller's order, so two transactions locking overlapping sets never wait on each other in a cycle.
+/// The batches of a transaction's [`GuardedTxn::get_many`]: the distinct keys of `keys` in ascending byte order, sized by
+/// [`batch_lens`] at the store-wide value bound ([`nv_stx_metadata::value::MAX_VALUE_LEN`], which holds for any record
+/// type, so no per-family bound needs proving). The sort fixes the lock order of a locking read whatever the caller's
+/// order, so two transactions locking overlapping sets never wait on each other in a cycle.
 fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
     let mut sorted = keys.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    sorted
-        .chunks(GET_MANY_CHUNK)
-        .map(<[Vec<u8>]>::to_vec)
-        .collect()
+    let mut rest = sorted.as_slice();
+    let mut out = Vec::new();
+    for n in batch_lens(rest, nv_stx_metadata::value::MAX_VALUE_LEN) {
+        let (chunk, tail) = rest.split_at(n);
+        out.push(chunk.to_vec());
+        rest = tail;
+    }
+    out
 }
 
 /// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a

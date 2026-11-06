@@ -88,7 +88,7 @@ pub(crate) struct Store {
     pub(crate) separate_fence_reads: usize,
     /// Per-key reads (`get`, `get_for_update`): one store round trip each in CP-019.
     pub(crate) single_reads: usize,
-    /// `get_many` calls: CP-019 answers each in one batch per 48 keys, whatever the key count.
+    /// `get_many` calls: CP-019 answers each in a few TiKV batches (`batch_lens`), not one round trip per key.
     pub(crate) batch_reads: usize,
 }
 

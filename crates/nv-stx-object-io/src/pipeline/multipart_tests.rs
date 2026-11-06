@@ -1397,7 +1397,7 @@ fn complete_deny_a_swapped_child_page_of_a_paged_assembly() {
 
 /// Complete's store round trips do not grow with the part count: the listed parts (C3, locked) and their page 0s
 /// (C5) are each one batched read, so a 600-part Complete makes the same per-key reads as a 2-part one and exactly 2
-/// batched reads (CP-019 answers each in one TiKV batch per 48 keys). On b1 the per-key form cost about 2.6 ms per part
+/// batched reads (CP-019 answers each in a few TiKV batches, sized by `batch_lens`). On b1 the per-key form cost about 2.6 ms per part
 /// (1,200 parts: C3 1.92 s, C5 1.15 s). A part another transaction holds still conflicts the batched lock as it
 /// conflicted the per-key one: refused `IO_PUBLISH_CONFLICT` after the bounded retries, writing nothing.
 #[test]
