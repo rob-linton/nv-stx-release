@@ -1100,9 +1100,11 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             version: VersionSelector::Current,
             range,
         };
+        // each GET is its own request with its own 5 s deadline: the 1 GiB PUT above can outlast the PUT's context
+        // on a slow (aarch64 debug) build, and a read must not inherit a deadline the write already spent
         let mut g = engine
             .get(
-                Arc::clone(&ctx),
+                context(),
                 &req,
                 read_scope,
                 ExecutionGeneration::new(1).unwrap(),
