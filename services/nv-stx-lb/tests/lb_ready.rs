@@ -780,13 +780,14 @@ fn split(response: &[u8]) -> (String, String) {
 /// (`clock="system-bed"`, SEAM-06 OD-LK-25) and serves `lb.s3` through the S3 front end. On one bed and one double:
 /// - DENY: the request signed with the wrong secret is 403 `SignatureDoesNotMatch`, and it never reaches
 ///   `ReadPolicyState`;
-/// - PRESERVE: the bucket owner's signed request is authenticated (one `LookupCredential`) and authorized (one
-///   `ReadPolicyState`), and gets the authorized stage's 503: `ServiceUnavailable` with SEAM-20's registered
-///   `DEP_NOT_READY` message, the same id in the header and `<RequestId>`.
+/// - PRESERVE: the bucket owner's signed request is authenticated (one `LookupCredential`), authorized (two
+///   `ReadPolicyState`s) and, since the principal's facts are served (SEAM-03 0.32) and #735's relay is in, relayed:
+///   one META `ResolveRead`, which the double (serving no read plan) answers `ERR_DEPENDENCY_UNAVAILABLE`, so the
+///   client gets the relay's 503 `ServiceUnavailable`, the same id in the header and `<RequestId>`.
 #[cfg(feature = "provider-cp-021")]
 #[test]
 fn cp021_a_signed_request_is_authorized_by_the_real_binary() {
-    use double::{Cred, CredState, Double, LOOKUP_CREDENTIAL, READ_POLICY_STATE};
+    use double::{Cred, CredState, Double, LOOKUP_CREDENTIAL, READ_POLICY_STATE, RESOLVE_READ};
     let d = Arc::new(Double::new(
         vec![Cred {
             akid: OWNER_KEY.into(),
@@ -838,14 +839,15 @@ fn cp021_a_signed_request_is_authorized_by_the_real_binary() {
         h.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
         "PRESERVE: {h}"
     );
-    let message = nv_stx_errors::registry::lookup(nv_stx_errors::dep::DEP_NOT_READY)
-        .expect("registered")
-        .message();
     assert!(
         b.contains("<Code>ServiceUnavailable</Code>")
-            && b.contains(&format!("<Message>{message}</Message>"))
             && b.contains(&format!("<RequestId>{id}</RequestId>")),
-        "PRESERVE: the authorized stage's 503: {b}"
+        "PRESERVE: the relay's answer to the double's ResolveRead: {b}"
+    );
+    assert_eq!(
+        d.calls(RESOLVE_READ),
+        1,
+        "PRESERVE: the authorized GET reached the relay"
     );
     assert!(
         d.calls(LOOKUP_CREDENTIAL) <= lookups + 1,

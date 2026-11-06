@@ -27,7 +27,9 @@ use nv_stx_types::profile::Selection;
 use nv_stx_types::{CredentialRef, PolicyGuardKey};
 use prost::Message as _;
 
-/// The META methods (SEAM-08 §3.28).
+/// The META methods (SEAM-08 §3.28). `ResolveRead`: the relay's first call for an authorized GET (#735).
+pub(crate) const RESOLVE_READ: u32 = 1;
+/// `LookupCredential`.
 pub(crate) const LOOKUP_CREDENTIAL: u32 = 4;
 /// `ReadPolicyState`.
 pub(crate) const READ_POLICY_STATE: u32 = 8;
@@ -305,6 +307,9 @@ impl Double {
         match method {
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
+            // the double holds no objects and serves no read plan: its ResolveRead answers the availability failure the
+            // relay passes through (`MetaError::policy_code`), so an authorized GET that reaches the relay is a 503
+            RESOLVE_READ => failed(nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE),
             m => panic!("harness: META method {m}"),
         }
     }
