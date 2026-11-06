@@ -2,12 +2,22 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: `PLANS/architecture/seams/SEAM-11-cluster-topology.md`.
 //! Bodies arrive with the work packages that own this crate; so far the node inventory report prototype
-//! (`report`, §3.5; WP-M0-14 task 5) and the `DeploymentRole` codes and text forms (`roles`, §3.8; 0.5).
+//! (`report`, §3.5; WP-M0-14 task 5), the `DeploymentRole` codes and text forms (`roles`, §3.8; 0.5) and the
+//! `local-dev` subset of the placement contract with `HaClaim` (`placement`, §3.20, §3.14; WP-D0-15 task 5).
 #![forbid(unsafe_code)]
 
+pub mod placement;
 pub mod report;
 pub mod roles;
 
+pub use placement::{
+    AllocationProposal, AllocationRequest, CheckOutcome, HaClaim, NamespaceGrantView,
+    NamespacePlacement, NodeLifecycle, NodeView, OpaqueNamespaceRef, OpaquePoolRef,
+    POOL_HIGH_WATER_PCT, PlacementError, PlacementGuard, PlacementPolicy, PlacementReject,
+    PolicyLabel, PoolCapacityView, PoolState, ProposalRationale, ProtectionPolicyId,
+    ProtectionPolicyRef, RelocationRequest, ScopedInventory, SlotTarget, TopologySnapshot,
+    ValidatedPlacement, WriteClass, ha_claim,
+};
 pub use roles::DeploymentRole;
 
 pub use report::{

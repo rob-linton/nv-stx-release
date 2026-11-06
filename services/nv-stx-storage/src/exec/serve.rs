@@ -68,6 +68,9 @@ use super::{
 use crate::acceptor::{ExecConn, ExecServe, LbExecPeer};
 use crate::meta_host::SharedAuthority;
 
+// WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
+mod placement;
+
 /// The largest inline window: 60 KiB, so an encoded `StreamEvent` fits the agreed 64 KiB frame body (nv-stx8's
 /// pilot framing, 6 November 2026).
 pub(crate) const WINDOW_BYTES: usize = 61_440;
@@ -93,6 +96,18 @@ struct Allocation {
     namespace: [u8; 16],
     id: [u8; 16],
     generation: u64,
+    /// The kernel placement guard validated CP-013's `local-dev` proposal for it (WP-D0-15 task 5). Only a placed
+    /// allocation takes writes; reads and reclaim of what it already holds never depend on it (SEAM-11 §3.20: at
+    /// high-water new allocation stops, the data stays readable).
+    placed: bool,
+}
+
+impl Allocation {
+    /// Whether a request for `ops` may use it.
+    fn serves(&self, ops: StoreOps) -> bool {
+        // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
+        self.placed || !ops.contains(StoreOps::WRITE)
+    }
 }
 
 /// The data path once the one pool is open.
@@ -124,7 +139,8 @@ fn store_scope(
     let s = ctx.scope();
     let a = allocations
         .iter()
-        .find(|a| a.tenant == *s.tenant.as_bytes() && a.namespace == *s.namespace.as_bytes())?;
+        .find(|a| a.tenant == *s.tenant.as_bytes() && a.namespace == *s.namespace.as_bytes())
+        .filter(|a| a.serves(ops))?;
     Some(StoreScope {
         capability: nv_stx_types::id::ScopedCapabilityId::from_bytes(capability).ok()?,
         tenant: s.tenant,
@@ -149,6 +165,8 @@ pub(crate) struct ExecHost {
     service: LocalService,
     device_context_digest: [u8; 16],
     pool_root: Option<PathBuf>,
+    /// The same row's pool ID: the opaque pool CP-013 places on (SEAM-11 §3.20).
+    pool_ref: Option<nv_stx_topology::placement::OpaquePoolRef>,
     data: OnceLock<DataPath>,
     /// No key consumer is configured for storage yet: `Absent`, data-KMS `not_used` (SEAM-15 §3.9; WP-D0-13 task 7).
     keys: KeyProviderHandle,
@@ -168,12 +186,14 @@ impl ExecHost {
         rt: Handle,
     ) -> Self {
         // PILOT: the bed's one pool row for this node (`<mount>/nv-stx` is CP-014's pool root)
-        let pool_root = source
+        let row = source
             .source()
             .pools()
             .iter()
-            .find(|r| r.node.as_bytes() == service.issuer.node.as_bytes())
-            .map(|r| r.mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
+            .find(|r| r.node.as_bytes() == service.issuer.node.as_bytes());
+        let pool_root = row.map(|r| r.mount.join(nv_stx_cp_014_xfs_store::probe::POOL_ROOT));
+        let pool_ref =
+            row.map(|r| nv_stx_topology::placement::OpaquePoolRef::new(*r.pool.as_bytes()));
         tracing::info!(
             data_kms = KeyProviderHandle::Absent.status().as_str(),
             "exec: no key consumer configured"
@@ -191,6 +211,7 @@ impl ExecHost {
             service,
             device_context_digest,
             pool_root,
+            pool_ref,
             data: OnceLock::new(),
             keys: KeyProviderHandle::Absent,
             put_meters: PutMeters::default(),
@@ -210,11 +231,13 @@ impl DataSink for ExecHost {
             );
             return;
         };
-        let allocations = self
-            .pool_root
-            .as_deref()
-            .map(scan_allocations)
-            .unwrap_or_default();
+        // WP-D0-15 task 5 (SEAM-11 §3.20): only allocations CP-013 proposed and the kernel validated take writes
+        let allocations = match (self.pool_root.as_deref(), self.pool_ref) {
+            (Some(root), Some(pool)) => {
+                placement::place_pool(root, self.service.issuer.node, pool, scan_allocations(root))
+            }
+            _ => Vec::new(),
+        };
         tracing::info!(
             allocations = allocations.len(),
             "exec: data path ready (pilot)"
@@ -286,6 +309,8 @@ fn scan_allocations(root: &Path) -> Vec<Allocation> {
                     namespace: desc.namespace_id,
                     id: desc.allocation_id,
                     generation: desc.allocation_generation,
+                    // until `placement::place_pool` validates it
+                    placed: false,
                 }),
                 Ok(_) => {}
                 Err(e) => {
