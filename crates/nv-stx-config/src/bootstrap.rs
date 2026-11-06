@@ -55,7 +55,10 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
     ),
     // `power-domain` is the MVP §11 example key kept verbatim, the one exception to snake_case (SEAM-19 §3.10)
     ("topology", &["site", "rack", "server", "power-domain"]),
-    ("management", &["bind", "interface", "local_socket"]),
+    (
+        "management",
+        &["bind", "cluster_bind", "interface", "local_socket"],
+    ),
     (
         "resources",
         &["preset", "state_budget_bytes", "staging_budget_bytes"],
@@ -99,6 +102,9 @@ pub struct Topology {
 pub struct Management {
     /// Explicit `address:port` binds: never a wildcard, never port 0, at least one.
     pub bind: Vec<SocketAddr>,
+    /// `agent.mgmt.cluster` (SEAM-12 0x0007) binds, the same rules as `bind` and none of its addresses; empty (the
+    /// default, key absent) binds no cluster listener.
+    pub cluster_bind: Vec<SocketAddr>,
     /// The interface to wait for; the agent never falls back to another.
     pub interface: String,
     /// Whether the local management socket is offered (default `true`).
@@ -254,8 +260,22 @@ impl NodeBootstrap {
         };
 
         let m = table(&root, "", "management")?.ok_or_else(|| missing("management"))?;
+        let bind = binds(req(m, "management", "bind")?)?;
+        let cluster_bind = match opt(m, "management", "cluster_bind")? {
+            None => Vec::new(),
+            Some(v) => {
+                let path = v.1.clone();
+                let c = binds(v)?;
+                // SEAM-17 OD-MGT-01: the node and cluster authorities are distinct listeners, never one socket
+                if c.iter().any(|a| bind.contains(a)) {
+                    return Err(invalid(&path, "must not repeat a management.bind address"));
+                }
+                c
+            }
+        };
         let management = Management {
-            bind: binds(req(m, "management", "bind")?)?,
+            bind,
+            cluster_bind,
             interface: interface(req(m, "management", "interface")?)?,
             local_socket: match opt(m, "management", "local_socket")? {
                 None => true,
@@ -345,6 +365,18 @@ impl NodeBootstrap {
                     .collect(),
             ),
         );
+        if !self.management.cluster_bind.is_empty() {
+            put(
+                "management.cluster_bind",
+                ConfigValue::StringList(
+                    self.management
+                        .cluster_bind
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect(),
+                ),
+            );
+        }
         put("management.interface", s(&self.management.interface));
         put(
             "management.local_socket",

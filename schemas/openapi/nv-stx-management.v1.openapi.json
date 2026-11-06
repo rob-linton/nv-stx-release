@@ -8,7 +8,8 @@
     "description": "The operations nv-stx-agent serves on main, and only those (SEAM-17 §3.25; COV §6 L155: the document exposes only the supported scope). Every other interface is listed planned or unavailable in coverage-manifest.json, never here. Hand-written until the route registry and `cargo xtask codegen` exist (SEAM-17 §3.2); services/nv-stx-agent's `ct_mgt_35_every_documented_operation_is_routed` checks each operation here against the agent's router."
   },
   "servers": [
-    {"url": "https://{node}:7443", "description": "agent.mgmt (SEAM-12 0x0001), node authority", "variables": {"node": {"default": "node"}}}
+    {"url": "https://{node}:7443", "description": "agent.mgmt (SEAM-12 0x0001), node authority", "variables": {"node": {"default": "node"}}},
+    {"url": "https://{node}:7445", "description": "agent.mgmt.cluster (SEAM-12 0x0007), cluster authority: bound only when node.toml sets [management] cluster_bind. This release has no product realm, so every operation there answers 503 AUZ_DEPENDENCY_UNAVAILABLE (SEAM-14 INV-AUZ-04; the cluster login is SEAM-17 OD-MGT-19's)", "variables": {"node": {"default": "node"}}}
   ],
   "components": {
     "securitySchemes": {

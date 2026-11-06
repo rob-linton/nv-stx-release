@@ -9,6 +9,11 @@
 //!   without a session is the §3.10.1 login (OD-MGT-27 (b)). Every other request without a valid bearer token gets the
 //!   §3.8 `authentication_required` problem: 401, kind `unauthenticated`, `AUZ_TOKEN_INVALID`, with no pass/fail body
 //!   (CT-MGT-70). The connection closes after one request.
+//! - **`agent.mgmt.cluster`** (SEAM-12 0x0007, 7445; S1.17): the same server on each `[management] cluster_bind`
+//!   address, off when the key is absent. The listener fixes [`session::Authority::Cluster`] (SEAM-17 §3.1 rule 1,
+//!   OD-MGT-01 (a)). This host has no product realm or cluster session issuer, so a cluster login and every cluster
+//!   bearer fail closed with `AUZ_DEPENDENCY_UNAVAILABLE` (SEAM-14 INV-AUZ-04; the CP-023 product realm is
+//!   OD-MGT-19's, M1). Its server certificate is the node's own chain until SEAM-13 OD-ID-23's cluster leaf exists.
 //! - **Pre-authentication bound** (interim, agent-local): at most [`MAX_CONNECTIONS`] connections in a handshake or
 //!   request at once; over it a connection is reset with nothing rendered. Each handshake and each request head has
 //!   its own deadline and the head its byte cap. SEAM-21's per-source budgets and `ADM_PREAUTH_BUDGET` are owed.
@@ -97,11 +102,21 @@ pub(crate) fn bind(addr: SocketAddr) -> io::Result<TcpListener> {
     sock.listen(ACCEPT_BACKLOG)
 }
 
-/// Serves every listener until the task is dropped; requests go to the node realm's session routes on `host`.
+/// The SEAM-12 listener name of `authority`'s listener.
+fn listener_name(authority: session::Authority) -> &'static str {
+    match authority {
+        session::Authority::Node => "agent.mgmt",
+        session::Authority::Cluster => "agent.mgmt.cluster",
+    }
+}
+
+/// Serves every listener until the task is dropped; requests go to `authority`'s session routes on `host`. The
+/// authority is the listener's, never the request's (SEAM-17 §3.1 rule 1).
 pub(crate) async fn serve(
     listeners: Vec<TcpListener>,
     tls: Arc<ServerConfig>,
     host: Arc<ClaimHost>,
+    authority: session::Authority,
 ) {
     let acceptor = TlsAcceptor::from(tls);
     let gate = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -112,6 +127,7 @@ pub(crate) async fn serve(
             acceptor.clone(),
             Arc::clone(&gate),
             Arc::clone(&host),
+            authority,
         ));
     }
     while loops.join_next().await.is_some() {}
@@ -122,12 +138,13 @@ async fn accept_loop(
     acceptor: TlsAcceptor,
     gate: Arc<Semaphore>,
     host: Arc<ClaimHost>,
+    authority: session::Authority,
 ) {
     loop {
         let (tcp, peer) = match l.accept().await {
             Ok(accepted) => accepted,
             Err(e) => {
-                tracing::warn!(listener = "agent.mgmt", error = %e, "accept failed");
+                tracing::warn!(listener = listener_name(authority), error = %e, "accept failed");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
@@ -143,12 +160,18 @@ async fn accept_loop(
         let host = Arc::clone(&host);
         tokio::spawn(async move {
             let _permit = permit;
-            handle(tcp, peer, acceptor, host).await;
+            handle(tcp, peer, acceptor, host, authority).await;
         });
     }
 }
 
-async fn handle(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, host: Arc<ClaimHost>) {
+async fn handle(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    host: Arc<ClaimHost>,
+    authority: session::Authority,
+) {
     let Ok(Ok(mut tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await
     else {
         return;
@@ -156,12 +179,7 @@ async fn handle(tcp: TcpStream, peer: SocketAddr, acceptor: TlsAcceptor, host: A
     // the request deadline covers the whole request and the handler, as the head deadline did before
     let _ = tokio::time::timeout(
         HEAD_TIMEOUT,
-        session::respond(
-            &mut tls,
-            session::source_key(peer),
-            &host,
-            session::Authority::Node,
-        ),
+        session::respond(&mut tls, session::source_key(peer), &host, authority),
     )
     .await;
 }

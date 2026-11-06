@@ -207,6 +207,36 @@ fn ct_dep_33_binds_are_explicit_literals() {
     assert_eq!(NodeBootstrap::parse(&ok).unwrap().management.bind.len(), 2);
 }
 
+/// `management.cluster_bind` (SEAM-12 0x0007): absent binds nothing; present, the `bind` rules plus no `bind` address.
+#[test]
+fn ct_dep_33_cluster_binds_are_off_by_default_and_distinct() {
+    let b = NodeBootstrap::parse(MINIMAL).unwrap();
+    assert!(b.management.cluster_bind.is_empty());
+    assert!(
+        !b.layer_values()
+            .keys()
+            .any(|k| k.as_str() == "management.cluster_bind")
+    );
+    for bad in [
+        "[]",
+        "[\"0.0.0.0:7445\"]",
+        "[\"10.9.1.2:0\"]",
+        "[\"10.9.1.2:7445\", \"10.9.1.2:7445\"]",
+        "[\"10.9.1.2:7443\"]",
+    ] {
+        let t = with("management", &format!("cluster_bind = {bad}"));
+        assert_eq!(invalid(&t), "management.cluster_bind", "{bad}");
+    }
+    // PRESERVE: the node's address on the cluster port
+    let ok = with("management", "cluster_bind = [\"10.9.1.2:7445\"]");
+    let b = NodeBootstrap::parse(&ok).unwrap();
+    assert_eq!(
+        b.management.cluster_bind,
+        vec!["10.9.1.2:7445".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    assert_eq!(b.management.bind.len(), 1);
+}
+
 #[test]
 fn ct_dep_33_interface_preset_budget_and_owner_rules() {
     for bad in [
