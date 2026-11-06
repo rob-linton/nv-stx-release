@@ -903,39 +903,53 @@ impl TikvTxn<'_> {
     }
 
     /// Locks every buffered key, checks its expectation and writes it with its next revision.
+    ///
+    /// Two lock requests for the whole write set, not two per key: one locking read of every key, then one
+    /// batch of puts and deletes. Each pessimistic lock fetches its own `for_update_ts` from PD, so the
+    /// per-key form paid 2N lock round trips and 2N timestamps. A locking read sees TiKV, not this
+    /// transaction's buffer, so a key queued twice is checked against the stored value both times, as before.
     async fn apply(&mut self) -> Result<(), MdError> {
         let muts = core::mem::take(&mut self.buf.muts);
+        // first-seen order, so the first buffered key stays the transaction's primary lock
+        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(muts.len());
+        let mut seen = std::collections::HashSet::with_capacity(muts.len());
+        for m in &muts {
+            if seen.insert(m.key.as_slice()) {
+                keys.push(m.key.clone());
+            }
+        }
+        drop(seen);
+        let stored: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
+            .txn
+            .batch_get_for_update(keys)
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .into_iter()
+            .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+            .collect();
+        let mut writes = Vec::with_capacity(muts.len());
         for m in muts {
-            let current = self
-                .txn
-                .get_for_update(m.key.clone())
-                .await
-                .map_err(|e| map_client_error(&e, None))?;
-            let current = current
-                .map(|bytes| revision_of(&m.key, &bytes))
+            let current = stored
+                .get(&m.key)
+                .map(|bytes| revision_of(&m.key, bytes))
                 .transpose()?;
             let next = next_revision(current, m.expect)?;
-            match m.op {
+            writes.push(match m.op {
                 Op::Put { mut header, body } => {
                     header.record_revision = next;
                     // §3.6.11 R8 (SEAM-03): the head body must carry the revision this commit assigns
                     check_header_rules(header.family, next, &body)?;
                     let (kh, _) = validate_key(&m.key)?;
                     let bytes = encode_value(&kh, &header, &body)?;
-                    self.txn
-                        .put(m.key, bytes)
-                        .await
-                        .map_err(|e| map_client_error(&e, None))?;
+                    tikv_client::transaction::Mutation::Put(m.key.into(), bytes)
                 }
-                Op::Delete => {
-                    self.txn
-                        .delete(m.key)
-                        .await
-                        .map_err(|e| map_client_error(&e, None))?;
-                }
-            }
+                Op::Delete => tikv_client::transaction::Mutation::Delete(m.key.into()),
+            });
         }
-        Ok(())
+        self.txn
+            .batch_mutate(writes)
+            .await
+            .map_err(|e| map_client_error(&e, None))
     }
 
     async fn abort(mut self, e: MdError) -> MdError {
