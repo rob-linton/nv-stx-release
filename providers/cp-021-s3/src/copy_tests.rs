@@ -47,10 +47,54 @@ fn req<'a>(
     })
 }
 
-fn copy(source: &[u8], extra: Vec<(&[u8], &[u8])>) -> Result<CopySource, S3Error> {
-    let mut headers: Vec<(&[u8], &[u8])> = vec![(b"x-amz-copy-source", source)];
+/// An `Authorization` whose `SignedHeaders` covers `x-amz-copy-source` (the signature itself is verify's, later).
+const SIGNS_SOURCE: &[u8] =
+    b"AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261106/us-east-1/s3/aws4_request, \
+SignedHeaders=host;x-amz-copy-source;x-amz-date, \
+Signature=0000000000000000000000000000000000000000000000000000000000000000";
+/// The same, with `x-amz-copy-source` outside `SignedHeaders`.
+const SOURCE_UNSIGNED: &[u8] =
+    b"AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261106/us-east-1/s3/aws4_request, \
+SignedHeaders=host;x-amz-date, \
+Signature=0000000000000000000000000000000000000000000000000000000000000000";
+
+fn copy_with(
+    source: &[u8],
+    auth: &[u8],
+    extra: Vec<(&[u8], &[u8])>,
+) -> Result<CopySource, S3Error> {
+    let mut headers: Vec<(&[u8], &[u8])> =
+        vec![(b"x-amz-copy-source", source), (b"authorization", auth)];
     headers.extend(extra);
     copy_object_args(&req(b"dst", b"k2", Framing::None, headers))
+}
+
+fn copy(source: &[u8], extra: Vec<(&[u8], &[u8])>) -> Result<CopySource, S3Error> {
+    copy_with(source, SIGNS_SOURCE, extra)
+}
+
+/// SEAM-07 INV-S3-02 (XO, #818): the copy source names the object read, so it counts only when signed. DENY: one
+/// outside `SignedHeaders` is 403 SignatureDoesNotMatch (`S3_SIGNATURE_MISMATCH`), before any lookup, whatever it
+/// names. PRESERVE: the same request with it signed is served.
+#[test]
+fn an_unsigned_copy_source_is_refused_and_a_signed_one_is_served() {
+    assert_eq!(
+        code(copy_with(b"/src/k1", SOURCE_UNSIGNED, vec![])),
+        codes::S3_SIGNATURE_MISMATCH
+    );
+    // a signed header of another name does not stand in for it (case-insensitive name match only)
+    let other: &[u8] =
+        b"AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261106/us-east-1/s3/aws4_request, \
+SignedHeaders=host;x-amz-copy-source-range;x-amz-date, \
+Signature=0000000000000000000000000000000000000000000000000000000000000000";
+    assert_eq!(
+        code(copy_with(b"/src/k1", other, vec![])),
+        codes::S3_SIGNATURE_MISMATCH
+    );
+    assert_eq!(
+        copy_with(b"/src/k1", SIGNS_SOURCE, vec![]).expect("signed"),
+        src(b"src", b"k1")
+    );
 }
 
 fn code<T: core::fmt::Debug>(r: Result<T, S3Error>) -> ErrorCode {
@@ -173,7 +217,10 @@ fn a_copy_header_this_version_cannot_honour_is_refused_never_ignored() {
         codes::S3_CUOBJECT_NOT_QUALIFIED
     );
     // a request body: the copy reads its bytes from the source, never from the request; an empty one is no body
-    let headers: Vec<(&[u8], &[u8])> = vec![(b"x-amz-copy-source", b"/src/k1")];
+    let headers: Vec<(&[u8], &[u8])> = vec![
+        (b"x-amz-copy-source", b"/src/k1"),
+        (b"authorization", SIGNS_SOURCE),
+    ];
     assert_eq!(
         code(copy_object_args(&req(
             b"dst",

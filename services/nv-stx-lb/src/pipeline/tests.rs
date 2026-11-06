@@ -3795,6 +3795,42 @@ fn ct_s3_16_copy_decides_source_and_destination_separately_in_the_endpoints_name
     );
 }
 
+/// CopyObject's source counts only when signed (XO, #818; SEAM-07 INV-S3-02). DENY: a validly signed copy whose
+/// `x-amz-copy-source` was added after signing (outside `SignedHeaders`, as a proxy could inject it) is 403
+/// SignatureDoesNotMatch at the op gate, with no credential lookup, no decision and no resolution. PRESERVE: the same
+/// copy with the source signed is authorized.
+#[test]
+fn ct_s3_16_an_unsigned_copy_source_is_refused_before_any_lookup() {
+    let mut unsigned = signed_at(
+        "PUT",
+        NAME,
+        "/own/dst",
+        &[("content-length", "0")],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let at = unsigned.len() - 2;
+    unsigned.splice(at..at, b"x-amz-copy-source: /own/src\r\n".iter().copied());
+    let (a, d) = one("p-copy-unsigned", world().serving_plan(), unsigned);
+    assert_refused(&a, 403, "SignatureDoesNotMatch", "an unsigned copy source");
+    assert_eq!(a.code, s3_codes::S3_SIGNATURE_MISMATCH);
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        0,
+        "refused before any lookup"
+    );
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 0);
+    assert_eq!(resolve_calls(&d), 0);
+    let (a, d) = one(
+        "p-copy-signed",
+        world().serving_plan(),
+        copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
+    );
+    assert_authorized(&a, "a signed copy source");
+    assert_eq!(resolve_calls(&d), 1);
+}
+
 /// CopyObject's source is resolved from metadata alone: DENY a missing source key is 404 `NoSuchKey` (no EXEC session
 /// needed, as a HEAD's miss); PRESERVE the same copy of a released source is authorized.
 #[test]

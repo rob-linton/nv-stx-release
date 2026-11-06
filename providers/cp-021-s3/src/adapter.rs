@@ -517,7 +517,8 @@ pub struct CopySource {
 /// `DM_INVALID_NAME`, `S3_KEY_INVALID` or `S3_KEY_TOO_LONG` for the destination; `S3_OPERATION_UNSUPPORTED` for a body;
 /// `S3_CUOBJECT_NOT_QUALIFIED`, `S3_HEADER_UNSUPPORTED` or `S3_STORAGE_CLASS_INVALID` for a header; `S3_KEY_INVALID`
 /// (`400 InvalidArgument`) for a copy source that is absent, repeated or of any other form (an ARN, a namespace, an
-/// alias), `S3_KEY_TOO_LONG` for an over-long source key.
+/// alias), `S3_KEY_TOO_LONG` for an over-long source key; `S3_SIGNATURE_MISMATCH` (403) for a copy source outside
+/// `SignedHeaders`.
 pub fn copy_object_args(req: &ParsedRequest<'_>) -> Result<CopySource, S3Error> {
     target(req)?;
     if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
@@ -541,11 +542,18 @@ pub fn copy_object_args(req: &ParsedRequest<'_>) -> Result<CopySource, S3Error> 
     if headers.iter().any(|&(n, v)| storage_class_invalid(n, v)) {
         return Err(fail(codes::S3_STORAGE_CLASS_INVALID));
     }
-    let raw = single(headers, b"x-amz-copy-source")
+    let value = single(headers, b"x-amz-copy-source")
         .ok()
         .flatten()
         .ok_or_else(|| fail(codes::S3_KEY_INVALID))?;
-    let source = copy_source(raw)?;
+    // SEAM-07 INV-S3-02: the copy source names the object read, so it counts only when the signature covers it: one
+    // outside SignedHeaders is refused before any lookup (SigV4 `SignedHeaderMissing`, 403 SignatureDoesNotMatch),
+    // never read from a header a proxy could have added
+    let auth = parse_authorization(&raw(req)).map_err(sig)?;
+    if !auth.is_signed(b"x-amz-copy-source") {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    let source = copy_source(value)?;
     // a copy onto itself changes nothing a COPY directive could (S3 refuses it 400); REPLACE is not served yet
     if Some(source.bucket.as_slice()) == req.bucket() && Some(source.key.as_slice()) == req.key() {
         return Err(fail(codes::S3_KEY_INVALID));
