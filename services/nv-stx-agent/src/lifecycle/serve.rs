@@ -11,15 +11,16 @@
 //! 6. the selected preset's BOM (`preset.rs`): absent or invalid is 78;
 //! 7. one probe snapshot (`probe.rs`): an unknowable required fact is 78, all of them named;
 //! 8. the preflight (`facts::admit`): a mismatch is 69 (`DEP_PLATFORM_UNSUPPORTED`), every field named;
-//! 9. the watchdog (OD-DEP-21), only when `WATCHDOG_USEC` is set; its liveness is a round trip through the runtime, so
-//!    the ping is the only idle wakeup (§3.23) and a stalled runtime stops the pings;
+//! 9. (the watchdog moved after `READY=1`, step 12);
 //! 10. the node identity (WP-D0-05 PR-1, `mgmt::identity`): the key store, the host journal and the identity floors
 //!     under the state root, activating the node at first enable; damage or rollback is 69 (never restarted), I/O 70;
 //!     then each `[management] bind` address is bound for `agent.mgmt` (`mgmt::listener`; a failure is 78 with its
 //!     `NET_BIND_*` code, never another address);
 //! 11. a stop signal that arrived during steps 5-10 is honoured here, before `READY=1`;
 //! 12. `READY=1` (local startup and the bound `agent.mgmt`; journal replay, roles and artifact verification are later
-//!     slices, so no DCR row may score CT-DEP-05 from it), then `STATUS=`, then `agent.mgmt` serves;
+//!     slices, so no DCR row may score CT-DEP-05 from it), then `STATUS=`, then the watchdog (OD-DEP-21), only when
+//!     `WATCHDOG_USEC` is set (its liveness is a round trip through the runtime, so the ping is the only idle wakeup,
+//!     §3.23, and a stalled runtime stops the pings; never before `READY=1`), then `agent.mgmt` serves;
 //! 12. signals: a stop sends `STOPPING=1` and exits 0; a reload is logged and ignored; the end of the signal stream
 //!     is 70.
 //!
@@ -199,16 +200,6 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         Ok(b) => b,
         Err(e) => return terminal(Some(&notifier), e.exit_code(), e.code(), &e),
     };
-    // SEAM-19 OD-DEP-21: the watchdog ping is the only idle wakeup; absent WATCHDOG_USEC means no watchdog
-    let watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {
-        Some(interval) => {
-            match spawn_watchdog(notifier.clone(), interval, watchdog_alive(spawn, interval)) {
-                Ok(w) => Some(w),
-                Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
-            }
-        }
-        None => None,
-    };
     // step 10: the node identity, then agent.mgmt bound on every configured address before READY
     #[cfg(feature = "bed-probe-root")]
     let root = a
@@ -282,7 +273,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         pending = poll_once(signals.next());
     }
     if let Some(event) = pending {
-        return stop(event, &notifier, watchdog);
+        return stop(event, &notifier, None);
     }
     // READY=1 means local startup is done and agent.mgmt is bound (SEAM-19 §3.5, §3.12)
     if let Err(e) = notifier.ready() {
@@ -292,6 +283,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
     tracing::info!(f.status = STATUS_STARTED, "ready (local startup)");
+    // SEAM-19 OD-DEP-21: the watchdog ping is the only idle wakeup; absent WATCHDOG_USEC means no watchdog. It starts
+    // after READY=1: systemd arms the watchdog only once startup is complete, and a ping before READY raced step 10's
+    // identity and binds (train-20261106T115650Z: WATCHDOG=1 before READY=1 at 248 ms under load)
+    let watchdog = match watchdog_interval(|k| std::env::var(k).ok()) {
+        Some(interval) => {
+            match spawn_watchdog(notifier.clone(), interval, watchdog_alive(spawn, interval)) {
+                Ok(w) => Some(w),
+                Err(e) => return terminal(Some(&notifier), exit::INTERNAL, None, &e),
+            }
+        }
+        None => None,
+    };
     // the listener runs until the service returns; the runtime's shutdown drops it and every connection
     let _server = tokio::spawn(mgmt::listener::serve(listeners, tls));
     let _node = node;
