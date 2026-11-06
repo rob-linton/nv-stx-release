@@ -1142,6 +1142,54 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body,
                 }
             }
+            // a streamed GET's head: GetObject's status and headers, and the Content-Length of the bytes that follow
+            // (the lb frames a head-only answer with none of its own)
+            SuccessOutcome::GetObjectHead {
+                etag,
+                content_type,
+                last_modified_ms,
+                version_id,
+                range,
+                content_length,
+            } => {
+                let status = match range {
+                    None => 200,
+                    // SEAM-07 INV-S3-19: a Content-Range that does not describe the body is never sent, here as for a
+                    // gathered GET: a 500 before any byte
+                    Some(r) if r.byte_count() == Some(content_length) => {
+                        headers.push((
+                            "Content-Range",
+                            format!("bytes {}-{}/{}", r.first, r.last, r.total),
+                        ));
+                        206
+                    }
+                    Some(_) => {
+                        let target = ErrorTarget {
+                            head_only: false,
+                            op: Some(S3OperationId::GetObject),
+                            version_selected: false,
+                        };
+                        return self.render_error(
+                            &S3Error::code(err::ERR_INTERNAL),
+                            target,
+                            request_id,
+                        );
+                    }
+                };
+                headers.push(("Content-Length", content_length.to_string()));
+                version_headers(
+                    &mut headers,
+                    etag,
+                    content_type,
+                    last_modified_ms,
+                    version_id,
+                );
+                S3Response {
+                    status,
+                    headers,
+                    body: Vec::new(),
+                }
+            }
             // HEAD: the lb frames no Content-Length for a head-only answer, so the object's length is rendered here
             SuccessOutcome::HeadObject {
                 etag,

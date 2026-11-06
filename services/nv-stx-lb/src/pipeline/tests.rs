@@ -308,7 +308,7 @@ fn answers_probed(
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                p.answer(&facts(sni), &head, mint(), deadline, &mut conn)
+                p.answer(&facts(sni), &head, mint(), deadline, false, &mut conn)
                     .await,
             );
         }
@@ -1528,6 +1528,7 @@ fn signature_mismatch_reference(head: &[u8]) -> Answer {
         stage: Stage::Authn,
         code: code.into(),
         op: Some(p.op()),
+        streamed: None,
     }
 }
 

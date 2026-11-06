@@ -11,7 +11,8 @@
 //! - PUT: `Accepted` grants the windows; the lb posts only on a sequence it holds; storage's `WindowReleased` +
 //!   `WindowGrant` return them; then `StreamEnd` and the signed `FinalValidationPermit`; storage answers `Completed`.
 //! - GET: storage posts its windows against the session's event credits, with no window grant from the lb, then
-//!   `StreamEnd`, then `Completed`. The lb pins the head to the generation and length it resolved.
+//!   `StreamEnd`, then `Completed`. The lb pins the head to the generation and length it resolved, and streams each
+//!   checked window to the client one window behind storage ([`GetOut`]).
 //! - DELETE (XO ruling R2): unary. `ReserveCredits` (write), then a `Dispatch` with a `DeleteTarget` naming the
 //!   generation the lb resolved; storage's only answer is `Completed` (no `Accepted`, no stream event).
 //! - Storage serves one exec request per session at a time, so the lb runs one operation at a time per session
@@ -32,6 +33,7 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
 use prost::Message as _;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use zeroize::Zeroizing;
 
@@ -69,6 +71,79 @@ fn fail(code: ErrorCode, rule: &'static str) -> ExecFail {
 
 fn internal(rule: &'static str) -> ExecFail {
     fail(err::ERR_INTERNAL, rule)
+}
+
+/// Where a streamed GET's bytes go (D9-4d): the response head, then the body in order, always one window behind
+/// storage. A window is written only when the next one arrives, and the last only when storage's `Completed` is
+/// accepted ([`GetOut::finish`]), so a GET that fails late (a digest or a read error at the end of the object) never
+/// hands the client its whole `Content-Length`. The head waits for the first window too, so a GET refused before any
+/// byte still gets its rendered error. At most one window is held.
+pub(crate) struct GetOut<'w, W> {
+    out: &'w mut W,
+    /// The framed response head, until it is written.
+    head: Option<Vec<u8>>,
+    /// The newest window, not yet written.
+    held: Option<Vec<u8>>,
+    /// Each write ends by then (the request's deadline).
+    until: tokio::time::Instant,
+}
+
+impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
+    /// A GET body for `out`, behind the framed `head`; every write ends within `deadline` (the request's).
+    pub(crate) fn new(out: &'w mut W, head: Vec<u8>, deadline: Deadline) -> Self {
+        GetOut {
+            out,
+            head: Some(head),
+            held: None,
+            until: until(deadline),
+        }
+    }
+
+    /// A byte of the response is on the connection: a failure now can render nothing, and the connection must be
+    /// aborted short of the body's `Content-Length`.
+    pub(crate) fn started(&self) -> bool {
+        self.head.is_none()
+    }
+
+    /// The next window: the one held before it goes to the client.
+    async fn window(&mut self, bytes: Vec<u8>) -> std::io::Result<()> {
+        match self.held.replace(bytes) {
+            Some(prev) => self.write(&prev).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The head, if not yet written, then `bytes`.
+    async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let until = self.until;
+        let out = &mut *self.out;
+        let head = self.head.take();
+        tokio::time::timeout_at(until, async move {
+            if let Some(h) = head {
+                out.write_all(&h).await?;
+            }
+            out.write_all(bytes).await
+        })
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+    }
+
+    /// Storage's `Completed` was accepted: the held window, then the flush.
+    async fn finish(&mut self) -> std::io::Result<()> {
+        let last = self.held.take().unwrap_or_default();
+        self.write(&last).await?;
+        tokio::time::timeout_at(self.until, self.out.flush())
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+    }
+}
+
+/// The client stopped taking the body: the connection is gone or stalled past the deadline.
+fn client_gone(_: std::io::Error) -> ExecFail {
+    fail(
+        err::ERR_TRANSPORT_LOST,
+        "the client stopped taking the GET's body",
+    )
 }
 
 /// The parts of a `Dispatch` the pipeline builds (the kernel's context claim and capability among them).
@@ -453,10 +528,15 @@ impl ExecClient {
         Ok(put)
     }
 
-    /// One GET of `head` (the version the lb resolved): reserve, dispatch, then storage's windows, gathered into the
-    /// body. `start` is the object offset of the first byte (0, or a range's first byte). Pilot: the body is gathered
-    /// whole (`expected` bytes) before the response starts.
-    pub(crate) async fn get(
+    /// One GET of `head` (the version the lb resolved): reserve, dispatch, then storage's windows, streamed to the
+    /// client through `out` as they arrive (D9-4d; no whole-object buffer). `start` is the object offset of the first
+    /// byte (0, or a range's first byte) and `expected` the bytes read. On an error, `out.started()` says whether the
+    /// client already has the head.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the dispatch's parts, the resolved head and range, and the client's writer"
+    )]
+    pub(crate) async fn get<W: AsyncWrite + Unpin>(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
@@ -464,7 +544,8 @@ impl ExecClient {
         head: ResolvedHead,
         start: u64,
         expected: u64,
-    ) -> Result<Vec<u8>, ExecFail> {
+        out: &mut GetOut<'_, W>,
+    ) -> Result<(), ExecFail> {
         let _slot = self.slot(h).await?;
         let until = until(h.deadline);
         let mut op = Operation::read_range(h.scope.clone(), head, start, expected);
@@ -473,15 +554,6 @@ impl ExecClient {
             self.dispatch(h, parts, px::target_identity::Kind::Read(target), grant)
                 .await?,
         );
-        let cap = usize::try_from(expected).map_err(|_| {
-            fail(
-                err::ERR_UNSUPPORTED,
-                "an object larger than this host's address space",
-            )
-        })?;
-        let mut body = Vec::new();
-        body.try_reserve_exact(cap)
-            .map_err(|_| fail(err::ERR_RESERVE_EXHAUSTED, "no memory to gather the object"))?;
         loop {
             let frame = recv_until(&mut stream, until).await?;
             match frame {
@@ -502,7 +574,8 @@ impl ExecClient {
                             op.on_window_posted(&w).map_err(|_| {
                                 internal("a GET window out of order or past the object")
                             })?;
-                            body.extend_from_slice(&w.window);
+                            // checked above (CRC, order, inside the object): only then may the client have it
+                            out.window(w.window).await.map_err(client_gone)?;
                         }
                         px::stream_event::Event::StreamEnd(e) => {
                             op.on_stream_end(&e).map_err(|_| {
@@ -522,7 +595,10 @@ impl ExecClient {
                 Inbound::Response { body: b, .. } => {
                     let c = completed(&b, "the GET")?;
                     match op.on_completed(&c) {
-                        Ok(Step::Done(px::outcome::Kind::ReadDone(_))) => return Ok(body),
+                        // every byte is accounted for (`ReadDone.bytes_sent`, the StreamEnd): the held window goes
+                        Ok(Step::Done(px::outcome::Kind::ReadDone(_))) => {
+                            return out.finish().await.map_err(client_gone);
+                        }
                         other => {
                             // the refusal names its rule or field (b1, 6 November 2026: a Completed without its
                             // required `audit`); an `OrderError` or `Step` carries no payload byte and no secret
@@ -1033,5 +1109,99 @@ mod pool_tests {
         let x = one.pick();
         let y = one.pick();
         assert_eq!((*x, *y), (7, 7));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "test harness")]
+mod get_out_tests {
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::task::{Context, Poll};
+
+    use super::*;
+
+    /// A client connection the test reads back while the writer holds it.
+    #[derive(Clone, Default)]
+    struct Tap(Arc<StdMutex<Vec<u8>>>);
+
+    impl Tap {
+        fn seen(&self) -> Vec<u8> {
+            self.0.lock().expect("tap").clone()
+        }
+    }
+
+    impl AsyncWrite for Tap {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.lock().expect("tap").extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn deadline() -> Deadline {
+        Deadline::after(Instant::now(), Duration::from_secs(5))
+    }
+
+    /// D9-4d: a streamed GET stays one window behind storage. Nothing (not even the head) reaches the client before the
+    /// first window, each window is written only when the next arrives, and the last only at `finish` (storage's
+    /// accepted `Completed`). A GET that fails before `finish` has therefore never handed the client its whole body.
+    #[test]
+    fn a_streamed_body_stays_one_window_behind_and_its_last_window_waits_for_completed() {
+        crate::session::tests::rt().block_on(async {
+            let tap = Tap::default();
+            let mut conn = tap.clone();
+            let mut out = GetOut::new(&mut conn, b"HEAD\r\n\r\n".to_vec(), deadline());
+            assert!(!out.started());
+            out.window(b"w0".to_vec()).await.expect("window");
+            assert!(
+                tap.seen().is_empty(),
+                "the first window is held, and the head with it"
+            );
+            assert!(!out.started(), "an error now still renders");
+            out.window(b"w1".to_vec()).await.expect("window");
+            assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0");
+            assert!(out.started());
+            out.window(b"w2".to_vec()).await.expect("window");
+            assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1", "w2 waits for Completed");
+            out.finish().await.expect("finish");
+            assert_eq!(tap.seen(), b"HEAD\r\n\r\nw0w1w2");
+        });
+    }
+
+    /// The failure half: a GET that stops after its head (a late digest or read error, a lost session) is dropped
+    /// without `finish`, and the client holds fewer bytes than the head's `Content-Length`.
+    #[test]
+    fn a_streamed_get_that_stops_before_completed_never_writes_its_last_window() {
+        crate::session::tests::rt().block_on(async {
+            let tap = Tap::default();
+            let mut conn = tap.clone();
+            let mut out = GetOut::new(&mut conn, b"H|".to_vec(), deadline());
+            for w in [&b"aa"[..], b"bb", b"cc"] {
+                out.window(w.to_vec()).await.expect("window");
+            }
+            assert!(out.started());
+            drop(out);
+            assert_eq!(tap.seen(), b"H|aabb", "the last window never left");
+        });
+        // a one-window object: the whole response waits for Completed, so a failure renders a plain error
+        crate::session::tests::rt().block_on(async {
+            let tap = Tap::default();
+            let mut conn = tap.clone();
+            let mut out = GetOut::new(&mut conn, b"H|".to_vec(), deadline());
+            out.window(b"only".to_vec()).await.expect("window");
+            assert!(!out.started());
+            drop(out);
+            assert!(tap.seen().is_empty());
+        });
     }
 }

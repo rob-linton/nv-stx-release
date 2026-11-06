@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroize as _;
 
-use super::{ConnFacts, Pipeline, render};
+use super::{ConnFacts, Pipeline, Streamed, render};
 use crate::serve::LB_S3_NAME;
 use crate::serve::gate::{ConnPermit, Gate, Limits};
 use crate::serve::respond::{self, HEAD_MAX, Head, Outcome, Tls, drain, head_outcome, read_head};
@@ -206,12 +206,16 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
                 }
             };
         let deadline = Deadline::after(started, limits.head);
+        // SEAM-07 INV-S3-07: §3.3 "Requests per connection" (0.7) bounds one connection's requests; the last response
+        // carries Connection: close
+        let last = answered.saturating_add(1) >= limits.requests_per_connection;
         let answer = pipeline
             .answer(
                 &facts,
                 buf.get(..len).unwrap_or_default(),
                 request_id,
                 deadline,
+                last,
                 &mut tls,
             )
             .await;
@@ -228,21 +232,35 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
             err.code = answer.code.name(),
             "lb.s3 request"
         );
-        // SEAM-07 INV-S3-07: §3.3 "Requests per connection" (0.7) bounds one connection's requests; the last response
-        // carries Connection: close
-        let last = answered >= limits.requests_per_connection;
         let closing = !answer.keep_alive || last;
-        let bytes = render::frame(&answer.response, answer.head_only, closing);
-        let sent = tokio::time::timeout(limits.respond, async {
-            tls.write_all(&bytes).await?;
-            tls.flush().await
-        })
-        .await;
-        if !matches!(sent, Ok(Ok(()))) {
-            return ConnOutcome::Closed {
-                requests: answered,
-                why: "write_failed",
-            };
+        match answer.streamed {
+            // a streamed GET stopped after its head: the client must see the body end short of its Content-Length,
+            // so the connection is reset (no close_notify that could pass for a clean end) and never reused
+            Some(Streamed::Aborted) => {
+                if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
+                    crate::serve::refuse(tcp);
+                }
+                return ConnOutcome::Closed {
+                    requests: answered,
+                    why: "stream_aborted",
+                };
+            }
+            // written and flushed by the relay, its head framed with this `closing`
+            Some(Streamed::Complete) => {}
+            None => {
+                let bytes = render::frame(&answer.response, answer.head_only, closing);
+                let sent = tokio::time::timeout(limits.respond, async {
+                    tls.write_all(&bytes).await?;
+                    tls.flush().await
+                })
+                .await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    return ConnOutcome::Closed {
+                        requests: answered,
+                        why: "write_failed",
+                    };
+                }
+            }
         }
         if closing {
             close(tls, limits).await;
