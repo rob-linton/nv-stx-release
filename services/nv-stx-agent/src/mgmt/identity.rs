@@ -65,8 +65,9 @@ pub(crate) struct NodeIdentity {
     pub(crate) ca_file: PathBuf,
     /// Whether this start activated the node.
     pub(crate) first_enable: bool,
-    /// The host journal, held for the process's life (its `flock` is the one-writer rule).
-    _journal: Arc<Mutex<Store>>,
+    /// The host journal, held for the process's life (its `flock` is the one-writer rule); shared with the node
+    /// realm's claim and account store (`bootstrap_store`).
+    pub(crate) journal: Arc<Mutex<Store>>,
 }
 
 impl fmt::Debug for NodeIdentity {
@@ -259,7 +260,7 @@ pub(crate) fn start(
         certified: Arc::new(certified),
         ca_file,
         first_enable,
-        _journal: journal,
+        journal,
     })
 }
 

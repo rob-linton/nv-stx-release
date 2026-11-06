@@ -1,0 +1,706 @@
+//! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
+//! one route, `POST /local/v1/node/claim`.
+//!
+//! - **Socket.** `<runtime_dir>/agent/mgmt.sock` (SEAM-19 §3.9), mode 0660. A live socket at the path is never stolen
+//!   (the start fails); a stale one (nothing accepts) is replaced.
+//! - **Peer.** The peer is the accepted socket's `SO_PEERCRED` uid, never a header, body field or group: uid 0 is
+//!   `node-root` and the only proof the claim takes (`ClaimProof::LocalRoot`).
+//! - **Connections** (SEAM-17 §3.10.5): at most [`MAX_CONNECTIONS`]; a non-root uid at most [`MAX_PER_UID`], non-root
+//!   peers together at most [`MAX_NON_ROOT`], so one slot is always free for uid 0. Over the cap the connection is
+//!   closed at accept with nothing rendered.
+//! - **Framing.** One request per connection, all of it within [`REQUEST_DEADLINE`] of accept (else closed, nothing
+//!   rendered). Head at most [`MAX_HEAD_BYTES`] (400 `ERR_LIMIT_EXCEEDED`), body by `Content-Length` only, at most
+//!   [`MAX_BODY_BYTES`] (413 `ERR_LIMIT_EXCEEDED`); `Transfer-Encoding`, `Expect`, a missing `Content-Length`, a
+//!   malformed line or header, and bytes after the body are 400 `ERR_MALFORMED_MESSAGE`.
+//! - **Order on the claim route** (CT-MGT-77): head refusals for every peer, then a non-root peer gets 403
+//!   `MGT_LOCAL_ONLY_OPERATION` before its body is read, then everything else for uid 0 only.
+//!
+//! Residuals of this slice (in the PR body): the `0x0040` operation, `0x0042` idempotency record and `0x0100` audit
+//! record are not in the consume batch yet (S4c-2 codecs; the J1 writer), so a retry with the same key is not replayed
+//! and `secret_not_replayed`/409 are not served; the refusal audit and its folding; `claim-info`; the socket group
+//! `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2).
+
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use nv_stx_auth::AuthError;
+use nv_stx_auth::local::{LoginName, PasswordPolicy, SecretBytes};
+use nv_stx_auth::node::bootstrap::{Bootstrap, BootstrapEvent, BootstrapStore, ClaimProof};
+use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::{
+    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Restriction, Sessions,
+};
+use nv_stx_errors::map::problem::{
+    CONCEALED_CODES, FieldError, Problem, ProblemRetry, http_status_for,
+};
+use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
+use nv_stx_mgmt_api::auth::{
+    ClaimRequest, ClaimResponse, LOCAL_CLAIM_PATH, LoginResponse, PrincipalRef, Secret,
+    SessionView, WARNING_LOGIN_REQUIRED, WarningView,
+};
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::id::{CredentialId, EnrollmentClaimId, NodeId, PrincipalId, RealmId};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixListener;
+
+use super::listener::{OsEntropy, request_id, request_line};
+use crate::bootstrap_store::JournalBootstrapStore;
+
+/// Connections at once (SEAM-17 §3.10.5).
+pub(crate) const MAX_CONNECTIONS: usize = 16;
+/// Connections of one non-root uid.
+pub(crate) const MAX_PER_UID: usize = 4;
+/// Connections of all non-root uids together (one slot stays free for uid 0).
+pub(crate) const MAX_NON_ROOT: usize = 15;
+/// The whole request must arrive within this time of accept.
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// The request-head cap.
+pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// The request-body cap.
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
+/// The socket file under the runtime directory (SEAM-19 §3.9).
+pub(crate) const SOCKET: &str = "agent/mgmt.sock";
+/// The production runtime directory (SEAM-19 §3.9). A `bed-probe-root` build uses `<state root>/run` instead.
+pub(crate) const PRODUCTION_RUNTIME_DIR: &str = "/run/nv-stx";
+/// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
+const FACTOR_LOCAL_PEER: u16 = 1 << 3;
+
+/// What the claim route needs: the node realm's claim and accounts over the host journal, and the in-memory sessions.
+pub(crate) struct ClaimHost {
+    bootstrap: Bootstrap<JournalBootstrapStore>,
+    store: JournalBootstrapStore,
+    sessions: Sessions<MemSessionStore>,
+    node: NodeId,
+    realm: RealmId,
+    policy: PasswordPolicy,
+    /// The monotonic origin of the session clock.
+    origin: Instant,
+    /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
+    wall_origin_ms: u64,
+}
+
+impl std::fmt::Debug for ClaimHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimHost")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the claim host could not be built (exit 70/78 at start).
+#[derive(Debug)]
+pub(crate) enum HostError {
+    /// The claim store refused (a damaged or unreadable journal).
+    Store,
+    /// The CSPRNG failed.
+    Entropy,
+    /// The claim could not be created.
+    Create(AuthError),
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store => f.write_str("the node realm's claim store is unavailable"),
+            Self::Entropy => f.write_str("the CSPRNG failed"),
+            Self::Create(e) => write!(f, "the activation claim could not be created: {e}"),
+        }
+    }
+}
+
+/// A fresh ID of a kind the agent issues ([mint.kinds] `nv-stx-agent`).
+fn entropy() -> OsEntropy {
+    OsEntropy(SystemRandom::new())
+}
+
+impl ClaimHost {
+    /// Opens the node realm over `journal` and creates the activation claim when the node has neither a claim nor an
+    /// administrator (SEAM-17 §3.10.3; its secret is not shown: the local claim needs none, and `claim-info` renews
+    /// it). Returns the host and whether a claim was created now.
+    ///
+    /// # Errors
+    /// [`HostError`].
+    pub(crate) fn open(
+        journal: Arc<Mutex<dyn crate::bootstrap_store::Journal>>,
+        node: NodeId,
+        wall_origin_ms: u64,
+    ) -> Result<(Self, bool), HostError> {
+        // SEAM-14 INV-AUZ-04: the node realm is the one the journal records, or a new one minted with the first claim
+        let realm = match JournalBootstrapStore::persisted_node_realm(&journal) {
+            Ok(Some(r)) => r,
+            Ok(None) => RealmId::generate(&mut entropy()).map_err(|_| HostError::Entropy)?,
+            Err(_) => return Err(HostError::Store),
+        };
+        let store =
+            JournalBootstrapStore::open(journal, node, realm).map_err(|_| HostError::Store)?;
+        let bootstrap = Bootstrap::new(store.clone(), realm);
+        let created = match (store.claim(), store.has_node_admin()) {
+            (Ok(None), Ok(false)) => {
+                let id =
+                    EnrollmentClaimId::generate(&mut entropy()).map_err(|_| HostError::Entropy)?;
+                // the secret is dropped here, unshown: only its hash is stored (SEAM-14 INV-AUZ-42)
+                drop(bootstrap.create(id).map_err(HostError::Create)?);
+                true
+            }
+            (Ok(_), Ok(_)) => false,
+            _ => return Err(HostError::Store),
+        };
+        // SEAM-14 OD-AUZ-05: the sessions are in memory, so they die with the process; a per-process random boot ID binds
+        // them to it no less strictly than the host boot would
+        let mut boot_id = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut boot_id)
+            .map_err(|_| HostError::Entropy)?;
+        let sessions = Sessions::new(
+            MemSessionStore::default(),
+            node,
+            boot_id,
+            NodeLifetimes::DEFAULT,
+        );
+        Ok((
+            Self {
+                bootstrap,
+                store,
+                sessions,
+                node,
+                realm,
+                policy: PasswordPolicy::DEFAULT,
+                origin: Instant::now(),
+                wall_origin_ms,
+            },
+            created,
+        ))
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
+        Rfc3339Millis::from_unix_millis(self.wall_origin_ms.saturating_add(mono_ms)).ok_or(())
+    }
+
+    /// Consumes the claim for `admin` (SEAM-17 §3.10.5) and issues the restricted session. The hash runs here, on the
+    /// caller's blocking thread.
+    fn consume(&self, admin: &LoginName, password: &SecretBytes) -> Result<ClaimResponse, Refusal> {
+        let claim_id = match self.store.claim() {
+            Ok(Some(c)) => c.claim_id,
+            // SEAM-14 INV-AUZ-41: no claim is the one closed answer
+            Ok(None) => return Err(Refusal::problem(auz::AUZ_BOOTSTRAP_CLOSED)),
+            Err(_) => return Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+        };
+        let mut e = entropy();
+        let (Ok(principal), Ok(credential)) = (
+            PrincipalId::generate(&mut e),
+            CredentialId::generate(&mut e),
+        ) else {
+            return Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+        };
+        // Per SEAM-14 §3.19 S4-1, the proof is LocalRoot, which only the uid-0 path of `respond` reaches
+        let (first, event) = self
+            .bootstrap
+            .consume(
+                claim_id,
+                ClaimProof::LocalRoot,
+                admin,
+                password,
+                principal,
+                credential,
+                &self.policy,
+            )
+            .map_err(|e| match e {
+                AuthError::BootstrapClosed => Refusal::problem(auz::AUZ_BOOTSTRAP_CLOSED),
+                AuthError::OutcomeUnknown => Refusal::problem(err::ERR_OUTCOME_UNKNOWN),
+                AuthError::InvalidInput => Refusal::field("admin"),
+                _ => Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+            })?;
+        if let BootstrapEvent::ClaimConsumed {
+            claim_id,
+            principal_id,
+            ..
+        } = &event
+        {
+            // the audit record of the consume (mgt.session.bootstrap_consumed) is owed with the J1 writer
+            tracing::info!(
+                f.claim_id = %claim_id.to_text(),
+                f.principal_id = %principal_id.to_text(),
+                "node claim consumed on agent.mgmt.local (first node administrator created)"
+            );
+        }
+        let account_id = first.record.principal_id.to_text();
+        // nv-stx7's P5: a session failure after the durable consume is still 201, with session null
+        let session = self.issue(&first.record.principal_id, admin).ok();
+        let warnings = if session.is_none() {
+            vec![WarningView {
+                code: WARNING_LOGIN_REQUIRED.to_owned(),
+                text: "the administrator was created; log in with its password".to_owned(),
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok(ClaimResponse {
+            account_id,
+            session,
+            warnings,
+        })
+    }
+
+    fn issue(&self, principal: &PrincipalId, admin: &LoginName) -> Result<LoginResponse, ()> {
+        let sid = CredentialId::generate(&mut entropy()).map_err(|_| ())?;
+        let now = self.now_ms();
+        let audience = Audience::NodeMgmt(self.node);
+        let assurance = Assurance::new(1, FACTOR_LOCAL_PEER).map_err(|_| ())?;
+        // Per SEAM-14 §3.7, minted at the generation the consume batch wrote (S4 gate S4-8), restricted (§3.19)
+        let issued = self
+            .sessions
+            .issue_restricted(
+                sid,
+                *principal,
+                self.realm,
+                audience,
+                assurance,
+                PrincipalStanding {
+                    credential_generation: CredentialGeneration::FIRST,
+                    policy_generation: 0,
+                },
+                now,
+                Restriction::HostMaintenance,
+            )
+            .map_err(|_| ())?;
+        let refresh = issued.refresh.ok_or(())?;
+        let l = NodeLifetimes::DEFAULT;
+        Ok(LoginResponse {
+            access_token: Secret::new(issued.access.text()),
+            refresh_token: Secret::new(refresh.text()),
+            session: SessionView {
+                session_id: sid.to_text(),
+                principal: PrincipalRef {
+                    principal_id: principal.to_text(),
+                    login: admin.as_str().to_owned(),
+                },
+                issuer: format!("nv-stx-node:{}", self.node.to_text()),
+                audience: audience.text(),
+                mechanism: "local".to_owned(),
+                assurance: vec!["local_peer".to_owned()],
+                created_at: self.wall(now)?,
+                access_expires_at: self.wall(now.saturating_add(l.access_ms()))?,
+                refresh_expires_at: self.wall(now.saturating_add(l.absolute_ms()))?,
+                policy_generation: 0,
+                restricted_host_maintenance: true,
+            },
+        })
+    }
+}
+
+/// A refused request: a problem, or a close with nothing rendered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// Render this code (with this status when the route's contract names another than the registry's).
+    Problem {
+        code: ErrorCode,
+        status: Option<u16>,
+        field: Option<&'static str>,
+    },
+    /// Close the connection; render nothing.
+    Close,
+}
+
+impl Refusal {
+    fn problem(code: ErrorCode) -> Self {
+        Self::Problem {
+            code,
+            status: None,
+            field: None,
+        }
+    }
+    fn status(code: ErrorCode, status: u16) -> Self {
+        Self::Problem {
+            code,
+            status: Some(status),
+            field: None,
+        }
+    }
+    fn field(name: &'static str) -> Self {
+        Self::Problem {
+            code: mgt::MGT_FIELD_INVALID,
+            status: None,
+            field: Some(name),
+        }
+    }
+}
+
+/// Binds `<runtime_dir>/agent/mgmt.sock`, mode 0660.
+///
+/// # Errors
+/// The socket call's error; `AddrInUse` when a live socket is at the path.
+pub(crate) fn bind(runtime_dir: &Path) -> io::Result<(UnixListener, PathBuf)> {
+    let path = runtime_dir.join(SOCKET);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::symlink_metadata(&path).is_ok() {
+        // Per SEAM-19 §3.9, never steal a live socket (a second agent); a stale one is replaced
+        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "a live agent.mgmt.local socket is at the path",
+            ));
+        }
+        std::fs::remove_file(&path)?;
+    }
+    let l = UnixListener::bind(&path)?;
+    // Per SEAM-17 §3.10.4, 0660 (group nvstx-admin in the unit; the group is the packaging's, a residual here)
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
+    Ok((l, path))
+}
+
+/// The connection cap (SEAM-17 §3.10.5).
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    total: usize,
+    non_root: usize,
+    per_uid: HashMap<u32, usize>,
+}
+
+impl Gate {
+    /// Takes a slot for `uid`, or refuses.
+    pub(crate) fn admit(&mut self, uid: u32) -> bool {
+        if self.total >= MAX_CONNECTIONS {
+            return false;
+        }
+        if uid != 0 {
+            let mine = self.per_uid.get(&uid).copied().unwrap_or(0);
+            if self.non_root >= MAX_NON_ROOT || mine >= MAX_PER_UID {
+                return false;
+            }
+            self.per_uid.insert(uid, mine.saturating_add(1));
+            self.non_root = self.non_root.saturating_add(1);
+        }
+        self.total = self.total.saturating_add(1);
+        true
+    }
+
+    /// Returns `uid`'s slot.
+    pub(crate) fn release(&mut self, uid: u32) {
+        self.total = self.total.saturating_sub(1);
+        if uid != 0 {
+            self.non_root = self.non_root.saturating_sub(1);
+            match self.per_uid.get(&uid).copied() {
+                Some(n) if n > 1 => {
+                    self.per_uid.insert(uid, n.saturating_sub(1));
+                }
+                _ => {
+                    self.per_uid.remove(&uid);
+                }
+            }
+        }
+    }
+}
+
+struct Slot {
+    gate: Arc<Mutex<Gate>>,
+    uid: u32,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.gate.lock() {
+            g.release(self.uid);
+        }
+    }
+}
+
+/// Serves the socket until the task is dropped.
+pub(crate) async fn serve(l: UnixListener, host: Arc<ClaimHost>) {
+    let gate = Arc::new(Mutex::new(Gate::default()));
+    loop {
+        let stream = match l.accept().await {
+            Ok((s, _)) => s,
+            Err(e) => {
+                tracing::warn!(listener = "agent.mgmt.local", error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        // SEAM-17 OD-MGT-13: the peer is the kernel's SO_PEERCRED of this socket, nothing the peer sends
+        let Ok(cred) = stream.peer_cred() else {
+            continue;
+        };
+        let uid = cred.uid();
+        let admitted = gate.lock().map(|mut g| g.admit(uid)).unwrap_or(false);
+        if !admitted {
+            // over the cap: closed at accept, nothing rendered
+            continue;
+        }
+        let slot = Slot {
+            gate: Arc::clone(&gate),
+            uid,
+        };
+        let host = Arc::clone(&host);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let mut stream = stream;
+            respond(&mut stream, uid, &host).await;
+        });
+    }
+}
+
+/// Answers one request from a peer of `uid` on `s`, then closes it.
+pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    uid: u32,
+    host: &Arc<ClaimHost>,
+) {
+    let outcome = match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid)).await {
+        Ok(Ok(req)) => {
+            let host = Arc::clone(host);
+            match tokio::task::spawn_blocking(move || host.consume(&req.admin, &req.password)).await
+            {
+                Ok(r) => r,
+                Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+            }
+        }
+        Ok(Err(refusal)) => Err(refusal),
+        // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
+        Err(_) => Err(Refusal::Close),
+    };
+    let bytes = match outcome {
+        Ok(body) => serde_json::to_vec(&body)
+            .ok()
+            .map(|b| response(201, "Created", "application/json", &b)),
+        Err(Refusal::Close) => None,
+        Err(Refusal::Problem {
+            code,
+            status,
+            field,
+        }) => request_id().and_then(|rq| problem(code, status, field, &rq)),
+    };
+    if let Some(b) = bytes {
+        let _ = s.write_all(&b).await;
+    }
+    let _ = s.shutdown().await;
+}
+
+/// A claim request that passed every refusal before the handler.
+struct ClaimInput {
+    admin: LoginName,
+    password: SecretBytes,
+}
+
+/// Reads and checks one request, in SEAM-17 §3.10.5's order.
+async fn read_request<S: AsyncRead + Unpin>(s: &mut S, uid: u32) -> Result<ClaimInput, Refusal> {
+    // 1. the head, for every peer
+    // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 400));
+        }
+        let n = s.read(&mut chunk).await.map_err(|_| Refusal::Close)?;
+        if n == 0 {
+            return Err(Refusal::Close);
+        }
+        buf.extend_from_slice(chunk.get(..n).ok_or(Refusal::Close)?);
+    };
+    if head_end > MAX_HEAD_BYTES {
+        return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 400));
+    }
+    let head = buf.get(..head_end).ok_or(Refusal::Close)?;
+    let malformed = || Refusal::problem(err::ERR_MALFORMED_MESSAGE);
+    let (method, target) = request_line(head).ok_or_else(malformed)?;
+    let headers = parse_headers(head).ok_or_else(malformed)?;
+    // 2. a non-root peer on the claim route, before its body is read (SEAM-17 §3.10.4, CT-MGT-77)
+    if target != LOCAL_CLAIM_PATH {
+        return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route; audit and folding are owed
+    if uid != 0 {
+        return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+    }
+    // 3. uid 0 only from here
+    if method != "POST" {
+        return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    if headers.has("transfer-encoding") || headers.has("expect") {
+        return Err(malformed());
+    }
+    let declared = match headers.all("content-length").as_slice() {
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+            .parse::<usize>()
+            .map_err(|_| Refusal::status(err::ERR_LIMIT_EXCEEDED, 413))?,
+        _ => return Err(malformed()),
+    };
+    if declared > MAX_BODY_BYTES {
+        return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    match headers.all("idempotency-key").as_slice() {
+        [] => return Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
+        [k] if valid_idempotency_key(k) => {}
+        _ => return Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID)),
+    }
+    let body_start = head_end.saturating_add(4);
+    let mut body: Vec<u8> = buf.get(body_start..).unwrap_or_default().to_vec();
+    while body.len() < declared {
+        let n = s.read(&mut chunk).await.map_err(|_| Refusal::Close)?;
+        if n == 0 {
+            return Err(Refusal::Close);
+        }
+        body.extend_from_slice(chunk.get(..n).ok_or(Refusal::Close)?);
+    }
+    // a byte already received after the declared body (a pipelined request)
+    if body.len() != declared {
+        return Err(malformed());
+    }
+    // one JSON object with exactly the two members (serde would also take the array form of a struct)
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| malformed())?;
+    if !value.is_object() {
+        return Err(malformed());
+    }
+    let req: ClaimRequest = serde_json::from_value(value).map_err(|_| malformed())?;
+    let admin = LoginName::new(&req.admin).map_err(|_| Refusal::field("admin"))?;
+    // Per SEAM-14 §3.4, 15-256 bytes of UTF-8; the value is never echoed
+    let password = SecretBytes::new_password(req.password.expose().as_bytes())
+        .map_err(|_| Refusal::field("password"))?;
+    Ok(ClaimInput { admin, password })
+}
+
+/// SEAM-20 §3.16: 16-128 bytes of `[A-Za-z0-9._~-]`.
+fn valid_idempotency_key(k: &str) -> bool {
+    (16..=128).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+}
+
+/// The header lines after the request line, names lowercased.
+struct Headers(Vec<(String, String)>);
+
+impl Headers {
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(n, _)| n == name)
+    }
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+/// `None` for any malformed header line (no colon, an empty or non-token name, obs-fold, non-ASCII).
+fn parse_headers(head: &[u8]) -> Option<Headers> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut out = Vec::new();
+    for line in text.split("\r\n").skip(1) {
+        let (name, value) = line.split_once(':')?;
+        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        if name.is_empty() || !name.bytes().all(token) {
+            return None;
+        }
+        let value = value.trim_matches(|c| c == ' ' || c == '\t');
+        if !value
+            .bytes()
+            .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+        {
+            return None;
+        }
+        out.push((name.to_ascii_lowercase(), value.to_owned()));
+    }
+    Some(Headers(out))
+}
+
+fn response(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+         cache-control: no-store\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        422 => "Unprocessable Content",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+/// The complete problem response for `code` (SEAM-20 §3.21 document; SEAM-17 §3.8).
+fn problem(
+    code: ErrorCode,
+    status: Option<u16>,
+    field: Option<&'static str>,
+    request_id: &str,
+) -> Option<Vec<u8>> {
+    let entry = registry::lookup(code)?;
+    let kind = entry.kind().public_code();
+    let status = status.unwrap_or_else(|| http_status_for(entry));
+    let p = Problem {
+        type_uri: format!("urn:nv-stx:problem:{kind}"),
+        title: entry.kind().title().to_owned(),
+        status,
+        code: kind.to_owned(),
+        // SEAM-20 INV-ERR-06: a concealed rejection never names itself
+        detail_code: (!CONCEALED_CODES.contains(&entry.name())).then(|| entry.name().to_owned()),
+        detail: entry.message().to_owned(),
+        request_id: request_id.to_owned(),
+        retry: ProblemRetry {
+            class: entry.retry(),
+            after_ms: None,
+        },
+        effect: entry.effect(),
+        reconcile: None,
+        operation_id: None,
+        // Per SEAM-17 §3.10.5, the field is named, its value never echoed
+        field_errors: field
+            .map(|f| {
+                vec![FieldError {
+                    code: entry.name().to_owned(),
+                    field_id: f.to_owned(),
+                    pointer: format!("/{f}"),
+                    schema_digest: String::new(),
+                    constraint: match f {
+                        "password" => "15-256 bytes of UTF-8".to_owned(),
+                        _ => {
+                            "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
+                        }
+                    },
+                    correction: String::new(),
+                }]
+            })
+            .unwrap_or_default(),
+        params: None,
+        guard: None,
+        origin: None,
+        vendor: None,
+    };
+    let body = serde_json::to_vec(&p).ok()?;
+    Some(response(
+        status,
+        reason(status),
+        "application/problem+json",
+        &body,
+    ))
+}
+
+#[cfg(test)]
+mod tests;

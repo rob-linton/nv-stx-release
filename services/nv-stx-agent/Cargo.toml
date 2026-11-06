@@ -44,7 +44,10 @@ nv-stx-telemetry = { workspace = true }
 nv-stx-topology = { workspace = true }
 nv-stx-net = { workspace = true }
 nv-stx-admission = { workspace = true }
-nv-stx-types = { workspace = true }
+# `mint-ids` (layers.toml [mint] grant, [mint.kinds] row): WP-D0-05 S1.5 PR-2's local claim mints the node realm
+# RealmId 0x00D0, the EnrollmentClaimId 0x001B, the first administrator's PrincipalId 0x000F and the CredentialId 0x0018
+# of its password credential and its session
+nv-stx-types = { workspace = true, features = ["mint-ids"] }
 # WP-D0-05 PR-1: `serde` for the SEAM-20 §3.21 problem document `agent.mgmt` renders
 nv-stx-errors = { workspace = true, features = ["serde"] }
 # WP-D0-05 PR-1, the `agent.mgmt` listener (SEAM-12 0x0001, `tls.mgmt`): tokio `net`, `io-util`, `time` and `sync` (the

@@ -73,6 +73,16 @@ impl NodeLifetimes {
             absolute_ms,
         })
     }
+
+    /// The access-token lifetime.
+    pub const fn access_ms(&self) -> u64 {
+        self.access_ms
+    }
+
+    /// The absolute session lifetime.
+    pub const fn absolute_ms(&self) -> u64 {
+        self.absolute_ms
+    }
 }
 
 /// A recovery session lives 10 minutes and never refreshes (SEAM-14 §3.7; SEAM-17 §3.10.2).
@@ -142,6 +152,18 @@ pub enum SessionState {
     },
     /// Expired.
     Expired,
+}
+
+/// A restriction on a `NodeMgmt` session (SEAM-14 §3.7 `restriction`), never a new audience. Set at issue, kept by
+/// every refresh and never widened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Restriction {
+    /// Unrestricted.
+    #[default]
+    None,
+    /// The claim consume's restricted host-maintenance session (SEAM-14 §3.19; SEAM-17 §3.10.5
+    /// `restricted_host_maintenance`). Its action set is OD-AUZ-35's, enforced by the `NodeAdminEvaluator`.
+    HostMaintenance,
 }
 
 /// An audited session outcome, for the broker to emit as a SEAM-14 §3.21 `mgt.session.*` event. It never carries a
@@ -248,6 +270,8 @@ pub struct SessionRecord {
     pub rev: u64,
     /// State.
     pub state: SessionState,
+    /// The session's restriction, fixed at issue (§3.7).
+    pub restriction: Restriction,
 }
 
 impl fmt::Debug for SessionRecord {
@@ -438,6 +462,8 @@ pub struct VerifiedSession {
     pub policy_generation: u64,
     /// When the access token expires.
     pub access_expires_at_ms: u64,
+    /// The session's restriction (§3.7), for the `NodeAdminEvaluator` and the `SessionView`.
+    pub restriction: Restriction,
 }
 
 /// A refused refresh: the code, and the `RefreshReuse` audit event when this very call detected a reused refresh token
@@ -538,11 +564,40 @@ impl<S: SessionStore> Sessions<S> {
         standing: PrincipalStanding,
         now: u64,
     ) -> Result<IssuedSession, AuthError> {
+        self.issue_restricted(
+            session_id,
+            principal_id,
+            realm,
+            audience,
+            assurance,
+            standing,
+            now,
+            Restriction::None,
+        )
+    }
+
+    /// [`Sessions::issue`] with a §3.7 `restriction`. `HostMaintenance` is only for a `NodeMgmt` session (the claim
+    /// consume's, SEAM-14 §3.19); asking it of a recovery session is refused.
+    ///
+    /// # Errors
+    /// As [`Sessions::issue`], and [`AuthError::InvalidInput`] for a restricted recovery session.
+    #[allow(clippy::too_many_arguments)] // the §3.7 record's inputs plus the restriction
+    pub fn issue_restricted(
+        &self,
+        session_id: CredentialId,
+        principal_id: PrincipalId,
+        realm: RealmId,
+        audience: Audience,
+        assurance: Assurance,
+        standing: PrincipalStanding,
+        now: u64,
+        restriction: Restriction,
+    ) -> Result<IssuedSession, AuthError> {
         // SEAM-14 INV-AUZ-13 OD-AUZ-05: a node issues only its own node-maintenance and recovery sessions, timed on its
         // monotonic clock; never a cluster or console session
         let recovery = match audience {
             Audience::NodeMgmt(n) if n == self.node => false,
-            Audience::Recovery(n) if n == self.node => true,
+            Audience::Recovery(n) if n == self.node && restriction == Restriction::None => true,
             _ => return Err(AuthError::InvalidInput),
         };
         // SEAM-14 INV-AUZ-42 OD-AUZ-14: opaque tokens, only their SHA-256 is stored. Drawn before any eviction, so a
@@ -641,6 +696,7 @@ impl<S: SessionStore> Sessions<S> {
             boot_id: self.boot_id,
             rev: 1,
             state: SessionState::Active,
+            restriction,
         };
         store.insert(rec).map_err(unavailable)?;
         events.insert(
@@ -709,6 +765,7 @@ impl<S: SessionStore> Sessions<S> {
             assurance: rec.assurance,
             policy_generation: rec.policy_generation,
             access_expires_at_ms: rec.access_expires_at_ms,
+            restriction: rec.restriction,
         }
     }
 

@@ -10,6 +10,7 @@
     clippy::arithmetic_side_effects
 )]
 
+pub mod auth;
 #[cfg(feature = "dev")]
 pub mod dev;
 pub mod footprint;
