@@ -980,3 +980,36 @@ fn directory_value_max_holds_a_maximal_entry() {
         stored.len()
     );
 }
+
+/// A transaction's batched read (CompleteMultipartUpload's C3 part locks): the batches cover every distinct key once,
+/// in ascending byte order, at most `GET_MANY_CHUNK` per batch, whatever the caller's order. Ascending part numbers
+/// are ascending keys, so the lock order is the part order the per-key path took, and two Completes (or a Complete and
+/// an abort) locking overlapping parts acquire them in one global order: no lock-wait cycle.
+#[test]
+fn get_many_batches_lock_distinct_keys_in_ascending_order() {
+    let s = scope(1, 2);
+    let upload = nv_stx_types::id::UploadId::from_bytes([7; 16]).unwrap();
+    let key = |part: u16| {
+        nv_stx_metadata::authority::MultipartPartKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            upload,
+            part,
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    let ascending: Vec<Vec<u8>> = (1..=1000).map(key).collect();
+    assert!(ascending.windows(2).all(|w| w[0] < w[1]));
+    // the caller's order reversed, with a repeat: the batches are still the ascending distinct keys
+    let mut asked: Vec<Vec<u8>> = ascending.iter().rev().cloned().collect();
+    asked.push(key(500));
+    let batches = read_batches(&asked);
+    assert_eq!(batches.len(), 1000usize.div_ceil(GET_MANY_CHUNK));
+    assert!(
+        batches
+            .iter()
+            .all(|b| !b.is_empty() && b.len() <= GET_MANY_CHUNK)
+    );
+    assert_eq!(batches.concat(), ascending);
+    assert!(read_batches(&[]).is_empty());
+}

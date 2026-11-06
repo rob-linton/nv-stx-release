@@ -1394,3 +1394,43 @@ fn complete_deny_a_swapped_child_page_of_a_paged_assembly() {
         Err(WalkError::Format(_))
     ));
 }
+
+/// Complete's store round trips do not grow with the part count: the listed parts (C3, locked) and their page 0s
+/// (C5) are each one batched read, so a 600-part Complete makes the same per-key reads as a 2-part one and exactly 2
+/// batched reads (CP-019 answers each in one TiKV batch per 48 keys). On b1 the per-key form cost about 2.6 ms per part
+/// (1,200 parts: C3 1.92 s, C5 1.15 s). A part another transaction holds still conflicts the batched lock as it
+/// conflicted the per-key one: refused `IO_PUBLISH_CONFLICT` after the bounded retries, writing nothing.
+#[test]
+fn complete_reads_its_parts_in_batches_not_once_per_part() {
+    let ctx = context();
+    let reads = |n: u16| {
+        let md = Mem::default();
+        many_parts(&md, &ctx, n);
+        let listed: Vec<(u32, &[u8])> = (1..=u32::from(n)).map(|p| (p, E1)).collect();
+        {
+            let mut st = md.0.lock().unwrap();
+            (st.single_reads, st.batch_reads) = (0, 0);
+        }
+        complete(&md, &ctx, KEY, &listed, 0xC5).unwrap();
+        let st = md.0.lock().unwrap();
+        (st.single_reads, st.batch_reads)
+    };
+    let (small, large) = (reads(2), reads(600));
+    assert_eq!(small.1, 2, "C3 and C5 are one batched read each");
+    assert_eq!(large, small, "600 parts cost the round trips of 2");
+
+    // a listed part held by another transaction conflicts the batched locking read, as it did the per-key one
+    let md = Mem::default();
+    many_parts(&md, &ctx, 3);
+    md.0.lock()
+        .unwrap()
+        .held
+        .insert(part_key(2).encode(&scope(&ctx)).unwrap());
+    let before = rows(&md);
+    let listed: Vec<(u32, &[u8])> = (1..=3).map(|p| (p, E1)).collect();
+    assert_eq!(
+        complete(&md, &ctx, KEY, &listed, 0xC6).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert_eq!(rows(&md), before, "the conflicted Complete wrote nothing");
+}

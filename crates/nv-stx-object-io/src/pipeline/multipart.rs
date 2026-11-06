@@ -761,15 +761,23 @@ async fn assemble<T: GuardedTxn>(
 ) -> Result<Assembly, NvStxError> {
     let ctx = req.ctx;
     // C3: every listed part, read for update, so a concurrent re-upload of a listed part conflicts this commit
+    let keys = req
+        .parts
+        .iter()
+        .map(|listed| {
+            let part = u16::try_from(listed.part_number).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            Ok(MultipartPartKey {
+                bucket: req.bucket,
+                upload: req.upload_id,
+                part,
+            })
+        })
+        .collect::<Result<Vec<_>, NvStxError>>()?;
+    // one batched locking read for the whole list, not one round trip per part (Complete was linear in the parts)
+    let stored = txn.get_many::<MultipartPart>(&keys, true).await?;
     let mut parts = Vec::with_capacity(req.parts.len());
-    for listed in req.parts {
-        let number = u16::try_from(listed.part_number).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let key = MultipartPartKey {
-            bucket: req.bucket,
-            upload: req.upload_id,
-            part: number,
-        };
-        let Some(p) = txn.get_for_update::<MultipartPart>(&key).await? else {
+    for (listed, got) in req.parts.iter().zip(stored) {
+        let Some(p) = got else {
             return Err(refuse(s3::S3_PART_INVALID));
         };
         // SEAM-03 INV-MD-38: a stored part body names the part number of the key it is stored under
@@ -811,8 +819,8 @@ async fn assemble<T: GuardedTxn>(
     }
     // C5: one part-manifest entry per part, naming its manifest and the digest of its page 0
     let own = ctx.scope();
-    let mut entries = Vec::with_capacity(parts.len());
-    let mut offset = 0u64;
+    let mut ids = Vec::with_capacity(parts.len());
+    let mut page_keys = Vec::with_capacity(parts.len());
     for p in &parts {
         // pilot bound: a part-manifest entry covers a non-empty range (SEAM-04 §3.13), so a zero-length (final) part
         // cannot be assembled
@@ -826,10 +834,15 @@ async fn assemble<T: GuardedTxn>(
             .map_err(|_| integrity(ctx, "staged_manifest_id"))?;
         let manifest =
             ManifestId::from_bytes(id).map_err(|_| integrity(ctx, "staged_manifest_id"))?;
-        let Some(page) = txn
-            .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
-            .await?
-        else {
+        ids.push(id);
+        page_keys.push(ManifestPageKey { manifest, page: 0 });
+    }
+    // one batched read of every part's page 0, not one round trip per part
+    let pages = txn.get_many::<ManifestPageBody>(&page_keys, false).await?;
+    let mut entries = Vec::with_capacity(parts.len());
+    let mut offset = 0u64;
+    for ((p, id), got) in parts.iter().zip(ids).zip(pages) {
+        let Some(page) = got else {
             return Err(integrity(ctx, "part manifest page missing"));
         };
         let bytes = page.record.as_bytes();

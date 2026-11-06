@@ -1851,7 +1851,7 @@ pub trait MetadataAuthority: Send + Sync + 'static {
 }
 
 /// §3.7 `GuardedTxn`, the §3.7a subset plus §3.12 `emit` (WP-D0-11 (e)); `scan` is deferred.
-pub trait GuardedTxn {
+pub trait GuardedTxn: Send {
     fn start_ts(&self) -> u64;
     fn get<R: Record>(
         &mut self,
@@ -1861,6 +1861,33 @@ pub trait GuardedTxn {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+    /// Reads every key of `ks`, answering one value per key in `ks` order (`None` for an absent key, a key asked twice
+    /// answered twice). With `lock`, every key is read as [`GuardedTxn::get_for_update`] reads it, else as
+    /// [`GuardedTxn::get`]. The answers are those of the per-key reads; only the round trips differ.
+    ///
+    /// An implementor that batches locks the keys in ascending encoded-key order whatever the order of `ks`, so two
+    /// transactions locking overlapping sets acquire them in one global order. The default reads one key at a time, in
+    /// `ks` order.
+    ///
+    /// # Errors
+    /// As the per-key reads; the first failure ends the read.
+    fn get_many<R: Record>(
+        &mut self,
+        ks: &[R::Key],
+        lock: bool,
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<R>>>, MdError>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(ks.len());
+            for k in ks {
+                out.push(if lock {
+                    self.get_for_update::<R>(k).await?
+                } else {
+                    self.get::<R>(k).await?
+                });
+            }
+            Ok(out)
+        }
+    }
     /// Queues a write.
     ///
     /// # Errors

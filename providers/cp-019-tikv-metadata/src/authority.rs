@@ -698,6 +698,19 @@ pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
     lens
 }
 
+/// The batches of a transaction's [`GuardedTxn::get_many`]: the distinct keys of `keys` in ascending byte order, in
+/// chunks of at most [`GET_MANY_CHUNK`] (the answer bound). The sort fixes the lock order of a locking read whatever the
+/// caller's order, so two transactions locking overlapping sets never wait on each other in a cycle.
+fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+    let mut sorted = keys.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted
+        .chunks(GET_MANY_CHUNK)
+        .map(<[Vec<u8>]>::to_vec)
+        .collect()
+}
+
 /// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a
 /// key the store did not return. A key asked twice gets its value twice.
 fn in_key_order(keys: &[Vec<u8>], pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Option<Vec<u8>>> {
@@ -1090,6 +1103,40 @@ impl GuardedTxn for TikvTxn<'_> {
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, true).await
+    }
+
+    async fn get_many<R: Record>(
+        &mut self,
+        ks: &[R::Key],
+        lock: bool,
+    ) -> Result<Vec<Option<Versioned<R>>>, MdError> {
+        // SEAM-03 INV-MD-02: every key is built under this transaction's scope, never from a caller's bytes
+        let keys = ks
+            .iter()
+            .map(|k| k.encode(&self.scope))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut found = std::collections::HashMap::with_capacity(keys.len());
+        // one batch per chunk instead of one round trip (and, locked, one for_update_ts) per key; chunks go in
+        // ascending key order, so two transactions locking overlapping sets take them in one global order
+        for chunk in read_batches(&keys) {
+            let pairs: Vec<tikv_client::KvPair> = if lock {
+                self.txn.batch_get_for_update(chunk).await
+            } else {
+                self.txn.batch_get(chunk).await.map(Iterator::collect)
+            }
+            .map_err(|e| map_client_error(&e, None))?;
+            for tikv_client::KvPair(k, v) in pairs {
+                found.insert(Vec::<u8>::from(k), v);
+            }
+        }
+        keys.iter()
+            .map(|key| {
+                found
+                    .get(key)
+                    .map(|bytes| decode::<R>(&self.scope, key, bytes))
+                    .transpose()
+            })
+            .collect()
     }
 
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
