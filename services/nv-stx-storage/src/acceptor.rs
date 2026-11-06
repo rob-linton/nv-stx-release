@@ -1937,6 +1937,20 @@ impl ConnStream<'_> {
     }
 }
 
+/// Whether an event goes out of the connection's reused packet buffer ([`Conn::send_window`]): a GET `WindowPosted`
+/// only (object bytes, a CRC and offsets). Every other event keeps its own packet, wiped after the send: `Accepted`
+/// carries the payload-channel token. Classified by event kind, never by size (the rule agreed with lane nv-stx8 for
+/// the lb's receive side).
+#[cfg(feature = "bed-config-source")]
+fn reuses_send_buffer(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
+    matches!(
+        ev.event,
+        Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(
+            _
+        ))
+    )
+}
+
 #[cfg(feature = "bed-config-source")]
 impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     fn recv_event(
@@ -1983,14 +1997,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
-        // a GET window (object bytes only) goes out of the connection's reused buffer; every other event (Accepted
-        // carries the payload-channel token) keeps its own packet, wiped after the send
-        let window = matches!(
-            ev.event,
-            Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(
-                _
-            ))
-        );
+        let window = reuses_send_buffer(&ev);
         let body = (!window).then(|| ev.encode_to_vec());
         let Ok(len) = u32::try_from(body.as_ref().map_or_else(|| ev.encoded_len(), Vec::len))
         else {
@@ -2927,6 +2934,38 @@ mod tests {
             packet.iter().all(|b| *b == 0),
             "the packet is zero after a failed send"
         );
+    }
+
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn only_a_get_window_uses_the_reused_buffer() {
+        use nv_stx_rpc::proto::exec as px;
+        use px::stream_event::Event;
+        let ev = |e: Event| px::StreamEvent { event: Some(e) };
+        // PRESERVE: a GET window (object bytes only) takes the reused buffer
+        assert!(reuses_send_buffer(&ev(Event::WindowPosted(
+            px::WindowPosted::default()
+        ))));
+        // DENY: every other event, Accepted with its payload-channel token first, keeps its own wiped packet
+        let accepted = px::Accepted {
+            payload_bind: Some(px::PayloadChannelToken {
+                namespace: vec![1; 16],
+                token: vec![0xEE; 32],
+                ttl_ms: 10_000,
+            }),
+            ..Default::default()
+        };
+        for e in [
+            Event::Accepted(accepted),
+            Event::WindowGrant(px::WindowGrant::default()),
+            Event::WindowReleased(px::WindowReleased::default()),
+            Event::StreamEnd(px::StreamEnd::default()),
+            Event::FinalValidationPermit(px::FinalValidationPermit::default()),
+            Event::CompleteParts(px::CompleteParts::default()),
+        ] {
+            assert!(!reuses_send_buffer(&ev(e.clone())), "{e:?}");
+        }
+        assert!(!reuses_send_buffer(&px::StreamEvent { event: None }));
     }
 
     #[cfg(feature = "bed-config-source")]
