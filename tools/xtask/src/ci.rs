@@ -237,6 +237,7 @@ pub const PILOT_STEPS: &[&str] = &[
 /// only the static steps of [`PILOT_STEPS`].
 pub const PREFLIGHT_STEPS: &[&str] = &[
     "fmt",
+    "check-allow-all",
     "check-secrets",
     "cargo deny",
     "cargo deny (plugins)",
@@ -1048,7 +1049,7 @@ mod tests {
         let mut got = pf.clone();
         got.sort_unstable();
         assert_eq!(got, want);
-        assert_eq!(pf.len(), 5, "the pilot's five static steps");
+        assert_eq!(pf.len(), 6, "the pilot's six static steps");
         assert!(pf.iter().all(|n| PILOT_STEPS.contains(n)), "{pf:?}");
         for c in COMPILE_STEPS {
             assert!(!pf.contains(c), "{c} compiles and is not a static step");
