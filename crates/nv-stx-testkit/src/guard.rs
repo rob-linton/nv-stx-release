@@ -2065,7 +2065,7 @@ mod tests {
     /// D40 (operator decision, 5 November 2026): the margin is a required card field; missing, negative or not
     /// finite is refused, a host definition does not need it.
     #[test]
-    fn ct_dep_86_thermal_margin_is_required_on_a_card() {
+    fn ct_dep_88_thermal_margin_is_required_on_a_card() {
         assert!(validate_definition(&def()).is_ok(), "PRESERVE: margin 2");
         let mut d = def();
         d.thermal_margin_c = None;
@@ -2126,7 +2126,7 @@ mod tests {
     /// D40 on the card's own thresholds with the operator's 2 °C margin (q5): crit − 2 terminates, crit − 3 does not;
     /// a different margin moves the cut; the excluded and covered sensors never trip or refuse.
     #[test]
-    fn ct_dep_86_critical_rule_on_the_fsp01_thresholds() {
+    fn ct_dep_88_critical_rule_on_the_fsp01_thresholds() {
         let rules = default_thermal_rules();
         let plan = resolve_thermal(&fsp01_readings(), &rules, &default_thermal_required(), 2.0)
             .expect("PRESERVE: the card resolves");
@@ -2251,7 +2251,7 @@ mod tests {
     /// D40 refusals: a watched sensor without a plausible threshold (missing, the sentinel, 0) refuses the start; a
     /// new sensor no rule names is watched (fail closed); a covered-by covering nothing refuses; no sensor refuses.
     #[test]
-    fn ct_dep_86_missing_thresholds_refuse_the_start() {
+    fn ct_dep_88_missing_thresholds_refuse_the_start() {
         let rules = default_thermal_rules();
         let mut r = fsp01_readings();
         r[0].crit_mc = None;
@@ -2309,7 +2309,7 @@ mod tests {
     /// D40: two sensors under one key refuse the start (named once, however many copies); the same readings with
     /// distinct keys resolve.
     #[test]
-    fn ct_dep_86_duplicate_sensor_key_refuses_the_start() {
+    fn ct_dep_88_duplicate_sensor_key_refuses_the_start() {
         let rules = default_thermal_rules();
         let mut r = fsp01_readings();
         assert!(
@@ -2331,7 +2331,7 @@ mod tests {
     /// #703 review MED (nv-stx; XO, 5 November 2026): rules that leave nothing watched, or a required class unwatched,
     /// refuse; the fsp01 rules and classes resolve (PRESERVE). A card definition names its classes; a host one need not.
     #[test]
-    fn ct_dep_86_the_watch_set_must_cover_every_required_class() {
+    fn ct_dep_88_the_watch_set_must_cover_every_required_class() {
         let req = default_thermal_required();
         assert!(
             resolve_thermal(&fsp01_readings(), &default_thermal_rules(), &req, 2.0).is_ok(),
@@ -2490,7 +2490,7 @@ mod tests {
     /// with no plausible crit. Every case asserts the exact refusals, so the exclude rule (c03) and the per-match rule
     /// (c04) are each killed by the string their own check emits.
     #[test]
-    fn ct_dep_86_every_plausible_match_of_a_required_class_is_watched() {
+    fn ct_dep_88_every_plausible_match_of_a_required_class_is_watched() {
         let req = default_thermal_required();
         let rule = |sensor: &str, action, covered_by: Option<&str>| ThermalRule {
             sensor: sensor.to_owned(),
@@ -2646,7 +2646,7 @@ mod tests {
     /// #703 LOW-6: a crit lowered mid-run moves the cut by the same margin; a raised or implausible one never loosens
     /// the start plan.
     #[test]
-    fn ct_dep_86_a_lowered_crit_moves_the_cut() {
+    fn ct_dep_88_a_lowered_crit_moves_the_cut() {
         let plan = resolve_thermal(
             &fsp01_readings(),
             &default_thermal_rules(),

@@ -1,0 +1,512 @@
+//! Authorization (WP-D0-16 P5-3d-2, plan D7; P5-3d-3a, plan revisions 4-5; SEAM-14 §3.8, §3.11, §3.11.1, §3.12).
+//!
+//! Per object request, in order:
+//! 1. `ReadPolicyState` #1, bucket-ID discovery only: it names the bucket and the three keys that need no bucket ID
+//!    (`Credential(c)`, `PrincipalMirror(p)`, `TenantMirror`), a subset of #2's, so a refusal of #1 is one #2 would
+//!    have given too. Nothing of its answer but the bucket ID and the namespace authority view is used.
+//! 2. The object's policy stripe, `stripe_from_digest(SHA-256(stripe_hash_input(bucket_id, key)))` (SEAM-03 §3.8).
+//! 3. `ReadPolicyState` #2 naming exactly `NsPolicy{stripe}`, `BucketPolicy(id)`, `Credential(c)`, `PrincipalMirror(p)`
+//!    and `TenantMirror`. A bucket ID or namespace authority view that differs from #1's is `AUZ_POLICY_CHANGED`.
+//! 4. One retry in total per request, whatever its cause (either read's `AUZ_SERVICE_NOT_ASSIGNED` or
+//!    `MD_GUARD_KEY_UNKNOWN`, or step 3's change), redoing both reads: at most [`POLICY_READS`] calls, 2 on the happy
+//!    path. A second `MD_GUARD_KEY_UNKNOWN` is the lb's own deny (`AUZ_DENIED`), never the MD code.
+//! 5. A bucket absent in either read is `ERR_CONCEALED_NOT_FOUND`, the same answer whichever read finds it.
+//! 6. `Credential(c)` read at another generation than the evidence's, either direction: `AUZ_POLICY_CHANGED`.
+//! 7. The credential restriction (binding check 6), before any evaluator.
+//! 8. The kernel facts (the evidence, the verified grant, #2's view), `S3AuthorityInput::bind`, the snapshot of #2's
+//!    Present pairs, the evaluator the namespace's persisted selection names, and `accept_decision`.
+//!
+//! Only #2's answer reaches the decision and the accepted set.
+
+use std::str::FromStr as _;
+use std::sync::Arc;
+
+use nv_stx_auth::decision::{
+    AuthorizationEvaluator, AuthzRequest, AuthzTarget, ChoiceError, EvaluatorChoice,
+    PolicySnapshot, choose_evaluator, resolve_evaluator,
+};
+use nv_stx_errors::{ErrorCode, auz, dep, err, md};
+use nv_stx_kernel::authority::{
+    AcceptRefusal, AcceptedDecision, AuthorityRefusal, CheckedPolicyFacts, CredentialFacts,
+    EndpointFacts, PolicyViewParts, S3AuthorityInput, S3EvidenceFacts, accept_decision,
+};
+use nv_stx_metadata::authority::{stripe_from_digest, stripe_hash_input};
+use nv_stx_metadata::lb_adapter::{GuardRead, PolicyStateAnswer, ReadPolicyState};
+use nv_stx_s3::op::{S3OperationId, VerifiedRequestEvidence};
+use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
+use nv_stx_types::context::StorageFormatVersion;
+use nv_stx_types::id::{BucketId, ClusterId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::profile::NamespaceProfileRef;
+use nv_stx_types::{
+    ActionId, Cbe as _, CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet,
+};
+
+use super::authn::GrantFacts;
+use crate::meta::{MetaClient, MetaHeader};
+
+/// The SEAM-14 action of a served operation; `None` for any other (the op gate refused it before this point).
+pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
+    match op {
+        S3OperationId::GetObject => Some("s3:GetObject"),
+        S3OperationId::PutObject => Some("s3:PutObject"),
+        _ => None,
+    }
+}
+
+/// Read #1's keys: the three of read #2's that need no bucket ID.
+fn discovery_keys(ev: &VerifiedRequestEvidence) -> Vec<PolicyGuardKey> {
+    vec![
+        PolicyGuardKey::Credential {
+            credential: ev.credential,
+        },
+        PolicyGuardKey::PrincipalMirror {
+            principal: ev.principal,
+        },
+        PolicyGuardKey::TenantMirror,
+    ]
+}
+
+/// Read #2's keys (SEAM-14 §3.12, plan revision 4 G3): exactly the object's namespace policy stripe, the bucket's
+/// policy guard, the credential, the principal's and the tenant's namespace mirrors. Every one a data-plane kind
+/// (SEAM-03 §3.16), five of at most 32.
+pub(crate) fn decision_keys(
+    ev: &VerifiedRequestEvidence,
+    bucket: BucketId,
+    stripe: u16,
+) -> Vec<PolicyGuardKey> {
+    vec![
+        PolicyGuardKey::NsPolicy { stripe },
+        PolicyGuardKey::BucketPolicy { bucket },
+        PolicyGuardKey::Credential {
+            credential: ev.credential,
+        },
+        PolicyGuardKey::PrincipalMirror {
+            principal: ev.principal,
+        },
+        PolicyGuardKey::TenantMirror,
+    ]
+}
+
+/// The object's policy stripe (SEAM-03 §3.8): SEAM-03's input and reduction, the SHA-256 here (aws-lc-rs, which every
+/// build of this module has: the pipeline exists only with `bed-file-identity`, which enables it).
+pub(crate) fn stripe_of(bucket: &BucketId, key: &[u8]) -> u16 {
+    // SEAM-03 INV-MD-16 OD-MD-07: the stripe a publication of this key locks is the one the decision binds
+    let input = stripe_hash_input(bucket.as_bytes(), key);
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &input);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    stripe_from_digest(&out)
+}
+
+/// The `ReadPolicyState` calls one request may make (plan revision 4 G3 condition 5): at most 4, 2 on the happy path.
+pub(crate) const POLICY_READS: usize = 4;
+/// The reads of one attempt: discovery, then decision.
+const READS_PER_ATTEMPT: usize = 2;
+/// The attempts of one request: the first, and one retry in total, whatever its cause, each redoing both reads.
+pub(crate) const ATTEMPTS: usize = POLICY_READS / READS_PER_ATTEMPT;
+
+/// Why one attempt failed.
+enum Failed {
+    /// Retried once: `AUZ_SERVICE_NOT_ASSIGNED`, `MD_GUARD_KEY_UNKNOWN`, or a bucket ID or namespace authority view
+    /// changed between the reads (`AUZ_POLICY_CHANGED`).
+    Retry(ErrorCode),
+    /// Never retried: the request is answered with this code.
+    Final(ErrorCode),
+}
+
+/// One `ReadPolicyState`, its failure classified.
+async fn read(
+    meta: &MetaClient,
+    header: &MetaHeader,
+    req: &ReadPolicyState,
+    which: u8,
+) -> Result<PolicyStateAnswer, Failed> {
+    meta.read_policy_state(header, req).await.map_err(|e| {
+        let code = e.policy_code();
+        tracing::debug!(
+            read = which,
+            err.code = code.name(),
+            class = e.class(),
+            "ReadPolicyState failed"
+        );
+        // SEAM-03 OD-MD-23: only these two codes are retried (the §6 MD_GUARD_KEY_UNKNOWN row's refresh; the XO order
+        // of 3 November 2026 for AUZ_SERVICE_NOT_ASSIGNED), never any other
+        if code == auz::AUZ_SERVICE_NOT_ASSIGNED || code == md::MD_GUARD_KEY_UNKNOWN {
+            Failed::Retry(code)
+        } else {
+            Failed::Final(code)
+        }
+    })
+}
+
+/// One attempt: read #1, the stripe, read #2, the comparison. `Ok(None)`: the bucket is absent in this namespace.
+async fn attempt(
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+    bucket: &[u8],
+    key: &[u8],
+) -> Result<Option<PolicyStateAnswer>, Failed> {
+    let request = |guard_keys| ReadPolicyState {
+        endpoint: ev.endpoint,
+        endpoint_generation: ev.endpoint_generation,
+        credential: CredentialRef {
+            id: ev.credential,
+            generation: ev.credential_generation,
+        },
+        guard_keys,
+        bucket: Some(bucket.to_vec()),
+    };
+    let first = read(meta, header, &request(discovery_keys(ev)), 1).await?;
+    // SEAM-07 INV-S3-14: absent in this namespace, byte for byte as a bucket that exists nowhere
+    let Some(found) = first.bucket.as_ref().map(|b| b.bucket) else {
+        return Ok(None);
+    };
+    let req2 = request(decision_keys(ev, found, stripe_of(&found, key)));
+    let second = read(meta, header, &req2, 2).await?;
+    let Some(answered) = second.bucket.as_ref().map(|b| b.bucket) else {
+        return Ok(None);
+    };
+    // SEAM-14 INV-AUZ-29: the decision binds the bucket the stripe was computed for; a bucket replaced or a namespace
+    // view changed between the reads is re-read once (never 412), and a second change refuses
+    if answered != found || second.namespace_authority != first.namespace_authority {
+        tracing::debug!("the bucket or the namespace authority changed between the policy reads");
+        return Err(Failed::Retry(auz::AUZ_POLICY_CHANGED));
+    }
+    Ok(Some(second))
+}
+
+/// Steps 1-5: read #2's answer and request, with the one retry.
+///
+/// # Errors
+/// `ERR_CONCEALED_NOT_FOUND` for an absent bucket; the SEAM-20 code of the last failure
+/// ([`crate::meta::MetaError::policy_code`], or `AUZ_POLICY_CHANGED`), `AUZ_DENIED` when that is `MD_GUARD_KEY_UNKNOWN`
+/// (SEAM-03 §6: not client-facing).
+pub(crate) async fn read_policy_state(
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+    bucket: &[u8],
+    key: &[u8],
+) -> Result<PolicyStateAnswer, ErrorCode> {
+    let mut last = err::ERR_INTERNAL;
+    for _ in 0..ATTEMPTS {
+        // SEAM-14 INV-AUZ-62 OD-AUZ-19: one retry in total, whatever its cause, never unbounded
+        match attempt(meta, header, ev, bucket, key).await {
+            Ok(Some(read)) => return Ok(read),
+            Ok(None) => return Err(err::ERR_CONCEALED_NOT_FOUND),
+            Err(Failed::Final(code)) => return Err(client_code(code)),
+            Err(Failed::Retry(code)) => last = code,
+        }
+    }
+    Err(client_code(last))
+}
+
+/// The code a failed policy read is answered with. `MD_GUARD_KEY_UNKNOWN` is not client-facing (SEAM-03 §6): after its
+/// one refresh the lb fails the request closed as its own SEAM-14 decision, `AUZ_DENIED`, rendered as the evaluator's
+/// deny (403 `AccessDenied`), never a retryable 503 carrying the MD code. Every other code is unchanged.
+fn client_code(last: ErrorCode) -> ErrorCode {
+    // SEAM-03 OD-MD-23: the §6 MD_GUARD_KEY_UNKNOWN row: not client-facing; the lb's own SEAM-14 decision denies
+    if last == md::MD_GUARD_KEY_UNKNOWN {
+        let answered = auz::AUZ_DENIED;
+        // SEAM-20 INV-ERR-37: the mapped code is logged with err.code and err.kind (SEAM-18 §3.4 field names) and the
+        // client-facing code; no bucket, key or access key ID
+        tracing::warn!(
+            err.code = last.name(),
+            err.kind = nv_stx_errors::registry::lookup(last).map(|r| r.kind().public_code()),
+            answered = answered.name(),
+            "ReadPolicyState answered MD_GUARD_KEY_UNKNOWN after its one refresh; denied as the lb's own decision"
+        );
+        answered
+    } else {
+        last
+    }
+}
+
+/// SEAM-14 §3.8 binding check 6: whether a request falls inside its credential's restriction. `touches` is every
+/// (answered bucket, SEAM-14 §3.10 action text) pair the request needs: exactly one for Get/Head/Put; two for a COPY
+/// (source read, destination write), whose pipeline test is owed with the copy slice (COPY stays behind the op gate).
+/// `None` is the only "unrestricted" and passes everything. With `Some(r)` EVERY pair must pass: its bucket is `Some`
+/// and in `r.buckets()` (a request with no answered bucket, such as ListBuckets or CreateBucket, matches nothing on
+/// that axis), and its action is in `r.actions()`; an empty list matches nothing, and an empty `touches` refuses
+/// (fail closed). The restriction narrows only (SEAM-14 owner rulings on #701, fix round 3). Called by the lb's
+/// pipeline only, never inside an evaluator, so no evaluator can widen it.
+pub(crate) fn within_restriction(
+    r: Option<&CredentialRestrictionView>,
+    touches: &[(Option<&BucketId>, &str)],
+) -> bool {
+    let Some(r) = r else {
+        return true;
+    };
+    !touches.is_empty()
+        && touches.iter().all(|&(bucket, action)| {
+            let bucket_in = bucket.is_some_and(|b| r.buckets().contains(b));
+            let action_in = r.actions().iter().any(|a| &**a == action);
+            bucket_in && action_in
+        })
+}
+
+/// Plan D7 step 3: the evaluator a persisted selection names. Only an explicit `none` chooses owner-only; a missing
+/// selection or an unavailable provider is 503, an undecodable one an internal fault.
+///
+/// # Errors
+/// `AUZ_EVALUATOR_UNAVAILABLE` or `ERR_INTERNAL`.
+pub(crate) fn evaluator_for(
+    choice: Result<EvaluatorChoice, ChoiceError>,
+) -> Result<Arc<dyn AuthorizationEvaluator>, ErrorCode> {
+    let refused = |e: ChoiceError| match e {
+        // SEAM-14 INV-AUZ-62 OD-AUZ-19: never owner-only for a missing selection or a missing provider
+        ChoiceError::SelectionMissing | ChoiceError::ProviderUnavailable => {
+            auz::AUZ_EVALUATOR_UNAVAILABLE
+        }
+        _ => {
+            tracing::error!("a namespace's persisted authorization selection does not decode");
+            err::ERR_INTERNAL
+        }
+    };
+    let choice = choice.map_err(refused)?;
+    // no provider instance is admitted on the lb in this slice (CP-018 is out of scope): a selected provider denies
+    resolve_evaluator(&choice, |_| None).map_err(refused)
+}
+
+/// The snapshot's guard pairs: exactly the answer's `Present` pairs. Any other answer is an error, never a default
+/// generation; `PolicyStateAnswer::check_against` already refused `Absent` on every non-folder kind at decode (SEAM-14
+/// OD-AUZ-28 (b)), and the lb requests no folder key.
+///
+/// # Errors
+/// `ERR_INTERNAL` (logged) for an `Absent` pair or a set `PolicyGuardSet` refuses.
+pub(crate) fn present_pairs(
+    guards: &[(PolicyGuardKey, GuardRead)],
+) -> Result<PolicyGuardSet, ErrorCode> {
+    let mut pairs = Vec::with_capacity(guards.len());
+    for (k, g) in guards {
+        match g {
+            GuardRead::Present(n) => pairs.push((k.clone(), *n)),
+            // SEAM-14 OD-AUZ-28: no guard is ever bound absent, and absence is never read as a generation
+            GuardRead::Absent => {
+                tracing::error!("an absent guard reached the decision snapshot");
+                return Err(err::ERR_INTERNAL);
+            }
+        }
+    }
+    PolicyGuardSet::new(pairs).map_err(|_| {
+        tracing::error!("the decision snapshot's guard pairs do not form a set");
+        err::ERR_INTERNAL
+    })
+}
+
+/// The code of a refused bind or `from_s3` (plan revision 5 refusal map).
+pub(crate) fn authority_code(r: AuthorityRefusal) -> ErrorCode {
+    match r {
+        // SEAM-07 INV-S3-03: rendered as binding check 2's AccessDenied, no detail
+        AuthorityRefusal::NamespaceMismatch => auz::AUZ_NAMESPACE_MISMATCH,
+        AuthorityRefusal::CredentialGenerationMismatch => auz::AUZ_POLICY_CHANGED,
+        // SEAM-02 INV-DM-09: no kind or home served: no authority and no context, never a default
+        AuthorityRefusal::PrincipalFactsMissing => dep::DEP_NOT_READY,
+        AuthorityRefusal::CredentialMismatch => {
+            tracing::error!(
+                err.code = err::ERR_INTERNAL.name(),
+                "the credential answer is not the one the evidence was verified with"
+            );
+            err::ERR_INTERNAL
+        }
+        // SEAM-14 INV-AUZ-21: from_s3 got another request's acceptance; the lb accepts the request it bound, so a fault
+        AuthorityRefusal::DecisionMismatch => {
+            tracing::error!(
+                err.code = err::ERR_INTERNAL.name(),
+                "the accepted decision is not the bound request's (principal or namespace)"
+            );
+            err::ERR_INTERNAL
+        }
+        other => {
+            tracing::error!(err.code = err::ERR_INTERNAL.name(), refusal = ?other, "the S3 authority facts do not bind");
+            err::ERR_INTERNAL
+        }
+    }
+}
+
+/// The code of a refused acceptance (plan revision 5 refusal map).
+pub(crate) fn accept_code(r: AcceptRefusal) -> ErrorCode {
+    match r {
+        AcceptRefusal::NotAllowed(effect) => {
+            tracing::debug!(effect = ?effect, "authorization denied");
+            auz::AUZ_DENIED
+        }
+        // SEAM-14 INV-AUZ-21: a decision not bound to this request and its reads is refused, retryable
+        AcceptRefusal::PrincipalMismatch
+        | AcceptRefusal::PolicyGenerationMismatch
+        | AcceptRefusal::TargetMismatch
+        | AcceptRefusal::GuardNotRead
+        | AcceptRefusal::CredentialGenerationMismatch => auz::AUZ_POLICY_CHANGED,
+        other => {
+            tracing::error!(err.code = err::ERR_INTERNAL.name(), refusal = ?other, "the decision cannot be accepted");
+            err::ERR_INTERNAL
+        }
+    }
+}
+
+/// What one request's authorization produced: the kernel's acceptance and the bound input `from_s3` takes.
+#[derive(Debug)]
+pub(crate) struct Decided {
+    /// The accepted decision: the guard set and its digest. `from_s3` takes it (SEC MED-1), and P5-3d-3b's `issue()`.
+    pub(crate) accepted: AcceptedDecision,
+    /// The cross-checked input of `AuthenticatedNamespaceAuthority::from_s3`.
+    pub(crate) input: S3AuthorityInput,
+}
+
+/// The parts of one request [`decide`] needs.
+#[derive(Debug)]
+pub(crate) struct DecideParts<'a> {
+    /// The endpoint the request arrived on (its SNI binding).
+    pub(crate) endpoint: &'a EndpointBindingRef,
+    /// The cluster the lb serves (its admission's).
+    pub(crate) cluster: ClusterId,
+    /// The classified operation.
+    pub(crate) op: S3OperationId,
+    /// The object key, as parsed.
+    pub(crate) key: Option<&'a [u8]>,
+    /// CP-021's evidence.
+    pub(crate) evidence: &'a VerifiedRequestEvidence,
+    /// The verified grant's binding.
+    pub(crate) grant: GrantFacts,
+    /// The verified grant's restriction.
+    pub(crate) restriction: Option<&'a CredentialRestrictionView>,
+}
+
+/// Steps 6-8 over read #2's `answer`.
+///
+/// # Errors
+/// `AUZ_POLICY_CHANGED` (the credential's generation, or a decision not bound to the reads), `AUZ_DENIED` (outside the
+/// restriction, or the evaluator's deny), `AUZ_NAMESPACE_MISMATCH`, the evaluator's code, or `ERR_INTERNAL`.
+pub(crate) fn decide(
+    parts: &DecideParts<'_>,
+    answer: &PolicyStateAnswer,
+) -> Result<Decided, ErrorCode> {
+    let ev = parts.evidence;
+    let scope: NamespaceScope = parts.endpoint.scope;
+    let internal = |what: &str| {
+        tracing::error!(what, "an authorized request's target cannot be formed");
+        err::ERR_INTERNAL
+    };
+    let Some(bucket) = answer.bucket.as_ref() else {
+        return Err(internal("bucket"));
+    };
+    // SEAM-14 INV-AUZ-30: the credential read now is the generation verified, neither ahead nor behind (CT-AUZ-26)
+    let credential_key = PolicyGuardKey::Credential {
+        credential: ev.credential,
+    };
+    match answer.guards.iter().find(|(k, _)| *k == credential_key) {
+        Some((_, GuardRead::Present(g))) if g.get() == ev.credential_generation.get() => {}
+        Some((_, GuardRead::Present(_))) => {
+            tracing::debug!("the credential's generation moved since its signature was verified");
+            return Err(auz::AUZ_POLICY_CHANGED);
+        }
+        _ => return Err(internal("credential guard")),
+    }
+    let action_text = action_of(parts.op).ok_or_else(|| internal("action"))?;
+    // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
+    // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
+    if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {
+        tracing::debug!("outside the credential restriction; denied");
+        return Err(auz::AUZ_DENIED);
+    }
+    // the kernel facts: the evidence (verify's output), the verified grant, and read #2's view (R4-L2)
+    let view = &answer.namespace_authority;
+    let endpoint = EndpointFacts {
+        binding: parts.endpoint.binding,
+        scope,
+        cluster: parts.cluster,
+    };
+    let policy = CheckedPolicyFacts::check(
+        PolicyViewParts {
+            scope,
+            endpoint: nv_stx_types::context::EndpointBinding {
+                endpoint: ev.endpoint,
+                generation: ev.endpoint_generation,
+            },
+            profile: NamespaceProfileRef {
+                profile_id: view.profile_id,
+                profile_version: view.profile_version,
+                trust_class: view.trust_class,
+            },
+            policy_generation: view.policy_generation,
+            storage_format: StorageFormatVersion(view.storage_format_version.get()),
+            namespace_epoch: view.namespace_epoch,
+        },
+        &endpoint,
+    )
+    .map_err(authority_code)?;
+    let input = S3AuthorityInput::bind(
+        S3EvidenceFacts {
+            tenant: ev.tenant,
+            namespace: ev.namespace,
+            endpoint: ev.endpoint,
+            endpoint_generation: ev.endpoint_generation,
+            credential: ev.credential,
+            credential_generation: ev.credential_generation,
+            principal: ev.principal,
+        },
+        CredentialFacts {
+            credential: parts.grant.credential.id,
+            generation: parts.grant.credential.generation,
+            principal: parts.grant.principal,
+            namespace: parts.grant.namespace_id,
+            // CredentialAnswer (SEAM-03 §3.16) carries no principal kind or home yet (owed to SEAM-03), so none is
+            // filled here and the kernel's from_s3 refuses; never a default
+            principal_kind: None,
+            principal_home: None,
+        },
+        policy,
+        endpoint,
+    )
+    .map_err(authority_code)?;
+    let evaluator = evaluator_for(choose_evaluator(Some(&view.authz_selection.to_cbe_vec())))?;
+    let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
+    let key = parts
+        .key
+        .and_then(|k| ObjectKey::from_wire_bytes(k).ok())
+        .ok_or_else(|| internal("object key"))?;
+    let target = AuthzTarget::Object(bucket.bucket, key);
+    let guards = present_pairs(&answer.guards)?;
+    let req = AuthzRequest {
+        scope,
+        principal: ev.principal,
+        action: action.clone(),
+        target: target.clone(),
+    };
+    let snap = PolicySnapshot {
+        scope,
+        bucket: Some(bucket.bucket),
+        policy_generation: view.policy_generation,
+        bucket_owner: answer.bucket_owner,
+        namespace_owner: answer.namespace_owner,
+        bucket_policy: answer
+            .bucket_policy
+            .as_ref()
+            .map(|p| (p.generation.get(), p.document.clone().unwrap_or_default())),
+        // SEAM-14 INV-AUZ-62: membership only for the verified principal, and only because the grant's namespace was
+        // checked against the endpoint's (SEAM-07 INV-S3-03; binding checks 2 and 4 as the lb can read them)
+        namespace_member: Some(ev.principal),
+        guards,
+    };
+    let decision = match evaluator.evaluate(&req, &snap) {
+        Ok(d) => d,
+        Err(e) => {
+            let code = auz::AUZ_EVALUATOR_UNAVAILABLE;
+            // SEAM-20 INV-ERR-37: an evaluator error is logged with err.kind and err.code before its 503; no bucket,
+            // key or access key ID
+            tracing::warn!(
+                err.code = code.name(),
+                err.kind = nv_stx_errors::registry::lookup(code).map(|r| r.kind().public_code()),
+                reason = ?e,
+                "the authorization evaluator made no decision; refused 503"
+            );
+            return Err(code);
+        }
+    };
+    // SEAM-14 INV-AUZ-21: the kernel accepts the decision before any request context exists
+    let accepted =
+        accept_decision(&input, &snap.guards, &target, &action, &decision).map_err(accept_code)?;
+    Ok(Decided { accepted, input })
+}

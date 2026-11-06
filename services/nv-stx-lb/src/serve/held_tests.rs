@@ -1,6 +1,6 @@
 //! The held-bytes bound (SEAM-07 §3.3 "rustls receive-buffer use before the SigV4 verdict", 0.5), in the handshake
-//! and head phases: the respond tier (no TLS) and the wiring tier. #608's `serve/tests.rs` stays as it is (the XO's
-//! ruling of 5 November 2026), so the helpers these tests need are private copies of its own.
+//! and head phases: the respond tier (no TLS) and the wiring tier. The helpers these tests share with #608's
+//! `serve/tests.rs` are imported from it (Q11, P5-3d-2 fix round 1); the ones only this module needs are its own.
 //!
 //! The wiring tier uses no crafted bytes (the XO's final ruling on Q1 and Q2, 5 November 2026): records come only from
 //! standard rustls clients over a real loopback socket, which frame every record themselves, and the bound is lowered
@@ -24,7 +24,7 @@ use std::time::Duration;
 use nv_stx_net::tls::{CertResolver, ServerIdentity, TlsPolicyId, server_config};
 use nv_stx_types::id::RequestId;
 use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpSocket};
@@ -36,27 +36,15 @@ use super::hello::{HandshakeRefused, HelloRefusal};
 use super::respond::{
     Entropy, HEAD_MAX, Head, HeadSource, Outcome, connection, head_outcome, read_head, render,
 };
+// The helpers shared with serve/tests.rs are its own, imported (Q11, P5-3d-2 fix round 1): one definition each, so
+// none can drift. `held_bytes_w_hs2_config_is_608s_unchanged` guards that no copy comes back.
+use super::tests::{
+    NAME, client_config, client_hello_len, hrr_config, name, now_s, pad_alpn_for, padded_alpn, row,
+    rt, seam07,
+};
 use crate::admission::fixtures;
 
-// ---- private copies of serve/tests.rs's helpers ---------------------------------------------------------------------
-
-/// The SNI name in the fixture leaf's SAN (`fixtures::service_id`).
-const NAME: &str = "lb.bed.invalid";
-
-fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("harness: a tokio runtime")
-}
-
-fn now_s() -> u64 {
-    crate::admission::system_now_ms().expect("harness: clock") / 1000
-}
-
-fn name() -> ServerName<'static> {
-    ServerName::try_from(NAME).expect("name")
-}
+// ---- this module's own helpers ---------------------------------------------------------------------------------------
 
 /// A resolver for [`NAME`] alone (the bed resolver's lookup rule, without its file checks).
 #[derive(Debug)]
@@ -140,122 +128,6 @@ fn assert_minted(response: &[u8]) -> RequestId {
     let id: RequestId = values[0].parse().expect("the header parses as a RequestId");
     assert_eq!(id.to_string(), values[0], "the canonical spelling");
     id
-}
-
-/// The SEAM-07 seam document (an oracle this module did not write).
-fn seam07() -> String {
-    std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../PLANS/architecture/seams/SEAM-07-s3-api.md"),
-    )
-    .expect("harness: SEAM-07")
-}
-
-/// The cells of the first table row of `doc` whose first cell is `first`.
-fn row(doc: &str, first: &str) -> Vec<String> {
-    let line = doc
-        .lines()
-        .find(|l| l.starts_with(&format!("| {first} |")))
-        .unwrap_or_else(|| panic!("harness: no row {first}"));
-    line.trim_matches('|')
-        .split(" | ")
-        .map(|c| c.trim().to_owned())
-        .collect()
-}
-
-// ---- verbatim copies of #608's client configurations (Q10; `w_hs2_config_is_608s_unchanged` guards them) -----------
-// serve/tests.rs L312-L380 (`client_config`, `client_hello_len`, `padded_alpn`, `pad_alpn_for`) and L432-L452
-// (`hrr_config`) at 9d30a81a. Only public `ClientConfig` and `CryptoProvider` fields; no record layer, writer or
-// transport shim; rustls frames every record itself.
-
-/// A TLS 1.3 client configuration trusting `issuer`, offering `alpn`, with X25519MLKEM768 first and X25519 second,
-/// as a post-quantum client sends them: a key share for each. The workspace builds rustls without
-/// `prefer-post-quantum`, so its default list starts with X25519 and would send no hybrid share.
-fn client_config(
-    issuer: &CertificateDer<'static>,
-    alpn: Vec<Vec<u8>>,
-) -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(issuer.clone()).expect("anchor");
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-        rustls::crypto::aws_lc_rs::kx_group::X25519,
-    ];
-    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("tls13")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    c.alpn_protocols = alpn;
-    Arc::new(c)
-}
-
-/// The declared length of the ClientHello a client with `cfg` sends: its first record's handshake header.
-fn client_hello_len(cfg: &Arc<rustls::ClientConfig>) -> u32 {
-    let mut c = rustls::ClientConnection::new(Arc::clone(cfg), name()).expect("harness: client");
-    let mut out = Vec::new();
-    while c.wants_write() {
-        c.write_tls(&mut out).expect("harness: hello");
-    }
-    assert_eq!((out[0], out[5]), (22, 1), "harness: a ClientHello record");
-    u32::from_be_bytes([0, out[6], out[7], out[8]])
-}
-
-/// ALPN tokens that pad the ClientHello to exactly `target` declared bytes: `http/1.1` (the one `tls.s3` serves)
-/// first, then unique filler tokens. Each token adds its length plus one byte.
-fn padded_alpn(issuer: &CertificateDer<'static>, target: u32) -> Vec<Vec<u8>> {
-    pad_alpn_for(|a| client_config(issuer, a), target)
-}
-
-fn pad_alpn_for(
-    make: impl Fn(Vec<Vec<u8>>) -> Arc<rustls::ClientConfig>,
-    target: u32,
-) -> Vec<Vec<u8>> {
-    let mut alpn = vec![b"http/1.1".to_vec()];
-    let base = client_hello_len(&make(alpn.clone()));
-    let mut extra = usize::try_from(
-        target
-            .checked_sub(base)
-            .expect("harness: the base hello fits"),
-    )
-    .expect("harness: usize");
-    let mut i = 0;
-    while extra > 0 {
-        // a token costs 2..=256 bytes; never leave 1 byte, which no token can fill
-        let cost = match extra {
-            257 => 128,
-            e if e > 256 => 256,
-            e => e,
-        };
-        assert!(cost >= 2, "harness: {extra} bytes cannot be padded");
-        let mut t = format!("p{i:04}").into_bytes();
-        t.resize(cost - 1, b'x');
-        alpn.push(t);
-        extra -= cost;
-        i += 1;
-    }
-    alpn
-}
-
-/// A TLS 1.3 client configuration whose first ClientHello draws a HelloRetryRequest from `tls.s3`: its one key share
-/// is for secp384r1, which `tls.s3` does not offer, and X25519 is in its supported groups. rustls answers the HRR
-/// with a second ClientHello carrying an X25519 share.
-fn hrr_config(issuer: &CertificateDer<'static>, alpn: Vec<Vec<u8>>) -> Arc<rustls::ClientConfig> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(issuer.clone()).expect("anchor");
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![
-        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
-        rustls::crypto::aws_lc_rs::kx_group::X25519,
-    ];
-    let mut c = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("tls13")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    c.alpn_protocols = alpn;
-    Arc::new(c)
 }
 
 // ---- the wiring tier ------------------------------------------------------------------------------------------------
@@ -654,7 +526,12 @@ fn item(src: &str, name: &str) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let open = format!("fn {name}(");
     let starts: Vec<usize> = (0..lines.len())
-        .filter(|&i| lines[i].starts_with(&open))
+        .filter(|&i| {
+            let l = lines[i]
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub(super) ");
+            l.starts_with(&open)
+        })
         .collect();
     assert_eq!(starts.len(), 1, "harness: one fn {name}");
     let mut from = starts[0];
@@ -667,8 +544,9 @@ fn item(src: &str, name: &str) -> String {
     lines[from..=to].join("\n")
 }
 
-/// Q10's drift guard: each configuration function copied from #608's `serve/tests.rs` is byte-identical to its
-/// original, doc comment included. An edit to either side fails here.
+/// Q10's drift guard, since Q11 (P5-3d-2 fix round 1) a no-copy guard: the client configurations these tests use are
+/// #608's own in `serve/tests.rs`, imported, so they cannot drift. Each is defined there exactly once (with its doc
+/// comment), and this module defines none of them again.
 #[test]
 fn held_bytes_w_hs2_config_is_608s_unchanged() {
     let theirs = include_str!("tests.rs");
@@ -679,10 +557,24 @@ fn held_bytes_w_hs2_config_is_608s_unchanged() {
         "padded_alpn",
         "pad_alpn_for",
         "hrr_config",
+        "rt",
+        "now_s",
+        "name",
+        "seam07",
+        "row",
     ] {
         let t = item(theirs, f);
-        assert!(t.lines().count() > 3, "harness: {f}");
-        assert_eq!(item(ours, f), t, "{f} drifted from serve/tests.rs");
+        assert!(t.lines().count() > 2, "harness: {f}");
+        let copies = ours
+            .lines()
+            .filter(|l| {
+                let l = l
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub(super) ");
+                l.starts_with(&format!("fn {f}("))
+            })
+            .count();
+        assert_eq!(copies, 0, "{f} is copied into held_tests.rs again");
     }
 }
 

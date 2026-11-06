@@ -1,13 +1,15 @@
 //! The authorization-provider contract and the zero-provider owner-only evaluator (SEAM-14 §3.11, §3.11.1).
 //!
-//! `AuthorizationEvaluator` is the SEAM-16 family `nv-stx.authz.v1`: product policy (role bindings, bucket policy,
-//! credential restriction) and ACLs are evaluated by a provider package, never by core (operator directives of
-//! 3 November 2026). Core ships one evaluator, [`OwnerOnlyEvaluator`], used only when a namespace selects no
+//! `AuthorizationEvaluator` is the SEAM-16 family `nv-stx.authz.v1`: product policy (role bindings, bucket policy) and
+//! ACLs are evaluated by a provider package, never by core (operator directives of 3 November 2026). The credential
+//! restriction is not an evaluator input: nv-stx-lb applies credential binding check 6 (SEAM-14 §3.8) before any
+//! evaluator runs, and no evaluator applies or widens it (SEAM-14 0.27). Core ships one evaluator, [`OwnerOnlyEvaluator`], used only when a namespace selects no
 //! provider: owner-only, private by default, fail closed. It never parses a bucket-policy document or an ACL.
 //!
 //! Evaluation is synchronous and pure over a [`PolicySnapshot`] the caller read for this request (nv-stx-lb reads it
 //! through SEAM-03 `ReadPolicyState` after SigV4 and before minting the capability).
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
@@ -15,6 +17,7 @@ use nv_stx_types::ActionId;
 use nv_stx_types::canon::{Cbe, Reader, Writer};
 use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::PolicyGeneration;
+use nv_stx_types::guard::{PolicyGuardKey, PolicyGuardSet};
 use nv_stx_types::id::{BucketId, PrincipalId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::{ProviderRef, Selection};
@@ -91,6 +94,10 @@ pub struct PolicySnapshot {
     /// namespace check against the endpoint namespace), or `None`. Bound to a principal so that a snapshot read for
     /// one principal never lends membership to another (SEAM-14 §3.11.1 rule 1).
     pub namespace_member: Option<PrincipalId>,
+    /// The guard pairs read for this request (SEAM-14 §3.12): only keys answered `Present`, at the generation read.
+    /// An absent key is never a pair. On a non-folder kind an absent answer is a failed read (OD-AUZ-28 (b)), and
+    /// SEAM-03 `PolicyStateAnswer::check_against` refuses it at decode, before a snapshot exists.
+    pub guards: PolicyGuardSet,
 }
 
 /// Why a decision denied. Diagnostic only: it is never shown to the caller, and how a deny is rendered (including
@@ -108,6 +115,9 @@ pub enum DenyReason {
     NotMember,
     /// The action is not one this evaluator allows on this kind of target.
     ActionNotPermitted,
+    /// The snapshot does not hold a guard pair the decision must bind. Either a consumed key is missing, or the
+    /// snapshot does not hold exactly one `NsPolicy` pair, so the stripe the decision read cannot be named.
+    GuardMissing,
 }
 
 /// The outcome.
@@ -133,6 +143,9 @@ pub struct DecisionBinding {
     pub target_digest: [u8; 32],
     /// The policy generation of the snapshot it read.
     pub policy_generation: PolicyGeneration,
+    /// The pairs of the snapshot's guards this decision consumed, sorted (SEAM-14 §3.11 `DecisionBinding.guards`).
+    /// The kernel's acceptance checks that each one was read at this generation, then adds the credential.
+    pub guards: PolicyGuardSet,
 }
 
 /// A decision.
@@ -306,6 +319,50 @@ impl OwnerOnlyEvaluator {
         "s3:GetObjectLegalHold",
     ];
 
+    /// The guard pairs this evaluator consumes for `req`, taken from `snap.guards` (SEAM-14 §3.12):
+    /// - the namespace policy stripe the snapshot holds;
+    /// - the requesting principal's mirror (its membership and state);
+    /// - the tenant mirror (it fences `namespace_owner`);
+    /// - for a bucket or object target, the bucket's policy guard (it fences `bucket_owner`, SEAM-03 0.18).
+    ///
+    /// Never `Credential(c)`: the kernel's acceptance binds the credential itself, at the generation the authority
+    /// verified.
+    ///
+    /// Exactly one `NsPolicy` pair is expected. With none, or with several, the stripe this decision read cannot be
+    /// named, so the decision denies [`DenyReason::GuardMissing`]. It never picks one. A missing mirror or bucket pair
+    /// denies the same way. Returns the consumed pairs that were found, and whether every consumed key was.
+    fn consumed(
+        req: &AuthzRequest,
+        snap: &PolicySnapshot,
+    ) -> (Vec<(PolicyGuardKey, NonZeroU64)>, bool) {
+        let mut found = Vec::new();
+        let mut complete = true;
+        let mut stripes = snap
+            .guards
+            .pairs()
+            .filter(|(k, _)| matches!(k, PolicyGuardKey::NsPolicy { .. }));
+        match (stripes.next(), stripes.next()) {
+            (Some((k, g)), None) => found.push((k.clone(), g)),
+            _ => complete = false,
+        }
+        let mut wanted = vec![
+            PolicyGuardKey::PrincipalMirror {
+                principal: req.principal,
+            },
+            PolicyGuardKey::TenantMirror,
+        ];
+        if let Some(b) = req.target.bucket() {
+            wanted.push(PolicyGuardKey::BucketPolicy { bucket: *b });
+        }
+        for key in wanted {
+            match snap.guards.pairs().find(|(k, _)| **k == key) {
+                Some((_, g)) => found.push((key, g)),
+                None => complete = false,
+            }
+        }
+        (found, complete)
+    }
+
     fn decide(req: &AuthzRequest, snap: &PolicySnapshot) -> DecisionEffect {
         use DecisionEffect::{Allow, Deny};
         // SEAM-14 INV-AUZ-62: the snapshot must be the one read for this request (rule 1).
@@ -368,14 +425,24 @@ impl AuthorizationEvaluator for OwnerOnlyEvaluator {
         req: &AuthzRequest,
         snap: &PolicySnapshot,
     ) -> Result<AuthzDecision, AuthzError> {
+        let (found, complete) = Self::consumed(req, snap);
+        let effect = match Self::decide(req, snap) {
+            // SEAM-14 INV-AUZ-62: an allow binds every guard it consumed; one the snapshot lacks denies, never a guess
+            DecisionEffect::Allow if !complete => DecisionEffect::Deny(DenyReason::GuardMissing),
+            e => e,
+        };
+        // The pairs are a subset of a valid set (distinct keys, within the bound), so this cannot fail. If it ever did,
+        // the evaluator fails closed with no decision rather than bind a set it did not read.
+        let guards = PolicyGuardSet::new(found).map_err(|_| AuthzError::Unavailable)?;
         Ok(AuthzDecision {
-            effect: Self::decide(req, snap),
+            effect,
             binding: DecisionBinding {
                 evaluator: self.identity(),
                 principal: req.principal,
                 action: req.action.clone(),
                 target_digest: target_digest(&req.scope, &req.target),
                 policy_generation: snap.policy_generation,
+                guards,
             },
         })
     }
@@ -418,8 +485,41 @@ mod ct_auz_64 {
     const BKT: u8 = 0x30;
     const NS_OWNER: u8 = 0x12;
 
-    /// A snapshot read for bucket BKT with no membership recorded; [`effect`] records the request's principal as a
-    /// member, as an lb that read membership for that request would. [`effect_raw`] uses the snapshot as it is.
+    const CRED: u8 = 0x40;
+    fn g(n: u64) -> NonZeroU64 {
+        NonZeroU64::new(n).unwrap()
+    }
+    fn credential() -> nv_stx_types::id::CredentialId {
+        nv_stx_types::id::CredentialId::from_bytes(id16(CRED)).unwrap()
+    }
+    /// What an lb reads for one request by `p` (SEAM-14 §3.12 keys, each `Present`): the namespace stripe at the policy
+    /// generation, the bucket's policy guard, the credential, `p`'s mirror and the tenant mirror.
+    fn read_for(p: PrincipalId) -> Vec<(PolicyGuardKey, NonZeroU64)> {
+        vec![
+            (PolicyGuardKey::NsPolicy { stripe: 3 }, g(7)),
+            (
+                PolicyGuardKey::BucketPolicy {
+                    bucket: bucket(BKT),
+                },
+                g(5),
+            ),
+            (
+                PolicyGuardKey::Credential {
+                    credential: credential(),
+                },
+                g(2),
+            ),
+            (PolicyGuardKey::PrincipalMirror { principal: p }, g(4)),
+            (PolicyGuardKey::TenantMirror, g(6)),
+        ]
+    }
+    fn set(pairs: Vec<(PolicyGuardKey, NonZeroU64)>) -> PolicyGuardSet {
+        PolicyGuardSet::new(pairs).unwrap()
+    }
+
+    /// A snapshot read for bucket BKT with no membership recorded, and the guards read for OWNER; [`effect`] records
+    /// the request's principal as a member, with the guards read for it, as an lb that read for that request would.
+    /// [`effect_raw`] uses the snapshot as it is.
     fn snap(owner: Option<u8>) -> PolicySnapshot {
         PolicySnapshot {
             scope: scope(NS),
@@ -429,6 +529,7 @@ mod ct_auz_64 {
             namespace_owner: Some(principal(NS_OWNER)),
             bucket_policy: None,
             namespace_member: None,
+            guards: set(read_for(principal(OWNER))),
         }
     }
     fn req(p: u8, a: &str, t: AuthzTarget) -> AuthzRequest {
@@ -448,6 +549,7 @@ mod ct_auz_64 {
     fn effect(r: &AuthzRequest, s: &PolicySnapshot) -> DecisionEffect {
         let mut s = s.clone();
         s.namespace_member = Some(r.principal);
+        s.guards = set(read_for(r.principal));
         effect_raw(r, &s)
     }
     fn effect_raw(r: &AuthzRequest, s: &PolicySnapshot) -> DecisionEffect {
@@ -715,6 +817,194 @@ mod ct_auz_64 {
         assert_eq!(
             effect_raw(&req(OWNER, "s3:GetObject", obj()), &s),
             DecisionEffect::Deny(DenyReason::NotMember)
+        );
+    }
+
+    /// A member snapshot for `p` whose guards are those read for `p` with every pair `drop` names removed.
+    fn snap_without(p: u8, drop: impl Fn(&PolicyGuardKey) -> bool) -> PolicySnapshot {
+        let mut s = snap(Some(OWNER));
+        s.namespace_member = Some(principal(p));
+        s.guards = set(read_for(principal(p))
+            .into_iter()
+            .filter(|(k, _)| !drop(k))
+            .collect());
+        s
+    }
+
+    /// PRESERVE (P5-3d-3a, SEAM-14 §3.11 `DecisionBinding.guards`): an allowed decision binds exactly the pairs it
+    /// consumed, at the generations read. For a bucket or object target that is the stripe, the bucket's policy guard,
+    /// the principal's mirror and the tenant mirror. For the namespace target there is no bucket guard.
+    #[test]
+    fn preserve_binding_guards_are_exactly_the_consumed_pairs_per_target_kind() {
+        let bucket_kind = |p: u8| {
+            set(vec![
+                (PolicyGuardKey::NsPolicy { stripe: 3 }, g(7)),
+                (
+                    PolicyGuardKey::BucketPolicy {
+                        bucket: bucket(BKT),
+                    },
+                    g(5),
+                ),
+                (
+                    PolicyGuardKey::PrincipalMirror {
+                        principal: principal(p),
+                    },
+                    g(4),
+                ),
+                (PolicyGuardKey::TenantMirror, g(6)),
+            ])
+        };
+        let s = snap_without(OWNER, |_| false);
+        for (a, t) in [
+            ("s3:GetObject", obj()),
+            ("s3:ListBucket", AuthzTarget::Bucket(bucket(BKT))),
+        ] {
+            let d = OwnerOnlyEvaluator.evaluate(&req(OWNER, a, t), &s).unwrap();
+            assert_eq!(d.effect, DecisionEffect::Allow, "{a}");
+            assert_eq!(d.binding.guards, bucket_kind(OWNER), "{a}");
+        }
+        let mut ns = snap_without(NS_OWNER, |_| false);
+        ns.bucket = None;
+        let d = OwnerOnlyEvaluator
+            .evaluate(
+                &req(NS_OWNER, "s3:CreateBucket", AuthzTarget::Namespace),
+                &ns,
+            )
+            .unwrap();
+        assert_eq!(d.effect, DecisionEffect::Allow);
+        assert_eq!(
+            d.binding.guards,
+            set(vec![
+                (PolicyGuardKey::NsPolicy { stripe: 3 }, g(7)),
+                (
+                    PolicyGuardKey::PrincipalMirror {
+                        principal: principal(NS_OWNER),
+                    },
+                    g(4),
+                ),
+                (PolicyGuardKey::TenantMirror, g(6)),
+            ])
+        );
+    }
+
+    /// DENY (P5-3d-3a): the credential pair is never consumed, though the snapshot holds it. The kernel's acceptance
+    /// binds `Credential(c)` at the authority's generation; an evaluator never supplies it.
+    #[test]
+    fn deny_the_credential_pair_is_never_in_the_binding() {
+        let cred = PolicyGuardKey::Credential {
+            credential: credential(),
+        };
+        let s = snap_without(OWNER, |_| false);
+        assert!(s.guards.pairs().any(|(k, _)| *k == cred), "harness");
+        let mut ns = snap_without(NS_OWNER, |_| false);
+        ns.bucket = None;
+        for (p, a, t, s) in [
+            (OWNER, "s3:GetObject", obj(), &s),
+            (OWNER, "s3:ListBucket", AuthzTarget::Bucket(bucket(BKT)), &s),
+            (NS_OWNER, "s3:CreateBucket", AuthzTarget::Namespace, &ns),
+        ] {
+            let d = OwnerOnlyEvaluator.evaluate(&req(p, a, t), s).unwrap();
+            assert_eq!(d.effect, DecisionEffect::Allow, "{a}");
+            assert!(!d.binding.guards.pairs().any(|(k, _)| *k == cred), "{a}");
+        }
+    }
+
+    /// DENY (P5-3d-3a): an object or bucket decision whose snapshot lacks a consumed pair denies `GuardMissing`, and its
+    /// binding holds only the pairs found, never a guessed one. The cases are no `BucketPolicy` pair, a `BucketPolicy` pair
+    /// of another bucket only, no mirror for this principal, no tenant mirror, no `NsPolicy` stripe and two stripes. The
+    /// paired PRESERVE is the full read above.
+    #[test]
+    fn deny_a_missing_consumed_pair_is_guard_missing() {
+        let r = req(OWNER, "s3:GetObject", obj());
+        let missing_bucket =
+            snap_without(OWNER, |k| matches!(k, PolicyGuardKey::BucketPolicy { .. }));
+        let d = OwnerOnlyEvaluator.evaluate(&r, &missing_bucket).unwrap();
+        assert_eq!(d.effect, DecisionEffect::Deny(DenyReason::GuardMissing));
+        assert!(
+            !d.binding
+                .guards
+                .pairs()
+                .any(|(k, _)| matches!(k, PolicyGuardKey::BucketPolicy { .. })),
+            "a bucket guard was bound that the snapshot did not hold"
+        );
+        let mut other_bucket = missing_bucket.clone();
+        let mut pairs: Vec<_> = other_bucket
+            .guards
+            .pairs()
+            .map(|(k, g)| (k.clone(), g))
+            .collect();
+        pairs.push((
+            PolicyGuardKey::BucketPolicy {
+                bucket: bucket(BKT + 1),
+            },
+            g(5),
+        ));
+        other_bucket.guards = set(pairs);
+        let mut two_stripes = snap_without(OWNER, |_| false);
+        let mut pairs: Vec<_> = two_stripes
+            .guards
+            .pairs()
+            .map(|(k, g)| (k.clone(), g))
+            .collect();
+        pairs.push((PolicyGuardKey::NsPolicy { stripe: 9 }, g(7)));
+        two_stripes.guards = set(pairs);
+        let cases = [
+            ("bucket guard of another bucket only", other_bucket),
+            (
+                "no mirror for this principal",
+                snap_without(OWNER, |k| {
+                    matches!(k, PolicyGuardKey::PrincipalMirror { .. })
+                }),
+            ),
+            (
+                "no tenant mirror",
+                snap_without(OWNER, |k| *k == PolicyGuardKey::TenantMirror),
+            ),
+            (
+                "no stripe",
+                snap_without(OWNER, |k| matches!(k, PolicyGuardKey::NsPolicy { .. })),
+            ),
+            ("two stripes", two_stripes),
+        ];
+        for (what, s) in &cases {
+            for t in [obj(), AuthzTarget::Bucket(bucket(BKT))] {
+                let a = if matches!(t, AuthzTarget::Bucket(_)) {
+                    "s3:ListBucket"
+                } else {
+                    "s3:GetObject"
+                };
+                assert_eq!(
+                    OwnerOnlyEvaluator
+                        .evaluate(&req(OWNER, a, t), s)
+                        .unwrap()
+                        .effect,
+                    DecisionEffect::Deny(DenyReason::GuardMissing),
+                    "{what}"
+                );
+            }
+        }
+        // The mirror of another principal does not stand in for the requester's.
+        let mut foreign_mirror = snap_without(OWNER, |k| {
+            matches!(k, PolicyGuardKey::PrincipalMirror { .. })
+        });
+        let mut pairs: Vec<_> = foreign_mirror
+            .guards
+            .pairs()
+            .map(|(k, g)| (k.clone(), g))
+            .collect();
+        pairs.push((
+            PolicyGuardKey::PrincipalMirror {
+                principal: principal(OTHER),
+            },
+            g(4),
+        ));
+        foreign_mirror.guards = set(pairs);
+        assert_eq!(
+            OwnerOnlyEvaluator
+                .evaluate(&r, &foreign_mirror)
+                .unwrap()
+                .effect,
+            DecisionEffect::Deny(DenyReason::GuardMissing)
         );
     }
 

@@ -194,10 +194,22 @@ pub trait RecordLookup: Send + Sync {
 /// Opens a sealed secret with the SEAM-13 `s3-credential-seal` ring (never the data KMS). The AEAD binds the record's
 /// tenant, namespace and credential (see [`seal`]), so a secret moved to another record does not open.
 pub trait SecretOpener: Send + Sync {
+    /// (0.28, §3.8 `derive` step 3a) True iff this opener holds every `s3-credential-seal` ring that may seal a record
+    /// of `scope`: the cluster ring and, where the namespace's policy requires one, its `Namespace` ring (SEAM-13 §3.19).
+    /// False after a restart and before re-delivery.
+    ///
+    /// Required, with no default: a default of `true` would let a wrapper that forgets to forward it fail open. An
+    /// implementation that can swap its ring answers this and the following [`SecretOpener::open`] of one `derive`
+    /// from one snapshot of the ring, so a ring dropped between the two calls never becomes a per-key step-7 answer.
+    fn holds_ring(&self, scope: NamespaceScope) -> bool;
+
     /// The raw 30-byte secret.
     ///
     /// # Errors
-    /// [`AuthError::DependencyUnavailable`].
+    /// - [`AuthError::DependencyUnavailable`]: the held ring lacks the member the record's `key_id` names (the
+    ///   generation-skew residual, §3.8), or the ring is not held.
+    /// - [`AuthError::SealIntegrity`] (0.28): the member is held but the AEAD does not open (corruption, tampering, a
+    ///   record moved to another scope, wrong key bytes under a held `key_id`).
     fn open(
         &self,
         scope: NamespaceScope,
@@ -252,6 +264,12 @@ impl<L: RecordLookup, O: SecretOpener, C: Clock> CredentialAuthority
         // SEAM-14 OD-AUZ-05: cluster expiry needs trusted time; never the local wall clock. Checked before the lookup,
         // so a time outage answers the same for every key.
         let now = self.clock.now_ms().ok_or(AuthError::TimeUntrusted)?;
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28, step 3a, option (r2)) no ring held for the endpoint's scope is a
+        // key-independent outage: one answer for every key, before the key is validated or looked up, so step 7's 503
+        // can never tell an Active key from an unknown one while the ring is not delivered
+        if !self.opener.holds_ring(scope) {
+            return Err(AuthError::DependencyUnavailable);
+        }
         // A malformed access key ID cannot name a record: the same answer as any unknown key (binding check 1).
         let akid = validate_access_key_id(access_key_id).ok_or(AuthError::CredentialUnknown)?;
         // SEAM-14 INV-AUZ-18: the lookup is under the endpoint's namespace only; a key of another namespace is unknown
@@ -277,6 +295,9 @@ impl<L: RecordLookup, O: SecretOpener, C: Clock> CredentialAuthority
             return Err(AuthError::InvalidInput);
         }
         // SEAM-14 INV-AUZ-19: only the date-scoped derived key leaves; the raw secret stays in this process.
+        // (0.28, step 7) A held ring that does not open the record answers `SealIntegrity`, passed through unchanged:
+        // its code is the unknown key's, and the host, not this crate, raises the integrity alarm. A member the ring
+        // lacks stays `DependencyUnavailable` (the generation-skew residual).
         let secret = self
             .opener
             .open(scope, rec.credential_id, &rec.sealed_secret)?;

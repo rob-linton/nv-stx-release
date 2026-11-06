@@ -25,7 +25,7 @@ use nv_stx_errors::map::s3::{S3Resource, to_s3_entry};
 use nv_stx_errors::registry::{CodeStatus, entries, lookup};
 use nv_stx_errors::{Effect, ErrorCode, NvStxError, ReconcileRef, adm, auz, dep, err, md, net, s3};
 use nv_stx_s3::adapter::{
-    BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, ParsedRequest,
+    BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, ParsedParts, ParsedRequest,
     ProtocolAdapter, S3Error, S3ProtocolAdapter, S3Response,
 };
 use nv_stx_s3::op::{
@@ -625,6 +625,75 @@ fn ct_s3_49_namespace_binding_is_checked_after_the_signature() {
     assert_eq!(code(&e), "S3_SIGNATURE_MISMATCH");
     let ev = a.verify(&p, &conn.ctx(), &Keys::new(), &t).unwrap();
     assert_eq!(ev.namespace, endpoint_ref().scope.namespace);
+}
+
+/// The parts of `p` again, with the scope's access key, date and region replaced where given: a `ParsedRequest` whose
+/// classified scope disagrees with its own `Authorization` header (no `parse_head` produces one).
+fn rescoped<'a>(
+    p: &ParsedRequest<'a>,
+    akid: Option<&str>,
+    date: Option<&[u8; 8]>,
+    region: Option<&str>,
+) -> ParsedRequest<'a> {
+    ParsedRequest::new(ParsedParts {
+        head_len: p.head_len(),
+        method: p.method(),
+        raw_path: p.raw_path(),
+        raw_query: p.raw_query(),
+        headers: p.headers().to_vec(),
+        authority: p.authority(),
+        framing: p.framing(),
+        expect_continue: p.expect_continue(),
+        keep_alive: p.keep_alive(),
+        op: p.op(),
+        bucket: p.bucket().map(<[u8]>::to_vec),
+        key: p.key().map(<[u8]>::to_vec),
+        addressing: p.addressing(),
+        access_key_id: akid.map_or_else(
+            || p.access_key_id().clone(),
+            |a| AccessKeyId::new(a.as_bytes()).unwrap(),
+        ),
+        date: date.map_or_else(|| p.date(), |d| SigV4Date::new(*d).unwrap()),
+        region: region.map_or_else(
+            || p.region().clone(),
+            |r| SigningRegion::new(r.as_bytes()).unwrap(),
+        ),
+        request_id: *p.request_id(),
+    })
+}
+
+/// P5-3d-2 (#673 SECURITY low-2; SEAM-07 INV-S3-02): `verify` checks the access key, date and region of the
+/// `Authorization` it parses against the scope `parse_head` classified, before any lookup, so a grant is never fetched
+/// for one key and checked against another's header. DENY: each of the three disagreeing is `ERR_INTERNAL` (500) with
+/// zero lookups. PRESERVE: the rebuilt request with the same scope verifies, with one lookup.
+#[test]
+fn ct_s3_49_verify_refuses_a_scope_other_than_the_authorizations() {
+    let a = adapter();
+    let conn = Conn::example();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let head = wire(&s3_chunked_example());
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    for (what, q) in [
+        (
+            "access key",
+            rescoped(&p, Some("AKIAOTHERKEY0000000"), None, None),
+        ),
+        ("date", rescoped(&p, None, Some(b"20130525"), None)),
+        ("region", rescoped(&p, None, None, Some("eu-west-1"))),
+    ] {
+        let keys = Keys::new();
+        let e = a.verify(&q, &conn.ctx(), &keys, &t).unwrap_err();
+        assert_eq!(code(&e), "ERR_INTERNAL", "DENY: {what}");
+        assert_eq!(rendered(&e).0, 500, "DENY: {what}");
+        assert_eq!(keys.calls(), 0, "DENY: no lookup for a disagreeing {what}");
+    }
+    let keys = Keys::new();
+    let same = rescoped(&p, None, None, None);
+    assert!(
+        a.verify(&same, &conn.ctx(), &keys, &t).is_ok(),
+        "PRESERVE: the same scope verifies"
+    );
+    assert_eq!(keys.calls(), 1);
 }
 
 /// SEAM-14 §3.8 binding check 3 (`not_after_ms`, a validity bound, decided at the head; SEAM-07 §3.9 "Time"). DENY: a

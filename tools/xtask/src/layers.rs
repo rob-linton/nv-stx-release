@@ -521,6 +521,10 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 for e in kernel_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {path}: {e}"));
                 }
+                // SEAM-12 INV-NET-39: the sealed peer credential is built only by nv-stx-net (CT-WS-72, 0.68)
+                for e in net_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {path}: {e}"));
+                }
                 let rel = Path::new(&path)
                     .strip_prefix(&p.dir)
                     .map(|r| r.to_string_lossy().into_owned())
@@ -564,6 +568,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                     ));
                 }
                 for e in kernel_only_constructor_violations(&p.name, &text) {
+                    f.err(format!("INV-WS-40: {shown}: {e}"));
+                }
+                for e in net_only_constructor_violations(&p.name, &text) {
                     f.err(format!("INV-WS-40: {shown}: {e}"));
                 }
                 extra_dev.insert(rel.clone(), dev);
@@ -640,6 +647,9 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
                 // the kernel-only scan does not depend on the file's kind, so a walked file is already covered
                 if own.is_none() {
                     for e in kernel_only_constructor_violations(&p.name, ttext) {
+                        f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
+                    }
+                    for e in net_only_constructor_violations(&p.name, ttext) {
                         f.err(format!("INV-WS-40: {shown} (included from {rel}): {e}"));
                     }
                     // an included file is compiled as the includer's: read it under the includer's kind
@@ -4195,6 +4205,8 @@ pub const DEV_ONLY_CONSTRUCTORS: &[(&str, &str, &str)] = &[
         "AuthenticatedPeer",
         "for_test",
     ),
+    // D36 P5-3d-3a: the kernel's acceptance for the issuer's tests (CT-AUZ-68), behind the same kernel feature
+    ("nv-stx-kernel/test-doubles", "AcceptedDecision", "for_test"),
     (
         "nv-stx-cp-019-tikv-metadata/test-doubles",
         "LbAdapterFixture",
@@ -4805,6 +4817,63 @@ pub fn kernel_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
     }
     v.into_iter().collect()
 }
+
+/// The constructors only nv-stx-net may call (SEAM-12 0.8 INV-NET-39, SEAM-01 0.68 CT-WS-72), as (type, associated
+/// function): the sealed peer credential of `nv-stx-peer-seal`, built only by `nv_stx_net::bind`'s accept from the
+/// kernel's `SO_PEERCRED` answer, so SEAM-14's `ClaimProof::LocalRoot` can trust it.
+pub const NET_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[("PeerCred", "from_socket_peer")];
+
+/// The packages [`NET_ONLY_CONSTRUCTORS`] exempts: the type's crate and its one caller.
+pub const NET_ONLY_HOLDERS: &[&str] = &["nv-stx-peer-seal", "nv-stx-net"];
+
+/// SEAM-12 INV-NET-39 (SEAM-01 0.68, CT-WS-72): no package outside [`NET_ONLY_HOLDERS`] reaches
+/// [`NET_ONLY_CONSTRUCTORS`], by the routes [`kernel_only_constructor_violations`] refuses: a path with or without a
+/// call, a qualified path, an `impl … for` the type (its `Self::`), a rename of the type (`use … as`, `type X =`), and
+/// `::from_socket_peer` on a macro metavariable. The scan keys on the names, so it also reads nv-stx-transport's
+/// unrelated `PeerCred`: that type has no `from_socket_peer`, its literals are not refused, and an `impl … for` or a
+/// rename of it would be (fail closed; neither exists).
+pub fn net_only_constructor_violations(pkg: &str, src: &str) -> Vec<String> {
+    if NET_ONLY_HOLDERS.contains(&pkg) {
+        return Vec::new();
+    }
+    let code = scan_code(src);
+    let mut v = BTreeSet::new();
+    for (ty, ctor) in NET_ONLY_CONSTRUCTORS {
+        for (_, form) in sealed_ctor_sites(&code, ty, ctor) {
+            let what = if form == "an impl for the type" {
+                format!(
+                    "{pkg} implements a trait for {ty}, whose Self:: reaches its net-only constructor (SEAM-12 INV-NET-39)"
+                )
+            } else {
+                format!("{pkg} calls {ty}::{ctor} ({form}; nv-stx-net only, SEAM-12 INV-NET-39)")
+            };
+            v.insert(what);
+        }
+        if renames(&code, ty) {
+            v.insert(format!(
+                "{pkg} renames {ty}; its net-only constructor is checked by name (SEAM-12 INV-NET-39)"
+            ));
+        }
+        if !metavar_ctor_sites(&code, ctor).is_empty() {
+            v.insert(format!(
+                "{pkg} calls ::{ctor} on a macro metavariable; the net-only constructor could hide behind it (SEAM-12 INV-NET-39)"
+            ));
+        }
+    }
+    // the type-name half: the constructor takes the seal, so a package that cannot name it cannot call it by any
+    // route, a macro pasting `$a::$b` included (no identifier-pasting crate is in the graph: a call needs the name)
+    if Regex::new(NET_SEAL_NAME).is_ok_and(|re| re.is_match(&code)) {
+        v.insert(format!(
+            "{pkg} names NetSeal, the seal of PeerCred::from_socket_peer; only {NET_ONLY_HOLDERS:?} may (SEAM-12 INV-NET-39)"
+        ));
+    }
+    v.into_iter().collect()
+}
+
+/// The seal `PeerCred::from_socket_peer` takes (SEAM-12 0.8 §3.19): no package outside [`NET_ONLY_HOLDERS`] may name
+/// it, so a package with a manifest edge to `nv-stx-peer-seal` for the `PeerCred` type (S4c-2b's nv-stx-auth) still
+/// cannot build one.
+const NET_SEAL_NAME: &str = r"\bNetSeal\b";
 
 /// The packages that may name the SEAM-02 mint seal (0.27): the type's re-exporter and its only caller. The manifest
 /// edge is confined by `dependency-policy.toml` `[first-party.confined]` (check-deps, INV-WS-57); these source rules
@@ -6631,6 +6700,10 @@ mod tests {
                 include_str!("../../../crates/nv-stx-kernel/src/authority.rs"),
             ),
             (
+                "AcceptedDecision",
+                include_str!("../../../crates/nv-stx-kernel/src/authority/accept.rs"),
+            ),
+            (
                 "LbAdapterFixture",
                 include_str!("../../../providers/cp-019-tikv-metadata/src/test_doubles.rs"),
             ),
@@ -7307,6 +7380,68 @@ mod tests {
                     .to_vec()
             )
         );
+    }
+
+    /// SEAM-01 CT-WS-72 (0.68; SEAM-12 INV-NET-39): `PeerCred::from_socket_peer` is refused outside nv-stx-net and
+    /// nv-stx-peer-seal by every route (path with and without a call, qualified path, `impl … for`, `use … as`,
+    /// `type X =`, a macro metavariable), and passes in the two holders. PRESERVE: nv-stx-transport's unrelated
+    /// `PeerCred` literal and field reads, the getters and mentions in comments or strings.
+    #[test]
+    fn ct_ws_72_peer_cred_constructor_is_net_only() {
+        let deny = [
+            "let c = PeerCred::from_socket_peer(0, 0, 1);",
+            "let c = nv_stx_peer_seal::PeerCred::from_socket_peer(0, 0, 1);",
+            "let c = nv_stx_net::bind::PeerCred :: from_socket_peer (0, 0, 1);",
+            "let f = PeerCred::from_socket_peer;",
+            "let c = <nv_stx_peer_seal::PeerCred>::from_socket_peer(0, 0, 1);",
+            "trait Forge { fn forge() -> Self; }\nimpl Forge for PeerCred { fn forge() -> Self { Self::from_socket_peer(0, 0, 1) } }",
+            "use nv_stx_net::bind::PeerCred as Cred;\nfn f() -> Cred { Cred::from_socket_peer(0, 0, 1) }",
+            "type Cred = nv_stx_peer_seal::PeerCred;\nfn f() -> Cred { Cred::from_socket_peer(0, 0, 1) }",
+            "macro_rules! forge { ($t:ty) => { <$t>::from_socket_peer(0, 0, 1) } }",
+            "macro_rules! forge { ($t:ident) => { $t::from_socket_peer(0, 0, 1) } }",
+            "let c = PeerCred::r#from_socket_peer(0, 0, 1);",
+            // the type-name half: a macro pasting both the type and the function (the call-site forms miss it) still
+            // needs the seal, and naming the seal is refused
+            "macro_rules! m { ($a:ident, $b:ident, $s:ident) => { $a::$b($s::new(), 0, 0, 1) } }\nlet c = m!(PeerCred, from_socket_peer, NetSeal);",
+            "use nv_stx_peer_seal::NetSeal;",
+            "let s = nv_stx_peer_seal::NetSeal::new();",
+        ];
+        for src in deny {
+            for pkg in [
+                "nv-stx-auth",
+                "nv-stx-agent",
+                "nv-stx-mgmt-api",
+                "nv-stx-transport",
+            ] {
+                let v = net_only_constructor_violations(pkg, src);
+                assert!(
+                    v.iter().any(|m| m.contains("INV-NET-39")),
+                    "{pkg}: {src}: {v:?}"
+                );
+            }
+            // PRESERVE: the holders
+            for pkg in NET_ONLY_HOLDERS {
+                assert!(
+                    net_only_constructor_violations(pkg, src).is_empty(),
+                    "{pkg}: {src}"
+                );
+            }
+        }
+        // PRESERVE: nv-stx-transport's own PeerCred (a struct literal, field reads), the sealed type's getters, and
+        // the constructor's name in a comment or string
+        for src in [
+            "fn peer() -> PeerCred { PeerCred { pid: 1, uid: 0, gid: 0 } }",
+            "let ok = cred.uid() == 0 && cred.is_root();",
+            "use nv_stx_net::bind::{PeerCred, UnixListenerHandle};\nfn f(c: PeerCred) -> u32 { c.uid() }",
+            "// PeerCred::from_socket_peer is nv-stx-net's\nlet s = \"PeerCred::from_socket_peer\";",
+            "use nv_stx_peer_seal::PeerCred;\n// NetSeal stays nv-stx-net's\nlet s = \"NetSeal\";",
+            "struct NetSealed; struct MyNetSeal;",
+        ] {
+            assert!(
+                net_only_constructor_violations("nv-stx-auth", src).is_empty(),
+                "{src}"
+            );
+        }
     }
 
     /// SEAM-02 INV-DM-32 / CT-DM-12 (#360 review): the kernel-only constructors are refused in every other package,

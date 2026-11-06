@@ -112,9 +112,15 @@ impl RecordLookup for &Store {
 struct Opener {
     secret: Option<[u8; SECRET_LEN]>,
     opened: Mutex<Vec<NamespaceScope>>,
+    /// (0.28) Whether the `s3-credential-seal` ring is held (step 3a).
+    held: bool,
 }
 
 impl SecretOpener for &Opener {
+    fn holds_ring(&self, _: NamespaceScope) -> bool {
+        self.held
+    }
+
     fn open(
         &self,
         scope: NamespaceScope,
@@ -139,6 +145,25 @@ fn opener(secret: [u8; SECRET_LEN]) -> Opener {
     Opener {
         secret: Some(secret),
         opened: Mutex::new(Vec::new()),
+        held: true,
+    }
+}
+
+/// (0.28) A held ring whose member does not open the record (the AEAD branch of step 7).
+struct Corrupt;
+
+impl SecretOpener for Corrupt {
+    fn holds_ring(&self, _: NamespaceScope) -> bool {
+        true
+    }
+
+    fn open(
+        &self,
+        _: NamespaceScope,
+        _: CredentialId,
+        _: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        Err(AuthError::SealIntegrity)
     }
 }
 
@@ -462,10 +487,12 @@ fn ct_auz_61_time_seal_ring_and_scope_window() {
         lookups,
         "time checked before the lookup"
     );
-    // the seal ring cannot open the secret
+    // the seal ring is held but lacks the member the record names (step 7's missing-member branch, the generation-skew
+    // residual): 503. `held: true` keeps this case at step 7, never at step 3a
     let broken = Opener {
         secret: None,
         opened: Mutex::new(Vec::new()),
+        held: true,
     };
     let auth = RecordCredentialAuthority::new(&store, &broken, At(Some(start)));
     assert_eq!(
@@ -473,6 +500,28 @@ fn ct_auz_61_time_seal_ring_and_scope_window() {
             .unwrap_err(),
         AuthError::DependencyUnavailable
     );
+    assert_eq!(
+        broken.opened.lock().unwrap().len(),
+        1,
+        "step 7 was reached, not step 3a"
+    );
+    // (0.28) the ring is held and the AEAD fails (the AEAD branch): `SealIntegrity`, passed through unchanged for the
+    // host's alarm, with exactly the unknown key's code
+    let auth = RecordCredentialAuthority::new(&store, Corrupt, At(Some(start)));
+    let corrupt = auth
+        .derive(ns, AKID.as_bytes(), date, &region, &lb)
+        .unwrap_err();
+    assert_eq!(corrupt, AuthError::SealIntegrity);
+    let unknown = auth
+        .derive(ns, b"NXZZZZZZZZZZZZZZZZZZ", date, &region, &lb)
+        .unwrap_err();
+    assert_eq!(unknown, AuthError::CredentialUnknown);
+    assert_eq!(
+        corrupt.code(),
+        unknown.code(),
+        "one code: AUZ_CREDENTIAL_UNKNOWN"
+    );
+    assert_eq!(corrupt.to_string(), unknown.to_string());
     // scope window: the last valid millisecond derives, its end does not
     let end = start + DAY_MS + SCOPE_GRACE_MS;
     let auth = RecordCredentialAuthority::new(&store, &op, At(Some(end - 1)));
@@ -483,6 +532,93 @@ fn ct_auz_61_time_seal_ring_and_scope_window() {
             .unwrap_err(),
         AuthError::InvalidInput
     );
+}
+
+/// (0.28, §3.8 step 3a; OD-AUZ-29 (r2); INV-AUZ-41) While no `s3-credential-seal` ring is held for the endpoint's scope,
+/// every key gets the same outage answer before it is validated or looked up, so a ring outage is no existence oracle.
+#[test]
+fn ct_auz_61_no_ring_answers_every_key_alike_before_lookup() {
+    let (secret, _, date, region, want) = key_vectors().remove(1);
+    let (ns, other_ns) = (scope(1, 1), scope(1, 2));
+    let revoked_akid = "NXRRRRRRRRRRRRRRRRRR";
+    let foreign_akid = "NXFFFFFFFFFFFFFFFFFF";
+    let mut store = Store::default();
+    store.records.insert((ns, AKID.into()), record(ns, AKID));
+    let mut revoked = record(ns, revoked_akid);
+    revoked.state = CredentialState::Revoked;
+    store.records.insert((ns, revoked_akid.into()), revoked);
+    store.records.insert(
+        (other_ns, foreign_akid.into()),
+        record(other_ns, foreign_akid),
+    );
+    let lb = caller(ServiceRole::Lb);
+    let start = date_start_ms(date).unwrap();
+    let keys: [&[u8]; 6] = [
+        AKID.as_bytes(),         // an Active key of this namespace
+        revoked_akid.as_bytes(), // a revoked key of this namespace
+        b"NXZZZZZZZZZZZZZZZZZZ", // a key that exists nowhere
+        foreign_akid.as_bytes(), // a key of another namespace
+        b"",                     // malformed: empty
+        b"NX ABC",               // malformed: not printable
+    ];
+
+    // DENY: no ring held, one answer for every key, and nothing is looked up or opened
+    let no_ring = Opener {
+        secret: Some(secret),
+        opened: Mutex::new(Vec::new()),
+        held: false,
+    };
+    let auth = RecordCredentialAuthority::new(&store, &no_ring, At(Some(start + 3_600_000)));
+    for k in keys {
+        assert_eq!(
+            auth.derive(ns, k, date, &region, &lb).unwrap_err(),
+            AuthError::DependencyUnavailable,
+            "{:?}",
+            String::from_utf8_lossy(k)
+        );
+    }
+    assert_eq!(
+        store.lookups.load(Ordering::SeqCst),
+        0,
+        "step 3a precedes the lookup"
+    );
+    assert!(no_ring.opened.lock().unwrap().is_empty(), "nothing opened");
+
+    // step 3 precedes step 3a: no ring and no trusted time answers TimeUntrusted, for every key
+    let auth = RecordCredentialAuthority::new(&store, &no_ring, At(None));
+    for k in keys {
+        assert_eq!(
+            auth.derive(ns, k, date, &region, &lb).unwrap_err(),
+            AuthError::TimeUntrusted
+        );
+    }
+    assert_eq!(store.lookups.load(Ordering::SeqCst), 0);
+
+    // PRESERVE: the same fixture with the ring held keeps each key's own answer
+    let op = opener(secret);
+    let auth = RecordCredentialAuthority::new(&store, &op, At(Some(start + 3_600_000)));
+    let k = auth
+        .derive(ns, AKID.as_bytes(), date, &region, &lb)
+        .unwrap();
+    assert_eq!(&k.k_signing[..], &want[..], "the oracle kSigning");
+    assert_eq!(
+        auth.derive(ns, revoked_akid.as_bytes(), date, &region, &lb)
+            .unwrap_err(),
+        AuthError::CredentialRevoked
+    );
+    for unknown in [
+        &b"NXZZZZZZZZZZZZZZZZZZ"[..],
+        foreign_akid.as_bytes(),
+        b"",
+        b"NX ABC",
+    ] {
+        assert_eq!(
+            auth.derive(ns, unknown, date, &region, &lb).unwrap_err(),
+            AuthError::CredentialUnknown,
+            "{:?}",
+            String::from_utf8_lossy(unknown)
+        );
+    }
 }
 
 #[test]
@@ -628,24 +764,31 @@ fn ct_auz_61_sealed_secret_binds_its_record() {
         .derive(a, AKID.as_bytes(), date, &region, &caller(ServiceRole::Lb))
         .unwrap();
     assert_eq!(&k.k_signing[..], &want[..]);
-    // DENY: another namespace, tenant or credential, an unknown key ID, the wrong ring member, a flipped tag
+    // DENY: another namespace, tenant or credential, an unknown key ID, the wrong ring member, a flipped tag.
+    // (0.28, nv-stx's option (i), T7) A held member whose AEAD fails is `SealIntegrity` (the unknown-key answer plus the
+    // host's alarm); only a key ID the ring lacks stays `DependencyUnavailable` (the generation-skew residual).
     let opener = RingSecretOpener::new([(3, key.clone()), (4, other_key)]).unwrap();
     for (s, c) in [(b, cred), (other_tenant, cred), (a, other_cred)] {
         assert_eq!(
             opener.open(s, c, &sealed).unwrap_err(),
-            AuthError::DependencyUnavailable
+            AuthError::SealIntegrity
         );
     }
     let mut wrong_id = sealed.clone();
     wrong_id.key_id = 9;
+    assert_eq!(
+        opener.open(a, cred, &wrong_id).unwrap_err(),
+        AuthError::DependencyUnavailable,
+        "a key ID the held ring lacks"
+    );
     let mut wrong_member = sealed.clone();
     wrong_member.key_id = 4;
     let mut flipped = sealed.clone();
     flipped.tag[0] ^= 1;
-    for s in [wrong_id, wrong_member, flipped] {
+    for s in [wrong_member, flipped] {
         assert_eq!(
             opener.open(a, cred, &s).unwrap_err(),
-            AuthError::DependencyUnavailable
+            AuthError::SealIntegrity
         );
     }
     // two seals of one secret use fresh nonces

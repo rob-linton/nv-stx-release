@@ -561,6 +561,8 @@ T0 = 1_793_000_000_123_456_789  # 2026-10-26, a capture time; ordering never use
 
 K_BOOT, K_RENEW, K_REFUSE, K_TIER = 0x00070001, 0x00070002, 0x00070003, 0x000C0001
 K_S3_ALLOWED, K_S3_DENIED = 0x00010001, 0x00010002
+K_SEAL_INTEGRITY, K_PEER_NS_MISMATCH = 0x00010003, 0x00010004  # 0.16
+C2_LOOKUP_CREDENTIAL = 0x0204  # SEAM-08 nvrpc/1: META (2) x 0x100 + LookupCredential (4)
 BUCKET = bytes.fromhex("626b0000000000000000000000000009")
 GET_OBJECT = 21  # nv_stx_s3::op::S3OperationId::GetObject
 NODE_SCOPE = {"kind": 2, "node_id": NODE}
@@ -739,6 +741,18 @@ def goldens():
               actor={"anonymous": {}}, target={"scope": dict(ns_scope)},
               action=GET_OBJECT, outcome={"denied": {"reason": "AUZ_CREDENTIAL_UNKNOWN"}}, trace_id=REQ)
     g["s3-access-denied-unknown-key"] = ev
+    # (0.16) the integrity and isolation alarms (§3.7 "Integrity alarms"): S1 node spool, node-scope stream and
+    # target with no resource, no tenant or namespace anywhere in the envelope (they are details, SEAM-14's, owed);
+    # action = the C2 LookupCredential code; outcome = the code the caller saw, the unknown key's
+    for case, n, kind, svc, actor in (
+            ("kind-credential-seal-integrity-failed", 19, K_SEAL_INTEGRITY, "storage", {"anonymous": {}}),
+            ("kind-peer-namespace-mismatch", 20, K_PEER_NS_MISMATCH, "lb", {"system": {"service": "storage"}})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
+                  source={"live": {"node_id": NODE, "service": svc, "boot_epoch": 1}},
+                  actor=actor, target={"scope": dict(NODE_SCOPE)}, action=C2_LOOKUP_CREDENTIAL,
+                  outcome={"denied": {"reason": "AUZ_CREDENTIAL_UNKNOWN"}}, trace_id=REQ)
+        g[case] = ev
     # unknown kinds are kept and rendered unknown(<code>)
     ev = base(12, 0x00100001)  # 0x000F0001 until 0.15 registered it as rpc.request.rejected
     g["unknown-kind"] = ev

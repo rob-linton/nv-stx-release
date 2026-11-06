@@ -2329,7 +2329,7 @@ mod tests {
     /// #703 review MED (check-gaps 39): the runner's plan check refuses a card plan without the D40 classes, or with
     /// one of the card's classes dropped, before anything reaches the card; the fsp01 plan passes.
     #[test]
-    fn ct_dep_86_a_card_plan_names_its_thermal_classes() {
+    fn ct_dep_88_a_card_plan_names_its_thermal_classes() {
         assert!(
             validate_plan(&plan(), Target::OffCardDryRun).is_ok(),
             "PRESERVE"
@@ -2357,7 +2357,7 @@ mod tests {
     /// ends with no result (the lost-stream NO DATA path), never waiting forever; a stream that yields its result in
     /// time is never cut. The limit covers max duration + grace + slack + a per-stop-unit allowance.
     #[test]
-    fn ct_dep_86_the_runner_cuts_a_guard_stream_at_its_outer_limit() {
+    fn ct_dep_88_the_runner_cuts_a_guard_stream_at_its_outer_limit() {
         let p = plan();
         let cuts = Arc::new(Mutex::new(0));
         let mut t = Hung {
@@ -2399,7 +2399,7 @@ mod tests {
     /// D40 (operator decision, 5 November 2026; SEAM-19 INV-DEP-68): a card plan without its critical-temperature
     /// margin, or with a negative one, is refused before anything reaches the card; the watch's source is required.
     #[test]
-    fn ct_dep_86_a_card_plan_names_its_thermal_margin() {
+    fn ct_dep_88_a_card_plan_names_its_thermal_margin() {
         assert!(
             validate_plan(&plan(), Target::OffCardDryRun).is_ok(),
             "PRESERVE"

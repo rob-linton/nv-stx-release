@@ -2,6 +2,9 @@
 //!
 //! [`plan_bind`] decides what a listener would bind, or why it may not, without creating a socket. The `Binder` that
 //! performs the netlink address check (step 5) and creates the socket (steps 7-9) consumes the plan (WP-D0-16 P4b).
+//! Since SEAM-12 0.8 its unix half exists: [`bind_unix`] opens a `Unix` plan's stream socket with the registry's mode
+//! and the SEAM-19 §3.9 group, and [`UnixListenerHandle::accept`] returns each connection with the sealed
+//! [`PeerCred`] (INV-NET-39, INV-NET-40). The IP half is still P4b.
 
 use core::net::{IpAddr, SocketAddr};
 
@@ -108,5 +111,19 @@ pub fn plan_bind(
     })
 }
 
+// Linux only (SEAM-01 §3.15): SO_PEERCRED and SOCK_CLOEXEC/SOCK_NONBLOCK on socket(2) are Linux interfaces, and the
+// crate also builds for the workstation targets, where the unix Binder does not exist
+#[cfg(target_os = "linux")]
+mod unix;
+#[cfg(target_os = "linux")]
+pub use nv_stx_peer_seal::PeerCred;
+#[cfg(target_os = "linux")]
+pub use unix::{UnixListenerHandle, bind_unix, group_gid, read_group_gid};
+
 #[cfg(test)]
 mod tests;
+// two attributes, not `cfg(all(test, ..))`: SEAM-01's test-only scan (`test_only_src_files`) honours a bare
+// `#[cfg(test)]`, so the simulated unmapped `ProcessIds` there is test code to CT-WS-64
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod unix_tests;

@@ -159,6 +159,12 @@ crates/nv-stx-provider-sdk (feature "authn-provider")  nvpv/1 provider-process h
 SHA-256, AEAD, Argon2id) come from the workspace-pinned crypto crates (SEAM-01); `nv-stx-auth` never calls them
 through `unsafe`.
 
+[PROPOSED] (0.28) Each `AuthError` variant maps to one §6 code, or to none (`InvalidInput`, `OutcomeUnknown`). Two
+variants share one code: `SealIntegrity` (a held ring did not open one record's sealed secret, §3.8 `derive` step 7)
+has `AUZ_CREDENTIAL_UNKNOWN`, the code of `CredentialUnknown`. The code is shared so that a corrupt record renders
+exactly like an unknown key; the variant is distinct so that the host can still raise its integrity alarm, which
+`nv-stx-auth` cannot (no I/O, no `tracing`). No registry row is added for it.
+
 ### 3.2 Identifier kinds used by this seam
 
 DM owns identifier encodings and registers `PrincipalId` (`pr`, 0x000F) and `CredentialId` (`cr`, 0x0018)
@@ -819,8 +825,10 @@ credential records (SEAM-03); it receives the credential sealing key as the SEAM
 `s3-credential-seal`, delivered only to `storage/q/cp-019` (requested from SEAM-13). `nv-stx-lb` reaches it only
 through the CP-019 LB adapter operation `LookupCredential { endpoint, endpoint_generation, access_key_id, date,
 region }` of the SEAM-03 §3.16 closed set (OD-MD-12), carried as SEAM-08 C2 method 4 on `storage.rpc.local` /
-`storage.rpc`. Its response is the SEAM-03 `CredentialAnswer`: exactly the SEAM-07 §3.6.4 `SigningKeyGrant` fields as
-plain values, which nv-stx-storage fills from the `DerivedSigningKey` and nv-stx-lb maps into the grant; so
+`storage.rpc`. Its response is the SEAM-03 `CredentialAnswer`: the SEAM-07 §3.6.4 `SigningKeyGrant` fields as plain
+values, which nv-stx-storage fills from the `DerivedSigningKey` and nv-stx-lb maps into the grant, plus (0.28, 0.29;
+SEAM-03 0.32, nv-stx, pending) the principal's kind, home and membership state, which nv-stx-lb keeps beside the
+grant for its `PrincipalContext` and credential binding check 4; the grant itself is unchanged. So
 no new listener or adapter method exists and `nv-stx-agent` stays off the S3 data path (SEAM-13 §3.20; OD-AUZ-01).
 
 ```rust
@@ -836,6 +844,8 @@ pub trait CredentialAuthority: Send + Sync {
 }
 /// The SEAM-07 §3.6.4 `SigningKeyGrant` fields with this seam's own `CredentialRestriction`. nv-stx-storage copies
 /// it into the SEAM-03 `CredentialAnswer` (the C2 `LookupCredential` response); nv-stx-lb builds the grant from that.
+/// (0.28, 0.29) SEAM-03 0.32 (pending) adds the principal's kind, home and membership state to the answer beside
+/// these fields, never to the grant.
 pub struct DerivedSigningKey {
     pub k_signing: zeroize::Zeroizing<[u8; 32]>,   // never logged
     pub credential: CredentialRef,                 // SEAM-02: CredentialId + CredentialGeneration
@@ -846,18 +856,20 @@ pub struct DerivedSigningKey {
 }
 ```
 
-(0.25) [PROPOSED] **Expiry is checked at the head; withdrawal is caught at publication.** `not_after_ms` is checked once,
-at the request head: by the credential binding checks below (check 3, against the SEAM-07 `SigningKeyGrant` that
-carries it; (0.27) it may run before the signature is verified, under the placement rule below the check table). It is a validity bound, never a deadline the body must
-meet, so a body that is still streaming when `not_after_ms` passes is not refused for that. A credential withdrawn
-while the body streams is caught at publication by SEAM-05 G2 instead. Withdrawn means disabled, revoked, or its
-configured expiry changed, shortened or extended. G2 can catch it because the request's decision binds the guard
-`Credential(c)` (§3.12) at the `CredentialGeneration` its evidence carries (the grant's SEAM-02 `CredentialRef`), and
-each of those writes advances that generation. Recording the `Expired` state because a credential's configured expiry
-passed is not an expiry change: it does not advance `CredentialGeneration`, so a natural expiry during the body never
-refuses publication. Any other move to `Expired` is a withdrawal and does advance it: an administrative change to the
-expiry, and namespace deletion, which expires every S3 credential of the namespace (§3.23). The binding of `Credential(c)` into an S3 data
-decision's guard set is owed with nv-stx8's C2 line (P5-3d-3, whose request-context mint binds it), and G2's re-read at publication with the PUT
+(0.25) [PROPOSED] **Expiry is checked at the head; withdrawal is caught at publication.** `not_after_ms` is checked
+once, at the request head: by the credential binding checks below (check 3, against the SEAM-07 `SigningKeyGrant`
+that carries it; (0.27) it may run before the signature is verified, under the placement rule below the check
+table). It is a validity bound, never a deadline the body must meet, so a body that is still streaming when
+`not_after_ms` passes is not refused for that. A credential withdrawn while the body streams is caught at publication
+by SEAM-05 G2 instead. Withdrawn means disabled, revoked, or its configured expiry changed, shortened or extended. G2
+can catch it because the request's decision binds the guard `Credential(c)` (§3.12) at the `CredentialGeneration` its
+evidence carries (the grant's SEAM-02 `CredentialRef`), and each of those writes advances that generation. Recording
+the `Expired` state because a credential's configured expiry passed is not an expiry change: it does not advance
+`CredentialGeneration`, so a natural expiry during the body never refuses publication. Any other move to `Expired` is
+a withdrawal and does advance it: an administrative change to the expiry, and namespace deletion, which expires every
+S3 credential of the namespace (§3.23). The binding of `Credential(c)` into an S3 data decision's guard set is owed
+with nv-stx8's C2 line (P5-3d-3: (0.26) the kernel's acceptance, which precedes the request-context mint, binds it,
+§3.11), and G2's re-read at publication with the PUT
 publication slice. Until P5-3d-3 binds it, nothing catches a credential withdrawn during the body, neither G2 nor
 the §3.15 re-run (an explicit capability revoke is still caught by step 7 at the re-run), so until then the S3 data
 path falls short of INV-AUZ-30's in-flight half for credentials. The unit halves are owed with SEAM-07's C2 (#673).
@@ -869,12 +881,44 @@ path falls short of INV-AUZ-30's in-flight half for credentials. The unit halves
    32 bytes, printable, no `/`) are valid. A failure is a caller-contract violation with no `AUZ_*` code.
 3. Trusted time is available, else `AUZ_TIME_UNTRUSTED` (OD-AUZ-05). This runs before the lookup, so a time
    outage gives the same answer for every key.
+   - 3a. (0.28, OD-AUZ-29 (r2)) The opener holds every `s3-credential-seal` ring that may seal a record of the
+     endpoint's scope (`SecretOpener::holds_ring(scope)`): the `Cluster` ring and, where the namespace's policy
+     requires one, its `Namespace` ring (SEAM-13 §3.19 purpose table). Else `AUZ_DEPENDENCY_UNAVAILABLE`. This runs
+     before the key is validated or looked up, so a ring outage (a storage restart before re-delivery) gives the same
+     answer for every key, as step 3 does for time. One ring (one purpose, one scope, one generation) arrives whole as
+     one HPKE envelope or not at all (SEAM-13 §3.19), so "held" is a per-scope fact storage knows from its own memory
+     (the members live there, "Production custody" below). The method is required, with no default, so a wrapper that
+     forgets to forward it does not compile rather than fail open. An opener that can swap its ring answers step 3a and
+     step 7 of one `derive` from one snapshot of the ring.
 4. The access key ID is 1-128 printable ASCII bytes, and the record is looked up under exactly the endpoint's
    `(tenant, namespace)`, with the record's own scope re-checked. Any miss, including a malformed ID that could
    never name a record, is `AUZ_CREDENTIAL_UNKNOWN`: one answer for "elsewhere" and "nowhere" (check 1).
 5. The record is `Active`, unexpired and `Permanent`, else `AUZ_CREDENTIAL_REVOKED`.
 6. `not_after_ms` is later than now, else a caller-contract violation.
-7. The sealed secret opens, else `AUZ_DEPENDENCY_UNAVAILABLE`.
+7. The sealed secret opens. (0.28) Two failures, told apart by the opener:
+   - The held ring lacks the member the record's `key_id` names: `AUZ_DEPENDENCY_UNAVAILABLE`. This is the
+     generation-skew residual below, never an integrity fault.
+   - The member is held and the AEAD does not open (corruption, tampering, a record moved to another scope, wrong key
+     bytes under a held `key_id`): `AuthError::SealIntegrity`, whose code and every rendering are
+     `AUZ_CREDENTIAL_UNKNOWN` (nv-stx's option (i), 5 November 2026). `derive` passes it through unchanged, never
+     mapped to `CredentialUnknown`, so the host can still raise the integrity alarm of the placement rule.
+
+[PROPOSED] (0.28) **The host checks step 3a before its read.** In nv-stx-storage, CP-019's
+`LbAdapter::lookup_credential` reads the `0x08` record before it calls `derive` over the prefetched record, so
+"before the lookup" inside `derive` alone would still cost a TiKV read per key on the wire path. The adapter therefore
+checks `holds_ring(scope)` itself, after the role, endpoint and assignment checks (all key-independent) and before
+`read_credential`, and answers `AUZ_DEPENDENCY_UNAVAILABLE` with no snapshot opened. There a no-ring answer comes
+before `derive`'s trusted-time check; both are key-independent, so their order reveals nothing. The answer is the
+same either way: the host gate removes the per-key read (its cost and its found-against-absent decode time) and the
+TiKV load of a probe storm during an outage. `derive`'s step 3a stays as defence in depth. The adapter writes one
+`tracing::warn!` (endpoint and reason only) per transition into the no-ring state, never one per request. A bed source
+whose `s3_credential_seal` list is empty loads, holds no ring, and answers every key 503. (0.29) [PROPOSED] The
+transition flag is adapter-wide, and its healthy path only reads it (it is written only on a transition), so a held
+ring costs no shared write per request. It is correct while one cluster ring seals every record. Once per-namespace
+rings exist (`holds_ring` answering per scope), the transition must be keyed by scope: an adapter-wide flag would
+warn once per request when requests alternate between an endpoint whose ring is held and one whose ring is not. That
+keying is owed with per-namespace rings. A held ring passes the gate and can still answer 503 for one record: a
+record sealed under a member the held ring lacks ("Step 7 under a held ring, and the residuals" below).
 
 `sealed_secret` is AES-256-GCM under the `s3-credential-seal` ring member that `key_id` selects (SEAM-13 §3.19), with
 a 96-bit random nonce. The AAD binds the record, so a sealed secret copied into another record, namespace or tenant
@@ -895,8 +939,12 @@ delivery (the SEAM-13 §3.19 HPKE envelope to `storage/q/cp-019`) and ring-state
   `generic-host` the ring-recipient key is TPM-resident (SEAM-13 §3.19 rule 1, 0.12). Host root can still read the
   members in use, and nothing here claims otherwise (addendum T4).
 - Re-delivery needs the ring holder. A storage restart while the verifier is unreachable leaves `derive` failing with
-  `AUZ_DEPENDENCY_UNAVAILABLE` (step 7), so new S3 requests fail with 503 once cached grants pass the revocation
-  deadline (§3.18). That is fail-closed. The availability trade-off is OD-AUZ-29.
+  `AUZ_DEPENDENCY_UNAVAILABLE` ((0.28) at step 3a, before the lookup, for every key alike; step 7 until 0.27), so new
+  S3 requests fail with 503 once cached grants pass the revocation deadline (§3.18). That is fail-closed. The
+  availability trade-off is OD-AUZ-29.
+- (0.28) Re-delivery must re-install the members after a restart even when the envelope's generation equals the
+  installed (persisted) one. Read literally, SEAM-13 §3.19 rule 5 ("an equal generation changes nothing") would leave a
+  restarted storage without its members until the next generation; §13 asks SEAM-13 for the re-install.
 
 [PROPOSED] (0.10, the addendum's §4 concealment rule; nv-stx8's review of #385; implemented in nv-stx-lb under WP-D0-16
 S2) **No recency oracle during a ring outage.** A badly signed request must not answer 403 for a key whose grant is
@@ -930,46 +978,158 @@ request head after the grant lookup, in the order of the placement rule below [P
 | # | Check | Failure (S3 rendering by SEAM-07) |
 |---|---|---|
 | 1 | Lookup was performed under `(endpoint.tenant, endpoint.namespace, akid)`; not found ⇒ the same error whether the AKID exists elsewhere or nowhere | `AUZ_CREDENTIAL_UNKNOWN` → `InvalidAccessKeyId` |
-| 2 | `grant.namespace_id == endpoint.namespace_id` (defence in depth; unreachable by construction) | `AUZ_NAMESPACE_MISMATCH` → `AccessDenied`, no detail |
+| 2 | `grant.namespace_id == endpoint.namespace_id` (defence in depth; unreachable by construction). (0.28) A failure is an integrity fault in the peer's `LookupCredential` answer (an answer for another namespace) | (0.28) the unknown-key answer, byte for byte: `AUZ_CREDENTIAL_UNKNOWN` → `InvalidAccessKeyId` (placement rule, site 3). The grant is never cached and is never a binding answer; the operator alarm names (0.29) the endpoint's namespace and, on the cache path, the answer's namespace (SEAM-18 0.16, pending, makes `answer_namespace` cache-path only; neither lb path logs the `EndpointId`), never the key. Before 0.28: `AUZ_NAMESPACE_MISMATCH` → `AccessDenied` |
 | 3 | Credential `Active`, unexpired, `credential_generation` current (guard key) | `AUZ_CREDENTIAL_REVOKED` → `InvalidAccessKeyId` |
 | 4 | Principal `Active` and namespace membership `Active` (namespace-local guard keys: the principal's namespace mirror and `NsPolicy`, §3.12) | `AUZ_PRINCIPAL_INACTIVE` → `AccessDenied` |
 | 5 | This member's admitted service identity holds an assignment for the namespace (SEAM-13) | `AUZ_SERVICE_NOT_ASSIGNED` → `AccessDenied` |
 | 6 | Request falls inside `restriction` (buckets, actions) | `AUZ_DENIED` → `AccessDenied` |
 
 (0.27) [PROPOSED] **Where each check runs relative to the signature** (INV-AUZ-41). A check may run before CP-021
-verifies the signature only if its refusal tells a caller without the secret nothing about the named access key:
-- **The same answer for every key.** The caller's role, the endpoint at its generation, this member's assignment
-  (check 5, answered by SEAM-03 `LookupCredential` before any read, SEAM-03 §3.16 item (c); `derive` step 1) and
-  trusted time.
+verifies the signature only if its refusal tells a caller without the secret nothing about the named access key.
+(0.28) Every pre-signature refusal is in one of the two classes below. The principle was agreed with nv-stx as SEAM-03
+owner on 5 November 2026. A refusal is classified by its cause, never by a count: no switch to 503 after N faults.
+- **Key-independent conditions: the same answer for every key, before the lookup.** The caller's role, the endpoint
+  at its generation, this member's assignment (check 5, answered by SEAM-03 `LookupCredential` before any read,
+  SEAM-03 §3.16 item (c); `derive` step 1) and trusted time (`AUZ_TIME_UNTRUSTED`, step 3). (0.28) Two more: no
+  `s3-credential-seal` ring is held for the scope (`AUZ_DEPENDENCY_UNAVAILABLE`, step 3a and CP-019's host gate before
+  any read), and the store is unreachable (its own failure class, a 503 such as `MD_QUORUM_UNAVAILABLE`, never an
+  answer; SEAM-03 INV-MD-19).
 - **Or the unknown-key answer, byte for byte.** Check 1, and check 3's `AUZ_CREDENTIAL_REVOKED` →
   `InvalidAccessKeyId`, whether `derive` step 5 answers it or the grant's `not_after_ms` bound does in CP-021. The
   whole response is identical to an unknown key's apart from the request ID (SEAM-07 CT-S3-49
-  `ct_s3_49_an_expired_grant_is_refused_on_the_protective_side`, `ct_s3_49_unknown_and_revoked_refusals_through_verify_render_alike`).
-  The lb never serves a cached grant at or past `not_after_ms`: it evicts it and looks the key up again, so an expired
-  key costs the same round trip as an unknown one. Any remaining cache-hit timing is the residual that "No recency oracle"
-  (above) names.
+  `ct_s3_49_an_expired_grant_is_refused_on_the_protective_side`,
+  `ct_s3_49_unknown_and_revoked_refusals_through_verify_render_alike`). The lb never serves a cached grant at or past
+  `not_after_ms`: it evicts it and looks the key up again, so an expired key costs the same round trip as an unknown
+  one. Any remaining cache-hit timing is the residual that "No recency oracle" (above) names.
 
-Every check whose answer depends on the key and renders otherwise (checks 2, 4 and 6, all `AccessDenied`) runs only
+(0.28) [PROPOSED] **A fault confined to one record answers exactly like an unknown key.** Only an existing key can
+have such a record, so any other answer would be an existence oracle for as long as the fault lasts. The status,
+error code, body and headers are identical to an unknown key's apart from the request ID. Nothing is cached for it,
+positively or negatively, so a repaired record works on the next request, and an operator alarm fires. There are three
+sites:
+1. `derive` step 7: the AEAD fails while the ring is held (`AuthError::SealIntegrity`, nv-stx's option (i)).
+2. CP-019 `read_credential`: a stored `0x08` value that is malformed (`MD_VALUE_MALFORMED`) or foreign-owned
+   (`MD_OWNERSHIP_MISMATCH`, SEAM-03 INV-MD-05). The record is never used. The host answers it as no record, so
+   `derive` gives the unknown key's answer for every input, untrusted time and bad dates included.
+3. nv-stx-lb's grant cache receives a `LookupCredential` answer for another namespace (check 2). This is nv-stx8's
+   #701 3b, where the option-(a) ruling is revised from 503 to this answer, because a 503 would leak cross-tenant
+   existence. Its code and test are #701's.
+
+Before 0.28, sites 1 and 2 answered 503 `AUZ_DEPENDENCY_UNAVAILABLE`, a key-specific answer. CP-019 keeps typed
+internal reasons (`Aead`, `Malformed`, `ForeignOwner`). The reason reaches the log only, and only the edge renders
+`AUZ_CREDENTIAL_UNKNOWN`. Each site is tested on both halves. The DENY shows the answer is byte-identical to an
+unknown key's. The PRESERVE shows the alarm fires and a healthy key in the same namespace still works. A mutant that
+answers 503 at the site turns the DENY red. Sites 1 and 2 are tested here (CT-AUZ-61 and CP-019's adapter tests), site
+3 in #701.
+
+(0.28) [PROPOSED] **The integrity alarm.**
+- **Target, owed by SEAM-18.** The SEAM-18 kind `auz.credential.seal_integrity_failed` is accepted by nv-stx3 as
+  SEAM-18 owner: code `0x00010003`, stream `infrastructure`, requirement A1, with one counter labelled by `reason`.
+  Site 3, the lb's peer-answer fault, gets the kind `auz.peer.namespace_mismatch` (`0x00010004`) and its own counter.
+  §13 names both counters as owed. (0.29) Kind 1's records are deduplicated per record and reason, subject to
+  eviction and lock contention (the interim rate rule below); a per-window bound is SEAM-18's. Kind 2's are bounded
+  per window by SEAM-18, so the audit reserve cannot be flooded. They carry the credential ID and generation when the
+  record decoded (both absent when it did not), the tenant and namespace IDs and the reason. They never carry the
+  access key ID, the secret or the sealed bytes, as the interim below does not. The exact details are SEAM-18's to fix
+  in its row, which lands in a later SEAM-18 version (§13; (0.29) SEAM-18 0.16, pending).
+- **Interim.** nv-stx3 ruled it as SEAM-18 owner on 5 November 2026, and it holds until those rows exist. In the CP-019
+  host, where the per-record refusal is decided, one `tracing::error!` is written with SEAM-18 field names only:
+  `credential_id`, `credential_generation`, `tenant_id`, `namespace_id` (IDs, never names) and `reason` (`aead`,
+  `malformed` or `foreign_owner`). It never carries the access key ID, the secret, the sealed bytes, ciphertext lengths
+  or the ring version. (0.29) [PROPOSED] A value that did not decode (`malformed`, `foreign_owner`) also carries
+  `record_fingerprint`, SEAM-18 0.16's operator-only locator (pending, nv-stx3): the first 8 bytes of SHA-256 over the
+  stored `0x08` record's metadata key bytes (the key `read_credential` read under, SEAM-03 §3.4), as 16 lowercase hex
+  characters. It is never the access key ID or a hash of it alone. A record that decoded is located by its IDs and
+  carries no fingerprint. Only a system-scope audience reads it (MVP §16 L1107). It is unkeyed, so it confirms an
+  access key ID its reader already holds and reveals none, because the ID carries 90 random bits against the
+  fingerprint's 64. If access key IDs of lower entropy are ever admitted (an imported or caller-chosen ID), the
+  fingerprint must first become keyed.
+- **Interim rate rule.** (0.29) [PROPOSED] The event is deduplicated per `(credential_id, credential_generation,
+  reason)` per process, in a bounded set of 1,024 keys with LRU eviction. A value that did not decode (`malformed`,
+  `foreign_owner`) has no credential ID or generation: both fields are absent from its event, and it is deduplicated
+  by (read scope, stored key, reason), the stored key being the one it was read under. A record faulting for a second
+  reason raises a second event, never suppressed by the first (nv-stx3's F2 ruling for SEAM-18 0.16: `reason` is in
+  the dedupe key). Eviction may repeat an event. A key never seen before is never suppressed, so an overflow never
+  silences the alarm. A restart re-arms the set.
+- **Answer first.** On a per-record fault path the caller's answer waits on nothing the unknown-key path does not also
+  do: raising the alarm adds no fsync, no I/O of its own and no wait. The counter is one atomic add. The dedup set is
+  taken without waiting; when another fault holds it, the event is emitted unremembered (a possible repeat, never a
+  loss). The event goes to the installed `tracing` subscriber; nv-stx-storage installs none today, and SEAM-18's
+  subscriber must not block on this callsite. (0.29) The fingerprint is CPU-only (one SHA-256 over a key of about 60
+  bytes; no I/O and no wait), and it is computed only for an event that is written, so a suppressed repeat costs
+  nothing more.
+- **Interim counter.** (0.29) [PROPOSED] One plain in-process occurrence counter per reason (the SEAM-18 counter's
+  `reason` label) counts every fault, deduplicated or not, for the SEAM-18 counter to be wired to later. Each event
+  logs its own reason's count as `faults`. It is not exported as a metric until SEAM-18's §3.11 row lands. The reason
+  set is open (nv-stx3's ruling for 0.16: registered in the row, append-only, 0 refused), and CP-019's counter array
+  fails to compile until it grows with a new reason.
+- The alarm never changes the answer.
+
+(0.28) [PROPOSED] **Cost: a systemic fault becomes a 403.** If wrong ring bytes are delivered under a held `key_id`,
+or a bed `key_file` is misconfigured, every key turns into 403 `InvalidAccessKeyId` instead of a retryable 503. Clients
+do not retry it, and the alarm is the operator's only signal; it raises at most one event per credential ((0.29) and
+reason), not one per request. That is the price of never answering one record's fault with a key-specific 503.
+
+(0.28) [PROPOSED] **Stated residual: timing.** A faulty record costs a fetch, an unseal attempt and a check, while a
+true miss returns after the lookup. The response bytes are identical, but the latency can differ. The alarm adds
+nothing that waits (no fsync, no I/O of its own, no blocking lock; "Answer first" above), only bounded in-memory work.
+0.28 claims nothing beyond the response bytes and does not pad the miss path.
+
+Every check whose answer depends on the key and renders otherwise (checks 4 and 6, both `AccessDenied`) runs only
 after the signature verifies, and so does check 3's generation half, which needs `ReadPolicyState`. A caller who
-reaches them has proven the secret.
+reaches them has proven the secret. (0.28) Check 2 is no longer one of them. Its failure depends on the key only
+under a broken peer, never by the caller's choice, and it renders as the unknown-key answer (site 3).
 
 `derive` step 6 (a `not_after_ms` at or before now, a caller-contract violation) also runs before the signature.
-It is unreachable for a request CP-021 accepts, by nv-stx's review of 0.27. If it is ever reached, it must render as
-the unknown-key answer.
+(0.28) It is unreachable for a request CP-021 accepts, from #701 on, because three checks run first:
+1. `parse_head`'s scope check requires the `x-amz-date` day to equal the credential-scope date, before any lookup
+   (cp-021-s3 `adapter.rs` L234 at origin/main `acb03212`, `ct_s3_49_scope_is_checked_before_the_lookup`).
+2. `precheck_time` refuses an `x-amz-date` more than 15 minutes from nv-stx-lb's trusted now, on both sides of the
+   qualified interval (`adapter.rs` L682 over `sigv4::check_skew`, `sigv4/mod.rs` L482, `SKEW_MS` = 900,000).
+3. nv-stx-lb runs both before the grant lookup (`services/nv-stx-lb/src/pipeline/mod.rs` at #701's head `151398f3`).
+   At origin/main no lb code calls `precheck_time` yet, so the claim holds from #701, not before.
 
-One pre-signature answer is outside both conditions and is not a binding check: `derive` step 7's
-`AUZ_DEPENDENCY_UNAVAILABLE` (503, the ring member does not open) differs from the unknown-key answer during a ring
-outage. While the ring is unavailable (the outage OD-AUZ-29 records), a caller without the secret can therefore tell
-an `Active` key from an unknown or revoked one, whose lookup fails first at step 4 or 5. "No recency oracle" (above)
-makes a cached and an uncached `Active` key answer alike in that window; it does not hide this distinction. It is a
-named residual of the outage, not claimed closed, and 0.27 does not change it. OD-AUZ-29's row records it with
-its owner, its decide-by and the recommended key-independent outage answer.
+With these, the scope date starts at or after the lb's now − 15 min − 1 day. The scope bound `date_start + 1 day + 7
+days + 15 min` is therefore at least now + 7 days. The credential-expiry half of `not_after_ms` is already refused
+at step 5. Step 6 is reachable only if storage's trusted clock leads the lb's by about 7 days, which trusted time
+excludes. If it is ever reached, it must render as the unknown-key answer. Without check 1, an old scope date with a
+current `x-amz-date` would reach step 6 for an `Active` key only, which is an oracle.
+
+(0.28) [PROPOSED] **Step 7 under a held ring, and the residuals.** With step 3a, a ring outage no longer reaches step 7.
+With site 1, an AEAD failure under a held ring answers like an unknown key. One step-7 case keeps its 503: a record
+sealed under a `key_id` the held ring lacks. Three causes produce it:
+- **Retirement.** A member left the ring while records sealed under it remain. SEAM-13 §3.19's purpose table keeps a
+  member `VerifyOnly` until the re-seal job finishes. The SEAM-13 0.33 draft's D1 lets a member leave only after every
+  record sealed under it has been re-sealed. It has not landed yet.
+- **Generation skew across storage members.** This is a named residual of 0.28, not claimed closed. Generation G+1
+  adds a new `Active` member. A credential created on a storage member already at G+1 is sealed under the new `key_id`.
+  A second storage member still at G holds a non-empty ring but not that `key_id`. It answers that fresh key 503 at
+  step 7 while it answers an unknown key 403. Step 3a does not see this, because a ring is held. The residual is
+  bounded to keys created during a delivery-skew window. §13 asks SEAM-13 for a "deliver before seal" rule: a new
+  member is used to seal only after every `storage/q/cp-019` recipient has installed its generation.
+- **A corrupt `key_id` in one record.** A record whose stored `key_id` is damaged or tampered to a value the held ring
+  lacks also answers 503 at step 7. This is a fault confined to one record, but step 7 cannot tell it from the skew
+  above, because both name a member the ring lacks. It is part of the same named residual. Once both SEAM-13 rules
+  hold, a `key_id` the held ring lacks can only be this case, and step 7 can then answer it as an integrity fault.
+
+Only with both SEAM-13 rules is a step-7 failure after a held ring always an integrity fault and never an outage. 0.28
+does not claim the skew half closed. Scope matters too: today one cluster ring seals every record
+(`RingSecretOpener::holds_ring` ignores the scope). Once a namespace's policy requires a `Namespace` ring, an opener
+answers per scope, so a member holding the cluster ring but not namespace N's answers N's keys 503 alike at step 3a.
+The two "No recency oracle" residuals (above) are separate from this and stay named, not closed: the hit-against-refetch
+timing of a first probe, and the ≤ 1 s reuse of a successful refetch (nv-stx-lb `signing.rs` `REFETCH_REUSE_NS`).
+OD-AUZ-29's row records what remains.
 
 (0.27) [PROPOSED] **Check 6, the restriction.** `restriction = None` is the only unrestricted credential. `Some(r)`
 narrows, and a request passes check 6 only if every bucket it touches is in `r.buckets` and every §3.10 action it is
 evaluated for is in `r.actions`:
 - `CopyObject` and `UploadPartCopy` need the source bucket with `s3:GetObject` and the destination bucket with
   `s3:PutObject` (§3.10, evaluated separately). A key restricted to bucket A never copies from bucket B into A.
+- (0.28) Check 6 needs the source bucket's answered `BucketId`, and SEAM-03 `ReadPolicyState` answers one bucket
+  (SEAM-03 §3.16, `bucket: Option<Vec<u8>>`). Until SEAM-03 also answers a COPY's source bucket (§13 asks for a
+  `source_bucket`), every `CopyObject` and `UploadPartCopy` under any `Some(r)` fails check 6, which fails closed. A
+  `None` restriction is unaffected. The stated functional cost: until `source_bucket` lands, a key restricted to
+  bucket A does not copy A into A either.
 - A request the action map evaluates for more than one action (a versioned read, retention or legal-hold headers,
   a governance bypass) needs every one of them in `r.actions`.
 - An empty list matches nothing on its axis, which fails closed. v1 cannot say "any" on one axis: an issuer lists
@@ -991,9 +1151,11 @@ evaluated for is in `r.actions`:
   capability ceilings" (ADMIN §1 L17)].
 - **Tests (owed).** The code and its unit and pipeline tests are owed with #701 (nv-stx8, P5-3d-2 fix round 3, under
   SEAM-07 CT-S3-50). At #701's head `151398f3` neither the check nor a test of it exists. Owed: a DENY for another
-  bucket, another action, a no-bucket operation and a COPY source outside `r.buckets`, and a PRESERVE for the key's
-  own bucket and action reaching the evaluator. The PRESERVE with real bytes is owed with P5-3d-3b. The
-  pipeline-level `ListBuckets` and COPY DENYs are owed with the slices that serve those operations.
+  bucket, another action, a no-bucket operation and (0.28) every `CopyObject`/`UploadPartCopy` under `Some(r)`, its
+  source inside or outside `r.buckets`; and a PRESERVE for the key's own bucket and action reaching the evaluator, and
+  (0.28) a COPY under `None` reaching the evaluator. The PRESERVE with real bytes is owed with P5-3d-3b. The
+  pipeline-level `ListBuckets` and COPY DENYs are owed with the slices that serve those operations (#701's pipeline
+  already routes `CopyObject`, `pipeline/tests.rs` L664 at `151398f3`, with no check 6 yet).
 
 (0.27) [PROPOSED] **The principal's kind and home.** The SEAM-02 `PrincipalContext` that nv-stx-lb builds for an S3
 request (P5-3d-3's request-context mint) takes `kind` and `home` only from the SEAM-03 `CredentialAnswer`, never
@@ -1007,13 +1169,71 @@ from the lb's own reading of the principal, and never as a default.
   known key's 503 before the signature would tell it from an unknown key's `InvalidAccessKeyId` (INV-AUZ-41). A bad
   signature on such a key gets the same answer as on any key. Once nv-stx-lb reports readiness (SEAM-12 §3.11.1
   `lb.readiness`), it reports not ready for as long as this interim holds. The per-role readiness model is
-  SEAM-19 §3.11's and the lb's endpoint is SEAM-12 §3.11.1's, and §13 asks their owners for this case. SEAM-11
+  SEAM-19 §3.11's and the lb's endpoint is SEAM-12 §3.11.1's, and §13 asks their owners for this case. (0.28) The
+  not-ready condition is SEAM-19 §3.11 `DataReady` false plus SEAM-12 `lb.readiness` `AuthorityInvalid`. SEAM-11
   declares no readiness type (OD-TOP-25 is only the types' crate home) and its §3.9 already takes a not-ready
-  role out of selection, so it stays a reader. Kernel acceptance of a decision may
-  still run on the sealed S3 input, but no capability is issued without the authority the context carries.
+  role out of selection, so it stays a reader. Kernel acceptance of a decision may still run on the sealed S3
+  input, but no capability is issued without the authority the context carries.
 - A `home` of another tenant than the endpoint's is refused with `AUZ_NAMESPACE_MISMATCH` → `AccessDenied`, no
-  detail, like check 2 and, like check 2, only after the signature verifies (the placement rule above: the answer
-  depends on the key). A `System` home with an active membership is accepted.
+  detail, only after the signature verifies, like checks 4 and 6 (the placement rule above: the answer depends on the
+  key). A `System` home with an active membership is accepted.
+- (0.29) [PROPOSED] **Membership state.** Once SEAM-03 0.32 (nv-stx, pending) carries the principal's membership state
+  in `CredentialAnswer`, check 4 reads it from there: `Inactive` is refused with `AUZ_PRINCIPAL_INACTIVE` →
+  `AccessDenied`, only after the signature verifies, like the rest of check 4; an absent value or the code 0 is refused
+  at decode, never read as `Active` (the shape nv-stx gives 0.32). A principal for whom the namespace mirror holds no
+  facts (no kind, home or membership state) gets the unknown key's answer, byte for byte, as the record faults do:
+  SEAM-03 0.32 answers it as an unknown key, and it is never an `AUZ_PRINCIPAL_INACTIVE` that would tell a known
+  key apart. The DENY (an `Inactive` membership refused after the signature) and the PRESERVE (an `Active` one
+  accepted) are owed with 0.32.
+
+(0.26) [PROPOSED] **K-AUTH: the kernel's S3 input** (WP-D0-16 P5-3d-3a, lane nv-stx8; the SEAM-14 owner nv-stx7's
+rulings of 5 November 2026).
+- **One way in.** `S3AuthorityInput::bind(evidence, credential answer, policy view)` is the only way to the kernel's S3
+  input. It refuses, with nothing bound:
+  - `NamespaceMismatch` when the evidence's tenant or namespace, the credential answer's namespace or the checked policy
+    view's scope is not the endpoint's, or when a served tenant home is another tenant's. A `System` home binds on any
+    tenant's endpoint.
+  - `CredentialMismatch` when the answer's credential or principal is not the evidence's.
+  - `CredentialGenerationMismatch` when the answer's generation is not the evidence's `CredentialGeneration`.
+- **One way out, after acceptance.** `AuthenticatedNamespaceAuthority::from_s3(&S3AuthorityInput, &AcceptedDecision)`
+  is the only product constructor of the authority. It exists only with the kernel feature `capabilities`, which
+  SEAM-01 `[kernel-features]` grants to nv-stx-lb alone, so no other kernel-linking crate (agent, kms, storage,
+  object-io) can build an authority from the public facts structs. It takes the kernel's acceptance of the request's
+  decision (§3.11), so the type enforces bind → `accept_decision` → `from_s3`. It refuses, in this order, with nothing
+  built:
+  - `DecisionMismatch` when the acceptance's principal or namespace scope is not the input's: another request's
+    acceptance never authorizes this one. nv-stx-lb accepts the request it bound, so the lb renders this as
+    `ERR_INTERNAL` and logs it at error level.
+  - `PrincipalFactsMissing` (below).
+
+  (The SEC MED-1 fix of the P5-3d-3a security gate, 6 November 2026. Before it, `from_s3(&S3AuthorityInput)` was in
+  the kernel's default feature set, and "accepted before authority" rested on the lb's call order.)
+- **Principal facts are never defaulted.** The answer's `principal_kind` and `principal_home` are `Option`. Unserved,
+  `bind` logs it and binds (the process's first occurrence at `tracing::warn!`, later ones at `debug!`, so the interim
+  warns once rather than once per request), and `from_s3` refuses `PrincipalFactsMissing`, so no authority and no
+  `RequestContext` exist and nothing is minted. Kind and home come only
+  from SEAM-03's `CredentialAnswer`, filled from the namespace mirror, which is owed to lane nv-stx's next SEAM-03
+  version (§3.16 `CredentialAnswer` `principal_kind`/`principal_home` and the CP-019 fill; §13). Every request that
+  reaches `from_s3` is then answered as "The principal's kind and home" (0.27, above) states: 503 `DEP_NOT_READY`,
+  only after the signature (`verify` runs first, so a wrong signature is still 403; INV-AUZ-41).
+- **A foreign tenant home** is refused as "The principal's kind and home" (0.27, above) states: `AUZ_NAMESPACE_MISMATCH`
+  → `AccessDenied`, no detail, after the signature, because `bind` runs after `verify`. In 3a the lb fills `None`, so
+  the kernel's `bind` test carries the DENY. The pipeline-level rendering test is owed with the SEAM-03 fill, never
+  faked by an lb-side fill.
+- **Check 6 is the lb's**, as "Check 6, the restriction" (0.27, above) states; the `nv_stx_auth::decision` module doc
+  says so.
+- **Check 4 (membership) is owed** (the SEAM-14 owner's ruling). The lb's inputs cannot express an inactive membership
+  today. The inactive-membership DENY and its active-only PRESERVE are owed with nv-stx's SEAM-03 0.32, which carries
+  the membership's active state in the `PrincipalMirror` facts. A generation bump at G2 cannot stand in: it catches
+  only a change between the decision and G2, and cannot refuse a membership already inactive at decision time. Until
+  then the interim fails closed for every key: no `RequestContext` exists while `CredentialAnswer` lacks kind and home,
+  and `from_s3` answers `DEP_NOT_READY`. The kernel PRESERVE `preserve_a_system_home_binds_on_any_tenants_endpoint`
+  and the foreign-home DENY stay as they are.
+- **K1 residual (stated).** The kernel takes the evidence facts as plain values, so that they are `verify`'s output
+  rests on nv-stx-lb's code. Mutant M10a (a principal that is not the evidence's) is killed. M10b (the evidence built
+  from the verified grant and endpoint instead of `verify`'s output) survives as an equivalent mutant, because after a
+  successful `verify` those values are equal. A sealed evidence-to-facts constructor with a SEAM-01 call-site rule
+  would close it (§13 request, optional).
 
 [PROPOSED] `nv-stx-lb` obtains guard values and bucket context through one `ReadPolicyState` request of the
 CP-019 LB adapter (SEAM-03 §3.16, OD-MD-23, default (a), which this seam shares): at most 32 §3.12 guard keys plus
@@ -1021,7 +1241,15 @@ the bucket's catalog entry and record, scoped by the endpoint's namespace, at on
 fixed-shape point read, not a query interface, so the LB still has no raw database/PD credential or arbitrary query
 path [ARCH] (MVP §12 L880). SEAM-08 carries it as C2 method 8 (feature bit 15 `meta.policy-state`), and the guard
 keys cross as `PolicyGuardKey` values named through `nv-stx-types` (SEAM-03 OD-MD-25 (a)). The storage kernel's
-re-read (§3.15 step 6) and publication recheck remain the authoritative checks.
+re-read (§3.15 step 6) and publication recheck remain the authoritative checks. (0.26) Until SEAM-03 serves a
+one-call stripe read (§13), nv-stx-lb issues two such requests: #1 names the bucket only, so the lb can compute the
+stripe, and #2 names exactly the five keys. The decision is made on #2's one read timestamp (§3.11 "Kernel acceptance
+as built").
+
+(0.26) The diagram below follows the 0.26 order (§3.11 "Kernel acceptance as built"): `verify`, `ReadPolicyState` #1
+and #2, the `Credential(c)` generation check, check 6, `bind`, evaluate, `accept_decision`, then `from_s3` and the
+`RequestContext` mint. In 3a, `from_s3` answers 503 `DEP_NOT_READY` until SEAM-03 serves the principal facts (§3.8
+K-AUTH), and no capability is issued before P5-3d-3b.
 
 ```mermaid
 sequenceDiagram
@@ -1039,13 +1267,19 @@ sequenceDiagram
         A->>M: read sealed S3 credential under (tenant, namespace, akid)
         A-->>L: CredentialAnswer (k_signing, CredentialRef, not_after_ms), mapped to SigningKeyGrant
     end
-    L->>L: CP-021 verifies signature over original bytes -> VerifiedRequestEvidence
-    L->>M: C2 ReadPolicyState (method 8): guard keys (credential, principal mirror, policy stripes, bucket) + bucket context (OD-MD-23)
-    L->>L: credential binding checks 2, 4, 6 and check 3's generation half (0.27 placement rule: checks 1 and 5 and check 3's state and expiry were answered before the signature); kernel mints RequestContext
-    L->>L: CP-018 evaluate -> AuthzDecision + PolicyGuardSet; kernel accepts (§3.11)
+    L->>L: CP-021 verifies signature over original bytes -> VerifiedRequestEvidence (verify)
+    L->>M: C2 ReadPolicyState #1 (method 8): bucket ID and bucket context (OD-MD-23)
+    L->>L: stripe = h(bucket_id ‖ key) mod K (SEAM-03 §3.8)
+    L->>M: C2 ReadPolicyState #2: exactly the five guard keys (credential, principal mirror, tenant mirror, policy stripe, bucket policy)
+    L->>L: (0.26) bucket ID or authority view changed: one retry of both reads, then AUZ_POLICY_CHANGED
+    L->>L: check 3's generation half: Credential(c) generation equals the evidence's, else AUZ_POLICY_CHANGED
+    L->>L: credential binding check 6 (restriction), then kernel S3AuthorityInput::bind (§3.8 K-AUTH; check 4's DENY is owed with SEAM-03 0.32) (0.27 placement rule: checks 1 and 5 and check 3's state and expiry were answered before the signature; 0.28: check 2 is applied to the LookupCredential answer and renders as the unknown key)
+    L->>L: evaluate -> AuthzDecision with DecisionBinding.guards
+    L->>L: kernel accept_decision -> AcceptedDecision (§3.11)
+    L->>L: kernel from_s3 -> AuthenticatedNamespaceAuthority, then kernel mints RequestContext
     L->>L: hooks may add denials (put.admit/get.admit, SEAM-16)
-    L->>S: Dispatch with ContextClaim + ScopedCapability (SEAM-08)
-    S->>S: verify capability (§3.15), re-read guard set at its read ts, re-evaluate if changed
+    L->>S: Dispatch with ContextClaim + ScopedCapability + policy_guards (SEAM-08 0.14 field 13, issuer from P5-3d-3b)
+    S->>S: verify capability (§3.15), step 6 compares the guard-set digest, then re-reads the set in one snapshot
     S->>M: publication txn re-checks guard set under the G2 guard (SEAM-05)
 ```
 
@@ -1344,6 +1578,53 @@ earlier the same day: "object ACL's are a plugin as well").
 - Kernel acceptance step 1 reads "the provider the namespace's product-provider profile selects at its current
   generation, or, when it selects none, the `OwnerOnlyEvaluator` identity `core.owner-only/1`".
 
+(0.26) [PROPOSED] **Kernel acceptance as built** (WP-D0-16 P5-3d-3a, lane nv-stx8; nv-stx7's rulings of 5 November
+2026; code `nv-stx-kernel::authority::accept`).
+- **The guard set exists in code.** `PolicySnapshot.guards` and `DecisionBinding.guards` exist. The owner-only
+  evaluator (§3.11.1) binds exactly the pairs it consumed: `NsPolicy{stripe}`, `PrincipalMirror(p)`, `TenantMirror`,
+  and `BucketPolicy(b)` for a bucketed target.
+- **`accept_decision(&S3AuthorityInput, snapshot guards, target, action, decision)`** runs steps 2-4 above in order,
+  and the first failure refuses with nothing accepted:
+  - `NotAllowed`, the evaluator's deny, rendered `AUZ_DENIED`;
+  - `PrincipalMismatch`, `PolicyGenerationMismatch`, `TargetMismatch` (the digest is recomputed from the input's scope
+    and the target, never taken from the binding; or another action), `GuardNotRead` (a bound pair not in the snapshot
+    at that generation) and `CredentialGenerationMismatch` (the snapshot's `Credential(c)` at another generation than
+    the verified one, in either direction), all rendered `AUZ_POLICY_CHANGED`;
+  - `Malformed`, rendered `ERR_INTERNAL`.
+
+  It takes the bound input (§3.8 K-AUTH), never an authority: a test authority holds no credential (a `compile_fail`
+  doctest).
+- **What it binds.** It then binds `decision.binding.guards ∪ {Credential(c) at the verified generation}`, encodes the
+  set as DM-CBE and computes `guard_digest` (§3.12) once.
+- **`AcceptedDecision` is sealed:** private fields, no `Clone` and no product constructor (`compile_fail` doctests),
+  accessors only. Among them is `guard_bytes()`, the exact bytes `guard_digest` hashed. The dev-only
+  `AcceptedDecision::for_test` is sealed behind `nv-stx-kernel/test-doubles` (SEAM-01 0.78 §3.5).
+- **The issuer takes the acceptance.** `capability::issue()` (§3.15 "Issuer") takes an `IssueRequest` that holds the
+  `AcceptedDecision` and the `AuthenticatedNamespaceAuthority` the context was minted from; it cannot be built without
+  the authority. It takes the set and the digest only from the acceptance. Before K1-K8 it refuses
+  `AUZ_CAPABILITY_INVALID`, with nothing minted, when the acceptance's principal is not the authority's, its principal
+  or namespace is not the context's, or its target digest differs from the one recomputed from the context's bucket
+  and key. Owed to P5-3d-3b, where the issuer first runs: that check does not compare the policy generation, because
+  `AcceptedDecision` carries none; 3b carries it and compares it, or states why the authority's own generation
+  (which `accept_decision` already matched) suffices.
+- **The authority takes the acceptance** (§3.8 K-AUTH "One way out"). `from_s3(&S3AuthorityInput, &AcceptedDecision)`
+  exists only with the kernel feature `capabilities` and refuses `DecisionMismatch` unless the acceptance's principal
+  and namespace scope are the input's, so no authority exists without the kernel's acceptance of the same request.
+- **nv-stx-lb's order:**
+  1. `verify`;
+  2. `ReadPolicyState` #1 (the bucket ID only), then the stripe, then #2 naming exactly the five keys. A bucket ID or
+     namespace authority view that changed between them is `AUZ_POLICY_CHANGED`, with one retry in total redoing both
+     reads (at most 4 calls, 2 on the happy path);
+  3. the `Credential(c)` generation equals the evidence's, else `AUZ_POLICY_CHANGED`;
+  4. credential binding check 6 (§3.8);
+  5. `bind`;
+  6. the snapshot of #2's `Present` pairs;
+  7. evaluate;
+  8. `accept_decision`;
+  9. `from_s3` with the bound input and that acceptance.
+
+  3a calls no issuer (SEAM-07 0.7's pipeline note); P5-3d-3b wires it.
+
 #### 3.11.1 Zero-provider owner-only evaluator (0.14)
 
 [PROPOSED] (operator directive D38, 3 November 2026; XO ruling D38.1 (14:2x) under it; INV-AUZ-62, CT-AUZ-64). When a namespace's product-provider profile selects no authorization
@@ -1448,7 +1729,7 @@ evaluated inside administrative-domain transactions, and reach data decisions th
 | Guard kind | Logical key | SEAM-03 key | Bumped by | Read by |
 |---|---|---|---|---|
 | `NsPolicy(ns, stripe)` | `stripe ∈ 0..K`, K = S = 16 (OD-MD-07) | namespace `0x05` PolicyStripe, `scope_kind` `0x01` | namespace role bindings, namespace data roles, memberships, namespace identity mappings, namespace realm settings. One change writes all K stripes with the same new generation | every data request; publication reads stripe `h(bucket_id ‖ key) mod K` (SEAM-03 §3.8 stripe function) |
-| `BucketPolicy(ns, bucket)` | one logical generation per bucket | namespace `0x05` PolicyStripe, `scope_kind` `0x02`, `scope_id` = `bucket_id`, in S physical stripes | bucket policy, bucket/prefix bindings, bucket root descriptor | bucket-scoped requests |
+| `BucketPolicy(ns, bucket)` | one logical generation per bucket | namespace `0x05` PolicyStripe, `scope_kind` `0x02`, `scope_id` = `bucket_id`, in S physical stripes | bucket policy, bucket/prefix bindings, bucket root descriptor; (0.26) a bucket owner change, so the owner-only decision on an owner is current at G2 (§13 request to SEAM-03 and CP-023) | bucket-scoped requests |
 | `Folder(ns, bucket, prefix)` | one per explicit folder security record | namespace `0x40` FolderSecurity record of that exact prefix | folder descriptor change (and its inheritance generation) | requests under that prefix (Windows mode) |
 | `ObjectSecurity` | the version record's descriptor reference | the `0x10`/`0x11` head and version records, covered by the head guard | object descriptor change | object requests (already read with the head) |
 | `Credential(c)` | `CredentialGeneration` | namespace `0x08` S3Credential record | disable, revoke, expiry change (an administrative change of the configured expiry; (0.25) recording `Expired` because the configured expiry passed is not one, while namespace deletion's move to `Expired` (§3.23) is a withdrawal and advances it, §3.8) | requests using `c`; (0.25) bound at the generation the request's evidence carries, and re-read by SEAM-05 G2 at publication (§3.8) |
@@ -1491,6 +1772,18 @@ in-flight publication (MVP §6 L498). Under the recommended default (b), no guar
   when there is none, so every decision under it conflicts. `Absent` on a `Folder` key only means "no record at that
   prefix". It is not bound and is never folded into a `PolicyGuardSet`, whose generations stay non-zero
   (SEAM-02 §3.13b).
+
+(0.26) [PROPOSED] **Owner-only coverage and the set's namespace** (WP-D0-16 P5-3d-3a; nv-stx7's rulings of 5 November
+2026).
+- **Coverage.** An S3 data decision under the owner-only evaluator (§3.11.1) is accepted on the five pairs
+  `NsPolicy{stripe}`, `PrincipalMirror(p)`, `TenantMirror` and, for a bucketed target, `BucketPolicy(b)`, which the
+  evaluator binds, plus `Credential(c)` at the verified generation, which the kernel's acceptance adds (§3.11 "Kernel
+  acceptance as built").
+- **The guard set carries no namespace.** It is read only in the decision's namespace, so a key of another namespace
+  reads `Absent` there.
+  - At the lb's decision read, an `Absent` non-folder guard is a failed read and denies (OD-AUZ-28 (b)).
+  - At the holder's step-6 re-check (§3.15 "Guard-set carriage"), a key with no record in the envelope's namespace is
+    "not current" instead.
 
 ### 3.13 Bucket policy (`B/policy`)
 
@@ -1948,7 +2241,7 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
 | 3b | `holder.instance.generation` equals this worker's current instance generation from the session HELLO: a stale value means the holder restarted (reselect). (0.12) The execution generation is the SEAM-08 stream's `ExecutionRef` check, not a token field (SEAM-08 0.6 §3.8 check 3) | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
 | 4 | Lifetime: `now_local - first_seen_local ≤ ttl_ms` on the holder's monotonic clock, and, when both issuer and holder have trusted time, `issued_at_ms + ttl_ms ≥ trusted_now` | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
 | 5 | Request fields (tenant, namespace, bucket, key, generation, range, operation) ⊆ body. (0.16) For a PUT the request's generation is SEAM-08 `PutTarget.generation`, never the token's own; a `Dispatch` lacking a valid one never reaches step 1 (SEAM-08 §3.28 `BadId`), and the `PUBLISH` re-run at publication compares the same adopted value | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
-| 6 | `admission` current for the holder (SEAM-13), `policy` and `guard_digest` current or refreshable by re-reading the guard set; writer fence current where present | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
+| 6 | `admission` current for the holder (SEAM-13), `policy` and `guard_digest` current or refreshable by re-reading the guard set; writer fence current where present. (0.26) Before any re-read, the carried guard set's digest is compared with `guard_digest`: a mismatch is `AUZ_CAPABILITY_INVALID` (`CAPABILITY_INVALID`). A failed snapshot read is `AUZ_DEPENDENCY_UNAVAILABLE` (`AUTHORITY_UNAVAILABLE` (12)), except metadata quorum loss, which stays `MD_QUORUM_UNAVAILABLE` per §6; both are `AUTHORITY_UNAVAILABLE` (12) on the wire and both retryable (SEAM-14 owner ruling, 6 November 2026, correcting the B6/#712 wording); "Guard-set carriage" below | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
 | 7 | Not on the session's revocation list (bounded list of `capability_id`; (0.25) an entry is kept for the rest of the session's lifetime and never evicted. A revocation that does not fit tears the session down: atomically with the failed insert, and before the holder handles anything else under that key (a re-run included), the session fails step 2 for every token under its key. Fails closed. (0.25 r2, nv-stx's answer as SEAM-08 owner, #704, owed to SEAM-08's next version) The session sends `SESSION_ERROR` `RESOURCE_EXHAUSTED` and closes at once, never a `GOAWAY` drain. The list size is a SEAM-08 tunable, and a session nearing it rotates its key with a `CAP_KEY_ROTATION` `GOAWAY`) | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
 
 (0.25) [PROPOSED] **The `PUBLISH` re-run** (nv-stx7's D9-3 Q4 ruling, 5 November 2026). A single-shot PUT's
@@ -1961,7 +2254,7 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
    its generation; the adopted `PutTarget.generation`; admission, policy and `guard_digest`, re-read; the revocation
    list. So each of these still refuses publication:
    - a revoked credential (once `Credential(c)` is in the token's guard set: that binding is owed with nv-stx8's C2
-     line, P5-3d-3's request-context mint, §3.8; until then neither the re-run nor G2 catches a mid-body revocation,
+     line, P5-3d-3: (0.26) the kernel's acceptance, which precedes the request-context mint, binds it, §3.8, §3.11; until then neither the re-run nor G2 catches a mid-body revocation,
      because nothing binds `Credential(c)`);
    - a changed policy;
    - a revoked holder admission;
@@ -1987,10 +2280,109 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
    publication rests on steps 5-7 and SEAM-05 G2 (withdrawal, §3.8), never on elapsed time. A total-duration cap
    would be SEAM-07's or SEAM-21's to set; this version sets none, and asks SEAM-07 (the owner of the body-progress
    deadline) whether to set one (§13).
+5. (0.29) [PROPOSED] **The re-run's API.** The code is nv-stx6's D9-3b (pending, `PR/d9-3b-permit-publish`; the
+   names are its plan's final names, §21.2 at `385d59a4d`). If the merged code's names differ, the text follows the
+   code.
+   - **One core, two doors.** `nv_stx_auth::capability::verify` (the head) and `reverify_publish` (the re-run) call
+     one private core with `Phase::{Head, PublishRerun}`. `verify` has no flag, so no head path can skip step 4.
+   - **The proof value.** `StagePass { capability_id, session_key_id, execution: ExecutionGeneration }`, where
+     `execution` is the SEAM-02 `ExecutionGeneration`, never SEAM-08's prost `ExecutionRef`: `nv-stx-auth` has no
+     `nv-stx-rpc` edge, and the `ExecutionRef`'s worker and instance generation are already steps 3a and 3b. It is
+     opaque: not `Clone` or `Copy`, no public constructor and no serde. `VerifiedCapability` (itself not `Clone`) has
+     a private `stage_pass: Option<StagePass>`, recorded only by a head verify (`Phase::Head`, after all of steps
+     1-7) whose request ops carry `STAGE` (nv-stx-storage's `admit` presents `CapOps::STAGE` for a PUT).
+     `Phase::PublishRerun` records none.
+   - **Where the execution enters.** Neither `verify`, its `HolderContext` nor the token carries an execution (step
+     3b), so the pass is bound when it is taken:
+     `pub fn take_stage_pass(&mut self, execution: ExecutionGeneration) -> Option<StagePass>` on
+     `VerifiedCapability`. nv-stx-storage calls it with the generation it draws for a new execution: after the
+     SEAM-08 §3.8 checks and the §3.9 dedupe, atomically with inserting the execution, and before `Accepted` (the
+     SEAM-08 owner ruling below). A refused `Dispatch` or a duplicate draws nothing, and a duplicate's pass is
+     dropped. The execution that passed step 4 holds the pass. It moves out once: a second take gives `None`, and
+     so does a take on a head without `STAGE` or on a re-run's `VerifiedCapability`.
+   - **The re-run.** `pub fn reverify_publish(token: &[u8], pass: StagePass, presenting: ExecutionGeneration,
+     holder: &HolderContext<'_>, request: &RequestFacts, currency: &impl CurrencyCheck) -> Result<VerifiedCapability,
+     Refusal>`, with the presenting execution an explicit input. It consumes the pass and runs in this order:
+     1. Unless the token's `capability_id`, its session key (`session_key_id`) and `presenting` all equal the pass's,
+        it refuses `AUZ_CAPABILITY_INVALID` with `security_event` set, audited like step 3a: a pass presented by an
+        execution, with a token or on a session that does not own it is a holder-internal fault (the coordinator's
+        ruling, 6 November 2026). The token is the holder's own copy of the bytes its head verify authenticated, and
+        step 2 still runs on them below, so a compare that passes on altered bytes still fails the MAC.
+     2. The request's ops must be exactly `PUBLISH`; any other ops, `STAGE` included, are refused
+        `AUZ_CAPABILITY_INVALID`, so a pass can never re-open staging after `ttl_ms`.
+     3. Steps 1, 2, 3a, 3b, 5, 6 and 7 against the current state, with no step 4 (neither half) and no `SeenTable`.
+
+     Any refusal consumes the pass and is final: the publication fails closed, a retryable step-6 refusal included,
+     and the client retries the PUT. Further:
+     - step 7 is a `CurrencyCheck::is_revoked` read of the session's live revocation list at the re-run instant,
+       never a copy taken at the head. A publication task that cannot borrow the session shares the list (for
+       example through an `Arc`), never snapshots it: a check over a head-time copy satisfies the trait yet misses a
+       Revoke during the body;
+     - it never takes or reads a `SeenTable`, so neither a first-sight entry reclaimed under point 3's residual nor a
+       table full of live entries can fail a slow upload's publication.
+   - **Not the re-run.** A replay on another `Dispatch` or execution holds no pass. It goes through `verify`, step 4
+     against the `SeenTable` included (point 3, unchanged).
+   - **Duplicates; the `ExecutionRef` rules are SEAM-08's (nv-stx).** This seam defines none of them and cites them.
+     SEAM-08 states that the worker assigns `ExecutionRef` at `Accepted`, that `execution_generation` strictly
+     increases per worker instance (SEAM-08 §3.5), and that a duplicate `Dispatch` (the same `request_id` and
+     `route_attempt`) attaches to the existing execution (§3.9's `Dispatch` row and §3.19's dedupe, CT-RPC-16). The
+     draw is the SEAM-08 owner ruling of 6 November 2026, owed to SEAM-08's next version:
+     1. The SEAM-08 §3.8 dispatch checks 1-7 run in full first (its checks 2-5 carry this seam's steps 1-7; its
+        check 8 runs at publication). A `Dispatch` that fails any of them creates no execution, draws no generation,
+        touches no dedupe entry and returns no `Accepted`.
+     2. The §3.9 dedupe on (`request_id`, `route_attempt`) runs against the verified request only. A duplicate
+        attaches to the existing execution and its existing `ExecutionRef`, draws nothing, and the `StagePass` its own
+        head verify yielded is dropped, never taken or bound. A duplicate whose token fails `verify` is refused and
+        never attaches. Its head verify runs step 4 against the `SeenTable` like any presentation.
+     3. Only a new execution draws the `ExecutionGeneration`, atomically with inserting the execution and before
+        `Accepted`. Generations strictly increase per worker instance, and a gap is allowed when a later failure
+        comes before `Accepted`. The `PUBLISH` re-run binds to that `ExecutionRef`: `take_stage_pass(execution)` runs
+        after the draw, so the first admission's execution keeps its one `ExecutionRef` and its one pass.
+   - **Revocation's reach.** The per-capability revoke frame (`CapRevoke`) is owed to SEAM-08 (nv-stx). Until it
+     exists, the only revoke paths are session teardown, `GOAWAY` `REVOKED` (SEAM-08 reason 4) and the in-process
+     `ExecSession::revoke` (D9-3b, pending). The residual is `ttl_ms` plus those: a capability its issuer revokes
+     stays usable at a head presentation until its `ttl_ms` ends, and at the re-run (which skips step 4) until one of
+     those paths reaches the session. `GOAWAY` `REVOKED` is session-level and has no drain (the SEAM-08 owner's ruling
+     of 6 November 2026, owed to SEAM-08's next version): its drain budget is 0, and the receiver enforces 0 whatever
+     the frame carries; both sides wipe the session key, and the streams open on it are reconciled under their
+     fences. An in-flight `PUBLISH` re-run is the next revalidation of INV-AUZ-30, so after a `GOAWAY` `REVOKED` it
+     fails closed and never publishes inside a budget. A `GOAWAY` `DRAIN` keeps its budget (SEAM-08 §3.6 rule 11): a
+     re-run inside that budget still passes, and one after the session closes is refused at step 2.
 
 Why: a single-shot PUT can carry up to 5 GiB, while `ttl_ms` is at most 300 s (K4). Re-running step 4 would therefore
 fail every slow upload: a functional defect, with no safety gain. Withdrawal during the body is the job of step 6 and
 SEAM-05 G2 (§3.8 "Expiry is checked at the head"). The code is D9-3b's (nv-stx6).
+
+(0.26) [PROPOSED] **Guard-set carriage** (SEAM-08 0.14 `Dispatch.policy_guards`, field 13; nv-stx7's rulings and
+nv-stx6's SEAM-08 0.14 ruling of 5 November 2026).
+- **The set travels with the token.** The sorted guard set is carried in `guard_digest`'s one encoding (§3.12): kinds
+  `0x0001`-`0x0006`, 1 to 32 pairs (at most the SEAM-03 §3.16 `ReadPolicyState` `guard_keys` cap; never empty, because
+  `accept_decision` always binds the `Credential(c)` pair; SEAM-08 0.14 `Dispatch.policy_guards`), and no `Absent` entry
+  (OD-AUZ-28 (b)). The capability's `guard_digest` binds the SHA-256 prefix (the first 16 bytes) of exactly these
+  `PolicyGuardSet` DM-CBE bytes (§3.12), so the carried bytes are the bytes the digest hashes.
+  - P5-3d-3b's lb fills field 13 with exactly `AcceptedDecision::guard_bytes()` (§3.11 "Kernel acceptance as built").
+  - A missing or empty field is refused as `Length`.
+  - Storage never derives the set, and SEAM-05 G2 uses the same set.
+  - SEAM-08 §5 holds P5-3d behind SEAM-08 0.14; there is no feature bit.
+  - Owed to P5-3d-3b (the lb's exec client): a decision can bind more than 32 pairs, because SEAM-03 OD-MD-27 (a)
+    binds `Present` folder answers. The lb refuses such a `Dispatch` before sending it, as `ERR_LIMIT_EXCEEDED`, and
+    never lets storage's `Length` refusal close the pooled session (SEAM-08 0.14 rev 3 LOW-1).
+- **Holder step 6, in order.**
+  1. After steps 1-5 (so after the MAC) and before any re-read, `guard_digest(set) ≠ token.guard_digest` is
+     `AUZ_CAPABILITY_INVALID`. It is not refreshable and never reads as stale, and it never drives a metadata read.
+  2. Each key is then re-read in the one snapshot storage admits the `Dispatch` from: one snapshot per `Dispatch`,
+     never a second read.
+  3. A key with no record in the envelope's namespace (a foreign `BucketId`, a deleted record, a bound folder now
+     `Absent`) is not current: `AUZ_STALE_GENERATION`, byte for byte the answer to a changed generation, because
+     storage cannot tell a foreign key before the read (§3.12).
+  4. A failed snapshot read (a timeout, an unavailable store) is `AUZ_DEPENDENCY_UNAVAILABLE` → `RpcStatus`
+     `AUTHORITY_UNAVAILABLE` (12), retryable under §6. Metadata quorum loss is the exception: it stays
+     `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`, also `RpcStatus` 12, SEAM-08 §3.8), per §6's [ARCH]
+     "Metadata quorum loss" row, so recovery tests still tell no quorum apart (COV §3 L91). Both codes are
+     `RpcStatus` `AUTHORITY_UNAVAILABLE` (12) on the wire, and both are retryable (`backoff`) (SEAM-14 owner ruling,
+     6 November 2026, correcting the B6/#712 wording).
+- **Consumer change named.** #699's storage `currency.rs` treats a digest mismatch as stale; it must refuse it
+  `AUZ_CAPABILITY_INVALID`.
 
 Attenuation: a holder may issue a child with `ops ⊆ parent.ops`, range ⊆ parent range, identical object/generation,
 `ttl ≤ parent remaining`, `parent = Some(parent.id)`, MACed under the next session's key [PROPOSED].
@@ -2625,13 +3017,13 @@ unavailable classes ARCH (ADMIN §3 L102; ADMIN §1.1 L42)]:
 | `AUZ_RATE_LIMITED` | Login-attempt throttle (§3.5.1): a per-account or per-(account, source) backoff is active; the same response for existing and unknown accounts; pre-authentication budgets raise SEAM-21 `ADM_PREAUTH_BUDGET` instead | after `Retry-After` (whole seconds until the backoff ends, §3.5.1) | n/a (S3 pre-authentication budgets are `ADM_PREAUTH_BUDGET`) | 429: kind `overloaded` with a per-code `http = 429` override, as SEAM-20 §3.6 registers for `ADM_PREAUTH_BUDGET` (registered: SEAM-20 0.16, AUZ ordinal 30, #488) |
 | `AUZ_TOKEN_INVALID`, `AUZ_TOKEN_EXPIRED`, `AUZ_SESSION_REVOKED` | Token malformed, unknown, rotated away (an access token a refresh replaced; a previously rotated refresh token presented again revokes the session and is `AUZ_SESSION_REVOKED`, §3.7) or bound to another audience (tokens are opaque and carry no MAC, OD-AUZ-14; route authority is SEAM-17's 421, §3.7), expired, or session revoked | refresh or re-login | n/a | 401 |
 | `AUZ_TIME_UNTRUSTED` | Trusted time unavailable for an expiry decision | yes | `503 ServiceUnavailable` | 503 |
-| `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED` | AKID not found in this namespace, or not active | no | `403 InvalidAccessKeyId` | 401 |
+| `AUZ_CREDENTIAL_UNKNOWN`, `AUZ_CREDENTIAL_REVOKED` | AKID not found in this namespace, or not active. (0.28) `AUZ_CREDENTIAL_UNKNOWN` is also the code of two `AuthError` variants, `CredentialUnknown` and `SealIntegrity` (a held ring did not open one record, §3.8 step 7), and the answer to every fault confined to one record (§3.8 placement rule): such a record must render exactly like an unknown key, and only the host's integrity alarm tells them apart | no | `403 InvalidAccessKeyId` | 401 |
 | `AUZ_NAMESPACE_MISMATCH`, `AUZ_SERVICE_NOT_ASSIGNED`, `AUZ_PRINCIPAL_INACTIVE`, `AUZ_DENIED` | Binding or authorization denial | no | `403 AccessDenied` (no foreign detail) | 403, or 404 when the caller cannot list the parent |
 | `AUZ_NOT_FOUND` | Nested ID does not resolve under the authorized parent chain | no | per SEAM-07 (`NoSuchBucket`/`NoSuchKey`) | 404 |
 | `AUZ_ESCALATION_REJECTED` | Delegation/self-grant/ceiling violation (audited) | no | n/a | 403 |
 | `AUZ_POLICY_CHANGED`, `AUZ_STALE_GENERATION` | Guard set changed between decision and use/commit, or the capability holder's instance/execution generation is stale (§3.15 steps 3b and 6) | yes (new decision; reselect for a stale holder) | `503 ServiceUnavailable` or retried internally once | 409 |
 | `AUZ_CAPABILITY_INVALID` | Capability decode, MAC, holder worker or device context (audited security event), lifetime, scope or revocation-list check failed (§3.15 steps 1-2, 3a, 4, 5, 7) | the issuing kernel re-issues once and redispatches before execution (SEAM-08 §3.8); the same token is never presented again | internal retry, then `403 AccessDenied` | n/a |
-| `AUZ_EVALUATOR_UNAVAILABLE`, `AUZ_DEPENDENCY_UNAVAILABLE` | CP-018, CP-019 or CP-023 missing/failed. Metadata quorum loss is not mapped here: it propagates `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`; management `code = dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, SEAM-20 OD-ERR-18), so recovery tests can tell no quorum from an unavailable provider or dependency (COV §3 L91) | yes | `503 ServiceUnavailable` | 503 `provider_unavailable` / `dependency_unavailable` |
+| `AUZ_EVALUATOR_UNAVAILABLE`, `AUZ_DEPENDENCY_UNAVAILABLE` | CP-018, CP-019 or CP-023 missing/failed. Metadata quorum loss is not mapped here: it propagates `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`; management `code = dependency_unavailable` with `detail_code = MD_QUORUM_UNAVAILABLE`, SEAM-20 OD-ERR-18), so recovery tests can tell no quorum from an unavailable provider or dependency (COV §3 L91). (0.26) [PROPOSED] On the holder's §3.15 step-6 guard re-read, a failed snapshot read is `AUZ_DEPENDENCY_UNAVAILABLE` → `RpcStatus` `AUTHORITY_UNAVAILABLE` (12), except metadata quorum loss, which stays `MD_QUORUM_UNAVAILABLE` (kind `quorum_unavailable`, also `RpcStatus` 12, SEAM-08 §3.8) per the [ARCH] "Metadata quorum loss" row below (§3.15 "Guard-set carriage"). Both codes are `RpcStatus` `AUTHORITY_UNAVAILABLE` (12) on the wire, and both are retryable (`backoff`) (SEAM-14 owner ruling, 6 November 2026, correcting the B6/#712 wording) | yes | `503 ServiceUnavailable` | 503 `provider_unavailable` / `dependency_unavailable` |
 | `AUZ_FEATURE_NOT_INSTALLED` | Product identity features without CP-023 | no | n/a | 501/404 `feature_not_installed` |
 | `AUZ_DESCRIPTOR_UNSUPPORTED`, `AUZ_DESCRIPTOR_REFRESH` | Unsupported descriptor form; descriptor generation catching up | no / yes | `400 InvalidArgument` / internal retry | 422 / 409 |
 | `AUZ_SECRET_ALREADY_DELIVERED` | Reserved: registered and raised nowhere. A replay of a create that returned a secret answers the recorded 2xx without the secret (§3.7) and never this code (OD-AUZ-37 (a), closed in draft); a later non-replay use needs its own §6 row and never reuses it for a replay | no | n/a | 409 |
@@ -2836,7 +3228,7 @@ brief §6) is measured and reported separately, never subtracted silently from t
 | Access-token validation, cache hit | ≤ 10 µs p99 | |
 | CP-018 product-policy decision (cached snapshot) | ≤ 100 µs p99 | excludes I/O |
 | Windows ordered check, ≤ 64 ACEs | ≤ 50 µs p99 | |
-| Guard reads per data request | ≤ 1 extra metadata round trip, batched with bucket context or head resolution | |
+| Guard reads per data request | ≤ 1 extra metadata round trip, batched with bucket context or head resolution | (0.26) Not met by the P5-3d-3a interim: nv-stx-lb makes 2 `ReadPolicyState` reads on the happy path, up to 4 with the one retry, until SEAM-03 serves a one-call stripe read (§13 request; decide by the first P5-3d performance measurement) |
 | Local password login (Argon2id at default parameters) | ≤ 1 s p99 at 2 concurrent | parameters fixed by measurement, never below the floor |
 | Built-in auth substrate idle memory | ≤ 8 MiB RSS | session table, caches, key rings |
 | Revocation deadline | ≤ 5 s | §3.18 |
@@ -2898,17 +3290,17 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-13 | Every management route with foreign nested IDs at every level, forged tenant headers, body-field escalation, mass-assignment of server-owned fields and foreign cursors/filters/destinations: denied without disclosure, for super administrator, tenant administrator, user/owner, delegate and service account (ADMIN §8 L251; ADMIN §3 L98; MVP §18 L1344) | golden-fixture + real-card |
 | CT-AUZ-14 | System-home principal admin in tenant A and member in tenant B: B operations never use A bindings | unit + real-card |
 | CT-AUZ-15 | Delegation table: self-grant, group containing granter, non-delegable source, wider scope, tenant user given system role, unknown role field: all `AUZ_ESCALATION_REJECTED` and audited | unit + golden-fixture |
-| CT-AUZ-16 | Wrong credential/endpoint combinations, modified signed host, forged scope header, `X-Forwarded-Host`, PROXY metadata, an inspection proxy's workload context without a valid client signature, replayed presigned URL on another namespace endpoint: all fail without disclosure; reusable presigned URL, streaming signatures, duplicate slashes and encoded keys work on their own endpoint; early-data defences keep ordinary full and resumed handshakes working (MVP §18 L1298, L1305; NVI §5 L152). (0.27) Check 6, the restriction (§3.8), and the placement rule have no SEAM-14 test of their own (XO ruling, 5 November 2026: no new CT). nv-stx-lb is a consumer site, and its code homes are SEAM-07 CT-S3-50 for check 6 and CT-S3-49 for the placement. CT-S3-49 already covers an expired key answered exactly like an unknown one before the signature. Owed in CT-S3-50, with #701, is the list in §3.8's check-6 "Tests (owed)": a DENY for another bucket, another action, a no-bucket operation and a COPY source outside `r.buckets`, and a PRESERVE for the key's own bucket and action reaching the evaluator. The PRESERVE with real bytes is owed with P5-3d-3b, and the pipeline-level `ListBuckets` and COPY DENYs with the slices that serve those operations. None of these exists at #701's head `151398f3` | real-card; (0.27) unit and integration at the consumer site nv-stx-lb, under SEAM-07 CT-S3-49/50 |
+| CT-AUZ-16 | Wrong credential/endpoint combinations, modified signed host, forged scope header, `X-Forwarded-Host`, PROXY metadata, an inspection proxy's workload context without a valid client signature, replayed presigned URL on another namespace endpoint: all fail without disclosure; reusable presigned URL, streaming signatures, duplicate slashes and encoded keys work on their own endpoint; early-data defences keep ordinary full and resumed handshakes working (MVP §18 L1298, L1305; NVI §5 L152). (0.27) Check 6, the restriction (§3.8), and the placement rule have no SEAM-14 test of their own (XO ruling, 5 November 2026: no new CT). nv-stx-lb is a consumer site, and its code homes are SEAM-07 CT-S3-50 for check 6 and CT-S3-49 for the placement. CT-S3-49 already covers an expired key answered exactly like an unknown one before the signature. Owed in CT-S3-50, with #701, is the list in §3.8's check-6 "Tests (owed)": a DENY for another bucket, another action, a no-bucket operation and (0.28) every `CopyObject`/`UploadPartCopy` under `Some(r)`, its source inside or outside `r.buckets` (until SEAM-03 answers a COPY's source bucket), and a PRESERVE for the key's own bucket and action reaching the evaluator and (0.28) a COPY under `None` reaching the evaluator. The PRESERVE with real bytes is owed with P5-3d-3b, and the pipeline-level `ListBuckets` and COPY DENYs with the slices that serve those operations. None of these exists at #701's head `151398f3` | real-card; (0.27) unit and integration at the consumer site nv-stx-lb, under SEAM-07 CT-S3-49/50 |
 | CT-AUZ-17 | Memory and log inspection of `nv-stx-lb` and workers after SigV4 traffic: no raw S3 secret present; only date-scoped keys in LB caches | real-card |
 | CT-AUZ-18 | Evaluator snapshot API cannot read another namespace (compile-time scope type + runtime ownership check) | unit |
-| CT-AUZ-19 | Kernel rejects decisions from a non-configured evaluator, stale evaluator generation, mismatched target/source digests or guard values | unit |
+| CT-AUZ-19 | Kernel rejects decisions from a non-configured evaluator, stale evaluator generation, mismatched target/source digests or guard values. (0.26) Kernel acceptance as built (§3.11), in `authority::accept::tests`: PRESERVE `ct_auz_19_preserve_the_accepted_set_and_digest_equal_the_oracle` (oracle: SHA-256 over hand-encoded DM-CBE pairs, an `aws-lc-rs` dev edge, never `PolicyGuardSet`'s encoder or `guard_digest`), `ct_auz_19_preserve_a_bucket_policy_generation_change_alone_changes_the_digest`, `ct_auz_19_preserve_the_guard_bytes_are_the_encoding_the_digest_is_of`; DENY `ct_auz_19_deny_not_allowed`, `ct_auz_19_deny_principal_mismatch`, `ct_auz_19_deny_policy_generation_mismatch`, `ct_auz_19_deny_target_mismatch`, `ct_auz_19_deny_guard_not_read`, `ct_auz_19_deny_credential_generation_mismatch`, `ct_auz_19_deny_malformed`, and (the SEC MED-1 fix) `preserve_from_s3_takes_the_real_acceptance_of_the_same_request` (the real acceptance builds the authority; with another request's bound input it is `DecisionMismatch`). K-AUTH (§3.8), in `authority::s3_input_tests` (the `from_s3` tests with the feature `capabilities`): `deny_from_s3_with_the_acceptance_of_another_request` (another principal, namespace or tenant: `DecisionMismatch`; the drop-the-cross-check mutant turns it red), `preserve_the_authority_and_its_context_are_the_evidences`, `unserved_principal_facts_warn_once_per_process`, the `compile_fail` doctest on `from_s3` (no authority without an acceptance), `deny_from_s3_without_principal_kind_or_home` (the kind-default mutant M01 turns it red), `preserve_a_system_home_binds_on_any_tenants_endpoint`, `deny_a_foreign_namespace_from_each_source`, `deny_a_credential_answer_that_is_not_the_evidences`, `deny_a_policy_view_that_does_not_check`, `preserve_principal_and_namespace_are_the_evidences`, `preserve_the_test_authority_has_no_credential`. The lb pipeline around them (`services/nv-stx-lb/src/pipeline/tests.rs`): `ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minted` (no `mint_request_context` reached), `inv_auz_41_the_not_ready_503_comes_only_after_verify_accepts_the_signature`, `g3_a_policy_change_between_the_reads_is_decided_on_the_second_read`, `g3_a_bucket_id_or_view_changed_once_is_served_and_twice_refused`, `g3_a_missing_bucket_answers_identically_whichever_read_finds_it`, `ct_s3_50_an_absent_non_folder_guard_is_refused_at_decode`, `present_pairs_never_default_an_absent_guard`, `root_trace_is_the_request_id_with_namespace_scope_no_parent_no_flags`, `p5_3d_3a_the_lb_calls_no_capability_issuer_before_3b`, and credential binding check 6's `binding_check_6_no_answered_bucket_is_outside_a_restriction` (#701 fix 3). Owed (§3.8): the inactive-membership DENY and active-only PRESERVE of check 4, with SEAM-03 0.32 | unit |
 | CT-AUZ-20 | Plugin `Continue` and a signal advisor `Allow`-like payload on a request CP-018 denied: request stays denied; a plugin denial on an allowed request denies; forged/stale observations, unknown tenant mappings and policy timeout produce no role grant, cross-namespace event or key release (CPD §3 L135; NVI §6 L174) | unit + real-card |
 | CT-AUZ-21 | Product policy allows + Windows denies, and the reverse: both denied | unit + golden-fixture |
 | CT-AUZ-22 | Ordered evaluation fixtures: allow-before-deny ordering, null DACL, empty DACL, inherit-only skipping, owner implicit rights. (0.23) Code `providers/cp-018-authz/tests/ct_auz_22_ordered_eval.rs`, vectors `tests/vectors/windows-access-v1.txt` from `tools/fixture-ref/windows_sd_ref.py`. It proves the code equals the 0.23 text, not that the text equals Windows (§9 Q10) | golden-fixture |
 | CT-AUZ-23 | Unsupported ACE types, conditional ACEs (M1), object ACEs: rejected with descriptor unchanged; supported descriptors round-trip byte-exact through SDDL and binary. (0.23) Binary half: `crates/nv-stx-auth/tests/ct_auz_23_descriptor_binary.rs`, vectors `tests/vectors/windows-sd-v1.txt` from `windows_sd_ref.py`, whose two packers come from two open-source layout sources and must agree. The SDDL half follows with the SDDL codec | golden-fixture |
 | CT-AUZ-24 | Same SID string and same group name in two namespaces' realms: no cross access; inheritance stops at namespace root. Within one namespace, lookup by subject and lookup by SID return the same mapping; a mapping naming a SID that another subject holds, or held before its mapping was deleted, fails `AUZ_SID_IN_USE`; a deleted mapping's SID row stays `Retired` and an ACE naming it grants nothing to a newly mapped subject | real-card |
 | CT-AUZ-25 | Folder ACL change on a prefix with many descendants: before the propagation job reaches a child, access uses the new generation (revoked access denied immediately) | real-card |
-| CT-AUZ-26 | Race revocation against publication and conditional overwrite under concurrent writers; no publication commits after a revocation that committed first (MVP §6 L498). (0.25) The S3 credential at publication (§3.8 "Expiry is checked at the head"). DENY: a credential revoked, disabled, or with its configured expiry changed while the body streams is refused at publication by SEAM-05 G2, and nothing becomes visible. PRESERVE: a body that outlives `not_after_ms`, with the credential unchanged (recording `Expired` included), publishes. Recording `Expired` by namespace deletion (§3.23) is a withdrawal: DENY, refused at publication. Owed in three parts: the decision's binding of `Credential(c)` with nv-stx8's C2 line (P5-3d-3), G2's re-read at publication with the PUT publication slice, and the unit halves with SEAM-07's C2 (#673). Falsification: binding `Credential(c)` at the generation read at publication, instead of the one the evidence carries, turns the revoke DENY red | real-card (single member), multi-card (DEV-4); unit (0.25) |
+| CT-AUZ-26 | Race revocation against publication and conditional overwrite under concurrent writers; no publication commits after a revocation that committed first (MVP §6 L498). (0.25) The S3 credential at publication (§3.8 "Expiry is checked at the head"). DENY: a credential revoked, disabled, or with its configured expiry changed while the body streams is refused at publication by SEAM-05 G2, and nothing becomes visible. PRESERVE: a body that outlives `not_after_ms`, with the credential unchanged (recording `Expired` included), publishes. Recording `Expired` by namespace deletion (§3.23) is a withdrawal: DENY, refused at publication. Owed in three parts: the decision's binding of `Credential(c)` with nv-stx8's C2 line (P5-3d-3; (0.26) the kernel's acceptance, which precedes the request-context mint, binds it), G2's re-read at publication with the PUT publication slice, and the unit halves with SEAM-07's C2 (#673). Falsification: binding `Credential(c)` at the generation read at publication, instead of the one the evidence carries, turns the revoke DENY red. (0.26) The lb site (`services/nv-stx-lb/src/pipeline/tests.rs`): `ct_auz_26_lb_credential_read_ahead_or_behind_is_policy_changed` (a `Credential(c)` read one generation ahead of, and one behind, the evidence's is refused `AUZ_POLICY_CHANGED`; an equal one passes to the 503 of §3.8 K-AUTH) and `ct_auz_26_lb_the_accepted_set_is_exactly_the_five_pairs_at_the_oracle_stripe` (the stripe from `schemas/records/md/fixtures/policy-stripe/v1/stripes.tsv`). The owner-change G2 DENY row (§3.12 `BucketPolicy`) is owed with P5-3d-4 | real-card (single member), multi-card (DEV-4); unit (0.25) |
 | CT-AUZ-27 | Cache validity modes: unhealthy subscription forces `ReadAtRequest`; cross-namespace cache key collision attempt fails | unit + real-card |
 | CT-AUZ-28 | Measure revocation deadline: role binding revoked during streaming GET and queued job; GET stops at next revalidation, job step rechecks before effect (ADMIN §8 L251) | real-card, multi-card |
 | CT-AUZ-29 | Capability field substitution (key, generation, range, op, holder, holder instance generation, device, fence, policy): each rejected, including a capability presented to a restarted worker with the same role | unit + golden-fixture |
@@ -2943,14 +3335,14 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | CT-AUZ-58 | Telemetry authorization: cross-namespace subscription, forged cursor and unauthorized physical-counter access rejected; revocation terminates both channels within the deadline; baseline publisher failure preserves valid fresh contributions only until control/authorization validity expires (MVP §18 L1313, L1315; MVP §16 L1151) | real-card (one card, one rack) |
 | CT-AUZ-59 | Login-attempt throttle (§3.5.1). Unit part, on a simulated monotonic clock: after 5 failures for (account A, source S) the next attempt fails `AUZ_RATE_LIMITED` with `Retry-After` equal to the remaining backoff, takes no hash permit and never reaches the verifier; the backoff doubles per further failure and caps at 900 s; 21 failures for A spread over distinct sources trigger the per-account backoff; an unknown login name gets the same body, status and timing as an existing one; the first backoff emits one `mgt.session.login_throttled` with no login name in clear. Paired permitted controls on the same fixture: account B logs in from S during A's backoff, and A logs in from S with the correct password once the backoff ends; while A's per-account backoff is active, a login of A over `agent.mgmt.local` and a recovery challenge-response login both succeed. Real-card part (DEV-0, against nv-stx-agent): repeated failed `POST /v1/auth/sessions` over management TLS return HTTP 429 with `Retry-After`, paired with a successful login of another account during the backoff and of the same account after it, and a successful local-socket login during the backoff | unit + real-card (DEV-0) |
 | CT-AUZ-60 | `ActionId` text bounds (INV-AUZ-61), run by SEAM-02 CT-DM-29 through `nv_stx_auth::action::ActionId`. **PRESERVE:** `s3:GetObject`, `mgmt:system.plugin_installations.create`, `console:devices.approve`, `nvstx:derived.create`, `dev:x` and a 128-byte identifier. **DENY:** `node:x`, `recovery:x`, an unknown plane, an empty name, a missing or second `:`, a leading, trailing or doubled `.`, a space, `*` or `-`, and 129 bytes | unit |
-| CT-AUZ-61 | `CredentialAuthority::derive` at unit level (§3.8 0.8; INV-AUZ-18, INV-AUZ-19; (0.21) INV-AUZ-41). The oracle is the independent `tools/fixture-ref/sigv4_key_ref.py`, self-checked against the published AWS SigV4 IAM example and the S3 chunked-upload seed signature. **PRESERVE:** an `Lb` caller in the key's own namespace gets the oracle's kSigning, its binding (credential and generation, principal, namespace) and `not_after_ms` = min(expiry, end of the scope date + 7 days + 15 min). The key also comes back end to end through a sealed record. Expiry 1 ms after now and the last valid millisecond of the scope both derive. **DENY:** the same key under another namespace or tenant gives exactly the unknown-key error, and no secret is opened; a store that ignores its scope is still refused; storage, plugin-worker, agent and KMS callers are refused before any lookup; disabled, revoked, expired and temporary records are refused; untrusted time, an unopenable secret, a past scope, malformed dates and regions are refused; malformed access key IDs give the unknown-key error; (0.21, §6) a revoked key's registered rendering equals the unknown key's (message template, kind and so the S3 status, retry, effect, management HTTP override) and the shared template names no credential state, while the two code names and `message_id`s stay distinct (`ct_auz_61_a_revoked_key_renders_as_an_unknown_one`); a sealed secret fails under another namespace, tenant, credential, key ID, ring member or a flipped tag. Falsified by the label `s4`, by a removed record-scope check, by a removed caller check and by a removed AAD tenant. The real-card rows CT-AUZ-16 and CT-AUZ-17 stay owed | unit |
-| CT-AUZ-62 | (0.12) The scoped-capability token (§3.15; INV-AUZ-31, INV-AUZ-32, INV-AUZ-34), in `crates/nv-stx-kernel/tests/ct_auz_62_capability_token.rs` because only the kernel builds the SEAM-02 `CapabilityBinding` and enables `nv-stx-auth/mint`. **PRESERVE:** a kernel-minted single-shot PUT token (`ObjectStage`, `STAGE`+`PUBLISH`) verifies at its holder for a request inside it; a token lives exactly to its ttl from first sight; an `ObjectRead` token with `READ` mints. **DENY, one per step:** (1) every truncation, more than 4,096 bytes; (2) a flipped tag bit, another session's key, another `cap_key_id`; (3a) another device digest, flagged as a security event; (3b) the holder's next instance generation; (4) 1 ns past the ttl from first sight, and a full first-seen table refuses a newcomer rather than evicting; (5) another namespace, a wider range, another operation, an op the token lacks; (6) stale authority, and a failed read refuses with its own error; (7) revoked, and a failed read refuses; at mint, ops outside the kind and an all-zero device digest. **Oracle:** the independent `tools/fixture-ref/capability_token_ref.py` (its own writer and HMAC from this section) writes `crates/nv-stx-kernel/tests/vectors/capability-token-v1.txt`; the kernel-minted PUT and GET tokens, the device context digest and the guard digests (empty and two-key sets) equal it byte for byte, and the reference token verifies. **Falsification:** skipping the MAC, comparing the generation with `>` and dropping the object comparison each fail their step's test; a wrong MAC domain passes every self-consistent test and fails only against the reference. **(0.16) Step 5, the PUT generation (INV-AUZ-64):** DENY a PUT token binding generation g verified for a request naming another generation (as `PutTarget.generation` would carry it) is `AUZ_CAPABILITY_INVALID`; PRESERVE the same token for g verifies; deleting the generation comparison turns only this DENY red (the other step-5 tests stay green). (0.25; owed with D9-3b, lane nv-stx6) The `PUBLISH` re-run (§3.15). DENY: a re-run is refused after a policy change, a credential revocation (with a fixture guard set holding `Credential(c)`; the product binding is P5-3d-3's, CT-AUZ-26), a holder-admission revocation and an explicit Revoke, including a Revoke followed by a re-run after `ttl_ms` (the revocation entry outlives the token's lifetime); a `PUBLISH` replayed on a new execution after its `ttl_ms` is refused at step 4, against the recorded first sight while its entry is held; a re-run after the session is torn down fails step 2, and one after the holder restarted fails step 3b; a revocation that does not fit the full step-7 list tears the session down, so the re-run is refused and no entry is evicted. PRESERVE: a body that streams longer than `ttl_ms` publishes. Falsification: a mutant that re-applies step 4 at the re-run turns the PRESERVE red, and one that drops a revocation entry at the token's expiry turns the Revoke-after-`ttl_ms` DENY red | unit |
+| CT-AUZ-61 | `CredentialAuthority::derive` at unit level (§3.8 0.8; INV-AUZ-18, INV-AUZ-19; (0.21) INV-AUZ-41). The oracle is the independent `tools/fixture-ref/sigv4_key_ref.py`, self-checked against the published AWS SigV4 IAM example and the S3 chunked-upload seed signature. **PRESERVE:** an `Lb` caller in the key's own namespace gets the oracle's kSigning, its binding (credential and generation, principal, namespace) and `not_after_ms` = min(expiry, end of the scope date + 7 days + 15 min). The key also comes back end to end through a sealed record. Expiry 1 ms after now and the last valid millisecond of the scope both derive. **DENY:** the same key under another namespace or tenant gives exactly the unknown-key error, and no secret is opened; a store that ignores its scope is still refused; storage, plugin-worker, agent and KMS callers are refused before any lookup; disabled, revoked, expired and temporary records are refused; untrusted time, an unopenable secret, a past scope, malformed dates and regions are refused; malformed access key IDs give the unknown-key error; (0.21, §6) a revoked key's registered rendering equals the unknown key's (message template, kind and so the S3 status, retry, effect, management HTTP override) and the shared template names no credential state, while the two code names and `message_id`s stay distinct (`ct_auz_61_a_revoked_key_renders_as_an_unknown_one`); a sealed secret fails under another namespace, tenant, credential, key ID, ring member or a flipped tag. Falsified by the label `s4`, by a removed record-scope check, by a removed caller check and by a removed AAD tenant. (0.28, step 3a, OD-AUZ-29 (r2)) `ct_auz_61_no_ring_answers_every_key_alike_before_lookup`: **DENY:** with no ring held, an active, a revoked, an unknown, another namespace's and two malformed key IDs each answer exactly `DependencyUnavailable`, with no lookup and nothing opened; with no trusted time too, every key answers `TimeUntrusted` (step 3 first). **PRESERVE:** with the ring held on the same fixture, the active key derives the oracle kSigning, the revoked key answers `CredentialRevoked` and the others `CredentialUnknown`. (0.28, step 7) A held ring lacking the record's member stays `DependencyUnavailable` (the `broken` double, `held: true`, proven to reach step 7); a held member whose AEAD fails answers `SealIntegrity`, whose code and text equal the unknown key's (a `Corrupt` double through `derive`). Under nv-stx's option (i), five sealed-secret assertions moved from `DependencyUnavailable` to `SealIntegrity` (another namespace, tenant and credential, the wrong member, the flipped tag); an absent key ID stays `DependencyUnavailable`. The wire halves (the host gate before any read, the corrupt record and the malformed or foreign-owned record answered as an unknown key, the alarm once per record, (0.29) and reason, with per-reason counters, the `record_fingerprint` of a record that did not decode, an Active key deriving beside a faulty record, and one outage warn per transition) are CP-019's adapter tests (SEAM-03 CT-MD-60's unit half). Falsified by step 3a moved after the lookup (m1), `RingSecretOpener::holds_ring` answering `true` (m2), the host gate removed (m3), a 503 for the corrupt record (m4) and the `SealIntegrity` arm removed from CP-019's mapping (m5). The real-card rows CT-AUZ-16 and CT-AUZ-17 stay owed | unit |
+| CT-AUZ-62 | (0.12) The scoped-capability token (§3.15; INV-AUZ-31, INV-AUZ-32, INV-AUZ-34), in `crates/nv-stx-kernel/tests/ct_auz_62_capability_token.rs` because only the kernel builds the SEAM-02 `CapabilityBinding` and enables `nv-stx-auth/mint`. **PRESERVE:** a kernel-minted single-shot PUT token (`ObjectStage`, `STAGE`+`PUBLISH`) verifies at its holder for a request inside it; a token lives exactly to its ttl from first sight; an `ObjectRead` token with `READ` mints. **DENY, one per step:** (1) every truncation, more than 4,096 bytes; (2) a flipped tag bit, another session's key, another `cap_key_id`; (3a) another device digest, flagged as a security event; (3b) the holder's next instance generation; (4) 1 ns past the ttl from first sight, and a full first-seen table refuses a newcomer rather than evicting; (5) another namespace, a wider range, another operation, an op the token lacks; (6) stale authority, and a failed read refuses with its own error; (7) revoked, and a failed read refuses; at mint, ops outside the kind and an all-zero device digest. **Oracle:** the independent `tools/fixture-ref/capability_token_ref.py` (its own writer and HMAC from this section) writes `crates/nv-stx-kernel/tests/vectors/capability-token-v1.txt`; the kernel-minted PUT and GET tokens, the device context digest and the guard digests (empty and two-key sets) equal it byte for byte, and the reference token verifies. **Falsification:** skipping the MAC, comparing the generation with `>` and dropping the object comparison each fail their step's test; a wrong MAC domain passes every self-consistent test and fails only against the reference. **(0.16) Step 5, the PUT generation (INV-AUZ-64):** DENY a PUT token binding generation g verified for a request naming another generation (as `PutTarget.generation` would carry it) is `AUZ_CAPABILITY_INVALID`; PRESERVE the same token for g verifies; deleting the generation comparison turns only this DENY red (the other step-5 tests stay green). (0.25; owed with D9-3b, lane nv-stx6) The `PUBLISH` re-run (§3.15). DENY: a re-run is refused after a policy change, a credential revocation (with a fixture guard set holding `Credential(c)`; the product binding is P5-3d-3's, CT-AUZ-26), a holder-admission revocation and an explicit Revoke, including a Revoke followed by a re-run after `ttl_ms` (the revocation entry outlives the token's lifetime); a `PUBLISH` replayed on a new execution after its `ttl_ms` is refused at step 4, against the recorded first sight while its entry is held; a re-run after the session is torn down fails step 2, and one after the holder restarted fails step 3b; a revocation that does not fit the full step-7 list tears the session down, so the re-run is refused and no entry is evicted. PRESERVE: a body that streams longer than `ttl_ms` publishes. Falsification: a mutant that re-applies step 4 at the re-run turns the PRESERVE red, and one that drops a revocation entry at the token's expiry turns the Revoke-after-`ttl_ms` DENY red. (0.29; owed with D9-3b, lane nv-stx6) The re-run's API (§3.15 "The `PUBLISH` re-run", point 5). The cases are D9-3b's (nv-stx6, pending, plan §21.2 at `385d59a4d`). PRESERVE: a re-run after `ttl_ms` publishes (i) with the first-sight entry still held, (ii) with the entry reclaimed and the table then refilled to its `max` with live entries, so any new first sight would be refused, and (iii) with `trusted_now_ms` past `issued_at_ms + ttl_ms`; `take_stage_pass` gives `Some` once for a `STAGE` head, and `None` on a second take, on a head without `STAGE` and on a re-run's `VerifiedCapability`. DENY, each `AUZ_CAPABILITY_INVALID`: a pass taken for execution A presented by execution B; a pass for token X presented with token Y; a pass taken under another session key (a token MACed under K2 on the K2 session with a pass taken under K1 for the same `capability_id`, so step 2 passes and only the pass comparison refuses); the three mismatches also set `security_event`, and each is paired with the matching (`capability_id`, session key, execution) triple publishing; a re-run whose request ops are `STAGE`; a second re-run after a refused one (the refusal consumed the pass). In nv-stx-storage, a revoke through the session's in-process revoke path between `admit` and the re-run refuses the re-run; PRESERVE: a revoke of another `capability_id` in the same sequence does not. `GOAWAY` `REVOKED`: an in-flight re-run is refused and nothing publishes, even when the frame carries a non-zero drain budget (the receiver enforces 0). PRESERVE, `GOAWAY` `DRAIN`: a re-run inside the drain budget publishes, and one after the session closes is refused at step 2. Falsification (labels local to CT-AUZ-62, D9-3b's numbering; evidence manifests reuse M-numbers): M16 re-applies step 4 at the re-run (PRESERVE red); M18 drops a revocation entry at the token's expiry (the Revoke-after-`ttl_ms` DENY red); M21 ignores `presenting` (the execution-B DENY red); M22 sends the publication path through `verify` instead of `reverify_publish` (PRESERVE (ii) red); M22b runs only step 4's trusted-time half at the re-run (PRESERVE (iii) red); M23 evicts the oldest revocation entry instead of tearing the session down (the overflow DENY red); M23b runs step 7 over a head-time copy of the revocation list (the storage-level revoke DENY red); M24 drops step 7 from the re-run (both revoke DENYs, inside and after `ttl_ms`, red); M26 lets the re-run skip the teardown check (the re-run-after-teardown DENY red). M27 lets the re-run ignore the pass's `session_key_id` (the other-session-key DENY red); M28 lets it ignore the pass's `capability_id` (the token X/Y DENY red) (nv-stx6's numbering, 6 November 2026, added to D9-3b's plan). A mutant that fails to compile is NO DATA, not "detected" | unit |
 | CT-AUZ-63 | (0.13) The §3.15.1 session capability key, as unit tests in `nv_stx_auth::capability` (the key bytes are private). Oracle: the independent `tools/fixture-ref/session_cap_key_ref.py` (X25519 through Python `cryptography` on the RFC 7748 §6.1 keys, which it asserts first; HKDF written there from RFC 5869), vectors `crates/nv-stx-auth/tests/vectors/session-cap-key-v1.txt`. **PRESERVE:** the RFC public shares; initiator and acceptor derive the reference key for `cap_key_id` 77; two fresh shares agree; the exporter path passes its 32 bytes through under the seam's label and context. **DENY:** `cap_key_id` 78 and swapped nonces give their own reference keys, different from 77's; another session's share gives a different key; a 31- or 33-byte share and an all-zero (small-order) share are refused; a nonce of another length cannot be passed (`[u8; 32]`), and the fixed-key share constructor does not exist outside the crate's tests (a compile-fail doctest); `Debug` shows no key. **Falsification:** dropping `cap_key_id` from the info and moving the nonces out of the salt each fail the reference | unit |
 | CT-AUZ-64 | (0.14) `OwnerOnlyEvaluator` (§3.11.1, INV-AUZ-62), as unit tests in `nv_stx_auth::decision`.<br>**PRESERVE:**<br>- the owner is allowed `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on their bucket;<br>- the namespace owner (tenant root) is allowed `s3:CreateBucket`;<br>- `s3:ListBuckets` on the caller's own bucket is allowed;<br>- every binding names `core.owner-only/1`, the request's principal and action, the snapshot's policy generation and the target digest.<br>**DENY** (all `AUZ_DENIED`):<br>- a non-owner in the same namespace;<br>- an absent owner;<br>- a bucket-policy document in the snapshot that would allow the non-owner (core ignores it);<br>- a snapshot read for another bucket, and one read for another namespace;<br>- `CreateBucket` by a member who is not the namespace owner, by a non-member, and with no namespace owner served;<br>- a membership fact read for another principal, and a bucket owner who is not a member;<br>- a bucket action on an object target and an object action on a bucket target;<br>- each Object Lock action for the owner, on either target kind (501 is the pipeline's; the evaluator never allows);<br>- `s3:ListBuckets` on another's bucket;<br>- a management action, an unknown action, and a bucket action on a namespace target;<br>- for the owner: actions off the closed list (`s3:BypassGovernanceRetention`, `nvstx:WriterLockBreak`, `nvstx:WriteSecurityDescriptor`, `s3:CreateBucket` on a bucket, an unregistered `s3:` action).<br>Every listed action is allowed for the owner and denied for a non-owner.<br>Deny reasons are diagnostics; rendering is the pipeline's (rule 6).<br>**Falsification:**<br>- inverting the owner comparison fails the DENY cases;<br>- treating an absent owner as a match fails `OwnerUnknown`;<br>- dropping the bucket check of the snapshot binding fails the other-bucket case.<br>**Choice of evaluator (rule 8):**<br>- PRESERVE: an explicit `Selection::None` chooses owner-only without consulting the provider table, and a selected, admitted provider is the one used;<br>- DENY: an absent field (`SelectionMissing`); an unknown variant, a truncated provider, trailing bytes or empty bytes (`SelectionInvalid`); a selected provider with no admitted instance (`ProviderUnavailable`). None of them yields owner-only | unit | DEV-0 |
 | CT-AUZ-65 | (0.14) A provider swap fences old decisions (§3.11.2, INV-AUZ-63). A profile change that selects another provider, or none, advances `PolicyGeneration` in the same transaction. A capability and an lb cache entry minted before it are refused (`AUZ_STALE_GENERATION`), and ones minted after it are accepted. DENY half of rule 8 end to end: a namespace whose profile selects a provider that is then made unavailable gets 503 `AUZ_EVALUATOR_UNAVAILABLE` with no Dispatch, never an owner-only allow; the PRESERVE half is an explicit `none` profile getting owner-only. Needs the product-provider profile writer (SEAM-03/16) | integration | DEV-1 |
 | CT-AUZ-66 | (0.16) The lb's PUT generation mint (§3.15 "The PUT generation", INV-AUZ-64), at nv-stx8's call site through `ids::mint::<Lb, InternalGenerationKind>` (0.17; the minter's own two-sided test is SEAM-01 CT-WS-65). **PRESERVE:** two identical PUTs get distinct non-zero generations; the token's binding and `PutTarget.generation` carry the same bytes. **DENY:** an alternate worker or the re-issue after `AUZ_CAPABILITY_INVALID` draws a new generation, never the old one; a zero or failing entropy source dispatches nothing; a client header naming a generation has no effect. **Falsification (M8):** a counter or all-zero source, reuse across tokens, or an honoured client header each turn a case red | unit |
 | CT-AUZ-67 | (0.15; code and test owed with WP-D0-05 S4) The claim-consume session's `restriction = HostMaintenance` (§3.7, §3.19; INV-AUZ-13). **DENY:** the restricted `NodeMgmt` session is refused a node-scope action outside the enrollment and host-maintenance set (for example binding a role to another node user), and is refused the same action after a refresh, which keeps the restriction. **PRESERVE:** on the same fixture the same session is allowed an enrollment or host-maintenance action, and an unrestricted `node.admin` session is allowed the action the restricted one was refused | unit + real-card |
-| CT-AUZ-68 | (0.18) The lb kernel's issuer (§3.15 "Issuer", INV-AUZ-68), in `crates/nv-stx-kernel/tests/ct_auz_68_issuer.rs` (features `capabilities` and `test-doubles`). Every context is minted by the kernel's `mint_request_context`, and a resolved one is bound by `with_resolved`, as the lb does. Every DENY is `AUZ_CAPABILITY_INVALID` with nothing minted, and every PRESERVE token is verified at its holder through `verify` steps 1-7.<br>**DENY:**<br>- a context without an object;<br>- (K1) a read kind from an unresolved context, with or without a write generation; a read kind with a write generation on a resolved context; a write kind from a resolved context, and one with no write generation;<br>- (OD-AUZ-34) an unresolved `ObjectDelete` (selector `Current`, the marker-creating form);<br>- (OD-AUZ-33) a LIST context with `MetadataRead` and `LIST`, and `LIST` asked on a HEAD context;<br>- `ObjectPublish`;<br>- (K2) ops outside the kind, ops the kind allows but its row does not, and an operation that is not the kind's;<br>- (K8) a range outside the authorized range, an access class that is not the kind's, and a context minted by a storage kernel;<br>- (K3) an admission of another service, a holder that is not a storage worker, an all-zero device digest;<br>- (K4) ttl 0 and 300,001; `io` over 1,024 bytes.<br>**PRESERVE:**<br>- a resolved GET's token binds exactly the context's tenant, namespace, bucket, key and resolved generation, the range, operation, principal, policy generation, the holder and the guard digest; another session's key fails step 2 and the holder's next instance generation fails step 3b;<br>- a single-shot PUT's `ObjectStage` token (`STAGE \| PUBLISH`) binds the caller's write generation byte for byte and verifies for `STAGE` and `PUBLISH`, and is refused for another generation (step 5);<br>- a version DELETE (resolved) verifies at the holder and binds exactly that version; a HEAD `MetadataRead` and a single-object `ObjectRead` issue;<br>- a range inside the authorized range is bound exactly; a writer-fenced context binds its fencing counter, and one without a fence binds none; ttl 1, 300,000 and the 30,000 default; `io` of 1,024 bytes.<br>**Isolation, both halves:** two namespaces holding the same bucket ID and key each issue GET and PUT tokens naming their own namespace, and a token of one presented with the other's request facts is refused at step 5.<br>**K2 oracle:** the issuer's four operation codes equal SEAM-07's `S3OperationId::code()` (a kernel dev-dependency on nv-stx-s3), and its table has no `ObjectPublish` or LIST row.<br>**Byte oracle:** a fenced PUT and a ranged GET issued from kernel-minted contexts equal the vectors `token-kcap-put-stage-fenced` and `token-kcap-get-read-ranged` of the independent `tools/fixture-ref/capability_token_ref.py`.<br>**Falsification:** taking the namespace from a cached value instead of the context, dropping the operation check, the admission-service check or the range check, binding no fence, or accepting a write generation on an unresolved read each turn one case red.<br>**0.20 (OD-AUZ-34 (a)):** DENY `ct_auz_68_a_delete_without_a_version_id_is_refused`: a resolved `ObjectDelete` whose request named no version (selector `Current`), with and without a writer fence, is refused (red before 0.20: a 362-byte token was minted). PRESERVE `ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies`: the version DELETE comes from selector `Id(t)` resolved to `Versioned(t)` and from `Null` resolved to `Null`, issues and verifies at the holder, binding exactly that version, with the selector kept on the context; the existing resolved GET and HEAD from `Current` still issue. The fixture derives the version's public id from the request's selector, as a correct resolver does. Falsification: disabling K1's selector check turns the DENY red | unit |
+| CT-AUZ-68 | (0.18) The lb kernel's issuer (§3.15 "Issuer", INV-AUZ-68), in `crates/nv-stx-kernel/tests/ct_auz_68_issuer.rs` (features `capabilities` and `test-doubles`). Every context is minted by the kernel's `mint_request_context`, and a resolved one is bound by `with_resolved`, as the lb does. Every DENY is `AUZ_CAPABILITY_INVALID` with nothing minted, and every PRESERVE token is verified at its holder through `verify` steps 1-7.<br>**DENY:**<br>- a context without an object;<br>- (K1) a read kind from an unresolved context, with or without a write generation; a read kind with a write generation on a resolved context; a write kind from a resolved context, and one with no write generation;<br>- (OD-AUZ-34) an unresolved `ObjectDelete` (selector `Current`, the marker-creating form);<br>- (OD-AUZ-33) a LIST context with `MetadataRead` and `LIST`, and `LIST` asked on a HEAD context;<br>- `ObjectPublish`;<br>- (K2) ops outside the kind, ops the kind allows but its row does not, and an operation that is not the kind's;<br>- (K8) a range outside the authorized range, an access class that is not the kind's, and a context minted by a storage kernel;<br>- (K3) an admission of another service, a holder that is not a storage worker, an all-zero device digest;<br>- (K4) ttl 0 and 300,001; `io` over 1,024 bytes.<br>**PRESERVE:**<br>- a resolved GET's token binds exactly the context's tenant, namespace, bucket, key and resolved generation, the range, operation, principal, policy generation, the holder and the guard digest; another session's key fails step 2 and the holder's next instance generation fails step 3b;<br>- a single-shot PUT's `ObjectStage` token (`STAGE \| PUBLISH`) binds the caller's write generation byte for byte and verifies for `STAGE` and `PUBLISH`, and is refused for another generation (step 5);<br>- a version DELETE (resolved) verifies at the holder and binds exactly that version; a HEAD `MetadataRead` and a single-object `ObjectRead` issue;<br>- a range inside the authorized range is bound exactly; a writer-fenced context binds its fencing counter, and one without a fence binds none; ttl 1, 300,000 and the 30,000 default; `io` of 1,024 bytes.<br>**Isolation, both halves:** two namespaces holding the same bucket ID and key each issue GET and PUT tokens naming their own namespace, and a token of one presented with the other's request facts is refused at step 5.<br>**K2 oracle:** the issuer's four operation codes equal SEAM-07's `S3OperationId::code()` (a kernel dev-dependency on nv-stx-s3), and its table has no `ObjectPublish` or LIST row.<br>**Byte oracle:** a fenced PUT and a ranged GET issued from kernel-minted contexts equal the vectors `token-kcap-put-stage-fenced` and `token-kcap-get-read-ranged` of the independent `tools/fixture-ref/capability_token_ref.py`.<br>**Falsification:** taking the namespace from a cached value instead of the context, dropping the operation check, the admission-service check or the range check, binding no fence, or accepting a write generation on an unresolved read each turn one case red.<br>**0.20 (OD-AUZ-34 (a)):** DENY `ct_auz_68_a_delete_without_a_version_id_is_refused`: a resolved `ObjectDelete` whose request named no version (selector `Current`), with and without a writer fence, is refused (red before 0.20: a 362-byte token was minted). PRESERVE `ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies`: the version DELETE comes from selector `Id(t)` resolved to `Versioned(t)` and from `Null` resolved to `Null`, issues and verifies at the holder, binding exactly that version, with the selector kept on the context; the existing resolved GET and HEAD from `Current` still issue. The fixture derives the version's public id from the request's selector, as a correct resolver does. Falsification: disabling K1's selector check turns the DENY red.<br>**0.26 (the issuer takes an `AcceptedDecision`, §3.11 "Kernel acceptance as built"):** the existing CT-AUZ-68 tests now take an `AcceptedDecision`. DENY `ct_auz_68_issue_refuses_an_acceptance_for_another_principal_scope_or_target` and `ct_auz_68_issue_refuses_an_acceptance_with_another_authority`: each is `AUZ_CAPABILITY_INVALID` with nothing minted | unit |
 | CT-AUZ-69 | (0.19; code and test owed with WP-D0-05 S4c-2; CT-AUZ-68 is K-CAP's, 0.18) The local root proof and the restricted session (§3.19 S4-1, S4-8, S4-14).<br>**DENY:**<br>- a `compile_fail` doctest proves that a `LocalRootProof` cannot be built by struct literal, `Default` or a public constructor outside `from_peer`, and that `from_peer` takes only the sealed peer credential, never `nv_stx_transport::local_ipc::peer::PeerCred` (whose fields are public);<br>- `from_peer` refuses a peer credential with uid 1000;<br>- `check-layers` refuses a normal (non-dev) edge that enables the test-only constructor's feature, and its S4c-2 call-site rule (SEAM-01, nv-stx's ruling P3) refuses a construction of the sealed credential outside nv-stx-net;<br>- the restricted session is refused a `node.admin` action outside OD-AUZ-35's set;<br>- a session issued at a generation other than the committed one fails the §3.7 equality.<br>**PRESERVE:**<br>- a uid-0 peer credential builds the proof, and both the consume and the renew accept it;<br>- the restricted session is allowed `/v1/me` and a `node.read-only` action;<br>- after a durable consume whose session issue failed, the account exists and a login with the new password succeeds.<br>**The later login (S4-14, "The restriction is the claim session's"):**<br>- DENY: on the same fixture, before admission, that password-login session obtains no production service credential, namespace grant or data key (INV-AUZ-34), is refused a cluster- or tenant-scope action (INV-AUZ-13), and cannot approve its own admission through a verifier it installed (INV-AUZ-47);<br>- PRESERVE: it carries `restriction = None` and is allowed the `node.admin` action that the restricted session was refused (the scope is OD-AUZ-36) | unit |
 
 ## 11 Related seams
@@ -2974,7 +3366,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | SEAM-17 management-api (MGT) | Routes, OpenAPI action requirements, `ProductDispatch(Authorization)` to CP-018 in nv-stx-storage over the SCC pair `ProductDispatch`/`ProductDispatchResult`, including the host-internal operation `internal.auz.evaluate` (§3.2.1, §3.21.1; cross-card reach OD-MGT-19), `/v1/auth`, `/v1/me`, `/v1/recovery`, `/dev/v1`; owns the token wire shape (§3.10.2), the first-node-administrator claim sequence and `POST /local/v1/node/claim` on `agent.mgmt.local` (§3.10.3), the `node-root` local principal (§3.10.4, OD-MGT-13), the CLI grammar (`--local --authority node`, groups `login`/`logout`/`me`/`user`/`role`/`identity`, §3.24) and the expanded identity `/s3-credentials` paths (§3.20); AUZ owns the session semantics and lifetimes behind them (OD-AUZ-14); every `RouteSpec.action` is `mgmt:` + `OperationName` (§3.9, OD-AUZ-09); `Audience` text forms include `Kms` and drop the retired `Dev` (OD-AUZ-18) | `ActionDescriptor`, error rendering, `LoginTransactionId` = `challenge_id`, `nvx1*_` token prefixes, `EnrollmentClaimId` |
 | SEAM-18 telemetry-audit (TEL) | Audit envelope and ordering, redaction, the kind registry `audit-kinds.v1.toml` to which AUZ contributes rows (§3.21) | `auz.*`, `s3.access.*`, `mgt.session.*`, `mgt.credential.*`, `mgt.break_glass.*` kinds; `auz-audit-details.v1.proto` |
 | SEAM-19 deployment-runtime (DEP) | Host-journal layout and record registry; AUZ is payload owner of `0x8060` `LocalAccountVerifier` and `0x0061` `SessionRevocation` and co-owner of `0x8012` `RecoveryPolicy` (§3.19) | `host-journal-auz.v1.cddl` |
-| SEAM-20 errors-retries (ERR) | Code registration and mapping; `AUZ_RATE_LIMITED` carries the `http = 429` override (registered in SEAM-20 0.16, AUZ 30); metadata quorum loss stays `MD_QUORUM_UNAVAILABLE` (OD-ERR-18) | `AUZ_*` codes |
+| SEAM-20 errors-retries (ERR) | Code registration and mapping; `AUZ_RATE_LIMITED` carries the `http = 429` override (registered in SEAM-20 0.16, AUZ 30); metadata quorum loss stays `MD_QUORUM_UNAVAILABLE` (OD-ERR-18), (0.26) on the §3.15 step-6 guard re-read too, where any other failed snapshot read is `AUZ_DEPENDENCY_UNAVAILABLE`; both are `RpcStatus` `AUTHORITY_UNAVAILABLE` (12) on the wire and both retryable (§6; SEAM-14 owner ruling, 6 November 2026, correcting the B6/#712 wording) | `AUZ_*` codes |
 | SEAM-21 admission-quotas (ADM) | Actor attribution after identity is established; pre-authentication budgets (`ADM_PREAUTH_BUDGET`, §6), checked before the §3.5.1 login-attempt throttle, which keys its source window on the encoded SEAM-21 `SourceKey` (OD-ADM-16) without a crate edge; `budget.extend` is `CapKind::BudgetExtend` (12, §3.15), which the storage kernel mints for its in-process CP-019 `InfraCatalog` under SEAM-21 OD-ADM-09 (b1) | `PrincipalId` in reservations; `CapKind::BudgetExtend` (12), OD-ADM-09 |
 | SEAM-22 kms-service (KMS) | Key-administrator role separation; nv-stx-kms never sees AUZ sessions or tokens: every `KmsAdminRequest` carries a `KmsAdminAssertion` that the KMS verifies itself (§3.20.1; OD-AUZ-27 shared with OD-KMS-15) | `namespace.key-admin`, `system.kms-admin`, `node.kms-officer`, `Audience::Kms(KeyAuthorityId)` |
 | SEAM-23 console-distribution (CON) | Console authority, device grants (`console:` + console operation name, §3.9), delegated node grant, console enrollment claims (`EnrollmentClaimId`, §3.2) | `node.console-delegate`, `ConsoleMgmt` audience |
@@ -3014,7 +3406,7 @@ valid credential or lease [ARCH] (MVP §18 L1291; PDE §6 L133; MKT §17 L761).
 | OD-AUZ-26 | Whether bucket creation gives the creator a data binding | (a) explicit, audited, revocable `data.full` binding created with the bucket (§3.9); (b) no data rights until an administrator grants them; (c) namespace-profile setting choosing (a) or (b) | (c) with default (a) for ordinary namespaces and (b) for Windows-mode namespaces, where the creator-owner ACEs of the inherited descriptor decide. Tension: management of a bucket never implies data rights (ADMIN §2 L87) and ownership does not confer every Windows read right (MKT §4 L139), against ordinary S3 expectations that a creator can use the bucket; confirm with the product owner | M0 |
 | OD-AUZ-27 | How nv-stx-kms learns that a `KmsAdmin` request is authorized, and the KMS administration role names (shared with SEAM-22 OD-KMS-15) | (a) a signed `KmsAdminAssertion` (§3.20.1) minted by the authority that evaluated the route, with `system.kms-admin` (System) and `node.kms-officer` (Node, KMS cards, host journal); (b) the KMS trusts the relaying agent's `PrincipalContext` (rejected: SEAM-22 §3.19 never accepts a role from the relay alone); (c) the KMS validates AUZ sessions itself (rejected: it has no access to the session store and tokens are opaque, OD-AUZ-14); (d) reuse `system.security-admin` for both roles | **Closed in draft (2 November 2026, WP-M0-19 S1, with SEAM-22 OD-KMS-15): (a).** The contract is on main: §3.20.1 `KmsAdminAssertion`, the roles, SEAM-13 §3.19.1 signing use `authz-assertion` (INV-ID-49), and SEAM-17's `KmsAdmin` relay over the KMS card's agent. The co-deciders SEAM-22 (nv-stx7) and SEAM-17 (nv-stx) agree, and SEAM-17 needs no change. The KMS signer check ships in code only with CT-ID-52 proving both halves: an `agent` leaf of another card, a `storage` leaf with node authority, or another signer is refused, and the KMS card's own `agent` leaf (node) and a `storage` leaf (cluster) are accepted (WP-M0-19 task 4). (a). The officer role is named `node.kms-officer`, not SEAM-22's `system.kms-officer`, because it is held at node authority on the KMS card so officers can act while TiKV or CP-023 are down; the signing key is the minter's `svc` leaf under the SEAM-13 §3.19.1 signing use `authz-assertion` (`agent` of the KMS card for node authority, `storage` hosting CP-018 for cluster authority; chain in the COSE `x5chain` header; no separate key purpose or ring); `Audience::Kms` text form from SEAM-17 | M0 with SEAM-22, SEAM-17, SEAM-13 |
 | OD-AUZ-28 | Guarding absence: how a decision binds a §3.12 guard key that has no record (SEAM-03 §3.16 `GuardRead::Absent`), so that creating the record conflicts with an in-flight decision or publication that read it as absent (write skew on creation, MVP §6 L498) | (a) an explicit `Absent` state in `PolicyGuardSet` (a DM-CBE tag, never generation 0), locked in the publication write set like a present key; (b) no guard is ever bound absent: (b1) every non-folder kind a data decision binds exists by construction, and (b2) creating or deleting a folder record bumps the nearest explicit ancestor's guard; (c) a per-bucket folder-catalog generation bound by every Windows-mode decision | (b), with these rules. **(1) Creation:** `NsPolicy` stripes are created with the namespace, `BucketPolicy` with the bucket and `Credential` with the credential, each at generation 1 (their keys carry fresh, never-reused IDs). `TenantMirror` is created with the namespace and `PrincipalMirror` with the principal's first membership in the namespace, each at the **current** administrative generation (`PrincipalStateGeneration`, the tenant policy generation), never at 1. Otherwise a delete and re-create would return the mirror to a value a live capability bound (ABA). **(2) Fencing against a pending propagation:** administrative and namespace writes are never atomic together (SEAM-03 §3.3), so creating a mirror is itself a SEAM-03 §3.13 two-step. Step 1 writes the principal's or tenant's administrative record, which serialises it with step 1 of every suspend, delete or reactivate, and records the pending namespace. Step 2 creates the mirror at the generation step 1 read. A propagation's namespace enumeration includes pending creations, and a mirror write never lowers the stored generation (it writes the maximum), so the two step-2 writes may land in either order. **(3) Absent reads:** `GuardRead::Absent` for kinds `0x0001`, `0x0002`, `0x0004`, `0x0005` and `0x0006` is malformed state: the read fails and the request is denied, as SEAM-03's missing-key rule already requires. A mirror deleted with the last membership therefore denies, as §3.11's membership check does. **(4) Folders:** creating or deleting a FolderSecurity record bumps, in the same transaction, the `guard_generation` (§3.14 `FolderSecurityRecord`; SEAM-03 §3.6 names it `policy_generation`) of the nearest explicit ancestor's FolderSecurity record as read in that transaction, or `BucketPolicy(bucket)` on all S stripes when there is none (16 writes, inside the 256-mutation budget). Every decision for a key under the prefix already binds that guard, so an in-flight publication conflicts. `Absent` on a `Folder` key means "no record at that prefix": it is not bound and never folded into a `PolicyGuardSet`. **(5) Not this OD:** nv-stx-lb still spends `ReadPolicyState` keys on discovering explicit ancestors, and a key about 26 folders deep overflows its 32-key cap next to the six fixed kinds. That discovery bound is a SEAM-03 decision. Why not (a): it needs one absent guard per ancestor prefix (unbounded in key depth), and it changes SEAM-02 §3.13b's bytes and the §3.15 capability digest. Why not (c): it serialises every folder change against every bucket write. The race is CT-AUZ-26 and SEAM-03 CT-MD-13, extended when this closes | M0 with SEAM-03 (write-set rules in §3.8, the §3.16 `Absent` rule, the ancestor-discovery bound) and SEAM-02 (no change under (b)) |
-| OD-AUZ-29 | (0.10, D35.2 addendum §4) Ring availability: nv-stx-storage holds the `s3-credential-seal` members only in memory (§3.8), so a storage restart while the ring holder (verifier and agent relay, SEAM-13 §3.19) is unreachable stops new S3 requests until re-delivery. (0.27) **Open residual, disclosed (XO ruling, 5 November 2026):** while the ring is unavailable, `derive` step 7's 503 tells an `Active` key from an unknown or revoked one before the signature (§3.8, the placement rule). Its owner is nv-stx7 (SEAM-14), and it must be decided before D9-4 or the first external-facing bed, whichever comes first. Closing it is SEAM-14's design choice, and it goes to the operator only if it needs spend or a scope change | **Availability:** (a) accept it: no local persistence, the strictest against a stolen disk; (b) a TPM-sealed local ring cache (sealed to PCRs and the node's `MK`, a SEAM-19 state-directory entry, valid only while its generation is current; **qualify in M0** NitroTPM policy); (c) several ring holders (verifier HA, SEAM-13 OD-ID-03), orthogonal to (a) and (b). **(0.27) The residual:** (r1) accept it as disclosed; (r2) a key-independent outage answer. While the ring is not delivered in full (any member of the current ring generation is missing, `VerifyOnly` members included), `derive` answers `AUZ_DEPENDENCY_UNAVAILABLE` before the lookup for every key, as step 3 does for trusted time. The condition is about the whole ring, never the member a record's `key_id` selects, because that is known only after the lookup. An unknown key then also gets 503 during an outage, and the "No recency oracle" refetch keeps a cached key alike. Its cost: unknown-key callers see 503, not 403, during an outage. A rotation that is missing only an old `VerifyOnly` member also stops every key, not just the keys sealed under it. Storage must know the ring's delivery state before it looks up. There is no spend | **Availability:** (a) with (c); (b) is the fallback if M0 shows the verifier's availability target cannot be met. This trades availability against at-rest exposure, so the operator decides. **The residual:** (r1) holds as the interim until decided; (r2) is recommended | **Availability:** M1 (operator). **The residual:** nv-stx7 (SEAM-14), before D9-4 or the first external-facing bed, whichever comes first (XO ruling, 5 November 2026) |
+| OD-AUZ-29 | (0.10, D35.2 addendum §4) Ring availability: nv-stx-storage holds the `s3-credential-seal` members only in memory (§3.8), so a storage restart while the ring holder (verifier and agent relay, SEAM-13 §3.19) is unreachable stops new S3 requests until re-delivery. (0.27) **Open residual, disclosed (XO ruling, 5 November 2026):** while the ring is unavailable, `derive` step 7's 503 tells an `Active` key from an unknown or revoked one before the signature (§3.8, the placement rule). Its owner is nv-stx7 (SEAM-14), and it must be decided before D9-4 or the first external-facing bed, whichever comes first. Closing it is SEAM-14's design choice, and it goes to the operator only if it needs spend or a scope change. (0.28) **The residual is decided at (r2) for the not-held case** (nv-stx7 under that XO ruling, 5 November 2026; §3.8 step 3a and CP-019's host gate): no ring held for the endpoint's scope answers every key 503 before the lookup. **What remains open of it:** the generation-skew window across storage members (a fresh key sealed under a new member answers 503 on a member that has not installed that generation; bounded to keys created during a delivery-skew window), which closes with SEAM-13's "deliver before seal" rule (§13). The availability half stays open for the operator | **Availability:** (a) accept it: no local persistence, the strictest against a stolen disk; (b) a TPM-sealed local ring cache (sealed to PCRs and the node's `MK`, a SEAM-19 state-directory entry, valid only while its generation is current; **qualify in M0** NitroTPM policy); (c) several ring holders (verifier HA, SEAM-13 OD-ID-03), orthogonal to (a) and (b). **(0.27) The residual:** (r1) accept it as disclosed; (r2) a key-independent outage answer. While the ring is not delivered in full (any member of the current ring generation is missing, `VerifyOnly` members included), `derive` answers `AUZ_DEPENDENCY_UNAVAILABLE` before the lookup for every key, as step 3 does for trusted time. The condition is about the whole ring, never the member a record's `key_id` selects, because that is known only after the lookup. An unknown key then also gets 503 during an outage, and the "No recency oracle" refetch keeps a cached key alike. Its cost: unknown-key callers see 503, not 403, during an outage. A rotation that is missing only an old `VerifyOnly` member also stops every key, not just the keys sealed under it. Storage must know the ring's delivery state before it looks up. There is no spend. (0.28) **(r2) as decided, narrowed to the ring's real shape:** the condition is that storage does not hold the delivered `s3-credential-seal` ring(s) that seal the endpoint namespace's records (today the cluster ring; a namespace's own ring where its policy requires one), never "any member missing": one ring arrives whole as one envelope (SEAM-13 §3.19), so a rotation missing only an old `VerifyOnly` member no longer stops every key. **The skew residual:** (s1) accept it as named; (s2) SEAM-13's "deliver before seal" rule | **Availability:** (a) with (c); (b) is the fallback if M0 shows the verifier's availability target cannot be met. This trades availability against at-rest exposure, so the operator decides. **The residual:** (0.28) decided at (r2) for the not-held case; the skew window: (s1) holds as the interim, (s2) is recommended | **Availability:** M1 (operator). **The residual:** (0.28) the not-held case decided by nv-stx7 (SEAM-14); the skew window with SEAM-13's rule (nv-stx7, SEAM-13 0.33), before D9-4 or the first external-facing bed, whichever comes first (XO ruling, 5 November 2026) |
 | OD-AUZ-30 | (0.14) What may a principal do at namespace scope when no authorization provider is selected (§3.11.1)? | (a) `s3:CreateBucket` for any namespace member, who becomes the owner; `s3:ListBuckets` filtered to owned buckets; everything else denied; (b) no bucket creation without a provider (S3 creation goes only through the management API); (c) also let namespace data roles act on every bucket | **Closed (0.14): XO ruling D38.1 (2026-11-03 14:2x), under operator directive D38 (13:1x), `PLANS/implementation/OPERATOR-DECISIONS.md`.** It is the XO's ruling, not the operator's words. With an explicit none, only the namespace owner (tenant root) may act at namespace level: `s3:CreateBucket`, becoming the bucket's owner. `s3:ListBuckets` is filtered per bucket to the caller's own buckets, and everything else is denied. This is a narrower (a): an ordinary member may not create buckets. (c) is refused, because it would make the core evaluate role bindings | M0 (operator) |
 | OD-AUZ-31 | (0.15) The activation-claim secret's text form (§3.19; S3d review F1). Today `token::issue_claim_secret` gives 43 base64url characters with no prefix, so a leaked claim secret is invisible to secret scanners, while every SEAM-17 §3.10.2 token has an `nvx1*_` kind prefix | (a) a kind prefix in the `nvx1` family, spelled by SEAM-17 §3.10.2 or §3.10.3 (owner nv-stx), with the parser, the vectors and the DENY test for an unprefixed form changed in the code PR after SEAM-17's; (b) keep the bare form | (a): SEAM-14 records only the requirement, a kind prefix that secret scanners can match; SEAM-17 assigns the spelling before the S4 remote consume route ships. The code is unchanged until then. (0.19) SEAM-17 0.16 §3.10.5 spells it `nvx1c_` + base64url(32 bytes). WP-D0-05 S4c-2 changes `token::issue_claim_secret`, its parser, the vectors and the DENY test for the bare form together, because the local `claim-info` already returns the secret | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) |
 | OD-AUZ-32 | (0.15) The `node_activation` claim's lifetime (§3.19 gate S4-4). SEAM-17 owns it (the `0x8023` field "expiry", §3.17.1 there [ARCH], MVP §18 L1340) but has not set one for kind 4, and any wall-clock expiry stored in the journal meets the untrusted card clock (OD-AUZ-05) | (a) no expiry for `node_activation`, with local renew as the recovery from a leaked or lost secret; (b) a lifetime bound to the boot, measured on the monotonic clock; (c) a wall-clock expiry checked only under trusted time | Recommended to SEAM-17: (b), a boot-bound lifetime on the monotonic clock: it keeps the expiry off the untrusted wall clock and satisfies MVP §18 L1340's expired-code check. (a) is not recommended: with no expiry a leaked secret stays valid until a local renew, against that check. SEAM-17 decides the value (owner nv-stx), and SEAM-14 sets no lifetime. AUZ's effect is fixed either way: an expired claim is refused like a consumed one (`AUZ_BOOTSTRAP_CLOSED`), no session is issued from it, and the remote consume route waits for SEAM-17's answer. (0.19) SEAM-17 0.16 carries the decision as OD-MGT-37, default (b), and notes that the local consume uses no secret, so the lifetime binds only the remote consume | DEV-0, before the WP-D0-05 S4 remote consume route ships (with SEAM-17) |
@@ -3073,8 +3465,21 @@ router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md
      list, and the lb never revokes because of a client action, so no client can fill a shared lb ↔ storage session's
      list. The list keeps every revocation for the session's lifetime, so a full list costs a teardown: availability,
      never safety.
-   - nv-stx8 (P5-3d-3): the request-context mint binds `Credential(c)` at the evidence's `CredentialGeneration`
-     (§3.8, CT-AUZ-26).
+   - nv-stx8 (P5-3d-3): `Credential(c)` at the evidence's `CredentialGeneration`; (0.26) the kernel's acceptance,
+     which precedes the request-context mint, binds it (§3.8, §3.11, CT-AUZ-26).
+
+   (0.26) Open requests from this version:
+   - nv-stx (SEAM-03): a one-call stripe read, so that nv-stx-lb need not read `ReadPolicyState` twice (§3.11 "Kernel
+     acceptance as built"). Decide by: before the first P5-3d performance measurement. Until then the §15 target "Guard
+     reads per data request" is not met (2 reads on the happy path, up to 4).
+   - nv-stx and nv-stx5 (SEAM-03, CP-019): the membership's active state in the `PrincipalMirror` facts (SEAM-03 0.32),
+     which owes credential binding check 4's DENY and PRESERVE (§3.8 K-AUTH); `CredentialAnswer` `principal_kind` and
+     `principal_home` from the namespace mirror are the (0.27) request below.
+   - SEAM-03 and CP-023: the `BucketPolicy` bump on a bucket owner change (§3.12).
+   - nv-stx (SEAM-01, optional): a sealed evidence-to-facts constructor with a call-site rule, closing the K1 residual
+     (§3.8 K-AUTH).
+   - #699 (nv-stx-storage's `currency.rs`, a consumer change): it refuses a guard-digest mismatch `AUZ_CAPABILITY_INVALID`, never stale
+     (§3.15 "Guard-set carriage").
 
    (0.27) Open requests from this version:
    - SEAM-03 (nv-stx, nv-stx5): `CredentialAnswer` gains `principal_kind` (SEAM-02 `PrincipalKind`) and
@@ -3082,10 +3487,70 @@ router skill `nv-stx-seams` and `.claude/skills/nv-stx-seam-authn-authz/SKILL.md
      credential binding check 4 reads, at the answer's read timestamp (§3.8 "The principal's kind and home"). Also,
      SEAM-03 §3.16 item (d)'s "like the stale-endpoint rule of item (c)" points at a rule item (c) does not state;
      this seam states the lb's `AUZ_SERVICE_NOT_ASSIGNED` re-read itself (§6).
-   - SEAM-19 §3.11 (the per-role readiness model) and SEAM-12 §3.11.1 (`lb.readiness`): while the principal
-     kind-and-home interim holds (§3.8), nv-stx-lb is not ready for S3 work. Record it as an lb not-ready condition.
-     SEAM-11 (nv-stx5, nv-stx3) stays a reader: it declares no readiness type, OD-TOP-25 is only the crate home of
-     those types, and its §3.9 already takes a not-ready role out of selection (nv-stx5, #710 review).
+   - SEAM-19 §3.11 (the per-role readiness model; nv-stx, nv-stx3) and SEAM-12 §3.11.1 (`lb.readiness`; nv-stx8,
+     nv-stx): while the principal kind-and-home interim holds (§3.8), nv-stx-lb is not ready for S3 work. Record it
+     as an lb not-ready condition: (0.28) SEAM-19 §3.11 `DataReady` false plus SEAM-12 `lb.readiness`
+     `AuthorityInvalid`. nv-stx carries both in its SEAM-19 and SEAM-12 follow-ups. SEAM-11 (nv-stx5, nv-stx3) stays
+     a reader: it declares no readiness type, OD-TOP-25 is only the crate home of those types, and its §3.9 already
+     takes a not-ready role out of selection (nv-stx5, #710 review).
+
+   (0.28) Open requests from this version (owners from `tools/build-train/seam-owners.toml`):
+   - SEAM-13 (nv-stx7): (a) a "deliver before seal" rule: a new `s3-credential-seal` member is used to seal only
+     after every `storage/q/cp-019` recipient has installed its generation, which closes the generation-skew residual
+     (§3.8 "Step 7 under a held ring"); (b) §3.19 rule 5: an envelope whose generation equals the installed
+     (persisted) one re-installs the members after a restart, rather than "changes nothing". Both are D1 and D2 of
+     the SEAM-13 0.33 plan; keep the two plans in step.
+   - SEAM-07 (nv-stx8): INV-S3-03 ("else `403` without detail") and the body validator's "another namespace is
+     `AUZ_NAMESPACE_MISMATCH` (binding check 2)" follow §3.8's check 2: a `LookupCredential` answer for another
+     namespace is the unknown-key answer, never cached and never a binding answer (site 3 of the placement rule).
+     #701 3b moves the lb code (`signing.rs` `AUZ_NAMESPACE_MISMATCH`) and its test. MVP §6 L448 requires agreement
+     only, so no [ARCH] statement moves.
+   - SEAM-03 (nv-stx5, nv-stx): (a) a `source_bucket` in `ReadPolicyState`, so check 6 can admit a COPY whose source
+     is inside `r.buckets` (§3.8 check 6); (b) cp-019's storage-side refusal of an answer for another namespace
+     (`lookup_credential`'s `check_namespace` guard, today `AUZ_SERVICE_NOT_ASSIGNED`): whether it becomes the
+     unknown-key answer too, so both halves of that fault render alike; not changed here without that answer;
+     (c) answered in this change: SEAM-03 0.31 (number registered by the XO; nv-stx5 and nv-stx approve as owners)
+     writes CP-019's host gate as `LookupCredential` step 5, a refusal for a ring not held before any read, and the
+     unknown-key answer plus alarm for a malformed or foreign-owned `0x08` (was `AUZ_DEPENDENCY_UNAVAILABLE`) into
+     SEAM-03 §3.16 and CT-MD-60. Both follow the principle nv-stx agreed as SEAM-03 owner, and the cp-019 lines are
+     in this change for nv-stx's review.
+   - SEAM-18 (nv-stx3): the audit kind `auz.credential.seal_integrity_failed` (code `0x00010003`, stream
+     `infrastructure`, requirement A1, `owner_seam = "SEAM-14"`) with the counter
+     `nvstx_auth_credential_integrity_faults_total{reason}`, and, for the lb's check-2 fault (site 3, #701), the kind
+     `auz.peer.namespace_mismatch` (`0x00010004`) with the counter `nvstx_auth_peer_namespace_mismatch_total{path}`
+     (subsystem token `auth`). Accepted by nv-stx3 as SEAM-18 owner on 5 November 2026 and owed in a later SEAM-18
+     version whose number the XO assigns. Until it lands, the interim of §3.8 "The integrity alarm" holds, and no code
+     uses either counter's name.
+
+   (0.29) Open requests from this version (owners from `tools/build-train/seam-owners.toml`):
+   - SEAM-18 (nv-stx3), for the kind and counter of the 0.28 request; accepted by nv-stx3 as SEAM-18 owner on
+     6 November 2026 for SEAM-18 0.16 (pending): (i) kind 1 (`auz.credential.seal_integrity_failed`) gets a
+     per-window bound like kind 2's: 64 events per reason per 60 s window, then one overflow event per (reason,
+     window) carrying `overflow_count`, so at most (64 + 1) × 3 = 195 kind-1 events per 60 s per node with today's
+     three reasons, whatever the store holds; (ii) `reason` is in the dedupe key, and the reason set is open: registered in
+     the row, append-only, with 0 refused and an unknown code malformed; (iii) admission never gates or changes the
+     answer, so a storage audit reserve-full refusal reachable only by a faulty record is never a key-specific 503
+     (the §3.9 exemption, recorded in the row); (iv) the operator-only locator of a record that did not decode is
+     0.16's `record_fingerprint` (the first 8 bytes of SHA-256 over the stored record's metadata key), which CP-019's
+     interim already writes (§3.8 "Interim"). The cp-019 interim does not implement the window bound of (i): SEAM-18's
+     producer does, when the interim becomes the A1 admission.
+   - SEAM-03 (nv-stx, nv-stx5), to fold into SEAM-03 0.32 (pending), which edits that step list anyway, rather than a
+     third SEAM-03 number: (a) a pointer from §3.16 `LookupCredential` step 5 (the host gate) to this seam's
+     generation-skew residual: a held ring passes step 5 and can still answer 503 for one record (§3.8 "Step 7 under a
+     held ring, and the residuals"); (b) SEAM-03's "deduplicated per record in a 1,024-entry set" (§3.16, L2163-2164
+     at this change's base) and CT-MD-60's "raise the integrity alarm once per record" become "per record and
+     reason", following §3.8's interim rate rule. Both stay true as written today and are only less precise.
+   - SEAM-08 (nv-stx, nv-stx8), for §3.15 "The `PUBLISH` re-run" point 5: (a) the `ExecutionGeneration` draw as the
+     SEAM-08 owner ruled it on 6 November 2026, owed to SEAM-08's next version: the §3.8 checks run in full first, and
+     a `Dispatch` failing one creates no execution, draws no generation, touches no dedupe entry and returns no
+     `Accepted`; the §3.9 dedupe runs against the verified request only, and a duplicate attaches to the existing
+     execution and `ExecutionRef`, draws nothing, and is refused without attaching when its token fails `verify`;
+     only a new execution draws, atomically with inserting it and before `Accepted`, strictly increasing per worker
+     instance with a gap allowed when a later failure comes before `Accepted`; (b) the per-capability revoke frame
+     (`CapRevoke`), owed, so that a revocation reaches an in-flight re-run without a session close; (c) ruled by the
+     SEAM-08 owner on 6 November 2026, owed to SEAM-08's next version: a `GOAWAY` `REVOKED` has drain budget 0, which
+     the receiver enforces whatever was sent; both sides wipe the session key and reconcile open streams under their
+     fences; `DRAIN` keeps its budget (§3.15 point 5, "Revocation's reach").
 6. When a change touches an architecture decision (for example the authentication/authorization split or the
    role hierarchy), raise it for the architecture plan; seam agents do not edit `PLANS/architecture/*.md` without
    that explicit instruction.
@@ -3225,7 +3690,10 @@ follow the same append-only rule.
 | (0.22) The claim attempt budget is the remote consume's only; the two replay renderings of a secret-bearing route; what `AUZ_SECRET_ALREADY_DELIVERED` answers (§3.5.1, §3.7, §6, OD-AUZ-37) | ADMIN §3 L97 (secrets returned once), L100 (repeated requests recover the same result); SEAM-17 §3.9 `secret_not_replayed`, §3.10.5, §3.17.1, INV-MGT-30; SEAM-20 §3.16; nv-stx7's #649/#650 review notes of 5 November 2026; nv-stx's OD-AUZ-37 ruling (a) as SEAM-20 co-owner, 5 November 2026 |
 | (0.23) The Windows descriptor core: the `Sid` shape, the binary-form acceptance rules, the encoder layout, the access-check details (empty DACL and the owner's implicit rights, `OWNER RIGHTS`, creator placeholders, generic mapping, no privilege, no traverse bypass) (§3.14, §10 CT-AUZ-22/-23) | MVP §13 L979-L983, L991; MS-DTYP §2.4 and §2.5.3.2 as read, qualify (DEV-3 §9 Q10); open-source layout witnesses impacket 0.12.0 `ldaptypes.py` and Linux v6.8 `fs/smb/client/cifsacl.h`; XO register of 5 November 2026 (WP-D3-07 S1) |
 | (0.25) The owed rules: the `PUBLISH` re-run (step 4 once; the step-7 list kept for the session's lifetime, never evicted); expiry at the head and withdrawal at publication through `Credential(c)`; the 409 on a reused key; the `0x8060` equal-generation order; the `0x0061` fold rule; previous-boot node sessions always rejected (§3.7, §3.8, §3.12, §3.15, §3.19, §10 CT-AUZ-01/-04/-26/-62) | nv-stx7's D9-3 Q4 ruling and #673 rulings (5 November 2026); nv-stx's t3c-2 notes on `0x8060`/`0x0061`; MVP §3 L206 (compaction keeps required security records), L278 (known revocation stops new grants); SEAM-05 G2; SEAM-20 §3.13, §3.16, INV-ERR-24; OD-AUZ-05 (b); `crates/nv-stx-auth/src/local/password.rs` `needs_rehash` and `session.rs` boot-bound expiry |
+| (0.26) The kernel's acceptance of an S3 decision and the guard set it binds: K-AUTH `S3AuthorityInput::bind` and `from_s3`, credential binding checks 4 and 6, `accept_decision` and the sealed `AcceptedDecision`, the issuer taking the acceptance, the owner-only coverage, the set's namespace, the `BucketPolicy` owner-change bump, the guard-set carriage and holder step 6 (§3.8, §3.11, §3.12, §3.15, §10 CT-AUZ-19/-26/-68, §13) | MVP §13 L977 (the decision bound to principal, action, target and policy generation, validated by the kernel at use); MVP §6 L448 (credential, endpoint and namespace agree), L498 (the shared guard with publication), L500 (no stale authorization; quorum loss fails); MVP §9 L613; nv-stx7's rulings of 5 November 2026 and SEAM-14 0.27; nv-stx's B4 ruling; nv-stx6's SEAM-08 0.14 ruling (`Dispatch.policy_guards`, field 13); SEAM-03 §3.16 `ReadPolicyState` |
 | (0.27) Credential binding check 6 (`None` is the only unrestricted credential; every bucket and every action of a request inside `Some(r)`, a COPY's source included; an empty list matches nothing; a no-bucket operation fails; applied by nv-stx-lb after `ReadPolicyState` and before any evaluator, which neither applies nor widens it); which checks may run before the signature (the same answer for every key, or the unknown-key answer byte for byte); the lb's one `ReadPolicyState` re-read; the principal's kind and home only from `CredentialAnswer`, no mint until SEAM-03 carries them (§3.8, §3.10 L2, §3.11, §3.11.1 rule 10, §6, §13) | MVP §6 L448 (namespace-bound S3 credentials); ADMIN §1 L17 (the kernel's identity binding and capability ceilings); ADMIN §2 L89 (grants never combined across tenants); MVP §6 L450 (COPY and upload-part-copy resolve both buckets in the selected namespace), §7 L528 (source-read and destination-write permissions validated separately); SEAM-03 §6 `MD_GUARD_KEY_UNKNOWN`; SEAM-07 OD-S3-22, CT-S3-49, CT-S3-50; nv-stx7's #701 review (comment 6654596386) and rulings to nv-stx8, 5 November 2026; the XO's order of 3 November 2026 (the `AUZ_SERVICE_NOT_ASSIGNED` re-read) |
+| (0.28) The ring outage closed at OD-AUZ-29 (r2) for the not-held case (`derive` step 3a; CP-019's host gate before any read); a fault confined to one record answers exactly like an unknown key (`AuthError::SealIntegrity`; a malformed or foreign-owned `0x08`; check 2 in the lb), classified by cause, with the interim integrity alarm; the generation-skew residual; step 6 unreachable from #701; check 6 and a COPY's source bucket; the readiness request corrected (§3.1, §3.8, §6, §10 CT-AUZ-16/-61, §12 OD-AUZ-29, §13) | ADMIN §3.1 L126 (no existence disclosure before authentication); MVP §6 L448; SEAM-13 §3.19 (one ring, one envelope; rule 5; the purpose table); XO ruling of 5 November 2026 (OD-AUZ-29's residual is nv-stx7's design choice); the principle agreed with nv-stx as SEAM-03 owner, 5 November 2026, and nv-stx's option (i) for step 7 (#710 re-approval and follow-up); nv-stx3's interim alarm ruling as SEAM-18 owner, 5 November 2026; cp-021-s3 `adapter.rs` L234 and L682 and `sigv4/mod.rs` L482 at origin/main `acb03212`; SEAM-19 §3.11 `DataReady`; SEAM-12 `lb.readiness` `AuthorityInvalid` |
+| (0.29) The #716 follow-ups: the integrity alarm deduplicated per record and reason, one in-process counter per reason, the `record_fingerprint` locator of a record that did not decode, kind 1's window bound and the reserve-full exemption asked of SEAM-18; the host gate's adapter-wide transition flag (read-only healthy path, scope keying owed with namespace rings); the principal's membership state in `CredentialAnswer` and check 4's `Inactive` refusal; check 2's alarm names the endpoint's namespace and, on the cache path, the answer's; the step-5 skew pointer and "per record and reason" asked of SEAM-03; the `PUBLISH` re-run's API (two doors over one core, `StagePass` bound at `take_stage_pass`, `reverify_publish`'s contract, duplicates and the `ExecutionGeneration` draw cited from SEAM-08, revocation's reach) and CT-AUZ-62's owed cases (§3.8, §3.15, §10 CT-AUZ-61/-62, §13) | nv-stx's #716 review F1-F7 (comment 6658726085, 6 November 2026) and nv-stx5's two #716 LOWs; the XO's scope widening (T10) and D9-3b's final names, cases and mutant labels (nv-stx6, plan §21.2 at `385d59a4d`), 6 November 2026; the SEAM-08 owner ruling on the `ExecutionGeneration` draw (nv-stx, 6 November 2026, owed to SEAM-08's next version); the coordinator's ruling on a pass mismatch (`security_event`), 6 November 2026; SEAM-08 §3.5, §3.6 rule 11, §3.9, §3.19, CT-RPC-16; nv-stx3's F1/F2 rulings as SEAM-18 owner for SEAM-18 0.16 (pending), 6 November 2026; SEAM-03 0.32 (nv-stx, pending); the coordinator's #701 3e re-review LOW-4; SEAM-03 §3.4 (the `0x08` key layout) |
 
 ## Changelog
 

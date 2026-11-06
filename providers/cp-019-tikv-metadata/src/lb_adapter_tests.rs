@@ -365,8 +365,41 @@ fn deny_a_lost_store_is_its_failure_class_never_unknown() {
     );
 }
 
+/// What an error renders as on the wire, field for field: the SEAM-20 `ErrorStatus` (the only `ErrorStatus` a C2
+/// refusal carries), its `Display` and its `Debug`. Two refusals with equal triples are indistinguishable to the lb.
+fn wire_form(e: &NvStxError) -> (nv_stx_errors::map::rpc::ErrorStatus, String, String) {
+    (e.to_status(), format!("{e}"), format!("{e:?}"))
+}
+
+/// The unknown key's refusal at endpoint 0x45, the reference every per-record fault must equal.
+fn unknown_key_refusal(a: &Adapter) -> NvStxError {
+    lookup(a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ")).expect_err("unknown")
+}
+
+/// (SEAM-14 0.29, F6) An Active, unexpired key of namespace A (credential 0x4A, unused elsewhere) that a fault test
+/// plants beside its faulty record.
+const HEALTHY_AKID: &str = "NXHHHHHHHHHHHHHHHHHH";
+
+/// `store()` plus [`HEALTHY_AKID`]'s coupled rows.
+fn store_with_a_healthy_key() -> MemPolicyStore {
+    let mut m = store();
+    let r = record(
+        scope(0x11, 0x22),
+        HEALTHY_AKID,
+        0x4A,
+        CredentialState::Active,
+    );
+    for (k, v) in credential_rows(&r).unwrap() {
+        m.insert(k, v);
+    }
+    m
+}
+
 #[test]
 fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
+    // (SEAM-14 0.28, T8 site 2; ruled by nv-stx as SEAM-03 owner, 5 November 2026) a fault confined to one record now
+    // answers exactly like an unknown key, never AUZ_DEPENDENCY_UNAVAILABLE: only an existing key can have such a
+    // record, so a 503 here was an existence oracle. It still fails closed: the record is never used
     let _g = credential_callsite();
     let a_scope = scope(0x11, 0x22);
     let key = S3CredentialKey {
@@ -374,26 +407,62 @@ fn deny_malformed_or_foreign_owned_credential_state_fails_closed() {
     }
     .encode_in(&a_scope)
     .unwrap();
+    // (SEAM-14 0.29, F6) PRESERVE: an Active key in the same store as the faulty record derives the oracle's key after
+    // the fault, on the same adapter, so a fault that poisoned the store or the adapter would show here
+    let derives_after_the_fault = |a: &Adapter| {
+        let bytes = lookup(a, &lb(), &request(0x45, 7, HEALTHY_AKID)).unwrap();
+        let ans = wire::decode_credential_answer(&bytes, &a_scope.namespace).unwrap();
+        assert_eq!(
+            ans.k_signing.expose(),
+            &*sigv4_signing_key(&secret(), DATE, REGION)
+        );
+        assert_eq!(
+            ans.credential.id,
+            CredentialId::from_bytes([0x4A; 16]).unwrap()
+        );
+    };
     // (1) a value that is not a value
-    let mut m = store();
+    let mut m = store_with_a_healthy_key();
     m.insert(key.clone(), vec![0x4D, 0x44, 0x00]);
     let a = adapter_over(m);
-    assert_eq!(
-        code(lookup(&a, &lb(), &request(0x45, 7, AKID))),
-        auz::AUZ_DEPENDENCY_UNAVAILABLE
-    );
+    let malformed = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("malformed");
+    assert_eq!(malformed.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(wire_form(&malformed), wire_form(&unknown_key_refusal(&a)));
+    assert_eq!(a.integrity_alarm().faults(), 1, "the alarm counted it");
+    // (0.29, F4) counted under its own reason only
+    let alarm = a.integrity_alarm();
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 0);
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 0);
+    derives_after_the_fault(&a);
     // (2) namespace B's record planted at namespace A's key: the owner stamp refuses it (INV-MD-05)
     let b_rec = record(scope(0x11, 0x23), AKID, 0x43, CredentialState::Active);
     let rows = credential_rows(&b_rec).unwrap();
-    let mut m = store();
+    let mut m = store_with_a_healthy_key();
     m.insert(key, rows[0].1.clone());
     let a = adapter_over(m);
+    let foreign = lookup(&a, &lb(), &request(0x45, 7, AKID)).expect_err("foreign-owned");
+    assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(wire_form(&foreign), wire_form(&unknown_key_refusal(&a)));
+    assert_eq!(a.integrity_alarm().faults(), 1);
+    let alarm = a.integrity_alarm();
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 0);
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 0);
+    // PRESERVE pair: another key of the same namespace in the same store keeps its own answer, and the untouched store
+    // answers the planted key
     assert_eq!(
-        code(lookup(&a, &lb(), &request(0x45, 7, AKID))),
-        auz::AUZ_DEPENDENCY_UNAVAILABLE
+        code(lookup(&a, &lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
+        auz::AUZ_CREDENTIAL_REVOKED
     );
-    // PRESERVE pair: the untouched store answers
-    lookup(&adapter(), &lb(), &request(0x45, 7, AKID)).unwrap();
+    derives_after_the_fault(&a);
+    let healthy = adapter();
+    lookup(&healthy, &lb(), &request(0x45, 7, AKID)).unwrap();
+    assert_eq!(
+        healthy.integrity_alarm().faults(),
+        0,
+        "no alarm without a fault"
+    );
 }
 
 // --- part 2b: the sealed fixture and the #493 review follow-ups -----------------------------------------------------
@@ -736,8 +805,9 @@ impl tracing::Subscriber for ErrorLog {
 
 #[test]
 fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
-    // namespace B's record planted at namespace A's key (an invariant break): refused and recorded with the endpoint
-    // and the code only, never the access key ID or a secret byte
+    // namespace B's record planted at namespace A's key (an invariant break): refused and recorded with IDs and the
+    // reason only (nv-stx3's interim SEAM-18 field set, 5 November 2026), never the access key ID or a secret byte.
+    // (SEAM-14 0.28, T8 site 2) the answer is the unknown key's, no longer AUZ_DEPENDENCY_UNAVAILABLE
     let _g = credential_callsite();
     let key = S3CredentialKey {
         access_key_id: AKID.as_bytes().to_vec(),
@@ -752,17 +822,61 @@ fn follow_up_foreign_owned_credential_state_is_recorded_without_the_key() {
     ))
     .unwrap();
     let mut m = store();
-    m.insert(key, foreign[0].1.clone());
+    m.insert(key.clone(), foreign[0].1.clone());
     let a = adapter_over(m);
     let log = std::sync::Arc::new(ErrorLog::default());
     let r = tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
         lookup(&a, &lb(), &request(0x45, 7, AKID))
     });
-    assert_eq!(code(r), auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    assert_eq!(code(r), auz::AUZ_CREDENTIAL_UNKNOWN);
     let events = log.0.lock().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     let e = &events[0];
-    assert!(e.contains("endpoint=") && e.contains("code="), "{e}");
+    // (SEAM-14 0.29, F3) the operator-only locator, SEAM-18 0.16's record_fingerprint: the first 8 bytes of SHA-256
+    // over the stored 0x08 key bytes. Second source for the key bytes (so a shared builder fault cannot hide): SEAM-03
+    // §3.4's layout, 01 30 ‖ tenant ‖ namespace ‖ family 08 ‖ esc(akid), where esc of a key with no 0x00 is the key
+    // then 00 01
+    let mut layout = vec![0x01, 0x30];
+    layout.extend_from_slice(&[0x11; 16]);
+    layout.extend_from_slice(&[0x22; 16]);
+    layout.push(0x08);
+    layout.extend_from_slice(AKID.as_bytes());
+    layout.extend_from_slice(&[0x00, 0x01]);
+    assert_eq!(key, layout, "the stored key's bytes");
+    // the oracle is aws-lc-rs's SHA-256 here, never the adapter's helper
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &layout);
+    let want: String = digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(want.len(), 16);
+    assert!(
+        e.contains(&format!("record_fingerprint=\"{want}\";")),
+        "{e}"
+    );
+    // never the access key ID's own hash prefix either
+    let akid_digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, AKID.as_bytes());
+    let akid_hex: String = akid_digest.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(!e.contains(&akid_hex), "{e}");
+    assert_eq!(
+        a.integrity_alarm()
+            .faults_for(IntegrityReason::ForeignOwner),
+        1
+    );
+    assert!(e.contains("faults=1;"), "{e}");
+    assert!(
+        e.contains("reason=\"foreign_owner\"")
+            && e.contains("tenant_id=")
+            && e.contains("namespace_id=")
+            // the record did not decode: its credential ID and generation are absent, never guessed
+            && !e.contains("credential_id")
+            && !e.contains("credential_generation"),
+        "{e}"
+    );
     assert!(!e.contains(AKID) && !e.contains("NXAAAA"), "{e}");
     // the secret's text form never reaches the record either
     let text = nv_stx_auth::s3cred::secret_text(&secret());
@@ -776,6 +890,406 @@ fn follow_up_signing_key_from_bytes_copies_exactly() {
     assert_eq!(k.expose(), &*src);
     // the source stays with its owner (here a Zeroizing, wiped when it drops)
     assert_eq!(src[0], 0x2a);
+}
+
+// --- SEAM-14 0.28: the ring outage (OD-AUZ-29 (r2)) and the per-record integrity faults (T7, T8) ----------------------
+
+/// The adapter over `store` with the `s3-credential-seal` ring `members` (empty: no ring held).
+fn adapter_with_ring(store: MemPolicyStore, members: Vec<(u32, [u8; 32])>) -> Adapter {
+    LbAdapter::new(AdapterPorts {
+        endpoints: Endpoints,
+        assignments: Assignments,
+        store,
+        guards: (),
+        opener: RingSecretOpener::new(
+            members
+                .into_iter()
+                .map(|(id, k)| (id, zeroize::Zeroizing::new(k))),
+        )
+        .unwrap(),
+        clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
+        ring: (),
+        holders: (),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+    })
+}
+
+#[test]
+fn lookup_credential_without_a_ring_answers_every_key_alike_before_any_read() {
+    // DENY: no s3-credential-seal ring held (RingSecretOpener::new([]), a storage restart before re-delivery): an
+    // active, a revoked, an unknown and a malformed key ID answer the same AUZ_DEPENDENCY_UNAVAILABLE, and the store
+    // opened no snapshot (the host gate precedes read_credential; derive's own step 3a alone would still read)
+    // (0.29) it reaches the outage warn callsite, so it takes the callsite lock with the transition test below
+    let _g = credential_callsite();
+    let a = adapter_with_ring(store(), vec![]);
+    let keys = [
+        AKID,
+        "NXRRRRRRRRRRRRRRRRRR",
+        "NXZZZZZZZZZZZZZZZZZZ",
+        "nxaaaaaaaaaaaaaaaaaa",
+    ];
+    let refusals: Vec<NvStxError> = keys
+        .iter()
+        .map(|k| lookup(&a, &lb(), &request(0x45, 7, k)).expect_err("no ring"))
+        .collect();
+    for (k, e) in keys.iter().zip(&refusals) {
+        assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE, "{k}");
+        assert_eq!(wire_form(e), wire_form(&refusals[0]), "{k}: one answer");
+    }
+    assert_eq!(reads(&a), 0, "no snapshot: nothing was read for any key");
+    assert_eq!(
+        a.integrity_alarm().faults(),
+        0,
+        "an outage is not an integrity fault"
+    );
+    // the acceptance rule still answers first: an unassigned member is refused as before, not with the outage answer
+    assert_eq!(
+        code(lookup(
+            &a,
+            &peer(0x4D, ServiceRole::Lb),
+            &request(0x45, 7, AKID)
+        )),
+        auz::AUZ_SERVICE_NOT_ASSIGNED
+    );
+    // PRESERVE: the same store with the one-member ring keeps every key's own answer
+    let a = adapter_with_ring(store(), vec![(1, RING_KEY)]);
+    let bytes = lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, "NXZZZZZZZZZZZZZZZZZZ"))),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, "NXRRRRRRRRRRRRRRRRRR"))),
+        auz::AUZ_CREDENTIAL_REVOKED
+    );
+    assert_eq!(
+        code(lookup(&a, &lb(), &request(0x45, 7, "nxaaaaaaaaaaaaaaaaaa"))),
+        auz::AUZ_CREDENTIAL_UNKNOWN
+    );
+}
+
+/// A test-only subscriber recording every WARN event's fields as text (the outage transition warn).
+#[derive(Default)]
+struct WarnLog(std::sync::Mutex<Vec<String>>);
+
+impl tracing::Subscriber for WarnLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        if *e.metadata().level() == tracing::Level::WARN {
+            let mut f = Fields(String::new());
+            e.record(&mut f);
+            self.0.lock().unwrap().push(f.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A ring holder the test can drop and re-deliver: `holds_ring` reads `held`, `open` forwards to the one-member ring
+/// (the trait has no default for `holds_ring`, so nothing here can fail open by omission).
+struct Toggle {
+    held: core::sync::atomic::AtomicBool,
+    inner: RingSecretOpener,
+}
+
+impl SecretOpener for Toggle {
+    fn holds_ring(&self, _scope: NamespaceScope) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+    fn open(
+        &self,
+        scope: NamespaceScope,
+        credential_id: CredentialId,
+        sealed: &SealedSecret,
+    ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
+        self.inner.open(scope, credential_id, sealed)
+    }
+}
+
+type ToggleAdapter =
+    LbAdapter<Endpoints, Assignments, MemPolicyStore, (), Toggle, FixedClock, (), ()>;
+
+fn toggle_adapter() -> ToggleAdapter {
+    LbAdapter::new(AdapterPorts {
+        endpoints: Endpoints,
+        assignments: Assignments,
+        store: store(),
+        guards: (),
+        opener: Toggle {
+            held: core::sync::atomic::AtomicBool::new(true),
+            inner: RingSecretOpener::new([(1, zeroize::Zeroizing::new(RING_KEY))]).unwrap(),
+        },
+        clock: FixedClock(date_start_ms(DATE).unwrap() + 3_600_000),
+        ring: (),
+        holders: (),
+        cluster: nv_stx_types::id::ClusterId::from_bytes([0xC1; 16]).unwrap(),
+    })
+}
+
+/// Runs one `LookupCredential` per step with the ring held (`true`) or not (`false`), and returns the WARN events.
+/// Every not-held step answers 503 and every held step derives the oracle's key.
+fn ring_outage_warns(steps: &[bool]) -> Vec<String> {
+    let a = toggle_adapter();
+    let log = std::sync::Arc::new(WarnLog::default());
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        for (i, held) in steps.iter().enumerate() {
+            a.ports().opener.held.store(*held, Ordering::SeqCst);
+            let r = run(a.lookup_credential(&lb(), &request(0x45, 7, AKID)));
+            if *held {
+                let bytes = r.unwrap_or_else(|e| panic!("step {i}: held ring refused: {e}"));
+                let ans =
+                    wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+                assert_eq!(
+                    ans.k_signing.expose(),
+                    &*sigv4_signing_key(&secret(), DATE, REGION),
+                    "step {i}"
+                );
+            } else {
+                assert_eq!(
+                    code(r),
+                    auz::AUZ_DEPENDENCY_UNAVAILABLE,
+                    "step {i}: no ring held"
+                );
+            }
+        }
+    });
+    log.0.lock().unwrap().clone()
+}
+
+#[test]
+fn the_ring_outage_warns_once_per_transition_into_the_no_ring_state() {
+    // (SEAM-14 0.29, F7) the host gate's flag: held → missing → missing → held → missing → missing is two transitions
+    // into the no-ring state, so exactly two warns, never one per refused request and never one per outage only
+    let _g = credential_callsite();
+    let events = ring_outage_warns(&[true, false, false, true, false, false]);
+    assert_eq!(events.len(), 2, "{events:?}");
+    for e in &events {
+        assert!(e.contains("reason=\"ring_not_held\""), "{e}");
+        assert!(!e.contains(AKID), "{e}");
+    }
+    // PRESERVE: a ring held throughout writes no warn at all
+    let events = ring_outage_warns(&[true, true, true]);
+    assert!(events.is_empty(), "{events:?}");
+}
+
+/// A store holding, besides `store()`'s keys, an active credential of namespace A whose sealed tag is flipped.
+const CORRUPT_AKID: &str = "NXCCCCCCCCCCCCCCCCCC";
+
+fn store_with_a_corrupt_record() -> MemPolicyStore {
+    let mut m = store();
+    let mut r = record(
+        scope(0x11, 0x22),
+        CORRUPT_AKID,
+        0x49,
+        CredentialState::Active,
+    );
+    r.sealed_secret.tag[0] ^= 1;
+    for (k, v) in credential_rows(&r).unwrap() {
+        m.insert(k, v);
+    }
+    m
+}
+
+#[test]
+fn lookup_credential_a_corrupt_sealed_record_answers_like_an_unknown_key_and_alarms_once() {
+    let _g = credential_callsite();
+    let a = adapter_over(store_with_a_corrupt_record());
+    let log = std::sync::Arc::new(ErrorLog::default());
+    let (first, second, unknown) =
+        tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+            tracing::callsite::rebuild_interest_cache();
+            (
+                lookup(&a, &lb(), &request(0x45, 7, CORRUPT_AKID)).expect_err("corrupt"),
+                lookup(&a, &lb(), &request(0x45, 7, CORRUPT_AKID)).expect_err("corrupt again"),
+                unknown_key_refusal(&a),
+            )
+        });
+    // DENY: the held ring's member does not open the record; the answer equals an unknown key's, field for field
+    assert_eq!(first.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
+    assert_eq!(wire_form(&first), wire_form(&unknown));
+    assert_eq!(wire_form(&second), wire_form(&unknown));
+    // PRESERVE: the alarm fired exactly once for two faults on one record, and the counter saw both
+    let events = log.0.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(a.integrity_alarm().faults(), 2);
+    // (SEAM-14 0.29, F4) both counted under aead, and only there
+    let alarm = a.integrity_alarm();
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 2);
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 0);
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 0);
+    let e = &events[0];
+    let cid = CredentialId::from_bytes([0x49; 16]).unwrap();
+    assert!(
+        e.contains("reason=\"aead\"")
+            && e.contains(&format!("credential_id={cid:?}"))
+            && e.contains("credential_generation=")
+            && e.contains("tenant_id=")
+            && e.contains("namespace_id=")
+            && e.contains("faults=1;")
+            // (0.29) a record that decoded is located by its IDs; the fingerprint is the undecoded record's locator
+            && !e.contains("record_fingerprint"),
+        "{e}"
+    );
+    // never the access key ID, the secret, or the sealed bytes
+    assert!(!e.contains(CORRUPT_AKID) && !e.contains("NXCCCC"), "{e}");
+    let text = nv_stx_auth::s3cred::secret_text(&secret());
+    assert!(!e.contains(core::str::from_utf8(&text[..]).unwrap()), "{e}");
+    drop(events);
+    // PRESERVE: a healthy key in the same namespace of the same store still derives
+    let bytes = lookup(&a, &lb(), &request(0x45, 7, AKID)).unwrap();
+    let ans = wire::decode_credential_answer(&bytes, &scope(0x11, 0x22).namespace).unwrap();
+    assert_eq!(
+        ans.k_signing.expose(),
+        &*sigv4_signing_key(&secret(), DATE, REGION)
+    );
+    assert_eq!(a.integrity_alarm().faults(), 2);
+}
+
+#[test]
+fn the_integrity_alarm_deduplicates_per_record_and_a_new_key_after_the_cap_still_alarms() {
+    let _g = credential_callsite();
+    let alarm = IntegrityAlarm::default();
+    let s = scope(0x11, 0x22);
+    let generation = CredentialGeneration::new(3).unwrap();
+    let cid = |i: usize| {
+        let mut b = [0x01; 16];
+        b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        CredentialId::from_bytes(b).unwrap()
+    };
+    let raise = |i: usize| {
+        alarm.raise(
+            AlarmKey::Credential(cid(i), generation, IntegrityReason::Aead),
+            &s,
+        )
+    };
+    let log = std::sync::Arc::new(ErrorLog::default());
+    let events = |log: &ErrorLog| log.0.lock().unwrap().len();
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        // fill the set exactly: every first sight alarms, a repeat does not
+        for i in 0..INTEGRITY_ALARM_KEYS {
+            raise(i);
+        }
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS);
+        raise(INTEGRITY_ALARM_KEYS - 1);
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS, "a repeat is suppressed");
+        // DENY of silence: a key never seen before, with the set full, still alarms
+        raise(INTEGRITY_ALARM_KEYS);
+        assert_eq!(
+            events(&log),
+            INTEGRITY_ALARM_KEYS + 1,
+            "a new key is never suppressed"
+        );
+        // the least recently seen key (0) was evicted for it, so it may repeat; key 1 is still held
+        raise(1);
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS + 1);
+        raise(0);
+        assert_eq!(
+            events(&log),
+            INTEGRITY_ALARM_KEYS + 2,
+            "an evicted key may repeat"
+        );
+        // another generation of a held credential is another record
+        alarm.raise(
+            AlarmKey::Credential(
+                cid(1),
+                CredentialGeneration::new(4).unwrap(),
+                IntegrityReason::Aead,
+            ),
+            &s,
+        );
+        assert_eq!(events(&log), INTEGRITY_ALARM_KEYS + 3);
+        // the alarm never waits: while another fault holds the set, a held key's repeat is emitted (a possible repeat
+        // event), not blocked on and not lost
+        let held = alarm.seen.lock().unwrap();
+        raise(1);
+        drop(held);
+        assert_eq!(
+            events(&log),
+            INTEGRITY_ALARM_KEYS + 4,
+            "emitted, not waited on"
+        );
+    });
+    // every fault was counted, deduplicated or not
+    assert_eq!(alarm.faults(), INTEGRITY_ALARM_KEYS as u64 + 6);
+    assert_eq!(
+        alarm.faults_for(IntegrityReason::Aead),
+        INTEGRITY_ALARM_KEYS as u64 + 6
+    );
+}
+
+#[test]
+fn the_integrity_alarm_keys_on_record_and_reason_so_a_second_reason_still_alarms() {
+    // (SEAM-14 0.29, F2) one stored key faulting first as malformed, then as foreign-owned: two events, never one
+    // suppressing the other; per-reason counters (F4)
+    let _g = credential_callsite();
+    let alarm = IntegrityAlarm::default();
+    let s = scope(0x11, 0x22);
+    let stored = |r| AlarmKey::StoredKey(s, AKID.as_bytes().to_vec(), r);
+    // DENY of suppression, at the set: two keys differing only in reason are both first sights
+    let probe = IntegrityAlarm::default();
+    assert!(probe.first_sight(&stored(IntegrityReason::Malformed)));
+    assert!(probe.first_sight(&stored(IntegrityReason::ForeignOwner)));
+    let cid = CredentialId::from_bytes([0x49; 16]).unwrap();
+    let generation = CredentialGeneration::new(3).unwrap();
+    assert!(probe.first_sight(&AlarmKey::Credential(
+        cid,
+        generation,
+        IntegrityReason::Aead
+    )));
+    assert!(probe.first_sight(&AlarmKey::Credential(
+        cid,
+        generation,
+        IntegrityReason::Malformed
+    )));
+    // PRESERVE: the same (record, reason) is still suppressed
+    assert!(!probe.first_sight(&stored(IntegrityReason::Malformed)));
+    let log = std::sync::Arc::new(ErrorLog::default());
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        alarm.raise(stored(IntegrityReason::Malformed), &s);
+        alarm.raise(stored(IntegrityReason::ForeignOwner), &s);
+    });
+    {
+        let events = log.0.lock().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].contains("reason=\"malformed\""), "{}", events[0]);
+        assert!(
+            events[1].contains("reason=\"foreign_owner\""),
+            "{}",
+            events[1]
+        );
+        // each event logs its own reason's count
+        for e in events.iter() {
+            assert!(e.contains("faults=1;"), "{e}");
+            assert!(e.contains("record_fingerprint="), "{e}");
+        }
+    }
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::ForeignOwner), 1);
+    assert_eq!(alarm.faults_for(IntegrityReason::Aead), 0);
+    assert_eq!(alarm.faults(), 2);
+    // PRESERVE: a repeat of either is suppressed and only counted
+    tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        alarm.raise(stored(IntegrityReason::Malformed), &s);
+    });
+    assert_eq!(log.0.lock().unwrap().len(), 2);
+    assert_eq!(alarm.faults_for(IntegrityReason::Malformed), 2);
+    assert_eq!(alarm.faults(), 3);
 }
 
 // --- part 3b: ReadPolicyState (SEAM-03 0.17 §3.16 skeleton item (d); OD-MD-29, OD-MD-30) ----------------------------
@@ -1945,5 +2459,198 @@ mod policy_state {
             ans.namespace_authority,
             stand_in(0x60).view(PolicyGeneration::new(4).unwrap())
         );
+    }
+
+    /// SEAM-03 0.30 §3.16 item (g), D9 E3: storage's exec reads, over the same seeded store and stand-ins.
+    #[cfg(feature = "bed-config-source")]
+    mod exec_reads {
+        use super::*;
+        use crate::lb_adapter::exec_reads::{ExecFacts, read_exec_facts};
+
+        fn facts<G: GuardStandIns>(
+            m: &Mem,
+            g: G,
+            s: (u8, u8),
+            b: Option<u8>,
+        ) -> Result<ExecFacts, NvStxError> {
+            run(read_exec_facts(&m, &g, &ns(s), b.map(bucket)))
+        }
+
+        /// A's bucket `b` with `state` (catalog-free: the exec read is by ID).
+        fn put_record(
+            m: &mut Mem,
+            owner: (u8, u8),
+            under: (u8, u8),
+            key_b: u8,
+            id_b: u8,
+            state: BucketState,
+        ) {
+            m.put(
+                ns(owner),
+                BucketRecordKey {
+                    bucket: bucket(key_b),
+                }
+                .encode_in(&ns(under))
+                .unwrap(),
+                &BucketRecord {
+                    bucket_id: vec![id_b; 16],
+                    name: b"other".to_vec(),
+                    owner_principal: vec![0x50; 16],
+                    created_at_ns: 1,
+                    versioning: Versioning::Enabled as i32,
+                    encryption_profile: vec![0x0E; 16],
+                    pipeline_generation: 2,
+                    bucket_policy_generation: 1,
+                    state: state as i32,
+                    context: ctx(id_b, 5).to_cbe_vec(),
+                },
+            );
+        }
+
+        // PRESERVE: the namespace view at stripe 0's generation and the Active bucket's context, in one snapshot
+        #[test]
+        fn an_owned_active_bucket_and_its_namespace_are_answered() {
+            let m = seeded();
+            let f = facts(&m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap();
+            assert_eq!(
+                f.namespace,
+                Some(stand_in(0x60).view(PolicyGeneration::new(4).unwrap()))
+            );
+            assert_eq!(f.bucket, Some(ctx(PHOTOS, 5)));
+            assert_eq!(m.snapshots.load(Ordering::SeqCst), 1, "one snapshot");
+        }
+
+        // DENY: another namespace's bucket ID asked under B is simply absent there (its key is under A); B's own
+        // namespace view still answers with B's generation (PRESERVE of the scope's own facts)
+        #[test]
+        fn a_bucket_of_another_namespace_is_not_answered() {
+            let m = seeded();
+            let f = facts(&m, &Stand { tenant: true }, NS_B, Some(PHOTOS)).unwrap();
+            assert_eq!(f.bucket, None);
+            assert_eq!(
+                f.namespace,
+                Some(stand_in(0x61).view(PolicyGeneration::new(6).unwrap()))
+            );
+        }
+
+        // DENY: a Deleting or Tombstoned record is not answered; PRESERVE: the same record Active is
+        #[test]
+        fn only_an_active_bucket_is_answered() {
+            for (state, want) in [
+                (BucketState::Deleting, false),
+                (BucketState::Tombstoned, false),
+                (BucketState::Active, true),
+            ] {
+                let mut m = seeded();
+                put_record(&mut m, NS_A, NS_A, 0x40, 0x40, state);
+                let f = facts(&m, &Stand { tenant: true }, NS_A, Some(0x40)).unwrap();
+                assert_eq!(f.bucket.is_some(), want, "{state:?}");
+            }
+        }
+
+        // DENY: a record under a bucket's key naming another bucket ID is malformed state, never answered
+        #[test]
+        fn a_record_naming_another_bucket_is_refused() {
+            let mut m = seeded();
+            put_record(&mut m, NS_A, NS_A, 0x40, 0x41, BucketState::Active);
+            let e = facts(&m, &Stand { tenant: true }, NS_A, Some(0x40)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        }
+
+        // DENY (INV-MD-05): B's own correctly stamped record (the encoder builds it only at B's key), planted at A's
+        // key, is refused by the owner check; PRESERVE: at B's key it answers under B
+        #[test]
+        fn a_record_stamped_with_another_owner_is_refused() {
+            let _g = callsite_lock();
+            let mut m = seeded();
+            put_record(&mut m, NS_B, NS_B, 0x40, 0x40, BucketState::Active);
+            let key_of = |s| {
+                BucketRecordKey {
+                    bucket: bucket(0x40),
+                }
+                .encode_in(&ns(s))
+                .unwrap()
+            };
+            let ok = facts(&m, &Stand { tenant: true }, NS_B, Some(0x40)).unwrap();
+            assert_eq!(ok.bucket, Some(ctx(0x40, 5)));
+            let b_value = m.map[&key_of(NS_B)].clone();
+            m.map.insert(key_of(NS_A), b_value);
+            let e = facts(&m, &Stand { tenant: true }, NS_A, Some(0x40)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_OWNERSHIP_MISMATCH);
+        }
+
+        // DENY: no stand-in for the scope gives no namespace (the caller refuses; never a default), and no stripe is
+        // read for it; an absent bucket is None
+        #[test]
+        fn no_stand_in_gives_no_namespace_and_reads_no_stripe() {
+            let m = seeded();
+            let stand = Stand { tenant: true };
+            let f = facts(&m, &WithView(&stand, None), NS_A, Some(0x7E)).unwrap();
+            assert_eq!(f.namespace, None);
+            assert_eq!(f.bucket, None);
+            let stripe0 = PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            assert_eq!(m.reads_of(&stripe0), 0);
+        }
+
+        // DENY: a namespace with a stand-in but no NsPolicy stripe 0 is malformed state (a structural key)
+        #[test]
+        fn a_missing_stripe_zero_is_malformed() {
+            let mut m = seeded();
+            let stripe0 = PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            m.map.remove(&stripe0);
+            let e = facts(&m, &Stand { tenant: true }, NS_A, None).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        }
+
+        // DENY: a lost quorum is an error, never empty facts
+        #[test]
+        fn a_store_failure_is_an_error() {
+            let mut m = seeded();
+            m.down = true;
+            let e = facts(&m, &Stand { tenant: true }, NS_A, Some(PHOTOS)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_QUORUM_UNAVAILABLE);
+        }
+
+        // PRESERVE: the fixture's endpoint row of A; DENY: none for B, and none from a source that holds no rows
+        #[test]
+        fn endpoints_are_the_asked_scopes_only() {
+            let fx = fixture();
+            let mut m = seeded();
+            let f = facts(&m, &fx, NS_A, None).unwrap();
+            assert_eq!(
+                f.endpoints,
+                vec![(endpoint(0x45), EndpointGeneration::new(7).unwrap())]
+            );
+            m.map.clear();
+            let stand = Stand { tenant: true };
+            let none = facts(&m, &WithView(&stand, None), NS_B, None).unwrap();
+            assert!(none.endpoints.is_empty());
+            assert!((&fx).endpoints_of(&ns(NS_B)).is_empty());
+            assert!(NoStandIns.endpoints_of(&ns(NS_A)).is_empty());
+        }
+
+        // DENY (INV-DM-11): a confidential stand-in is refused, as ReadPolicyState refuses it; PRESERVE: the same
+        // stand-in trusted-infrastructure answers
+        #[test]
+        fn a_confidential_stand_in_is_refused() {
+            let m = seeded();
+            let stand = Stand { tenant: true };
+            let mut confidential = stand_in(0x60);
+            confidential.trust_class = TrustClass::ConfidentialNamespace;
+            let e = facts(&m, &WithView(&stand, Some(confidential)), NS_A, None).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+            let ok = facts(&m, &WithView(&stand, Some(stand_in(0x60))), NS_A, None).unwrap();
+            assert!(ok.namespace.is_some());
+        }
     }
 }

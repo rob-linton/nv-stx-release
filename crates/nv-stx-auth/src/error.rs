@@ -2,7 +2,9 @@
 //! table here and against the SEAM-20 fragment `schemas/errors/auz.v1.toml` by `tests/auz_error_registry.rs`, except
 //! the two variants with no AUZ code: [`AuthError::InvalidInput`] (a caller-contract violation) and
 //! [`AuthError::OutcomeUnknown`] (a store write whose outcome is unknown; the host renders SEAM-20
-//! `ERR_OUTCOME_UNKNOWN`, §6 prose, 0.15).
+//! `ERR_OUTCOME_UNKNOWN`, §6 prose, 0.15). (0.28) Two variants share one code: [`AuthError::SealIntegrity`] has
+//! `AUZ_CREDENTIAL_UNKNOWN`, the code of [`AuthError::CredentialUnknown`], because a corrupt record must answer exactly
+//! like an unknown key while the host can still tell the two apart and raise its integrity alarm (§3.8, §6).
 //! Variants arrive with the module that raises them: `s3cred` (§3.8), `local` (§3.4) and its login-attempt throttle
 //! `local::limiter` (§3.5.1, `RateLimited`), `token`/`session` (§3.7, the token and session codes) and
 //! `node::bootstrap` (§3.19, `BootstrapClosed`, and `OutcomeUnknown` passed through from its store) and `windows`
@@ -71,6 +73,14 @@ pub enum AuthError {
     /// `ERR_OUTCOME_UNKNOWN` (kind `outcome_unknown`, effect `unknown`, retry `reconcile`) with a
     /// `ReconcileRef::Operation`, and the restart refold decides the outcome (SEAM-20 INV-ERR-13; SEAM-14 §6, 0.15).
     OutcomeUnknown,
+    /// `AUZ_CREDENTIAL_UNKNOWN` (0.28, §3.8 `derive` step 7): a held `s3-credential-seal` ring did not open the record's
+    /// sealed secret: corruption, tampering, a record moved to another scope, or wrong key bytes under a held `key_id`.
+    /// Never rendered as itself. Its code is the unknown key's, so every rendering is byte-identical to an unknown key's
+    /// (a fault confined to one record is never an existence oracle, INV-AUZ-41); the distinct variant exists only so
+    /// that the host can raise its integrity alarm, which this crate cannot (it does no I/O and has no `tracing`). A
+    /// `key_id` the held ring lacks is not this: it stays [`AuthError::DependencyUnavailable`] (the generation-skew
+    /// residual, §3.8).
+    SealIntegrity,
 }
 
 impl AuthError {
@@ -95,11 +105,13 @@ impl AuthError {
             Self::BootstrapClosed => Some("AUZ_BOOTSTRAP_CLOSED"),
             Self::DescriptorUnsupported => Some("AUZ_DESCRIPTOR_UNSUPPORTED"),
             Self::OutcomeUnknown => None,
+            // SEAM-14 INV-AUZ-41 OD-AUZ-29: a fault confined to one record answers exactly like an unknown key
+            Self::SealIntegrity => Some("AUZ_CREDENTIAL_UNKNOWN"),
         }
     }
 
     /// Every variant, for the §6 table test.
-    pub const ALL: [AuthError; 17] = [
+    pub const ALL: [AuthError; 18] = [
         Self::CredentialUnknown,
         Self::CredentialRevoked,
         Self::ServiceNotAssigned,
@@ -117,6 +129,7 @@ impl AuthError {
         Self::BootstrapClosed,
         Self::DescriptorUnsupported,
         Self::OutcomeUnknown,
+        Self::SealIntegrity,
     ];
 }
 
@@ -157,6 +170,31 @@ mod tests {
             AuthError::OutcomeUnknown.code(),
             AuthError::DependencyUnavailable.code()
         );
+    }
+
+    /// (0.28) `SealIntegrity` is a distinct variant with the unknown key's code and text, and it is the only variant
+    /// that shares a code: so a host can tell a corrupt record from an unknown key, and nothing it renders can.
+    #[test]
+    fn seal_integrity_shares_only_the_unknown_key_code() {
+        assert_ne!(AuthError::SealIntegrity, AuthError::CredentialUnknown);
+        assert_eq!(
+            AuthError::SealIntegrity.code(),
+            Some("AUZ_CREDENTIAL_UNKNOWN")
+        );
+        assert_eq!(
+            AuthError::SealIntegrity.to_string(),
+            AuthError::CredentialUnknown.to_string()
+        );
+        // the outage answer is not the integrity answer: a missing ring member stays 503
+        assert_ne!(
+            AuthError::SealIntegrity.code(),
+            AuthError::DependencyUnavailable.code()
+        );
+        let mut codes: Vec<&str> = AuthError::ALL.iter().filter_map(|e| e.code()).collect();
+        let n = codes.len();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(n - codes.len(), 1, "exactly one shared code");
     }
 
     /// Every code is a row of SEAM-14 §6 (the document, an independent source, not this file).

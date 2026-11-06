@@ -37,8 +37,8 @@ fn ct_err_02_net_registry_equals_seam12_table() {
     let rows = seam12_rows();
     assert_eq!(
         rows.len(),
-        26,
-        "SEAM-12 §6 lists 26 rows, ordinals 1-26 in table order"
+        28,
+        "SEAM-12 §6 lists 28 rows, ordinals 1-28 in table order (0.8 appends 27 and 28)"
     );
     let mut live = 0;
     for (index, (name, kind, retry)) in rows.iter().enumerate() {
@@ -63,7 +63,7 @@ fn ct_err_02_net_registry_equals_seam12_table() {
         assert_eq!(e.retry().name(), retry, "{name} retry");
         live += 1;
     }
-    assert_eq!(live, 25);
+    assert_eq!(live, 27);
     assert_eq!(
         entries().filter(|e| e.code().domain() == 0x0C).count(),
         live,

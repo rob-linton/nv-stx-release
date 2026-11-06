@@ -1,0 +1,630 @@
+//! CT-NET-48 (SEAM-12 0.8): the unix half of the §3.4 Binder and the sealed peer credential, both halves of every
+//! rule, on a real kernel (Linux, unprivileged; the builder runs the tests as an ordinary user).
+//!
+//! Oracles independent of the code under test: the mode, owner and group are read back with `std::fs` (not the
+//! Binder's own `lstat`); the expected uid comes from `proc_ids::current()` (`/proc/self/status`, SEAM-13's reader)
+//! and the expected gid from a file the test creates, the expected pid from `std::process::id()`. Every refusal has a
+//! sibling that binds in the same directory, so a Binder that refuses everything fails.
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::unix::{dir_verdict, existing_verdict, runtime_dir_is_plain, verify_verdict};
+use super::*;
+use crate::error::NetError;
+use crate::proc_ids;
+use crate::registry::{
+    EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
+};
+
+/// SEAM-12 §3.3 0x0002 `agent.mgmt.local`, with the mode under test.
+fn mgmt(mode: Option<u32>) -> ListenerSpec {
+    ListenerSpec {
+        id: ListenerId(0x0002),
+        name: "agent.mgmt.local",
+        service: ServiceKind::Agent,
+        plane: crate::plane::NetworkPlane::Local,
+        transport: ListenerTransport::UnixStream,
+        default_port: None,
+        default_socket: Some("agent/mgmt.sock"),
+        socket_mode: mode,
+        tls_policy: None,
+        preauth: PreAuthClass::Local,
+        enabled_when: EnableCondition::HostEnabled,
+    }
+}
+
+const MGMT: BindPlan = BindPlan::Unix {
+    path: "agent/mgmt.sock",
+};
+
+/// A fresh runtime directory with an `agent/` subdirectory, both 0755 and ours. Left in the temp directory after
+/// the run (each name carries the pid), for inspection when a case fails; CT-NET-49 removes its own.
+fn runtime() -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "nvstx-ct-net-48-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(d.join("agent")).expect("mkdir");
+    for p in [d.clone(), d.join("agent")] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod dir");
+    }
+    d
+}
+
+/// This process's effective gid, read from a file it creates (independent of the Binder and of SO_PEERCRED).
+fn own_gid(rt: &Path) -> u32 {
+    let f = rt.join("gid-probe");
+    std::fs::write(&f, b"x").expect("probe file");
+    std::fs::metadata(&f).expect("probe meta").gid()
+}
+
+fn euid() -> u32 {
+    proc_ids::current().expect("proc ids").euid
+}
+
+/// The harness precondition: the DENY halves need an unprivileged process (root may chown to any group and owns
+/// every directory). A root run is a harness failure, not a product result.
+fn unprivileged() {
+    assert_ne!(
+        euid(),
+        0,
+        "HARNESS: CT-NET-48 must run unprivileged; a root run is NO DATA"
+    );
+}
+
+/// A gid this process is not in: not its egid and not in its supplementary list, as `id -G` (coreutils, an oracle
+/// outside this crate) reports for the user this test runs as (SEAM-13 CT-WS-64 keeps the `/proc` reads in
+/// `proc_ids`).
+fn foreign_gid(rt: &Path) -> u32 {
+    let out = std::process::Command::new("id")
+        .arg("-G")
+        .output()
+        .expect("HARNESS: `id -G` must run");
+    assert!(out.status.success(), "HARNESS: `id -G` failed");
+    let groups: Vec<u32> = String::from_utf8(out.stdout)
+        .expect("utf-8")
+        .split_whitespace()
+        .map(|g| g.parse().expect("gid"))
+        .collect();
+    assert!(!groups.is_empty(), "HARNESS: `id -G` listed no group");
+    let own = own_gid(rt);
+    (60000..65000)
+        .find(|g| *g != own && !groups.contains(g))
+        .expect("a foreign gid")
+}
+
+fn assert_socket(path: &Path, mode: u32, gid: u32) {
+    let m = std::fs::symlink_metadata(path).expect("socket meta");
+    assert!(m.file_type().is_socket(), "{path:?} is not a socket");
+    assert_eq!(m.mode() & 0o7777, mode, "{path:?} mode");
+    assert_eq!(m.uid(), euid(), "{path:?} owner");
+    assert_eq!(m.gid(), gid, "{path:?} group");
+}
+
+/// PRESERVE: 0o660 with the process's own primary gid (a group it is surely in), connect, accept, and the sealed
+/// credential is this process's own uid, gid and pid.
+#[test]
+fn ct_net_48_binds_0660_with_a_member_group_and_accept_seals_the_peer() {
+    unprivileged();
+    let rt = runtime();
+    let gid = own_gid(&rt);
+    let h = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("bind");
+    assert_eq!(h.path(), rt.join("agent/mgmt.sock"));
+    assert_socket(h.path(), 0o660, gid);
+    let _c = UnixStream::connect(h.path()).expect("connect");
+    let (_s, cred) = h.accept().expect("accept");
+    assert_eq!(cred.uid(), euid());
+    assert_eq!(cred.gid(), gid);
+    assert_eq!(cred.pid(), i32::try_from(std::process::id()).expect("pid"));
+    assert!(!cred.is_root());
+}
+
+/// PRESERVE: 0o600 with no group keeps the process's own group (SEAM-12 0x0006 `agent.admin.local`).
+#[test]
+fn ct_net_48_binds_0600_without_a_group() {
+    unprivileged();
+    let rt = runtime();
+    let h = bind_unix(&mgmt(Some(0o600)), &MGMT, &rt, None).expect("bind");
+    assert_socket(h.path(), 0o600, own_gid(&rt));
+}
+
+/// DENY: no mode, an "other" bit, bits outside 0o777, or a group bit with no group; a non-Unix plan and a seqpacket
+/// spec. Nothing is created. PRESERVE: the same directory then binds.
+#[test]
+fn ct_net_48_refuses_a_missing_or_unsafe_mode() {
+    unprivileged();
+    let rt = runtime();
+    let gid = own_gid(&rt);
+    for (mode, group) in [
+        (None, Some(gid)),
+        (Some(0o666), Some(gid)),
+        (Some(0o604), None),
+        (Some(0o4660), Some(gid)),
+        (Some(0o660), None),
+        (Some(0o640), None),
+    ] {
+        assert_eq!(
+            bind_unix(&mgmt(mode), &MGMT, &rt, group).unwrap_err(),
+            NetError::SocketModeInvalid,
+            "{mode:?} {group:?}"
+        );
+        assert!(!rt.join("agent/mgmt.sock").exists());
+    }
+    assert_eq!(
+        bind_unix(&mgmt(Some(0o660)), &BindPlan::Skip, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid
+    );
+    let mut seq = mgmt(Some(0o660));
+    seq.transport = ListenerTransport::UnixSeqpacket;
+    assert_eq!(
+        bind_unix(&seq, &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketModeInvalid
+    );
+    bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("PRESERVE");
+}
+
+/// DENY: a group this process is not in is refused by the kernel (EPERM) and the socket it bound is removed.
+/// PRESERVE: the same path then binds with the own group.
+#[test]
+fn ct_net_48_refuses_a_group_the_process_is_not_in() {
+    unprivileged();
+    let rt = runtime();
+    let foreign = foreign_gid(&rt);
+    assert_eq!(
+        bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(foreign)).unwrap_err(),
+        NetError::SocketGroupDenied
+    );
+    assert!(
+        std::fs::symlink_metadata(rt.join("agent/mgmt.sock")).is_err(),
+        "the refused socket must not remain"
+    );
+    let gid = own_gid(&rt);
+    let h = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("PRESERVE");
+    assert_socket(h.path(), 0o660, gid);
+}
+
+/// DENY: a live socket is never stolen, and stays reachable. PRESERVE: a stale one (its listener dropped) is
+/// unlinked and rebound.
+#[test]
+fn ct_net_48_refuses_a_live_socket_and_replaces_a_stale_one() {
+    unprivileged();
+    let rt = runtime();
+    let gid = own_gid(&rt);
+    let live = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("first");
+    assert_eq!(
+        bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketInUse
+    );
+    let _c = UnixStream::connect(live.path()).expect("the live listener still accepts");
+    // a live listener whose backlog is full (nobody accepts): still live, refused at once, never a hang
+    let addr = rustix::net::SocketAddrUnix::new(live.path()).expect("addr");
+    let mut queued = Vec::new();
+    let full = (0..4096).any(|_| {
+        let s = rustix::net::socket_with(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+            None,
+        )
+        .expect("socket");
+        let r = rustix::net::connect(&s, &addr);
+        queued.push(s);
+        r == Err(rustix::io::Errno::AGAIN)
+    });
+    assert!(full, "HARNESS: the backlog never filled");
+    assert_eq!(
+        bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketInUse
+    );
+    drop(queued);
+    drop(live);
+    assert!(
+        rt.join("agent/mgmt.sock").exists(),
+        "a dropped listener leaves its path"
+    );
+    let h = bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("stale replaced");
+    let _c = UnixStream::connect(h.path()).expect("connect");
+    h.accept().expect("accept");
+}
+
+/// DENY: a regular file, a directory, and a symlink to a live or a stale socket at the path are refused and left
+/// untouched. PRESERVE: once the path is free, the same directory binds.
+#[test]
+fn ct_net_48_refuses_a_non_socket_at_the_path_untouched() {
+    unprivileged();
+    let rt = runtime();
+    let gid = own_gid(&rt);
+    let path = rt.join("agent/mgmt.sock");
+    let spec = mgmt(Some(0o660));
+
+    std::fs::write(&path, b"keep me").expect("file");
+    assert_eq!(
+        bind_unix(&spec, &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert_eq!(std::fs::read(&path).expect("file kept"), b"keep me");
+    std::fs::remove_file(&path).expect("rm");
+
+    std::fs::create_dir(&path).expect("dir");
+    assert_eq!(
+        bind_unix(&spec, &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert!(path.is_dir());
+    std::fs::remove_dir(&path).expect("rmdir");
+
+    // a live socket elsewhere, reached through a symlink: refused, the target stays live
+    let other = runtime();
+    let target = bind_unix(&spec, &MGMT, &other, Some(gid)).expect("target");
+    symlink(target.path(), &path).expect("symlink");
+    assert_eq!(
+        bind_unix(&spec, &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    let _c = UnixStream::connect(target.path()).expect("target still live");
+    // the same symlink once the target is stale: refused, neither the link nor the target is unlinked
+    let tpath = target.path().to_path_buf();
+    drop(target);
+    assert_eq!(
+        bind_unix(&spec, &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .expect("link kept")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        std::fs::symlink_metadata(&tpath)
+            .expect("target kept")
+            .file_type()
+            .is_socket()
+    );
+    std::fs::remove_file(&path).expect("rm link");
+
+    bind_unix(&spec, &MGMT, &rt, Some(gid)).expect("PRESERVE");
+}
+
+/// DENY: the socket's directory is a symlink, writable by others, not ours (`/`), or missing; the plan's path climbs
+/// or is absolute. PRESERVE: the directory once fixed binds.
+#[test]
+fn ct_net_48_refuses_an_unsafe_directory() {
+    unprivileged();
+    let gid = {
+        let rt = runtime();
+        own_gid(&rt)
+    };
+    let spec = mgmt(Some(0o660));
+
+    // agent/ is a symlink to a real, safe directory
+    let rt = runtime();
+    let real = rt.join("real-agent");
+    std::fs::create_dir(&real).expect("mkdir");
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::fs::remove_dir(rt.join("agent")).expect("rmdir");
+    symlink(&real, rt.join("agent")).expect("symlink");
+    assert_eq!(
+        bind_unix(&spec, &MGMT, &rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert!(!real.join("mgmt.sock").exists());
+
+    // agent/ or the runtime directory above it is writable by others or by its group (a group member could swap the
+    // socket for a symlink before chmod); then fixed
+    for (which, mode) in [
+        ("agent", 0o777),
+        ("agent", 0o775),
+        ("agent", 0o770),
+        ("", 0o775),
+        ("", 0o757),
+    ] {
+        let rt = runtime();
+        let d = rt.join(which);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        assert_eq!(
+            bind_unix(&spec, &MGMT, &rt, Some(gid)).unwrap_err(),
+            NetError::SocketPathUnsafe,
+            "{which:?} {mode:o}"
+        );
+        assert!(std::fs::symlink_metadata(rt.join("agent/mgmt.sock")).is_err());
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        bind_unix(&spec, &MGMT, &rt, Some(gid)).expect("PRESERVE after the fix");
+    }
+
+    // the runtime directory itself is a symlink to a safe one
+    let real_rt = runtime();
+    let link_rt = real_rt.with_extension("link");
+    symlink(&real_rt, &link_rt).expect("symlink");
+    assert_eq!(
+        bind_unix(&spec, &MGMT, &link_rt, Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    assert!(!real_rt.join("agent/mgmt.sock").exists());
+    bind_unix(&spec, &MGMT, &real_rt, Some(gid)).expect("PRESERVE through the real path");
+
+    // a directory owned by root
+    let at_root = BindPlan::Unix {
+        path: "nvstx-ct-net-48.sock",
+    };
+    assert_eq!(
+        bind_unix(&spec, &at_root, Path::new("/"), Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+
+    // a runtime directory that is relative, or whose own path does not resolve: through a regular file (ENOTDIR) or
+    // through a directory this process may not search (EACCES)
+    // (each refusal of the plain-form rule is also a row of ct_net_48_runtime_dir_must_be_plain, which can fail where
+    // this one could not: a relative path that does not resolve is refused by lstat too)
+    assert_eq!(
+        bind_unix(&spec, &MGMT, Path::new("relative/rt"), Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe
+    );
+    // a trailing `/` on a symlinked runtime_dir would make lstat follow the link: refused although the target is safe
+    let target = runtime();
+    let linked = target.with_extension("lnk");
+    symlink(&target, &linked).expect("symlink");
+    let mut slashed = linked.clone().into_os_string();
+    slashed.push("/");
+    assert_eq!(
+        bind_unix(&spec, &MGMT, Path::new(&slashed), Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe,
+        "trailing slash"
+    );
+    bind_unix(&spec, &MGMT, &target, Some(gid)).expect("PRESERVE: the link's target itself");
+    let base = runtime();
+    std::fs::write(base.join("file"), b"x").expect("file");
+    assert_eq!(
+        bind_unix(&spec, &MGMT, &base.join("file/rt"), Some(gid)).unwrap_err(),
+        NetError::SocketPathUnsafe,
+        "ENOTDIR"
+    );
+    let locked = base.join("locked");
+    std::fs::create_dir_all(locked.join("rt/agent")).expect("mkdir");
+    for p in [locked.join("rt"), locked.join("rt/agent")] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let r = bind_unix(&spec, &MGMT, &locked.join("rt"), Some(gid));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod back");
+    assert_eq!(r.unwrap_err(), NetError::SocketPathUnsafe, "EACCES");
+    bind_unix(&spec, &MGMT, &locked.join("rt"), Some(gid)).expect("PRESERVE once searchable");
+
+    // a missing directory, a climbing and an absolute path
+    let rt = runtime();
+    for p in [
+        "missing/mgmt.sock",
+        "agent/../agent/mgmt.sock",
+        "agent/./mgmt.sock",
+        "agent//mgmt.sock",
+        "agent/mgmt.sock/",
+        "./agent/mgmt.sock",
+        "/tmp/mgmt.sock",
+        "",
+    ] {
+        assert_eq!(
+            bind_unix(&spec, &BindPlan::Unix { path: p }, &rt, Some(gid)).unwrap_err(),
+            NetError::SocketPathUnsafe,
+            "{p}"
+        );
+    }
+    bind_unix(&spec, &MGMT, &rt, Some(gid)).expect("PRESERVE");
+}
+
+/// This process's ids for the verdict tables, and a foreign uid. Unprivileged, so that root (uid 0) is never "ours".
+fn me() -> (proc_ids::ProcessIds, u32, u32) {
+    unprivileged();
+    let ids = proc_ids::current().expect("proc ids");
+    let other = ids.euid.checked_add(1).expect("foreign uid");
+    (ids, ids.euid, other)
+}
+
+/// A simulated unmapped view (SEAM-13 INV-ID-58, CT-ID-68: `euid == overflow`, every owner reads as the overflow
+/// uid). SEAM-13 §3.5 item 1 and CT-WS-64 refuse a `ProcessIds` literal in product code only; a test may build one.
+/// With it, an `owner == euid` mutant of any verdict accepts the overflow-owned inode and turns its DENY row red.
+const UNMAPPED: proc_ids::ProcessIds = proc_ids::ProcessIds {
+    euid: 65_534,
+    overflow: 65_534,
+};
+
+#[test]
+fn ct_net_48_runtime_dir_must_be_plain() {
+    for (p, ok) in [
+        ("/run/nv-stx", true),
+        ("/", true),
+        ("relative/rt", false),
+        ("rt", false),
+        ("/run/nv-stx/", false),
+        ("/run//nv-stx", false),
+        ("/run/./nv-stx", false),
+        ("/run/nv-stx/.", false),
+        ("/run/../run/nv-stx", false),
+    ] {
+        assert_eq!(runtime_dir_is_plain(Path::new(p)), ok, "{p}");
+    }
+}
+
+#[test]
+fn ct_net_48_directory_verdicts() {
+    use rustix::fs::FileType::{Directory, RegularFile, Symlink};
+    let (ids, us, other) = me();
+    let deny = Err(NetError::SocketPathUnsafe);
+    // (kind, owner, st_mode, socket_dir) -> verdict
+    for (kind, owner, mode, socket_dir, want) in [
+        // PRESERVE: ours at the shipped modes; a root-owned ancestor above the socket's own directory
+        (Directory, us, 0o755, true, Ok(())),
+        (Directory, us, 0o700, false, Ok(())),
+        (Directory, 0, 0o755, false, Ok(())),
+        (Directory, 0, 0o1755, false, Ok(())),
+        // DENY: root may not own the socket's own directory; a foreign owner anywhere
+        (Directory, 0, 0o755, true, deny),
+        (Directory, other, 0o755, false, deny),
+        (Directory, other, 0o755, true, deny),
+        // DENY: writable by group or others, ours or root's (never relaxed to 0o002)
+        (Directory, us, 0o775, true, deny),
+        (Directory, us, 0o757, false, deny),
+        (Directory, 0, 0o775, false, deny),
+        (Directory, 0, 0o1777, false, deny),
+        // DENY: not a directory
+        (Symlink, us, 0o755, false, deny),
+        (RegularFile, us, 0o755, true, deny),
+    ] {
+        assert_eq!(
+            dir_verdict(kind, owner, mode, ids, socket_dir),
+            want,
+            "{kind:?} uid {owner} {mode:o} socket_dir={socket_dir}"
+        );
+    }
+    // DENY (INV-ID-58): an unmapped view owns nothing, so the overflow-owned directory and even a root-owned ancestor
+    // are refused first; the mapped PRESERVE rows above are the same shapes accepted
+    for (owner, socket_dir) in [(65_534, true), (65_534, false), (0, false)] {
+        assert_eq!(
+            dir_verdict(Directory, owner, 0o755, UNMAPPED, socket_dir),
+            deny,
+            "unmapped: uid {owner} socket_dir={socket_dir}"
+        );
+    }
+}
+
+#[test]
+fn ct_net_48_existing_inode_verdicts() {
+    use rustix::fs::FileType::{Directory, RegularFile, Socket, Symlink};
+    let (ids, us, other) = me();
+    assert_eq!(
+        existing_verdict(Socket, us, ids),
+        Ok(()),
+        "PRESERVE: our socket"
+    );
+    for (kind, owner) in [
+        (Socket, other),
+        (Socket, 0),
+        (Symlink, us),
+        (RegularFile, us),
+        (Directory, us),
+    ] {
+        assert_eq!(
+            existing_verdict(kind, owner, ids),
+            Err(NetError::SocketPathUnsafe),
+            "{kind:?} uid {owner}"
+        );
+    }
+    // DENY (INV-ID-58): under an unmapped view an overflow-owned socket is not ours (PRESERVE: "our socket" above)
+    assert_eq!(
+        existing_verdict(Socket, 65_534, UNMAPPED),
+        Err(NetError::SocketPathUnsafe),
+        "unmapped"
+    );
+}
+
+#[test]
+fn ct_net_48_verify_verdicts() {
+    use rustix::fs::FileType::{RegularFile, Socket, Symlink};
+    let (ids, us, other) = me();
+    let deny = Err(NetError::SocketVerifyFailed);
+    // (kind, (owner, gid, st_mode), group, mode) -> verdict; st_mode carries the type bits as lstat returns them
+    for (kind, stat, group, mode, want) in [
+        // PRESERVE: the asked group and mode; with no group asked, any gid
+        (Socket, (us, 990, 0o140_660), Some(990), 0o660, Ok(())),
+        (Socket, (us, 1234, 0o140_600), None, 0o600, Ok(())),
+        // DENY: another owner, another group, another mode, an extra special bit, not a socket
+        (Socket, (other, 990, 0o140_660), Some(990), 0o660, deny),
+        (Socket, (0, 990, 0o140_660), Some(990), 0o660, deny),
+        (Socket, (us, 991, 0o140_660), Some(990), 0o660, deny),
+        (Socket, (us, 990, 0o140_664), Some(990), 0o660, deny),
+        (Socket, (us, 990, 0o140_640), Some(990), 0o660, deny),
+        (Socket, (us, 990, 0o142_660), Some(990), 0o660, deny),
+        (Symlink, (us, 990, 0o120_660), Some(990), 0o660, deny),
+        (RegularFile, (us, 990, 0o100_660), Some(990), 0o660, deny),
+    ] {
+        assert_eq!(
+            verify_verdict(kind, stat, ids, group, mode),
+            want,
+            "{kind:?} {stat:?} {group:?} {mode:o}"
+        );
+    }
+    // DENY (INV-ID-58): under an unmapped view the overflow-owned socket fails the verify (PRESERVE: the first row)
+    assert_eq!(
+        verify_verdict(Socket, (65_534, 990, 0o140_660), UNMAPPED, Some(990), 0o660),
+        deny,
+        "unmapped"
+    );
+}
+
+/// DENY: gid 4294967295, `chown`'s "leave unchanged", is refused before anything is created (`group_gid` refuses it
+/// too); it never reaches `chownat`, whose `Gid` would panic on it. PRESERVE: the same path then binds. The step 7
+/// read-back verify has no unprivileged trigger (a group that does not take needs `CAP_CHOWN` to set up): its
+/// decision is `ct_net_48_verify_verdicts`'s table.
+#[test]
+fn ct_net_48_refuses_the_unchanged_gid() {
+    unprivileged();
+    let rt = runtime();
+    assert_eq!(
+        bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(u32::MAX)).unwrap_err(),
+        NetError::SocketModeInvalid
+    );
+    assert!(
+        std::fs::symlink_metadata(rt.join("agent/mgmt.sock")).is_err(),
+        "nothing may be created"
+    );
+    let gid = own_gid(&rt);
+    bind_unix(&mgmt(Some(0o660)), &MGMT, &rt, Some(gid)).expect("PRESERVE");
+}
+
+/// `group_gid`: PRESERVE a well-formed unique entry; DENY a missing, duplicate or gid-0 name and any malformed line.
+#[test]
+fn ct_net_48_group_gid_fails_closed() {
+    let good = "root:x:0:\nnvstx-agent:x:990:\nnvstx-admin:x:991:nvstx-agent\nnvstx-recovery:x:992:nvstx-agent\n";
+    assert_eq!(group_gid(good, "nvstx-admin"), Ok(991));
+    assert_eq!(group_gid(good, "nvstx-recovery"), Ok(992));
+    for (text, name) in [
+        (good, "nvstx-missing"),
+        (good, "root"),
+        (good, ""),
+        ("nvstx-admin:x:991:\nnvstx-admin:x:993:\n", "nvstx-admin"),
+        ("nvstx-admin:x:991\n", "nvstx-admin"),
+        ("nvstx-admin:x:99a:\n", "nvstx-admin"),
+        ("nvstx-admin:x::\n", "nvstx-admin"),
+        ("nvstx-admin:x:+991:\n", "nvstx-admin"),
+        ("nvstx-admin:x:99999999999:\n", "nvstx-admin"),
+        ("nvstx-admin:x:991:\n:x:5:\n", "nvstx-admin"),
+        ("nvstx-admin:x:991:\nbroken line\n", "nvstx-admin"),
+        ("nvstx-admin:x:991:a:b\n", "nvstx-admin"),
+        ("nvstx-admin:x:4294967295:\n", "nvstx-admin"),
+    ] {
+        assert_eq!(
+            group_gid(text, name),
+            Err(NetError::GroupUnresolved),
+            "{text:?} {name}"
+        );
+    }
+}
+
+/// Every new refusal carries a registered NET code (SEAM-12 §6, 0.8).
+#[test]
+fn ct_net_48_codes() {
+    use nv_stx_errors::net;
+    for e in [
+        NetError::SocketModeInvalid,
+        NetError::SocketPathUnsafe,
+        NetError::SocketGroupDenied,
+        NetError::SocketVerifyFailed,
+        NetError::GroupUnresolved,
+    ] {
+        assert_eq!(e.code(), net::NET_BIND_SOCKET_UNSAFE, "{e:?}");
+    }
+    assert_eq!(NetError::SocketInUse.code(), net::NET_BIND_PORT_IN_USE);
+    assert_eq!(
+        NetError::SocketIo {
+            op: "bind",
+            errno: 1
+        }
+        .code(),
+        net::NET_BIND_SOCKET_FAILED
+    );
+}

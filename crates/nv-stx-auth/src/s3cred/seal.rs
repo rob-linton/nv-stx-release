@@ -113,6 +113,13 @@ impl RingSecretOpener {
 }
 
 impl SecretOpener for RingSecretOpener {
+    /// A single cluster ring: held iff it has at least one member, whatever `scope` is. Namespace rings arrive with
+    /// ring delivery and must answer per scope then. An empty ring (`RingSecretOpener::new([])`) holds nothing.
+    fn holds_ring(&self, _scope: NamespaceScope) -> bool {
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) the step-3a condition; an empty ring answers every key 503 alike
+        !self.keys.is_empty()
+    }
+
     fn open(
         &self,
         scope: NamespaceScope,
@@ -120,6 +127,7 @@ impl SecretOpener for RingSecretOpener {
         sealed: &SealedSecret,
     ) -> Result<Zeroizing<[u8; SECRET_LEN]>, AuthError> {
         // SEAM-14 INV-AUZ-18: the AAD binds tenant, namespace and credential; a secret moved to another record fails.
+        // A member this ring lacks is the generation-skew residual (§3.8): 503, never the integrity answer.
         let key = self
             .keys
             .get(&sealed.key_id)
@@ -131,7 +139,27 @@ impl SecretOpener for RingSecretOpener {
             &sealed.tag,
             &mut buf[..],
         )
-        .map_err(|_| AuthError::DependencyUnavailable)?;
+        // SEAM-14 INV-AUZ-41 OD-AUZ-29: (0.28) the member is held and the AEAD fails: a fault confined to this record,
+        // answered exactly like an unknown key (the host raises the alarm)
+        .map_err(|_| AuthError::SealIntegrity)?;
         Ok(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (0.28) An empty ring holds nothing; a ring with one member holds the (single, cluster) ring for every scope.
+    #[test]
+    fn an_empty_ring_is_not_held_and_one_member_is() {
+        let scope = NamespaceScope {
+            tenant: nv_stx_types::id::TenantId::from_bytes([1; 16]).unwrap(),
+            namespace: nv_stx_types::id::NamespaceId::from_bytes([2; 16]).unwrap(),
+        };
+        let empty = RingSecretOpener::new([]).unwrap();
+        assert!(!empty.holds_ring(scope));
+        let one = RingSecretOpener::new([(1, Zeroizing::new([7u8; 32]))]).unwrap();
+        assert!(one.holds_ring(scope));
     }
 }

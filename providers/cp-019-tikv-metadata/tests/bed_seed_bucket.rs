@@ -756,7 +756,9 @@ fn the_owner_only_evaluator_allows_the_seeded_owner_and_denies_a_second_member()
     };
     use nv_stx_types::ActionId;
     use nv_stx_types::generation::PolicyGeneration;
+    use nv_stx_types::guard::{PolicyGuardKey, PolicyGuardSet};
     use nv_stx_types::name::ObjectKey;
+    use std::num::NonZeroU64;
     let rec = Recording::seeded();
     // a second principal of the same namespace, with its own credential there (the namespace exists: Kept)
     let member = PrincipalId::from_bytes([0x75; 16]).unwrap();
@@ -798,12 +800,48 @@ fn the_owner_only_evaluator_allows_the_seeded_owner_and_denies_a_second_member()
     let record: BucketRecord = decode(&record_key, &store[&record_key]);
     let doc: PolicyDocument = decode(&doc_key, &store[&doc_key]);
     let ns_policy: PolicyStripe = decode(&ns0, &store[&ns0]);
+    let bucket0 = PolicyStripeKey {
+        scope: StripeScope::Bucket(bucket),
+        stripe: 0,
+    }
+    .encode_in(&sc)
+    .unwrap();
+    let bucket_policy: PolicyStripe = decode(&bucket0, &store[&bucket0]);
+    assert_eq!(
+        bucket_policy.policy_generation, record.bucket_policy_generation,
+        "the bucket guard is the record's bucket policy generation"
+    );
     let assembled = assemble_bucket(seed::DEFAULT_BUCKET.as_bytes(), &catalog, &record).unwrap();
     // the document grants nothing: SEAM-14 bucket-policy.v1 with an empty statement list
     let parsed: serde_json::Value = serde_json::from_slice(&doc.document).unwrap();
     assert_eq!(parsed["version"], "nv-stx-bucket-policy/1");
     assert_eq!(parsed["statements"], serde_json::json!([]), "a statement");
-    let snapshot = |p: PrincipalId| PolicySnapshot {
+    // The guard pairs, as ReadPolicyState answers them `Present` (SEAM-14 §3.12). NsPolicy stripe 0 and the bucket's
+    // stripe 0 (its BucketPolicy guard) come from the records the seeds wrote. The two OD-MD-24 mirrors have no record
+    // to read: on the bed, ReadPolicyState answers them from the bed file's stand-ins (SEAM-03 OD-MD-29). This harness
+    // has no bed file, so `mirrors` models that stand-in answer at generation 1 for each, and says so here. Without
+    // the mirrors the evaluator denies `GuardMissing` (asserted below): it never allows on a partial read.
+    let guards = |p: PrincipalId, mirrors: bool| {
+        let mut pairs = vec![
+            (
+                PolicyGuardKey::NsPolicy { stripe: 0 },
+                NonZeroU64::new(ns_policy.policy_generation).unwrap(),
+            ),
+            (
+                PolicyGuardKey::BucketPolicy { bucket },
+                NonZeroU64::new(bucket_policy.policy_generation).unwrap(),
+            ),
+        ];
+        if mirrors {
+            pairs.push((
+                PolicyGuardKey::PrincipalMirror { principal: p },
+                NonZeroU64::MIN,
+            ));
+            pairs.push((PolicyGuardKey::TenantMirror, NonZeroU64::MIN));
+        }
+        PolicyGuardSet::new(pairs).unwrap()
+    };
+    let snapshot_with = |p: PrincipalId, mirrors: bool| PolicySnapshot {
         scope: sc,
         bucket: Some(bucket),
         policy_generation: PolicyGeneration::new(ns_policy.policy_generation).unwrap(),
@@ -813,7 +851,9 @@ fn the_owner_only_evaluator_allows_the_seeded_owner_and_denies_a_second_member()
         bucket_policy: Some((record.bucket_policy_generation, doc.document.clone())),
         // the snapshot is read for the requesting principal, whose credential is in this namespace
         namespace_member: Some(p),
+        guards: guards(p, mirrors),
     };
+    let snapshot = |p: PrincipalId| snapshot_with(p, true);
     let key = ObjectKey::from_wire_bytes(b"seeded/object").unwrap();
     let asks = [
         ("s3:GetObject", AuthzTarget::Object(bucket, key.clone())),
@@ -843,6 +883,21 @@ fn the_owner_only_evaluator_allows_the_seeded_owner_and_denies_a_second_member()
         assert_eq!(
             decide(member, action, target),
             DecisionEffect::Deny(DenyReason::NotOwner),
+            "{action}"
+        );
+        // DENY (P5-3d-3a): the owner over only the two record-backed guards, without the mirrors, is refused
+        let req = AuthzRequest {
+            scope: sc,
+            principal: principal(),
+            action: action.parse::<ActionId>().unwrap(),
+            target: target.clone(),
+        };
+        assert_eq!(
+            OwnerOnlyEvaluator
+                .evaluate(&req, &snapshot_with(principal(), false))
+                .unwrap()
+                .effect,
+            DecisionEffect::Deny(DenyReason::GuardMissing),
             "{action}"
         );
     }

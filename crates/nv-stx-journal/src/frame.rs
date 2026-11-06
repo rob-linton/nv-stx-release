@@ -206,6 +206,74 @@ pub fn decode(buf: &[u8]) -> Decoded {
     )
 }
 
+/// What [`read_frame`] found at the reader's position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadFrame {
+    /// A valid frame and its encoded length.
+    Frame(Frame, usize),
+    /// The reader was at its end: no byte was read.
+    End,
+    /// The reader ended inside a frame.
+    Short,
+    /// The bytes are not a valid frame.
+    Invalid(Invalid),
+}
+
+/// Reads one frame from `r`, reusing `buf` (it never holds more than one frame: at most 32 + 65,536 bytes), for the
+/// streamed reads of `audit-` segments (SEAM-19 0.44): a file is never read whole.
+///
+/// # Errors
+/// The reader's own I/O errors (an end of file is [`ReadFrame::End`] or [`ReadFrame::Short`], never an error).
+pub fn read_frame<R: std::io::Read>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<ReadFrame> {
+    /// Fills `dst` from `r`: the bytes read (fewer than asked only at the end of the reader).
+    fn fill<R: std::io::Read>(r: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+        let mut got = 0usize;
+        while got < dst.len() {
+            let n = match r.read(dst.get_mut(got..).unwrap_or_default()) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            got = got.saturating_add(n);
+        }
+        Ok(got)
+    }
+    buf.clear();
+    buf.resize(HEADER_LEN, 0);
+    let got = fill(r, buf.as_mut_slice())?;
+    if got == 0 {
+        return Ok(ReadFrame::End);
+    }
+    if got < HEADER_LEN {
+        return Ok(ReadFrame::Short);
+    }
+    // the header alone decides the extent (or refuses): an intact header's declared payload is then read
+    let extent = match decode(buf) {
+        Decoded::Ok(f, n) => return Ok(ReadFrame::Frame(f, n)),
+        Decoded::Invalid { why, .. } => return Ok(ReadFrame::Invalid(why)),
+        Decoded::Short => {
+            // an intact header whose payload is not in `buf` yet: its declared length is at bytes 20..24
+            let len = u32_at(buf, 20).map_or(0, |l| l as usize);
+            HEADER_LEN.saturating_add(len.min(MAX_PAYLOAD.saturating_add(1)))
+        }
+    };
+    if extent > HEADER_LEN.saturating_add(MAX_PAYLOAD) {
+        return Ok(ReadFrame::Invalid(Invalid::PayloadTooLong));
+    }
+    buf.resize(extent, 0);
+    let want = extent.saturating_sub(HEADER_LEN);
+    let got = fill(r, buf.get_mut(HEADER_LEN..).unwrap_or_default())?;
+    if got < want {
+        return Ok(ReadFrame::Short);
+    }
+    Ok(match decode(buf) {
+        Decoded::Ok(f, n) => ReadFrame::Frame(f, n),
+        Decoded::Invalid { why, .. } => ReadFrame::Invalid(why),
+        Decoded::Short => ReadFrame::Short,
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -214,6 +282,51 @@ pub fn decode(buf: &[u8]) -> Decoded {
 )]
 mod tests {
     use super::*;
+
+    /// Streams three frames back through one reused buffer, then `End`; a cut inside a frame is `Short`, a flipped
+    /// payload byte `Invalid`, and the buffer never grows past one frame.
+    #[test]
+    fn read_frame_streams_frames_through_one_buffer() {
+        let frames: Vec<Frame> = (1u8..=3)
+            .map(|n| Frame {
+                payload: vec![n; 100 * usize::from(n)],
+                seq: u64::from(n),
+                ..sample()
+            })
+            .collect();
+        let bytes: Vec<u8> = frames.iter().flat_map(|f| f.encode().unwrap()).collect();
+        let mut r = std::io::Cursor::new(bytes.clone());
+        let mut buf = Vec::new();
+        for f in &frames {
+            let n = HEADER_LEN + f.payload.len();
+            assert_eq!(
+                read_frame(&mut r, &mut buf).unwrap(),
+                ReadFrame::Frame(f.clone(), n)
+            );
+            assert!(buf.capacity() <= HEADER_LEN + MAX_PAYLOAD);
+        }
+        assert_eq!(read_frame(&mut r, &mut buf).unwrap(), ReadFrame::End);
+        let mut cut = std::io::Cursor::new(bytes[..bytes.len() - 1].to_vec());
+        for _ in 0..2 {
+            assert!(matches!(
+                read_frame(&mut cut, &mut buf).unwrap(),
+                ReadFrame::Frame(..)
+            ));
+        }
+        assert_eq!(read_frame(&mut cut, &mut buf).unwrap(), ReadFrame::Short);
+        let mut flipped = bytes.clone();
+        flipped[40] ^= 1;
+        assert_eq!(
+            read_frame(&mut std::io::Cursor::new(flipped), &mut buf).unwrap(),
+            ReadFrame::Invalid(Invalid::PayloadCrc)
+        );
+        let mut head = bytes.clone();
+        head[0] ^= 1;
+        assert_eq!(
+            read_frame(&mut std::io::Cursor::new(head), &mut buf).unwrap(),
+            ReadFrame::Invalid(Invalid::Magic)
+        );
+    }
 
     fn sample() -> Frame {
         Frame {
