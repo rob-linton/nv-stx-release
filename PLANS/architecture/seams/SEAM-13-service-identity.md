@@ -1993,7 +1993,9 @@ so it is confined to that build, each side logs the clock source with the verdic
 A bed writes both files with the test tool `nv-stx-identity` example `bed-admission-fixtures` (feature `bed-files`; an
 `example` artifact, never packaged). It plays one fixture verifier member, takes the issue time as an argument
 (`--now-ms`; it reads no clock), writes files 0600 without overwriting, and verifies every decision it writes with
-`verify_decision` against the signers file it writes.
+`verify_decision` against the signers file it writes. `--node <lb|storage>=<nd_…>` sets that role's decision `node_id`
+to the bed's seeded node, which storage matches against the bed's `assignments[]` and `holders[]`. A role without it
+gets a random node, and a value that is not a SEAM-02 `NodeId` is a usage error, never a random node.
 
 `decision::signers` and `keystore::Pkcs8KeyStore` exist only with nv-stx-identity's feature `bed-files`, whose only
 enablers are nv-stx-lb's and nv-stx-storage's `bed-file-identity` builds (and tests); a production build contains no
