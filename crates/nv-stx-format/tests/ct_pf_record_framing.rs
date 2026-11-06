@@ -476,3 +476,33 @@ fn verify_blocks_checks_exactly_the_covering_blocks() {
     assert!(verify_blocks(&d, 3, &payload[..1]).is_err());
     assert!(verify_blocks(&d, 1, &payload[1..b + 1]).is_err());
 }
+
+/// SEAM-04 §3.9 PROFILE_CONTEXT `policy_generation` (bytes 32..40): a record written before 7 November 2026 carries 0
+/// there, and one written since carries the request's generation. Both decode, so stored development data stays
+/// readable; the reader never compares the field with its own generation (§3.11 takes the AAD from the record's own
+/// IN_AAD bytes). The field is inside the CRC-covered prefix, so a different generation gives a different CRC.
+#[test]
+fn profile_context_policy_generation_zero_and_set_both_decode() {
+    let p = valid_prefix();
+    let d = decode_record_prefix(&p.bytes, &V1Codes, DecodeOptions::default()).unwrap();
+    let pc = d
+        .header
+        .tlvs
+        .iter()
+        .position(|t| t.typ == TLV_PROFILE_CONTEXT)
+        .unwrap();
+    let mut crcs = Vec::new();
+    for generation in [0u64, 4, u64::MAX] {
+        let mut h = d.header.clone();
+        h.tlvs[pc].value[32..40].copy_from_slice(&generation.to_le_bytes());
+        let (enc, crc) = encode_record_prefix(&h, &d.block_crcs, &V1Codes).unwrap();
+        let back = decode_record_prefix(&enc, &V1Codes, DecodeOptions::default())
+            .unwrap_or_else(|e| panic!("generation {generation}: {e:?}"));
+        assert_eq!(back.header.tlvs[pc].value[32..40], generation.to_le_bytes());
+        crcs.push(crc);
+    }
+    assert_ne!(
+        crcs[0], crcs[1],
+        "the generation is inside the CRC-covered prefix"
+    );
+}

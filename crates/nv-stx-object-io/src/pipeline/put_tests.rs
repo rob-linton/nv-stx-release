@@ -30,13 +30,16 @@ use nv_stx_types::profile::{CodecSelection, DedupSelection, ProviderRef};
 
 use crate::pipeline::engine::{PutCondition, PutRequest};
 use crate::pipeline::publication::tests::{
-    Mem, block_on, bucket_ctx, context, context_with, head_key, hex, read, resolve_current,
+    Mem, block_on, bucket_ctx, context, context_at, context_with, head_key, hex, read,
+    resolve_current,
 };
 use crate::pipeline::publication::{ChunkIds, PublishRequest, chunk_count, publish};
 
 #[derive(Default)]
 struct Written {
     payloads: Vec<Vec<u8>>,
+    /// Every record's TLVs, in order.
+    tlvs: Vec<Vec<Tlv>>,
     fail: bool,
     /// The record count of every `write_records` call, in order.
     batches: Vec<usize>,
@@ -69,6 +72,7 @@ impl EncodedStore for MemStore {
         for r in batch.records {
             let n = w.payloads.len() as u64;
             w.payloads.push(r.payload.to_vec());
+            w.tlvs.push(r.tlvs.to_vec());
             out.push(DurabilityReceipt {
                 receipt_version: 1,
                 record_id: r.record_id,
@@ -1659,4 +1663,57 @@ fn deny_chunk_identities_that_do_not_fit() {
     ))
     .unwrap_err();
     assert_eq!(e.code(), err::ERR_INTERNAL);
+}
+
+/// The PROFILE_CONTEXT of every record a PUT under policy generation `policy` writes.
+fn profile_contexts_at(policy: u64) -> Vec<Vec<u8>> {
+    let st = MemStore::default();
+    let ctx = context_at(
+        bucket_ctx(),
+        nv_stx_types::profile::TrustClass::TrustedInfrastructure,
+        policy,
+    );
+    let b = body(3 * 4096);
+    let mut s = PutSession::begin(
+        &ctx,
+        &st,
+        scope(2),
+        &put_req(b.len() as u64),
+        &LIMITS,
+        lease(),
+    )
+    .unwrap();
+    let mut ids = Counter(0);
+    block_on(s.write(&b, &mut ids)).unwrap();
+    s.finish().unwrap();
+    let w = st.0.lock().unwrap();
+    assert!(!w.tlvs.is_empty());
+    w.tlvs
+        .iter()
+        .map(|t| {
+            let pc: Vec<&Tlv> = t.iter().filter(|x| x.typ == TLV_PROFILE_CONTEXT).collect();
+            assert_eq!(pc.len(), 1, "exactly one PROFILE_CONTEXT per record");
+            assert_eq!(
+                pc[0].flags,
+                TLV_CRITICAL | TLV_IN_AAD,
+                "critical and in the AAD"
+            );
+            pc[0].value.clone()
+        })
+        .collect()
+}
+
+/// SEAM-04 §3.9: every record's PROFILE_CONTEXT carries the request's policy generation at bytes 32..40 (u64 LE), the
+/// IN_AAD input an encrypted record's associated data takes from the record's own bytes (§3.11). Two PUTs under
+/// generations 4 and 9 write the same context except those eight bytes; the reserved bytes 26..32 stay zero.
+#[test]
+fn preserve_profile_context_carries_the_policy_generation() {
+    let (at4, at9) = (profile_contexts_at(4), profile_contexts_at(9));
+    for (a, b) in at4.iter().zip(&at9) {
+        assert_eq!(a.len(), 40);
+        assert_eq!(a[32..40], 4u64.to_le_bytes());
+        assert_eq!(b[32..40], 9u64.to_le_bytes());
+        assert_eq!(a[..32], b[..32], "only the generation differs");
+        assert!(a[26..32].iter().all(|x| *x == 0), "reserved bytes zero");
+    }
 }
