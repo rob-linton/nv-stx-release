@@ -33,6 +33,9 @@ nv-stx-kernel = { workspace = true, features = ["buffers"] }
 # X5-c3: SEAM-18 warn record of a detected GET integrity failure (kind, generation, record ID; never bytes or keys).
 # X5-b2: the SEAM-05 §6 security event logged with IO_GENERATION_EXISTS (SEAM-18 log fields; no subscriber here)
 tracing = { workspace = true }
+# PILOT multipart S2 (pipeline::multipart): the S3 multipart ETag, MD5 over the parts' binary MD5s (SEAM-07); aws-lc-rs
+# 1.18.2 has no MD5. md-5 0.11.0 is [library] (OD-S3-20), pure Rust, default features off, already in the graph (lb)
+md-5 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time", "test-util"] }

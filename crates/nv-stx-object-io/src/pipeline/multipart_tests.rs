@@ -15,7 +15,7 @@ use crate::pipeline::publication::tests::{Case, KEY, Mem, block_on, bucket_ctx, 
 const UPLOAD: u8 = 0x55;
 const OTHER_KEY: &[u8] = b"photos/b.jpg";
 
-fn upload_id() -> UploadId {
+pub(crate) fn upload_id() -> UploadId {
     UploadId::from_bytes([UPLOAD; 16]).unwrap()
 }
 
@@ -28,7 +28,7 @@ fn scope(ctx: &RequestContext) -> MetadataScope {
 }
 
 /// The bucket's record, with `versioning`, as the bed seeds it.
-fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
+pub(crate) fn seed_bucket(md: &Mem, ctx: &RequestContext, versioning: Versioning) {
     let b = bucket_ctx();
     let rec = BucketRecord {
         bucket_id: b.bucket.as_bytes().to_vec(),
@@ -371,5 +371,387 @@ fn part_deny_number_out_of_range() {
             err::ERR_INTERNAL
         );
     }
+    assert_eq!(md.0.lock().unwrap().begins, begins);
+}
+
+// ---------------------------------------------------------------- CompleteMultipartUpload (S2)
+
+const E1: &[u8] = b"\"0123456789abcdef0123456789abcdef\"";
+const E2: &[u8] = b"\"fedcba9876543210fedcba9876543210\"";
+const COMPLETE_GEN: u8 = 0xA7;
+const COMPLETE_MANIFEST: u8 = 0xA8;
+/// The multipart ETag of [E1, E2]. Oracle (Python hashlib, independent of the md-5 crate):
+/// `python3 -I -c "import hashlib; p=['0123456789abcdef0123456789abcdef','fedcba9876543210fedcba9876543210']; print(hashlib.md5(b''.join(bytes.fromhex(x) for x in p)).hexdigest())"`
+/// prints b871e39d1a3258ca21654616395f5079.
+const ETAG_E1_E2: &[u8] = b"\"b871e39d1a3258ca21654616395f5079-2\"";
+/// The multipart ETag of [E1] alone: the same one-liner with `p=['0123456789abcdef0123456789abcdef']` prints
+/// 4662bdea8654776d486072ff7074945e.
+const ETAG_E1: &[u8] = b"\"4662bdea8654776d486072ff7074945e-1\"";
+
+/// Commits part `n` from a one-record candidate of `len` bytes, generation `g` (manifest `g + 0x60`), commit `c`,
+/// whose stored ETag is `etag`.
+fn part_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    n: u16,
+    (g, c): (u8, u8),
+    len: u64,
+    etag: &[u8],
+) -> Result<PartOutcome, NvStxError> {
+    let case = Case::new(g, c, &[len]);
+    let mut staged = case.req(ctx);
+    staged.etag = etag.to_vec();
+    block_on(commit_part(
+        md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: n,
+        },
+    ))
+}
+
+fn complete_gen() -> InternalGenerationId {
+    InternalGenerationId::from_bytes([COMPLETE_GEN; 16]).unwrap()
+}
+
+fn complete(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    parts: &[(u32, &[u8])],
+    commit: u8,
+) -> Result<CompleteOutcome, NvStxError> {
+    let k = key(k);
+    let listed: Vec<ListedPart<'_>> = parts
+        .iter()
+        .map(|(n, e)| ListedPart {
+            part_number: *n,
+            etag: e,
+        })
+        .collect();
+    block_on(complete_upload(
+        md,
+        &CompleteRequest {
+            ctx,
+            bucket: bucket_ctx().bucket,
+            key: &k,
+            upload_id: upload_id(),
+            generation: complete_gen(),
+            commit_id: CommitId::from_bytes([commit; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap(),
+            parts: &listed,
+            committed_at_ns: 1_762_000_000_000_000_001,
+            placement_generation: 7,
+        },
+    ))
+}
+
+/// An `Initiated` upload of KEY with part 1 (5 MiB, E1, manifest 0x81) and part 2 (7 bytes, E2, manifest 0x82).
+fn two_parts(md: &Mem, ctx: &RequestContext) {
+    seed_bucket(md, ctx, Versioning::Unversioned);
+    create(md, ctx, KEY).unwrap();
+    part_with(md, ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).unwrap();
+    part_with(md, ctx, 2, (0x22, 0x32), 7, E2).unwrap();
+}
+
+/// Overwrites one row with `rec`, as a forged or drifted store would hold it.
+fn put_row<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key, rec: &R) {
+    let k = k.encode(&scope(ctx)).unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    let mut s = md.0.lock().unwrap();
+    let rev = s.rows.get(&k).map_or(1, |(_, r)| r + 1);
+    s.rows.insert(k, (body, rev));
+}
+
+fn page_of(md: &Mem, ctx: &RequestContext, m: u8) -> ManifestPageBody {
+    let manifest = ManifestId::from_bytes([m; 16]).unwrap();
+    read::<ManifestPageBody>(md, ctx, &ManifestPageKey { manifest, page: 0 })
+        .unwrap()
+        .record
+}
+
+/// The SEAM-07 §3.11 multipart ETag against the Python hashlib oracle (consts above); a stored ETag that is not an
+/// MD5 (a multipart ETag, a short one) yields none.
+#[test]
+fn multipart_etag_matches_the_hashlib_oracle() {
+    assert_eq!(multipart_etag(&[E1, E2]).unwrap(), ETAG_E1_E2.to_vec());
+    assert_eq!(multipart_etag(&[E1]).unwrap(), ETAG_E1.to_vec());
+    // unquoted and upper-case hex name the same MD5
+    assert_eq!(
+        multipart_etag(&[&E1[1..33], b"FEDCBA9876543210FEDCBA9876543210"]).unwrap(),
+        ETAG_E1_E2.to_vec()
+    );
+    assert!(multipart_etag(&[ETAG_E1]).is_none());
+    assert!(multipart_etag(&[b"\"0123\""]).is_none());
+}
+
+/// ALLOW: Complete publishes the assembly exactly as a PUT publication publishes (head, version, order, release, root
+/// page, one marker under its CommitId) and marks the upload `Completed`, in one commit. The root page is an
+/// ASSEMBLY page whose entries name each part's manifest and the SHA-256 of its page 0; no record is copied or
+/// re-referenced (no RecordDirectory row is written).
+#[test]
+fn complete_allow_publishes_the_assembly_and_completes_the_upload() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    // the client sends part 1's ETag quoted and part 2's unquoted; both match (compared unquoted)
+    let out = complete(&md, &ctx, KEY, &[(1, E1), (2, &E2[1..33])], 0xC5).unwrap();
+    assert_eq!(out.etag, ETAG_E1_E2.to_vec());
+    assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
+    assert_eq!(out.generation, complete_gen());
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(out.commit_id, CommitId::from_bytes([0xC5; 16]).unwrap());
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1);
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+
+    let b = bucket_ctx().bucket;
+    let head = read::<ObjectHead>(
+        &md,
+        &ctx,
+        &ObjectHeadKey {
+            bucket: b,
+            key: key(KEY),
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(head.current, vec![COMPLETE_GEN; 16]);
+    assert_eq!(head.last_version_seq, 1);
+    assert_eq!(head.last_commit_id, vec![0xC5; 16]);
+    let v = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: b,
+            key: key(KEY),
+            generation: complete_gen(),
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(v.etag, ETAG_E1_E2.to_vec());
+    assert_eq!(v.logical_length, MIN_PART_SIZE + 7);
+    assert_eq!(v.commit_id, vec![0xC5; 16]);
+    assert_eq!(v.version_seq, 1);
+    assert_eq!(v.placement_generation, 7);
+    let root = v.manifest_root.unwrap();
+    assert_eq!(root.manifest_id, vec![COMPLETE_MANIFEST; 16]);
+    assert_eq!(root.page_count, 1);
+    let page = page_of(&md, &ctx, COMPLETE_MANIFEST);
+    assert_eq!(root.root_digest, sha256(page.as_bytes()));
+
+    let p = decode_manifest_page(page.as_bytes(), AuthTagPolicy::Absent).unwrap();
+    assert!(p.root && p.assembly);
+    assert_eq!(p.manifest_id, [COMPLETE_MANIFEST; 16]);
+    assert_eq!((p.logical_start, p.logical_end), (0, MIN_PART_SIZE + 7));
+    assert_eq!(p.object_logical_length, MIN_PART_SIZE + 7);
+    let Entries::Part(entries) = p.entries else {
+        panic!("an assembly root holds part entries")
+    };
+    let expected = [
+        (0x81u8, 0, MIN_PART_SIZE),
+        (0x82, MIN_PART_SIZE, MIN_PART_SIZE + 7),
+    ];
+    assert_eq!(entries.len(), expected.len());
+    for (e, (m, start, end)) in entries.iter().zip(expected) {
+        assert_eq!(e.part_manifest_id, [m; 16]);
+        assert_eq!((e.logical_start, e.logical_end), (start, end));
+        assert_eq!(
+            e.part_root_sha256.to_vec(),
+            sha256(page_of(&md, &ctx, m).as_bytes())
+        );
+    }
+    // head, version, order, release, root page and the marker; the upload row is rewritten, no RecordDirectory row
+    assert_eq!(rows(&md), before + 6);
+    let s = md.0.lock().unwrap();
+    let m = s.markers.last().unwrap();
+    assert_eq!(m.commit_id, vec![0xC5; 16]);
+    assert_eq!(m.generation, vec![COMPLETE_GEN; 16]);
+    assert_eq!(m.key, KEY.to_vec());
+}
+
+/// DENY (C1, tenancy): Complete of another key's upload, an aborted upload, an absent one, or an already completed one
+/// is the one concealed miss; nothing is written and the upload keeps its state.
+#[test]
+fn complete_deny_other_key_aborted_absent_or_completed_upload_is_concealed() {
+    let ctx = context();
+    let both: &[(u32, &[u8])] = &[(1, E1), (2, E2)];
+
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let before = rows(&md);
+    assert_eq!(
+        complete(&md, &ctx, OTHER_KEY, both, 0xC5)
+            .unwrap_err()
+            .code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(rows(&md), before);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+
+    let aborted = Mem::default();
+    two_parts(&aborted, &ctx);
+    abort(&aborted, &ctx, KEY, 0xA1).unwrap();
+    let before = rows(&aborted);
+    assert_eq!(
+        complete(&aborted, &ctx, KEY, both, 0xC5)
+            .unwrap_err()
+            .code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(rows(&aborted), before);
+    assert_eq!(state(&aborted, &ctx), UploadState::Aborted);
+
+    let absent = Mem::default();
+    seed_bucket(&absent, &ctx, Versioning::Unversioned);
+    let before = rows(&absent);
+    assert_eq!(
+        complete(&absent, &ctx, KEY, both, 0xC5).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(rows(&absent), before);
+
+    let done = Mem::default();
+    two_parts(&done, &ctx);
+    complete(&done, &ctx, KEY, both, 0xC5).unwrap();
+    let before = rows(&done);
+    assert_eq!(
+        complete(&done, &ctx, KEY, both, 0xC6).unwrap_err().code(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(rows(&done), before);
+}
+
+/// DENY (C3): a listed part that was never uploaded, or whose ETag is not the stored one, is `S3_PART_INVALID`;
+/// nothing is written. PRESERVE: the correct list then completes.
+#[test]
+fn complete_deny_missing_part_or_etag_mismatch_is_invalid_part() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let before = rows(&md);
+    for list in [&[(1, E1), (3, E2)][..], &[(1, E1), (2, E1)][..]] {
+        assert_eq!(
+            complete(&md, &ctx, KEY, list, 0xC5).unwrap_err().code(),
+            s3::S3_PART_INVALID
+        );
+    }
+    assert_eq!(rows(&md), before);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+}
+
+/// DENY (C4): a non-final part under 5 MiB is `S3_PART_TOO_SMALL`; nothing is written. PRESERVE: the same small part
+/// as the final (here only) part completes, with the one-part ETag.
+#[test]
+fn complete_deny_small_non_final_part_is_too_small() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    part_with(&md, &ctx, 1, (0x21, 0x31), 5, E1).unwrap();
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).unwrap();
+    let before = rows(&md);
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+            .unwrap_err()
+            .code(),
+        s3::S3_PART_TOO_SMALL
+    );
+    assert_eq!(rows(&md), before);
+    let out = complete(&md, &ctx, KEY, &[(1, E1)], 0xC5).unwrap();
+    assert_eq!(out.etag, ETAG_E1.to_vec());
+    assert_eq!(out.logical_length, 5);
+}
+
+/// DENY: a bucket that became versioned after Create is `ERR_UNSUPPORTED` (versioned multipart is outside the pilot);
+/// nothing is written.
+#[test]
+fn complete_deny_versioned_bucket_is_unsupported() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let before = rows(&md);
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+            .unwrap_err()
+            .code(),
+        err::ERR_UNSUPPORTED
+    );
+    assert_eq!(rows(&md), before);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+}
+
+/// DENY (C2): the upload pinned another pipeline generation (`ERR_UNSUPPORTED`: the pilot cannot re-encode) or
+/// another encryption profile (`IO_INTEGRITY_FAILURE`: a pinned profile never changes); nothing is written.
+#[test]
+fn complete_deny_pinned_pipeline_or_profile_drift() {
+    let ctx = context();
+    for (drift, code) in [(0u8, err::ERR_UNSUPPORTED), (1, io::IO_INTEGRITY_FAILURE)] {
+        let md = Mem::default();
+        two_parts(&md, &ctx);
+        let mut u = read::<MultipartUpload>(&md, &ctx, &upload_key())
+            .unwrap()
+            .record;
+        if drift == 0 {
+            u.pipeline_generation += 1;
+        } else {
+            u.encryption_profile = vec![0x77; 16];
+        }
+        put_row(&md, &ctx, &upload_key(), &u);
+        let before = rows(&md);
+        assert_eq!(
+            complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+                .unwrap_err()
+                .code(),
+            code
+        );
+        assert_eq!(rows(&md), before);
+        assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    }
+}
+
+/// DENY (C5, integrity): a part whose manifest page is missing is refused `IO_INTEGRITY_FAILURE`, never assembled
+/// with a dangling reference.
+#[test]
+fn complete_deny_missing_part_manifest_page() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let mut p = read::<MultipartPart>(&md, &ctx, &part_key(2))
+        .unwrap()
+        .record;
+    p.staged_manifest_id = vec![0x99; 16];
+    put_row(&md, &ctx, &part_key(2), &p);
+    let before = rows(&md);
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+            .unwrap_err()
+            .code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    assert_eq!(rows(&md), before);
+}
+
+/// DENY before any transaction: a disordered list is `S3_PART_ORDER_INVALID`, more than 509 parts (one assembly page)
+/// is `ERR_UNSUPPORTED`, and an empty list is `ERR_INTERNAL`.
+#[test]
+fn complete_deny_list_shape_before_any_transaction() {
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let begins = md.0.lock().unwrap().begins;
+    let code = |list: &[(u32, &[u8])]| complete(&md, &ctx, KEY, list, 0xC5).unwrap_err().code();
+    assert_eq!(code(&[(2, E2), (1, E1)]), s3::S3_PART_ORDER_INVALID);
+    assert_eq!(code(&[(1, E1), (1, E1)]), s3::S3_PART_ORDER_INVALID);
+    assert_eq!(code(&[(0, E1)]), s3::S3_PART_ORDER_INVALID);
+    let many: Vec<(u32, &[u8])> = (1..=510).map(|n| (n, E1)).collect();
+    assert_eq!(code(&many), err::ERR_UNSUPPORTED);
+    assert_eq!(code(&[]), err::ERR_INTERNAL);
     assert_eq!(md.0.lock().unwrap().begins, begins);
 }

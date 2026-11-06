@@ -24,7 +24,9 @@ use nv_stx_encoded_store::store::{
 use nv_stx_errors::Deadline;
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::{RecordLocatorV1, encode_locator};
-use nv_stx_format::manifest::{LEAF_RECORD_KIND_DATA, ManifestPageV1, encode_manifest_page};
+use nv_stx_format::manifest::{
+    LEAF_RECORD_KIND_DATA, ManifestPageV1, PartEntry, encode_manifest_page,
+};
 use nv_stx_format::record::RecordKind;
 use nv_stx_format::segment::FIRST_RECORD_OFFSET;
 use nv_stx_kernel::authority::{
@@ -776,10 +778,30 @@ fn release(w: &World, wr: &Written, code: ReleaseStateCode) {
 
 /// Publishes `bytes` at `(bucket, key)` under `ctx`'s namespace in records of `RECORD` bytes, as the current version.
 fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o: &Opts) -> Written {
+    let (manifest, page, records) = leaf_manifest(w, ctx, bytes, o);
+    let digest = o.digest.unwrap_or(Some(sha(bytes)));
+    publish_root(
+        w,
+        ctx,
+        (bucket, key),
+        (manifest, page),
+        (bytes.len() as u64, digest),
+        records,
+        o,
+    )
+}
+
+/// Writes `bytes` as records of `o.record` bytes, their directory entries and one root leaf page of a fresh manifest
+/// (as a PUT's or one part's manifest is written); returns the manifest, its page bytes and its records.
+fn leaf_manifest(
+    w: &World,
+    ctx: &RequestContext,
+    bytes: &[u8],
+    o: &Opts,
+) -> ([u8; 16], Vec<u8>, Vec<[u8; 16]>) {
     let scope = md_scope(ctx);
     let s = ctx.scope();
     let n = s.namespace.as_bytes()[0];
-    let generation = InternalGenerationId::from_bytes(fresh()).unwrap();
     let mut records = Vec::new();
     let mut leaves = Vec::new();
     for (i, chunk) in bytes.chunks(o.record).enumerate() {
@@ -833,21 +855,36 @@ fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o:
         AuthTagPolicy::Absent,
     )
     .unwrap();
-    let root = ManifestRootRef {
-        manifest_id: manifest.to_vec(),
-        page_count: o.page_count,
-        root_digest: sha(&page).to_vec(),
-        page_format_version: 1,
-    };
     w.meta.put(
         &scope,
         &ManifestPageKey {
             manifest: ManifestId::from_bytes(manifest).unwrap(),
             page: 0,
         },
-        &ManifestPageBody::new(page).unwrap(),
+        &ManifestPageBody::new(page.clone()).unwrap(),
     );
-    let digest = o.digest.unwrap_or(Some(sha(bytes)));
+    (manifest, page, records)
+}
+
+/// Publishes the root page `page` of `manifest` (already written) as the current version of `(bucket, key)`, of
+/// length `len` and `payload_sha256` `digest`, with its release row per `o`.
+fn publish_root(
+    w: &World,
+    ctx: &RequestContext,
+    (bucket, key): (u8, &[u8]),
+    (manifest, page): ([u8; 16], Vec<u8>),
+    (len, digest): (u64, Option<[u8; 32]>),
+    records: Vec<[u8; 16]>,
+    o: &Opts,
+) -> Written {
+    let scope = md_scope(ctx);
+    let generation = InternalGenerationId::from_bytes(fresh()).unwrap();
+    let root = ManifestRootRef {
+        manifest_id: manifest.to_vec(),
+        page_count: o.page_count,
+        root_digest: sha(&page).to_vec(),
+        page_format_version: 1,
+    };
     let okey = ObjectKey::from_wire_bytes(key).unwrap();
     w.meta.put(
         &scope,
@@ -884,6 +921,73 @@ fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o:
         release(w, &wr, code);
     }
     wr
+}
+
+/// Publishes `parts` at `(BUCKET, key)` as complete_upload does: each part its own leaf manifest (part-relative
+/// offsets), and a one-page ASSEMBLY root naming each part's manifest and the SHA-256 of its page, with no
+/// `payload_sha256`. Returns the version and each part's manifest.
+fn put_assembly(
+    w: &World,
+    ctx: &RequestContext,
+    key: &[u8],
+    parts: &[Vec<u8>],
+) -> (Written, Vec<[u8; 16]>) {
+    let s = ctx.scope();
+    let o = Opts::default();
+    let mut entries = Vec::new();
+    let mut records = Vec::new();
+    let mut manifests = Vec::new();
+    let mut at = 0u64;
+    for p in parts {
+        let (m, page, recs) = leaf_manifest(w, ctx, p, &o);
+        records.extend(recs);
+        manifests.push(m);
+        let end = at + p.len() as u64;
+        entries.push(PartEntry {
+            part_manifest_id: m,
+            logical_start: at,
+            logical_end: end,
+            part_root_sha256: sha(&page),
+        });
+        at = end;
+    }
+    let manifest = fresh();
+    let page = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: true,
+            manifest_id: manifest,
+            page_number: 0,
+            logical_start: 0,
+            logical_end: at,
+            object_logical_length: at,
+            tenant_id: *s.tenant.as_bytes(),
+            namespace_id: *s.namespace.as_bytes(),
+            entries: Entries::Part(entries),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    w.meta.put(
+        &md_scope(ctx),
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes(manifest).unwrap(),
+            page: 0,
+        },
+        &ManifestPageBody::new(page.clone()).unwrap(),
+    );
+    let wr = publish_root(
+        w,
+        ctx,
+        (BUCKET, key),
+        (manifest, page),
+        (at, None),
+        records,
+        &o,
+    );
+    (wr, manifests)
 }
 
 fn get_req(
@@ -2705,4 +2809,118 @@ fn every_typed_failure_maps_to_a_registered_code() {
             "{code:?} is registered"
         );
     }
+}
+
+// ---- PILOT multipart S2: assembly (multipart) versions
+
+/// PRESERVE (SEAM-05 INV-IO-24, INV-IO-28): an assembly version reads back whole and by ranges that cross part
+/// boundaries, exactly, from one snapshot (the part pages included) and one pinned generation; with no
+/// `payload_sha256` only the record CRCs are checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_an_assembly_reads_whole_and_across_parts() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let parts = vec![data(25_000, 21), data(12_000, 22), data(7_000, 23)];
+    let all: Vec<u8> = parts.concat();
+    let (wr, _) = put_assembly(&w, &ctx, b"mpu", &parts);
+    let before = w.meta.opens();
+    let mut s = open(&w, &ctx, &whole(b"mpu")).await.unwrap();
+    assert_eq!(
+        w.meta.opens(),
+        before + 1,
+        "one snapshot per GET, the part pages included"
+    );
+    assert_eq!(s.meta().generation, wr.generation);
+    assert_eq!(s.meta().logical_length, 44_000);
+    assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, all);
+    assert_eq!(d.chunks, 3 + 2 + 1, "every record of every part, in order");
+    assert!(d.namespaces.iter().all(|n| *n == ctx.scope().namespace));
+    assert_eq!(s.emitted(), 44_000);
+    // part 1's last record to inside part 3; one byte either side of the part 1/2 boundary; part 2 whole; a
+    // sub-record range at the part 2/3 boundary
+    for (a, b) in [
+        (20_000, 40_000),
+        (24_999, 25_001),
+        (25_000, 37_000),
+        (36_500, 37_500),
+    ] {
+        let req = get_req(BUCKET, b"mpu", VersionSelector::Current, range(a, b));
+        let mut s = open(&w, &ctx, &req).await.unwrap();
+        assert_eq!(s.meta().generation, wr.generation);
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{a}..{b}: {:?}", d.failure);
+        assert_eq!(d.bytes, all[a as usize..b as usize], "{a}..{b}");
+    }
+    let req = get_req(
+        BUCKET,
+        b"mpu",
+        VersionSelector::Generation(wr.generation),
+        range(30_000, 44_000),
+    );
+    let mut s = open(&w, &ctx, &req).await.unwrap();
+    assert_eq!(drain(&mut s).await.bytes, all[30_000..]);
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
+/// DENY (SEAM-04 INV-PF-33, SEAM-05 INV-IO-12): a part manifest page that is not the one the assembly names (another
+/// valid page under the part's manifest ID, so its digest differs) is refused `ManifestDigest` before any read, for
+/// the whole object and for a range inside that part. PRESERVE: a range that touches only the other part still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_part_manifest_page_the_assembly_does_not_name() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let parts = vec![data(12_000, 31), data(9_000, 32)];
+    let (_, manifests) = put_assembly(&w, &ctx, b"mpu", &parts);
+    let s = ctx.scope();
+    let forged = encode_manifest_page(
+        &ManifestPageV1 {
+            page_level: 0,
+            root: true,
+            assembly: false,
+            manifest_id: manifests[1],
+            page_number: 0,
+            logical_start: 0,
+            logical_end: 9_000,
+            object_logical_length: 9_000,
+            tenant_id: *s.tenant.as_bytes(),
+            namespace_id: *s.namespace.as_bytes(),
+            entries: Entries::Leaf(vec![LeafEntry {
+                logical_offset: 0,
+                logical_length: 9_000,
+                record_id: fresh(),
+                record_logical_offset: 0,
+                record_logical_length: 9_000,
+                record_kind: LEAF_RECORD_KIND_DATA,
+            }]),
+            auth_tag: None,
+        },
+        AuthTagPolicy::Absent,
+    )
+    .unwrap();
+    w.meta.put(
+        &md_scope(&ctx),
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes(manifests[1]).unwrap(),
+            page: 0,
+        },
+        &ManifestPageBody::new(forged).unwrap(),
+    );
+    for r in [None, range(12_000, 12_001)] {
+        let req = get_req(BUCKET, b"mpu", VersionSelector::Current, r);
+        let e = open(&w, &ctx, &req).await.unwrap_err();
+        assert_eq!(
+            integrity(&Some(e)),
+            Some(Integrity::ManifestDigest),
+            "{r:?}"
+        );
+    }
+    assert!(w.store.reads().is_empty(), "no record read, no byte served");
+    let req = get_req(BUCKET, b"mpu", VersionSelector::Current, range(0, 12_000));
+    let mut s = open(&w, &ctx, &req).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, parts[0]);
 }
