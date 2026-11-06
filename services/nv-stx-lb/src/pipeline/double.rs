@@ -73,6 +73,18 @@ pub(crate) enum Sel {
     Provider,
     /// The view (wire field 6) left out of the answer.
     Missing,
+    /// WP-D0-17: [`cp018_release`], the release the tests admit the linked CP-018 under.
+    Cp018,
+}
+
+/// WP-D0-17: the provider release the pipeline tests admit the linked CP-018 under (never the golden provider view's,
+/// which stays an unadmitted selection).
+pub(crate) fn cp018_release() -> nv_stx_types::profile::ProviderRef {
+    nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("package"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("release"),
+        release_digest: nv_stx_types::ArtifactDigest([0x1a; 32]),
+    }
 }
 
 /// The double's state.
@@ -130,6 +142,8 @@ pub(crate) struct Double {
     pub(crate) serves_plan: bool,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
     pub(crate) list_entry: bool,
+    /// WP-D0-17: the bucket policy document every answered bucket carries instead of the golden answer's.
+    pub(crate) policy_document: Option<Vec<u8>>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -363,6 +377,7 @@ impl Double {
             namespace_owner: None,
             serves_plan: false,
             list_entry: false,
+            policy_document: None,
         }
     }
 
@@ -620,6 +635,16 @@ impl Double {
                 if let Some(ctx) = a.bucket.as_mut() {
                     ctx.bucket = BucketId::from_bytes(id).expect("bucket id");
                 }
+                if let Some(doc) = &self.policy_document {
+                    let generation = a
+                        .bucket_policy
+                        .as_ref()
+                        .map_or(core::num::NonZeroU64::MIN, |p| p.generation);
+                    a.bucket_policy = Some(nv_stx_metadata::lb_adapter::BucketPolicyState {
+                        generation,
+                        document: Some(doc.clone()),
+                    });
+                }
             }
             None => {
                 // absent in this namespace, whether it exists elsewhere or nowhere: the same answer (SEAM-03 §3.16)
@@ -656,6 +681,8 @@ impl Double {
             )
             .expect("golden provider view");
             a.namespace_authority.authz_selection = view.namespace_authority.authz_selection;
+        } else if self.selection == Sel::Cp018 {
+            a.namespace_authority.authz_selection = Selection::Selected(cp018_release());
         } else {
             a.namespace_authority.authz_selection = Selection::None;
         }

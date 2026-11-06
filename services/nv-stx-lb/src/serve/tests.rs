@@ -1555,6 +1555,8 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             server: "lb".into(),
         },
         exec_sessions: 1,
+        #[cfg(feature = "provider-cp-018")]
+        cp018_provider: None,
         generation: 3,
         release: [0xAB; 32],
     }

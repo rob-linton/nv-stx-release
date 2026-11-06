@@ -2195,6 +2195,10 @@ name = "nv-stx-cp-018-authz"
 version = "0.1.0"
 dependencies = [
  "nv-stx-auth",
+ "nv-stx-types",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
