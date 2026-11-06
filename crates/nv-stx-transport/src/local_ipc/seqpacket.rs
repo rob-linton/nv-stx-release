@@ -85,6 +85,27 @@ impl SeqpacketSocket {
         Ok(())
     }
 
+    /// [`Self::send`] that never blocks (`MSG_DONTWAIT`): `Ok(true)` when the packet was sent whole, `Ok(false)` when
+    /// the socket has no room for it now and nothing was sent, so the caller may wait and send it again. An async
+    /// caller sends from its own task this way and needs a blocking thread only for a full socket.
+    pub fn try_send(&self, packet: &[u8]) -> Result<bool, SeqpacketError> {
+        if packet.is_empty() {
+            return Err(SeqpacketError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seqpacket: an empty packet reads as a close",
+            )));
+        }
+        match send(&self.0, packet, SendFlags::NOSIGNAL | SendFlags::DONTWAIT) {
+            Ok(n) if n == packet.len() => Ok(true),
+            Ok(_) => Err(SeqpacketError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "seqpacket: short send",
+            ))),
+            Err(rustix::io::Errno::AGAIN) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Receives one packet into `buf` and returns its length. A packet larger than `buf` is
     /// [`SeqpacketError::Truncated`]; a closed peer is [`SeqpacketError::Closed`].
     ///
