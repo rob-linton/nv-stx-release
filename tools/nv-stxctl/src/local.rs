@@ -14,7 +14,7 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -27,8 +27,8 @@ pub(crate) const USAGE: &str =
     "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]";
 /// The production socket (SEAM-19 §3.9).
 pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
-const EXIT_INTERNAL: u8 = 1;
-const EXIT_TRANSPORT: u8 = 13;
+pub(crate) const EXIT_INTERNAL: u8 = 1;
+pub(crate) const EXIT_TRANSPORT: u8 = 13;
 /// The agent hashes the password (Argon2id); allow for it.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE: usize = 1 << 20;
@@ -154,7 +154,7 @@ fn password_from_tty() -> Result<String, String> {
 }
 
 /// `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
-fn idempotency_key() -> Result<String, String> {
+pub(crate) fn idempotency_key() -> Result<String, String> {
     const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
     let mut raw = [0u8; 16];
     File::open("/dev/urandom")
@@ -187,8 +187,9 @@ pub(crate) fn request(body: &[u8], key: &str) -> Vec<u8> {
     out
 }
 
-fn exchange(c: &Claim, req: &[u8]) -> io::Result<(u16, Vec<u8>)> {
-    let mut s = UnixStream::connect(&c.socket)?;
+/// One request on the local socket at `socket`: the status and the body.
+pub(crate) fn exchange(socket: &Path, req: &[u8]) -> io::Result<(u16, Vec<u8>)> {
+    let mut s = UnixStream::connect(socket)?;
     s.set_read_timeout(Some(IO_TIMEOUT))?;
     s.set_write_timeout(Some(IO_TIMEOUT))?;
     s.write_all(req)?;
@@ -233,7 +234,7 @@ pub(crate) fn run(c: &Claim, out: &mut impl Write, err: &mut impl Write) -> u8 {
         Ok(b) => b,
         Err(_) => return EXIT_INTERNAL,
     };
-    match exchange(c, &request(&body, &key)) {
+    match exchange(&c.socket, &request(&body, &key)) {
         Ok((201, body)) => match serde_json::from_slice::<ClaimResponse>(&body) {
             Ok(r) => {
                 let _ = writeln!(out, "account_id {}", r.account_id);

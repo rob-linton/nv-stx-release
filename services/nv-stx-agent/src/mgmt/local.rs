@@ -1,5 +1,8 @@
 //! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
-//! one route, `POST /local/v1/node/claim`.
+//! routes, `POST /local/v1/node/claim` and (S1.8 task 2) `GET /local/v1/development`, the read-only development-mode
+//! view. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
+//! audit_code names the route yet; residual in the PR body). The mode changes only on `agent.admin.local`
+//! ([`super::admin`]).
 //!
 //! - **Socket.** `<runtime_dir>/agent/mgmt.sock` (SEAM-19 §3.9), mode 0660. A live socket at the path is never stolen
 //!   (the start fails); a stale one (nothing accepts) is replaced.
@@ -73,6 +76,8 @@ pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const SOCKET: &str = "agent/mgmt.sock";
 /// The production runtime directory (SEAM-19 §3.9). A `bed-probe-root` build uses `<state root>/run` instead.
 pub(crate) const PRODUCTION_RUNTIME_DIR: &str = "/run/nv-stx";
+/// `nv-stxctl development status` (SEAM-17 §3.18.2): uid 0 only, read-only.
+pub(crate) const DEVELOPMENT_STATUS_PATH: &str = "/local/v1/development";
 /// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
 const FACTOR_LOCAL_PEER: u16 = 1 << 3;
 
@@ -93,6 +98,8 @@ pub(crate) struct ClaimHost {
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
+    pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -194,6 +201,7 @@ impl ClaimHost {
                 product_login: None,
                 packages: None,
                 footprint: None,
+                devmode: None,
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
@@ -234,6 +242,12 @@ impl ClaimHost {
             Ok(_) => Err(Refusal::problem(auz::AUZ_DENIED)),
             Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
         }
+    }
+
+    /// The host with its development-mode state machine (S1.8 task 2).
+    pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
+        self.devmode = devmode;
+        self
     }
 
     /// Milliseconds on the session clock (monotonic from start).
@@ -666,26 +680,40 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     uid: u32,
     host: &Arc<ClaimHost>,
 ) {
-    let outcome = match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid)).await {
-        Ok(Ok(req)) => {
-            let host = Arc::clone(host);
-            match tokio::task::spawn_blocking(move || host.consume(&req.admin, &req.password)).await
-            {
-                Ok(r) => r,
-                Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+    let mut status_route = false;
+    let outcome =
+        match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid, &mut status_route)).await
+        {
+            Ok(Ok(LocalRequest::Claim(req))) => {
+                let host = Arc::clone(host);
+                match tokio::task::spawn_blocking(move || host.consume(&req.admin, &req.password))
+                    .await
+                {
+                    Ok(Ok(body)) => serde_json::to_vec(&body)
+                        .map(|b| (201, b))
+                        .map_err(|_| Refusal::problem(err::ERR_INTERNAL)),
+                    Ok(Err(r)) => Err(r),
+                    Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+                }
             }
-        }
-        Ok(Err(refusal)) => Err(refusal),
-        // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
-        Err(_) => Err(Refusal::Close),
-    };
-    // a local-only refusal is audited (folded per uid, SEAM-18 §3.7), after its answer
+            Ok(Ok(LocalRequest::DevelopmentStatus)) => {
+                // the view reads the journal under its lock: off the async workers, as the claim is
+                let host = Arc::clone(host);
+                tokio::task::spawn_blocking(move || development_status(&host))
+                    .await
+                    .unwrap_or_else(|_| Err(Refusal::problem(err::ERR_INTERNAL)))
+            }
+            Ok(Err(refusal)) => Err(refusal),
+            // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
+            Err(_) => Err(Refusal::Close),
+        };
+    // a local-only refusal on the claim route is audited (folded per uid, SEAM-18 §3.7), after its answer; the status
+    // route's refusal is not (no MGT audit_code names it yet, and the fold's record names the claim route; seam note)
     let local_only = uid != 0
+        && !status_route
         && matches!(&outcome, Err(Refusal::Problem { code, .. }) if *code == mgt::MGT_LOCAL_ONLY_OPERATION);
     let bytes = match outcome {
-        Ok(body) => serde_json::to_vec(&body)
-            .ok()
-            .map(|b| response(201, "Created", "application/json", &b)),
+        Ok((status, body)) => Some(response(status, reason(status), "application/json", &body)),
         Err(Refusal::Close) => None,
         Err(Refusal::Problem {
             code,
@@ -703,14 +731,39 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// `GET /local/v1/development` (SEAM-17 §3.18.2, §3.18.3): the development-mode view, read-only.
+fn development_status(host: &ClaimHost) -> Result<(u16, Vec<u8>), Refusal> {
+    // never an empty or default view for a state machine that is not there (SEAM-20 INV-ERR-09)
+    let dev = host
+        .devmode
+        .as_ref()
+        .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))?;
+    let view = dev.view().map_err(Refusal::problem)?;
+    let body = serde_json::to_vec(&view).map_err(|_| Refusal::problem(err::ERR_INTERNAL))?;
+    Ok((200, body))
+}
+
 /// A claim request that passed every refusal before the handler.
 struct ClaimInput {
     admin: LoginName,
     password: SecretBytes,
 }
 
-/// Reads and checks one request, in SEAM-17 §3.10.5's order.
-async fn read_request<S: AsyncRead + Unpin>(s: &mut S, uid: u32) -> Result<ClaimInput, Refusal> {
+/// A request that passed every refusal before its handler.
+enum LocalRequest {
+    /// `POST /local/v1/node/claim`.
+    Claim(ClaimInput),
+    /// `GET /local/v1/development`.
+    DevelopmentStatus,
+}
+
+/// Reads and checks one request, in SEAM-17 §3.10.5's order; `status_route` is set once the target is the
+/// development status route.
+async fn read_request<S: AsyncRead + Unpin>(
+    s: &mut S,
+    uid: u32,
+    status_route: &mut bool,
+) -> Result<LocalRequest, Refusal> {
     // 1. the head, for every peer
     // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
     let mut buf = Vec::with_capacity(1024);
@@ -735,6 +788,26 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S, uid: u32) -> Result<Claim
     let malformed = || Refusal::problem(err::ERR_MALFORMED_MESSAGE);
     let (method, target) = request_line(head).ok_or_else(malformed)?;
     let headers = parse_headers(head).ok_or_else(malformed)?;
+    // the development status route (SEAM-17 §3.10.4: LocalOnly, node-root on this socket; SEAM-12 INV-NET-36)
+    if target == DEVELOPMENT_STATUS_PATH {
+        *status_route = true;
+        // SEAM-17 OD-MGT-13: only uid 0 reads it; a non-root peer is refused before anything else is checked
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        if method != "GET" {
+            return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+        }
+        // a GET carries no body: no framing header, and nothing after the head
+        if headers.has("transfer-encoding")
+            || headers.has("expect")
+            || !matches!(headers.all("content-length").as_slice(), [] | ["0"])
+            || buf.len() != head_end.saturating_add(4)
+        {
+            return Err(malformed());
+        }
+        return Ok(LocalRequest::DevelopmentStatus);
+    }
     // 2. a non-root peer on the claim route, before its body is read (SEAM-17 §3.10.4, CT-MGT-77)
     if target != LOCAL_CLAIM_PATH {
         return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
@@ -787,7 +860,7 @@ async fn read_request<S: AsyncRead + Unpin>(s: &mut S, uid: u32) -> Result<Claim
     // Per SEAM-14 §3.4, 15-256 bytes of UTF-8; the value is never echoed
     let password = SecretBytes::new_password(req.password.expose().as_bytes())
         .map_err(|_| Refusal::field("password"))?;
-    Ok(ClaimInput { admin, password })
+    Ok(LocalRequest::Claim(ClaimInput { admin, password }))
 }
 
 /// SEAM-20 §3.16: 16-128 bytes of `[A-Za-z0-9._~-]`.
@@ -901,6 +974,18 @@ pub(crate) fn problem_body(
     request_id: &str,
     after_ms: Option<u64>,
 ) -> Option<(u16, Vec<u8>)> {
+    problem_body_with(code, status, field, request_id, after_ms, None)
+}
+
+/// [`problem_body`] with `params` (SEAM-20 §3.21; for example SEAM-17 §3.18.2's `params.reasons[]`).
+pub(crate) fn problem_body_with(
+    code: ErrorCode,
+    status: Option<u16>,
+    field: Option<&'static str>,
+    request_id: &str,
+    after_ms: Option<u64>,
+    params: Option<std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>>,
+) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
     let kind = entry.kind().public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
@@ -939,6 +1024,9 @@ pub(crate) fn problem_body(
                         "nv-stx-chunk-sha256" => {
                             "the lowercase hex SHA-256 of the chunk's bytes".to_owned()
                         }
+                        "reason" | "disposable_data_area" => {
+                            "1-256 bytes of printable ASCII".to_owned()
+                        }
                         _ => {
                             "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
                         }
@@ -947,7 +1035,7 @@ pub(crate) fn problem_body(
                 }]
             })
             .unwrap_or_default(),
-        params: None,
+        params,
         guard: None,
         origin: None,
         vendor: None,

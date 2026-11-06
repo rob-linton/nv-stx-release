@@ -54,7 +54,7 @@ use nv_stx_types::principal::AuthorityScope;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 
-use crate::journal::store::{AUDIT_RECORD, PersistError, Store};
+use crate::journal::store::{AUDIT_RECORD, LocalOnlyMutation, PersistError, Store};
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
 pub(crate) trait Journal: Send {
@@ -79,9 +79,18 @@ pub(crate) trait Journal: Send {
         let version = u16::try_from(SCHEMA_VERSION).map_err(|_| PersistError::Invalid)?;
         self.append_batch(&[(AUDIT_RECORD, version, ev.bytes().to_vec())])
     }
+    /// Appends one `LocalOnly` route's mutation (SEAM-17 §3.13.1; the development-mode transitions of
+    /// `agent.admin.local`) as one batch, acknowledged after its `fdatasync`: the agent's [`Store`] gives it
+    /// `BatchClass::LocalOnly` (the shares and the capped reserve); a test double appends it as an ordinary batch.
+    fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        self.append_batch(records)
+    }
 }
 
 impl Journal for Store {
+    fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        Store::append::<LocalOnlyMutation>(self, records)
+    }
     fn node_id(&self) -> Option<[u8; 16]> {
         Some(Store::node_id(self))
     }

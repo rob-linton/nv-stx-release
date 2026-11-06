@@ -69,6 +69,9 @@ pub(crate) struct NodeIdentity {
     /// The host journal, held for the process's life (its `flock` is the one-writer rule); shared with the node
     /// realm's claim and account store (`bootstrap_store`).
     pub(crate) journal: Arc<Mutex<Store>>,
+    /// The identity floors over that journal (the one handle: its latch is the node's), for the development-mode
+    /// state machine's transitions.
+    pub(crate) floors: JournalFloorStore,
 }
 
 impl fmt::Debug for NodeIdentity {
@@ -197,7 +200,7 @@ pub(crate) fn start(
     };
     let recorded =
         crate::journal::recorded_node(root).map_err(|e| IdentityError::Journal(e.to_string()))?;
-    let (node_bytes, journal, floors, first_enable) = match (has_mk, recorded) {
+    let (node_bytes, journal, floor_store, floors, first_enable) = match (has_mk, recorded) {
         (false, recorded) => {
             // SEAM-13 INV-ID-13: first enable: the journal is opened for the NodeId (a fresh draw, or the one a journal
             // opened by an activation that stopped before MK existed), the floors fold sees no MK and no floors, and
@@ -234,7 +237,7 @@ pub(crate) fn start(
             let floors = fs_
                 .create_initial_with(&act, &[audit])
                 .map_err(IdentityError::Floors)?;
-            (node, journal, floors, true)
+            (node, journal, fs_, floors, true)
         }
         (true, Some(node)) => {
             let journal = Arc::new(Mutex::new(
@@ -244,7 +247,7 @@ pub(crate) fn start(
             let fs_ = JournalFloorStore::open(dyn_journal, keys.clone())
                 .map_err(IdentityError::Floors)?;
             let floors = fs_.load().map_err(IdentityError::Floors)?;
-            (node, journal, floors, false)
+            (node, journal, fs_, floors, false)
         }
         // SEAM-13 INV-ID-12: lost or rewritten host state never resets the node to unclaimed
         (true, None) => {
@@ -275,6 +278,7 @@ pub(crate) fn start(
         ca_file,
         first_enable,
         journal,
+        floors: floor_store,
     })
 }
 

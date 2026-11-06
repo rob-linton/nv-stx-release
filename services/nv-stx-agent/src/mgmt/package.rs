@@ -29,12 +29,16 @@
 //!   back verified until its expiry when its digest is served. `verified_at_journal_seq` is the journal's next seq when
 //!   the batch is built, under the append's lock: the frame's own seq unless the append rolls a segment, whose header
 //!   then takes that seq and the frame the next one.
+//! - **Development mode (S1.8 task 3).** The verification policy's mode is the node's persisted mode
+//!   ([`crate::devmode::ModeState::admission`]): `Development { epoch }` only in `Development`, so an unsigned artifact
+//!   is accepted only there. Before a development outcome is journalled the mode's read lock is taken (after `inner`,
+//!   before the journal) and held across the append; an epoch that is no longer current settles the session `failed`
+//!   with `DEP_MODE_EPOCH_STALE` and removes a tree this verification created.
 //!
 //! Residuals (in the PR body): `Store::compact` has no service caller yet (owed
 //! to WP-D0-05 S4c-2d), so the fold owner takes effect when it lands; no `0x0040` operation for the 202; the
 //! verification clock is the start-up
-//! system clock plus the monotonic clock, not SEAM-06 trusted time; development-mode (unsigned) uploads are refused
-//! like production; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
+//! system clock plus the monotonic clock, not SEAM-06 trusted time; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
 //! logged with `tracing`, not audited.
 
 use std::collections::{HashMap, HashSet};
@@ -117,6 +121,7 @@ pub(crate) fn open_for_node(
     platform: PlatformFacts,
     wall_origin_ms: u64,
     journal: Arc<Mutex<dyn Journal>>,
+    devmode: Option<Arc<crate::devmode::DevMode>>,
 ) -> Option<Arc<PackageHost>> {
     let (dir, trust) = bed_state.map_or_else(
         || {
@@ -128,7 +133,7 @@ pub(crate) fn open_for_node(
         |s| (s.join("packages"), s.join("trust").join("policy.json")),
     );
     match PackageHost::open(&dir, trust, platform, wall_origin_ms, journal) {
-        Ok(p) => Some(Arc::new(p)),
+        Ok(p) => Some(Arc::new(p.with_devmode(devmode))),
         Err(e) => {
             tracing::warn!(
                 f.path = %dir.display(),
@@ -152,6 +157,9 @@ pub(crate) struct PackageHost {
     journal: Arc<Mutex<dyn Journal>>,
     /// [`PROGRESS_STRIDE`] (a test lowers it).
     progress_stride: u64,
+    /// The node's development-mode state (S1.8 task 3): the verification policy's mode, and the stale-epoch check
+    /// before a verified outcome is journalled. `None` verifies under the production policy.
+    devmode: Option<Arc<crate::devmode::DevMode>>,
     inner: Mutex<Inner>,
 }
 
@@ -259,6 +267,7 @@ impl PackageHost {
             wall_origin_ms,
             journal,
             progress_stride: PROGRESS_STRIDE,
+            devmode: None,
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -274,6 +283,12 @@ impl PackageHost {
         resumed.staged = staged;
         *host.lock() = resumed;
         Ok(host)
+    }
+
+    /// The store verifying under the node's development-mode state (S1.8 task 3).
+    pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
+        self.devmode = devmode;
+        self
     }
 
     /// The staged artifacts the journal's `0x8030` records prove ([`fold_staged`]), each served only while its
@@ -571,6 +586,31 @@ impl PackageHost {
         let verified = self
             .progress_payload(u, ProgressState::Verified, &u.received)
             .map_err(|c| failed(c, not_journalled))?;
+        // the mode's read lock, before the journal's and held across the check and the append: no transition lands
+        // between them (crate::devmode "Lock order")
+        let mode = self.devmode.as_ref().map(|d| d.read());
+        if let AdmissionMode::Development { .. } = s.verified.mode {
+            let current = mode
+                .as_deref()
+                .map_or(AdmissionMode::Production, |m| m.admission());
+            // SEAM-19 INV-DEP-14: an outcome verified under a development epoch is journalled only while that epoch is
+            // current; after a disable or a new enable it is DEP_MODE_EPOCH_STALE and nothing is staged
+            if current != s.verified.mode {
+                let code = name(dep::DEP_MODE_EPOCH_STALE);
+                if let Err(e) = self.persist_with(
+                    u,
+                    ProgressState::Failed,
+                    &u.received,
+                    Some(Terminal::Rejected(&code)),
+                ) {
+                    tracing::warn!(f.upload_id = %u.upload_id.to_text(), f.code = ?e, "package upload: the stale outcome was not journalled");
+                }
+                return Err(failed(
+                    dep::DEP_MODE_EPOCH_STALE,
+                    "the development epoch the artifact was verified under is no longer current",
+                ));
+            }
+        }
         let Ok(mut journal) = self.journal.lock() else {
             return Err(failed(mgt::MGT_LOCAL_PERSIST_FAILED, not_journalled));
         };
@@ -615,6 +655,7 @@ impl PackageHost {
             return Err(failed(e.code(PersistPhase::Append), not_journalled));
         }
         drop(journal);
+        drop(mode);
         if let Some(rec) = record {
             staged.insert(digest.0, rec);
         }
@@ -1141,9 +1182,14 @@ impl PackageHost {
             .create(&tmp)
             .map_err(|_| internal("the staging directory could not be created"))?;
         let mut sink = DirSink::new(tmp.clone(), STAGING_BUDGET, STAGING_FREE_FLOOR);
-        // SEAM-19 INV-DEP-11: production policy only (development uploads are a residual)
+        // SEAM-19 INV-DEP-14: the mode comes only from the persisted node mode (Development { epoch } only in
+        // Development), never from the request; journal_verified re-checks the epoch before the outcome is durable
+        let mode = self
+            .devmode
+            .as_ref()
+            .map_or(AdmissionMode::Production, |d| d.state().admission());
         let policy = VerificationPolicy {
-            mode: AdmissionMode::Production,
+            mode,
             trust: trust.as_ref(),
             platform: &self.platform,
             staging_budget_bytes: STAGING_BUDGET,

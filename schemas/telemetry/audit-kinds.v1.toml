@@ -260,3 +260,43 @@ requirement    = "A1"
 details_schema = "auz-audit-details.v1.proto#MgtSessionRevoked (owed)"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.21"
+
+# Development mode (SEAM-19 §3.21; SEAM-17 §3.18.2; the kinds ruled by nv-stx3 as SEAM-18 owner, 7 November 2026, code
+# first, the seam rows in the docs PR): the J1 records of the local enable and disable routes on agent.admin.local.
+# `action` is the route's SEAM-17 MGT audit_code: 5 = `local.development.enable`, 6 = `local.development.disable`
+# (`dev.mode.refused` carries the refused route's code, or 1 `unrouted`). Claim class RuntimeObserved. No details:
+# the outcome carries the registered code, never free text, a secret or the request body.
+# `enable`: a persisted transition to development at epoch + 1, in the batch of its 0x8050 record and 0x8013 floor
+# advance; actor node-root (uid 0); the event's mode stamp is development at the new epoch, signature policy bypassed.
+[[kind]]
+code           = 0x000A0002
+name           = "dev.mode.enable"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §9.5 L332-L336 (local root enable, ordering); MVP §16 L1087 (security audit); SEAM-18 INV-TEL-44 (mode records development epoch and signature bypass)"
+
+# `disable`: a persisted transition to disabling at epoch + 1, in the batch of its 0x8050 record and 0x8013 floor
+# advance; actor node-root (uid 0); mode stamp production (the signature policy is enforced from this record on).
+[[kind]]
+code           = 0x000A0003
+name           = "dev.mode.disable"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §9.5 L336, L344 (disable sequence); MVP §16 L1087 (security audit)"
+
+# `refused`: an enable or disable that changed nothing: a non-root peer (`Denied`, MGT_LOCAL_ONLY_OPERATION, actor the
+# local peer, folded per uid as SEAM-18 §3.7), a failed precondition or transition (`Denied`, MGT_MODE_ENTRY_REJECTED,
+# actor node-root) or a persistence failure (`Failed`, the persistence code). Written as an audit-only event after
+# the answer; a record the journal refuses (recovery-floor, an invalid stream) is logged, never a 2xx or a state change.
+[[kind]]
+code           = 0x000A0004
+name           = "dev.mode.refused"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §9.5 L332 (local-only enable and disable); ADMIN §3 L106 (refused administrative mutations are audited); SEAM-18 §3.7 (refusal folding)"
