@@ -160,6 +160,11 @@ crates = [
   "parking_lot_core", "prometheus", "rand_hc", "redox_syscall", "rustls-pemfile", "scopeguard", "simd-adler32",
   "sync_wrapper", "take_mut", "tokio-rustls", "tokio-stream", "tokio-util", "tonic", "tower", "tower-layer",
   "tower-service", "try-lock", "want", "zlib-rs",
+  # WP-M0-18 task 7 (SEAM-25 §3.5, §3.16): num-bigint 0.4.8 (default features off, `std`), the arbitrary-precision
+  # integers of CP-023's rating `Exact` rational. Pure Rust, no build script, no `unsafe` in its arithmetic. Was [tool]
+  # (x509-parser's optional chain); confined to CP-023 in [first-party] below. Its chain (num-integer, num-traits)
+  # stays [tool], since check-deps classifies direct dependencies only.
+  "num-bigint",
 ]
 
 [service]       # HTTP server, supervision and signal-handling crates of the L7 services
@@ -180,7 +185,8 @@ crates = [
   # SEAM-01 0.29 (nv-stx ruling, 3 November 2026), confined below
   "bit-vec", "time-macros",
   "x509-parser", "asn1-rs", "asn1-rs-derive", "asn1-rs-impl", "der-parser", "oid-registry", "nom", "minimal-lexical",
-  "rusticata-macros", "data-encoding", "lazy_static", "num-bigint", "num-integer", "num-traits", "autocfg",
+  # num-bigint itself moved to [library] for CP-023's rating module (see there); its chain stays [tool]
+  "rusticata-macros", "data-encoding", "lazy_static", "num-integer", "num-traits", "autocfg",
   "displaydoc", "synstructure",
   # test-only (layer T): dev-dependencies of nv-stx-identity for the crypto-bench example (WP-M0-10 task 4), never a
   # normal dependency. They supply the primitives aws-lc-rs 1.18.2 lacks: argon2 0.6.0 (OD-AUZ-03 Argon2id), md-5 0.11.0
@@ -341,6 +347,9 @@ httparse      = ["nv-stx-agent", "nv-stx-mgmt-api", "nv-stxctl"]
 # consumer that may not depend on nv-stx-net (S4c-2b's nv-stx-auth, SEAM-01 §3.3) adds its own name here in its own
 # slice (nv-stx ruling Q2, 5 November 2026); the call-site rule is check-layers' CT-WS-72.
 nv-stx-peer-seal = ["nv-stx-net"]
+# WP-M0-18 task 7 (SEAM-25 §3.5): arbitrary precision is rating-only; nv-stx-billing, which every data-path binary
+# links, never names it. SEAM-17's ExactDecimal (OD-MGT-25) adds nv-stx-mgmt-api here in its own change.
+num-bigint    = ["nv-stx-cp-023-admin"]
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
 # The bed's stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber, in bed builds
 # only (lb `bed-file-identity`, storage `bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it
