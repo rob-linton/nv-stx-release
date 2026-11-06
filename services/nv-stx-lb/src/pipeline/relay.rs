@@ -672,6 +672,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
+            if let Some(answered) =
+                empty_object(&self.adapter, &plan, requested, &r.header.request_id)
+            {
+                return answered.map(Relayed::Response);
+            }
             // Per SEAM-07 §3.11, one range resolves against the pinned version's length; unsatisfiable is 416 before
             // any transfer
             let (first, last) = match requested {
@@ -680,11 +685,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .resolve(total)
                     .ok_or_else(|| code(dm::DM_RANGE_INVALID))?,
             };
+            let version = plan.public_version.map(|v| v.to_string());
             let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let len = end.saturating_sub(first);
-            if total == 0 {
-                return Err(code(err::ERR_UNSUPPORTED));
-            }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
             let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead)?;
@@ -704,7 +707,6 @@ impl<C: MonotonicClock> Pipeline<C> {
                 length: total,
                 etag: Vec::new(),
             };
-            let version = plan.public_version.map(|v| v.to_string());
             // D9-4d: the head is rendered now, with the Content-Length of exactly the bytes the target reads, and
             // reaches the client only with the first checked window
             let rendered = self.adapter.render_success(
@@ -937,6 +939,36 @@ impl Sink<'_> {
             }
         }
     }
+}
+
+/// A GET of an empty object (a folder marker, an empty file of `aws s3 sync`), answered from the resolved plan alone,
+/// as a HEAD is: there is no byte to read, so no capability and no transfer. `None` for a version with bytes.
+/// - No Range: `200` with the stored ETag, type, time and version, and an empty body (`Content-Length: 0`).
+/// - A Range: no byte exists for it to name, so it is unsatisfiable, `416` (`DM_RANGE_INVALID`), as on S3.
+pub(super) fn empty_object(
+    adapter: &nv_stx_cp_021_s3::adapter::Cp021Adapter,
+    plan: &LbReadPlan,
+    requested: Option<nv_stx_s3::op::RangeSpec>,
+    request_id: &nv_stx_types::id::RequestId,
+) -> Option<Result<S3Response, S3Error>> {
+    if plan.logical_length != 0 {
+        return None;
+    }
+    if requested.is_some() {
+        return Some(Err(code(dm::DM_RANGE_INVALID)));
+    }
+    let version = plan.public_version.map(|v| v.to_string());
+    Some(Ok(adapter.render_success(
+        SuccessOutcome::GetObject {
+            etag: &plan.etag,
+            content_type: &plan.content_type,
+            last_modified_ms: plan.last_modified_ms.get(),
+            version_id: version.as_deref().map(str::as_bytes),
+            range: None,
+            body: Vec::new(),
+        },
+        request_id,
+    )))
 }
 
 /// SEAM-07 §3.11: a GET's or HEAD's `If-Match` against the version it resolved. The read that follows is pinned to

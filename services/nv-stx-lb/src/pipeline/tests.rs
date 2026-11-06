@@ -3847,3 +3847,51 @@ fn ct_s3_16_a_missing_copy_source_is_no_such_key() {
     assert_authorized(&a, "a released source");
     assert_eq!(resolve_calls(&d), 1);
 }
+
+/// An empty object's GET (main answered 501): no Range is `200` with the stored ETag and no body, every Range form is
+/// `416` (no byte exists to name, as on S3), and a version with bytes is not answered here (it is read and streamed).
+/// Oracle for the ETag: the MD5 of zero bytes, `d41d8cd98f00b204e9800998ecf8427e` (RFC 1321 test suite).
+#[test]
+fn an_empty_object_get_is_200_with_its_etag_and_any_range_is_416() {
+    use nv_stx_metadata::lb_adapter::wire;
+    use nv_stx_s3::op::RangeSpec;
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let mut plan = wire::decode_lb_read_plan(&double::md_golden("lb-read-plan"), 4).unwrap();
+    plan.logical_length = 0;
+    plan.etag = b"\"d41d8cd98f00b204e9800998ecf8427e\"".to_vec();
+    let rid = mint();
+    let whole = super::relay::empty_object(&adapter, &plan, None, &rid)
+        .expect("an empty object is answered from its plan")
+        .expect("200");
+    assert_eq!(whole.status, 200);
+    assert!(whole.body.is_empty());
+    assert_eq!(
+        whole.header("etag"),
+        Some("\"d41d8cd98f00b204e9800998ecf8427e\"")
+    );
+    assert_eq!(whole.header("content-range"), None);
+    for spec in [
+        RangeSpec::FromTo(0, 0),
+        RangeSpec::From(0),
+        RangeSpec::Suffix(1),
+    ] {
+        let refused = super::relay::empty_object(&adapter, &plan, Some(spec), &rid)
+            .expect("answered from the plan")
+            .expect_err("416");
+        assert_eq!(refused.error().code(), nv_stx_errors::dm::DM_RANGE_INVALID);
+        let rendered = adapter.render_error(
+            &refused,
+            nv_stx_s3::adapter::ErrorTarget {
+                head_only: false,
+                op: Some(S3OperationId::GetObject),
+                version_selected: false,
+            },
+            &rid,
+        );
+        assert_eq!(rendered.status, 416, "{spec:?}");
+    }
+    // PRESERVE: a version with bytes goes on to the read
+    plan.logical_length = 5;
+    assert!(super::relay::empty_object(&adapter, &plan, None, &rid).is_none());
+    assert!(super::relay::empty_object(&adapter, &plan, Some(RangeSpec::From(0)), &rid).is_none());
+}
