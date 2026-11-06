@@ -94,8 +94,10 @@ pub(crate) async fn reconcile_paced<Md: MetadataAuthority, P: Pacer>(
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
     let deadline = ctx.deadline();
     let mut pause = PAUSE_FIRST;
+    // set once this reconcile sent its own Abandoned CAS: an Abandoned marker read after that is its own write
+    let mut cas_sent = false;
     for n in 1..=RECONCILE_ATTEMPTS {
-        match attempt(md, &scope, ctx, commit_id, target).await {
+        match attempt(md, &scope, ctx, commit_id, target, &mut cas_sent).await {
             Ok(Step::Done(r)) => {
                 tracing::info!(attempt = n, resolution = ?r, "reconcile: an ambiguous commit is settled");
                 return Ok(r);
@@ -139,6 +141,7 @@ async fn attempt<Md: MetadataAuthority>(
     ctx: &RequestContext,
     commit_id: CommitId,
     target: &CommitTarget<'_>,
+    cas_sent: &mut bool,
 ) -> Result<Step, NvStxError> {
     let mut txn = md
         .begin(scope, TxnOptions::publication(ctx.deadline()))
@@ -167,7 +170,12 @@ async fn attempt<Md: MetadataAuthority>(
             }
             if m.record.outcome == MarkerOutcome::Abandoned as i32 {
                 let _ = txn.rollback().await;
-                return Ok(Step::Done(Resolution::Abandoned));
+                // our own CAS that landed but lost its ack is still our withdrawal (the retryable 503, not a 500)
+                return Ok(Step::Done(if *cas_sent {
+                    Resolution::Withdrawn
+                } else {
+                    Resolution::Abandoned
+                }));
             }
             // SEAM-05 INV-IO-22: success only from a Committed marker (the body check admits only the two outcomes)
             let version = txn
@@ -206,6 +214,7 @@ async fn attempt<Md: MetadataAuthority>(
                 generation: target.generation.as_bytes().to_vec(),
                 expires_after_ns: 0,
             };
+            *cas_sent = true;
             match txn.commit(Some(abandon)).await {
                 Ok(_) => Ok(Step::Done(Resolution::Withdrawn)),
                 Err(e) if e.code() == md::MD_CONFLICT || e.code() == md::MD_AMBIGUOUS_COMMIT => {
