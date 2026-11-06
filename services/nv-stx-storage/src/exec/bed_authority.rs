@@ -20,6 +20,7 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{ExecFacts, read_exec_f
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LiveAuthority, LiveNamespace};
+use nv_stx_metadata::lb_adapter::ReadAudit;
 use nv_stx_types::context::{AdmissionRef, BucketContext, StorageFormatVersion};
 use nv_stx_types::generation::{EndpointGeneration, FencingCounter};
 use nv_stx_types::id::{BucketId, CommitId, EndpointId, InternalGenerationId};
@@ -92,11 +93,20 @@ pub(crate) struct ExecView {
     peer: ServiceInstanceRef,
     peer_admission: AdmissionRef,
     namespace: Option<LiveNamespace>,
+    /// The namespace's read-audit policy (SEAM-18 OD-TEL-05), from the same snapshot; `None` when no namespace answers.
+    read_audit: Option<ReadAudit>,
     bucket: Option<(BucketId, BucketContext)>,
     endpoints: Vec<(EndpointId, EndpointGeneration)>,
 }
 
 impl ExecView {
+    /// PILOT: whether a GET may be served without a persisted read-audit record. Only a namespace whose policy says
+    /// `NotRequired`; one that requires read audit, or has no policy, is refused until the A2 path exists.
+    // SEAM-05 INV-IO-48: missing required audit evidence prevents success (CT-IO-57: no read byte before its AuditRef)
+    pub(crate) fn reads_need_no_audit(&self) -> bool {
+        self.read_audit == Some(ReadAudit::NotRequired)
+    }
+
     fn empty(
         scope: NamespaceScope,
         peer: &AuthenticatedPeer,
@@ -107,6 +117,7 @@ impl ExecView {
             peer: peer.instance(),
             peer_admission,
             namespace: None,
+            read_audit: None,
             bucket: None,
             endpoints: Vec::new(),
         }
@@ -119,6 +130,7 @@ impl ExecView {
         peer_admission: AdmissionRef,
         facts: ExecFacts,
     ) -> Self {
+        let read_audit = facts.namespace.as_ref().map(|v| v.read_audit);
         let namespace = facts.namespace.map(|v| LiveNamespace {
             profile: NamespaceProfileRef {
                 profile_id: v.profile_id,
@@ -134,6 +146,7 @@ impl ExecView {
             peer: peer.instance(),
             peer_admission,
             namespace,
+            read_audit,
             bucket: bucket.zip(facts.bucket),
             endpoints: facts.endpoints,
         }

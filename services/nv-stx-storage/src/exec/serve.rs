@@ -37,7 +37,7 @@ use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
 use tokio::runtime::Handle;
 
-use super::bed_authority::{ExecReads, PilotView, carried_guard_digest};
+use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
 use super::route_put::{MdPublisher, PutArgs, StreamIo, route_put};
 use super::{
     Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
@@ -213,9 +213,9 @@ fn scan_allocations(root: &Path) -> Vec<Allocation> {
 }
 
 /// A served GET's terminal `Completed`. `audit` is required on the wire (exec.proto `Completed.audit`, the lb's
-/// `validate_completed`). A raw GET persists no audit record: SEAM-18 has no read-audit kind, and the bed namespaces
-/// are `ReadAudit::NotRequired` (PILOT: a namespace that requires read audit is not served yet), so the evidence is
-/// "not required, none persisted".
+/// `validate_completed`). Storage does not persist SEAM-18's A2 read record (`s3.access.allowed`) yet: its
+/// `AuditAdmission` path is unbuilt. So a GET is served only for a namespace whose policy is `ReadAudit::NotRequired`
+/// (`ExecView::reads_need_no_audit`, checked before `Accepted`), and the evidence is "not required, none persisted".
 fn read_done(bytes_sent: u64, checksum_verified: bool) -> px::Completed {
     px::Completed {
         outcome: Some(px::Outcome {
@@ -576,6 +576,11 @@ impl ExecConn for SessionExec {
         };
         match (target, admitted.target) {
             (Some(px::target_identity::Kind::Read(t)), AdmittedTarget::Read { .. }) => {
+                // before Accepted: a GET is served only where read audit is not required (the A2 path is unbuilt)
+                if !view.as_ref().is_some_and(ExecView::reads_need_no_audit) {
+                    tracing::info!("exec: GET refused, the namespace requires read audit (pilot)");
+                    return code(RpcStatus::Failed, err::ERR_FEATURE_DISABLED);
+                }
                 self.get(&admitted, scope, t, io)
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
