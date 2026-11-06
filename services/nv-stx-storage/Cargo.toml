@@ -35,7 +35,7 @@ bed-file-identity = ["nv-stx-identity/bed-files"]
 # DoD row (C4)
 # D9 E2b: it also names CP-014, whose `PoolLifecycle::open` opens the bed file's pools and whose store the GET engine
 # reads (already in `default`; named here so the bed build never depends on the default set)
-bed-config-source = ["bed-file-identity", "provider-cp-014", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source"]
+bed-config-source = ["bed-file-identity", "provider-cp-014", "provider-cp-019", "nv-stx-cp-019-tikv-metadata?/bed-config-source", "nv-stx-cp-014-xfs-store?/bed-plain-dir"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

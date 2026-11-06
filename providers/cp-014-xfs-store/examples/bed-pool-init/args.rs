@@ -16,7 +16,8 @@ pub(crate) const MAX_MOUNT_LEN: usize = 4095;
 
 pub(crate) const USAGE: &str = "usage: bed-pool-init --mount <abs path> --cluster <cl_...> --node <nd_...> --pool <pl_...> \
 --fs-uuid <lowercase uuid> --attachment <dpu-pcie|dpu-hba|host-exported> --qualification development-only \
---allocation tenant=<tn_...>,namespace=<ns_...>,generation=<n> [--allocation ...]";
+--allocation tenant=<tn_...>,namespace=<ns_...>,generation=<n> [--allocation ...] \
+[--plain-dir yes (a bed-plain-dir build only)]";
 
 /// One requested allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +37,9 @@ pub(crate) struct Args {
     pub(crate) fs_uuid: [u8; 16],
     pub(crate) attachment: AttachmentClass,
     pub(crate) allocations: Vec<AllocSpec>,
+    /// PILOT (feature `bed-plain-dir`, `--plain-dir yes`): the mount is a plain directory (no XFS device on the bed);
+    /// `gather` skips discovery and the mountinfo, XFS and udev checks. Always false without the feature.
+    pub(crate) plain_dir: bool,
 }
 
 /// An absolute, normalized path: no `.`, `..` or empty segment (so no `//` and no trailing `/`), at most 4,095 bytes,
@@ -146,6 +150,7 @@ pub(crate) fn parse(argv: &[String]) -> Result<Args, String> {
     ];
     let mut single: Vec<(&str, &str)> = Vec::new();
     let mut allocs: Vec<&str> = Vec::new();
+    let mut plain_dir = false;
     let mut it = argv.iter();
     while let Some(flag) = it.next() {
         let flag = flag.as_str();
@@ -155,6 +160,12 @@ pub(crate) fn parse(argv: &[String]) -> Result<Args, String> {
             .ok_or(format!("{flag}: missing value"))?;
         if flag == "--allocation" {
             allocs.push(value);
+        } else if flag == "--plain-dir" && cfg!(feature = "bed-plain-dir") {
+            // PILOT (XO, 6 Nov 2026): a bed-only plain-directory pool; a build without the feature refuses the flag
+            if value != "yes" || plain_dir {
+                return Err("--plain-dir: once, with the value yes".into());
+            }
+            plain_dir = true;
         } else if SINGLE.contains(&flag) {
             if single.iter().any(|(f, _)| *f == flag) {
                 return Err(format!("{flag}: given more than once"));
@@ -203,6 +214,7 @@ pub(crate) fn parse(argv: &[String]) -> Result<Args, String> {
         fs_uuid: fs_uuid(get("--fs-uuid")?)?,
         attachment: attachment(get("--attachment")?)?,
         allocations,
+        plain_dir,
     })
 }
 

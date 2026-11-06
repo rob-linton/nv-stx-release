@@ -41,6 +41,13 @@ serde_json = { workspace = true }
 # dev-dependency only, so no release graph links it).
 nv-stx-alloc-count = { workspace = true }
 
+# PILOT (XO, 6 Nov 2026; Captain's q15 fallback): a bed-only pool on a plain directory. `XfsLifecycle::bed_plain_dir`
+# skips the mount, XFS-type and udev fs-UUID checks of `open` (SEAM-04 INV-PF-10 relaxed for a development-only bed
+# pool), and bed-pool-init takes `--plain-dir`. Enabled only through nv-stx-storage's `bed-config-source`; in no
+# default or generic feature set, so no release build has it.
+[features]
+bed-plain-dir = []
+
 [[example]]
 name = "xfs-durability-probe"
 path = "examples/xfs-durability-probe/main.rs"

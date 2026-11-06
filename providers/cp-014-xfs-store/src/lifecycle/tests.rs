@@ -801,3 +801,67 @@ fn real_mount_facts_match_the_kernel() {
     assert!(!mp.join(POOL_ROOT).exists());
     let _ = std::fs::remove_dir(&dir);
 }
+
+/// The lifecycle config over the real host roots (mountinfo, udev), as nv-stx-storage builds it.
+fn card_config() -> XfsLifecycleConfig {
+    XfsLifecycleConfig {
+        host: HostRoots::card(),
+        ids: Arc::new(Seq(AtomicU64::new(0))),
+        repr: Arc::new(BaselineRepr),
+        provider_digest: ArtifactDigest([0xAD; 32]),
+        target_size_bytes: 1 << 30,
+        first_segment_generation: 1,
+    }
+}
+
+/// PILOT bed plain-directory pool, DENY half: the full open, with the real kernel facts and mountinfo, refuses a pool
+/// tree in a plain directory (not a mount) and writes nothing. This is every build's lifecycle (`XfsLifecycle::new`).
+#[test]
+fn pilot_the_full_open_refuses_a_plain_directory_pool() {
+    let bed = Bed::new("plain-deny");
+    let lc = XfsLifecycle::new(card_config());
+    let before = bed.snapshot();
+    let e = block_on(lc.open(&bed.mnt, &bed.reg()))
+        .err()
+        .expect("a plain directory is not a pool to the full open");
+    assert_eq!(reason(&e), IdentityMismatch::MountMismatch, "{e:?}");
+    assert_eq!(bed.snapshot(), before, "a refused open wrote nothing");
+    assert!(!bed.pool().join(LOCK).exists());
+}
+
+/// PILOT bed plain-directory pool, ALLOW half: `bed_plain_dir` opens the same plain-directory pool with the real kernel
+/// facts (no XFS, no mount, no udev record), takes its `LOCK`, and still checks `POOL.desc` against the registration
+/// (a wrong fs UUID refuses) and refuses a production descriptor.
+#[cfg(feature = "bed-plain-dir")]
+#[test]
+fn pilot_bed_plain_dir_opens_a_plain_directory_pool() {
+    let bed = Bed::new("plain-allow");
+    let lc = XfsLifecycle::bed_plain_dir(card_config());
+    // the registration's fs UUID must still match POOL.desc's
+    let mut wrong = bed.reg();
+    wrong.fs_uuid = [0x11; 16];
+    let e = block_on(lc.open(&bed.mnt, &wrong)).err().expect("fs UUID");
+    assert_eq!(reason(&e), IdentityMismatch::DescriptorFsUuid, "{e:?}");
+    assert!(!bed.pool().join(LOCK).exists());
+    let pool = block_on(lc.open(&bed.mnt, &bed.reg())).expect("the plain-directory pool opens");
+    let md = std::fs::symlink_metadata(bed.pool().join(LOCK)).unwrap();
+    assert!(md.is_file());
+    drop(pool);
+    // a production descriptor never opens on a plain directory, even with the DPU attachment that admits it on XFS
+    let mut prod = golden_pool();
+    prod.qualification = Qualification::Production;
+    let pbed = Bed::with("plain-prod", &prod);
+    let dpu = PoolRegistration {
+        attachment: Attachment::DpuPcie,
+        ..pbed.reg()
+    };
+    let e = block_on(lc.open(&pbed.mnt, &dpu))
+        .err()
+        .expect("production");
+    assert_eq!(
+        reason(&e),
+        IdentityMismatch::HostExportedProduction,
+        "{e:?}"
+    );
+    assert!(!pbed.pool().join(LOCK).exists());
+}
