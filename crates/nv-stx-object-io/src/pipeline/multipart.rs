@@ -271,10 +271,14 @@ pub async fn create_upload<Md: MetadataAuthority>(
     };
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
     run(md, req.ctx, &marker, req.commit_id, async |txn| {
-        // as the DELETE: only an unversioned bucket (versioned multipart is out of the pilot's scope); read for update,
-        // so a concurrent versioning change conflicts the commit
+        // as the DELETE: only an unversioned bucket (versioned multipart is out of the pilot's scope). Read in this
+        // transaction and checked on every attempt, never locked: every Create and Complete in the bucket would
+        // otherwise queue on its one BucketRecord lock, and concurrent uploads of different keys conflict and retry
+        // (#836's DELETE finding). Nothing changes a bucket's versioning today (CreateBucket writes Unversioned and no
+        // other writer exists); the versioning writer, when it comes, must fence in-flight multipart Creates and
+        // Completes itself rather than through this lock
         let b = txn
-            .get_for_update::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+            .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
             .await?
             .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
         if b.record.versioning != Versioning::Unversioned as i32 {
@@ -723,9 +727,10 @@ pub async fn complete_upload<Md: MetadataAuthority>(
     let marker = marker(req.bucket, req.key, req.generation, req.commit_id);
     let mut out: Option<(u64, u64, Vec<u8>)> = None;
     let commit_ts = run(md, ctx, &marker, req.commit_id, async |txn| {
-        // C1: as Create, only an unversioned bucket; read for update so a concurrent versioning change conflicts
+        // C1: as Create, only an unversioned bucket, read and checked on every attempt but never locked (the bucket's
+        // one record would serialize every Complete in it; the future versioning writer fences these itself)
         let b = txn
-            .get_for_update::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
+            .get::<BucketRecord>(&BucketRecordKey { bucket: req.bucket })
             .await?
             .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
         if b.record.versioning != Versioning::Unversioned as i32 {

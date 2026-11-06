@@ -755,3 +755,81 @@ fn complete_deny_list_shape_before_any_transaction() {
     assert_eq!(code(&[]), err::ERR_INTERNAL);
     assert_eq!(md.0.lock().unwrap().begins, begins);
 }
+
+/// Locks another key's multipart in flight holds: the bucket's one record (as Create and Complete took it before this
+/// change), that key's head and its own upload.
+fn hold_another_keys_multipart(md: &Mem, ctx: &RequestContext) {
+    let s = scope(ctx);
+    let bucket = bucket_ctx().bucket;
+    let mut st = md.0.lock().unwrap();
+    st.held
+        .insert(BucketRecordKey { bucket }.encode(&s).unwrap());
+    st.held.insert(
+        ObjectHeadKey {
+            bucket,
+            key: key(OTHER_KEY),
+        }
+        .encode(&s)
+        .unwrap(),
+    );
+    st.held.insert(
+        MultipartUploadKey {
+            bucket,
+            upload: UploadId::from_bytes([0x66; 16]).unwrap(),
+        }
+        .encode(&s)
+        .unwrap(),
+    );
+}
+
+/// Two keys' multipart uploads at once (#836's DELETE finding, for multipart): while another key's Create or Complete
+/// is in flight and holds its locks, this key's Create and Complete each commit in one attempt, never queued on the
+/// bucket's one record nor refused `IO_PUBLISH_CONFLICT` for a key nobody else touched. The record is still read on
+/// every attempt, so a versioned bucket stays refused while those locks are held, writing nothing.
+#[test]
+fn concurrent_multiparts_of_two_keys_create_and_complete_in_one_attempt() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    hold_another_keys_multipart(&md, &ctx);
+    let commits = md.0.lock().unwrap().commits;
+    create(&md, &ctx, KEY).unwrap();
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits + 1,
+        "Create: one attempt"
+    );
+    part_with(&md, &ctx, 1, (0x21, 0x31), MIN_PART_SIZE, E1).unwrap();
+    part_with(&md, &ctx, 2, (0x22, 0x32), 7, E2).unwrap();
+    let commits = md.0.lock().unwrap().commits;
+    let out = complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5).unwrap();
+    assert_eq!(out.etag, ETAG_E1_E2.to_vec());
+    assert_eq!(
+        md.0.lock().unwrap().commits,
+        commits + 1,
+        "Complete: one attempt"
+    );
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+
+    // the same held locks on a versioned bucket: Create and Complete are still refused, writing nothing
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    hold_another_keys_multipart(&md, &ctx);
+    assert_eq!(
+        create(&md, &ctx, KEY).unwrap_err().code(),
+        err::ERR_UNSUPPORTED
+    );
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    hold_another_keys_multipart(&md, &ctx);
+    let before = rows(&md);
+    assert_eq!(
+        complete(&md, &ctx, KEY, &[(1, E1), (2, E2)], 0xC5)
+            .unwrap_err()
+            .code(),
+        err::ERR_UNSUPPORTED
+    );
+    assert_eq!(rows(&md), before);
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+}
