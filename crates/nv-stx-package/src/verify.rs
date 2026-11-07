@@ -4,8 +4,9 @@
 //! Memory is bounded: the container is read block by block; file payloads are hashed incrementally and handed to the
 //! caller's [`StagingSink`] in 64 KiB chunks; `zstd` payloads are decoded with a capped window and an output limit of
 //! `size + 1`. Only bounded items are buffered: `manifest.json` (≤ 1 MiB), each envelope (≤ 64 KiB), each build-record
-//! file (≤ 64 KiB, at most 64 records) and the first 64 bytes of each entrypoint. Peak heap is at most about
-//! 1 MiB + 16 × 64 KiB + 64 × 64 KiB + the zstd window (≤ 8 MiB) + 128 KiB of buffers, i.e. under 15 MiB.
+//! file (≤ 64 KiB, at most 64 records), the first 64 bytes of each entrypoint and, for a `plugin`/`provider`, the
+//! packed configuration descriptor (≤ 256 KiB, SEAM-17 §3.16.8; SEAM-16 V9). Peak heap is at most about
+//! 1 MiB + 16 × 64 KiB + 64 × 64 KiB + 256 KiB + the zstd window (≤ 8 MiB) + 128 KiB of buffers, i.e. under 15 MiB.
 //!
 //! Step 2 fails at the first layout fault in stream order; steps 3-14 are evaluated after the stream ends, in order,
 //! so the reported step is the first that fails, as in `tools/fixture-ref/nvx.py`.
@@ -20,6 +21,10 @@ use crate::dsse::{
 use crate::elf::{ElfCapture, NeededClass};
 use crate::error::{DepCode, Rejection, VerifyError, reject};
 use crate::extension::HookCatalogue;
+use crate::extension::ceilings::{
+    CAPABILITY_CEILING, CapabilityRegistry, Ceilings, InstallAuthority, check_authority,
+    check_ceilings,
+};
 use crate::extension::manifest::{ExtensionManifest, HostingModeKind, Privileges};
 use crate::json::{jcs, parse_strict};
 use crate::manifest::{
@@ -28,6 +33,7 @@ use crate::manifest::{
 };
 use crate::tar::{TarError, TarReader};
 use crate::trust::{SigAlg, TrustKeyRef, TrustPolicy};
+use nv_stx_mgmt_api::pcfg::{self, MAX_DESCRIPTOR_BYTES};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -154,6 +160,11 @@ pub struct VerificationPolicy<'a> {
     /// Trusted time (SEAM-06), seconds since the Unix epoch; this crate never reads a clock. Absent in production ⇒
     /// step 12 fails closed.
     pub now_unix_s: Option<u64>,
+    /// Who installs (SEAM-16 §3.6 V10's authority half). Every caller states it; there is no default.
+    pub install_authority: InstallAuthority,
+    /// The capability and worker-resource ceilings of V11 (SEAM-16 OD-EXT-34 (a), interim). `None` refuses every
+    /// `plugin`/`provider` artifact at step 8 (`capability_ceiling`): a missing input never passes (INV-EXT-08).
+    pub ceilings: Option<&'a Ceilings>,
 }
 
 impl VerificationPolicy<'_> {
@@ -402,6 +413,15 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
     let digest = artifact_digest(&mb);
     let shapes = file_shapes(&mv).ok_or_else(|| layout("files table malformed"))?;
     let (record_paths, ep_paths) = buffered_paths(&mv);
+    // V9 (SEAM-16 §3.6) reads a plugin's or provider's packed descriptor at step 8; nothing else is buffered for it
+    let descriptor_path = mv
+        .get("artifact_kind")
+        .and_then(Value::as_str)
+        .filter(|k| matches!(*k, "plugin" | "provider"))
+        .and_then(|_| mv.get("config"))
+        .and_then(|c| c.get("descriptor_path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     // the manifest triple keys step 9's loader; step 3 has not run yet, so an unknown triple gives `None` (fail closed)
     let triple = mv
         .get("target")
@@ -447,7 +467,9 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
         stored_total = stored_total
             .checked_add(e.size)
             .ok_or_else(|| layout("total size overflow"))?;
-        let keep_full = record_paths.contains(&e.path) && shape.size <= MAX_BUILD_RECORD_BYTES;
+        let keep_full = (record_paths.contains(&e.path) && shape.size <= MAX_BUILD_RECORD_BYTES)
+            || (descriptor_path.as_deref() == Some(e.path.as_str())
+                && shape.size <= MAX_DESCRIPTOR_BYTES as u64);
         sink.begin_file(&e.path, shape.size)
             .map_err(VerifyError::Sink)?;
         let mut col = Collect {
@@ -1084,17 +1106,19 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
             return reject(DepCode::DependencyMissing, d.name.clone());
         }
     }
-    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider, in §3.6 order: V10's class consistency, then V12; V8, V9, V11
-    // and V10's authority half are not implemented, so refused, never passed)
-    // SEAM-16 INV-EXT-08: the first failed extension check rejects, and a missing check refuses rather than passes.
-    if matches!(
+    // ---- step 8 (SEAM-16 V8-V12 for plugin/provider, in §3.6 order: V8's extension part, V9, V10's class
+    // consistency and cross-field rules, V10's authority half, V11, V12; then SEAM-19's preset fit)
+    // SEAM-16 INV-EXT-08: the first failed extension check rejects, and a missing input refuses rather than passes.
+    let is_extension = matches!(
         m.artifact_kind,
         ArtifactKind::Plugin | ArtifactKind::Provider
-    ) {
+    );
+    if is_extension {
         // V8's extension part runs first in step 8 (SEAM-16 §3.6 order; §3.6.1 byte rules, 0.11)
         if v8_applies(m.artifact_kind, extension.as_ref()) {
             extension_v8(&m, &seen)?;
         }
+        extension_v9(&m, &seen)?;
         if let Err(p) = crate::extension::check_class_consistency(
             m.artifact_kind,
             m.execution_class,
@@ -1126,6 +1150,20 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                 format!("manifest_inconsistent: {p}"),
             );
         }
+        // V10's authority half and V11 read the capability registry (§3.14.1); without it nothing can be admitted
+        let registry = CapabilityRegistry::v1().map_err(|e| {
+            Rejection::new(
+                DepCode::ExtPackageRejected,
+                format!("{CAPABILITY_CEILING}: capability registry unavailable: {e}"),
+            )
+        })?;
+        // SEAM-16 INV-EXT-01: tenant authority never admits a privileged class, an unsafe exception or unqualified
+        // native code (a privileged capability is V11's, below)
+        check_authority(p.install_authority, x, p.ceilings)
+            .map_err(|e| Rejection::new(DepCode::ExtPackageRejected, e.to_string()))?;
+        // SEAM-16 INV-EXT-14: requested capabilities and resources stay inside the installing authority's ceiling
+        check_ceilings(p.install_authority, x, &m.resources, registry, p.ceilings)
+            .map_err(|e| Rejection::new(DepCode::ExtPackageRejected, e.to_string()))?;
         if let Some(ext) = &m.extension
             && let Err(p) = crate::extension::check_error_declarations(ext)
         {
@@ -1140,10 +1178,6 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                 format!("declared_text_invalid: {p}"),
             );
         }
-        return reject(
-            DepCode::ExtensionChecksNotImplemented,
-            "SEAM-16 V8, V9, V11 and V10's authority half are not implemented by this verifier",
-        );
     }
     // SEAM-19 INV-DEP-49: a `.path` trigger unit is within only the core's privilege ceiling (0.9, CT-DEP-48)
     if m.artifact_kind != ArtifactKind::Core && m.units.iter().any(|u| u.unit.ends_with(".path")) {
@@ -1152,7 +1186,8 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
             "a .path trigger unit is beyond this artifact kind's privilege ceiling",
         );
     }
-    if !m.privileges.is_empty() {
+    // for a plugin or provider the extension checks above are the privilege-ceiling check (SEAM-16 §3.6)
+    if !is_extension && !m.privileges.is_empty() {
         return reject(
             DepCode::PrivilegeExceeded,
             "privileges above the class ceiling (the ceiling table is not defined yet)",
@@ -1389,6 +1424,37 @@ fn v8_applies(kind: ArtifactKind, extension: Option<&ExtensionManifest>) -> bool
 /// SEAM-16 V8, extension part (§3.6.1): (a) every entrypoint bound to a build record, (b) no undeclared C++ runtime,
 /// (c) every other `DT_NEEDED` in the base set or declared, per entrypoint in manifest order; then (d) no ELF or `#!`
 /// file outside `bin/` and `lib/`, in `files[]` order. The first failure decides.
+/// V9 (SEAM-16 §3.6, §3.22.6): SEAM-17's descriptor admission lint on the packed descriptor at
+/// `config.descriptor_path`, then its schema digest against `config.schema_sha256` (SEAM-19 §3.14) and against the
+/// SHA-256 of the canonical scopes (`nv_stx_mgmt_api::pcfg`).
+fn extension_v9<'a>(
+    m: &ArtifactManifest,
+    seen: &impl Fn(&str) -> Option<&'a FileSeen>,
+) -> Result<(), Rejection> {
+    let refuse = |r: pcfg::Refusal| Rejection::new(DepCode::ExtPackageRejected, r.to_string());
+    let path = &m.config.descriptor_path;
+    // SEAM-16 INV-EXT-45: every plugin and provider carries a descriptor; a missing or unbounded one refuses
+    let Some(bytes) = seen(path).and_then(|f| f.full.as_ref()) else {
+        return Err(refuse(pcfg::Refusal::DescriptorInvalid(format!(
+            "{path}: missing, or larger than {MAX_DESCRIPTOR_BYTES} bytes"
+        ))));
+    };
+    let v = parse_strict(bytes, false).map_err(|e| {
+        refuse(pcfg::Refusal::DescriptorInvalid(format!(
+            "{path} is not I-JSON: {e}"
+        )))
+    })?;
+    // SEAM-16 INV-EXT-46: the lint and its limits are SEAM-17's; this crate supplies only JCS and SHA-256
+    pcfg::admit_packed_descriptor(
+        bytes.len(),
+        &v,
+        &m.name,
+        &m.config.schema_sha256,
+        |scopes| jcs(scopes).ok().map(|c| crate::digest::sha256(&c)),
+    )
+    .map_err(refuse)
+}
+
 fn extension_v8<'a>(
     m: &ArtifactManifest,
     seen: &impl Fn(&str) -> Option<&'a FileSeen>,
@@ -1688,6 +1754,9 @@ mod ct_dep_11_step5 {
             staging_budget_bytes: 2_147_483_648,
             expected_digest: None,
             now_unix_s: Some(NOW),
+            // core artifacts only: no extension check reads these, and None would refuse a plugin (fail closed)
+            install_authority: super::InstallAuthority::Node,
+            ceilings: None,
         };
         match verify_slice(blob, &vp) {
             Ok(_) => Ok(()),

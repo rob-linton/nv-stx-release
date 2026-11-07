@@ -79,7 +79,7 @@ use nv_stx_mgmt_api::package::{
 use nv_stx_package::verify::{
     AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified, verify_stream,
 };
-use nv_stx_package::{TrustPolicy, VerifyError, sha256};
+use nv_stx_package::{InstallAuthority, TrustPolicy, VerifyError, sha256};
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
@@ -1364,6 +1364,11 @@ impl PackageHost {
             staging_budget_bytes: STAGING_BUDGET,
             expected_digest: Some(reservation.expected_digest),
             now_unix_s: Some(self.now_unix_s()),
+            // node-scope staging: the uploader is the node's administrator (SEAM-17 §3.14.2)
+            install_authority: InstallAuthority::Node,
+            // SEAM-16 INV-EXT-08 OD-EXT-34: the agent has no node or system ceiling policy yet (SEAM-21 supplies the
+            // resource ceilings; no store exists), so it passes none and step 8 refuses every plugin and provider
+            ceilings: None,
         };
         let verified = verify_stream(BufReader::new(artifact), &policy, &mut sink);
         drop(sink);

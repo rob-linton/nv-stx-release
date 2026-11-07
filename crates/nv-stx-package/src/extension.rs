@@ -2,11 +2,12 @@
 //! run inside SEAM-19 verification step 8 (SEAM-16 §3.6). SEAM-16 owns this module; the step order, the container
 //! and the other checks are SEAM-19's (`verify.rs`).
 //!
-//! Implemented, in §3.6 order:
+//! Here, in §3.6 order (V8's byte rules and V9's call into `nv_stx_mgmt_api::pcfg` live in `verify.rs`):
 //! - **V10, class consistency**: `extension.class` (and `product_service_kind`) agrees with the core
 //!   `artifact_kind`/`execution_class`, `privileges.class` equals it, and a `plugin`/`provider` artifact carries an
-//!   `extension` object (`manifest_inconsistent`). V10's authority half (`class_not_permitted`) needs the installing
-//!   authority, which no verifier input carries yet.
+//!   `extension` object (`manifest_inconsistent`); the 0.9 cross-field rules are [`manifest::ExtensionManifest`]'s.
+//! - **V10's authority half and V11** ([`ceilings`]): the installing authority and the ceilings `VerificationPolicy`
+//!   carries, against the capability registry (`class_not_permitted`, `capability_ceiling`, `resource_ceiling`).
 //! - **V12**, the package-local error declarations (`extension.errors[]`): code syntax and uniqueness, `kind` within
 //!   the SEAM-20 §3.24 plugin set, `retry` a SEAM-20 §3.10 class, `message` at most 256 bytes of plain text (no
 //!   control or format character) with no `{param}` placeholder.
@@ -14,12 +15,8 @@
 //! - The hook catalogue (SEAM-16 0.9 §3.9.1, [`HookCatalogue`]): each hook's declarable modes, their classes and each
 //!   class's failure policies, loaded from `schemas/records/ext-hook-catalogue.v1.json` for `pack` and V10.
 //!
-//! Not yet: V8, V9, V11 and V10's authority half, so step 8 still refuses every `plugin`/`provider` artifact after
-//! these pass (fail closed). Also not yet, though SEAM-16 0.9 states them: step-3 validation of `extension` and
-//! `privileges` against `schemas/records/ext-package-manifest.v1.schema.json`, V10's cross-field consistency rules
-//! (class × hosting, `hooks` against the catalogue, `failure_modes` against the class policies, bundles) and V12's
-//! plain-text rule for `capabilities[].reason` and `upgrade_guidance`. The `extension` object stays a `serde_json`
-//! map until the typed `ExtensionManifest` exists.
+//! Step 8 refuses at the first failing check and admits a `plugin`/`provider` artifact only when every check passed
+//! (SEAM-16 INV-EXT-08).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -27,6 +24,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+pub mod ceilings;
 pub mod manifest;
 
 use crate::manifest::{ArtifactKind, ExecutionClass};
@@ -316,8 +314,8 @@ fn class_mapping(class: &str, kind: Option<&str>) -> Option<(ArtifactKind, Execu
 
 /// V10, class consistency (SEAM-16 §3.6): `extension.class` (with `product_service_kind`) agrees with the core
 /// `artifact_kind`/`execution_class`, and the core `privileges` is exactly its projection of `extension` (SEAM-16 0.4
-/// §3.4.2, [`privileges_projection`]). Not decided here: the installing authority's admissibility (no authority input
-/// reaches the verifier), so step 8 still refuses after this passes.
+/// §3.4.2, [`privileges_projection`]). The installing authority's admissibility is V10's authority half,
+/// [`ceilings::check_authority`].
 pub fn check_class_consistency(
     kind: ArtifactKind,
     exec: ExecutionClass,

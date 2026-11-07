@@ -10,6 +10,8 @@ publish.workspace = true
 # `ArtifactDigest` (SEAM-02 §3.7b): declared there, computed and re-exported here; `ArtifactKind` (§3.7c) is
 # re-exported and carried in the manifest's serde form, so the `serde` feature is named, not left to unification
 nv-stx-types = { workspace = true, features = ["serde"] }
+# SEAM-16 V9 at step 8 runs SEAM-17's descriptor admission lint, `nv_stx_mgmt_api::pcfg` (SEAM-16 §3.22.6; L1, pure)
+nv-stx-mgmt-api = { workspace = true }
 # SHA-256, Ed25519 and ECDSA P-256 verification (SEAM-01: aws-lc-rs is the only crypto provider)
 aws-lc-rs  = { workspace = true }
 # manifest, envelopes and trust policy (SEAM-19 §3.14 sketch: serde_json::Value for `privileges`/`extension`)
@@ -28,7 +30,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-19", "SEAM-16"]
-seams-consumed = ["SEAM-02"]
+seams-consumed = ["SEAM-02", "SEAM-17"]
 layer          = "contract"
 role           = "library"
 unsafe-policy  = "forbid"

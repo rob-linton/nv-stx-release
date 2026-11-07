@@ -2646,6 +2646,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-build",
+ "nv-stx-mgmt-api",
  "nv-stx-types",
  "ruzstd",
  "serde",
