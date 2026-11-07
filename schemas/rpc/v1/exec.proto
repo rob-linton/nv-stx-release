@@ -224,13 +224,17 @@ message ByteRange {
   uint64 end_exclusive = 2;
 }
 
-// §3.10 credit reference. Baseline: an explicit grant (OD-RPC-15).
+// §3.10 credit reference: an explicit grant, or (OD-RPC-15 (b)) a reservation the worker makes and consumes
+// atomically at §3.8 check e, declining with DECLINED_OVERLOAD before any execution or staging.
 message CreditRef {
   oneof kind {
     uint64 grant_id = 1;                      // a CreditGrant.grant_id, never 0
+    ReserveInline reserve_inline = 2;         // only with feature bit 12 exec.reserve-inline in Envelope.required
   }
-  reserved 2;                                 // ReserveInline, feature bit 12 only (OD-RPC-15)
 }
+
+// OD-RPC-15 (b): reserve on dispatch. The credit class is the Dispatch target's class; no other terms yet.
+message ReserveInline {}
 
 // SEAM-09 §3.9 transport plan, SEAM-09 wire form (OD-TR-17). On local_ipc the plan carries no TransferDescriptor:
 // the descriptor's bindings are this Dispatch's own fields (Envelope scope and ids, target, pins, route.chosen) and

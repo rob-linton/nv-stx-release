@@ -694,6 +694,19 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
                     rule: "a CRC-32C permit digest requires permit.crc32c",
                 });
             }
+            // SEAM-08 INV-RPC-09 OD-RPC-15: an inline reservation requires bit 12 (INV-RPC-05), so a worker that only
+            // redeems explicit grants refuses the dispatch and never starts work without a reservation
+            if matches!(
+                d.credit.as_ref().and_then(|c| c.kind.as_ref()),
+                Some(px::credit_ref::Kind::ReserveInline(_))
+            ) && !e
+                .required
+                .is_some_and(|r| FeatureSet::from(r).contains(Feature::EXEC_RESERVE_INLINE))
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "a ReserveInline credit requires exec.reserve-inline",
+                });
+            }
             Ok(ExecRequest::Dispatch(d, kind))
         }
         (method::RECONCILE, Body::Reconcile(r)) => {
@@ -849,6 +862,8 @@ pub fn validate_dispatch(
         Some(px::credit_ref::Kind::GrantId(g)) => {
             nonzero(g, "credit.grant_id")?;
         }
+        // bit 12 is checked in `validate_envelope`, which sees `required`
+        Some(px::credit_ref::Kind::ReserveInline(_)) => {}
         None => return Err(ExecError::UnknownVariant { field: "credit" }),
     }
     let plan = need(&d.transport, "transport")?;

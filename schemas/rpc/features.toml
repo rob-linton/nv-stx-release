@@ -86,7 +86,7 @@ meaning = "Reconcile with commit fence"
 [[feature]]
 bit = 12
 name = "exec.reserve-inline"
-first_stage = "after OD-RPC-15"
+first_stage = "DEV-0 (OD-RPC-15 (b), XO GO 7 November 2026)"
 meaning = "Dispatch.credit = ReserveInline (atomic reserve-on-dispatch)"
 
 [[feature]]

@@ -716,13 +716,26 @@ plugin cannot select or widen it (MKT §3 L84).
 nv-stx-storage worker of the namespace answers it through the SEAM-05 §3.25 reconciler. Load subscription is the
 LOAD service (§3.21).
 
-[PROPOSED, pending OD-RPC-15] `Dispatch.credit` is either an existing `grant_id` or `ReserveInline`, in which
+[PROPOSED, OD-RPC-15 (b), 1.1] `Dispatch.credit` is either an existing `grant_id` or `ReserveInline`, in which
 case the worker atomically reserves credits and declines with `DECLINED_OVERLOAD` before starting any execution.
-MVP §12 L896 says "reserve bounded execution credits at the chosen worker before dispatch"; whether an atomic
-reserve-on-dispatch that cannot start execution without the reservation satisfies that wording is OD-RPC-15.
-Until OD-RPC-15 is decided at M0, `ReserveInline` is behind feature bit 12 `exec.reserve-inline` and the
-baseline path is explicit `ReserveCredits` then `Dispatch`. The LB always uses explicit `ReserveCredits` as the
-probe for workers whose load report is stale (MVP §12 L892).
+MVP §12 L896 says "reserve bounded execution credits at the chosen worker before dispatch"; an atomic
+reserve-on-dispatch that cannot start execution without the reservation keeps that wording's intent (no work before a
+reservation, at most one alternate), so OD-RPC-15 is closed as (b) (XO GO, 7 November 2026, with co-owner lane nv-stx;
+SEAM-21 review owed). The rules:
+
+- **Negotiated only.** `ReserveInline` is sent only on a session that negotiated feature bit 12
+  `exec.reserve-inline`, and a `Dispatch` carrying it lists bit 12 in `Envelope.required`; a worker refuses one whose
+  `required` lacks bit 12 as `PROTOCOL_VIOLATION`, even on a session that negotiated it (§3.28). Without bit 12 the
+  baseline is explicit `ReserveCredits` then `Dispatch`.
+- **Where.** The worker reserves at §3.8 check 8's credit step, after every other check, where an explicit grant is
+  redeemed: reserve and consume are one step under the credit table's lock, with the credit class of the `Dispatch`
+  target (`ReserveInline` carries no terms). A full table is `DECLINED_OVERLOAD` before `Accepted`, before any
+  execution or staging; a repeated `Dispatch` of a live execution is the §3.9 dedupe answer (checked first), never
+  `DECLINED_OVERLOAD`; an unused explicit grant on the same (`request_id`, `route_attempt`) and terms is adopted.
+- **The lb.** An inline `Dispatch`'s `DECLINED_OVERLOAD` before `Accepted` is the reservation's decline and takes the
+  single alternate (§3.14). The LB always uses explicit `ReserveCredits` as the probe for workers whose load report is
+  stale (MVP §12 L892); until the C3 load reports exist (§3.21) the lb has no report to judge, and its one candidate
+  is the session's own worker.
 
 Stream events on an exec stream:
 
@@ -770,7 +783,7 @@ pub struct AuditEvidence { pub required: bool, pub persisted: Option<AuditRef> }
 | `evidence` | `OriginalRequestEvidence` | method, host, raw path, raw query (byte-exact; presigned `X-Amz-Signature` handling per OD-RPC-16), signed header names, signed header values (byte-exact), credential scope; no `Authorization` header value, no secret key | [ARCH] preserve original request (MVP §12 L874); `Authorization` omission [PROPOSED] |
 | `pins` | `PinnedGenerations` | bucket pipeline, provider profile, authorization/policy, binding, placement, topology, configuration generations; writer fence; namespace epoch; lock-policy generation | [ARCH] bucket pipeline, provider profile, authorisation, writer fence, placement (MVP §9 L592) and configuration generation (PCFG L93); [PROPOSED] adding binding (MKT §16 L716), topology (MVP §12 L840), namespace epoch (MVP §7 L568) and prefix lock-policy generation (MVP §7 L566) to the pinned set |
 | `target` | `TargetIdentity` | see below | [ARCH] (MVP §6 L494; MVP §9 L599) |
-| `credit` | `CreditRef` | `grant_id` from `ReserveCredits`; `ReserveInline` only under feature bit 12 (OD-RPC-15) | [ARCH] reserve before dispatch (MVP §12 L896); inline form [PROPOSED] |
+| `credit` | `CreditRef` | `grant_id` (field 1) from `ReserveCredits`; `ReserveInline` (field 2, an empty message) only under feature bit 12, listed in `required` (OD-RPC-15 (b), §3.9) | [ARCH] reserve before dispatch (MVP §12 L896); inline form [PROPOSED] |
 | `transport` | `TransportPlan` (SEAM-09 wire form, OD-TR-17) | selected payload path, relay window size/count, explicit fallback profile if any | [ARCH] explicit, never silent fallback (MVP §12 L958) |
 | `route` | `RouteDecisionRecord` | reason code, attempt, candidates considered, band; no hint contents | [ARCH] selection reason exposed (MVP §12 L910; §16 L1099) |
 | `hooks` | `Option<HookCorrelation>` (SEAM-16 wire form) | correlation ID and `put.admit`/`get.admit`/`get.prepare` receipt refs; the bucket pipeline runs identically for direct, load-balanced, ordinary HTTPS and accelerated requests; byte inspection (`put.inspect`/`get.inspect`) runs at the execution worker, never through an extra LB payload round trip | [ARCH] correlated private checkpoints, not affinity (MVP §20 L1509; MKT §6 L222); identical pipeline (MKT §6 L192); inspection at worker (MKT §6 L243) |
@@ -909,7 +922,7 @@ sequenceDiagram
   L->>M: ResolveRead(bucket, key, version selector, range)
   M-->>L: head (internal generation) + page placement summaries
   L->>L: select worker (3.11), mint capability
-  L->>W: ReserveCredits(Read) (folded into Dispatch only under OD-RPC-15)
+  L->>W: ReserveCredits(Read) (folded into Dispatch as ReserveInline under bit 12, OD-RPC-15 (b))
   W-->>L: CreditGrant(grant_id)
   L->>W: Dispatch(Read{generation, range}, credit=grant_id)
   W->>W: checks 3.8, plugin gates, get.admit/get.prepare state
@@ -1059,11 +1072,12 @@ LB-side operation state machine:
 stateDiagram-v2
   [*] --> Selecting
   Selecting --> Reserving
+  Selecting --> Dispatched: ReserveInline (bit 12, OD-RPC-15 (b))
   Reserving --> Selecting: declined (once; the single alternate)
   Reserving --> Overloaded: declined twice (bounded local admission, then retryable overload)
   Reserving --> Dispatched
   Dispatched --> Streaming: Accepted
-  Dispatched --> Selecting: rejected before execution (STALE, DRAINING, INELIGIBLE)
+  Dispatched --> Selecting: rejected before execution (STALE, DRAINING, INELIGIBLE; DECLINED_OVERLOAD of a ReserveInline Dispatch)
   Dispatched --> Failed: FAILED before Accepted (W1 reject, for example ADM_QUOTA_EXCEEDED)
   Streaming --> PermitSent: PUT body fully validated
   Streaming --> Failed: payload invalid, client abort, worker lost (PUT)
@@ -1571,7 +1585,8 @@ and field numbers are the same, and the wire does not change. Field numbers are 
 
   [PROPOSED] (0.14; agreed with nv-stx5 and nv-stx8, 5 November 2026; revision 2, the SEAM-08 owner's #712 review,
   5 November 2026)
-- **Credit.** `credit` is an explicit `grant_id` (OD-RPC-15). `route.attempt` equals `ids.route_attempt`.
+- **Credit.** `credit` is an explicit non-zero `grant_id`, or `ReserveInline` only with bit 12 in `required` (else
+  `PROTOCOL_VIOLATION`, OD-RPC-15 (b), §3.9). `route.attempt` equals `ids.route_attempt`.
 - **Route record.** `route.chosen` is a valid `InstanceRef`; `reason` is nonzero, and an unknown nonzero
   `reason` or `fallback` is kept, because the record is diagnostic. `band_floor_us <= band_ceiling_us`, and
   `candidates_considered` is 1-8.
@@ -1720,7 +1735,7 @@ minor.
 | INV-RPC-06 | A relayed upload or part is never published or reported successful unless the worker matched its own received length and digest to an authenticated permit bound to namespace, upload/part/commit ID and execution generation | [ARCH] (MVP §12 L954) | CT-RPC-11, CT-RPC-12 |
 | INV-RPC-07 | An uncertain mutation outcome is resolved by reconciling the same commit ID; it is never blindly replayed | [ARCH] (MVP §9 L597; MVP §12 L954) | CT-RPC-14 |
 | INV-RPC-08 | Delegation depth is 1; a worker never re-delegates an S3 operation; after a decline at most one alternate is tried | [ARCH] (MVP §12 L896, L971) | CT-RPC-15 |
-| INV-RPC-09 | Bounded execution credits are reserved at the chosen worker before dispatch, and no execution starts without a held reservation (the inline form is allowed only if OD-RPC-15 accepts it) | [ARCH] (MVP §12 L896); inline form [PROPOSED] (OD-RPC-15) | CT-RPC-15 |
+| INV-RPC-09 | Bounded execution credits are reserved at the chosen worker before dispatch, and no execution starts without a held reservation (the inline form, reserved by the `Dispatch` itself at the credit check under bit 12, holds it before any execution: OD-RPC-15 (b)) | [ARCH] (MVP §12 L896); inline form [PROPOSED] (OD-RPC-15) | CT-RPC-15 |
 | INV-RPC-10 | No LB member holds sole durable authority for objects, uploads, locks, quotas, admission grants, pre-ack audit, publication outcomes, plugin/job state or reservations; restarting an LB loses none of them and cannot make a cancelled job current again | [ARCH] (MVP §1 L34; MVP §12 L852; MVP §3 L236; MVP §17 L1199; MKT §16 L712; FUTURE-AI-DATA-CENTER-PLAN §6 L91) | CT-RPC-28 |
 | INV-RPC-11 | A load report older than `load.stale_after_ms` never makes a worker appear idle | [ARCH] (MVP §12 L892, L898) | CT-RPC-17 |
 | INV-RPC-12 | Placement hints are advisory: they cannot change the pinned version, authorization, retention or fencing outcome; a miss never yields `NoSuchKey` | [ARCH] (MVP §12 L882; MVP §18 L1307) | CT-RPC-21 |
@@ -1789,7 +1804,7 @@ Feature registry (`schemas/rpc/features.toml`) [PROPOSED]:
 | 9 | `read.ec-aware` | M2 | EC fragment scoring and fetch |
 | 10 | `inline.small-payload` | after M0 measurement | OD-RPC-04 |
 | 11 | `reconcile.fence` | DEV-0 | `Reconcile` with commit fence |
-| 12 | `exec.reserve-inline` | after OD-RPC-15 | `Dispatch.credit = ReserveInline` (atomic reserve-on-dispatch) |
+| 12 | `exec.reserve-inline` | DEV-0 (OD-RPC-15 (b), 1.1) | `Dispatch.credit = ReserveInline` (atomic reserve-on-dispatch) |
 | 13 | `meta.lookup-limits` | schema M0; built with SEAM-21 LB rate terms | C2 `LookupLimits` (method 6) and `limits.changed` events on `SubscribeInvalidations` |
 | 14 | `meta.meter-checkpoint` | schema M0; built with SEAM-25 LB checkpoints (DEV-3) | C2 `AppendMeterCheckpoint` (method 7) |
 | 15 | `meta.policy-state` | schema M0; built with the SEAM-14 LB CP-018 evaluation | C2 `ReadPolicyState` (method 8) |
@@ -1899,7 +1914,7 @@ descriptors or client tokens inside hints [ARCH] (MVP §12 L882, L952); another 
 | No identity-provider round trip per object chunk, relay window or RDMA transfer: the LB authenticates once per request, and qualified session/credential caches and the bound request context plus scoped capability carry authority, while current generations and expiry are still enforced | | [ARCH] (ADMIN L128) |
 | Data-path providers behind `Dispatch` use direct typed calls and batches on trusted buffers; per-chunk data is never serialized into RPC | | [ARCH] (MKT §9 L432) |
 | Benchmarks cover direct owner-to-client RDMA for large reads, batched metadata lookup for small objects and pooled HTTP/TLS connections for ordinary clients, and report memory copies, pinned buffers, metadata contention and queue growth with packages active | | [ARCH] (MVP §18 L1233; CPD L277) |
-| Control round trips before first GET payload byte | target 3 (`ResolveRead`, `ReserveCredits`, `Dispatch`); 2 if OD-RPC-15 accepts inline reserve | [PROPOSED] |
+| Control round trips before first GET payload byte | target 3 (`ResolveRead`, `ReserveCredits`, `Dispatch`); 2 with inline reserve (bit 12, OD-RPC-15 (b)) | [PROPOSED] |
 | Route decision CPU for 8 candidates | target p99 ≤ 50 µs on one BF3 Arm core; measure in M0 | [PROPOSED] |
 | Envelope size for `Dispatch` without large signed-header sets | target ≤ 4 KiB | [PROPOSED] |
 | Load-report traffic | ≤ 512 B x 4 Hz per worker per subscribing LB; at 64 workers about 128 KiB/s per LB | [PROPOSED] |
@@ -2049,7 +2064,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | OD-RPC-12 | Permit digest algorithm | SHA-256, CRC64-NVME, BLAKE3 | Closed (7 November 2026), closed at M0 by WP-M0-10 evidence: SHA-256 (`digest_alg` 1), the recorded default. The fsp01 card's crypto-enabled B3220 SKU exposes the Arm SHA-2 instructions (detected at run time by `aws-lc-rs` 1.18.2), and the per-core cost on its A78AE is 1.34 GB/s, 0.75 ns per byte (1 MiB median 784.6 µs; 4 KiB 1.31 GB/s), with its known answer passing on the card; nv-stx-lb and the worker each pay it on every permit-covered byte. An alternative algorithm comes only as a new feature bit. Single-card development evidence (D24); the BF4 Arm cores are release-gate evidence, NOT_AVAILABLE (D8). | M0 |
 | OD-RPC-13 | Whether nv-stx-lb/nv-stx-storage expose their own management listeners or are managed only through nv-stx-agent (COV L33 lists only node `/services`) | owned by SEAM-17 (OD-MGT-14) with SEAM-19 (OD-DEP-27): (a) no own listeners, local supervisor channel only; (b) per-service HTTPS | Decided (a): nv-stx-lb and nv-stx-storage expose no management listeners of their own; drain and other management messages arrive through the SEAM-19 §3.7 supervisor channel (SEAM-17 §3.21.1; OD-MGT-14 closed), which does not use `nvrpc/1`; this seam only propagates `GOAWAY` (§3.22) | Decided 31 October 2026 (cross-seam reconciliation, SEAM-17 OD-MGT-14) |
 | OD-RPC-14 | Default `route.mode` at M1 before profile evidence, and the tuned thresholds | `round_robin`, `locality_load` | `round_robin` with eligibility and load filtering; switch per workload profile once MVP §18 L1364 evidence exists; tune band, candidate counts and improvement threshold from complete-path measurements and pin the supported ordinary-HTTPS and direct-cuObject delivery profiles (MVP §23 L1684) | M1 (thresholds re-tuned at M3) |
-| OD-RPC-15 | Does an atomic reserve-on-dispatch (`ReserveInline`) satisfy MVP §12 L896 "reserve bounded execution credits at the chosen worker before dispatch"? | (a) always explicit `ReserveCredits` then `Dispatch`; (b) allow `ReserveInline` under feature bit 12 when the worker's load report is fresh, with decline guaranteed before any execution or staging | Interim (M0 freeze, 6 November 2026): (a) as the baseline until M0 review; adopt (b) only if reviewers agree the wording's intent (no work before a reservation, at most one alternate) is preserved and M0 shows the saved round trip matters | M0 review with SEAM-21 |
+| OD-RPC-15 | Does an atomic reserve-on-dispatch (`ReserveInline`) satisfy MVP §12 L896 "reserve bounded execution credits at the chosen worker before dispatch"? | (a) always explicit `ReserveCredits` then `Dispatch`; (b) allow `ReserveInline` under feature bit 12 when the worker's load report is fresh, with decline guaranteed before any execution or staging | Closed (1.1, 7 November 2026): (b), under bit 12, as §3.9 states it (negotiated and required; reserved and consumed at the credit check; a full table declines before any execution; a repeat is the dedupe answer). XO GO with co-owner lane nv-stx (D36: remove a round trip; the x86 A/B is the measurement). Was interim (a) at the M0 freeze, 6 November 2026. The SEAM-21 review of the credit terms is owed; the load-report freshness condition applies once C3 exists (§3.9) | M0 review with SEAM-21 |
 | OD-RPC-16 | Presigned requests: MVP §12 L874 requires preserving the original query when delegating, but the query carries `X-Amz-Signature`, a bearer-like credential until expiry | (a) forward byte-exact, marked secret-class, never logged/cached/echoed, dropped at stream end; (b) replace the value with a fixed-length marker and a flag, since the worker never reverifies SigV4 | Interim (M0 freeze, 6 November 2026): (a), because it is the reading consistent with the ARCH preservation rule; (b) needs architecture-owner approval as a change to L874 | M0 with SEAM-07/14 |
 | OD-RPC-17 | Ownership of the `FinalValidationPermit` field set and its authentication (SEAM-08, SEAM-09 and SEAM-05 each described a version) | (a) SEAM-09 owns the struct, SEAM-08 carries it opaquely and owns only delivery; (b) SEAM-08 owns it; either way one schema file | Decided: SEAM-08 owns the FinalValidationPermit message: fields, authentication (OD-RPC-08 option (b): MAC or signature under the LB service identity, persisted with the staged manifest) and encoding, as message FinalValidationPermit in schemas/rpc/v1/exec.proto. SEAM-09 §3.10 owns the stream digest and matching rule. SEAM-05 owns only the binding requirements of MVP §12 L954 and the rule that publication waits for a matched permit. | Decided 31 October 2026 (cross-seam audit) |
 | OD-RPC-18 | Does `nvrpc/1` carry the CP-019 broker's `InfraCatalog`/`AdminDomain`/metadata-health operations for nv-stx-agent and `nv-stx-provider@cp-023`? SEAM-12 OD-NET-23 (a) and SEAM-19 §3.9 route these peers to the separate socket `storage.broker.local` (0x0026, `/run/nv-stx/mdbroker/broker.sock`, group `nvstx-mdadmin`) and never to `storage.rpc`/`storage.rpc.local` (E-22). SEAM-03 OD-MD-09 (a) says "authenticated RPC to the broker in nv-stx-storage" without naming a protocol, and SEAM-01 §3.6 gives nv-stx-agent no `nv-stx-rpc` edge (SEAM-17 OD-MGT-02, closed) | (a) a fifth channel C5, service `BROKER` = 5, with typed methods mirroring SEAM-03 §3.2, HELLO roles `Agent` and `Provider`, an `EnvelopeScope` rule for the infrastructure scope, a feature bit, party rows, the §3.7 local socket widened to the accounts SEAM-19 grants, a SEAM-01 edge nv-stx-agent → `nv-stx-rpc` (reopening SEAM-17 OD-MGT-02), and §1's "no administrative CRUD" restated as "no Administrative REST surface" (CPD L7 keeps RPC/native provider contracts distinct from it); (b) no: the broker protocol is SEAM-03's (OD-MD-09), carried on SEAM-12 `storage.broker.local` (0x0026, OD-NET-23) and on its later remote listener | Interim (M0 freeze, 6 November 2026): (b), as SEAM-12 OD-NET-23 (a), SEAM-19 §3.9 and SEAM-01 §3.6 already have it. It keeps nv-stx-agent free of `nv-stx-rpc` (SEAM-17 OD-MGT-02 closed), keeps the data-path sockets closed to the agent and CP-023 (SEAM-19 §3.7), and keeps TiKV credentials in nv-stx-storage (SEAM-03 OD-MD-09 (a)). `nvrpc/1` HELLO roles stay {`Lb`, `Storage`}; service 5 `BROKER` stays reserved and unused, a receiver rejects it with `METHOD_UNSUPPORTED`, and 5 is never reassigned; nv-stx-agent and CP-023 open no `nvrpc/1` session | M0 with SEAM-03, SEAM-01, SEAM-12, SEAM-17 and SEAM-19 |

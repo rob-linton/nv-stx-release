@@ -376,6 +376,12 @@ fn negotiated() -> FeatureSet {
         .with(Feature::PERMIT_SHA256)
 }
 
+/// The admission fixture's session also negotiated bit 12 (OD-RPC-15 (b)); an envelope requires it only when its
+/// credit is `ReserveInline`.
+fn negotiated_admit() -> FeatureSet {
+    negotiated().with(Feature::EXEC_RESERVE_INLINE)
+}
+
 fn scope_wire(n: u8) -> proto::EnvelopeScope {
     proto::EnvelopeScope {
         tenant: raw(0x01).to_vec(),
@@ -642,7 +648,7 @@ impl Fx {
     }
 
     fn admit(&mut self, env: &proto::Envelope, at: Instant) -> Result<Admission, Refused> {
-        let req = validate_envelope(env, negotiated()).expect("structurally valid");
+        let req = validate_envelope(env, negotiated_admit()).expect("structurally valid");
         let ExecRequest::Dispatch(d, kind) = req else {
             panic!("a Dispatch");
         };
@@ -808,6 +814,59 @@ fn a_redeemed_grant_holds_its_slot_until_its_operation_ends() {
         "the ended operation freed its slot"
     );
     assert!(fx.reserve_class(A, 2, 1, fx.at(2)).is_ok());
+}
+
+/// OD-RPC-15 (b), bit 12 (XO GO, 7 November 2026). DENY: with the one-slot table held by another session's grant, a
+/// GET Dispatch whose credit is `ReserveInline` is declined at check e, `DECLINED_OVERLOAD` (`ERR_RESERVE_EXHAUSTED`)
+/// before any execution, and takes no slot. PRESERVE: once the slot is free the same Dispatch is admitted with no
+/// `ReserveCredits` first, holds the one slot while it runs, and frees it when it ends.
+#[test]
+fn an_inline_reservation_is_admitted_and_bounded_like_a_grant() {
+    let credits = Arc::new(WorkerCredits::new(1, credits::GRANT_TTL));
+    let mut fx = Fx::from(Spec {
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let mut other = Fx::from(Spec {
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let mut env = get(A, "token-get-a", 1);
+    env.required = Some(negotiated_admit().into());
+    dmut(&mut env).credit = Some(px::CreditRef {
+        kind: Some(px::credit_ref::Kind::ReserveInline(px::ReserveInline {})),
+    });
+    // DENY
+    other.reserve(A, 7, other.t0);
+    assert_eq!(credits.live(fx.at(1)), 1);
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Credit,
+        RpcStatus::DeclinedOverload,
+        err::ERR_RESERVE_EXHAUSTED,
+    );
+    assert_eq!(
+        credits.live(fx.at(1)),
+        1,
+        "a declined inline reservation takes no slot"
+    );
+    // PRESERVE: the other session ends and its grant goes back
+    drop(other);
+    assert_eq!(credits.live(fx.at(2)), 0);
+    let running = admitted(fx.admit(&env, fx.at(2)));
+    assert_eq!(
+        credits.live(fx.at(3)),
+        1,
+        "the inline reservation is the running operation's slot"
+    );
+    // the same Dispatch again (nv-stx's condition): the §3.9 dedupe answer, never an overload decline and no slot
+    assert!(
+        matches!(fx.admit(&env, fx.at(3)), Ok(Admission::Duplicate(_))),
+        "a repeated inline Dispatch is a Duplicate"
+    );
+    assert_eq!(credits.live(fx.at(3)), 1);
+    drop(running);
+    assert_eq!(credits.live(fx.at(4)), 0, "the ended operation freed it");
 }
 
 /// PRESERVE (SEAM-08 §3.9): the same (request, attempt) reserves the same grant again; another attempt gets its own.

@@ -2127,6 +2127,41 @@ fn a_crc32c_dispatch_needs_bit_18_a_put_and_unsigned_evidence() {
     assert!(validate_plan(&p, TargetKind::Put).is_ok());
 }
 
+/// Bit 12 at the worker (OD-RPC-15 (b), XO GO 7 November 2026). PRESERVE: a PutObject dispatch whose credit is
+/// `ReserveInline`, with bit 12 in `required` on a session that negotiated it, is valid; an explicit grant needs no
+/// bit 12. DENY: `ReserveInline` without bit 12 in `required` (`Inconsistent`: a worker never runs it unreserved);
+/// bit 12 required on a session that did not negotiate it (`RequiredFeatureUnknown`).
+#[test]
+fn a_reserve_inline_dispatch_needs_bit_12() {
+    let with_12 = negotiated().with(Feature::EXEC_RESERVE_INLINE);
+    let mut ok = put();
+    ok.required = Some(with_12.into());
+    dmut(&mut ok).credit = Some(CreditRef {
+        kind: Some(credit_ref::Kind::ReserveInline(ReserveInline {})),
+    });
+    assert!(matches!(
+        validate_envelope(&ok, with_12),
+        Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+    ));
+    let name =
+        |e: &Envelope, n: FeatureSet| validate_envelope(e, n).map(|_| ()).map_err(|x| x.name());
+    // bit 12 not required
+    let mut unrequired = ok.clone();
+    unrequired.required = Some(negotiated().into());
+    assert_eq!(name(&unrequired, with_12), Err("Inconsistent"));
+    // required but not negotiated
+    assert_eq!(name(&ok, negotiated()), Err("RequiredFeatureUnknown"));
+    // the explicit grant is unchanged
+    assert_eq!(name(&put(), negotiated()), Ok(()));
+    // the wire form round-trips: CreditRef field 2, an empty message
+    use prost::Message as _;
+    let c = CreditRef {
+        kind: Some(credit_ref::Kind::ReserveInline(ReserveInline {})),
+    };
+    assert_eq!(c.encode_to_vec(), vec![0x12, 0x00]);
+    assert_eq!(CreditRef::decode(&[0x12u8, 0x00][..]).expect("decode"), c);
+}
+
 /// The permit's digest algorithm is the dispatch's (bit 18). PRESERVE: a CRC-32C permit with a 4-byte value binds under
 /// a CRC-32C context. DENY: the same permit under a SHA-256 context, and a SHA-256 permit under a CRC-32C one
 /// (`PermitBinding`); a CRC-32C value of 32 bytes (`Length`); alg 3 (`BadCode`).

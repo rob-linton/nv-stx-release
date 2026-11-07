@@ -326,20 +326,26 @@ fn admit_admin(
     }
     // e: SEAM-08 INV-RPC-09, the grant is consumed last, so no refusal above spends one; a bucket op pays from Write
     let request_id = id16(&ids.request_id).ok_or_else(structure)?;
-    let grant = match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
-        Some(px::credit_ref::Kind::GrantId(g)) => *g,
-        None => return Err(structure()),
-    };
+    let credit = d
+        .credit
+        .as_ref()
+        .and_then(|c| c.kind.as_ref())
+        .ok_or_else(structure)?;
     let what = GrantFor {
         scope,
         class: CreditClass::Write,
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let Some(grant) = s
-        .session
-        .and_then(|session| GrantSlot::redeem(&s.credits, session, grant, what, received_at))
-    else {
+    let Some(grant) = s.session.and_then(|session| match credit {
+        px::credit_ref::Kind::GrantId(g) => {
+            GrantSlot::redeem(&s.credits, session, *g, what, received_at)
+        }
+        // OD-RPC-15 (b), bit 12: reserved here, declined before any work
+        px::credit_ref::Kind::ReserveInline(_) => {
+            GrantSlot::reserve_inline(&s.credits, session, what, received_at)
+        }
+    }) else {
         return Err(overload(AdmitCheck::Credit));
     };
     Ok(BucketAdmitted {

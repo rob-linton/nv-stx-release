@@ -33,7 +33,7 @@ impl Feature {
     pub const INLINE_SMALL_PAYLOAD: Feature = Feature(10);
     /// `Reconcile` with commit fence (DEV-0).
     pub const RECONCILE_FENCE: Feature = Feature(11);
-    /// `Dispatch.credit = ReserveInline` (after OD-RPC-15).
+    /// `Dispatch.credit = ReserveInline` (OD-RPC-15 (b), DEV-0).
     pub const EXEC_RESERVE_INLINE: Feature = Feature(12);
     /// C2 `LookupLimits` and `limits.changed`.
     pub const META_LOOKUP_LIMITS: Feature = Feature(13);

@@ -215,6 +215,34 @@ fn put_happy_path_reaches_committed() {
     assert_eq!(op.state(), State::Completed);
 }
 
+/// OD-RPC-15 (b), bit 12. PRESERVE: `reserve_inline` goes straight to `Dispatched` (no `ReserveCredits` trip); an
+/// inline Dispatch's `DECLINED_OVERLOAD` before `Accepted` is the reservation's decline and takes the single
+/// alternate, and a second one is an overload. DENY: `reserve_inline` is refused outside `Selecting`, and on an
+/// explicit grant's Dispatch a `DECLINED_OVERLOAD` still fails (unchanged).
+#[test]
+fn an_inline_reservation_dispatches_at_once_and_its_decline_takes_the_alternate() {
+    let mut op = Operation::put(scope());
+    assert_eq!(op.reserve_inline(), Ok(Step::Dispatch));
+    assert_eq!(op.state(), State::Dispatched);
+    assert!(op.reserve_inline().is_err(), "only from Selecting");
+    assert_eq!(
+        op.rejected_before_accepted(RpcStatus::DeclinedOverload),
+        Ok(Step::Reselect)
+    );
+    assert_eq!(op.state(), State::Selecting);
+    assert_eq!(op.reserve_inline(), Ok(Step::Dispatch));
+    assert_eq!(
+        op.rejected_before_accepted(RpcStatus::DeclinedOverload),
+        Ok(Step::Overloaded)
+    );
+    // an explicit grant's Dispatch: an overload refusal is not a reservation decline
+    let mut op = dispatched_put();
+    assert_eq!(
+        op.rejected_before_accepted(RpcStatus::DeclinedOverload),
+        Ok(Step::Fail(Failure::Status(RpcStatus::DeclinedOverload)))
+    );
+}
+
 #[test]
 fn the_single_alternate() {
     // §3.19 row 2 and §3.14 "Reserving → Selecting: declined (once; the single alternate)" (PRESERVE) and

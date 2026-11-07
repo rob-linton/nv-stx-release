@@ -1169,10 +1169,11 @@ pub(crate) fn admit(
         }
     };
     // e: SEAM-08 INV-RPC-09, the grant is consumed last, so no refusal above spends one
-    let grant = match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {
-        Some(px::credit_ref::Kind::GrantId(g)) => *g,
-        None => return Err(structure()),
-    };
+    let credit = d
+        .credit
+        .as_ref()
+        .and_then(|c| c.kind.as_ref())
+        .ok_or_else(structure)?;
     // the grant's class is the kind's: a Read grant never pays for a PUT, nor a Write grant for a GET
     let what = GrantFor {
         scope,
@@ -1180,10 +1181,16 @@ pub(crate) fn admit(
         request_id,
         route_attempt: ids.route_attempt,
     };
-    let Some(grant) = s
-        .session
-        .and_then(|session| GrantSlot::redeem(&s.credits, session, grant, what, received_at))
-    else {
+    let Some(grant) = s.session.and_then(|session| match credit {
+        px::credit_ref::Kind::GrantId(g) => {
+            GrantSlot::redeem(&s.credits, session, *g, what, received_at)
+        }
+        // OD-RPC-15 (b), bit 12 (`validate_envelope` held it to `required`): reserved here, with the kind's class,
+        // and declined before any execution
+        px::credit_ref::Kind::ReserveInline(_) => {
+            GrantSlot::reserve_inline(&s.credits, session, what, received_at)
+        }
+    }) else {
         return Err(overload(AdmitCheck::Credit));
     };
     // x: the new execution's generation, drawn from the worker-wide counter only now: after the §3.8 checks and the

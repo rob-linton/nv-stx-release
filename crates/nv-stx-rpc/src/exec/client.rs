@@ -176,6 +176,9 @@ pub struct Operation {
     state: State,
     scope: proto::EnvelopeScope,
     alternate_used: bool,
+    /// The current attempt's `Dispatch` reserves its own credit (OD-RPC-15 (b)): its `DECLINED_OVERLOAD` is the
+    /// reservation's decline.
+    inline: bool,
     bytes: u64,
     accepted: Option<(px::ExecutionRef, Vec<u8>)>,
 }
@@ -281,6 +284,7 @@ impl Operation {
             state: State::Selecting,
             scope,
             alternate_used: false,
+            inline: false,
             bytes: 0,
             accepted: None,
         }
@@ -358,7 +362,17 @@ impl Operation {
     /// The service chose a worker and sends `ReserveCredits`.
     pub fn reserve(&mut self) -> Result<Step, OrderError> {
         self.expect("reserve", &[State::Selecting])?;
+        self.inline = false;
         Ok(self.finish(State::Reserving, Step::Continue))
+    }
+
+    /// (OD-RPC-15 (b), feature bit 12) The service chose a worker and sends `Dispatch` with `ReserveInline`: the
+    /// worker reserves at §3.8 check e, so no `ReserveCredits` round trip comes first. A `DECLINED_OVERLOAD` answer
+    /// before `Accepted` is then the reservation's decline (§3.19 row 2).
+    pub fn reserve_inline(&mut self) -> Result<Step, OrderError> {
+        self.expect("reserve_inline", &[State::Selecting])?;
+        self.inline = true;
+        Ok(self.finish(State::Dispatched, Step::Dispatch))
     }
 
     /// The worker granted credits: the service sends `Dispatch` with this grant.
@@ -390,6 +404,8 @@ impl Operation {
             RpcStatus::StaleGeneration | RpcStatus::Draining | RpcStatus::DeclinedIneligible => {
                 Ok(self.alternate())
             }
+            // an inline reservation's decline, before any execution (§3.19 row 2, as `reserve_declined`)
+            RpcStatus::DeclinedOverload if self.inline => Ok(self.alternate()),
             other => Ok(self.finish(State::Failed, Step::Fail(Failure::Status(other)))),
         }
     }

@@ -1738,6 +1738,20 @@ fn holds(hay: &[u8], needle: &[u8]) -> bool {
 /// written. Every META call of the run is a read.
 #[test]
 fn create_tenant_principal_relays_the_owners_create_and_dispatches_nothing_for_a_non_owner() {
+    principal_create(false);
+}
+
+/// OD-RPC-15 (b), bit 12 (XO GO and nv-stx's allow test, 7 November 2026). The same run as
+/// `create_tenant_principal_relays_the_owners_create_and_dispatches_nothing_for_a_non_owner` with storage offering bit
+/// 12: the owner's create reaches storage as ONE Dispatch whose credit is `ReserveInline`, with bit 12 in `required`,
+/// and no `ReserveCredits` round trip; every other assertion (the owner served, the non-owners denied with no EXEC
+/// request, the keys) holds unchanged.
+#[test]
+fn with_bit_12_the_owners_create_is_one_dispatch_with_reserve_inline_and_no_reserve_credits() {
+    principal_create(true);
+}
+
+fn principal_create(inline: bool) {
     use nv_stx_auth::capability::{
         BucketAdminTarget, BucketBodyClaim, BucketCurrencyCheck, BucketRequestFacts, CapHeader,
         HolderContext, SeenTable, device_context_digest, verify_bucket_admin,
@@ -1796,7 +1810,7 @@ fn create_tenant_principal_relays_the_owners_create_and_dispatches_nothing_for_a
     w.namespace_owner = Some(Some(OWNER));
     let d = Arc::new(w);
     let seen: ExecSeen = Arc::default();
-    let (c, storage) = case("p-ctp-e2e");
+    let (c, storage) = case(if inline { "p-ctp-e2e-i" } else { "p-ctp-e2e" });
     // the holder as the acceptor presents it: its HELLO_ACK instance ([0x1D; 16], generation 1) and its decision's keys
     // 7, 30 and 33, rebuilt by the shared fixture writer (not the lb's reading of them)
     let decision = crate::session::tests::acceptor::storage_decision(
@@ -1810,7 +1824,8 @@ fn create_tenant_principal_relays_the_owners_create_and_dispatches_nothing_for_a
         &AdmissionId::from_bytes(decision.service.as_ref().unwrap().device_decision.0).unwrap(),
         &storage.spki_sha256,
     );
-    let sc = principal_script(&storage, &d, done, Arc::clone(&seen));
+    let mut sc = principal_script(&storage, &d, done, Arc::clone(&seen));
+    sc.reserve_inline = inline;
     let (rid_other, rid_owner, rid_other2) = (mint(), mint(), mint());
     let reqs = vec![
         (rid_other, create_principal(OTHER_KEY, OTHER_SECRET)),
@@ -1922,19 +1937,46 @@ fn create_tenant_principal_relays_the_owners_create_and_dispatches_nothing_for_a
             .collect::<Vec<_>>()
     };
     let mine = of(&rid_owner);
-    assert_eq!(
-        mine.iter().map(|e| e.method).collect::<Vec<_>>(),
+    let expected = if inline {
+        // OD-RPC-15 (b): no ReserveCredits round trip; the Dispatch reserves its own credit
+        vec![nv_stx_rpc::exec::method::DISPATCH]
+    } else {
         vec![
             nv_stx_rpc::exec::method::RESERVE_CREDITS,
-            nv_stx_rpc::exec::method::DISPATCH
-        ],
-        "the owner's create: one reservation, one Dispatch"
-    );
-    assert_eq!(seen.len(), 2, "no other EXEC request reached storage");
-    let dispatch = mine[1];
-    let Some(proto::envelope::Body::Dispatch(x)) = &dispatch.body else {
-        panic!("the second EXEC request is a Dispatch");
+            nv_stx_rpc::exec::method::DISPATCH,
+        ]
     };
+    assert_eq!(
+        mine.iter().map(|e| e.method).collect::<Vec<_>>(),
+        expected,
+        "the owner's create: its reservation and one Dispatch"
+    );
+    assert_eq!(
+        seen.len(),
+        expected.len(),
+        "no other EXEC request reached storage"
+    );
+    let dispatch = mine[mine.len() - 1];
+    let Some(proto::envelope::Body::Dispatch(x)) = &dispatch.body else {
+        panic!("the last EXEC request is a Dispatch");
+    };
+    let reserve_inline = nv_stx_rpc::features::FeatureSet::from(dispatch.required.unwrap())
+        .contains(nv_stx_rpc::features::Feature::EXEC_RESERVE_INLINE);
+    match x.credit.as_ref().and_then(|c| c.kind.as_ref()) {
+        Some(px::credit_ref::Kind::ReserveInline(_)) => {
+            assert!(
+                inline && reserve_inline,
+                "ReserveInline only with bit 12, and it is required"
+            );
+        }
+        Some(px::credit_ref::Kind::GrantId(_)) => {
+            assert!(
+                !inline && !reserve_inline,
+                "an explicit grant without bit 12"
+            );
+        }
+        None => panic!("a Dispatch without a credit"),
+    }
     assert_eq!(
         nv_stx_rpc::exec::validate_dispatch(
             x,
