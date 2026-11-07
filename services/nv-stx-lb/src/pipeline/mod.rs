@@ -105,7 +105,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// writes are dispatched as `Bucket` targets, and a namespace with no authorization provider answers them 501.
 /// CreateTenantPrincipal likewise (S1.14 task 3, pilot): its oracle is CP-021's `create_principal_args`, and it is
 /// dispatched as a `Principal` target, the namespace owner's alone.
-pub(crate) const SERVED: [S3OperationId; 22] = [
+/// ListObjectVersions likewise (WP-D3-02 task 7): its oracle is CP-021's `versions_args`, and it is answered over the
+/// C2 `ListObjects` head scan (`list`), never relayed.
+pub(crate) const SERVED: [S3OperationId; 23] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -128,6 +130,7 @@ pub(crate) const SERVED: [S3OperationId; 22] = [
     S3OperationId::GetBucketPolicy,
     S3OperationId::DeleteBucketPolicy,
     S3OperationId::CreateTenantPrincipal,
+    S3OperationId::ListObjectVersions,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -467,6 +470,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         let list_args = if p.op() == S3OperationId::ListObjectsV2 {
             match nv_stx_cp_021_s3::list::list_v2_args(&p) {
                 Ok(a) => Some(a),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
+        // Per SEAM-07 §3.12 and §3.13, so is the ListObjectVersions query (a malformed version-id-marker included);
+        // boxed, so it does not grow every request's future (clippy::large_futures)
+        let versions_args = if p.op() == S3OperationId::ListObjectVersions {
+            match nv_stx_cp_021_s3::versions::versions_args(&p) {
+                Ok(a) => Some(Box::new(a)),
                 Err(e) => return fail(e, Stage::Parse),
             }
         } else {
@@ -822,6 +835,30 @@ impl<C: MonotonicClock> Pipeline<C> {
                         header: &header,
                     };
                     return match self.list(l).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                            streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::List),
+                    };
+                }
+                // 8a''. ListObjectVersions: the same head scan, read-only, no capability; never relayed
+                if let Some(args) = versions_args.as_deref() {
+                    let v = list::Versions {
+                        scope: *authority.scope(),
+                        bucket_name: bucket,
+                        args,
+                        ev,
+                        decided: &decided,
+                        header: &header,
+                    };
+                    // boxed: its loop would otherwise grow every request's future (clippy::large_futures)
+                    return match Box::pin(self.list_versions(v)).await {
                         Ok(response) => Answer {
                             response,
                             head_only: target.head_only,

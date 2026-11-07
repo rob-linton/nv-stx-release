@@ -73,6 +73,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // pilot multipart listing (AWS): the bucket's uploads, and one upload's parts on its object
         S3OperationId::ListMultipartUploads => Some("s3:ListBucketMultipartUploads"),
         S3OperationId::ListParts => Some("s3:ListMultipartUploadParts"),
+        // WP-D3-02 task 7 (AWS): on the bucket target (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`)
+        S3OperationId::ListObjectVersions => Some("s3:ListBucketVersions"),
         // WP-D0-17 PR-2: on the bucket target, decided by the bucket's owner alone (CP-018 `POLICY_ACTIONS`)
         S3OperationId::PutBucketPolicy => Some("s3:PutBucketPolicy"),
         S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
@@ -100,6 +102,7 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::GetBucketLocation
             | S3OperationId::DeleteBucket
             | S3OperationId::ListMultipartUploads
+            | S3OperationId::ListObjectVersions
             | S3OperationId::PutBucketPolicy
             | S3OperationId::GetBucketPolicy
             | S3OperationId::DeleteBucketPolicy

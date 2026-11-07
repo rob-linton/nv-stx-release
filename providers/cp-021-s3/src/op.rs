@@ -29,6 +29,8 @@ pub enum Op {
     GetBucketPolicy,
     DeleteBucketPolicy,
     ListObjectsV2,
+    /// (WP-D3-02 task 7) `GET /{b}?versions` (SEAM-07 §3.8 row 12).
+    ListObjectVersions,
     DeleteObjects,
     PutObject,
     CopyObject,
@@ -85,6 +87,17 @@ const LIST_V2_PARAMS: &[&[u8]] = &[
     b"max-keys",
     b"prefix",
     b"start-after",
+];
+
+/// The query parameters ListObjectVersions accepts besides `versions` (`versions::versions_args` refuses a bad value).
+const LIST_VERSIONS_PARAMS: &[&[u8]] = &[
+    b"versions",
+    b"delimiter",
+    b"encoding-type",
+    b"key-marker",
+    b"max-keys",
+    b"prefix",
+    b"version-id-marker",
 ];
 
 /// Query parameter names and values, raw. `x-id` (an SDK routing hint, never authority) is dropped.
@@ -180,6 +193,9 @@ pub fn classify<'a>(
             }
             b"GET" if has(&ps, b"uploads") && names_within(&ps, LIST_UPLOADS_PARAMS) => {
                 Op::ListMultipartUploads
+            }
+            b"GET" if has(&ps, b"versions") && names_within(&ps, LIST_VERSIONS_PARAMS) => {
+                Op::ListObjectVersions
             }
             _ => return Classified::NotImplemented,
         },
@@ -302,6 +318,13 @@ mod tests {
                 Some("uploads&prefix=a&max-uploads=3"),
                 false,
                 Op::ListMultipartUploads,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("versions&prefix=a&key-marker=k&version-id-marker=null&max-keys=2"),
+                false,
+                Op::ListObjectVersions,
             ),
             (
                 "GET",

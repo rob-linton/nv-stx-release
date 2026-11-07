@@ -887,6 +887,155 @@ fn ct_s3_50_fetch_owner_names_the_bucket_owner_and_never_to_another_tenant() {
     );
 }
 
+/// WP-D3-02 task 7: ListObjectVersions is authorized as `s3:ListBucketVersions` on the bucket. DENY: another principal
+/// of the namespace is refused 403, and the owner's key of another namespace is never answered 200; neither reaches
+/// `ListObjects`. PRESERVE: the owner's page is served over the head scan, each head the `null`, latest version, naming
+/// the bucket's owner.
+#[test]
+fn list_object_versions_a_non_owner_is_denied_and_the_owner_lists_null_versions() {
+    let lv = |akid, secret| signed_query_at("GET", NAME, "/own", "versions", &[], akid, secret, 0);
+    let mut d = world();
+    d.list_entry = true;
+    let (a, d, p) = answers_probed(
+        "p-versions",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, lv(OTHER_KEY, OTHER_SECRET)),
+            (NAME, lv(FOREIGN_KEY, SECRET)),
+            (NAME, lv(OWNER_KEY, SECRET)),
+        ],
+    );
+    assert!(p.authorities > 0, "the probe built an authority");
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner ListObjectVersions");
+    assert_eq!(a[0].code, auz::AUZ_DENIED);
+    assert_ne!(a[1].response.status, 200, "the owner's key of namespace B");
+    let body = String::from_utf8(a[2].response.body.clone()).unwrap();
+    assert_eq!(
+        (a[2].response.status, a[2].stage, a[2].op),
+        (200, Stage::Served, Some(S3OperationId::ListObjectVersions)),
+        "{body}"
+    );
+    let owner = PrincipalId::from_bytes(OWNER).unwrap().to_string();
+    assert!(
+        body.contains(&format!(
+            "<Version><Key>{}</Key><VersionId>null</VersionId><IsLatest>true</IsLatest>",
+            double::LIST_ENTRY_KEY
+        )) && body.contains(&format!(
+            "<Owner><ID>{owner}</ID></Owner><StorageClass>STANDARD</StorageClass></Version>"
+        )) && body.contains("<IsTruncated>false</IsTruncated>"),
+        "{body}"
+    );
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        1,
+        "only the owner's listing reaches ListObjects"
+    );
+}
+
+fn list_answer(
+    keys: &[&str],
+    prefixes: &[&str],
+    next: Option<&[u8]>,
+) -> nv_stx_metadata::lb_adapter::ListObjectsAnswer {
+    nv_stx_metadata::lb_adapter::ListObjectsAnswer {
+        entries: keys
+            .iter()
+            .map(|k| nv_stx_metadata::lb_adapter::ListEntry {
+                key: k.as_bytes().to_vec(),
+                logical_length: 5,
+                etag: double::PLAN_ETAG.as_bytes().to_vec(),
+                last_modified_ms: 1_762_000_000_000,
+            })
+            .collect(),
+        common_prefixes: prefixes.iter().map(|p| p.as_bytes().to_vec()).collect(),
+        is_truncated: next.is_some(),
+        next_continuation: next.map(<[u8]>::to_vec),
+    }
+}
+
+/// ListObjectVersions paging: the client's `key-marker` is `start_after`; a common prefix at or before it (returned on
+/// the client's previous page) is dropped; a truncated page left empty is continued with CP-019's own token, which
+/// never reaches the client; the next markers name the last returned version.
+#[test]
+fn list_object_versions_resumes_after_the_key_marker_and_continues_an_empty_page() {
+    let d = world();
+    *d.list_script.lock().unwrap() = vec![
+        list_answer(&[], &["a/"], Some(b"t1")),
+        list_answer(&["b"], &[], Some(b"t2")),
+    ];
+    let q = "delimiter=%2F&key-marker=a%2Fb&max-keys=1&version-id-marker=null&versions";
+    let (a, d, p) = one_probed(
+        "p-versions-page",
+        d,
+        signed_query_at("GET", NAME, "/own", q, &[], OWNER_KEY, SECRET, 0),
+    );
+    assert!(p.authorities > 0, "the probe built an authority");
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert!(
+        body.contains(
+            "<KeyMarker>a/b</KeyMarker><VersionIdMarker>null</VersionIdMarker><NextKeyMarker>b</NextKeyMarker><NextVersionIdMarker>null</NextVersionIdMarker>"
+        ) && body.contains("<IsTruncated>true</IsTruncated><Version><Key>b</Key>")
+            && !body.contains("<CommonPrefixes>")
+            && !body.contains("t1")
+            && !body.contains("t2"),
+        "{body}"
+    );
+    assert_eq!(
+        *d.list_requests.lock().unwrap(),
+        vec![
+            (b"a/b".to_vec(), None),
+            (b"a/b".to_vec(), Some(b"t1".to_vec()))
+        ]
+    );
+}
+
+/// SEAM-07 OD-S3-27: a run of empty truncated pages stops at the hard budget, `503` with
+/// `S3_LIST_SCAN_BUDGET_EXHAUSTED`, never an empty `200` that claims more; and a malformed `version-id-marker` is
+/// `400 InvalidArgument` before any metadata call.
+#[test]
+fn list_object_versions_stops_at_the_scan_budget_and_refuses_a_malformed_marker_first() {
+    let d = world();
+    *d.list_script.lock().unwrap() = (0..list::VERSIONS_CALLS)
+        .map(|_| list_answer(&[], &[], Some(b"t")))
+        .collect();
+    let (a, d, _) = one_probed(
+        "p-versions-budget",
+        d,
+        signed_query_at("GET", NAME, "/own", "versions", &[], OWNER_KEY, SECRET, 0),
+    );
+    assert_refused(&a, 503, "SlowDown", "an exhausted versions scan");
+    assert_eq!(a.code, nv_stx_errors::s3::S3_LIST_SCAN_BUDGET_EXHAUSTED);
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        usize::try_from(list::VERSIONS_CALLS).unwrap()
+    );
+    let (a, d, _) = one_probed(
+        "p-versions-bad-marker",
+        world(),
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own",
+            "key-marker=k&version-id-marker=nope&versions",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        ),
+    );
+    assert_refused(&a, 400, "InvalidArgument", "a malformed version-id-marker");
+    assert_eq!(a.stage, Stage::Parse);
+    assert_eq!(d.calls(double::LIST_OBJECTS), 0);
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        0,
+        "refused before any lookup"
+    );
+}
+
 /// The owner's LIST past authorization. With an authority (`from_s3` built one: the principal's facts are served,
 /// #738) it is one C2 `ListObjects` and a served `200` `ListBucketResult` (the double's empty page); without one, the
 /// not-ready `503` and no `ListObjects` call. The probe, not the answer, decides which applies.
@@ -3400,7 +3549,8 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 22] = [
+    let cases: [Case; 23] = [
+        (O::ListObjectVersions, "GET", "/own", "versions", &[]),
         (
             O::CreateTenantPrincipal,
             "POST",
@@ -3484,6 +3634,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::delete::delete_objects_args(p).map(|_| ())
             } else if p.op() == O::ListMultipartUploads {
                 nv_stx_cp_021_s3::mpl_list::uploads_args(p).map(|_| ())
+            } else if p.op() == O::ListObjectVersions {
+                // WP-D3-02 task 7: answered over the C2 head scan, never normalized: CP-021's versions query checks
+                nv_stx_cp_021_s3::versions::versions_args(p).map(|_| ())
             } else if p.op() == O::ListParts {
                 nv_stx_cp_021_s3::mpl_list::parts_args(p).map(|_| ())
             } else if p.op() == O::PutBucketPolicy {

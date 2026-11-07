@@ -3,8 +3,11 @@
 //! rechecks the accepted guards in its snapshot and seals the continuation token; CP-021's `list_document` builds and
 //! checks the `ListBucketResult`, and `render_success` frames it (SEAM-07 §3.13).
 
+use std::time::{Duration, Instant};
+
 use nv_stx_cp_021_s3::list::{ListV2Args, ListV2Entry, ListV2Page, list_document_for};
-use nv_stx_errors::md;
+use nv_stx_cp_021_s3::versions::{VersionRow, VersionsArgs, VersionsPage, versions_document};
+use nv_stx_errors::{md, s3 as s3_codes};
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_metadata::lb_adapter::{LIST_TOKEN_MAX, LbVerifiedContext, ListObjects};
 use nv_stx_s3::adapter::{S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome};
@@ -112,4 +115,115 @@ impl<C: MonotonicClock> Pipeline<C> {
             &l.header.request_id,
         ))
     }
+
+    /// One ListObjectVersions page (WP-D3-02 task 7) over the C2 `ListObjects` head scan: every bucket is
+    /// `Unversioned` today, so each visible head is its key's one version, `null` and the latest (CP-021 `versions`).
+    /// The client's `key-marker` is `start_after`; a common prefix at or before it was already returned, so it is
+    /// dropped. A truncated page left empty is continued with CP-019's own token, at most [`VERSIONS_CALLS`] calls
+    /// within [`VERSIONS_BUDGET`]; then the scan budget is exhausted (SEAM-07 OD-S3-27).
+    ///
+    /// # Errors
+    /// [`S3Error`]: the C2 refusal by [`crate::meta::MetaError::list_code`], `S3_LIST_SCAN_BUDGET_EXHAUSTED`, or a
+    /// page `versions_document` refuses.
+    pub(super) async fn list_versions(&self, l: Versions<'_>) -> Result<S3Response, S3Error> {
+        let eh = MetaHeader {
+            scope: envelope_scope(&l.scope, &l.decided.view),
+            ..l.header.clone()
+        };
+        let mut req = ListObjects {
+            // SEAM-02 INV-DM-09: the context comes from the authority and the accepted decision, never the request
+            ctx: LbVerifiedContext {
+                endpoint: l.ev.endpoint,
+                endpoint_generation: l.ev.endpoint_generation,
+                scope: l.scope,
+                principal: l.ev.principal,
+                credential: CredentialRef {
+                    id: l.ev.credential,
+                    generation: l.ev.credential_generation,
+                },
+                policy_generation: l.decided.view.policy_generation,
+                guards: l.decided.accepted.guards().clone(),
+            },
+            bucket: l.decided.bucket.bucket,
+            prefix: l.args.prefix.clone(),
+            delimiter: l.args.delimiter.clone(),
+            start_after: l.args.key_marker.clone(),
+            continuation: None,
+            max_keys: l.args.max_keys,
+            encoding_url: l.args.encoding_url,
+        };
+        let started = Instant::now();
+        let mut calls: u32 = 0;
+        let page = loop {
+            calls = calls.saturating_add(1);
+            let a = self.meta.list_objects(&eh, &req).await.map_err(|e| {
+                tracing::debug!(class = e.class(), "ListObjects (versions) refused");
+                S3Error::code(e.list_code())
+            })?;
+            let marker = l.args.key_marker.as_slice();
+            let page = VersionsPage {
+                versions: a
+                    .entries
+                    .into_iter()
+                    .map(|e| VersionRow {
+                        key: e.key,
+                        size: e.logical_length,
+                        etag: e.etag,
+                        last_modified_ms: e.last_modified_ms,
+                    })
+                    .collect(),
+                // Per SEAM-07 §3.13, a prefix at or before the key-marker was returned on an earlier page
+                common_prefixes: a
+                    .common_prefixes
+                    .into_iter()
+                    .filter(|p| marker.is_empty() || p.as_slice() > marker)
+                    .collect(),
+                is_truncated: a.is_truncated,
+            };
+            let empty = page.versions.is_empty() && page.common_prefixes.is_empty();
+            match a.next_continuation {
+                Some(next) if page.is_truncated && empty => {
+                    // SEAM-07 OD-S3-27: an empty truncated page is continued, within a hard budget, never answered
+                    if calls >= VERSIONS_CALLS || started.elapsed() >= VERSIONS_BUDGET {
+                        tracing::debug!(calls, "ListObjectVersions scan budget exhausted");
+                        return Err(S3Error::code(s3_codes::S3_LIST_SCAN_BUDGET_EXHAUSTED));
+                    }
+                    req.continuation = Some(next);
+                }
+                _ if page.is_truncated && empty => {
+                    tracing::error!("a truncated ListObjects page came without its continuation");
+                    return Err(S3Error::code(nv_stx_errors::err::ERR_INTERNAL));
+                }
+                _ => break page,
+            }
+        };
+        // every object's owner is the bucket's (no object ACLs), read with the accepted decision in this namespace
+        let owner = l.decided.bucket_owner.map(|o| o.to_string());
+        let document = versions_document(l.bucket_name, l.args, &page, owner.as_deref())?;
+        Ok(self.adapter.render_success(
+            SuccessOutcome::ListObjectVersions { document },
+            &l.header.request_id,
+        ))
+    }
+}
+
+/// The most C2 `ListObjects` calls one ListObjectVersions page makes (each scans at most CP-019's own budget).
+pub(super) const VERSIONS_CALLS: u32 = 10;
+/// The most time one ListObjectVersions page spends continuing empty pages.
+pub(super) const VERSIONS_BUDGET: Duration = Duration::from_secs(2);
+
+/// What one ListObjectVersions carries past authorization.
+pub(super) struct Versions<'a> {
+    /// The authority's namespace scope.
+    pub(super) scope: NamespaceScope,
+    /// The bucket name as the request addressed it (the document's `Name`).
+    pub(super) bucket_name: &'a [u8],
+    /// The query, parsed before authentication.
+    pub(super) args: &'a VersionsArgs,
+    /// The verified request.
+    pub(super) ev: &'a VerifiedRequestEvidence,
+    /// The accepted decision for this request.
+    pub(super) decided: &'a Decided,
+    /// The request's META header (its scope is replaced by the authority's).
+    pub(super) header: &'a MetaHeader,
 }
