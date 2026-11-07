@@ -433,7 +433,10 @@ pub(crate) enum Stat {
     CommitFailed,
 }
 
-const STAT_NAMES: [&str; 17] = [
+/// One counter per [`Stat`] (the last variant's index + 1, so a new variant cannot index past the array).
+const N_STATS: usize = Stat::CommitFailed as usize + 1;
+
+const STAT_NAMES: [&str; N_STATS] = [
     "hit",
     "miss_absent",
     "miss_lapsed",
@@ -455,7 +458,7 @@ const STAT_NAMES: [&str; 17] = [
 
 #[derive(Debug, Default)]
 struct Stats {
-    n: [std::sync::atomic::AtomicU64; 17],
+    n: [std::sync::atomic::AtomicU64; N_STATS],
     last: Mutex<Option<Instant>>,
 }
 
