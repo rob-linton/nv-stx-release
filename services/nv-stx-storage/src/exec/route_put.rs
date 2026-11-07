@@ -22,8 +22,9 @@
 //! is `PartStaged`. An ambiguous part commit is not reconciled either (unresolved `IO_COMMIT_AMBIGUOUS`).
 
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
@@ -52,7 +53,7 @@ use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
-use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
+use super::put::{EarlyView, Publish, PutAnswer, PutExec, PutRefused, Reconciled};
 use super::reclaim::Reclaimer;
 use super::{Admitted, ExecSession};
 
@@ -70,6 +71,51 @@ const PAYLOAD_TOKEN_TTL_MS: u32 = 10_000;
 pub(crate) struct PutMeters {
     pub(crate) stage: Arc<StageMeter>,
     pub(crate) publish: Arc<StageMeter>,
+    /// The permit-view hoist's gate ([`EarlyGate`]).
+    pub(crate) early: Arc<EarlyGate>,
+}
+
+/// Issue the early permit view only while both recent averages are at most this: the view and the body's last durable
+/// write run side by side, so the view's age at the re-run is about the longer of the two, and this leaves room under
+/// [`super::put::PERMIT_VIEW_MAX_AGE`] for the steps between them and the re-run.
+const EARLY_ISSUE_BELOW_NS: u64 = 1_500_000;
+
+/// The permit-view hoist's gate: the node's recent averages (1/8 weight per PUT) of the ingest tail (from the queue's
+/// close to the last window durable) and of the early view's read. A PUT issues its view early only while both fit
+/// [`EARLY_ISSUE_BELOW_NS`], so a node whose tail or view does not fit the bound reads at the permit as before, with no
+/// read wasted on a view the re-run would refuse as stale. A PUT that does not issue decays the view average by 1/64,
+/// so a node that was slow tries again. The gate only decides when a view is read; the bound itself is
+/// [`EarlyView`]'s check at the re-run.
+#[derive(Debug, Default)]
+pub(crate) struct EarlyGate {
+    tail_ns: AtomicU64,
+    view_ns: AtomicU64,
+}
+
+impl EarlyGate {
+    fn issue(&self) -> bool {
+        self.tail_ns.load(Ordering::Relaxed) <= EARLY_ISSUE_BELOW_NS
+            && self.view_ns.load(Ordering::Relaxed) <= EARLY_ISSUE_BELOW_NS
+    }
+
+    fn average(cell: &AtomicU64, d: Duration) {
+        let x = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        let old = cell.load(Ordering::Relaxed);
+        cell.store(old - old / 8 + x / 8, Ordering::Relaxed);
+    }
+
+    fn tail(&self, d: Duration) {
+        Self::average(&self.tail_ns, d);
+    }
+
+    fn view(&self, d: Duration) {
+        Self::average(&self.view_ns, d);
+    }
+
+    fn skipped(&self) {
+        let old = self.view_ns.load(Ordering::Relaxed);
+        self.view_ns.store(old - old / 64, Ordering::Relaxed);
+    }
 }
 
 impl PutMeters {
@@ -451,10 +497,25 @@ where
     }
     // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
     // only after every window before it is written durably
+    // the permit-view hoist: the re-run's view, read beside the body's last durable write instead of after the permit
+    let (scope, bucket) = put.read_scope();
+    let gate = &*a.meters.early;
+    let issue = || {
+        let issued = Instant::now();
+        let t = super::spans::Timer::start();
+        let view =
+            a.rt.block_on(
+                a.reads
+                    .view(&a.session.peer, a.lb_admission, scope, Some(bucket)),
+            );
+        t.end("cp019.permit_view_early", view.is_ok());
+        gate.view(issued.elapsed());
+        EarlyView::new(issued, view)
+    };
     let t = super::spans::Timer::start();
-    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
+    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage, gate, issue);
     t.end("exec.body", ingested.is_ok());
-    let (first, body_bytes) = ingested?;
+    let (first, body_bytes, mut early) = ingested?;
     // D36: from every window durable (the first other event in hand) to the lb's permit received
     let mut permit_wait = Some(super::spans::Timer::start());
     let mut next = Some(first);
@@ -509,6 +570,7 @@ where
                     committed_at_ns(),
                     a.publisher,
                     Instant::now(),
+                    early.take(),
                 )) {
                     PutAnswer::Completed(c) => {
                         a.meters.publish.record(body_bytes, permit_at.elapsed());
@@ -573,23 +635,27 @@ enum BodyStop {
 /// writes). The first other event is returned only after the ingest thread has written every queued window, so
 /// `StreamEnd` still finds every record durable (SEAM-05 §3.7; SEAM-04 INV-PF-11). A refused window ends the body
 /// with that refusal, exactly as the in-line path did. Each written window is recorded on `meter` (WP-D0-11 PR-2a);
-/// the answer carries the body's written bytes.
+/// the answer carries the body's written bytes. The permit-view hoist: when the first other event is `StreamEnd` and
+/// `gate` allows it, the session thread runs `issue` (the re-run's view) while the ingest thread finishes the last
+/// window, and the answer carries it; `gate` learns the tail either way.
 fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     put: &mut PutExec<'_, St, E>,
     session: &ExecSession,
     rt: &tokio::runtime::Handle,
     io: &mut dyn StreamIo,
     meter: &StageMeter,
-) -> Result<(px::StreamEvent, u64), PutFailure> {
+    gate: &EarlyGate,
+    issue: impl FnOnce() -> EarlyView,
+) -> Result<(px::StreamEvent, u64, Option<EarlyView>), PutFailure> {
     // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
     let writes = Mutex::new(super::spans::Child::new("cp014.write"));
-    let (stop, written) = std::thread::scope(|sc| {
+    let (stop, written, early) = std::thread::scope(|sc| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(INGEST_DEPTH);
         let ingest = &mut *put;
         let writes = &writes;
         let worker = std::thread::Builder::new()
             .name("put-ingest".into())
-            .spawn_scoped(sc, move || -> Result<u64, PutRefused> {
+            .spawn_scoped(sc, move || -> Result<(u64, Instant), PutRefused> {
                 let mut bytes = 0u64;
                 for w in rx {
                     let at = Instant::now();
@@ -603,10 +669,11 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
                     meter.record(n, at.elapsed());
                     bytes = bytes.saturating_add(n);
                 }
-                Ok(bytes)
+                // the last window durable: the end of the tail the hoist's gate learns
+                Ok((bytes, Instant::now()))
             });
         let Ok(worker) = worker else {
-            return (BodyStop::NoThread, Some(Ok(0)));
+            return (BodyStop::NoThread, Some(Ok(0)), None);
         };
         let stop = loop {
             let Ok(ev) = io.recv_event() else {
@@ -629,7 +696,20 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         };
         // the queue closes, the ingest thread writes what it holds and ends
         drop(tx);
-        (stop, worker.join().ok())
+        let closed = Instant::now();
+        let stream_end =
+            matches!(&stop, BodyStop::Event(ev) if matches!(ev.event, Some(Event::StreamEnd(_))));
+        let early = if stream_end && gate.issue() {
+            Some(issue())
+        } else {
+            gate.skipped();
+            None
+        };
+        let written = worker.join().ok();
+        if let Some(Ok((_, durable))) = &written {
+            gate.tail(durable.saturating_duration_since(closed));
+        }
+        (stop, written.map(|w| w.map(|(bytes, _)| bytes)), early)
     });
     if let Ok(f) = writes.into_inner() {
         super::spans::merge(f);
@@ -637,7 +717,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
     match (written, stop) {
         // the ingest thread's refusal (it abandoned the PUT) comes first: it is about an earlier window
         (Some(Err(r)), _) => Err(r.into()),
-        (Some(Ok(bytes)), BodyStop::Event(ev)) => Ok((*ev, bytes)),
+        (Some(Ok(bytes)), BodyStop::Event(ev)) => Ok((*ev, bytes, early)),
         (Some(Ok(_)), BodyStop::Lost) => {
             put.session_lost();
             Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED))

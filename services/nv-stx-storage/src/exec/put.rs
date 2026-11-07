@@ -68,11 +68,47 @@ use nv_stx_types::version::ObjectIdentity;
 use super::{Admitted, AdmittedTarget, AuthoritySource, ExecSession};
 #[cfg(feature = "bed-config-source")]
 use {
-    super::ExecAuthority,
-    super::bed_authority::ExecReads,
+    super::bed_authority::{ExecReads, ExecView},
+    super::{ExecAuthority, ReadFailed},
     nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore},
     nv_stx_types::context::AdmissionRef,
+    std::time::Duration,
 };
+
+/// The oldest an early permit view may be at the re-run (SEAM-14 §3.15 "The `PUBLISH` re-run" point 2, 1.0-11):
+/// measured on the monotonic clock from before its read was issued (so the read's own latency counts against it) up to
+/// the re-run's step-6 decision. Widening it waits for SEAM-05 G2, the guard re-check in the publication transaction.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const PERMIT_VIEW_MAX_AGE: Duration = Duration::from_millis(2);
+
+/// The permit-view hoist: [`ExecReads::view`] of the PUT's own scope, issued before the permit arrived (at `StreamEnd`,
+/// beside the body's last durable write), with the monotonic instant taken before its read was issued.
+/// [`PutExec::permit_over_reads`] uses it only if it was read and is at most [`PERMIT_VIEW_MAX_AGE`] old; otherwise it
+/// reads a fresh view, exactly as without it.
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct EarlyView {
+    issued: Instant,
+    view: Result<ExecView, ReadFailed>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl EarlyView {
+    /// `view`, whose read was issued at `issued` (taken before the call).
+    pub(crate) fn new(issued: Instant, view: Result<ExecView, ReadFailed>) -> Self {
+        Self { issued, view }
+    }
+
+    /// The view, only if it was read and is at most [`PERMIT_VIEW_MAX_AGE`] old now.
+    fn fresh(self) -> Option<ExecView> {
+        // SEAM-14 INV-AUZ-32: step 6 at the re-run never decides over a view older than the bound or a failed read
+        let age = Instant::now().saturating_duration_since(self.issued);
+        if age <= PERMIT_VIEW_MAX_AGE {
+            self.view.ok()
+        } else {
+            None
+        }
+    }
+}
 
 /// SEAM-08 15 `PERMIT_MISMATCH`'s code until TR-REG registers `TR_PERMIT_MISMATCH` (the XO's Q7 interim, D9-3 plan
 /// §21.4)†. Its kind (`payload_invalid`) and retry (`no`) are `TR_PERMIT_MISMATCH`'s (SEAM-20 §3.6); the swap is owed.
@@ -750,7 +786,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// [`Self::permit`] over the bed's CP-019 reads (D9 E3): one fresh [`ExecReads::view`] of [`Self::read_scope`] per
     /// permit, for the session's peer and its HELLO-verified `peer_admission`, never the admission's view. A failed
     /// read is passed as `None` (12). The view's guard digest still fails closed, so every re-run here refuses 12
-    /// until E3's owed step 6 reads land.
+    /// until E3's owed step 6 reads land. The permit-view hoist: an `early` view stands in for the fresh read only if it
+    /// was read and is at most [`PERMIT_VIEW_MAX_AGE`] old now ([`EarlyView`]); a stale or failed one is read again.
     #[cfg(feature = "bed-config-source")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_over_reads<S, G>(
@@ -763,19 +800,26 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         committed_at_ns: i64,
         publisher: &impl Publish,
         at: Instant,
+        early: Option<EarlyView>,
     ) -> PutAnswer
     where
         S: PolicyStateStore,
         G: GuardStandIns,
     {
-        let (scope, bucket) = self.read_scope();
-        // the permit re-run's own view, its own span class (the c1 breakdown found it untimed: about 1.2 ms per PUT)
-        let t = super::spans::Timer::start();
-        let view = reads
-            .view(&session.peer, peer_admission, scope, Some(bucket))
-            .await;
-        t.end("cp019.permit_view", view.is_ok());
-        let view = view.ok();
+        let view = match early.and_then(EarlyView::fresh) {
+            Some(v) => Some(v),
+            None => {
+                let (scope, bucket) = self.read_scope();
+                // the permit re-run's own view, its own span class (the c1 breakdown found it untimed: about 1.2 ms
+                // per PUT)
+                let t = super::spans::Timer::start();
+                let view = reads
+                    .view(&session.peer, peer_admission, scope, Some(bucket))
+                    .await;
+                t.end("cp019.permit_view", view.is_ok());
+                view.ok()
+            }
+        };
         // PILOT (D9-4): step 6 over the admitted guard digest, no writer fence, no W1 read (bed_authority::PilotView)
         let pilot = view
             .as_ref()

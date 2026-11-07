@@ -1722,7 +1722,10 @@ mod bed_rerun {
 
     use nv_stx_metadata::records::policy_state::BucketState;
 
+    use std::time::{Duration, Instant};
+
     use crate::exec::bed_authority::ExecReads;
+    use crate::exec::put::{EarlyView, PERMIT_VIEW_MAX_AGE};
     use crate::exec::tests::bed_view;
 
     fn permit_over(
@@ -1734,6 +1737,20 @@ mod bed_rerun {
         >,
         publisher: &Pub,
     ) -> PutAnswer {
+        permit_early(fx, put, reads, publisher, None)
+    }
+
+    /// [`permit_over`] with the permit-view hoist's `early` view.
+    fn permit_early(
+        fx: &Fx,
+        put: &mut Put<'_>,
+        reads: &ExecReads<
+            nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+            &nv_stx_cp_019_tikv_metadata::test_doubles::LbAdapterFixture,
+        >,
+        publisher: &Pub,
+        early: Option<EarlyView>,
+    ) -> PutAnswer {
         bed_view::block(put.permit_over_reads(
             &fx.s,
             reads,
@@ -1743,7 +1760,129 @@ mod bed_rerun {
             LAST_MODIFIED_NS,
             publisher,
             fx.at(3),
+            early,
         ))
+    }
+
+    /// The permit-view hoist's early view of `put`'s own scope from `reads`, issued `ago` before now.
+    fn early_from(
+        fx: &Fx,
+        put: &Put<'_>,
+        reads: &ExecReads<
+            nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore,
+            &nv_stx_cp_019_tikv_metadata::test_doubles::LbAdapterFixture,
+        >,
+        ago: Duration,
+    ) -> EarlyView {
+        let issued = Instant::now().checked_sub(ago).unwrap();
+        let (scope, bucket) = put.read_scope();
+        let view =
+            bed_view::block(reads.view(&fx.s.peer, lb_service().admission, scope, Some(bucket)));
+        EarlyView::new(issued, view)
+    }
+
+    /// ALLOW (the permit-view hoist, SEAM-14 §3.15 re-run point 2): an early view of the unchanged authority, read
+    /// just now, stands in for the re-run's read: the PUT publishes with no second snapshot.
+    #[test]
+    fn allow_a_fresh_early_view_publishes_with_no_second_read() {
+        let stand_ins = bed_view::fixture();
+        let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        let early = early_from(&fx, &put, &reads, Duration::ZERO);
+        assert_eq!(reads.store().snapshots(), 1);
+        let c = completed(permit_early(&fx, &mut put, &reads, &publisher, Some(early)));
+        assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+        assert_eq!(
+            reads.store().snapshots(),
+            1,
+            "the fresh early view was the re-run's view"
+        );
+        assert_eq!(publisher.count(), 1);
+    }
+
+    /// DENY (the permit-view hoist): the policy changed between admission and the early view (NsPolicy stripe 0 moved
+    /// from the token's 4 to 5). The fresh early view carries the change, and the re-run refuses at step 6 with 3 +
+    /// `AUZ_STALE_GENERATION`, nothing published.
+    #[test]
+    fn deny_a_policy_change_before_the_early_view_refuses() {
+        let stand_ins = bed_view::fixture();
+        let reads = ExecReads::new(bed_view::store_at(BucketState::Active, 5), &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        let early = early_from(&fx, &put, &reads, Duration::ZERO);
+        refused(
+            permit_early(&fx, &mut put, &reads, &publisher, Some(early)),
+            PutCheck::Publication,
+            RpcStatus::StaleGeneration,
+            auz::AUZ_STALE_GENERATION,
+        );
+        nothing_published(&put, &publisher);
+    }
+
+    /// DENY (the permit-view hoist): an early view older than `PERMIT_VIEW_MAX_AGE` is never used. It saw the
+    /// unchanged policy (4); the policy then moved to 5 before the re-run. The re-run reads a fresh view, sees the
+    /// change and refuses at step 6, nothing published. PRESERVE: the same stale early view over an unchanged
+    /// authority is read again and the PUT publishes (`preserve_a_stale_or_failed_early_view_is_read_again`).
+    #[test]
+    fn deny_a_policy_change_after_a_stale_early_view_refuses() {
+        let stand_ins = bed_view::fixture();
+        let before = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+        let reads = ExecReads::new(bed_view::store_at(BucketState::Active, 5), &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        let stale = PERMIT_VIEW_MAX_AGE + Duration::from_millis(1);
+        let early = early_from(&fx, &put, &before, stale);
+        refused(
+            permit_early(&fx, &mut put, &reads, &publisher, Some(early)),
+            PutCheck::Publication,
+            RpcStatus::StaleGeneration,
+            auz::AUZ_STALE_GENERATION,
+        );
+        assert_eq!(
+            reads.store().snapshots(),
+            1,
+            "the stale view was read again"
+        );
+        nothing_published(&put, &publisher);
+    }
+
+    /// PRESERVE (the permit-view hoist): a stale early view, and an early read that failed, are each read again at the
+    /// re-run, and the PUT publishes over the fresh view (one snapshot each).
+    #[test]
+    fn preserve_a_stale_or_failed_early_view_is_read_again() {
+        let stand_ins = bed_view::fixture();
+        let stale = PERMIT_VIEW_MAX_AGE + Duration::from_millis(1);
+        for failed in [false, true] {
+            let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let publisher = Pub::new(Then::Commit);
+            let mut put = open(&mut fx, &store, 3);
+            send(&fx, &mut put, b"abc");
+            let early = if failed {
+                EarlyView::new(Instant::now(), Err(crate::exec::ReadFailed))
+            } else {
+                let before = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+                early_from(&fx, &put, &before, stale)
+            };
+            completed(permit_early(&fx, &mut put, &reads, &publisher, Some(early)));
+            assert_eq!(
+                reads.store().snapshots(),
+                1,
+                "read again (failed: {failed})"
+            );
+            assert_eq!(publisher.count(), 1);
+        }
     }
 
     /// PRESERVE (D9-4 pilot, `PilotView`): the re-run reads exactly one fresh view of the PUT's own scope per permit

@@ -2939,6 +2939,11 @@ mod bed_view {
 
     /// A's NsPolicy stripe 0 at generation 4 and A's bucket `BUCKET` in `state`, as real encoded records.
     pub(super) fn store(state: BucketState) -> MemPolicyStore {
+        store_at(state, 4)
+    }
+
+    /// [`store`] with A's NsPolicy stripe 0 at `policy_generation` (a policy change moves it past 4).
+    pub(super) fn store_at(state: BucketState, policy_generation: u64) -> MemPolicyStore {
         let mut m = MemPolicyStore::default();
         let key = PolicyStripeKey {
             scope: StripeScope::Namespace,
@@ -2946,14 +2951,7 @@ mod bed_view {
         }
         .encode_in(&ns(A))
         .unwrap();
-        let value = encode_owned(
-            &ns(A),
-            &key,
-            &PolicyStripe {
-                policy_generation: 4,
-            },
-        )
-        .unwrap();
+        let value = encode_owned(&ns(A), &key, &PolicyStripe { policy_generation }).unwrap();
         m.insert(key, value);
         let key = BucketRecordKey {
             bucket: tid(BUCKET),
