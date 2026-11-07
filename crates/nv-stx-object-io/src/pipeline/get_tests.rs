@@ -1304,7 +1304,9 @@ async fn preserve_digest_gets_hash_on_a_fixed_pool_and_start_no_thread() {
 /// PRESERVE: `next` is cancel-safe with the digest thread. Every call is polled once and dropped if not ready (a zero
 /// timeout), so calls are dropped while they wait for the thread to hand a record back; the next call takes that record
 /// back. Each GET still reads back whole, in order and with its digest verified, never short and never with a record
-/// skipped (review HIGH on #853: a dropped wait used to lose the record at the thread).
+/// skipped (review HIGH on #853: a dropped wait used to lose the record at the thread). Whether a call is still waiting
+/// when polled is up to the scheduler, so the test runs at least 50 GETs and keeps going (bounded) until a call has
+/// been dropped: a fixed count can see none (train-20261107T090731Z; a 5-GET count saw none in 149 of 300 runs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_record() {
     let w = world();
@@ -1312,7 +1314,14 @@ async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_r
     let bytes = data(25_000, 5);
     put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
     let mut dropped = 0usize;
-    for _ in 0..50 {
+    let mut gets = 0usize;
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while gets < 50 || dropped == 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "no call was dropped part-way in {gets} GETs"
+        );
+        gets += 1;
         let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
         let mut got = Vec::new();
         let mut chunks = 0;
