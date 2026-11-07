@@ -37,7 +37,19 @@ impl Inner {
 /// The in-flight count and the one spinner task on the main runtime.
 pub(crate) struct WarmWorker(Arc<Inner>);
 
+/// The bed's off switch: `NVSTX_BED_WARM_WORKER=0` spawns no spinner (the `NVSTX_BED_READ_LEASES=0` precedent).
+pub(crate) const OFF_ENV: &str = "NVSTX_BED_WARM_WORKER";
+
 impl WarmWorker {
+    /// [`Self::start`] unless [`OFF_ENV`] is `0`.
+    pub(crate) fn from_env(rt: &Handle, tail: Duration) -> Option<Self> {
+        if std::env::var(OFF_ENV).as_deref() == Ok("0") {
+            tracing::warn!("exec: the warm worker is off ({OFF_ENV}=0)");
+            return None;
+        }
+        Some(Self::start(rt, tail))
+    }
+
     /// Spawns the spinner on `rt`; it runs until the runtime shuts down.
     pub(crate) fn start(rt: &Handle, tail: Duration) -> Self {
         let inner = Arc::new(Inner {
