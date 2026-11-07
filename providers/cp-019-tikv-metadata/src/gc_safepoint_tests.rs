@@ -59,10 +59,16 @@ fn admit_refuses_until_registered_and_after_the_lease_lapses_or_is_fenced() {
         l.admit().err().unwrap().code(),
         md::MD_AUTHORITY_UNAVAILABLE
     );
-    // DENY: fenced, for good
-    current(&l);
-    l.st().fenced = true;
+    // DENY: fenced, until a fresh lease registers
+    let before = (l.lease_id(), l.instance().generation);
+    let e = l.fence_and_rotate("test");
+    assert_eq!(e.code(), md::MD_LEASE_FENCED);
     assert_eq!(l.admit().err().unwrap().code(), md::MD_LEASE_FENCED);
+    assert_ne!(l.lease_id(), before.0);
+    assert_eq!(l.instance().generation, before.1 + 1);
+    // ALLOW: re-registered
+    current(&l);
+    assert!(l.admit().is_ok());
 }
 
 #[test]

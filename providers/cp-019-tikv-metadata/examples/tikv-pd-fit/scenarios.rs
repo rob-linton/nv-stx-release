@@ -2587,7 +2587,9 @@ pub(crate) async fn run(
 /// - DENY (lost epoch): a second instance takes the coordinator lease after the first one's lapses; the first one's
 ///   advancement at its old epoch writes nothing (the SafePoint revision is unchanged).
 /// - DENY (expiry): the first broker's lease, left unrenewed past expiry + grace, is fenced by the new coordinator; its
-///   next renewal is `MD_LEASE_FENCED` and the broker refuses every new transaction.
+///   next renewal is `MD_LEASE_FENCED` and the broker refuses new transactions.
+/// - ALLOW (recovery): the broker's following renewal registers a fresh lease (new `MvccLeaseId`, generation 2)
+///   through the SafePoint check, and it serves again without a restart.
 #[cfg(feature = "test-doubles")]
 async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Result<(), String> {
     use nv_stx_cp_019_tikv_metadata::gc_safepoint::{
@@ -2747,6 +2749,7 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
             "SafePoint revision {rev_before} -> {rev_mid} -> {rev_after} after a lost-epoch advance"
         ));
     }
+    let fenced_id = lease.lease_id();
     expect_code(
         auth.renew_gc_lease().await.ok_or("no lease")?.map(|_| ()),
         md::MD_LEASE_FENCED,
@@ -2754,7 +2757,22 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
     expect_code(
         auth.read_snapshot(a, None).await.map(|_| ()),
         md::MD_LEASE_FENCED,
-    )
+    )?;
+    // ALLOW (recovery, pilot review H1): the broker re-registers a fresh lease through the SafePoint check and serves
+    // again without a restart; the fenced lease is never continued
+    match auth.renew_gc_lease().await {
+        Some(Ok(Renewed::Registered { protected_ts })) if protected_ts > sp2 => {}
+        r => {
+            return Err(format!(
+                "re-registration: {:?}",
+                r.map(|x| x.map_err(|e| e.code()))
+            ));
+        }
+    }
+    if lease.lease_id() == fenced_id || lease.instance().generation != 2 {
+        return Err("re-registration reused the fenced lease or generation".into());
+    }
+    auth.read_snapshot(a, None).await.map(|_| ()).map_err(code)
 }
 
 /// Why a scenario of this build's run plan was not built (empty in a `test-doubles` build).

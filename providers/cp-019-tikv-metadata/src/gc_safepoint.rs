@@ -14,7 +14,8 @@
 //!   `MD_SNAPSHOT_TOO_OLD`, and writes RegistrationEpoch, so it serialises with every advancement. The broker admits a
 //!   new transaction only while its lease is current: registered, not fenced, and less than TTL − 10 s (monotonic) since
 //!   the last successful renewal was sent. Otherwise `MD_AUTHORITY_UNAVAILABLE` (retried), or `MD_LEASE_FENCED` once a
-//!   renewal found the lease fenced (for the rest of the process).
+//!   renewal found the lease fenced: that lease is never continued, the broker moves to a fresh `MvccLeaseId` at the
+//!   next `InstanceGeneration`, and a later renewal registers it through the same SafePoint check (no restart needed).
 //! - **Coordinator.** [`GcCoordinator::tick`] campaigns for or renews GcCoordinatorLease `0x04` (TTL 30 s), and every
 //!   [`GcConfig::cycle`] runs one advancement transaction that rewrites its own coordinator lease (a lost epoch
 //!   conflicts and never writes), scans every lease, and writes `SafePoint = max(old, min(min protected_ts of Active or
@@ -231,9 +232,13 @@ impl Drop for ActiveGuard {
 // ------------------------------------------------------------------------------------------------------------------
 // Broker instance lease
 
-#[derive(Default)]
 struct HolderState {
+    /// The current lease's `MvccLeaseId` (a fresh one after a fence).
+    lease_id: [u8; 16],
+    /// The current holder instance (its generation rises with every re-registration after a fence).
+    instance: InstanceRef,
     registered: bool,
+    /// The last renewal found the lease fenced and the broker has not re-registered yet.
     fenced: bool,
     /// Monotonic time until which the lease may be used (last successful renewal's send time + TTL − 10 s).
     valid_until: Option<Instant>,
@@ -244,8 +249,6 @@ struct HolderState {
 /// This broker instance's ProtectedTimestampLease and the active set it protects (§3.14).
 pub struct BrokerLease {
     active: ActiveSet,
-    lease_id: [u8; 16],
-    instance: InstanceRef,
     state: Mutex<HolderState>,
     cfg: GcConfig,
 }
@@ -266,14 +269,42 @@ impl BrokerLease {
     pub fn new(cfg: GcConfig) -> Result<Arc<Self>, MdError> {
         Ok(Arc::new(Self {
             active: ActiveSet::default(),
-            lease_id: random_id()?,
-            instance: InstanceRef {
-                instance_id: random_id()?.to_vec(),
-                generation: 1,
-            },
-            state: Mutex::new(HolderState::default()),
+            state: Mutex::new(HolderState {
+                lease_id: random_id()?,
+                instance: InstanceRef {
+                    instance_id: random_id()?.to_vec(),
+                    generation: 1,
+                },
+                registered: false,
+                fenced: false,
+                valid_until: None,
+                safe_point: 0,
+            }),
             cfg,
         }))
+    }
+
+    /// SEAM-03 INV-MD-24: the current lease was found fenced (or its row gone). Work under it fails
+    /// (`MD_LEASE_FENCED`, returned to the renewal and to every new transaction until the broker re-registers); the
+    /// broker moves to a fresh `MvccLeaseId` and the next `InstanceGeneration`, and its next renewal registers that
+    /// through the normal registration, which reads SafePoint and refuses (`MD_SNAPSHOT_TOO_OLD`) while any of its open
+    /// work still reads below it. It never continues the old lease and never restarts itself.
+    fn fence_and_rotate(&self, why: &'static str) -> MdError {
+        let fresh = random_id();
+        let mut s = self.st();
+        s.registered = false;
+        s.fenced = true;
+        s.valid_until = None;
+        if let Ok(id) = fresh {
+            s.lease_id = id;
+            s.instance.generation = s.instance.generation.saturating_add(1);
+        }
+        tracing::error!(
+            why,
+            generation = s.instance.generation,
+            "cp-019: this broker's MVCC lease is fenced; new transactions wait for its re-registration"
+        );
+        fenced()
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, HolderState> {
@@ -285,23 +316,23 @@ impl BrokerLease {
     /// This instance (the coordinator campaigns as the same instance).
     #[must_use]
     pub fn instance(&self) -> InstanceRef {
-        self.instance.clone()
+        self.st().instance.clone()
     }
 
-    /// The lease's `MvccLeaseId`.
+    /// The current lease's `MvccLeaseId`.
     #[must_use]
     pub fn lease_id(&self) -> [u8; 16] {
-        self.lease_id
+        self.st().lease_id
     }
 
     /// Whether a new transaction may start now (SEAM-03 INV-MD-21: no timestamp is taken outside a current lease).
     ///
     /// # Errors
-    /// `MD_LEASE_FENCED` after a renewal found the lease fenced; `MD_AUTHORITY_UNAVAILABLE` while it is not registered
-    /// or its last renewal is too old.
+    /// `MD_LEASE_FENCED` after a renewal found the lease fenced, until the broker re-registers;
+    /// `MD_AUTHORITY_UNAVAILABLE` while it is not registered or its last renewal is too old.
     pub fn admit(&self) -> Result<(), MdError> {
         let s = self.st();
-        if s.fenced {
+        if s.fenced && !s.registered {
             return Err(fenced());
         }
         match s.valid_until {
@@ -348,9 +379,9 @@ impl BrokerLease {
     /// One renewal (the first one registers): §3.14 steps 1-2.
     ///
     /// # Errors
-    /// `MD_LEASE_FENCED` for a fenced or vanished lease (the broker then refuses every new transaction for good);
-    /// `MD_SNAPSHOT_TOO_OLD` for a registration at or below the SafePoint; the client's class otherwise (the lease
-    /// lapses at its own bound).
+    /// `MD_LEASE_FENCED` for a fenced or vanished lease (the broker refuses new transactions until a later renewal
+    /// registers a fresh lease); `MD_SNAPSHOT_TOO_OLD` for a registration at or below the SafePoint; the client's
+    /// class otherwise (the lease lapses at its own bound).
     pub async fn renew(&self, client: &TransactionClient) -> Result<Renewed, MdError> {
         let sent = Instant::now();
         let mut txn = client
@@ -368,41 +399,43 @@ impl BrokerLease {
                 return Err(e);
             }
         };
-        let (renewed, sp) = out;
+        let (renewed, sp, lease_id) = out;
         let mut s = self.st();
-        s.registered = true;
+        // only one renewal runs at a time (the keeper thread); a lease rotated meanwhile is not the one renewed
+        if s.lease_id == lease_id {
+            s.registered = true;
+            s.fenced = false;
+            s.valid_until = Some(sent + GcConfig::holder_stop(self.cfg.broker_ttl));
+        }
         s.safe_point = s.safe_point.max(sp);
-        s.valid_until = Some(sent + GcConfig::holder_stop(self.cfg.broker_ttl));
         Ok(renewed)
     }
 
-    async fn renew_in(&self, txn: &mut Transaction) -> Result<(Renewed, u64), MdError> {
+    async fn renew_in(&self, txn: &mut Transaction) -> Result<(Renewed, u64, [u8; 16]), MdError> {
         let t = txn.start_timestamp().version();
         let protected = self.active.protected(t);
         let t_ms = physical_ms(t);
-        let key = dg::lease_key(&self.lease_id)?;
+        let (lease_id, instance, registered) = {
+            let s = self.st();
+            (s.lease_id, s.instance.clone(), s.registered)
+        };
+        let key = dg::lease_key(&lease_id)?;
         let sp_key = dg::safe_point_key()?;
         let sp = match txn.get(sp_key.clone()).await.map_err(|e| client_err(&e))? {
             Some(v) => dg::decode_record::<SafePoint>(&sp_key, &v)?.0.safe_point_ts,
             None => 0,
         };
         let stored = txn.get(key.clone()).await.map_err(|e| client_err(&e))?;
-        let registered = self.st().registered;
         let (lease, rev, out) = match (stored, registered) {
             // an unregistered holder finding its own row: its registration committed though the answer was lost (the
             // id is this process's random MvccLeaseId and the holder its random instance, so the row is this one's)
             (Some(v), _) => {
                 let (mut l, rev) = dg::decode_lease(&key, &v)?;
-                if l.holder_instance.as_ref() != Some(&self.instance)
+                if l.holder_instance.as_ref() != Some(&instance)
                     || l.lease_state()? != LeaseState::Active
                 {
-                    // SEAM-03 INV-MD-24: a fenced holder fails explicitly and never continues
-                    self.st().fenced = true;
-                    tracing::error!(
-                        state = l.state,
-                        "cp-019: this broker's MVCC lease is fenced; it refuses every transaction"
-                    );
-                    return Err(fenced());
+                    // SEAM-03 INV-MD-24: a fenced holder fails explicitly and never continues the old lease
+                    return Err(self.fence_and_rotate("lease not Active or not this holder's"));
                 }
                 l.protected_ts = protected;
                 l.expires_at_tso_ms = t_ms.saturating_add(GcConfig::ms(self.cfg.broker_ttl));
@@ -438,13 +471,13 @@ impl BrokerLease {
                 .await
                 .map_err(|e| client_err(&e))?;
                 let l = ProtectedTimestampLease {
-                    lease_id: self.lease_id.to_vec(),
+                    lease_id: lease_id.to_vec(),
                     owner_scope: OwnerScopeKind::Deployment as i32,
                     kind: LeaseKind::BrokerInstance as i32,
                     protected_ts: protected,
                     registered_ts: t,
                     expires_at_tso_ms: t_ms.saturating_add(GcConfig::ms(self.cfg.broker_ttl)),
-                    holder_instance: Some(self.instance.clone()),
+                    holder_instance: Some(instance.clone()),
                     holder_epoch: 1,
                     state: LeaseState::Active as i32,
                     ..ProtectedTimestampLease::default()
@@ -459,17 +492,13 @@ impl BrokerLease {
             }
             (None, true) => {
                 // a registered lease that vanished: never guess, fail closed
-                self.st().fenced = true;
-                tracing::error!(
-                    "cp-019: this broker's MVCC lease row is not the one it registered; it refuses every transaction"
-                );
-                return Err(fenced());
+                return Err(self.fence_and_rotate("registered lease row is gone"));
             }
         };
         txn.put(key.clone(), dg::encode_record(&key, &lease, rev)?)
             .await
             .map_err(|e| client_err(&e))?;
-        Ok((out, sp))
+        Ok((out, sp, lease_id))
     }
 }
 
