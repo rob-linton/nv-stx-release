@@ -945,7 +945,7 @@ pub(crate) fn admit(
     // SEAM-14 INV-AUZ-64: step 5 compares PutTarget.generation, never the token's
     let facts = RequestFacts {
         object: &object,
-        generation,
+        generation: generation.into(),
         range,
         operation: claim.operation,
         ops,

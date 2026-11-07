@@ -219,7 +219,7 @@ fn check_generation(
         },
         &RequestFacts {
             object: obj,
-            generation,
+            generation: generation.into(),
             range,
             operation: OperationCode(op),
             ops,
@@ -645,7 +645,7 @@ fn head(
         &ctx(h, None),
         &RequestFacts {
             object: &f.obj,
-            generation: tid::<_>(4),
+            generation: nv_stx_types::context::BoundGeneration::Resolved(tid(4)),
             range: ByteRange::new(0, 512).unwrap(),
             operation: OperationCode(20),
             ops: CapOps::STAGE,
@@ -681,7 +681,7 @@ fn rerun_ops(
         &ctx(h, trusted_now_ms),
         &RequestFacts {
             object: &f.obj,
-            generation: tid::<_>(4),
+            generation: nv_stx_types::context::BoundGeneration::Resolved(tid(4)),
             range: ByteRange::new(0, 512).unwrap(),
             operation: OperationCode(20),
             ops,
@@ -978,7 +978,7 @@ fn ct_auz_62_rerun_deny_replay_on_a_new_execution_after_ttl() {
             &ctx(h, None),
             &RequestFacts {
                 object: &f.obj,
-                generation: tid::<_>(4),
+                generation: nv_stx_types::context::BoundGeneration::Resolved(tid(4)),
                 range: ByteRange::new(0, 512).unwrap(),
                 operation: OperationCode(20),
                 ops: CapOps::PUBLISH,
