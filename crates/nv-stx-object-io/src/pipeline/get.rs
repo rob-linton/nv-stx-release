@@ -59,6 +59,7 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
+use nv_stx_format::crc32c::crc32c_of_blocks;
 use nv_stx_format::locator::decode_locator;
 use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, LeafEntry, ManifestPageV1, verify_part, verify_root,
@@ -393,7 +394,8 @@ fn record_check<'a>(e: &ExpectedRecord, blocks: Option<&'a VerifiedBlocks>) -> R
 /// Rule (SEAM-04 §3.17, 0.12): the store returned exactly what was asked for, before the verifier runs. A range read's
 /// `verified` must be the covering window of the requested piece at the returned header's `check_block_size` and the
 /// directory's `stored_length`, its blocks must name that window's first block and block count at that block size, and
-/// the payload must be the window's length. A whole read carries no blocks and the whole payload. The verifier checks
+/// the payload must be the window's length. A whole read carries the whole payload and either no blocks or (the sealed
+/// whole read) exactly every block of the record from block 0. The verifier checks
 /// only CRC against bytes and length against `first_block`, so a window shifted by whole blocks with its own correct
 /// CRCs would otherwise pass it and serve the wrong bytes.
 fn window_check(
@@ -412,6 +414,23 @@ fn window_check(
                     start: 0,
                     len: stored,
                 })
+                || got != stored
+            {
+                return Err(bad);
+            }
+        }
+        // the sealed whole read (SEAM-04 §3.17): the whole payload with every block's table CRC from block 0
+        (None, Some(b)) => {
+            let cbs = u64::from(check_block_size);
+            if b.check_block_size() != check_block_size
+                || b.first_block() != 0
+                || cbs == 0
+                || u64::from(b.count()) != stored.div_ceil(cbs)
+                || verified
+                    != (StoredRange {
+                        start: 0,
+                        len: stored,
+                    })
                 || got != stored
             {
                 return Err(bad);
@@ -513,10 +532,17 @@ async fn fetch<S: EncodedStore>(
         let buf = lease
             .spare(want)
             .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
-        let rec = store
-            .read_record(&win.store_scope, win.req, buf)
-            .await
-            .map_err(|e| {
+        // Rule (SEAM-04 §3.17, the sealed whole read): a whole read asks the store to skip its own data pass; the
+        // sealed verifier in verify_now is then the one pass over the bytes. A range read is unchanged
+        let read = match win.req.range {
+            None => {
+                store
+                    .read_record_for_seal(&win.store_scope, win.req, buf)
+                    .await
+            }
+            Some(_) => store.read_record(&win.store_scope, win.req, buf).await,
+        };
+        let rec = read.map_err(|e| {
                 // SEAM-04 INV-PF-50: a covering window longer than the read window is refused by the store; the GET
                 // fails closed with a typed refusal, never a raw PF code
                 if win.req.range.is_some() && e.code() == pf::PF_LENGTH_OVERFLOW {
@@ -612,6 +638,21 @@ fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
                     && win.start.saturating_add(win.len) <= w.start.saturating_add(w.len)),
             "a range read narrows inside its covering window"
         ),
+    }
+    // Rule (SEAM-04 §3.17, the sealed whole read): the store made no data pass and returned every block's table CRC.
+    // The table's combined CRC-32C must be the directory's payload_crc32c, a consistency check derived from the table
+    // the sealed verifier below checks every byte against (one pass; SEAM-09 INV-TR-45 (a) unchanged). A mismatch is
+    // the refusal a whole-payload check gives
+    if let (None, Some(b)) = (win.req.range, blocks.as_ref()) {
+        let combined = crc32c_of_blocks(b.crcs(), u64::from(check_block_size), stored)
+            .ok_or_else(|| report(Integrity::WindowMismatch))?;
+        if combined != win.expected.payload_crc32c {
+            return Err(report(Integrity::Record(VerifyError::Crc {
+                block: None,
+                expected: win.expected.payload_crc32c,
+                actual: combined,
+            })));
+        }
     }
     let check = record_check(&win.expected, blocks.as_ref());
     // SEAM-05 INV-IO-12: a record's bytes go on only as the verifier's output; a refused lease is dropped (zeroed)

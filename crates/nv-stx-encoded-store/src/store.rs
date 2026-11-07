@@ -339,7 +339,9 @@ pub struct EncodedRecord<B> {
     /// §3.21a `VerifiedExtent`: the range of the stored payload that was read and verified: `[0, stored_length)` for a
     /// whole read, the covering block window of the requested range for a range read (§3.17 step 4, INV-PF-50).
     pub verified: StoredRange,
-    /// 0.12: `Some` exactly for a range read: the CRCs of the blocks `verified` covers, from the record's table.
+    /// 0.12: `Some` for a range read: the CRCs of the blocks `verified` covers, from the record's table. Also `Some`,
+    /// with every block from block 0, for a whole read through [`EncodedStore::read_record_for_seal`] that skipped the
+    /// store's own data pass; `None` for every other whole read.
     pub blocks: Option<VerifiedBlocks>,
 }
 
@@ -365,6 +367,23 @@ pub trait EncodedStore: Send + Sync + 'static {
         req: ReadRequest,
         buf: &'b mut [u8],
     ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send;
+
+    /// Rule (SEAM-04 §3.17, the sealed whole read; opt-in): [`EncodedStore::read_record`] for a caller that checks
+    /// every returned byte itself, with the SEAM-09 sealed record verifier over `blocks`, before any byte is used (the
+    /// GET's read path, and nothing else). A range read is exactly `read_record`. For a whole read the store may skip
+    /// its own data pass: it still checks the prefix and its CRC, the record's identity and span, and the trailer;
+    /// refuses a block table that does not tile `[0, stored_length)`; checks the table's combined CRC-32C against the
+    /// trailer's `payload_crc32c`; and returns every block's table CRC in `blocks` (`first_block` 0), which the caller
+    /// must verify the bytes against. A store that makes its own pass returns `blocks: None`, as `read_record` does.
+    /// The default is `read_record`.
+    fn read_record_for_seal<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send {
+        self.read_record(scope, req, buf)
+    }
 
     /// (0.14) Ends `stream`'s lanes (written with [`WriteBatch::stream`]). An empty `reclaim` keeps every segment
     /// (needs WRITE). A non-empty one unlinks exactly those segments (needs RECLAIM): each must be a segment this store
