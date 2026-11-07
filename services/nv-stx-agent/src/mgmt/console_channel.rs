@@ -775,9 +775,11 @@ impl Session {
                 return Err(Close::Backpressure);
             }
         }
-        self.send
-            .send_data(f, flags & FLAG_END_STREAM != 0)
-            .map_err(|_| Close::Ended)
+        // the session is one h2 stream: only GOAWAY and SESSION_ERROR end it; a per-stream RESPONSE's
+        // FLAG_END_STREAM ends its nvcc stream only
+        let end = flags & FLAG_END_STREAM != 0
+            && matches!(frame_type, FrameType::GoAway | FrameType::SessionError);
+        self.send.send_data(f, end).map_err(|_| Close::Ended)
     }
 
     /// Sends `GOAWAY(reason)` and ends the request body (or resets the stream when the body cannot be encoded).
