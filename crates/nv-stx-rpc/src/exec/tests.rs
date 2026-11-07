@@ -108,6 +108,7 @@ fn dispatch(read: bool) -> Dispatch {
                 start: 0,
                 end_exclusive: 10,
             }),
+            ..ReadTarget::default()
         })
     } else {
         target_identity::Kind::Put(PutTarget {
@@ -197,6 +198,113 @@ fn dmut(e: &mut Envelope) -> &mut Dispatch {
 fn refuse(e: &Envelope, name: &str, status: RpcStatus) {
     let r = validate_envelope(e, negotiated()).expect_err("refused");
     assert_eq!((r.name(), r.status()), (name, status), "{r:?}");
+}
+
+fn read_target(e: &mut Envelope) -> &mut ReadTarget {
+    match dmut(e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+        Some(target_identity::Kind::Read(r)) => r,
+        _ => panic!("a read target"),
+    }
+}
+
+/// B3: an unresolved read (empty generation) passes with a RangeSpec or none and an If-Match; the oneof, a RangeSpec or
+/// If-Match on a resolved read, an ill-formed RangeSpec and an over-long If-Match are refused.
+#[test]
+fn b3_unresolved_read_targets() {
+    let spec = |first, last, suffix_len| RangeSpec {
+        first,
+        last,
+        suffix_len,
+    };
+    // PRESERVE: unresolved, whole object; with each RangeSpec form; with an If-Match
+    for s in [
+        None,
+        Some(spec(Some(0), Some(9), None)),
+        Some(spec(Some(5), None, None)),
+        Some(spec(None, None, Some(3))),
+    ] {
+        let mut e = read();
+        let r = read_target(&mut e);
+        r.generation.clear();
+        r.range = None;
+        r.range_spec = s;
+        r.if_match = b"\"e\"".to_vec();
+        assert!(validate_envelope(&e, negotiated()).is_ok(), "{s:?}");
+    }
+    // DENY: ill-formed RangeSpecs are malformed, never 416
+    for s in [
+        spec(None, None, None),
+        spec(Some(9), Some(3), None),
+        spec(None, None, Some(0)),
+        spec(Some(1), None, Some(2)),
+        spec(None, Some(4), None),
+    ] {
+        let mut e = read();
+        let r = read_target(&mut e);
+        r.generation.clear();
+        r.range = None;
+        r.range_spec = Some(s);
+        refuse(&e, "Inconsistent", RpcStatus::ProtocolViolation);
+    }
+    // DENY: both members of the oneof
+    let mut e = read();
+    let r = read_target(&mut e);
+    r.generation.clear();
+    r.range_spec = Some(spec(Some(0), None, None));
+    refuse(&e, "Inconsistent", RpcStatus::ProtocolViolation);
+    // DENY: a RangeSpec or an If-Match on a resolved read
+    let mut e = read();
+    let r = read_target(&mut e);
+    r.range = None;
+    r.range_spec = Some(spec(Some(0), None, None));
+    refuse(&e, "Inconsistent", RpcStatus::ProtocolViolation);
+    let mut e = read();
+    read_target(&mut e).if_match = b"\"e\"".to_vec();
+    refuse(&e, "Inconsistent", RpcStatus::ProtocolViolation);
+    // DENY: an If-Match over 64 bytes
+    let mut e = read();
+    let r = read_target(&mut e);
+    r.generation.clear();
+    r.if_match = vec![b'e'; MAX_ETAG + 1];
+    refuse(&e, "Length", RpcStatus::ProtocolViolation);
+    // DENY: a 16-byte all-zero generation is still refused (B3's unresolved form is the empty field, never zeros)
+    let mut e = read();
+    read_target(&mut e).generation = vec![0; 16];
+    assert!(validate_envelope(&e, negotiated()).is_err());
+}
+
+/// B3: `resolve_range_spec` follows SEAM-07 §3.11 (as `nv_stx_s3::op::RangeSpec::resolve`): clamp, suffix, 416.
+#[test]
+fn b3_range_spec_resolution() {
+    let spec = |first, last, suffix_len| RangeSpec {
+        first,
+        last,
+        suffix_len,
+    };
+    assert_eq!(
+        resolve_range_spec(spec(Some(0), Some(9), None), 100),
+        Some((0, 9))
+    );
+    assert_eq!(
+        resolve_range_spec(spec(Some(90), Some(500), None), 100),
+        Some((90, 99))
+    );
+    assert_eq!(
+        resolve_range_spec(spec(Some(10), None, None), 100),
+        Some((10, 99))
+    );
+    assert_eq!(
+        resolve_range_spec(spec(None, None, Some(30)), 100),
+        Some((70, 99))
+    );
+    assert_eq!(
+        resolve_range_spec(spec(None, None, Some(300)), 100),
+        Some((0, 99))
+    );
+    // unsatisfiable: a first byte at or past the end, any range of an empty object
+    assert_eq!(resolve_range_spec(spec(Some(100), None, None), 100), None);
+    assert_eq!(resolve_range_spec(spec(None, None, Some(1)), 0), None);
+    assert_eq!(resolve_range_spec(spec(Some(0), Some(0), None), 0), None);
 }
 
 #[test]
@@ -1521,6 +1629,7 @@ fn accepted(kind: TargetKind) -> Accepted {
             length: 10,
             representation: vec![1],
             etag: b"\"5d41402abc4b2a76b9719d911017c592\"".to_vec(),
+            ..HeadConfirm::default()
         }),
         payload_bind: Some(PayloadChannelToken {
             namespace: NS.to_vec(),

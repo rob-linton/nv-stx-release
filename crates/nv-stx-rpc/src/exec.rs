@@ -102,6 +102,9 @@ pub const MAX_ETAG: usize = 64;
 pub const MAX_PUBLIC_VERSION_ID: usize = 27;
 /// `HeadConfirm.representation` bound.
 pub const MAX_SMALL_REF: usize = 64;
+/// B3: `HeadConfirm.content_type` bound, equal to `nv_stx_metadata::lb_adapter::CONTENT_TYPE_MAX` (the stored and
+/// `LbReadPlan` bound; storage's tests assert the equality, since this crate does not depend on nv-stx-metadata).
+pub const MAX_CONTENT_TYPE: usize = 1024;
 /// `AuditEvidence.persisted` bound: one SEAM-18 `AuditRef` (`MAX_AUDIT_REF_BYTES`, §3.5).
 pub const MAX_AUDIT_REF: usize = 128;
 /// `TraceContext` v1 length (SEAM-18 §3.13).
@@ -894,12 +897,43 @@ fn key(k: &[u8], field: &'static str) -> Result<()> {
         .map_err(|_| ExecError::Length { field })
 }
 
+/// B3: a [`px::RangeSpec`] names one S3 range: `first` with an optional inclusive `last >= first`, or `suffix_len >= 1`
+/// alone. Anything else is malformed (never `416`, which is only for a range the object cannot satisfy).
+pub fn range_spec_well_formed(s: px::RangeSpec) -> bool {
+    match (s.first, s.last, s.suffix_len) {
+        (Some(first), last, None) => last.is_none_or(|l| l >= first),
+        (None, None, Some(n)) => n >= 1,
+        _ => false,
+    }
+}
+
+/// B3: the inclusive `(first, last)` bytes a well-formed [`px::RangeSpec`] selects of an object of `length` bytes, by
+/// SEAM-07 §3.11's rules (`nv_stx_s3::op::RangeSpec::resolve`): a `last` past the end is clamped, a suffix longer than
+/// the object is the whole object; `None` is unsatisfiable (`416`): a first byte at or past the end, or any range of an
+/// empty object.
+pub fn resolve_range_spec(s: px::RangeSpec, length: u64) -> Option<(u64, u64)> {
+    let end = length.checked_sub(1)?;
+    match (s.first, s.last, s.suffix_len) {
+        (Some(first), Some(last), None) if first <= last && first <= end => {
+            Some((first, last.min(end)))
+        }
+        (Some(first), None, None) if first <= end => Some((first, end)),
+        (None, None, Some(n)) if n >= 1 => Some((length.saturating_sub(n), end)),
+        _ => None,
+    }
+}
+
 fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
     match &t.kind {
         Some(px::target_identity::Kind::Read(r)) => {
             id(&r.bucket, "target.bucket")?;
             key(&r.key, "target.key")?;
-            id(&r.generation, "target.generation")?;
+            // B3: an empty generation is an unresolved read of the current version (the worker resolves it); a
+            // present one is exactly 16 non-zero bytes, as before
+            let unresolved = r.generation.is_empty();
+            if !unresolved {
+                id(&r.generation, "target.generation")?;
+            }
             if let Some(range) = r.range
                 && range.start > range.end_exclusive
             {
@@ -907,6 +941,25 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     rule: "range.start <= range.end_exclusive",
                 });
             }
+            // B3: the proto's `oneof span`; a RangeSpec and an If-Match belong to an unresolved read only
+            if r.range.is_some() && r.range_spec.is_some() {
+                return Err(ExecError::Inconsistent {
+                    rule: "at most one of range and range_spec",
+                });
+            }
+            if !unresolved && (r.range_spec.is_some() || !r.if_match.is_empty()) {
+                return Err(ExecError::Inconsistent {
+                    rule: "range_spec and if_match only on an unresolved read",
+                });
+            }
+            if let Some(s) = r.range_spec
+                && !range_spec_well_formed(s)
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "range_spec: first with an optional last >= first, or suffix_len >= 1 alone",
+                });
+            }
+            bounded(&r.if_match, 0, MAX_ETAG, "target.if_match")?;
             Ok(TargetKind::Read)
         }
         Some(px::target_identity::Kind::Put(p)) => {
@@ -1141,6 +1194,23 @@ pub fn validate_accepted(
             // (pilot, goal 1) the worker's GET engine has no ETag of its own yet: an empty one is accepted, and the
             // internal generation and length still pin the version (the lb renders the ETag ResolveRead gave it)
             bounded(&h.etag, 0, MAX_ETAG, "head.etag")?;
+            // B3: the head an unresolved read's lb adopts; the content type is bounded as LbReadPlan's (SEAM-03 R3)
+            if !h.public_version.is_empty() {
+                id(&h.public_version, "head.public_version")?;
+            }
+            bounded(
+                h.content_type.as_bytes(),
+                0,
+                MAX_CONTENT_TYPE,
+                "head.content_type",
+            )?;
+            if let Some(s) = h.served
+                && (s.start > s.end_exclusive || s.end_exclusive > h.length)
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "head.served within [0, length]",
+                });
+            }
         }
         // a DELETE, a Complete and a Create or Abort are unary: their only answer is the terminal response
         TargetKind::Delete

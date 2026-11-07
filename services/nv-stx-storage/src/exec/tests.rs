@@ -424,6 +424,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
             key: KEY.to_vec(),
             generation: raw(GEN).to_vec(),
             range: None,
+            ..px::ReadTarget::default()
         })
     };
     px::Dispatch {

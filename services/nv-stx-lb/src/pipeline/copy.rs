@@ -465,6 +465,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 start: first,
                 end_exclusive: end,
             }),
+            ..px::ReadTarget::default()
         };
         let head = ResolvedHead {
             internal_generation: plan.generation.as_bytes().to_vec(),

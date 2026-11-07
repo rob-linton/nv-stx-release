@@ -767,6 +767,7 @@ impl SessionExec {
                 representation: Vec::new(),
                 // PILOT: no etag in the engine's version view; the lb compares generation and length
                 etag: Vec::new(),
+                ..px::HeadConfirm::default()
             }),
             payload_bind: Some(px::PayloadChannelToken {
                 namespace: scope.namespace.as_bytes().to_vec(),

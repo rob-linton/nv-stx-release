@@ -736,6 +736,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     start: first,
                     end_exclusive: end,
                 }),
+                ..px::ReadTarget::default()
             };
             // the worker's HeadConfirm pins the generation and the whole length; its ETag is empty in the pilot
             let head = ResolvedHead {

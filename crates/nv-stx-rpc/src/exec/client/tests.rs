@@ -78,6 +78,7 @@ fn accepted_read(h: &ResolvedHead) -> Accepted {
             length: h.length,
             representation: vec![],
             etag: h.etag.clone(),
+            ..HeadConfirm::default()
         }),
         payload_bind: token(),
     }
