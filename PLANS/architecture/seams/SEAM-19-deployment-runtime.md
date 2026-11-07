@@ -1374,7 +1374,13 @@ data (MKT §5 L178; DIST §1 L11; MKT §5 L169). Mechanically [PROPOSED] (0.4): 
 `0555` and starts with an ELF64 little-endian header, otherwise `DEP_SOURCE_ARTIFACT_REJECTED` (step 9); its
 `e_machine` must be the manifest triple's machine (AArch64 183, x86-64 62; §3.28.2, 0.17), otherwise
 `DEP_TARGET_MISMATCH` (step 5); a `.crate`, `.rs` or `Cargo.toml` file
-anywhere in `files` is `DEP_SOURCE_ARTIFACT_REJECTED`.
+anywhere in `files` is `DEP_SOURCE_ARTIFACT_REJECTED`. Each ELF entrypoint's `DT_VERNEED` table is read within the
+bounded capture: the table and its names lie inside the 256 KiB prefix, with at most 64 needs entries and 1,024
+versions. Its highest `GLIBC_<release version>` must be at most the node's glibc, the manifest's `target.glibc_max`
+and the entrypoint's build-record `binary.glibc_max` (`""` = no glibc need), otherwise `DEP_TARGET_MISMATCH`
+(step 5). Other names, such as `GLIBC_PRIVATE` and `GCC_3.0`, are ignored. A malformed version-needs table is refused
+at step 5; any other ELF structure stays step 9's (#1087; goldens `glibc-need-within-target`,
+`glibc-need-above-manifest`, `glibc-need-above-record`).
 
 `debug-tool` content rule [PROPOSED] (operator answer, 1 November 2026: the on-card debugger is GDB via the
 channel; settles DEV-1 OQ-D1-05 and DEV-2 Q3): the only entrypoint is the GDB `gdbserver` binary, built off card
@@ -1569,7 +1575,7 @@ Verification steps, in order; each failure stops verification with the listed co
 | 2 | Container layout while streaming (entry types, names, order, counts, sizes, encodings) | ✔ | ✔ | `DEP_ARTIFACT_LAYOUT_INVALID` |
 | 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile; a `units[]` name other than `.service`, `.socket`, `.slice` or `.path` (so no systemd timer, CT-DEP-48). Since 0.18 both verifiers run the SEAM-16 half for a `plugin` or `provider` artifact as SEAM-16 0.10 §3.6 V3 states it (`privileges` and a present `extension` against the schema, then any `required_features` entry and any critical `extensions` entry refused); other kinds keep `privileges = {}`, checked at step 8 | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
 | 4 | Every file digest; whole-artifact digest equals the reserved expected digest; the build-record binding (below) | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
-| 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, `kernel_min` ≤ node kernel, OS/BSP, SKU, DOCA, every version read strictly ("Version facts" below, 0.32); every ELF entrypoint's `e_machine` is the triple's | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
+| 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, `kernel_min` ≤ node kernel, OS/BSP, SKU, DOCA, every version read strictly ("Version facts" below, 0.32); every ELF entrypoint's `e_machine` is the triple's, and its highest `DT_VERNEED` `GLIBC_` version is at most the node's glibc and the manifest's and build record's `glibc_max` | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
 | 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
 | 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
 | 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`, and a `.path` trigger unit is within only the `core` kind's ceiling (0.9, INV-DEP-49, CT-DEP-48). V8's extension part (SEAM-16 §3.6.1, 0.19) reads only the `DT_NEEDED` names row 9's bounded capture already holds and the first four decoded bytes of every file, so it adds no bound. Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
