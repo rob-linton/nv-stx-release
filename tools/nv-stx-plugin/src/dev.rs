@@ -1,0 +1,240 @@
+//! `nv-stx-plugin dev --invoke <hook>` (WP-D1-07 slice 1): build the project for the host, start its worker under
+//! the local-development sandbox plan (`nv_stx_extension::sandbox::local_dev`, SEAM-16 §3.21 "Local development
+//! launch") and call one metadata gate on the real SDK loop.
+//!
+//! local development, never isolation evidence: the plan has seccomp, Landlock, rlimits, no-new-privs, fd hygiene
+//! and parent death, and no namespace, private mount, uid map or cgroup. The report says so in its `label`, and a
+//! result is never host, integration or card evidence (SEAM-16 INV-EXT-68). Nothing is installed, bound or sent to a
+//! card. The build is the project's own `cargo build --offline --locked` for the host target (no `--target`, D35),
+//! never the release pipeline of `pack`.
+
+use crate::failure::Failure;
+use nv_stx_errors::{ErrorKind, registry};
+use nv_stx_extension::sandbox::local_dev::{
+    self, ExtError, GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// How long the gate may take (the worker is then cancelled and the run fails, never passes).
+const INVOKE_DEADLINE: Duration = Duration::from_secs(2);
+/// How long the worker gets to exit after `GOAWAY` before it is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// The characters of cargo's stderr shown after a failed build.
+const TAIL_CHARS: usize = 1200;
+
+/// Parsed `dev` arguments.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DevArgs {
+    pub(crate) dir: PathBuf,
+    pub(crate) hook: String,
+    pub(crate) meta: BTreeMap<String, String>,
+    pub(crate) content_type: String,
+}
+
+/// `dev --invoke <hook> [--dir <project>] [--meta <key>=<value>]... [--content-type <type>]`.
+pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
+    let (mut dir, mut hook, mut content_type) = (None, None, None);
+    let mut meta = BTreeMap::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--dir" => {
+                if dir.replace(PathBuf::from(value()?)).is_some() {
+                    return Err("--dir given twice".into());
+                }
+            }
+            "--invoke" => {
+                if hook.replace(value()?.clone()).is_some() {
+                    return Err("--invoke given twice".into());
+                }
+            }
+            "--content-type" => {
+                if content_type.replace(value()?.clone()).is_some() {
+                    return Err("--content-type given twice".into());
+                }
+            }
+            "--meta" => {
+                let v = value()?;
+                let (k, val) = v
+                    .split_once('=')
+                    .ok_or_else(|| format!("--meta {v:?} is not <key>=<value>"))?;
+                if k.is_empty() {
+                    return Err(format!("--meta {v:?} has an empty key"));
+                }
+                if meta.insert(k.to_owned(), val.to_owned()).is_some() {
+                    return Err(format!("--meta key {k:?} given twice"));
+                }
+            }
+            other => return Err(format!("unknown dev argument {other:?}")),
+        }
+    }
+    Ok(DevArgs {
+        dir: dir.unwrap_or_else(|| PathBuf::from(".")),
+        hook: hook.ok_or("dev needs --invoke <hook>")?,
+        meta,
+        content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
+    })
+}
+
+/// The one worker executable the host build produced, from cargo's JSON build records.
+pub(crate) fn worker_executable(cargo_stdout: &str) -> Result<PathBuf, String> {
+    let exes: Vec<PathBuf> = cargo_stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["reason"] == "compiler-artifact")
+        .filter(|v| {
+            v["target"]["kind"]
+                .as_array()
+                .is_some_and(|k| k.iter().any(|x| x == "bin"))
+        })
+        .filter_map(|v| v["executable"].as_str().map(PathBuf::from))
+        .collect();
+    match exes.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err("the build produced no worker executable (no bin target)".into()),
+        _ => Err(format!(
+            "the build produced {} executables; a worker project has one bin target",
+            exes.len()
+        )),
+    }
+}
+
+fn build_host(dir: &Path) -> Result<PathBuf, Failure> {
+    let manifest = dir.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Err(Failure::new(
+            ErrorKind::NotFound,
+            format!("{}: no Cargo.toml", dir.display()),
+        ));
+    }
+    // the project directory is the working directory, so rustup honours the project's rust-toolchain.toml
+    let out = Command::new("cargo")
+        .args(["build", "--offline", "--locked", "--message-format", "json"])
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| Failure::internal(format!("cargo did not start: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let start = err.len().saturating_sub(TAIL_CHARS);
+        let tail = err.get(start..).unwrap_or(&err);
+        return Err(Failure::invalid(format!(
+            "the host build failed ({}):\n{tail}",
+            out.status
+        )));
+    }
+    worker_executable(&String::from_utf8_lossy(&out.stdout)).map_err(Failure::invalid)
+}
+
+fn outcome_json(o: &GateOutcome) -> Value {
+    let (name, why) = match o {
+        GateOutcome::Continue => ("continue", None),
+        GateOutcome::Deny { reason } => ("deny", Some(reason.as_str())),
+        GateOutcome::Restrict { restriction } => ("restrict", Some(restriction.as_str())),
+        GateOutcome::RequireProfile { profile } => ("require_profile", Some(profile.as_str())),
+        GateOutcome::Indeterminate { reason } => ("indeterminate", Some(reason.as_str())),
+    };
+    json!({ "outcome": name, "reason": why })
+}
+
+/// A gate failure takes its EXT code's registered kind (`internal` if the code is not registered).
+fn gate_failure(hook: &str, e: ExtError) -> Failure {
+    let code = e.code_name();
+    let kind = registry::lookup_name(code).map_or(ErrorKind::Internal, |entry| entry.kind());
+    Failure::new(kind, format!("{hook}: the gate failed: {code}"))
+}
+
+fn launch_failure(e: LaunchError) -> Failure {
+    match e {
+        LaunchError::Executable(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+            Failure::new(ErrorKind::NotFound, e.to_string())
+        }
+        other => Failure::internal(other.to_string()),
+    }
+}
+
+/// Runs `dev --invoke`: the report names the hook, the outcome, the worker's exit and the label. A `Continue` or a
+/// `Deny` is a successful run (exit 0): the gate answered. A gate that times out, errors or crashes is a failure.
+pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
+    let hook = HookId::from_name(&a.hook)
+        .ok_or_else(|| Failure::usage(format!("{:?} is not a catalogued hook", a.hook)))?;
+    let exe = build_host(&a.dir)?;
+    let scratch = std::env::temp_dir().join(format!("nvstx-plugin-dev-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).map_err(|e| Failure::io(&scratch, &e))?;
+    let run = (|| {
+        let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
+        let outcome = worker.invoke(hook, a.meta.clone(), &a.content_type, INVOKE_DEADLINE);
+        let exit = worker.finish(EXIT_GRACE);
+        let outcome = outcome.map_err(|e| gate_failure(&a.hook, e))?;
+        let exit = exit.map_err(|e| Failure::internal(format!("waiting for the worker: {e}")))?;
+        Ok::<_, Failure>(json!({
+            "label": LOCAL_DEV_LABEL,
+            "hook": a.hook,
+            "result": outcome_json(&outcome),
+            "worker": exe.display().to_string(),
+            "worker_exit": format!("{exit:?}"),
+        }))
+    })();
+    let _ = std::fs::remove_dir_all(&scratch);
+    run
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    #[test]
+    fn dev_arguments() {
+        let a = parse_dev(&v(&[
+            "--invoke",
+            "put.admit",
+            "--meta",
+            "dataset-id=ds-1",
+            "--meta",
+            "note=a=b",
+            "--dir",
+            "p",
+        ]))
+        .unwrap();
+        assert_eq!(a.hook, "put.admit");
+        assert_eq!(a.dir, PathBuf::from("p"));
+        assert_eq!(a.meta.get("dataset-id").map(String::as_str), Some("ds-1"));
+        assert_eq!(a.meta.get("note").map(String::as_str), Some("a=b"));
+        assert_eq!(a.content_type, "application/octet-stream");
+        for bad in [
+            &["--dir", "p"][..],
+            &["--invoke"][..],
+            &["--invoke", "put.admit", "--meta", "novalue"][..],
+            &["--invoke", "put.admit", "--meta", "=x"][..],
+            &["--invoke", "put.admit", "--meta", "k=1", "--meta", "k=2"][..],
+            &["--invoke", "put.admit", "--invoke", "head.admit"][..],
+            &["--invoke", "put.admit", "--bogus"][..],
+        ] {
+            assert!(parse_dev(&v(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_worker_is_the_one_bin_artifact() {
+        let lib = r#"{"reason":"compiler-artifact","target":{"kind":["lib"]},"executable":null}"#;
+        let bin = r#"{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"/t/debug/demo"}"#;
+        let bin2 = r#"{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"/t/debug/other"}"#;
+        let done = r#"{"reason":"build-finished","success":true}"#;
+        assert_eq!(
+            worker_executable(&[lib, bin, done].join("\n")),
+            Ok(PathBuf::from("/t/debug/demo"))
+        );
+        assert!(worker_executable(&[lib, done].join("\n")).is_err());
+        assert!(worker_executable(&[bin, bin2].join("\n")).is_err());
+    }
+}

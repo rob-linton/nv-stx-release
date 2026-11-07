@@ -346,6 +346,48 @@ mod derived {
     }
 
     #[test]
+    fn local_dev_launch_serves_the_real_sdk_worker() {
+        // Rule (SEAM-16 §3.21 "Local development launch"): `local_dev::launch` starts the real SDK worker under the
+        // production seccomp program, Landlock and rlimits, and one put.admit continues with dataset-id (ALLOW) and is
+        // denied without it (DENY); the worker then exits cleanly on GOAWAY
+        let scratch = std::env::temp_dir().join(format!("nvstx-localdev-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let exe = example_path();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = scratch.clone();
+        thread::spawn(move || {
+            let mut w = crate::sandbox::local_dev::launch(&exe, &s2).unwrap();
+            let md = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect()
+            };
+            let allow = w.invoke(
+                hook("put.admit"),
+                md(&[("dataset-id", "ds-1")]),
+                "text/csv",
+                INVOKE_DEADLINE,
+            );
+            let deny = w.invoke(hook("put.admit"), md(&[]), "text/csv", INVOKE_DEADLINE);
+            let exit = w.finish(Duration::from_secs(2)).unwrap();
+            let _ = tx.send((allow, deny, exit));
+        });
+        let (allow, deny, exit) = rx
+            .recv_timeout(WATCHDOG)
+            .expect("the local-development run did not finish: a hang");
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert_eq!(allow, Ok(GateOutcome::Continue));
+        assert_eq!(
+            deny,
+            Ok(GateOutcome::Deny {
+                reason: BoundedReason::new("dataset-id metadata is required"),
+            })
+        );
+        assert_eq!(exit, WorkerExit::Exited(0));
+    }
+
+    #[test]
     fn allowlist_keeps_a_panic_a_panic() {
         // a plugin crash stays distinguishable from a sandbox violation: SIGABRT, as under the kill list alone
         let run = run_worker(worker_plan(Some(WORKER_ALLOW), "panic"), one_put);

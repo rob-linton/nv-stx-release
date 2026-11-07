@@ -22,6 +22,10 @@ anyhow = { workspace = true }
 toml = { workspace = true }
 # `pack --check`: the author manifest nv-stx-plugin.toml, read into deny_unknown_fields structs (SEAM-16 §3.4.1)
 serde = { workspace = true }
+# `dev --invoke` (WP-D1-07 slice 1, SEAM-01 §3.6): the sandbox's local-development launch and its nvwk session only
+# (`sandbox::local_dev`, feature `local-launch`, which check-layers allows on this edge alone); a workstation tool
+# linking a library, nothing in a core-only artifact
+nv-stx-extension = { workspace = true, features = ["local-launch"] }
 
 [dev-dependencies]
 # the run-outcome taxonomy owner (SEAM-01 §3.20): tests map `RunOutcome` to it one-to-one, both ways; never shipped

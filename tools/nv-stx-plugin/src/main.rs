@@ -8,12 +8,15 @@
 //! through the one build pipeline into a build record (WP-D1-06 task 4 slice 2b, `build.rs`, SEAM-01 0.15 INV-WS-56).
 //! It never signs, never uses the network and never reads a key. `new` writes a project from the
 //! `rust-multi-hook` template (WP-D1-06 task 1 slice 1, `scaffold.rs`). `test` runs the host unit suite and reports
-//! the physical suite separately (WP-D1-06 task 2, `run.rs`); `dev` arrives with WP-D1-06.
+//! the physical suite separately (WP-D1-06 task 2, `run.rs`). `dev --invoke <hook>` builds the project for the host and
+//! calls one metadata gate on its worker under the local-development sandbox plan (WP-D1-07 slice 1, `dev.rs`; local
+//! development, never isolation evidence).
 //! A non-run failure exits with its SEAM-20 §3.26 code through `failure.rs` (task 8); `test` exits with a run outcome.
 #![forbid(unsafe_code)]
 
 mod build;
 mod check;
+mod dev;
 mod failure;
 mod pack;
 mod run;
@@ -46,7 +49,8 @@ nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-on
 [--builder-image <id>] [--allow-cargo-offline] [-j <n>]\n       \
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
 --cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
-nv-stx-plugin test [--dir <project>] [--host-only]";
+nv-stx-plugin test [--dir <project>] [--host-only]\n       \
+nv-stx-plugin dev --invoke <hook> [--dir <project>] [--meta <key>=<value>]... [--content-type <type>]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -580,11 +584,29 @@ fn main() -> ExitCode {
                 Err(f) => fail("test", f),
             }
         }
+        // WP-D1-07 slice 1: one gate on the project's worker, local development, never isolation evidence
+        Some((verb, rest)) if verb == "dev" => {
+            eprintln!(
+                "nv-stx-plugin dev: {}",
+                nv_stx_extension::sandbox::local_dev::LOCAL_DEV_LABEL
+            );
+            match dev::parse_dev(rest)
+                .map_err(Failure::usage)
+                .and_then(|a| dev::run_dev(&a))
+            {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(f) => fail("dev", f),
+            }
+        }
         _ => fail(
             "",
-            Failure::usage(
-                "`new`, `pack --dist`, `pack --debug-tool` and `test` exist so far; dev arrives with WP-D1-06",
-            ),
+            Failure::usage("the verbs are `new`, `pack`, `test` and `dev --invoke`"),
         ),
     }
 }

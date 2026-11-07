@@ -13,6 +13,9 @@ full = ["gate"]
 # the CT-EXT-46 cdylib-vs-static prototype. No service enables it, and check-layers refuses an artifact that does
 # (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
 cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:tracing", "dep:nv-stx-errors"]
+# `sandbox::local_dev` and `SpawnPlan::local_dev` (SEAM-16 §3.21 "Local development launch"; local development, never
+# isolation evidence): only nv-stx-plugin enables it, for `dev --invoke`; check-layers refuses it everywhere else
+local-launch = []
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
