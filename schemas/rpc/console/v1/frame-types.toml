@@ -1,0 +1,94 @@
+x-nv-stx-seam = "SEAM-23"
+x-nv-stx-seam-version = "1.0"
+
+# SEAM-23 §3.9.2 frame types of nvcc/1 (frame_version 1). Codes are append-only and never reused; a code not listed
+# here is unknown and refused by the header decoder before any body is read (INV-CON-41; §3.9.1 `frame_type` row).
+# `direction` is the §3.9.2 Direction column (card-to-console, console-to-card, either, request-sender). `stream` is
+# the Stream column: session = stream 0 only; new = a non-zero stream the sender opens (console odd, card even);
+# existing = a non-zero stream; existing-or-session = either. `nv-stx-console-proto::frame::FrameType` mirrors this
+# file (`ct_con_41_frame_types_toml_matches_the_enum`), and tools/fixture-ref/con_channel_ref.py --check holds it to
+# the seam table.
+
+[[frame-type]]
+code = 0x01
+name = "HELLO"
+direction = "card-to-console"
+stream = "session"
+body = "CBOR hello (§3.10.1)"
+
+[[frame-type]]
+code = 0x02
+name = "HELLO_ACK"
+direction = "console-to-card"
+stream = "session"
+body = "CBOR hello-ack (§3.10.2)"
+
+[[frame-type]]
+code = 0x10
+name = "REQUEST"
+direction = "either"
+stream = "new"
+body = "CBOR channel-request (§3.11.1)"
+
+[[frame-type]]
+code = 0x11
+name = "RESPONSE"
+direction = "either"
+stream = "existing"
+body = "CBOR channel-response (§3.11.2)"
+
+[[frame-type]]
+code = 0x12
+name = "DATA"
+direction = "either"
+stream = "existing"
+body = "raw body bytes; the last carries END_STREAM"
+
+[[frame-type]]
+code = 0x13
+name = "EVENT"
+direction = "card-to-console"
+stream = "session"
+body = "CBOR card-event (§3.13)"
+
+[[frame-type]]
+code = 0x20
+name = "CANCEL"
+direction = "request-sender"
+stream = "existing"
+body = "CBOR {1: reason uint, 2: detail tstr <= 256}"
+
+[[frame-type]]
+code = 0x21
+name = "WINDOW_UPDATE"
+direction = "either"
+stream = "existing-or-session"
+body = "4 bytes u32 increment (bytes of DATA)"
+
+[[frame-type]]
+code = 0x30
+name = "PING"
+direction = "either"
+stream = "session"
+body = "8 opaque bytes echoed"
+
+[[frame-type]]
+code = 0x31
+name = "PONG"
+direction = "either"
+stream = "session"
+body = "8 opaque bytes echoed"
+
+[[frame-type]]
+code = 0x40
+name = "GOAWAY"
+direction = "either"
+stream = "session"
+body = "CBOR {1: last_accepted_stream uint, 2: reason uint, 3: retry_after_ms uint}"
+
+[[frame-type]]
+code = 0x41
+name = "SESSION_ERROR"
+direction = "either"
+stream = "session"
+body = "CBOR {1: error-status (SEAM-20 ErrorStatus), 2: detail tstr <= 256}; sender closes"
