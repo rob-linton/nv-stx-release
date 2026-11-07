@@ -102,6 +102,8 @@ pub(crate) struct ClaimHost {
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
+    /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
+    pub(crate) console: Option<Arc<super::console::ConsoleHost>>,
     /// The monotonic origin of the session clock.
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
@@ -211,6 +213,7 @@ impl ClaimHost {
                 packages: None,
                 footprint: None,
                 devmode: None,
+                console: None,
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
@@ -245,6 +248,15 @@ impl ClaimHost {
         packages: Option<Arc<super::package::PackageHost>>,
     ) -> Self {
         self.packages = packages;
+        self
+    }
+
+    /// The host with its console-binding store (MASTER_PLAN §9.4.19 task 1).
+    pub(crate) fn with_console(
+        mut self,
+        console: Option<Arc<super::console::ConsoleHost>>,
+    ) -> Self {
+        self.console = console;
         self
     }
 
@@ -1228,6 +1240,16 @@ pub(crate) fn problem_body_with(
                         }
                         "nv-stx-chunk-sha256" => {
                             "the lowercase hex SHA-256 of the chunk's bytes".to_owned()
+                        }
+                        "console_url" => {
+                            "https://, at most 2048 bytes, a DNS host of at most 253 bytes, no userinfo"
+                                .to_owned()
+                        }
+                        "expected_trust" => {
+                            "ca_sha256 and spki_sha256: 64 lowercase hex characters".to_owned()
+                        }
+                        "requested_groups" => {
+                            "at most 16 unique SEAM-23 §3.5.3 action-group names".to_owned()
                         }
                         "reason" | "disposable_data_area" => {
                             "1-256 bytes of printable ASCII".to_owned()

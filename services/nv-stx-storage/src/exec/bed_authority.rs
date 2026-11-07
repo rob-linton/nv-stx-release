@@ -16,10 +16,13 @@
 //! The stand-ins (namespace values, endpoint rows) come only from the sealed `GuardStandIns` (SEAM-03 OD-MD-29), in a
 //! `bed-config-source` build only.
 
-use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{ExecFacts, read_exec_facts};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
+    ExecFacts, ObjectPrime, read_exec_facts, read_exec_facts_held,
+};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
 use nv_stx_kernel::authority::{AuthenticatedPeer, LiveAuthority, LiveNamespace};
+use nv_stx_metadata::authority as md_error;
 use nv_stx_metadata::lb_adapter::ReadAudit;
 use nv_stx_types::context::{AdmissionRef, BucketContext, StorageFormatVersion};
 use nv_stx_types::generation::{EndpointGeneration, FencingCounter};
@@ -65,17 +68,7 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
         }
         let facts = read_exec_facts(&self.store, &self.stand_ins, &scope, bucket)
             .await
-            .map_err(|e| {
-                // SEAM-18 INV-TEL-10: the code and the scope IDs only, never a bucket name, key or record byte; stored
-                // state failing its integrity check is an error, as on the LB adapter's path
-                let code = e.code();
-                if code == md::MD_OWNERSHIP_MISMATCH || code == md::MD_VALUE_MALFORMED {
-                    tracing::error!(code = ?code, tenant = ?scope.tenant, namespace = ?scope.namespace, "exec authority: a stored record failed its integrity check; the Dispatch is refused");
-                } else {
-                    tracing::warn!(code = ?code, tenant = ?scope.tenant, namespace = ?scope.namespace, "exec authority read failed; the Dispatch is refused");
-                }
-                ReadFailed
-            })?;
+            .map_err(|e| read_failed(&e, &scope))?;
         Ok(ExecView::from_facts(
             scope,
             bucket,
@@ -84,6 +77,70 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             facts,
         ))
     }
+}
+
+impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
+    /// [`ExecReads::view`] for a GET, also returning the snapshot it read at, which the GET engine's resolve then reads
+    /// at (`GetEngine::get_held`): one TSO for both. `None` when nothing was read (a namespace the peer is not
+    /// authorized for). S6.11: `object` is what the GET reads next (its records and carried guards), fetched in the
+    /// view's batch rounds.
+    ///
+    /// # Errors
+    /// As [`ExecReads::view`].
+    pub(crate) async fn view_held(
+        &self,
+        peer: &AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: Option<BucketId>,
+        object: Option<ObjectPrime<'_>>,
+    ) -> Result<(ExecView, Option<crate::meta_host::HeldView>), ReadFailed> {
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read (nor primed)
+        if !peer.authorizes(&scope.namespace) {
+            return Ok((ExecView::empty(scope, peer, peer_admission), None));
+        }
+        let (facts, held) = read_exec_facts_held(
+            self.store.authority(),
+            &self.stand_ins,
+            &scope,
+            bucket,
+            object,
+        )
+        .await
+        .map_err(|e| read_failed(&e, &scope))?;
+        let view = ExecView::from_facts(scope, bucket, peer, peer_admission, facts);
+        Ok((view, Some(crate::meta_host::HeldView(held))))
+    }
+
+    /// B3: whether the `Dispatch`'s carried guard set is current in `held`, the snapshot the view was read at, so an
+    /// unresolved GET (no lb `ResolveRead`, which made this check before) still reads only under the guards its
+    /// decision bound (SEAM-14 INV-AUZ-29).
+    ///
+    /// # Errors
+    /// A failed or malformed read (never "not current").
+    pub(crate) async fn guards_current(
+        &self,
+        held: &mut crate::meta_host::HeldView,
+        scope: &NamespaceScope,
+        guards: &nv_stx_types::guard::PolicyGuardSet,
+    ) -> Result<bool, ReadFailed> {
+        held.0
+            .guards_current(&self.stand_ins, scope, guards)
+            .await
+            .map_err(|e| read_failed(&e, scope))
+    }
+}
+
+fn read_failed(e: &md_error::MdError, scope: &NamespaceScope) -> ReadFailed {
+    // SEAM-18 INV-TEL-10: the code and the scope IDs only, never a bucket name, key or record byte; stored state
+    // failing its integrity check is an error, as on the LB adapter's path
+    let code = e.code();
+    if code == md::MD_OWNERSHIP_MISMATCH || code == md::MD_VALUE_MALFORMED {
+        tracing::error!(code = ?code, tenant = ?scope.tenant, namespace = ?scope.namespace, "exec authority: a stored record failed its integrity check; the Dispatch is refused");
+    } else {
+        tracing::warn!(code = ?code, tenant = ?scope.tenant, namespace = ?scope.namespace, "exec authority read failed; the Dispatch is refused");
+    }
+    ReadFailed
 }
 
 /// One `Dispatch`'s current authority: immutable, for one scope and one bucket.
@@ -230,6 +287,9 @@ impl ExecAuthority for ExecView {
 pub(crate) struct PilotView<'a> {
     view: &'a ExecView,
     carried_guards: Option<[u8; 16]>,
+    /// B3: the per-pair re-read of the carried guards in the view's snapshot, made for an unresolved GET; `None` for
+    /// every other `Dispatch` (their guard pairs are rechecked by `ResolveRead` or the publication transaction).
+    live_guards: Option<Result<bool, ReadFailed>>,
 }
 
 impl<'a> PilotView<'a> {
@@ -239,7 +299,14 @@ impl<'a> PilotView<'a> {
         Self {
             view,
             carried_guards,
+            live_guards: None,
         }
+    }
+
+    /// B3: with the re-read verdict of the carried guards, which step 6 then requires to be current.
+    pub(crate) fn with_live_guards(mut self, live: Option<Result<bool, ReadFailed>>) -> Self {
+        self.live_guards = live;
+        self
     }
 }
 
@@ -283,6 +350,11 @@ impl ExecAuthority for PilotView<'_> {
             return Err(ReadFailed);
         }
         self.carried_guards.ok_or(ReadFailed)
+    }
+
+    fn guards_live(&self) -> Result<bool, ReadFailed> {
+        // SEAM-14 INV-AUZ-29: (B3) an unresolved GET reads only while every guard its decision bound is current
+        self.live_guards.unwrap_or(Ok(true))
     }
 
     fn writer_fence(

@@ -246,6 +246,7 @@ fn pipeline(
         clock: clock.then(|| BedClock::admit("dev-bed", node()).expect("the bed clock")),
         meta: MetaClient::new(client),
         policy_cache: authz::PolicyCache::default(),
+        bucket_hints: authz::BucketHints::default(),
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
@@ -605,15 +606,95 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 
 #[test]
 fn ct_s3_50_an_unserved_operation_is_501_before_any_lookup() {
-    // GetObjectTagging (a GET with `tagging`) is not GetObject and is not served (with CopyObject served, every
-    // operation CP-021 classifies is in SERVED, so the unserved one is refused at parse, still before any lookup)
-    let tagging = signed_query_at("GET", NAME, "/own/k", "tagging", &[], OWNER_KEY, SECRET, 0);
-    let (a, d) = one("p-del", world(), tagging);
-    assert_refused(&a, 501, "NotImplemented", "GetObjectTagging");
-    assert_eq!(a.stage, Stage::Parse);
-    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+    // PutObjectTagging (a PUT with `tagging`) is not PutObject and is not served, nor is a GetObjectTagging of a
+    // version (with CopyObject served, every operation CP-021 classifies is in SERVED, so an unserved one is refused at
+    // parse, still before any lookup)
+    let cl: &[(&str, &str)] = &[("content-length", "0")];
+    for (method, query, what) in [
+        ("PUT", "tagging", "PutObjectTagging"),
+        (
+            "GET",
+            "tagging&versionId=1abc",
+            "a version's GetObjectTagging",
+        ),
+    ] {
+        let head = signed_query_at(method, NAME, "/own/k", query, cl, OWNER_KEY, SECRET, 0);
+        let (a, d) = one("p-del", world(), head);
+        assert_refused(&a, 501, "NotImplemented", what);
+        assert_eq!(a.stage, Stage::Parse, "{what}");
+        assert!(d.seen.lock().unwrap().is_empty(), "{what}: no META call");
+    }
     let (a, _) = one("p-del-ok", world(), get_own());
     assert_authorized(&a, "GetObject");
+}
+
+/// GetObjectTagging (S4.6, pilot) is decided as `s3:GetObjectTagging` on the object and answered from the resolved
+/// current version, like a HEAD, with no EXEC client. PRESERVE: the owner gets `200` and an empty `TagSet` (no version
+/// stores tags yet). DENY: a non-owner is `403` with no ResolveRead; the owner's key of namespace B and namespace B's
+/// bucket are never `200` and never see a `TagSet`.
+#[test]
+fn ct_s3_50_get_object_tagging_a_non_owner_is_denied_and_the_owner_gets_an_empty_tag_set() {
+    let tagging = |path: &str, akid: &str, secret: &str| {
+        signed_query_at("GET", NAME, path, "tagging", &[], akid, secret, 0)
+    };
+    let (a, d, p) = answers_probed(
+        "p-tagging-other",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, tagging("/own/k", OTHER_KEY, OTHER_SECRET))],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "DENY a non-owner's GetObjectTagging",
+    );
+    assert_eq!(a[0].op, Some(S3OperationId::GetObjectTagging));
+    assert_eq!((p.authorities, d.calls(double::RESOLVE_READ)), (0, 0));
+    let (a, _) = answers(
+        "p-tagging-foreign",
+        world().serving_plan(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, tagging("/own/k", FOREIGN_KEY, SECRET)),
+            (NAME, tagging("/b/k", OWNER_KEY, SECRET)),
+        ],
+    );
+    for (i, what) in [
+        (0, "the owner's key of namespace B"),
+        (1, "namespace B's bucket"),
+    ] {
+        assert_ne!(a[i].response.status, 200, "DENY {what}");
+        let body = String::from_utf8_lossy(&a[i].response.body);
+        assert!(!body.contains("<TagSet>"), "DENY {what}: {body}");
+    }
+    let (a, d) = one(
+        "p-tagging-owner",
+        world().serving_plan(),
+        tagging("/own/k", OWNER_KEY, SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.stage, a.code.error(), a.head_only),
+        (200, Stage::Served, None, false),
+        "PRESERVE the owner's GetObjectTagging, got {:?}",
+        a.code.name()
+    );
+    assert_eq!(a.op, Some(S3OperationId::GetObjectTagging));
+    assert_eq!(a.response.header("content-type"), Some("application/xml"));
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    assert!(
+        body.ends_with(
+            "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet></TagSet></Tagging>"
+        ),
+        "{body}"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
+    assert_eq!(
+        authz::action_of(S3OperationId::GetObjectTagging),
+        Some("s3:GetObjectTagging")
+    );
 }
 
 /// Pilot multipart (row L): each step is authorized on the object, Create, UploadPart and Complete as `s3:PutObject`
@@ -927,6 +1008,62 @@ fn list_object_versions_a_non_owner_is_denied_and_the_owner_lists_null_versions(
             "<Owner><ID>{owner}</ID></Owner><StorageClass>STANDARD</StorageClass></Version>"
         )) && body.contains("<IsTruncated>false</IsTruncated>"),
         "{body}"
+    );
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        1,
+        "only the owner's listing reaches ListObjects"
+    );
+}
+
+/// ListObjects v1 (`GET /<bucket>`, SEAM-07 §3.8 row 11) is authorized as ListObjectsV2 is: `s3:ListBucket` on the
+/// bucket target, the bucket's owner only (SEAM-14 §3.10, §3.11.1), and answered over the versions head scan.
+/// PRESERVE: the owner's bare `GET /own` is 200 with a v1 `ListBucketResult` naming the listed key and its owner.
+/// DENY: another principal of the namespace is 403 `AUZ_DENIED`; namespace B's key is refused; neither reaches
+/// ListObjects. A v1 query with a v2 parameter is 501 before any lookup.
+#[test]
+fn list_objects_v1_a_non_owner_is_denied_and_the_owner_lists_the_bucket() {
+    let lv =
+        |query, akid, secret| signed_query_at("GET", NAME, "/own", query, &[], akid, secret, 0);
+    let mut d = world();
+    d.list_entry = true;
+    let (a, d) = answers(
+        "p-list-v1",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, lv("", OTHER_KEY, OTHER_SECRET)),
+            (NAME, lv("", FOREIGN_KEY, SECRET)),
+            (NAME, lv("", OWNER_KEY, SECRET)),
+            (NAME, lv("start-after=a", OWNER_KEY, SECRET)),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner ListObjects");
+    assert_eq!(a[0].code, auz::AUZ_DENIED);
+    assert_ne!(a[1].response.status, 200, "the owner's key of namespace B");
+    let body = String::from_utf8(a[2].response.body.clone()).unwrap();
+    assert_eq!(
+        (a[2].response.status, a[2].stage, a[2].op),
+        (200, Stage::Served, Some(S3OperationId::ListObjects)),
+        "{body}"
+    );
+    let owner = PrincipalId::from_bytes(OWNER).unwrap().to_string();
+    assert!(
+        body.contains(
+            "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>own</Name>"
+        ) && body.contains(&format!("<Contents><Key>{}</Key>", double::LIST_ENTRY_KEY))
+            && body.contains(&format!(
+                "<Owner><ID>{owner}</ID></Owner><StorageClass>STANDARD</StorageClass></Contents>"
+            ))
+            && body.contains("<IsTruncated>false</IsTruncated>"),
+        "{body}"
+    );
+    assert_refused(
+        &a[3],
+        501,
+        "NotImplemented",
+        "a v2 parameter on a v1 listing",
     );
     assert_eq!(
         d.calls(double::LIST_OBJECTS),
@@ -2030,6 +2167,113 @@ fn get_bucket_location_is_the_owners_region_and_never_reaches_another_namespace(
     );
 }
 
+/// GetBucketVersioning (`GET /<bucket>?versioning`, SEAM-07 §3.8 row 6) is authorized as `s3:GetBucketVersioning` on
+/// the bucket target, the bucket's owner only (SEAM-14 §3.10 row 6, §3.11.1), and answered unversioned: with no
+/// versioning provider every bucket is (operator directive, 3 November 2026).
+/// PRESERVE: the owner's `?versioning` and `?versioning=` of `own` are 200 with an empty `VersioningConfiguration` (no
+/// `Status`), with no object read.
+/// DENY: another principal of the namespace and the owner's restricted key are 403 `AUZ_DENIED` at authorization;
+/// namespace B's bucket (owned by the caller there) is 404 `NoSuchBucket`, byte for byte as a bucket of no namespace;
+/// PutBucketVersioning is 501 before any lookup.
+#[test]
+fn get_bucket_versioning_is_unversioned_for_the_owner_and_never_reaches_another_namespace() {
+    let ver = |method, akid, secret, bucket: &str, query| {
+        signed_query_at(
+            method,
+            NAME,
+            &format!("/{bucket}"),
+            query,
+            &[("content-length", "0")],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let mut w = world();
+    w.buckets.push((B, b"theirs-b".to_vec(), OWNER));
+    let (a, d) = answers(
+        "p-ver",
+        w,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, ver("GET", OWNER_KEY, SECRET, "own", "versioning")),
+            (NAME, ver("GET", OWNER_KEY, SECRET, "own", "versioning=")),
+            (
+                NAME,
+                ver("GET", OTHER_KEY, OTHER_SECRET, "own", "versioning"),
+            ),
+            (NAME, ver("GET", GET_ONLY_KEY, SECRET, "own", "versioning")),
+            (
+                NAME,
+                ver("GET", OWNER_KEY, SECRET, "theirs-b", "versioning"),
+            ),
+            (NAME, ver("GET", OWNER_KEY, SECRET, "nowhere", "versioning")),
+        ],
+    );
+    for x in &a[..2] {
+        assert_eq!(x.op, Some(S3OperationId::GetBucketVersioning));
+        assert_eq!(
+            (x.response.status, x.stage),
+            (200, Stage::Served),
+            "the owner"
+        );
+        let body = String::from_utf8(x.response.body.clone()).expect("utf-8");
+        assert!(
+            body.ends_with(
+                "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></VersioningConfiguration>"
+            ),
+            "unversioned is the empty configuration: {body}"
+        );
+    }
+    for (x, what) in a[2..4].iter().zip([
+        "a member who does not own the bucket",
+        "the owner's restricted key",
+    ]) {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    assert_refused(&a[4], 404, "NoSuchBucket", "namespace B's bucket");
+    assert_refused(&a[5], 404, "NoSuchBucket", "a bucket of no namespace");
+    assert_eq!(
+        masked(&a[4]),
+        masked(&a[5]),
+        "another namespace's bucket renders as one that exists nowhere"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        0,
+        "GetBucketVersioning never reads an object"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+    // PutBucketVersioning (the owner's own bucket) is refused before any lookup
+    let (x, d) = one(
+        "p-ver-put",
+        world(),
+        ver("PUT", OWNER_KEY, SECRET, "own", "versioning"),
+    );
+    assert_refused(&x, 501, "NotImplemented", "PutBucketVersioning");
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+}
+
+/// The tripwire for the unversioned answers (#1043's review): GetBucketVersioning answers unversioned and
+/// ListObjectVersions lists each key's one head as its null, latest version only because no bucket can be versioned.
+/// Serving PutBucketVersioning breaks that, so this fails until both answers read the bucket's versioning state.
+#[test]
+fn versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved() {
+    assert!(SERVED.contains(&S3OperationId::GetBucketVersioning));
+    assert!(SERVED.contains(&S3OperationId::ListObjectVersions));
+    assert!(
+        !SERVED.contains(&S3OperationId::PutBucketVersioning),
+        "PutBucketVersioning is served: GetBucketVersioning (mod.rs, GetBucketVersioningUnversioned) and \
+         ListObjectVersions (list_versions) must read the bucket's versioning state first"
+    );
+}
+
 /// Storage's refusal of a non-empty bucket's delete renders 409 `BucketNotEmpty` (SEAM-07 §3.23).
 #[test]
 fn delete_bucket_not_empty_renders_409() {
@@ -2721,6 +2965,46 @@ fn ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minte
     );
 }
 
+/// B3 (SEAM-20 INV-ERR-06, nv-stx's SEAM-08 amendment): an unresolved GET's miss comes from the worker as
+/// `IO_NOT_FOUND` (absent key, foreign key and current delete marker alike), where the lb's own ResolveRead miss was
+/// `ERR_CONCEALED_NOT_FOUND`. The relay renders the worker's miss with [`relay::unresolved_get_code`], so the client
+/// gets byte for byte the concealed NoSuchKey it got before (the two codes' messages differ, so the mapping is needed).
+#[test]
+fn b3_the_workers_miss_renders_as_the_concealed_miss() {
+    let dir = directory(NAME);
+    let ep = dir.lookup(NAME).expect("the fixture endpoint");
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let request_id = mint();
+    let ctx = ConnectionContext {
+        sni_host: NAME.as_bytes(),
+        endpoint_alias: ep.alias.as_bytes(),
+        endpoint: ep.binding,
+        signing_region: &ep.region,
+        state: ep.state,
+        transport: TransportFacts { resumed: false },
+        source: SourceAddr::V4([127, 0, 0, 1], 40_000),
+        request_id,
+    };
+    let head = signed("GET", "/own/k", &[]);
+    let p = adapter.parse_head(&ctx, &head).expect("parsed");
+    let target = ErrorTarget::for_request(&p);
+    let render = |c| adapter.render_error(&S3Error::code(c), target, &request_id);
+    let worker = render(super::relay::unresolved_get_code(
+        nv_stx_errors::io::IO_NOT_FOUND,
+    ));
+    let lb = render(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+    // every other refusal passes through as the worker raised it
+    assert_eq!(
+        super::relay::unresolved_get_code(nv_stx_errors::io::IO_PRECONDITION_FAILED),
+        nv_stx_errors::io::IO_PRECONDITION_FAILED
+    );
+    assert_eq!(worker.status, 404);
+    assert_eq!(
+        (worker.status, &worker.headers, &worker.body),
+        (lb.status, &lb.headers, &lb.body)
+    );
+}
+
 /// CP-021's own rendering of `S3_SIGNATURE_MISMATCH` for `head` (the answer #701's authentication stage gives a bad
 /// signature: `fail(e, Stage::Authn)` over `parse_head`'s request), as an [`Answer`] for [`masked`].
 fn signature_mismatch_reference(head: &[u8]) -> Answer {
@@ -3169,6 +3453,195 @@ fn p5_3d_3b_the_lb_issues_a_capability_only_in_the_relay() {
     assert!(files.len() > 20, "harness: {} files", files.len());
     assert!(read_answer, "harness: the pipeline's source was not read");
     assert_eq!(in_relay, 2, "the relay names the issuer and its request");
+}
+
+/// D37 item C (child spans): a PutObject answered through the pipeline records its steps in its request's collector.
+/// PRESERVE: refused at authorization (a key restricted to `s3:GetObject`), it records `lb.authn` with CP-021's
+/// `lb.sigv4` inside, the C2 `meta.lookup_credential` of its grant and both `meta.read_policy_state` calls of its
+/// decision (one line, `calls` 2), and `lb.authz` as failed. DENY: no Dispatch step and no body is recorded for a request refused before them, and the
+/// next request's collector starts empty.
+#[test]
+fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
+    let put = signed_at(
+        "PUT",
+        NAME,
+        "/own/k",
+        &[("content-length", "0")],
+        GET_ONLY_KEY,
+        SECRET,
+        0,
+    );
+    let get = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, SECRET, 0);
+    let d = Arc::new(world());
+    let (c, storage) = case("p-spans");
+    let sc = script(&storage, &d);
+    let (got, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let p = pipeline(directory(NAME), true, client);
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        let mut got = Vec::new();
+        for head in [put, get] {
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            let answered = crate::bed_spans::collect_open(Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                mint(),
+                deadline,
+                false,
+                &mut conn,
+            )))
+            .await;
+            got.push(answered);
+        }
+        got
+    });
+    let (refused, put_steps) = got.first().unwrap();
+    assert_eq!(refused.code, auz::AUZ_DENIED);
+    let step = |op: &str| put_steps.iter().find(|c| c.op == op);
+    // an uncached decision is two ReadPolicyState calls (authz::read_policy_state: read #1 finds the bucket and the
+    // object's stripe, read #2 reads the decision keys), folded into one line with `calls` 2
+    for (op, calls) in [
+        ("lb.authn", 1),
+        ("lb.sigv4", 1),
+        ("meta.lookup_credential", 1),
+        ("meta.read_policy_state", 2),
+    ] {
+        let s = step(op).unwrap_or_else(|| panic!("{op} recorded: {put_steps:?}"));
+        assert_eq!((s.calls, s.failed), (calls, 0), "{op}");
+    }
+    let authz = step("lb.authz").unwrap();
+    assert_eq!(
+        (authz.calls, authz.failed),
+        (1, 1),
+        "the refusal is a failed step"
+    );
+    let authn = step("lb.authn").unwrap();
+    assert!(
+        step("lb.sigv4").unwrap().duration <= authn.duration,
+        "verify runs inside authentication"
+    );
+    for op in put_steps.iter().map(|c| c.op) {
+        assert!(
+            !op.starts_with("exec.") && op != "lb.body" && op != "lb.capability",
+            "nothing past the refusal: {put_steps:?}"
+        );
+    }
+    // the PUT's steps would make these 2
+    let (_, get_steps) = got.get(1).unwrap();
+    for op in ["lb.authn", "lb.authz"] {
+        assert_eq!(
+            get_steps.iter().find(|c| c.op == op).map(|c| c.calls),
+            Some(1),
+            "the next request's collector holds its own steps only: {get_steps:?}"
+        );
+    }
+}
+
+/// D37 item C (authz::BucketHints): a PutObject whose bucket ID is known reads the policy state once, and that one
+/// read decides as read #2 would.
+/// - PRESERVE: the owner's second PUT is authorized on one read of exactly read #2's keys (3 reads for 2 PUTs).
+/// - DENY: the bucket's owner changes before the second PUT; that PUT's one read sees it and is refused (403), never
+///   allowed on the first PUT's facts.
+/// - PRESERVE: the third PUT, the owner restored, is authorized on one read again (4 reads for 3 PUTs).
+#[test]
+fn a_put_with_a_known_bucket_reads_the_policy_state_once_and_sees_a_change_on_the_next_put() {
+    let put = || signed("PUT", "/own/k", &[("content-length", "0")]);
+    let (a, d) = answers(
+        "p-hint-allow",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT (reads #1 and #2)");
+    assert_authorized(&a[1], "the second PUT, on one read");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 3, "2 + 1");
+    let keys = d.policy_keys.lock().unwrap().clone();
+    assert_eq!(
+        keys.get(2),
+        keys.get(1),
+        "the one read asks exactly read #2's keys"
+    );
+
+    let mut changed = world();
+    // the second PUT's one read (the 3rd ReadPolicyState) answers the bucket owned by another principal
+    changed.tweaks = vec![(2, double::Tweak::Owner(OTHER))];
+    let (a, d) = answers(
+        "p-hint-deny",
+        changed,
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "the PUT after the owner changed",
+    );
+    assert_eq!(a[1].code, auz::AUZ_DENIED);
+    assert_authorized(&a[2], "the PUT after the owner was restored");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "2, then 1 for each later PUT"
+    );
+}
+
+/// D37 item C (authz::BucketHints), a hint that no longer holds is never the answer. The bucket is replaced under
+/// its name before the second PUT: the hinted read answers another bucket, so the hint is dropped and the PUT takes
+/// one full attempt, decided on the new bucket's keys (PRESERVE, 2 + 1 + 2 reads). The bucket is gone before the
+/// second PUT: the hinted read answers none, and the full attempt's read #1 answers the concealed 404 (DENY, 2 + 1 +
+/// 1 reads, never a fifth).
+#[test]
+fn a_put_whose_bucket_hint_no_longer_holds_takes_one_full_attempt() {
+    let put = || signed("PUT", "/own/k", &[("content-length", "0")]);
+    let new = [0x77; 16];
+    let mut replaced = world();
+    replaced.tweaks = (2..5).map(|i| (i, double::Tweak::BucketId(new))).collect();
+    let (a, d) = answers(
+        "p-hint-replaced",
+        replaced,
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_authorized(&a[1], "the PUT into the replaced bucket");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 5, "2 + 1 + 2");
+    let keys = d.policy_keys.lock().unwrap().clone();
+    let new_guard = nv_stx_types::PolicyGuardKey::BucketPolicy {
+        bucket: nv_stx_types::id::BucketId::from_bytes(new).unwrap(),
+    };
+    assert!(
+        keys[4].contains(&new_guard),
+        "decided on the new bucket's guard: {:?}",
+        keys[4]
+    );
+    assert!(
+        !keys[2].contains(&new_guard),
+        "the hinted read asked the old bucket's"
+    );
+
+    let mut gone = world();
+    gone.tweaks = vec![
+        (2, double::Tweak::BucketAbsent),
+        (3, double::Tweak::BucketAbsent),
+    ];
+    let (a, d) = answers(
+        "p-hint-gone",
+        gone,
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_eq!(
+        (a[1].response.status, a[1].code),
+        (404, err::ERR_CONCEALED_NOT_FOUND.into()),
+        "DENY: the bucket is gone"
+    );
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 4, "2 + 1 + 1");
 }
 
 /// Fix round 3 (SEAM-14 owner review MED-3): SEAM-14 §3.8 binding check 6 at the lb. Every key here is the bucket
@@ -3735,7 +4208,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 23] = [
+    let cases: [Case; 27] = [
+        (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
+        (O::ListObjects, "GET", "/own", "marker=a&max-keys=5", &[]),
         (O::ListObjectVersions, "GET", "/own", "versions", &[]),
         (
             O::CreateTenantPrincipal,
@@ -3756,8 +4231,16 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         (O::ListObjectsV2, "GET", "/own", "list-type=2", &[]),
         (O::PutObject, "PUT", "/own/k", "", CL),
         (O::CopyObject, "PUT", "/own/k", "", COPY),
+        (
+            O::UploadPartCopy,
+            "PUT",
+            "/own/k",
+            "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
+            COPY,
+        ),
         (O::GetObject, "GET", "/own/k", "", &[]),
         (O::HeadObject, "HEAD", "/own/k", "", &[]),
+        (O::GetObjectTagging, "GET", "/own/k", "tagging", &[]),
         (O::DeleteObject, "DELETE", "/own/k", "", &[]),
         (O::CreateMultipartUpload, "POST", "/own/k", "uploads", &[]),
         (
@@ -3801,8 +4284,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             // CP-021's query parser, HeadBucket checks and ListBuckets checks
             let served = if p.op() == O::ListObjectsV2 {
                 nv_stx_cp_021_s3::list::list_v2_args(p).map(|_| ())
-            } else if matches!(p.op(), O::HeadBucket | O::GetBucketLocation) {
-                // GetBucketLocation is answered like HeadBucket, under HeadBucket's checks
+            } else if matches!(
+                p.op(),
+                O::HeadBucket | O::GetBucketLocation | O::GetBucketVersioning
+            ) {
+                // GetBucketLocation and GetBucketVersioning are answered like HeadBucket, under HeadBucket's checks
                 nv_stx_cp_021_s3::adapter::head_bucket_args(p)
             } else if p.op() == O::ListBuckets {
                 nv_stx_cp_021_s3::bucket::list_buckets_args(p)
@@ -3820,6 +4306,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::delete::delete_objects_args(p).map(|_| ())
             } else if p.op() == O::ListMultipartUploads {
                 nv_stx_cp_021_s3::mpl_list::uploads_args(p).map(|_| ())
+            } else if p.op() == O::ListObjects {
+                // WP-D3-02: the versions head scan, never normalized: CP-021's v1 query checks
+                nv_stx_cp_021_s3::list_v1::list_v1_args(p).map(|_| ())
             } else if p.op() == O::ListObjectVersions {
                 // WP-D3-02 task 7: answered over the C2 head scan, never normalized: CP-021's versions query checks
                 nv_stx_cp_021_s3::versions::versions_args(p).map(|_| ())
@@ -3830,6 +4319,12 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::bucket::put_bucket_policy_args(p).map(|_| ())
             } else if matches!(p.op(), O::GetBucketPolicy | O::DeleteBucketPolicy) {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
+            } else if p.op() == O::GetObjectTagging {
+                // S4.6: answered from the resolved version, never normalized: CP-021's GetObjectTagging checks
+                nv_stx_cp_021_s3::adapter::get_object_tagging_args(p)
+            } else if p.op() == O::UploadPartCopy {
+                // S4.6: relayed as a ranged GET of the source and an UploadPart, never normalized: CP-021's checks
+                nv_stx_cp_021_s3::adapter::upload_part_copy_args(p).map(|_| ())
             } else if p.op() == O::CopyObject {
                 // relayed as a GET of the source and a PUT of the destination, never normalized: CP-021's copy checks
                 nv_stx_cp_021_s3::adapter::copy_object_args(p).map(|_| ())
@@ -4959,6 +5454,192 @@ fn delete_objects_body_refusals_come_before_any_decision() {
     );
 }
 
+/// [`script`], also answering the EXEC service as storage answers a key DELETE (`nv-stx-storage` `exec/serve.rs`):
+/// `ReserveCredits` gets SEAM-08's golden `response-credit-grant`, and a `Dispatch` whose target is a `DeleteTarget`
+/// gets, after `delay` (slept on the acceptor's thread, as a worker's commit takes time), an OK `Completed` holding
+/// `Committed` for the dispatched generation (no public version, no ETag, storage's own commit) with `AuditEvidence {
+/// required: false }`. Each deleted key is recorded in `deleted`; any other EXEC request is refused `ERR_UNSUPPORTED`.
+/// META requests go to the double.
+fn delete_script(
+    s: &StorageId,
+    d: &Arc<Double>,
+    delay: Duration,
+    deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            let target = match &e.body {
+                Some(proto::envelope::Body::Dispatch(x)) => {
+                    x.target.as_ref().and_then(|t| t.kind.clone())
+                }
+                _ => None,
+            };
+            match (&e.body, target) {
+                (Some(proto::envelope::Body::ReserveCredits(_)), _) => {
+                    crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                }
+                (_, Some(px::target_identity::Kind::Delete(t))) => {
+                    std::thread::sleep(delay);
+                    deleted.lock().unwrap().push(t.key.clone());
+                    proto::ResponseEnvelope {
+                        status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                        error: None,
+                        required: None,
+                        body: Some(proto::response_envelope::Body::Completed(px::Completed {
+                            outcome: Some(px::Outcome {
+                                kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                                    internal_generation: t.generation,
+                                    public_version_id: Vec::new(),
+                                    etag: Vec::new(),
+                                    commit_id: vec![0x7D; 16],
+                                })),
+                            }),
+                            audit: Some(px::AuditEvidence {
+                                required: false,
+                                persisted: Vec::new(),
+                            }),
+                        })),
+                    }
+                    .encode_to_vec()
+                }
+                _ => proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+                    error: Some(
+                        NvStxError::builder(err::ERR_UNSUPPORTED)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec(),
+            }
+        },
+    ));
+    sc
+}
+
+/// The defect (warp's 1,000-key cleanup on the card, 7 November 2026): DeleteObjects ran every entry under the
+/// request's one deadline, so a large batch spent it part way through and its tail keys failed
+/// (`ERR_DEADLINE_TOO_SHORT`, `ERR_DEADLINE_EXCEEDED`), leaving those objects behind. Each entry has its own budget:
+/// the budget the request had left when the batch started, counted from the entry's start, as if each key were its
+/// own `DELETE`.
+/// The owner's 1,000-key DeleteObjects runs through the pipeline over a real session with an EXEC pool. Every key
+/// resolves to a released version, and storage answers each key's `Dispatch` after 3 ms, so the batch takes at least
+/// 3 s against a 1 s request deadline.
+/// ALLOW: `200`, a `DeleteResult` of 1,000 `<Deleted>` entries in document order and no `<Error>`, and storage
+/// received exactly one delete `Dispatch` per key, each key once.
+#[test]
+fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
+    const KEYS: usize = 1000;
+    const DELAY: Duration = Duration::from_millis(3);
+    const DEADLINE: Duration = Duration::from_millis(1000);
+    // Python: base64.b64encode(hashlib.md5(body).digest()) over the body built here
+    const MD5: &str = "TqEveoONs5Lcx1Oir9s+nw==";
+    let keys: Vec<String> = (0..KEYS).map(|i| format!("k{i:04}")).collect();
+    let mut body = b"<Delete>".to_vec();
+    for k in &keys {
+        body.extend_from_slice(format!("<Object><Key>{k}</Key></Object>").as_bytes());
+    }
+    body.extend_from_slice(b"</Delete>");
+    assert_eq!(
+        body.len(),
+        33_017,
+        "harness: the body the MD5 was computed over"
+    );
+    assert!(
+        DELAY * u32::try_from(KEYS).unwrap() >= DEADLINE * 5 / 2,
+        "harness: the batch outlasts one request deadline"
+    );
+    let head = delete_objects("own", OWNER_KEY, SECRET, &body, MD5);
+    let d = Arc::new(world().serving_plan());
+    let deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let (c, storage) = case("p-dobj-1000");
+    let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted));
+    let started = Instant::now();
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut conn = tokio::io::join(&body[..], Vec::new());
+            let deadline = Deadline::after(Instant::now(), DEADLINE);
+            Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        });
+    let took = started.elapsed();
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    assert_eq!(
+        (a.response.status, a.stage, a.op),
+        (200, Stage::Served, Some(S3OperationId::DeleteObjects)),
+        "the owner's DeleteObjects: got {:?} {}",
+        a.code.name(),
+        s3_code(&a)
+    );
+    let doc = String::from_utf8(a.response.body.clone()).unwrap();
+    let errors: Vec<&str> = doc.split("<Error>").skip(1).collect();
+    // each refusal's (S3 code, message): the message is the nv-stx code's registered text, so it names the cause
+    let mut codes: Vec<((String, String), usize)> = Vec::new();
+    for e in &errors {
+        let field = |tag: &str| {
+            e.split_once(&format!("<{tag}>"))
+                .and_then(|(_, r)| r.split_once(&format!("</{tag}>")))
+                .map(|(c, _)| c.to_owned())
+                .unwrap_or_default()
+        };
+        let code = (field("Code"), field("Message"));
+        match codes.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, n)) => *n += 1,
+            None => codes.push((code, 1)),
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "every key deleted: {} of {KEYS} entries are <Error> (codes {codes:?}; first {:?})",
+        errors.len(),
+        errors
+            .first()
+            .map(|e| e.split_once("</Key>").map_or(*e, |(k, _)| k))
+    );
+    let listed: Vec<&str> = doc
+        .split("<Deleted><Key>")
+        .skip(1)
+        .filter_map(|r| r.split_once("</Key></Deleted>").map(|(k, _)| k))
+        .collect();
+    assert_eq!(
+        listed,
+        keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        "1,000 <Deleted> entries, in document order"
+    );
+    let deleted = deleted.lock().unwrap();
+    assert_eq!(deleted.len(), KEYS, "one delete Dispatch per key");
+    let mut distinct = deleted.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(
+        distinct,
+        keys.iter()
+            .map(|k| k.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+        "each key dispatched once"
+    );
+    // checked last, so a run of the shared-deadline defect reports its failed keys first
+    assert!(
+        took >= DEADLINE * 5 / 2,
+        "harness: the batch outlasts the request's deadline, took {took:?}"
+    );
+}
+
 fn resolve_calls(d: &Double) -> usize {
     d.seen
         .lock()
@@ -5047,6 +5728,169 @@ fn ct_s3_16_copy_decides_source_and_destination_separately_in_the_endpoints_name
     );
 }
 
+/// An UploadPartCopy request: part 1 of an upload of `dst`, copied from `src`, with an `x-amz-copy-source-range` if
+/// given.
+fn part_copy_head(akid: &str, secret: &str, src: &str, dst: &str, range: Option<&str>) -> Vec<u8> {
+    let mut extra = vec![("content-length", "0"), ("x-amz-copy-source", src)];
+    if let Some(r) = range {
+        extra.push(("x-amz-copy-source-range", r));
+    }
+    signed_query_at(
+        "PUT",
+        NAME,
+        dst,
+        "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
+        &extra,
+        akid,
+        secret,
+        0,
+    )
+}
+
+/// UploadPartCopy (S4.6, pilot) decides its source read (`s3:GetObject`) and its part write (the upload's
+/// `s3:PutObject`) separately, in the endpoint's namespace, as CopyObject does. DENY: a non-owner (its source read),
+/// another principal's destination, a key restricted to `s3:GetObject` (its part write), a source bucket of another
+/// namespace (404, byte for byte as a bucket that exists nowhere), a range past the source's end (400 InvalidArgument
+/// after the source resolves, before any transfer, as AWS answers), and a range of another form (400 before any lookup).
+/// None of the first four
+/// resolves the source. PRESERVE: the owner's part copy, whole and with a range inside the source, is authorized and
+/// reaches the EXEC step (the 503 of no storage session in this harness).
+#[test]
+fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints_namespace() {
+    let mut d = world().serving_plan();
+    d.buckets.push((A, b"theirs".to_vec(), OTHER));
+    d.buckets.push((B, b"inb".to_vec(), OWNER));
+    let (a, d) = answers(
+        "p-part-copy",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (
+                NAME,
+                part_copy_head(OTHER_KEY, OTHER_SECRET, "/own/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/theirs/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(GET_ONLY_KEY, SECRET, "/own/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/inb/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/nowhere/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", Some("bytes=1-4")),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", Some("bytes=0-5")),
+            ),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner's source read");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "another principal's destination",
+    );
+    assert_refused(
+        &a[2],
+        403,
+        "AccessDenied",
+        "a GetObject-only key's part write",
+    );
+    for denied in &a[..3] {
+        assert_eq!(denied.code, auz::AUZ_DENIED);
+        assert_eq!(denied.op, Some(S3OperationId::UploadPartCopy));
+    }
+    assert_eq!(a[3].code, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(a[3].response.status, 404);
+    assert_eq!(
+        masked(&a[3]),
+        masked(&a[4]),
+        "a source bucket of another namespace answers as an absent one"
+    );
+    assert_authorized(&a[5], "the owner's whole-source part copy");
+    assert_authorized(&a[6], "the owner's part copy of a range inside the source");
+    // the golden version is 5 bytes long: byte 5 is past its end
+    assert_refused(
+        &a[7],
+        400,
+        "InvalidArgument",
+        "a range past the source's end",
+    );
+    assert_eq!(a[7].code, s3_codes::S3_COPY_SOURCE_RANGE_INVALID);
+    assert_eq!(
+        resolve_calls(&d),
+        3,
+        "only the owner's three part copies resolve their source"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope binds A"
+    );
+    for (range, what) in [
+        ("bytes=1-", "an open range"),
+        ("bytes=4-1", "a reversed range"),
+    ] {
+        let (a, d) = one(
+            "p-part-copy-form",
+            world().serving_plan(),
+            part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", Some(range)),
+        );
+        assert_refused(&a, 400, "InvalidArgument", what);
+        assert_eq!(a.code, s3_codes::S3_COPY_SOURCE_RANGE_INVALID, "{what}");
+        assert_eq!(a.stage, Stage::Parse, "{what}");
+        assert!(d.seen.lock().unwrap().is_empty(), "{what}: no META call");
+    }
+    // `x-amz-copy-source-if-match` (aws-cli sends the source's ETag on every part): PRESERVE the source's own ETag is
+    // authorized; DENY another is 412 against the version pinned, before any transfer
+    let with_if_match = |etag: &str| {
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own/dst",
+            "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/own/src"),
+                ("x-amz-copy-source-range", "bytes=0-4"),
+                ("x-amz-copy-source-if-match", etag),
+            ],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let (a, _) = one(
+        "p-part-copy-if",
+        world().serving_plan(),
+        with_if_match(double::PLAN_ETAG),
+    );
+    assert_authorized(&a, "the source's own ETag");
+    let (a, _) = one(
+        "p-part-copy-if-412",
+        world().serving_plan(),
+        with_if_match("\"0123456789abcdef0123456789abcdee\""),
+    );
+    assert_refused(&a, 412, "PreconditionFailed", "another ETag");
+    assert_eq!(a.code, nv_stx_errors::io::IO_PRECONDITION_FAILED);
+}
+
 /// CopyObject's source counts only when signed (XO, #818; SEAM-07 INV-S3-02). DENY: a validly signed copy whose
 /// `x-amz-copy-source` was added after signing (outside `SignedHeaders`, as a proxy could inject it) is 403
 /// SignatureDoesNotMatch at the op gate, with no credential lookup, no decision and no resolution. PRESERVE: the same
@@ -5080,6 +5924,68 @@ fn ct_s3_16_an_unsigned_copy_source_is_refused_before_any_lookup() {
         copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
     );
     assert_authorized(&a, "a signed copy source");
+    assert_eq!(resolve_calls(&d), 1);
+}
+
+/// UploadPartCopy's source, range and source condition count only when signed (SEAM-07 INV-S3-02; #1063 review MED-1).
+/// DENY: a validly signed part copy with `x-amz-copy-source`, `x-amz-copy-source-range` or
+/// `x-amz-copy-source-if-match` added after signing (outside `SignedHeaders`, as a proxy could inject it, to name other
+/// bytes or pin another version) is 403 SignatureDoesNotMatch at the op gate, with no credential lookup, no decision
+/// and no resolution. PRESERVE: the same part copy with every header signed is authorized.
+#[test]
+fn ct_s3_16_an_unsigned_part_copy_source_range_or_condition_is_refused_before_any_lookup() {
+    const QUERY: &str = "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs";
+    let signed_with = |extra: &[(&str, &str)]| {
+        let mut h = vec![("content-length", "0")];
+        h.extend_from_slice(extra);
+        signed_query_at("PUT", NAME, "/own/dst", QUERY, &h, OWNER_KEY, SECRET, 0)
+    };
+    let source = ("x-amz-copy-source", "/own/src");
+    for (signed, added, what) in [
+        (
+            vec![],
+            "x-amz-copy-source: /own/src\r\n",
+            "an unsigned copy source",
+        ),
+        (
+            vec![source],
+            "x-amz-copy-source-range: bytes=0-4\r\n",
+            "an unsigned copy-source range",
+        ),
+        (
+            vec![source],
+            "x-amz-copy-source-if-match: *\r\n",
+            "an unsigned copy-source condition",
+        ),
+    ] {
+        let mut head = signed_with(&signed);
+        let at = head.len() - 2;
+        head.splice(at..at, added.bytes());
+        let (a, d) = one("p-part-copy-unsigned", world().serving_plan(), head);
+        assert_refused(&a, 403, "SignatureDoesNotMatch", what);
+        assert_eq!(a.code, s3_codes::S3_SIGNATURE_MISMATCH, "{what}");
+        assert_eq!(a.op, Some(S3OperationId::UploadPartCopy), "{what}");
+        assert_eq!(
+            d.calls(double::LOOKUP_CREDENTIAL),
+            0,
+            "{what}: refused before any lookup"
+        );
+        assert_eq!(d.calls(double::READ_POLICY_STATE), 0, "{what}");
+        assert_eq!(resolve_calls(&d), 0, "{what}");
+    }
+    let (a, d) = one(
+        "p-part-copy-signed",
+        world().serving_plan(),
+        signed_with(&[
+            source,
+            ("x-amz-copy-source-range", "bytes=0-4"),
+            ("x-amz-copy-source-if-match", "*"),
+        ]),
+    );
+    assert_authorized(
+        &a,
+        "a part copy with its source, range and condition signed",
+    );
     assert_eq!(resolve_calls(&d), 1);
 }
 

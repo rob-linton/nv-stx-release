@@ -380,7 +380,7 @@ fn no_nvx(project: &Path) -> bool {
 /// Slice 3 DENY, every host: the full form keeps Q6 (x86_64 unsupported, a missing target is usage) and refuses
 /// package flags with `--build-only` and `--check` with `--build-only`, all before any build or write.
 #[test]
-fn pack_writes_nothing_while_step_8_is_unimplemented() {
+fn pack_refuses_bad_forms_before_any_build_or_write() {
     let p = scaffold("s3deny");
     let (code, _, err) = pack(
         &p,
@@ -406,12 +406,12 @@ fn pack_writes_nothing_while_step_8_is_unimplemented() {
     cleanup(&p);
 }
 
-/// Slice 3 on the builder: a committed project checks, builds and assembles, and the self-verify then refuses at
-/// step 8 with exactly the missing SEAM-16 V8/V9/V11 (exit 9), so no `.nvx` or sidecar is written. When those checks
-/// land this test must change to expect the written package: that is the intended signal.
+/// Slice 3 on the builder: a committed project checks, builds and assembles, and the self-verify passes every step,
+/// step 8's SEAM-16 V8-V12 included (node authority, the interim node ceilings), so the `.nvx` and its sidecar are
+/// written (exit 0), publisher `dev-local`.
 #[cfg(target_arch = "aarch64")]
 #[test]
-fn preserve_a_committed_project_packs_to_the_step_8_refusal() {
+fn preserve_a_committed_project_packs_and_writes_the_nvx() {
     let p = scaffold("s3ok");
     let (code, _, err) = pack(
         &p,
@@ -421,10 +421,20 @@ fn preserve_a_committed_project_packs_to_the_step_8_refusal() {
         ]
         .concat(),
     );
-    assert_eq!(code, 9, "{err}");
-    assert!(err.contains("EXT_CHECKS_NOT_IMPLEMENTED"), "{err}");
-    let dist = p.join("target/dist").join(AARCH64).join("pk-s3ok");
-    assert!(dist.join("build-record.v1.json").is_file(), "the build ran");
-    assert!(no_nvx(&p), "nothing is written that does not self-verify");
+    assert_eq!(code, 0, "{err}");
+    let dist = p.join("target/dist").join(AARCH64);
+    assert!(
+        dist.join("pk-s3ok").join("build-record.v1.json").is_file(),
+        "the build ran"
+    );
+    let nvx = dist.join("pk-s3ok.nvx");
+    assert!(
+        nvx.is_file() && !no_nvx(&p),
+        "the self-verified package is written"
+    );
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dist.join("pk-s3ok.nvx.json")).unwrap()).unwrap();
+    assert_eq!(sidecar["publisher"], "dev-local", "{sidecar}");
+    assert_eq!(sidecar["signature_status"], "not_required_development");
     cleanup(&p);
 }

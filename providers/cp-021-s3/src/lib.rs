@@ -31,6 +31,7 @@ pub mod delete;
 pub mod http;
 pub mod ingest;
 pub mod list;
+pub mod list_v1;
 pub mod mpl_list;
 pub mod op;
 pub mod sigv4;

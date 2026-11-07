@@ -26,7 +26,8 @@ use nv_stx_package::assemble::{
     dev_package_from_debug_tool, dev_package_from_dist,
 };
 use nv_stx_package::{
-    AdmissionMode, ArtifactWriter, PlatformFacts, VerificationPolicy, WriterFile, verify_slice,
+    AdmissionMode, ArtifactWriter, Ceilings, InstallAuthority, PlatformFacts, VerificationPolicy,
+    WriterFile, verify_slice,
 };
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
@@ -438,6 +439,10 @@ fn write_package(
     let digest = writer.artifact_digest();
     // self-verify before anything is written: steps 2-4 (layout, manifest, digest, build-record binding) are real
     let pf = declared_platform(writer.manifest());
+    // SEAM-16 OD-EXT-34: the development self-check verifies as the node administrator would, against the interim
+    // node ceilings (the capability registry and the §3.30 sandbox maxima); a registry that cannot load refuses
+    let ceilings = Ceilings::interim_node()
+        .map_err(|e| Failure::internal(format!("capability registry: {e}")))?;
     let policy = VerificationPolicy {
         mode: AdmissionMode::Development {
             epoch: NonZeroU64::MIN,
@@ -447,6 +452,8 @@ fn write_package(
         staging_budget_bytes: u64::MAX,
         expected_digest: Some(digest),
         now_unix_s: None,
+        install_authority: InstallAuthority::Node,
+        ceilings: Some(&ceilings),
     };
     // a refusal takes its code's registered kind, never a hand-picked exit (failure.rs)
     let verified = verify_slice(&bytes, &policy).map_err(|e| Failure::self_verify(&e))?;

@@ -31,6 +31,7 @@ use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
+use nv_stx_s3::adapter::ReceivedDigest;
 use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
 use prost::Message as _;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
@@ -39,8 +40,8 @@ use zeroize::Zeroizing;
 
 use super::multipart::CompletePlan;
 use crate::meta::MetaHeader;
-use crate::session::ExecPeer;
 use crate::session::streams::{Client, EventError, EventSent, Inbound, OpenError, Stream};
+use crate::session::{ExecPeer, Hop};
 
 /// The most payload bytes one inline window carries: the session's 64 KiB `max_frame_body` less the `StreamEvent`
 /// framing (pilot rule agreed with storage).
@@ -215,6 +216,23 @@ fn is_continued_complete(body: &proto::envelope::Body) -> bool {
     )
 }
 
+/// The `required` set of an EXEC request: `CORE_V1`, plus every feature the body cannot be served without.
+fn required_features(body: &proto::envelope::Body) -> FeatureSet {
+    let mut required = FeatureSet::EMPTY.with(Feature::CORE_V1);
+    // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
+    // instead of publishing the first chunk alone
+    if is_continued_complete(body) {
+        required = required.with(Feature::EXEC_COMPLETE_CONTINUATION);
+    }
+    // SEAM-08 INV-RPC-05: a CRC-32C permit digest requires bit 18, so a worker that cannot match it refuses it
+    if matches!(body, proto::envelope::Body::Dispatch(d)
+        if d.transport.as_ref().is_some_and(|p| p.digest_alg == exec::DIGEST_CRC32C))
+    {
+        required = required.with(Feature::PERMIT_CRC32C);
+    }
+    required
+}
+
 /// A `Dispatch` that could not open. Only a CompleteMultipartUpload grows past 64 KiB, and its list was checked
 /// against the session's cap before anything was sent, so `TooLarge` here is the backstop: `EntityTooLarge`.
 fn open_fail(e: OpenError) -> ExecFail {
@@ -255,6 +273,10 @@ impl From<Vec<u8>> for Window {
     }
 }
 
+/// B3: renders the framed response head from the worker's `HeadConfirm`; `None` refuses the stream before any client
+/// byte.
+pub(crate) type HeadRender<'r> = dyn FnMut(&px::HeadConfirm) -> Option<Vec<u8>> + Send + 'r;
+
 /// Where a streamed GET's bytes go (D9-4d): the response head, then the body in order, always one window behind
 /// storage. A window is written only when the next one arrives, and the last only when storage's `Completed` is
 /// accepted ([`GetOut::finish`]), so a GET that fails late (a digest or a read error at the end of the object) never
@@ -264,6 +286,8 @@ pub(crate) struct GetOut<'w, W> {
     out: &'w mut W,
     /// The framed response head, until it is written.
     head: Option<Vec<u8>>,
+    /// B3: the head is rendered only from the worker's `HeadConfirm`; until then nothing has been written.
+    pending: bool,
     /// The newest window, not yet written.
     held: Option<Window>,
     /// Each write (the head and a window, or the flush) has this long: a client that stops reading is cut after it,
@@ -277,9 +301,27 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         GetOut {
             out,
             head: Some(head),
+            pending: false,
             held: None,
             idle: BODY_IDLE,
         }
+    }
+
+    /// B3: a GET body for `out` whose head is set at `Accepted` ([`GetOut::set_head`]), from the worker's resolution.
+    pub(crate) fn pending(out: &'w mut W) -> Self {
+        GetOut {
+            out,
+            head: None,
+            pending: true,
+            held: None,
+            idle: BODY_IDLE,
+        }
+    }
+
+    /// B3: the framed head rendered from the worker's `HeadConfirm`, written before the first window.
+    fn set_head(&mut self, head: Vec<u8>) {
+        self.head = Some(head);
+        self.pending = false;
     }
 
     /// A `GetOut` whose writes each have `idle` (tests; the product's is [`BODY_IDLE`]).
@@ -288,6 +330,7 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         GetOut {
             out,
             head: Some(head),
+            pending: false,
             held: None,
             idle,
         }
@@ -296,7 +339,7 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     /// A byte of the response is on the connection: a failure now can render nothing, and the connection must be
     /// aborted short of the body's `Content-Length`.
     pub(crate) fn started(&self) -> bool {
-        self.head.is_none()
+        self.head.is_none() && !self.pending
     }
 
     /// The next window: the one held before it goes to the client.
@@ -366,6 +409,9 @@ pub(crate) struct DispatchParts {
     pub(crate) pins: px::PinnedGenerations,
     /// The accepted decision's guard set, as carried (SEAM-08 0.14 `policy_guards`).
     pub(crate) policy_guards: Vec<u8>,
+    /// The permit digest algorithm the dispatch declares (`TransportPlan.digest_alg`): SHA-256, or CRC-32C for a
+    /// PutObject the relay found eligible on a session with bit 18 ([`ExecClient::permit_crc32c`]).
+    pub(crate) digest_alg: u32,
 }
 
 /// What a committed PUT answers.
@@ -617,15 +663,8 @@ impl ExecClient {
         let budget = parent
             .forward(now, &HopReserve::STANDARD)
             .map_err(|_| fail(err::ERR_DEADLINE_EXCEEDED, "no budget left to forward"))?;
-        // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
-        // instead of publishing the first chunk alone
-        let required = if is_continued_complete(&body) {
-            FeatureSet::EMPTY
-                .with(Feature::CORE_V1)
-                .with(Feature::EXEC_COMPLETE_CONTINUATION)
-        } else {
-            FeatureSet::EMPTY.with(Feature::CORE_V1)
-        };
+        // SEAM-08 INV-RPC-05: bits 17 and 18 required where the body needs them
+        let required = required_features(&body);
         let e = proto::Envelope {
             service: service::EXEC,
             method: m,
@@ -757,6 +796,7 @@ impl ExecClient {
                 | px::target_identity::Kind::Read(_)
         );
         let storage = self.peer.storage.instance;
+        let digest_alg = parts.digest_alg;
         let d = px::Dispatch {
             op: parts.op,
             context: parts.context,
@@ -775,7 +815,7 @@ impl ExecClient {
                 window_size: PLAN_WINDOW,
                 initial_window_credits: PLAN_CREDITS,
                 class: PLAN_CLASS,
-                digest_alg: exec::DIGEST_SHA256,
+                digest_alg,
                 release_token: if read { random_vec(32)? } else { Vec::new() },
             }),
             // SEAM-08 INV-RPC-24: the chosen worker is the session's storage instance at its HELLO generation; the
@@ -814,6 +854,11 @@ impl ExecClient {
         self.session
             .features()
             .contains(Feature::EXEC_COMPLETE_CONTINUATION)
+    }
+
+    /// Whether the session enabled `permit.crc32c` (SEAM-08 §3.14 rule 14, bit 18).
+    pub(crate) fn permit_crc32c(&self) -> bool {
+        self.session.features().contains(Feature::PERMIT_CRC32C)
     }
 
     /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
@@ -881,12 +926,20 @@ impl ExecClient {
         declared_len: u64,
         part: Option<PartPermit>,
     ) -> Result<PutStream, ExecFail> {
-        let held = self.slot(h, SlotWait::Stream).await?;
+        // D37 item C: each step of SEAM-08 §3.14's stream start is a child span (bed_spans)
+        let timer = crate::bed_spans::Timer::start();
+        let held = self.slot(h, SlotWait::Stream).await;
+        timer.end("exec.slot", held.is_ok());
+        let held = held?;
         let h = &held.header;
-        let grant = self
-            .reserve(h, &mut op, OP_CLASS_WRITE, declared_len)
-            .await?;
-        let stream = Owned(self.dispatch(h, parts, target, grant).await?);
+        let timer = crate::bed_spans::Timer::start();
+        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, declared_len).await;
+        timer.end("exec.reserve", grant.is_ok());
+        let grant = grant?;
+        let timer = crate::bed_spans::Timer::start();
+        let dispatched = self.dispatch(h, parts, target, grant).await;
+        timer.end("exec.dispatch", dispatched.is_ok());
+        let stream = Owned(dispatched?);
         let until = until(h.deadline);
         let scope = h.scope.clone();
         let mut put = PutStream {
@@ -902,7 +955,10 @@ impl ExecClient {
             held,
             checksum: None,
         };
-        put.accepted().await?;
+        let timer = crate::bed_spans::Timer::start();
+        let accepted = put.accepted().await;
+        timer.end("exec.accepted", accepted.is_ok());
+        accepted?;
         Ok(put)
     }
 
@@ -924,11 +980,47 @@ impl ExecClient {
         expected: u64,
         out: &mut GetOut<'_, W>,
     ) -> Result<(), ExecFail> {
+        let op = Operation::read_range(h.scope.clone(), head, start, expected);
+        self.read_stream(h, parts, target, op, expected, None, out)
+            .await
+    }
+
+    /// B3: one GET of the current version that the worker resolves itself (one metadata snapshot per GET). `out` is
+    /// [`GetOut::pending`]; at `Accepted`, `render` turns the worker's `HeadConfirm` into the framed response head
+    /// (`None` refuses the stream before any client byte), and every window is then checked against that head and its
+    /// `served` range exactly as for a resolved GET.
+    pub(crate) async fn get_unresolved<W: AsyncWrite + Unpin>(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::ReadTarget,
+        render: &mut HeadRender<'_>,
+        out: &mut GetOut<'_, W>,
+    ) -> Result<(), ExecFail> {
+        let op = Operation::read_unresolved(h.scope.clone());
+        // the length is the worker's to find: the reservation's estimate is unknown (no reader uses it)
+        self.read_stream(h, parts, target, op, 0, Some(render), out)
+            .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the dispatch's parts, the read operation, its estimate and head renderer, and the client's writer"
+    )]
+    async fn read_stream<W: AsyncWrite + Unpin>(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::ReadTarget,
+        mut op: Operation,
+        est_bytes: u64,
+        mut render: Option<&mut HeadRender<'_>>,
+        out: &mut GetOut<'_, W>,
+    ) -> Result<(), ExecFail> {
         let held = self.slot(h, SlotWait::Stream).await?;
         let h = &held.header;
         let until = until(h.deadline);
-        let mut op = Operation::read_range(h.scope.clone(), head, start, expected);
-        let grant = self.reserve(h, &mut op, OP_CLASS_READ, expected).await?;
+        let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await?;
         let mut stream = Owned(
             self.dispatch(h, parts, px::target_identity::Kind::Read(target), grant)
                 .await?,
@@ -958,11 +1050,15 @@ impl ExecClient {
                         };
                         // object payload: its frame is dropped without the wipe (session::streams::Body)
                         b.payload();
-                        check_window_bytes(&w, b.get(at.clone()).unwrap_or_default())?;
+                        check_window_bytes(
+                            &w,
+                            b.get(at.clone()).unwrap_or_default(),
+                            self.peer.hop,
+                        )?;
                         op.on_window_posted(&w).map_err(|_| {
                             internal("a GET window out of order or past the object")
                         })?;
-                        // checked above (CRC, order, inside the object): only then may the client have it
+                        // checked above (length, the CRC on a cross-machine hop, order, inside the object): only then may the client have it
                         out.window(Window::Frame { body: b, at })
                             .await
                             .map_err(client_gone)?;
@@ -974,21 +1070,32 @@ impl ExecClient {
                         b.payload();
                     }
                     match e {
-                        px::stream_event::Event::Accepted(a) => match op.on_accepted(&a) {
-                            Ok(Step::HeadersMayBeSent) => body = true,
-                            Ok(Step::Cancel(..)) => {
-                                return Err(internal(
-                                    "storage confirmed another head than the one resolved",
-                                ));
+                        px::stream_event::Event::Accepted(a) => {
+                            match op.on_accepted(&a) {
+                                Ok(Step::HeadersMayBeSent) => {
+                                    // B3: the head comes from the worker's resolution, rendered before any window
+                                    if let Some(render) = render.as_mut() {
+                                        let framed = a.head.as_ref().and_then(&mut **render).ok_or_else(
+                                        || internal("the worker's HeadConfirm renders no response head"),
+                                    )?;
+                                        out.set_head(framed);
+                                    }
+                                    body = true;
+                                }
+                                Ok(Step::Cancel(..)) => {
+                                    return Err(internal(
+                                        "storage confirmed another head than the one resolved",
+                                    ));
+                                }
+                                _ => return Err(internal("an Accepted out of order")),
                             }
-                            _ => return Err(internal("an Accepted out of order")),
-                        },
+                        }
                         px::stream_event::Event::WindowPosted(w) => {
-                            check_window(&w)?;
+                            check_window(&w, self.peer.hop)?;
                             op.on_window_posted(&w).map_err(|_| {
                                 internal("a GET window out of order or past the object")
                             })?;
-                            // checked above (CRC, order, inside the object): only then may the client have it
+                            // checked above (length, the CRC on a cross-machine hop, order, inside the object): only then may the client have it
                             out.window(w.window).await.map_err(client_gone)?;
                         }
                         px::stream_event::Event::StreamEnd(e) => {
@@ -1442,10 +1549,10 @@ impl PutStream {
         self,
         peer: &ExecPeer,
         md5: [u8; 16],
-        sha256: [u8; 32],
+        digest: ReceivedDigest,
         validated: u32,
     ) -> Result<Committed, ExecFail> {
-        match self.finish_outcome(peer, md5, sha256, validated).await? {
+        match self.finish_outcome(peer, md5, digest, validated).await? {
             px::outcome::Kind::Committed(o) => Ok(Committed {
                 etag: o.etag,
                 public_version_id: o.public_version_id,
@@ -1460,10 +1567,10 @@ impl PutStream {
         self,
         peer: &ExecPeer,
         md5: [u8; 16],
-        sha256: [u8; 32],
+        digest: ReceivedDigest,
         validated: u32,
     ) -> Result<Vec<u8>, ExecFail> {
-        match self.finish_outcome(peer, md5, sha256, validated).await? {
+        match self.finish_outcome(peer, md5, digest, validated).await? {
             px::outcome::Kind::PartStaged(s) => Ok(s.etag),
             _ => Err(internal("a part Completed that is not its staged part")),
         }
@@ -1473,7 +1580,7 @@ impl PutStream {
         mut self,
         peer: &ExecPeer,
         md5: [u8; 16],
-        sha256: [u8; 32],
+        digest: ReceivedDigest,
         validated: u32,
     ) -> Result<px::outcome::Kind, ExecFail> {
         // SEAM-09 INV-TR-12: the permit covers what was posted, so the last window is confirmed sent before it
@@ -1505,9 +1612,18 @@ impl PutStream {
             }),
             exec: self.exec.clone(),
             actual_len: self.op.bytes(),
-            digest: Some(px::Digest {
-                alg: exec::DIGEST_SHA256,
-                value: sha256.to_vec(),
+            // the validator's digest: SHA-256, or CRC-32C only from body_validator_crc32c (bit 18); storage holds the
+            // alg to its dispatch's and matches it with its own
+            digest: Some(match (digest.as_sha256(), digest.as_crc32c()) {
+                (Some(sha256), _) => px::Digest {
+                    alg: exec::DIGEST_SHA256,
+                    value: sha256.to_vec(),
+                },
+                (None, Some(crc)) => px::Digest {
+                    alg: exec::DIGEST_CRC32C,
+                    value: crc.to_be_bytes().to_vec(),
+                },
+                (None, None) => return Err(internal("a received digest of neither form")),
             }),
             content_md5: md5.to_vec(),
             // the trailer checksum the validator matched (MAC-covered, §3.28): storage keeps it with a part
@@ -1660,20 +1776,22 @@ fn borrowed_window(body: &[u8]) -> Option<(px::WindowPosted, std::ops::Range<usi
     Some((w, window))
 }
 
-/// A GET window's inline bytes: exactly `len` of them, under their CRC-32C.
-fn check_window(w: &px::WindowPosted) -> Result<(), ExecFail> {
-    check_window_bytes(w, &w.window)
+/// A GET window's inline bytes: exactly `len` of them, and on a cross-machine hop under their CRC-32C.
+fn check_window(w: &px::WindowPosted, hop: Hop) -> Result<(), ExecFail> {
+    check_window_bytes(w, &w.window, hop)
 }
 
-/// [`check_window`] for a window whose bytes are `bytes` (borrowed from the received frame, [`borrowed_window`]).
-fn check_window_bytes(w: &px::WindowPosted, bytes: &[u8]) -> Result<(), ExecFail> {
+/// [`check_window`] for a window whose bytes are `bytes` (borrowed from the received frame, [`borrowed_window`]). The
+/// length check always runs. Operator q44 R-D (7 November 2026 20:07): on the same-machine hop the lb does not
+/// recompute the CRC-32C, which storage verified against the stored record before posting; a cross-machine hop keeps it.
+fn check_window_bytes(w: &px::WindowPosted, bytes: &[u8], hop: Hop) -> Result<(), ExecFail> {
     if usize::try_from(w.len).ok() != Some(bytes.len()) {
         return Err(fail(
             err::ERR_MALFORMED_MESSAGE,
             "a GET window without its inline bytes",
         ));
     }
-    if Crc32c.crc32c(bytes) != w.crc32c {
+    if hop.verifies_window_crc() && Crc32c.crc32c(bytes) != w.crc32c {
         return Err(fail(
             err::ERR_MALFORMED_MESSAGE,
             "a GET window whose CRC-32C does not match",
@@ -2372,5 +2490,101 @@ mod peer_fail_tests {
                 err::ERR_RESERVE_EXHAUSTED
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod required_tests {
+    use super::*;
+
+    fn put_with(alg: u32) -> proto::envelope::Body {
+        proto::envelope::Body::Dispatch(px::Dispatch {
+            target: Some(px::TargetIdentity {
+                kind: Some(px::target_identity::Kind::Put(px::PutTarget::default())),
+            }),
+            transport: Some(px::TransportPlan {
+                digest_alg: alg,
+                ..px::TransportPlan::default()
+            }),
+            ..px::Dispatch::default()
+        })
+    }
+
+    /// SEAM-08 INV-RPC-05, bit 18 (P2 review H2). PRESERVE: a CRC-32C PUT Dispatch requires `CORE_V1` and
+    /// `permit.crc32c`, and the lb offers bit 18 at HELLO, so a session with a storage that offers it negotiates it
+    /// and the worker's `validate_envelope` accepts that `required` set. DENY: a SHA-256 PUT requires `CORE_V1` only,
+    /// so it never needs the bit.
+    #[test]
+    fn a_crc32c_put_requires_bit_18_and_a_sha256_put_does_not() {
+        let crc = required_features(&put_with(exec::DIGEST_CRC32C));
+        assert_eq!(
+            crc,
+            FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::PERMIT_CRC32C)
+        );
+        let offer = crate::session::local_hello(crate::session::SessionKind::Exec).expect("offer");
+        assert!(offer.offer.supported().contains(Feature::PERMIT_CRC32C));
+        assert_eq!(
+            required_features(&put_with(exec::DIGEST_SHA256)),
+            FeatureSet::EMPTY.with(Feature::CORE_V1)
+        );
+    }
+}
+
+/// Operator q44 R-D (7 November 2026 20:07): the GET window checks by hop.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing, reason = "test harness")]
+mod window_check_tests {
+    use super::*;
+
+    fn window(bytes: &[u8], crc32c: u32) -> px::WindowPosted {
+        px::WindowPosted {
+            seq: 0,
+            logical_offset: 0,
+            len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            window: bytes.to_vec(),
+            crc32c,
+        }
+    }
+
+    /// DENY, cross-machine: a window whose bytes do not match their CRC-32C (a flipped byte, a forged CRC) is refused,
+    /// whether borrowed from the frame or decoded. ALLOW: the same window with its true CRC passes.
+    #[test]
+    fn a_cross_machine_hop_still_refuses_a_corrupt_window() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let crc = Crc32c.crc32c(&bytes);
+        let mut flipped = bytes.clone();
+        flipped[1234] ^= 0x01;
+        for (w, b) in [
+            (window(&bytes, crc ^ 1), bytes.clone()),
+            (window(&flipped, crc), flipped.clone()),
+        ] {
+            let e = check_window_bytes(&w, &b, Hop::CrossMachine).expect_err("refused");
+            assert_eq!(e.code, err::ERR_MALFORMED_MESSAGE);
+            assert!(check_window(&w, Hop::CrossMachine).is_err());
+        }
+        assert!(check_window_bytes(&window(&bytes, crc), &bytes, Hop::CrossMachine).is_ok());
+        assert!(check_window(&window(&bytes, crc), Hop::CrossMachine).is_ok());
+    }
+
+    /// The same-machine hop. ALLOW: a window is passed on without the lb recomputing its CRC (storage verified it
+    /// against the stored record before posting), so even a CRC that would not match is not re-checked here. DENY: the
+    /// check that remains, the window's length against its bytes, still refuses a short, long or missing window.
+    #[test]
+    fn the_same_machine_hop_skips_only_the_crc() {
+        let bytes = vec![0xAB; 1000];
+        let crc = Crc32c.crc32c(&bytes);
+        assert!(check_window_bytes(&window(&bytes, crc), &bytes, Hop::SameMachine).is_ok());
+        assert!(
+            check_window_bytes(&window(&bytes, crc ^ 0xFFFF), &bytes, Hop::SameMachine).is_ok()
+        );
+        let w = window(&bytes, crc);
+        for b in [&bytes[..999], &[0xAB; 1001][..], &[][..]] {
+            let e = check_window_bytes(&w, b, Hop::SameMachine).expect_err("length refused");
+            assert_eq!(e.code, err::ERR_MALFORMED_MESSAGE);
+        }
+        assert!(!Hop::SameMachine.verifies_window_crc());
+        assert!(Hop::CrossMachine.verifies_window_crc());
     }
 }

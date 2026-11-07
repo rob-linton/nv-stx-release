@@ -12,11 +12,33 @@
 //!   `Development`), one `LocalOnly` batch persists the `0x8013` floor advance, the `0x8050` record `Development` at
 //!   epoch + 1 and the `dev.mode.enable` audit record (one `fdatasync`), and only after it is durable does the state
 //!   become `Development`. A failed batch restores the earlier state and answers the persistence code; nothing is 2xx.
-//! - **Disable** (`Development` only): one batch persists `Disabling` at epoch + 1 first (INV-DEP-18), with its floor
-//!   advance and its `dev.mode.disable` record; the state is then `Disabling`. The rest of the §3.21 disable sequence
-//!   (fence the roles, stop debugging, revoke development capabilities, mark unsigned installations ineligible,
-//!   detach the disposable data, then `ProductionIneligible`) is S1.8 task 7, the next PR: this one never reaches or
-//!   claims `ProductionIneligible`. A node in `Disabling` keeps the production verification policy.
+//! - **Disable** (`Development` only; S1.8 task 7): one batch persists `Disabling` at epoch + 1 first (INV-DEP-18),
+//!   with its floor advance and its `dev.mode.disable` record; the state is then `Disabling`. In the same request the
+//!   §3.21 disable sequence runs ([`DISABLE_STEPS`], in order, under the state's write lock), and a second batch
+//!   persists `ProductionIneligible` at the same epoch (ruling R1: epoch + 1 at every enable and every disable, not per
+//!   step) with its floor advance and its `dev.mode.ineligible` record. The request answers 202 with the view. A
+//!   failed second batch answers its persistence code and leaves the node in `Disabling`, which keeps the production
+//!   verification policy and refuses an enable (`transition_not_allowed`, ruling R7); an agent that starts in
+//!   `Disabling` runs the sequence again (every step is idempotent) and reaches `ProductionIneligible` (ruling R5), so
+//!   an interrupted disable never reports `Production`. `ProductionIneligible` is requalification pending: management
+//!   and recovery only, never production-eligible (DEV-4 requalifies).
+//! - **The steps today** (ruling R4): this build has no role service or supervisor channel (no `FenceEpoch` to send), no
+//!   debugger, `debug-tool` installation or test job, no development session, `DevBinding`, `DebugGrant` or console
+//!   channel, no transfer and no attached disposable data or key context, so each of those steps is a logged no-op
+//!   naming that build fact; "mark unsigned installations ineligible" is derived, never written (ruling R2,
+//!   [`crate::mgmt::package`]). `revoke_development_capabilities` has one real effect, the destruction of the
+//!   development root (S1.8 task 5, below). No step claims a revocation that did not happen.
+//! - **The development root** (SEAM-13 OD-ID-17 (c); S1.8 task 5, the SEAM-13 owner's rulings Q1-Q5). The card's
+//!   `dev-<id>` issuing CA ([`nv_stx_identity::cert::dev_root`]) lives in [`DEV_IDENTITY_DIR`] (0700, files 0600, owner
+//!   the agent's uid). It is created in the enable's effects only after the epoch + 1 `0x8050` batch is durable, held
+//!   while the node is in `Development`, reloaded from the store by an agent that starts in `Development`, and
+//!   destroyed (unlink each file, `rmdir` the store, `fsync` its parent) by the disable step
+//!   `revoke_development_capabilities`, before
+//!   `ProductionIneligible` is persisted. A root that cannot be created or reloaded in `Development` is a typed fault
+//!   ([`RootFault`]): the node stays in `Development` (the mode record is durable and is never rolled back) and
+//!   issuance is refused ([`DevMode::dev_root`]) until the next entry creates a new root. No route or CLI issues
+//!   leaves in this build (no DEV-0 caller); the status view carries no root field (SEAM-17 §3.18.3 has none), so the
+//!   trust domain and the root's SHA-256 fingerprint are logged at creation and at reload.
 //! - **Lock order.** The state's lock, then the floors' (then the journal). A package verification takes the state's
 //!   read lock after its own lock and holds it across its stale-epoch check and its append, so a transition can never
 //!   land between the two.
@@ -41,12 +63,15 @@ pub(crate) mod audit;
 pub(crate) mod tests;
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::devmode_record::DevelopmentModeRecord;
 use nv_stx_errors::{ErrorCode, err, id, mgt};
+use nv_stx_identity::cert::IssueTime;
+use nv_stx_identity::cert::dev_root::{DevRoot, DevRootError};
 use nv_stx_identity::floors::{FloorError, FloorStore};
 use nv_stx_package::verify::AdmissionMode;
 use nv_stx_types::generation::DevelopmentEpoch;
@@ -75,6 +100,87 @@ pub(crate) const TRANSITION_NOT_ALLOWED: &str = "transition_not_allowed";
 pub(crate) const MAX_TEXT_BYTES: usize = 256;
 /// The history tail the status view carries.
 const HISTORY_TAIL: usize = 16;
+/// The SEAM-19 §3.21 disable sequence between the durable `Disabling` record and `ProductionIneligible`, in its order,
+/// each step with the effect it has in this build (S1.8 task 7, ruling R4). A later PR that adds an effect replaces its
+/// step's no-op in [`DevMode::disable_step`]; the status view names these as the transition's remaining steps.
+pub(crate) const DISABLE_STEPS: [(&str, &str); 6] = [
+    (
+        "fence_roles",
+        "no-op: no role service and no supervisor channel under this agent, so no FenceEpoch to send",
+    ),
+    (
+        "stop_debug_attachments",
+        "no-op: no debugger, no installed debug-tool artifact and no test job in this build",
+    ),
+    (
+        "revoke_development_capabilities",
+        "destroys the development root (SEAM-13 OD-ID-17: unlink its files, then fsync the directory); no development \
+         session, DevBinding, DebugGrant or console channel exists in this build",
+    ),
+    (
+        "drain_transfers",
+        "no-op: no transfer and no registered memory under this agent",
+    ),
+    (
+        "mark_unsigned_ineligible",
+        "derived: a development-verified staged artifact is eligible only in Development at its epoch, so it is \
+         ineligible from the Disabling record on; nothing is rewritten",
+    ),
+    (
+        "detach_disposable_data",
+        "no-op: the disposable data area is validated and logged at enable, never attached; no key context exists",
+    ),
+];
+
+/// Where the development root lives on a card: inside the agent's own StateDirectory (`/var/lib/nv-stx/agent`, 0700
+/// `nvstx-agent`, writable under `ProtectSystem=strict` with no provisioning), as `dev-identity/` (0700, files 0600).
+/// The store exists only while a root does: created at enable after the durable batch, removed (directory included)
+/// at disable before `ProductionIneligible`, and removed at start outside development mode (SEAM-13 OD-ID-17 Q1 as
+/// changed by its owner on 7 November 2026; XO ruling (a) the same day: `/var/lib/nv-stx/dev/` would need provisioning
+/// that `prepare` cannot do without breaking SEAM-19 §3.9's "exists only in development mode"). It is not part of
+/// any agent state export or backup set (none exists in this build). A `bed-probe-root` build with a state root uses
+/// `<state root>/dev-identity`.
+pub(crate) const DEV_IDENTITY_DIR: &str = "/var/lib/nv-stx/agent/dev-identity";
+
+/// Why the agent holds no usable development root while in `Development` (module doc, "The development root").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootFault {
+    /// The store holds no root (a creation that failed before any file, or files removed behind the agent).
+    Missing,
+    /// A partial or damaged root, never repaired.
+    Corrupt,
+    /// The store could not be used: permissions, owner, a filesystem or CSPRNG failure.
+    Unavailable,
+}
+
+impl RootFault {
+    fn of(e: &DevRootError) -> Self {
+        match e {
+            DevRootError::Missing => RootFault::Missing,
+            DevRootError::Corrupt(_) => RootFault::Corrupt,
+            _ => RootFault::Unavailable,
+        }
+    }
+}
+
+/// The development root as the agent holds it.
+enum RootSlot {
+    /// Not in `Development`: no root is held.
+    Absent,
+    /// The root of the current `Development` entry.
+    Ready(Arc<DevRoot>),
+    /// In `Development` without a usable root: issuance is refused, the node stays in `Development`.
+    Faulted(RootFault),
+}
+
+/// Why [`DevMode::dev_root`] refuses issuance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootRefusal {
+    /// The node is not in `Development` (a `dev-*` leaf is issued in no other state).
+    NotInDevelopment,
+    /// In `Development`, but the root is missing or damaged.
+    Fault(RootFault),
+}
 
 /// The node's mode and epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +302,8 @@ pub(crate) struct DevMode {
     dedicated_card: bool,
     origin: Instant,
     wall_origin_ms: u64,
+    dev_identity: PathBuf,
+    root: Mutex<RootSlot>,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -229,6 +337,12 @@ impl DevMode {
     /// The state machine over the node's host journal and identity floors, in the state the journal's `0x8050` records
     /// persist; `dedicated_card` is node.toml's `[development] dedicated_card`.
     ///
+    /// A node found in `Disabling` (a disable interrupted before its `ProductionIneligible` batch) resumes the disable
+    /// sequence here, before any request is served (S1.8 task 7, ruling R5); if that fails it stays in `Disabling`, with
+    /// the production policy, and the failure is logged. A node found in `Development` reloads its development root
+    /// from `dev_identity` ([`DEV_IDENTITY_DIR`] on a card); a missing or damaged root is a [`RootFault`], logged, and
+    /// the node stays in `Development` with issuance refused.
+    ///
     /// # Errors
     /// The floor reader's refusal of the `0x8050` history (the identity start refuses the same journal first), or
     /// `Unavailable` for a poisoned journal lock.
@@ -238,12 +352,16 @@ impl DevMode {
         node: [u8; 16],
         dedicated_card: bool,
         wall_origin_ms: u64,
+        dev_identity: PathBuf,
     ) -> Result<Self, FloorError> {
-        let (mode, epoch) = {
+        let ((mode, epoch), actor_uid) = {
             let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
-            persisted_mode(j.frames())?
+            let last_actor = mode_records(j.frames())?
+                .last()
+                .map_or(0, |(_, r)| r.actor_uid);
+            (persisted_mode(j.frames())?, last_actor)
         };
-        Ok(Self {
+        let dev = Self {
             cell: RwLock::new(ModeState { mode, epoch }),
             floors,
             journal,
@@ -251,7 +369,201 @@ impl DevMode {
             dedicated_card,
             origin: Instant::now(),
             wall_origin_ms,
-        })
+            dev_identity,
+            root: Mutex::new(RootSlot::Absent),
+        };
+        match mode {
+            NodeMode::Disabling => dev.resume_disable(actor_uid),
+            NodeMode::Development => dev.reload_root(),
+            _ => dev.remove_stray_root(),
+        }
+        Ok(dev)
+    }
+
+    /// Crash safety (the SEAM-13 owner's condition of 7 November 2026): an agent starting in a mode other than
+    /// `Development` or `Disabling` removes a development root store it finds (a crash between the enable batch and
+    /// a later removal, an older agent's leftover, a restored state tree) with the same sequence as the disable step,
+    /// and logs one warning. It runs inside `open`, before any request is served or any key is read. A failed removal
+    /// is logged; the root is never loaded or used outside `Development` either way (`dev_root` refuses).
+    fn remove_stray_root(&self) {
+        if std::fs::symlink_metadata(&self.dev_identity).is_err() {
+            return;
+        }
+        match DevRoot::destroy(&self.dev_identity) {
+            Ok(removed) => tracing::warn!(
+                f.files_removed = removed,
+                "development mode: a development root store was found outside development mode and removed \
+                 (SEAM-13 OD-ID-17)"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "development mode: a development root store was found outside development mode and could not be \
+                 removed; it is never used outside development"
+            ),
+        }
+    }
+
+    fn root_slot(&self) -> MutexGuard<'_, RootSlot> {
+        // the slot is replaced whole, never left half-written, so a poisoned lock still holds a real slot
+        self.root.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a root that is now held (created or reloaded), logging its trust domain and fingerprint: the status of
+    /// the root, since the SEAM-17 §3.18.3 view has no field for it.
+    fn hold_root(&self, root: DevRoot, how: &'static str) {
+        tracing::info!(
+            f.trust_domain = root.trust_domain(),
+            f.root_sha256 = root.fingerprint_hex().as_str(),
+            f.root_not_after = root.not_after(),
+            f.how = how,
+            "development mode: development root held (SEAM-13 OD-ID-17)"
+        );
+        *self.root_slot() = RootSlot::Ready(Arc::new(root));
+    }
+
+    /// Records a root fault in `Development`: logged, issuance refused, the node stays in `Development`.
+    fn fault_root(&self, e: &DevRootError, how: &'static str) {
+        let fault = RootFault::of(e);
+        tracing::warn!(
+            f.how = how,
+            f.fault = ?fault,
+            error = %e,
+            "development mode: no usable development root; the node stays in development and issuance is refused \
+             until the next entry"
+        );
+        *self.root_slot() = RootSlot::Faulted(fault);
+    }
+
+    /// An agent starting in `Development` reloads the root of the current entry from its store.
+    fn reload_root(&self) {
+        match DevRoot::load(&self.dev_identity) {
+            Ok(r) => self.hold_root(r, "reloaded"),
+            Err(e) => self.fault_root(&e, "reload"),
+        }
+    }
+
+    /// The development root that issues `dev-*` leaves, or why issuance is refused: the one gate a later issuing route
+    /// or channel verb must pass (SEAM-13 OD-ID-17). The caller holds no lock of this state machine; this takes the
+    /// state's read lock, then the root's, as every other path does (module doc, "Lock order").
+    ///
+    /// # Errors
+    /// [`RootRefusal::NotInDevelopment`] outside `Development`; [`RootRefusal::Fault`] when the root is missing or
+    /// damaged.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "S1.8 task 5: no DEV-0 route or CLI issues dev leaves; the issuing API is exercised by tests"
+        )
+    )]
+    pub(crate) fn dev_root(&self) -> Result<Arc<DevRoot>, RootRefusal> {
+        let state = self.read();
+        // SEAM-13 INV-ID-17: a dev-* leaf is issued only in Development, never in a production or transitional state
+        if state.mode != NodeMode::Development {
+            return Err(RootRefusal::NotInDevelopment);
+        }
+        match &*self.root_slot() {
+            RootSlot::Ready(r) => Ok(Arc::clone(r)),
+            RootSlot::Faulted(f) => Err(RootRefusal::Fault(*f)),
+            RootSlot::Absent => Err(RootRefusal::Fault(RootFault::Missing)),
+        }
+    }
+
+    /// The disable step's effect: the development root's files are unlinked and the directory `fsync`ed (SEAM-13
+    /// OD-ID-17 ruling Q1), before `ProductionIneligible`. Idempotent, so a resumed disable runs it again.
+    fn destroy_root(&self) -> Result<(), ErrorCode> {
+        *self.root_slot() = RootSlot::Absent;
+        match DevRoot::destroy(&self.dev_identity) {
+            Ok(removed) => {
+                tracing::info!(
+                    f.files_removed = removed,
+                    "development mode: the development root was destroyed (SEAM-13 OD-ID-17)"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "development mode: the development root could not be destroyed; the node stays disabling"
+                );
+                Err(mgt::MGT_LOCAL_PERSIST_FAILED)
+            }
+        }
+    }
+
+    /// The caller's wall-clock seconds, from the start's wall origin and the monotonic clock (the same source as the
+    /// audit stamps; the agent has no SEAM-06 trusted time yet).
+    fn now_s(&self) -> u64 {
+        let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.wall_origin_ms.saturating_add(ms) / 1000
+    }
+
+    /// Ruling R5: the interrupted disable's sequence, run again by the agent at start (every step is idempotent); the
+    /// `ProductionIneligible` record names the `Disabling` record's actor, its audit record the agent.
+    fn resume_disable(&self, actor_uid: u32) {
+        let mut cell = self.write();
+        let peer = Peer {
+            uid: actor_uid,
+            gid: 0,
+            pid: 0,
+        };
+        match self.finish_disable(&mut cell, peer, true) {
+            Ok(s) => tracing::info!(
+                f.development_epoch = s.epoch.get(),
+                "development mode: the interrupted disable resumed at start and reached production_ineligible"
+            ),
+            Err(e) => tracing::warn!(
+                f.development_epoch = cell.epoch.get(),
+                error = ?e,
+                "development mode: the interrupted disable did not complete at start; the node stays disabling \
+                 (production policy, enable refused)"
+            ),
+        }
+    }
+
+    /// One step of the disable sequence ([`DISABLE_STEPS`]): its effect, or the build fact that makes it a no-op.
+    ///
+    /// # Errors
+    /// The code a failed effect renders; the node then stays in `Disabling`. In this build only the destruction of the
+    /// development root can fail (`MGT_LOCAL_PERSIST_FAILED`); the next PRs' effects, fencing and the debugger stop,
+    /// can too.
+    fn disable_step(&self, step: &str, effect: &str) -> Result<(), ErrorCode> {
+        tracing::info!(
+            f.step = step,
+            f.effect = effect,
+            "development mode: disable sequence step"
+        );
+        match step {
+            "revoke_development_capabilities" => self.destroy_root(),
+            _ => Ok(()),
+        }
+    }
+
+    /// The disable sequence after `Disabling` is durable (module doc, "Disable"): every step in order, then the
+    /// `ProductionIneligible` record at the `Disabling` record's epoch, its floor advance and its `dev.mode.ineligible`
+    /// record in one batch. On any failure `cell` stays `Disabling`.
+    fn finish_disable(
+        &self,
+        cell: &mut ModeState,
+        peer: Peer,
+        by_agent: bool,
+    ) -> Result<ModeState, Refused> {
+        let before = *cell;
+        if before.mode != NodeMode::Disabling {
+            return Err(Refused::Code(err::ERR_INTERNAL));
+        }
+        for (step, effect) in DISABLE_STEPS {
+            self.disable_step(step, effect).map_err(Refused::Code)?;
+        }
+        // SEAM-19 INV-DEP-18: the disable ends production-ineligible at the Disabling record's epoch (ruling R1), never
+        // Production; only requalification and a fresh admission leave it (DEV-4)
+        let rec = DevelopmentModeRecord {
+            mode: NodeMode::ProductionIneligible,
+            development_epoch: before.epoch,
+            actor_uid: peer.uid,
+            actor_tty: None,
+        };
+        self.persist(cell, before, &rec, DevEvent::Ineligible { by_agent }, peer)
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, ModeState> {
@@ -491,6 +803,12 @@ impl DevMode {
             DevEvent::Enabled { epoch: next },
             peer,
         )?;
+        // SEAM-13 OD-ID-17: the development root is created only once the epoch + 1 record is durable (ruling Q1); a
+        // failure is a root fault in Development, never a rollback of the durable transition
+        match DevRoot::create(&self.dev_identity, IssueTime(self.now_s())) {
+            Ok(r) => self.hold_root(r, "created"),
+            Err(e) => self.fault_root(&e, "create"),
+        }
         tracing::info!(
             f.uid = peer.uid,
             f.development_epoch = next.get(),
@@ -501,10 +819,11 @@ impl DevMode {
         Ok(after)
     }
 
-    /// `development disable` from `peer` (uid 0): module doc, "Disable".
+    /// `development disable` from `peer` (uid 0): module doc, "Disable". On success the state is `ProductionIneligible`.
     ///
     /// # Errors
-    /// [`Refused::NotInDevelopment`] outside `Development`; the persistence failure.
+    /// [`Refused::NotInDevelopment`] outside `Development`; the persistence failure of either batch (after the first
+    /// is durable, a failure leaves the node in `Disabling`, which a restart resumes).
     pub(crate) fn disable(&self, peer: Peer, reason: &str) -> Result<ModeState, Refused> {
         let mut cell = self.write();
         let before = *cell;
@@ -519,19 +838,34 @@ impl DevMode {
         else {
             return Err(Refused::Code(err::ERR_INTERNAL));
         };
-        // SEAM-19 INV-DEP-18: Disabling with epoch + 1 is persisted first, before any fencing (task 7, the next PR)
+        // SEAM-19 INV-DEP-18: Disabling with epoch + 1 is persisted first, before any step of the sequence
         let rec = DevelopmentModeRecord {
             mode: NodeMode::Disabling,
             development_epoch: next,
             actor_uid: peer.uid,
             actor_tty: None,
         };
-        let after = self.persist(&mut cell, before, &rec, DevEvent::Disabled, peer)?;
+        self.persist(&mut cell, before, &rec, DevEvent::Disabled, peer)?;
         tracing::info!(
             f.uid = peer.uid,
             f.development_epoch = next.get(),
             f.reason = reason,
-            "development mode disabling (local root, agent.admin.local); the disable sequence's revocations are owed"
+            "development mode disabling (local root, agent.admin.local)"
+        );
+        // ruling R5: the sequence runs in this request, right after the Disabling batch is durable
+        let after = self
+            .finish_disable(&mut cell, peer, false)
+            .inspect_err(|e| {
+                tracing::warn!(
+                    f.development_epoch = next.get(),
+                    error = ?e,
+                    "development mode: the disable sequence did not complete; the node stays disabling and a restart \
+                     resumes it"
+                );
+            })?;
+        tracing::info!(
+            f.development_epoch = next.get(),
+            "development mode: production_ineligible (requalification pending)"
         );
         Ok(after)
     }
@@ -562,15 +896,10 @@ impl DevMode {
                 journal_seq: seq.to_string(),
             })
             .collect();
+        // a node in Disabling owes the whole sequence (its steps are not persisted; a restart runs them all again)
         let transition = (state.mode == NodeMode::Disabling).then(|| TransitionView {
             step: NodeMode::Disabling,
-            remaining: vec![
-                "fence_roles",
-                "stop_debug_attachments",
-                "revoke_development_capabilities",
-                "mark_unsigned_ineligible",
-                "detach_disposable_data",
-            ],
+            remaining: DISABLE_STEPS.iter().map(|(s, _)| *s).collect(),
         });
         let reentry_requirements = if entered {
             [

@@ -56,6 +56,8 @@ use crate::exec::put::{
 const PERMIT_VECTORS: &str = include_str!("../../tests/vectors/put-permit-v1.txt");
 /// FIPS 180-2: SHA-256 of the empty message.
 const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// FIPS 180-2 Appendix B.1: SHA-256 ("abc").
+const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 /// RFC 1321 §A.5: MD5 ("") .
 const MD5_EMPTY: &str = "d41d8cd98f00b204e9800998ecf8427e";
 /// The caller's `Last-Modified` time (D9-4 reads it from SEAM-06 trusted time; `PutExec` reads no clock).
@@ -959,7 +961,15 @@ fn deny_permit_scope() {
 /// generation, F3): `Binding`, 15, before the MAC.
 #[test]
 fn deny_permit_binding_fields() {
-    let rows: [fn(&mut px::FinalValidationPermit); 7] = [
+    let rows: [fn(&mut px::FinalValidationPermit); 8] = [
+        // bit 18: an alg-2 permit on a dispatch that declared SHA-256, under a valid MAC
+        |p| {
+            p.digest = Some(px::Digest {
+                alg: nv_stx_rpc::exec::DIGEST_CRC32C,
+                value: nv_stx_format::crc32c::crc32c(b"abc").to_be_bytes().to_vec(),
+            });
+            sign_permit(p, &permit_key()).unwrap();
+        },
         |p| {
             p.target = Some(px::PermitTarget {
                 kind: Some(px::permit_target::Kind::Put(px::PermitPut {
@@ -982,6 +992,116 @@ fn deny_permit_binding_fields() {
             PERMIT_MISMATCH_INTERIM,
         );
     }
+}
+
+/// An alg-2 (CRC-32C, SEAM-08 bit 18) PUT of 3 bytes: an unsigned `UNSIGNED-PAYLOAD` dispatch declaring
+/// `digest_alg` 2 with bit 18 required, admitted on a session that negotiated it.
+fn open_crc32c<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
+    let g = reserve_write(fx, A, 1);
+    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    let set = negotiated().with(Feature::PERMIT_CRC32C);
+    env.required = Some(set.into());
+    let d = dmut(&mut env);
+    d.transport.as_mut().unwrap().digest_alg = nv_stx_rpc::exec::DIGEST_CRC32C;
+    let ev = d.evidence.as_mut().unwrap();
+    ev.method = b"PUT".to_vec();
+    ev.signed_header_names
+        .push(b"x-amz-content-sha256".to_vec());
+    ev.signed_header_values.push(b"UNSIGNED-PAYLOAD".to_vec());
+    let Ok(ExecRequest::Dispatch(d, kind)) = validate_envelope(&env, set) else {
+        panic!("a valid alg-2 Dispatch");
+    };
+    let live = fx.live.clone();
+    let source: AuthoritySource<'_> = live.as_deref().map(|l| l as &dyn ExecAuthority);
+    let at = fx.at(1);
+    let a = admitted(admit(&mut fx.s, source, &env, d, kind, at));
+    assert_eq!(a.digest_alg, nv_stx_rpc::exec::DIGEST_CRC32C);
+    accept(fx, a, store, Seq(0xC1))
+}
+
+/// Posts `windows` in order, each with its own CRC-32C (route_put's `window_ok` verified it), then `StreamEnd`.
+fn send_windows(fx: &Fx, put: &mut Put<'_>, windows: &[&[u8]]) {
+    let mut at = 0u64;
+    for (seq, w) in windows.iter().enumerate() {
+        let posted = px::WindowPosted {
+            seq: seq as u32,
+            logical_offset: at,
+            len: w.len() as u32,
+            crc32c: nv_stx_format::crc32c::crc32c(w),
+            ..px::WindowPosted::default()
+        };
+        block_on(put.window(&fx.s, &posted, w, fx.at(2))).unwrap();
+        at += w.len() as u64;
+    }
+    put.stream_end(&fx.s, &px::StreamEnd { total_len: at }, fx.at(2))
+        .unwrap();
+}
+
+/// The lb's alg-2 permit for the bytes its validator decoded: `crc` = their CRC-32C, signed under the session key.
+fn permit_crc32c(crc: u32) -> px::FinalValidationPermit {
+    let mut p = permit_abc();
+    p.digest = Some(px::Digest {
+        alg: nv_stx_rpc::exec::DIGEST_CRC32C,
+        value: crc.to_be_bytes().to_vec(),
+    });
+    sign_permit(&mut p, &permit_key()).unwrap();
+    p
+}
+
+/// PRESERVE (bit 18): "abc" posted as "ab" + "c" with the lb's CRC-32C of "abc" commits once. The worker matched the
+/// combine of its verified window CRCs, and the version's digest is still the engine's own SHA-256 of "abc".
+/// DENY on the same fixture: the lb decoded "abc", but storage received the windows swapped ("c" + "ab"), a window
+/// duplicated in place of another ("ab" + "a") or a changed byte ("ab" + "d"), each window with a correct CRC of its
+/// own bytes: `OwnDigest`, 15, nothing published.
+#[test]
+fn crc32c_permit_matches_the_combined_window_crcs_and_refuses_reordered_or_changed_bytes() {
+    let want = nv_stx_format::crc32c::crc32c(b"abc");
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open_crc32c(&mut fx, &store);
+    send_windows(&fx, &mut put, &[b"ab", b"c"]);
+    let c = completed(run(&fx, &mut put, &permit_crc32c(want), &publisher));
+    assert_eq!(committed_put(&c).commit_id, vec![0xC1; 16]);
+    let seen = publisher.seen.borrow();
+    assert_eq!(seen.len(), 1);
+    // FIPS 180-2's SHA-256("abc"), the engine's own: an alg-2 permit never replaces what the version records
+    assert_eq!(seen[0].digest.to_vec(), unhex(SHA256_ABC));
+    assert_eq!(seen[0].len, 3);
+    drop(seen);
+
+    for windows in [&[&b"c"[..], b"ab"][..], &[b"ab", b"a"], &[b"ab", b"d"]] {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open_crc32c(&mut fx, &store);
+        send_windows(&fx, &mut put, windows);
+        refused(
+            run(&fx, &mut put, &permit_crc32c(want), &publisher),
+            PutCheck::OwnDigest,
+            RpcStatus::PermitMismatch,
+            PERMIT_MISMATCH_INTERIM,
+        );
+        nothing_published(&put, &publisher);
+    }
+}
+
+/// DENY (bit 18): on an alg-2 dispatch, a SHA-256 permit (even the oracle's, for the right bytes) is a binding refusal:
+/// the permit's algorithm is the dispatch's, never the permit's own choice.
+#[test]
+fn crc32c_dispatch_refuses_a_sha256_permit() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open_crc32c(&mut fx, &store);
+    send_windows(&fx, &mut put, &[b"abc"]);
+    refused(
+        run(&fx, &mut put, &permit_abc(), &publisher),
+        PutCheck::Binding,
+        RpcStatus::PermitMismatch,
+        PERMIT_MISMATCH_INTERIM,
+    );
+    nothing_published(&put, &publisher);
 }
 
 /// DENY (M7b's target: `check` would move to `Verdict`): a digest that is not the worker's own under a valid MAC, both
@@ -1948,6 +2068,40 @@ fn preserve_rerun_after_ttl_with_the_entry_held() {
     let late = fx.at(40_000);
     completed(run_at(&fx, &mut put, &permit_abc(), &publisher, late));
     assert_eq!(fx.s.seen.len(), 1);
+}
+
+/// PRESERVE (SEAM-14 step 4 at the head only; the SEAM-14 owner nv-stx7's condition on the lb's 5 s object-token
+/// TTL, 7 November 2026): a PUT whose token lives 5 s (`DATA_TOKEN_TTL_MS`) publishes when its permit arrives 5 s + 1 ms
+/// after the Dispatch head: the PUBLISH re-run never repeats step 4. The head refuses the same token at that time, so
+/// the token really is a 5 s one.
+#[test]
+fn preserve_a_5s_token_publishes_after_its_ttl() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open_with(
+        &mut fx,
+        &store,
+        v("token-put-stage-a-ttl5s"),
+        3,
+        1,
+        Seq(0xC1),
+    );
+    send(&fx, &mut put, b"abc");
+    let late = fx.at(5_002);
+    completed(run_at(&fx, &mut put, &permit_abc(), &publisher, late));
+    assert_eq!(publisher.count(), 1);
+    let g = fx.reserve_class(A, 2, 2, late).unwrap().grant_id;
+    let mut env = put_with(
+        A,
+        &lb_put_claim(A),
+        v("token-put-stage-a-ttl5s"),
+        GEN,
+        Some(3),
+        g,
+    );
+    set_attempt(&mut env, 2);
+    deny_capability(fx.admit(&env, late));
 }
 
 /// PRESERVE (ii) (M22's red test): the entry has been reclaimed and the one-entry table refilled with a live entry (a

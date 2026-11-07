@@ -382,12 +382,33 @@ pub struct ReadTarget {
     /// `ObjectKey` bytes, exactly as signed.
     #[prost(bytes = "vec", tag = "2")]
     pub key: Vec<u8>,
-    /// 16-byte `InternalGenerationId`.
+    /// 16-byte `InternalGenerationId`; B3: empty for an unresolved read of the current version.
     #[prost(bytes = "vec", tag = "3")]
     pub generation: Vec<u8>,
-    /// The range; absent for the whole object.
+    /// The absolute range; absent for the whole object. The proto's `oneof span` with `range_spec`: mirrored as two
+    /// fields (the same wire), at most one present (`validate_target`).
     #[prost(message, optional, tag = "4")]
     pub range: Option<ByteRange>,
+    /// B3: the S3 Range as sent, resolved by the worker (unresolved reads only).
+    #[prost(message, optional, tag = "5")]
+    pub range_spec: Option<RangeSpec>,
+    /// B3: an `If-Match` ETag, at most 64 bytes; empty for none.
+    #[prost(bytes = "vec", tag = "6")]
+    pub if_match: Vec<u8>,
+}
+
+/// B3: one S3 byte range before resolution.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct RangeSpec {
+    /// The first byte (`bytes=first-[last]`).
+    #[prost(uint64, optional, tag = "1")]
+    pub first: Option<u64>,
+    /// The inclusive last byte; absent with `first` = to the end.
+    #[prost(uint64, optional, tag = "2")]
+    pub last: Option<u64>,
+    /// The suffix length (`bytes=-n`), alone.
+    #[prost(uint64, optional, tag = "3")]
+    pub suffix_len: Option<u64>,
 }
 
 /// A PUT target.
@@ -787,6 +808,18 @@ pub struct HeadConfirm {
     /// `ETag` bytes.
     #[prost(bytes = "vec", tag = "4")]
     pub etag: Vec<u8>,
+    /// B3: 16-byte `PublicVersionId`; empty for the null version.
+    #[prost(bytes = "vec", tag = "5")]
+    pub public_version: Vec<u8>,
+    /// B3: the version's commit time, Unix ms.
+    #[prost(uint64, tag = "6")]
+    pub last_modified_ms: u64,
+    /// B3: `Content-Type`, at most 1,024 bytes (`exec::MAX_CONTENT_TYPE`).
+    #[prost(string, tag = "7")]
+    pub content_type: String,
+    /// B3: the bytes served; absent for the whole object.
+    #[prost(message, optional, tag = "8")]
+    pub served: Option<ByteRange>,
 }
 
 /// The local payload-channel token.

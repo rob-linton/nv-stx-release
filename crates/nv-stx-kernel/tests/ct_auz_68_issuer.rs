@@ -34,8 +34,9 @@ use nv_stx_kernel::authority::{
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_types::ActionId;
 use nv_stx_types::context::{
-    AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
-    EndpointBinding, ObjectTarget, OperationCode, RequestContext, StorageFormatVersion,
+    AccessClass, AdmissionRef, BoundGeneration, BucketContext, BucketEncryptionSummary,
+    EncryptionSummary, EndpointBinding, ObjectTarget, OperationCode, RequestContext,
+    StorageFormatVersion,
 };
 use nv_stx_types::generation::{
     AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
@@ -432,11 +433,12 @@ fn at_holder(
     key: &SessionCapKey,
     holder_generation: u64,
     object: &ObjectIdentity,
-    generation: InternalGenerationId,
+    generation: impl Into<BoundGeneration>,
     range: ByteRange,
     operation: OperationCode,
     ops: CapOps,
 ) -> Result<VerifiedCapability, Refusal> {
+    let generation = generation.into();
     verify(
         token,
         &HolderContext {
@@ -615,7 +617,7 @@ fn ct_auz_68_a_get_token_verifies_at_its_holder_and_binds_the_context() {
     assert_eq!((h.ttl_ms, h.issued_at_ms, h.renewable), (30_000, 0, false));
     assert_eq!(b.binding.object, object(NS));
     assert_eq!(b.binding.object.bucket.ns, *ctx.scope());
-    assert_eq!(b.binding.generation, generation());
+    assert_eq!(b.binding.generation, generation().into());
     assert_eq!(b.binding.range, range(0, 512));
     assert_eq!(b.binding.operation, ctx.operation());
     assert_eq!(b.binding.worker, storage());
@@ -724,10 +726,7 @@ fn ct_auz_68_a_put_token_binds_the_write_generation() {
     };
     for need in [CapOps::STAGE, CapOps::PUBLISH] {
         let v = at(generation(), need).unwrap();
-        assert_eq!(
-            v.body().binding.generation.as_bytes(),
-            generation().as_bytes()
-        );
+        assert_eq!(v.body().binding.generation, generation().into());
         assert_eq!(v.body().binding.object, object(NS));
     }
     assert_eq!(
@@ -743,14 +742,15 @@ fn ct_auz_68_a_put_token_binds_the_write_generation() {
 
 // ---- K1: the object and version come only from the context ----
 
-/// DENY: a read kind from an unresolved context, with or without a write generation (the caller cannot pick the
-/// version a read token names), and a read kind with a write generation on a resolved context. PRESERVE: the resolved
-/// context's token binds `ctx.object_version()` exactly.
+/// DENY: a read kind from an unresolved context with a write generation (the caller cannot pick the version a read
+/// token names), and a read kind with a write generation on a resolved context. PRESERVE: the resolved context's token
+/// binds `ctx.object_version()` exactly. (An unresolved `Current` GET with no generation at all is B3's unbound form,
+/// `ct_auz_68_b3_an_unresolved_current_get_binds_no_generation`.)
 #[test]
 fn ct_auz_68_reads_bind_only_the_resolved_version() {
     let g = guards();
     let unresolved = Spec::get().unresolved();
-    for wg in [None, Some(generation()), Some(tid(5))] {
+    for wg in [Some(generation()), Some(tid(5))] {
         refused(
             &request(
                 &unresolved,
@@ -796,7 +796,142 @@ fn ct_auz_68_reads_bind_only_the_resolved_version() {
     )
     .unwrap();
     assert_eq!(&v.body().binding.object, version.object());
-    assert_eq!(v.body().binding.generation, version.generation());
+    assert_eq!(v.body().binding.generation, version.generation().into());
+}
+
+/// B3 (XO GO, SEAM-02 row; conditions (1), (2) and (4)). PRESERVE: an unresolved `Current` GET with no read generation
+/// issues an `ObjectRead` that binds the context's object, `UnresolvedCurrent` and the requested range [0, u64::MAX),
+/// and the holder admits it for an unresolved request of any range of that object. DENY (1): the same token presented
+/// for a named generation, and an unresolved GET of a named version (no generation, a versionId selector). DENY (2): a
+/// HEAD and a DELETE without a generation, and a resolved token presented for an unresolved request. DENY (4): the
+/// unbound token for another key or another operation.
+#[test]
+fn ct_auz_68_b3_an_unresolved_current_get_binds_no_generation() {
+    let g = guards();
+    let all = range(0, u64::MAX);
+    // (4): K8 still holds, so the unbound token never widens a context's authorized range
+    let bounded = Spec::get().unresolved();
+    refused(
+        &IssueRequest {
+            range: all,
+            ..read_request(&bounded, &g, CapKind::ObjectRead, CapOps::READ, None)
+        },
+        "an unbound range wider than the context's",
+    );
+    let unresolved = Spec {
+        authorized: None,
+        ..Spec::get()
+    }
+    .unresolved();
+    let c = issued(&IssueRequest {
+        range: all,
+        ..read_request(&unresolved, &g, CapKind::ObjectRead, CapOps::READ, None)
+    });
+    let at = |obj: &ObjectIdentity, named: BoundGeneration, r: ByteRange, operation| {
+        at_holder(
+            c.token(),
+            &session_key(),
+            3,
+            obj,
+            named,
+            r,
+            operation,
+            CapOps::READ,
+        )
+    };
+    let v = at(
+        &object(NS),
+        BoundGeneration::UnresolvedCurrent,
+        range(100, 200),
+        op::GET_OBJECT,
+    )
+    .unwrap();
+    assert_eq!(v.body().binding.object, object(NS));
+    assert_eq!(
+        v.body().binding.generation,
+        BoundGeneration::UnresolvedCurrent
+    );
+    assert_eq!(v.body().binding.range, all);
+    // (1): the unbound claim never reads a named version
+    assert_eq!(
+        at(
+            &object(NS),
+            generation().into(),
+            range(0, 512),
+            op::GET_OBJECT
+        )
+        .unwrap_err()
+        .error,
+        AuthError::CapabilityInvalid,
+        "an unbound claim presented for a named generation"
+    );
+    let named = Spec {
+        selector: version_selector(),
+        ..Spec::get()
+    }
+    .unresolved();
+    refused(
+        &read_request(&named, &g, CapKind::ObjectRead, CapOps::READ, None),
+        "an unresolved read of a named version",
+    );
+    // (4): the unbound claim is this key's GET only
+    let mut other = object(NS);
+    other.key = ObjectKey::from_wire_bytes(b"another-key").unwrap();
+    assert!(
+        at(
+            &other,
+            BoundGeneration::UnresolvedCurrent,
+            range(0, 1),
+            op::GET_OBJECT
+        )
+        .is_err(),
+        "another key"
+    );
+    assert!(
+        at(
+            &object(NS),
+            BoundGeneration::UnresolvedCurrent,
+            range(0, 1),
+            op::HEAD_OBJECT
+        )
+        .is_err(),
+        "another operation"
+    );
+    // (2): no other kind or operation is issued without a generation
+    let head = Spec::head().unresolved();
+    refused(
+        &read_request(&head, &g, CapKind::ObjectRead, CapOps::READ, None),
+        "a HEAD without a generation",
+    );
+    let delete = Spec::delete().unresolved();
+    refused(
+        &read_request(&delete, &g, CapKind::ObjectDelete, CapOps::DELETE, None),
+        "a DELETE without a generation",
+    );
+    // (2): a resolved token never admits an unresolved request
+    let bound = issued(&read_request(
+        &unresolved,
+        &g,
+        CapKind::ObjectRead,
+        CapOps::READ,
+        Some(generation()),
+    ));
+    assert_eq!(
+        at_holder(
+            bound.token(),
+            &session_key(),
+            3,
+            &object(NS),
+            BoundGeneration::UnresolvedCurrent,
+            range(0, 512),
+            op::GET_OBJECT,
+            CapOps::READ,
+        )
+        .unwrap_err()
+        .error,
+        AuthError::CapabilityInvalid,
+        "a resolved claim presented for an unresolved request"
+    );
 }
 
 /// `request` with a read generation (the lb's C2 `ResolveRead` answer) and no write generation.
@@ -842,10 +977,7 @@ fn ct_auz_68_a_get_binds_the_read_generation_it_resolved() {
     };
     let v = at(generation()).unwrap();
     assert_eq!(v.body().binding.object, object(NS));
-    assert_eq!(
-        v.body().binding.generation.as_bytes(),
-        generation().as_bytes()
-    );
+    assert_eq!(v.body().binding.generation, generation().into());
     assert_eq!(
         at(tid(5)).unwrap_err().error,
         AuthError::CapabilityInvalid,
@@ -1018,7 +1150,7 @@ fn ct_auz_68_a_resolved_current_delete_issues_for_the_resolved_version() {
             &v.body().binding.object,
             ctx.object_version().unwrap().object()
         );
-        assert_eq!(v.body().binding.generation, generation());
+        assert_eq!(v.body().binding.generation, generation().into());
     }
 }
 
@@ -1087,7 +1219,7 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
             &v.body().binding.object,
             resolved.object_version().unwrap().object()
         );
-        assert_eq!(v.body().binding.generation, generation());
+        assert_eq!(v.body().binding.generation, generation().into());
         // the fixture resolved the version the request named
         let Some(ObjectTarget::Resolved { version, .. }) = resolved.object() else {
             panic!("resolved")
@@ -1133,10 +1265,7 @@ fn ct_auz_68_a_current_delete_binds_the_generation_it_resolved() {
     let v = at(generation()).unwrap();
     assert_eq!(v.header().kind, CapKind::ObjectDelete);
     assert_eq!(v.body().binding.object, object(NS));
-    assert_eq!(
-        v.body().binding.generation.as_bytes(),
-        generation().as_bytes()
-    );
+    assert_eq!(v.body().binding.generation, generation().into());
     assert_eq!(
         at(tid(5)).unwrap_err().error,
         AuthError::CapabilityInvalid,
@@ -1278,7 +1407,7 @@ fn ct_auz_68_multipart_tokens_are_found_by_kind_and_operation() {
         .unwrap();
         assert_eq!(v.header().kind, CapKind::ObjectStage);
         assert_eq!(v.body().binding.operation, operation);
-        assert_eq!(v.body().binding.generation, generation());
+        assert_eq!(v.body().binding.generation, generation().into());
         refused(
             &request(
                 &ctx,

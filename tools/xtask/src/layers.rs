@@ -346,8 +346,14 @@ impl Layers {
             .ok_or_else(|| format!("{to} has no layer"))?;
         let r = |l: &str| rank(l);
         let ok = match fl {
-            // SEAM-01 INV-WS-56: xtask links only the evidence crate and the one build pipeline (0.15)
-            "T" => from.name != "xtask" || to == "nv-stx-testkit" || to == "nv-stx-build",
+            // SEAM-01 INV-WS-56: xtask links only the evidence crate, the one build pipeline (0.15) and the `.nvx`
+            // container codec that `package-core --nvx` writes with (WP-D0-02 task 2, as `nv-stx-plugin pack` does)
+            "T" => {
+                from.name != "xtask"
+                    || to == "nv-stx-testkit"
+                    || to == "nv-stx-build"
+                    || to == "nv-stx-package"
+            }
             _ if fl == tl => self.same_layer_ok(fl, &from.name, to),
             "L0" => false,
             "L1" => tl == "L0",
@@ -2702,6 +2708,8 @@ const SEALED_FNS: &[&str] = &[
     "new",
     "for_test",
     "bed_probe_root",
+    // B3: CapabilityBinding's unresolved-read constructor
+    "new_unresolved_read",
 ];
 
 /// The modules whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's `ids`
@@ -4765,6 +4773,8 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     ("ObjectVersionIdentity", "new"),
     // since SEAM-02 0.22 (D36 D4a), the capability binding; bytes decode only to `CapabilityBindingClaim`
     ("CapabilityBinding", "new"),
+    // B3: the unresolved-Current read binding, the kernel issuer's alone
+    ("CapabilityBinding", "new_unresolved_read"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -6378,11 +6388,11 @@ mod tests {
     #[test]
     fn ct_ws_53_build_pipeline_edges() {
         let l = layers();
-        // PRESERVE: the two edges the contract lists
+        // PRESERVE: the edges the contract lists (nv-stx-package since WP-D0-02 task 2: `package-core --nvx`)
         let xtask = ws(vec![test_pkg(
             "xtask",
             json!({}),
-            &["nv-stx-testkit", "nv-stx-build"],
+            &["nv-stx-testkit", "nv-stx-build", "nv-stx-package"],
         )]);
         assert!(only_edges(&xtask, &l).ok(), "{:?}", only_edges(&xtask, &l));
         let pack = ws(vec![test_pkg(
@@ -6392,7 +6402,7 @@ mod tests {
         )]);
         assert!(only_edges(&pack, &l).ok(), "{:?}", only_edges(&pack, &l));
         // DENY: xtask still links no other first-party crate, and no other tool reaches the pipeline
-        let wider = ws(vec![test_pkg("xtask", json!({}), &["nv-stx-package"])]);
+        let wider = ws(vec![test_pkg("xtask", json!({}), &["nv-stx-kernel"])]);
         assert!(!only_edges(&wider, &l).ok());
         let other = ws(vec![test_pkg("nv-stxctl", json!({}), &["nv-stx-build"])]);
         assert!(!only_edges(&other, &l).ok());
@@ -7343,6 +7353,8 @@ mod tests {
             "RealmId",
             // the upload session ID (S1.7 PR-1, XO ruling Q1 of 7 November 2026, code first)
             "PackageUploadId",
+            // the console binding ID (WP-D0-09 slice 1, XO GO of 7 November 2026, code first)
+            "ConsoleBindingId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -7350,15 +7362,14 @@ mod tests {
             }
         }
         // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
-        // vacuously). OperationId, ConsoleBindingId and DebugGrantId are agent-issued in SEAM-02 §3.2 too, but
-        // deferred until a slice needs them, so each stays refused until its own grant.
+        // vacuously). OperationId and DebugGrantId are agent-issued in SEAM-02 §3.2 too, but deferred until a slice
+        // needs them, so each stays refused until its own grant.
         for k in [
             "TenantId",
             "BucketId",
             "AdmissionId",
             "RequestId",
             "OperationId",
-            "ConsoleBindingId",
             "DebugGrantId",
         ] {
             for src in forms(k) {
@@ -7378,7 +7389,7 @@ mod tests {
             l.mint_kinds().get("nv-stx-agent").cloned(),
             Some(
                 [
-                    "0x000F", "0x0010", "0x0018", "0x001B", "0x004E", "0x00A3", "0x00D0"
+                    "0x000F", "0x0010", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3", "0x00D0"
                 ]
                 .map(String::from)
                 .to_vec()
@@ -9506,8 +9517,9 @@ mod tests {
     }
 
     /// CT-WS-61 (INV-WS-61, 0.48; nv-stx ruling, 3 November 2026): `nv-stx-journal`, the NVJ1 codec and the updater
-    /// step journal, is linked only by the agent and the helper; lb, storage, kms, console, verifier and every L5
-    /// provider (the row's `@L5`) never reach it, directly or through a first-party dependency.
+    /// step journal, is linked only by the agent, the helper and (WP-D0-10 slice 1, its ConsoleStore) the console; lb,
+    /// storage, kms, verifier and every L5 provider (the row's `@L5`) never reach it, directly or through a first-party
+    /// dependency.
     #[test]
     fn ct_ws_61_journal_only_in_agent_and_helper() {
         let l = layers();
@@ -9575,6 +9587,19 @@ mod tests {
         assert!(
             l.artifacts
                 .get("nv-stx-agent")
+                .is_some_and(|a| a.iter().any(|x| x == "nv-stx-journal"))
+        );
+        // PRESERVE (WP-D0-10 slice 1): nv-stx-console's ConsoleStore journal (SEAM-23 §3.24, OD-CON-01 (a)) passes
+        // the same three tables.
+        let console = ws(vec![
+            test_pkg("nv-stx-console", meta(None), &["nv-stx-journal"]),
+            journal(),
+        ]);
+        let f = only_edges(&console, &l);
+        assert!(f.ok(), "{f:?}");
+        assert!(
+            l.artifacts
+                .get("nv-stx-console")
                 .is_some_and(|a| a.iter().any(|x| x == "nv-stx-journal"))
         );
         // PRESERVE: the helper's linked artifact may contain the crate's code (xtask dist's INV-WS-09 check), while

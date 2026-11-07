@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_021_s3::list::{ListV2Args, ListV2Entry, ListV2Page, list_document_for};
+use nv_stx_cp_021_s3::list_v1::list_v1_document;
 use nv_stx_cp_021_s3::versions::{VersionRow, VersionsArgs, VersionsPage, versions_document};
 use nv_stx_errors::{md, s3 as s3_codes};
 use nv_stx_locks::time::MonotonicClock;
@@ -116,7 +117,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         ))
     }
 
-    /// One ListObjectVersions page (WP-D3-02 task 7) over the C2 `ListObjects` head scan: every bucket is
+    /// One ListObjectVersions page (WP-D3-02 task 7), or one ListObjects v1 page (`l.v1`, its `marker` as the key
+    /// marker), over the C2 `ListObjects` head scan: every bucket is
     /// `Unversioned` today, so each visible head is its key's one version, `null` and the latest (CP-021 `versions`).
     /// The client's `key-marker` is `start_after`; a common prefix at or before it was already returned, so it is
     /// dropped. A truncated page left empty is continued with CP-019's own token, at most [`VERSIONS_CALLS`] calls
@@ -199,11 +201,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // every object's owner is the bucket's (no object ACLs), read with the accepted decision in this namespace
         let owner = l.decided.bucket_owner.map(|o| o.to_string());
-        let document = versions_document(l.bucket_name, l.args, &page, owner.as_deref())?;
-        Ok(self.adapter.render_success(
-            SuccessOutcome::ListObjectVersions { document },
-            &l.header.request_id,
-        ))
+        let outcome = if l.v1 {
+            SuccessOutcome::ListObjects {
+                document: list_v1_document(l.bucket_name, l.args, &page, owner.as_deref())?,
+            }
+        } else {
+            SuccessOutcome::ListObjectVersions {
+                document: versions_document(l.bucket_name, l.args, &page, owner.as_deref())?,
+            }
+        };
+        Ok(self.adapter.render_success(outcome, &l.header.request_id))
     }
 }
 
@@ -212,8 +219,10 @@ pub(super) const VERSIONS_CALLS: u32 = 10;
 /// The most time one ListObjectVersions page spends continuing empty pages.
 pub(super) const VERSIONS_BUDGET: Duration = Duration::from_secs(2);
 
-/// What one ListObjectVersions carries past authorization.
+/// What one ListObjectVersions, or ListObjects v1, carries past authorization.
 pub(super) struct Versions<'a> {
+    /// ListObjects v1 (WP-D3-02): the same page, rendered as v1's `ListBucketResult` (CP-021 `list_v1`).
+    pub(super) v1: bool,
     /// The authority's namespace scope.
     pub(super) scope: NamespaceScope,
     /// The bucket name as the request addressed it (the document's `Name`).

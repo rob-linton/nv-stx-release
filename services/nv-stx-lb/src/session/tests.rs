@@ -843,6 +843,7 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::PERMIT_SHA256)
             .with(Feature::META_POLICY_STATE)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
+            .with(Feature::PERMIT_CRC32C)
     );
     assert_eq!(o.role, ServiceRole::Lb);
     let _ = fixtures::NOW_MS;
@@ -1390,9 +1391,10 @@ fn a_send_to_a_peer_that_never_reads_or_sends_fails_after_the_idle_budget() {
 
 #[test]
 fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
-    // (a) of the lb GET profile (XO, 7 November 2026): each packet is received into a buffer of exactly its length and
-    // handed to the session as it is (no copy, nothing kept in the reader). PRESERVE: the bytes are the bytes sent,
-    // a packet over the bound is still refused as truncated (SEAM-08 INV-RPC-28), and EOF is still Closed
+    // (a) of the lb GET profile (XO, 7 November 2026): each packet is handed to the session as it is (no copy, nothing
+    // kept in the reader). A small packet gets a buffer of exactly its length; a window-sized one a pooled buffer
+    // (the GET CPU step, XO 7 November 2026: no zero-fill, no allocation per frame). PRESERVE: the bytes are the
+    // bytes sent, a packet over the bound is still refused as truncated (SEAM-08 INV-RPC-28), and EOF is still Closed
     let (lb, st) = pair("handover");
     let bound = 100_000;
     let sock = Sock::new(lb, bound).expect("sock");
@@ -1403,14 +1405,14 @@ fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
     st.send(&vec![7u8; bound + 1]).expect("send over the bound");
     rt().block_on(async move {
         let mut sock = sock;
-        for want in [&small, &window] {
+        for (want, cap) in [(&small, small.len()), (&window, POOL_BUF)] {
             match sock.recv().await {
                 Rx::Packet(p) => {
                     assert_eq!(p.as_slice(), want.as_slice());
                     assert_eq!(
                         p.capacity(),
-                        want.len(),
-                        "a buffer of exactly the packet's length"
+                        cap,
+                        "a small packet's own buffer, or a pooled one"
                     );
                 }
                 _ => panic!("a packet"),
@@ -1420,6 +1422,78 @@ fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
         drop(st);
         assert!(matches!(sock.recv().await, Rx::Closed));
     });
+}
+
+#[test]
+fn received_frames_reuse_pooled_buffers_and_show_only_their_own_packet() {
+    // D36 GET CPU (XO, 7 November 2026). PRESERVE: a packet is received whole into a pooled buffer (no zero-fill), and
+    // the buffer its dropped Body returns is the one the next receive uses, with no new allocation. DENY: the reused
+    // buffer's frame is exactly the next, shorter packet (the earlier frame's bytes are not part of it), a packet over
+    // the bound is refused as truncated, and a buffer under POOL_MIN is not kept. A packet under POOL_MIN gets its
+    // own buffer of exactly its length, which the pool does not keep; a packet larger than the pooled buffer replaces
+    // it with one of its own size, which is reused in turn.
+    let (lb, st) = pair("pool");
+    let pool = Arc::new(RecvPool::new());
+    let first: Vec<u8> = (0..5_000u32)
+        .map(|i| u8::try_from(i % 251 + 1).expect("byte"))
+        .collect();
+    st.send(&first).expect("send");
+    let mut p = recv_frame(&lb, &pool, first.len(), POOL_BUF).expect("recv");
+    assert_eq!(&p[..], &first[..]);
+    assert_eq!(p.capacity(), POOL_BUF, "a pool-sized buffer");
+    let at = p.as_ptr();
+    let frame = std::mem::take(&mut *p);
+    drop(streams::Body::pooled(frame, HEADER_LEN, Arc::clone(&pool)));
+    assert_eq!(
+        pool.free.lock().expect("pool").len(),
+        1,
+        "the dropped body's buffer came back"
+    );
+    let second = vec![0xA5u8; POOL_MIN];
+    st.send(&second).expect("send");
+    let q = recv_frame(&lb, &pool, second.len(), POOL_BUF).expect("recv");
+    assert_eq!(q.as_ptr(), at, "the same buffer, reused");
+    assert_eq!(&q[..], &second[..], "only the new packet's bytes");
+    assert!(pool.free.lock().expect("pool").is_empty());
+    // a small packet: its own buffer of exactly its length, freed when given back
+    st.send(b"0123456789").expect("send");
+    let mut s = recv_frame(&lb, &pool, 10, POOL_BUF).expect("recv");
+    assert_eq!((&s[..], s.capacity()), (&b"0123456789"[..], 10));
+    pool.give(std::mem::take(&mut *s));
+    assert!(pool.free.lock().expect("pool").is_empty());
+    // over the bound: refused as truncated, as `SeqpacketSocket::recv` does, and the buffer goes back
+    st.send(&first).expect("send");
+    assert!(matches!(
+        recv_frame(&lb, &pool, POOL_MIN, POOL_MIN),
+        Err(SeqpacketError::Truncated { len }) if len == first.len()
+    ));
+    assert_eq!(pool.free.lock().expect("pool").len(), 1);
+    // a buffer under POOL_MIN is freed, never pooled
+    pool.give(Vec::with_capacity(POOL_MIN - 1));
+    assert_eq!(pool.free.lock().expect("pool").len(), 1);
+    // frames larger than a pooled buffer (a larger negotiated window): the small buffer is replaced by one of the
+    // frame's size, which the next large frame then reuses (nv-stx's stage-1 windows of up to about 416 KiB)
+    let big: Vec<u8> = (0..POOL_BUF + 10_000)
+        .map(|i| u8::try_from(i % 241).expect("byte"))
+        .collect();
+    st.send(&big).expect("send");
+    let mut b = recv_frame(&lb, &pool, big.len(), big.len() + 1).expect("recv");
+    assert_eq!((&b[..], b.capacity()), (&big[..], big.len()));
+    assert!(
+        pool.free.lock().expect("pool").is_empty(),
+        "the small one was freed"
+    );
+    let at = b.as_ptr();
+    pool.give(std::mem::take(&mut *b));
+    st.send(&big[..POOL_BUF + 5_000]).expect("send");
+    let c = recv_frame(&lb, &pool, POOL_BUF + 5_000, big.len() + 1).expect("recv");
+    assert_eq!(c.as_ptr(), at, "the large buffer, reused");
+    assert_eq!(
+        &c[..],
+        &big[..POOL_BUF + 5_000],
+        "only the new packet's bytes"
+    );
+    drop(q);
 }
 
 #[test]
@@ -1455,4 +1529,41 @@ fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload()
     body.payload();
     drop(body);
     assert_eq!(left(), secret, "a payload frame keeps its bytes");
+    // The same split on the product's path, a pooled Body (the reader's buffers): DENY: a non-payload frame is wiped
+    // before its buffer goes back to the pool. PRESERVE: the buffer does go back, and a payload frame is not wiped
+    let pool = std::sync::Arc::new(RecvPool::new());
+    let pooled = |bytes: &[u8]| {
+        let mut v = Vec::with_capacity(POOL_BUF);
+        v.extend_from_slice(bytes);
+        v
+    };
+    let frame = pooled(&secret);
+    let at = frame.as_ptr();
+    drop(streams::Body::pooled(
+        frame,
+        HEADER_LEN,
+        std::sync::Arc::clone(&pool),
+    ));
+    let wiped = left();
+    assert_eq!(wiped.len(), secret.len());
+    assert!(
+        wiped.iter().all(|&b| b == 0),
+        "a pooled non-payload frame is wiped before its buffer is reused"
+    );
+    let back = pool
+        .free
+        .lock()
+        .expect("pool")
+        .pop()
+        .expect("the buffer went back");
+    assert_eq!(
+        (back.as_ptr(), back.len()),
+        (at, 0),
+        "its own buffer, empty"
+    );
+    let mut body = streams::Body::pooled(pooled(&secret), HEADER_LEN, std::sync::Arc::clone(&pool));
+    body.payload();
+    drop(body);
+    assert_eq!(left(), secret, "a pooled payload frame keeps its bytes");
+    assert_eq!(pool.free.lock().expect("pool").len(), 1);
 }

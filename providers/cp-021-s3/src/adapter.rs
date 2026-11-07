@@ -14,8 +14,8 @@ use nv_stx_errors::{ErrorCode, ErrorKind, NvStxError, auz, dm, err, net, s3 as c
 use nv_stx_locks::time::QualifiedNow;
 use nv_stx_s3::adapter::{
     BodyValidator, ConnectionContext, EndpointStateView, ErrorTarget, Fed, FinalValidation,
-    Framing, ParsedParts, ParsedRequest, ProtocolAdapter, S3Error, S3ProtocolAdapter, S3Response,
-    SuccessOutcome, VerifiedChecksum,
+    Framing, ParsedParts, ParsedRequest, ProtocolAdapter, ReceivedDigest, S3Error,
+    S3ProtocolAdapter, S3Response, SuccessOutcome, VerifiedChecksum,
 };
 use nv_stx_s3::op::{
     Addressing, AuthForm, BodyPlan, Conditions, GetArgs, IfMatch, NormalizedOperation,
@@ -35,7 +35,7 @@ use crate::http::aws_chunked::{ChunkError, Decoder, Event, Mode};
 use crate::http::head::{BodyFraming, DEFAULT_LIMITS, HeadError, parse_head as parse_http_head};
 use crate::http::pct::decode_once;
 use crate::http::te_chunked;
-use crate::ingest::IngestHasher;
+use crate::ingest::{IngestHasher, StreamDigest};
 use crate::op::{Classified, Op, classify};
 use crate::sigv4::{
     self, AuthHeader, ChunkChain, Expect, RawRequestHead, Scratch, SigV4Error, parse_amz_date,
@@ -213,19 +213,23 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::DeleteBucket => S3OperationId::DeleteBucket,
         Op::HeadBucket => S3OperationId::HeadBucket,
         Op::GetBucketLocation => S3OperationId::GetBucketLocation,
+        Op::GetBucketVersioning => S3OperationId::GetBucketVersioning,
         Op::PutBucketPolicy => S3OperationId::PutBucketPolicy,
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
         Op::ListObjectsV2 => S3OperationId::ListObjectsV2,
+        Op::ListObjects => S3OperationId::ListObjects,
         Op::ListObjectVersions => S3OperationId::ListObjectVersions,
         Op::PutObject => S3OperationId::PutObject,
         Op::CopyObject => S3OperationId::CopyObject,
         Op::GetObject => S3OperationId::GetObject,
         Op::HeadObject => S3OperationId::HeadObject,
+        Op::GetObjectTagging => S3OperationId::GetObjectTagging,
         Op::DeleteObject => S3OperationId::DeleteObject,
         Op::DeleteObjects => S3OperationId::DeleteObjects,
         Op::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
         Op::UploadPart => S3OperationId::UploadPart,
+        Op::UploadPartCopy => S3OperationId::UploadPartCopy,
         Op::CompleteMultipartUpload => S3OperationId::CompleteMultipartUpload,
         Op::AbortMultipartUpload => S3OperationId::AbortMultipartUpload,
         Op::ListMultipartUploads => S3OperationId::ListMultipartUploads,
@@ -480,7 +484,7 @@ pub(crate) fn conditional(name: &[u8]) -> bool {
 }
 
 /// HeadBucket's checks (§3.8 row 4), the lb op gate's oracle for it (HeadBucket is never normalized: nothing is
-/// relayed), and GetBucketLocation's (§3.8 row 5), which is answered the same way. A valid bucket name; no request body; and no §3.10 header this version cannot honour (the any-operation
+/// relayed), and GetBucketLocation's (§3.8 row 5) and GetBucketVersioning's (row 6), which are answered the same way. A valid bucket name; no request body; and no §3.10 header this version cannot honour (the any-operation
 /// refusals, a conditional), each an explicit refusal, never ignored (SEAM-07 INV-S3-22).
 ///
 /// # Errors
@@ -490,6 +494,29 @@ pub fn head_bucket_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     if !req.bucket().is_some_and(bucket_name) {
         return Err(fail(dm::DM_INVALID_NAME));
     }
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    if req
+        .headers()
+        .iter()
+        .any(|&(n, _)| conditional(n) || refused_on_any_op(n))
+    {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    Ok(())
+}
+
+/// GetObjectTagging's checks (S4.6, pilot), the lb op gate's oracle for it (it is answered from the resolved version's
+/// metadata, never relayed or normalized): a valid bucket and key, no request body, and no §3.10 header this version
+/// cannot honour (a conditional, or an any-operation refusal), each an explicit refusal, never ignored (SEAM-07
+/// INV-S3-22). `op::classify` already admitted the query `tagging` alone, so a `versionId` never reaches here.
+///
+/// # Errors
+/// `DM_INVALID_NAME` for a bucket name outside the rules; `S3_KEY_INVALID` or `S3_KEY_TOO_LONG` for the key;
+/// `S3_OPERATION_UNSUPPORTED` for a body; `S3_HEADER_UNSUPPORTED` for a refused header.
+pub fn get_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    target(req)?;
     if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
         return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
     }
@@ -617,6 +644,128 @@ fn copy_source(raw: &[u8]) -> Result<CopySource, S3Error> {
         bucket: bucket.to_vec(),
         key: key.to_vec(),
     })
+}
+
+/// An UploadPartCopy's source and part (S4.6, pilot; SEAM-07 §3.15, §3.16): the lb reads the source's bytes (the range,
+/// or all of it) and writes them as the part, through the paths a GET and an UploadPart take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartCopy {
+    /// The source, as for CopyObject.
+    pub source: CopySource,
+    /// `x-amz-copy-source-range`, as the inclusive `(first, last)` bytes; `None`: the whole source. Checked against the
+    /// source's length only once the lb has resolved it.
+    pub range: Option<(u64, u64)>,
+    /// `x-amz-copy-source-if-match`: the source's ETag the client read (aws-cli sends it on every part, so the parts
+    /// come from one version); the lb compares it with the resolved source's, `412` on a mismatch.
+    pub if_match: Option<IfMatch>,
+    /// The part number, 1-10,000.
+    pub part_number: u16,
+    /// The upload.
+    pub upload: UploadId,
+}
+
+/// UploadPartCopy's checks (S4.6, pilot), the lb op gate's oracle for it (it is never normalized). Before any lookup: a
+/// valid destination, its `uploadId` and `partNumber`, no request body, no header this version cannot honour, a copy
+/// source of the one form §3.16 admits and, if present, a signed `x-amz-copy-source-range` of the form `bytes=a-b`
+/// with `a ≤ b`, and a signed `x-amz-copy-source-if-match` (parsed as `If-Match`; the lb compares it with the source).
+/// Refused `501` (`S3_HEADER_UNSUPPORTED`), never ignored (SEAM-07 INV-S3-22): every other `x-amz-copy-source-*`
+/// (the other conditions, customer keys), `x-amz-meta-*`, `Content-MD5`, a metadata or tagging directive, a storage
+/// class, and every header a PUT refuses.
+///
+/// # Errors
+/// As [`copy_object_args`], plus [`upload_id`]'s and `S3_URI_INVALID` for a part number outside 1-10,000;
+/// `S3_COPY_SOURCE_RANGE_INVALID` (400 `InvalidArgument`) for a range of any other form; `S3_SIGNATURE_MISMATCH` (403)
+/// for a range outside
+/// `SignedHeaders`.
+pub fn upload_part_copy_args(req: &ParsedRequest<'_>) -> Result<PartCopy, S3Error> {
+    target(req)?;
+    let upload = upload_id(req)?;
+    let part_number = part_number(req.raw_query())?;
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    let headers = req.headers();
+    // SEAM-07 INV-S3-33: a cuObject-selecting request is refused before qualification, as on a PUT
+    if headers.iter().any(|&(n, _)| cuobject(n)) {
+        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+    }
+    // SEAM-07 INV-S3-22: what a PUT cannot store, a conditional, or a copy header this version does not serve is an
+    // explicit 501, never dropped
+    if headers.iter().any(|&(n, v)| {
+        od_md_33_refused(n, v)
+            || conditional(n)
+            || put_header_unsupported(n, v)
+            || part_copy_header_unsupported(n)
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    let value = single(headers, b"x-amz-copy-source")
+        .ok()
+        .flatten()
+        .ok_or_else(|| fail(codes::S3_KEY_INVALID))?;
+    // SEAM-07 INV-S3-02: the source and its range name the bytes read, so each counts only when the signature covers it
+    let auth = parse_authorization(&raw(req)).map_err(sig)?;
+    if !auth.is_signed(b"x-amz-copy-source") {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    let source = copy_source(value)?;
+    let range = match single(headers, b"x-amz-copy-source-range") {
+        Ok(None) => None,
+        Ok(Some(v)) => {
+            if !auth.is_signed(b"x-amz-copy-source-range") {
+                return Err(sig(SigV4Error::SignedHeaderMissing));
+            }
+            Some(copy_range(v)?)
+        }
+        Err(()) => return Err(fail(codes::S3_COPY_SOURCE_RANGE_INVALID)),
+    };
+    let if_match = if_match_header(req, b"x-amz-copy-source-if-match")?;
+    if if_match.is_some() && !auth.is_signed(b"x-amz-copy-source-if-match") {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    Ok(PartCopy {
+        source,
+        range,
+        if_match,
+        part_number,
+        upload,
+    })
+}
+
+/// The copy headers an UploadPartCopy does not serve: every `x-amz-copy-source-*` but the range and `if-match`, the
+/// metadata a part cannot carry, the directives, and a storage class (a part has none of its own).
+fn part_copy_header_unsupported(name: &[u8]) -> bool {
+    (starts_with_ci(name, b"x-amz-copy-source-")
+        && !name.eq_ignore_ascii_case(b"x-amz-copy-source-range")
+        && !name.eq_ignore_ascii_case(b"x-amz-copy-source-if-match"))
+        || starts_with_ci(name, b"x-amz-meta-")
+        || name.eq_ignore_ascii_case(b"content-md5")
+        || name.eq_ignore_ascii_case(b"x-amz-metadata-directive")
+        || name.eq_ignore_ascii_case(b"x-amz-tagging-directive")
+        || name.eq_ignore_ascii_case(b"x-amz-storage-class")
+}
+
+/// `x-amz-copy-source-range: bytes=a-b`, `a ≤ b`, as `(a, b)`; any other form is `S3_COPY_SOURCE_RANGE_INVALID`
+/// (400 `InvalidArgument`, as AWS and MinIO answer it).
+fn copy_range(v: &[u8]) -> Result<(u64, u64), S3Error> {
+    let bad = || fail(codes::S3_COPY_SOURCE_RANGE_INVALID);
+    let num = |s: &[u8]| -> Option<u64> {
+        if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        core::str::from_utf8(s).ok()?.parse().ok()
+    };
+    let rest = v.strip_prefix(b"bytes=").ok_or_else(bad)?;
+    let dash = rest.iter().position(|&c| c == b'-').ok_or_else(bad)?;
+    let first = rest.get(..dash).and_then(num).ok_or_else(bad)?;
+    let last = rest
+        .get(dash.saturating_add(1)..)
+        .and_then(num)
+        .ok_or_else(bad)?;
+    if first > last {
+        return Err(bad());
+    }
+    Ok((first, last))
 }
 
 /// The bucket and key of an object operation.
@@ -845,8 +994,14 @@ fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
 /// `W/"x"`) or, leniently, bare. Absent: `None`. Anything else, an empty list or a repeated header included, is a 501:
 /// a precondition that cannot be read is never dropped, so the request is never served unconditionally.
 fn if_match(req: &ParsedRequest<'_>) -> Result<Option<IfMatch>, S3Error> {
+    if_match_header(req, b"if-match")
+}
+
+/// [`if_match`] of header `name` (`If-Match`, or an UploadPartCopy's `x-amz-copy-source-if-match`, which S3 compares
+/// with the source's ETag the same way).
+fn if_match_header(req: &ParsedRequest<'_>, name: &[u8]) -> Result<Option<IfMatch>, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
-    let v = match single(req.headers(), b"if-match") {
+    let v = match single(req.headers(), name) {
         Ok(None) => return Ok(None),
         Ok(Some(v)) => v,
         Err(()) => return Err(unsupported()),
@@ -1238,90 +1393,16 @@ impl S3ProtocolAdapter for Cp021Adapter {
         ev: &VerifiedRequestEvidence,
         keys: &dyn SigningKeyProvider,
     ) -> Result<Box<dyn BodyValidator>, S3Error> {
-        let head = raw(req);
-        let auth = parse_authorization(&head).map_err(sig)?;
-        let endpoint = EndpointBindingRef {
-            binding: EndpointBinding {
-                endpoint: ev.endpoint,
-                generation: ev.endpoint_generation,
-            },
-            scope: NamespaceScope {
-                tenant: ev.tenant,
-                namespace: ev.namespace,
-            },
-        };
-        let grant: SigningKeyGrant = keys
-            .signing_key(&endpoint, req.access_key_id(), req.date(), req.region())
-            .map_err(|e| S3Error::new(e.0))?;
-        // SEAM-14 INV-AUZ-18: binding check 2 first: a re-fetched grant for another namespace is a binding refusal,
-        // never a retryable change
-        if grant.namespace_id != ev.namespace {
-            return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
-        }
-        // SEAM-07 INV-S3-02: the body is checked under the credential verify accepted. A changed credential or
-        // generation is a guard change after the decision (SEAM-14 §3.12: Credential(c) is bumped on disable, revoke
-        // or expiry change; §6: AUZ_POLICY_CHANGED, refresh and retry); a changed principal under the same credential
-        // and generation is impossible by contract and fails closed the same way. Expiry is decided once, at the head,
-        // in `verify` (binding check 3); withdrawal during the body is G2's at publication (SEAM-14 INV-AUZ-28)
-        if grant.credential.id != ev.credential
-            || grant.credential.generation != ev.credential_generation
-            || grant.principal != ev.principal
-        {
-            return Err(fail(auz::AUZ_POLICY_CHANGED));
-        }
-        let streaming = matches!(ev.payload, PayloadMode::Streaming { .. });
-        let (wire_len, te) = match req.framing() {
-            Framing::Length(n) => (n, None),
-            Framing::None => (0, None),
-            // SEAM-07 OD-S3-15: (§3.6.1) an aws-chunked body may come HTTP-chunked with no Content-Length (botocore's
-            // every trailer PUT); its end is the last HTTP chunk, and the aws-chunked decoder bounds the decoded length
-            Framing::Chunked if streaming => (u64::MAX, Some(te_chunked::Decoder::new())),
-            Framing::Chunked => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
-        };
-        match ev.payload {
-            PayloadMode::Streaming {
-                chunk_signed,
-                trailer,
-            } => {
-                let decoded = decoded_length(req)?;
-                // the head's checks again, so a validator is never built for a trailer it cannot name
-                let algorithm = trailer_algorithm(req, ev.payload)?;
-                let chain = if chunk_signed {
-                    Some(sigv4::chain_for(&head, &auth, &grant.k_signing).map_err(sig)?)
-                } else {
-                    None
-                };
-                Ok(Box::new(Chunked {
-                    decoder: Decoder::with_mode(
-                        decoded,
-                        Mode {
-                            signed_chunks: chunk_signed,
-                            trailer,
-                        },
-                    ),
-                    chain,
-                    hasher: IngestHasher::new(chunk_signed),
-                    checksum: algorithm.map(checksum::Running::new),
-                    trailer,
-                    checksum_verified: false,
-                    verified: None,
-                    te,
-                    wire_left: wire_len,
-                    data_left: 0,
-                    pending: None,
-                }))
-            }
-            PayloadMode::SignedSha256(declared) => Ok(Box::new(Plain {
-                left: wire_len,
-                hasher: IngestHasher::new(false),
-                declared: Some(declared),
-            })),
-            PayloadMode::Unsigned => Ok(Box::new(Plain {
-                left: wire_len,
-                hasher: IngestHasher::new(false),
-                declared: None,
-            })),
-        }
+        validator(req, ev, keys, false)
+    }
+
+    fn body_validator_crc32c(
+        &self,
+        req: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        keys: &dyn SigningKeyProvider,
+    ) -> Result<Box<dyn BodyValidator>, S3Error> {
+        validator(req, ev, keys, true)
     }
 
     fn render_error(
@@ -1616,6 +1697,22 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: Vec::new(),
                 }
             }
+            // S4.6: no version holds tags yet, so the set is empty (the variant's doc says why)
+            SuccessOutcome::GetObjectTagging { version_id } => {
+                if let Some(v) = version_id.filter(|v| !v.is_empty()).and_then(header_value) {
+                    headers.push(("x-amz-version-id", v));
+                }
+                let mut body = String::from(XML_DECL);
+                body.push_str("<Tagging xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><TagSet></TagSet></Tagging>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
             SuccessOutcome::CreateMultipartUpload {
                 bucket,
                 key,
@@ -1703,6 +1800,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 body: Vec::new(),
             },
             SuccessOutcome::ListObjectsV2 { document }
+            | SuccessOutcome::ListObjects { document }
             | SuccessOutcome::ListObjectVersions { document }
             | SuccessOutcome::ListMultipartUploads { document }
             | SuccessOutcome::ListParts { document } => {
@@ -1734,6 +1832,20 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     xml_text(region.as_str(), &mut body);
                 }
                 body.push_str("</LocationConstraint>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
+            // GetBucketVersioning (SEAM-07 §3.8 row 6) of a never-versioned bucket: no `Status` element, as S3 answers
+            // it (clients read the absence as unversioned, never as Suspended)
+            SuccessOutcome::GetBucketVersioningUnversioned => {
+                let mut body = String::from(XML_DECL);
+                body.push_str("<VersioningConfiguration xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"></VersioningConfiguration>");
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
                     status: 200,
@@ -1780,6 +1892,40 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 body.push_str("</LastModified><ETag>");
                 xml_text(&etag, &mut body);
                 body.push_str("</ETag></CopyObjectResult>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
+            SuccessOutcome::UploadPartCopy {
+                etag,
+                last_modified_ms,
+            } => {
+                let (Some(etag), Some(time)) = (
+                    header_value(etag).filter(|e| !e.is_empty()),
+                    crate::list::iso8601_ms(last_modified_ms),
+                ) else {
+                    let target = ErrorTarget {
+                        head_only: false,
+                        op: Some(S3OperationId::UploadPartCopy),
+                        version_selected: false,
+                    };
+                    return self.render_error(
+                        &S3Error::code(err::ERR_INTERNAL),
+                        target,
+                        request_id,
+                    );
+                };
+                let mut body = String::from(XML_DECL);
+                body.push_str("<CopyPartResult xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><LastModified>");
+                body.push_str(&time);
+                body.push_str("</LastModified><ETag>");
+                xml_text(&etag, &mut body);
+                body.push_str("</ETag></CopyPartResult>");
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
                     status: 200,
@@ -1920,10 +2066,138 @@ fn http_date(ms: u64) -> String {
     format!("{wd}, {d:02} {mon} {y:04} {h:02}:{m:02}:{s:02} GMT")
 }
 
+/// The body validator of `body_validator` (`crc32c` false) and `body_validator_crc32c` (`crc32c` true): the same
+/// checks, with the permit digest the stream SHA-256 or (bit 18) the stream CRC-32C.
+fn validator(
+    req: &ParsedRequest<'_>,
+    ev: &VerifiedRequestEvidence,
+    keys: &dyn SigningKeyProvider,
+    crc32c: bool,
+) -> Result<Box<dyn BodyValidator>, S3Error> {
+    let head = raw(req);
+    let auth = parse_authorization(&head).map_err(sig)?;
+    let endpoint = EndpointBindingRef {
+        binding: EndpointBinding {
+            endpoint: ev.endpoint,
+            generation: ev.endpoint_generation,
+        },
+        scope: NamespaceScope {
+            tenant: ev.tenant,
+            namespace: ev.namespace,
+        },
+    };
+    let grant: SigningKeyGrant = keys
+        .signing_key(&endpoint, req.access_key_id(), req.date(), req.region())
+        .map_err(|e| S3Error::new(e.0))?;
+    // SEAM-14 INV-AUZ-18: binding check 2 first: a re-fetched grant for another namespace is a binding refusal,
+    // never a retryable change
+    if grant.namespace_id != ev.namespace {
+        return Err(fail(auz::AUZ_NAMESPACE_MISMATCH));
+    }
+    // SEAM-07 INV-S3-02: the body is checked under the credential verify accepted. A changed credential or
+    // generation is a guard change after the decision (SEAM-14 §3.12: Credential(c) is bumped on disable, revoke
+    // or expiry change; §6: AUZ_POLICY_CHANGED, refresh and retry); a changed principal under the same credential
+    // and generation is impossible by contract and fails closed the same way. Expiry is decided once, at the head,
+    // in `verify` (binding check 3); withdrawal during the body is G2's at publication (SEAM-14 INV-AUZ-28)
+    if grant.credential.id != ev.credential
+        || grant.credential.generation != ev.credential_generation
+        || grant.principal != ev.principal
+    {
+        return Err(fail(auz::AUZ_POLICY_CHANGED));
+    }
+    let streaming = matches!(ev.payload, PayloadMode::Streaming { .. });
+    let (wire_len, te) = match req.framing() {
+        Framing::Length(n) => (n, None),
+        Framing::None => (0, None),
+        // SEAM-07 OD-S3-15: (§3.6.1) an aws-chunked body may come HTTP-chunked with no Content-Length (botocore's
+        // every trailer PUT); its end is the last HTTP chunk, and the aws-chunked decoder bounds the decoded length
+        Framing::Chunked if streaming => (u64::MAX, Some(te_chunked::Decoder::new())),
+        Framing::Chunked => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
+    };
+    // the stream hasher: SHA-256 unless the caller asked for the CRC-32C permit digest, which only an unsigned payload
+    // with no SHA-256 checksum may have (rule (SEAM-08 §3.14 rule 14, bit 18); x-amz-checksum-* headers are 501 on a
+    // PUT, so the trailer is the only SHA-256 checksum a body can carry). Anything else is a caller bug: refused,
+    // never a silent SHA-256 under an alg-2 permit
+    let hasher = |algorithm: Option<checksum::Algorithm>, per_chunk: bool| {
+        if !crc32c {
+            return Ok(IngestHasher::new(per_chunk));
+        }
+        let sha_checksum = algorithm == Some(checksum::Algorithm::Sha256);
+        match ReceivedDigest::unsigned_crc32c(ev.payload, sha_checksum, 0) {
+            Some(_) => Ok(IngestHasher::crc32c()),
+            None => Err(fail(err::ERR_INTERNAL)),
+        }
+    };
+    match ev.payload {
+        PayloadMode::Streaming {
+            chunk_signed,
+            trailer,
+        } => {
+            let decoded = decoded_length(req)?;
+            // the head's checks again, so a validator is never built for a trailer it cannot name
+            let algorithm = trailer_algorithm(req, ev.payload)?;
+            let hasher = hasher(algorithm, chunk_signed)?;
+            let chain = if chunk_signed {
+                Some(sigv4::chain_for(&head, &auth, &grant.k_signing).map_err(sig)?)
+            } else {
+                None
+            };
+            Ok(Box::new(Chunked {
+                decoder: Decoder::with_mode(
+                    decoded,
+                    Mode {
+                        signed_chunks: chunk_signed,
+                        trailer,
+                    },
+                ),
+                chain,
+                hasher,
+                payload: ev.payload,
+                sha_checksum: algorithm == Some(checksum::Algorithm::Sha256),
+                checksum: algorithm.map(checksum::Running::new),
+                trailer,
+                checksum_verified: false,
+                verified: None,
+                te,
+                wire_left: wire_len,
+                data_left: 0,
+                pending: None,
+            }))
+        }
+        PayloadMode::SignedSha256(declared) => Ok(Box::new(Plain {
+            left: wire_len,
+            hasher: hasher(None, false)?,
+            payload: ev.payload,
+            declared: Some(declared),
+        })),
+        PayloadMode::Unsigned => Ok(Box::new(Plain {
+            left: wire_len,
+            hasher: hasher(None, false)?,
+            payload: ev.payload,
+            declared: None,
+        })),
+    }
+}
+
+/// The permit digest of a finished stream: its SHA-256, or the CRC-32C of a hasher only an eligible payload gets
+/// (`validator`); `ERR_INTERNAL` should the two ever disagree.
+fn received(
+    digest: StreamDigest,
+    payload: PayloadMode,
+    sha_checksum: bool,
+) -> Result<ReceivedDigest, S3Error> {
+    match digest {
+        StreamDigest::Sha256(d) => Ok(ReceivedDigest::sha256(d)),
+        StreamDigest::Crc32c(c) => ReceivedDigest::unsigned_crc32c(payload, sha_checksum, c)
+            .ok_or_else(|| fail(err::ERR_INTERNAL)),
+    }
+}
+
 /// The validator of a single-shot body (signed digest or `UNSIGNED-PAYLOAD`).
 struct Plain {
     left: u64,
     hasher: IngestHasher,
+    payload: PayloadMode,
     declared: Option<[u8; 32]>,
 }
 
@@ -1951,11 +2225,15 @@ impl BodyValidator for Plain {
         }
         let (digest, len) = self.hasher.finish();
         if let Some(declared) = self.declared {
-            verify_payload_digest(&declared, &digest).map_err(sig)?;
+            // a signed payload always has the SHA-256 hasher (`validator` refuses the CRC-32C one for it)
+            let Some(sha) = digest.sha256() else {
+                return Err(fail(err::ERR_INTERNAL));
+            };
+            verify_payload_digest(&declared, &sha).map_err(sig)?;
         }
         Ok(FinalValidation {
             decoded_length: len,
-            received_digest: digest,
+            received_digest: received(digest, self.payload, false)?,
             checksum: None,
         })
     }
@@ -1969,6 +2247,9 @@ struct Chunked {
     /// The chunk-signature chain; `None` for unsigned chunks (`STREAMING-UNSIGNED-PAYLOAD-TRAILER`).
     chain: Option<ChunkChain>,
     hasher: IngestHasher,
+    /// The verified payload mode and whether its trailer checksum is SHA-256, for the permit digest's form.
+    payload: PayloadMode,
+    sha_checksum: bool,
     /// The checksum `x-amz-trailer` names, over the decoded bytes; `None` without a trailer.
     checksum: Option<checksum::Running>,
     /// A `-TRAILER` mode: completion needs the trailer checksum (and, signed, the trailer signature) verified.
@@ -2191,7 +2472,7 @@ impl BodyValidator for Chunked {
         let (digest, len) = self.hasher.finish();
         Ok(FinalValidation {
             decoded_length: len,
-            received_digest: digest,
+            received_digest: received(digest, self.payload, self.sha_checksum)?,
             checksum: self.verified,
         })
     }

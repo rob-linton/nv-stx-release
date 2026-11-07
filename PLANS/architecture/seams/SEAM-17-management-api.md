@@ -344,6 +344,9 @@ requested by SEAM-18 0.10 §13).
   | 1 | `unrouted` | none: no compiled row matched |
   | 2 | `local.node.claim` | `POST /local/v1/node/claim` (§3.10.5) |
   | 3 | `local.node.claim_info` | `POST /local/v1/node/claim-info` (§3.10.5) |
+  | 4 | `package.upload` | `POST /v1/system/plugin-packages/uploads` and its session routes (chunks, `complete`, `DELETE` of a session; §3.14.2): the `action` of the J1 `ext.package.verified` / `ext.package.rejected` / `ext.package.upload_aborted` records (SEAM-18 kinds 0x00080001-0x00080003, SEAM-16) |
+  | 8 | `auth.sessions.create` | `POST /v1/auth/sessions` |
+  | 9 | `auth.sessions.delete_current` | `DELETE /v1/auth/sessions/current` |
 
   Later rows take the next free code in the order they are added (§13). The other `LocalOnly` routes (`GET
   /local/v1/development`, `POST /local/v1/audit/external-evidence`, `POST /local/v1/recovery/policy`) get theirs
@@ -1041,6 +1044,9 @@ audited as `mgt.local_only.refused`, with these rules:
     the bound.
 - **The `route` field.** It is the matched registry row's `path_template` (§3.2), never the raw request path or
   query string. A request that matched no compiled row records the fixed token `unrouted`.
+- **claim-info (1.0, #1038).** A non-root claim-info refusal is `mgt.local_only.refused` with action 3
+  (`local.node.claim_info`) and `route` `/local/v1/node/claim-info`, folded per uid in that route's own fold
+  [PROPOSED].
 - **The `transport` field.** It is `local_socket` for a non-root peer on `agent.mgmt.local`, `tcp_listener` for a
   local-only path on a TCP listener, and `console_channel` for one over the channel.
 - **The refusal comes first.** It is decided before any handler runs and before the request body is read. A refused
@@ -1137,6 +1143,10 @@ journal write. `nv-stxctl` mints one key per invocation and reuses it on every r
   and dependency rows, plus 400 `ERR_MALFORMED_MESSAGE` for a non-empty body.
 - **Audit.** `mgt.claim.renewed` (SEAM-18 kind 0x00070002), with `MgtClaimRenewed` `{claim_id, secret_generation}`.
   The secret itself is never recorded.
+- **`spki_sha256` (1.0, #1038).** `spki_sha256` is the lowercase hex SHA-256 of the node's MK certificate's
+  SubjectPublicKeyInfo. It is stable across restarts, unlike the per-start MTK leaf. A host without it answers
+  `AUZ_DEPENDENCY_UNAVAILABLE` before renewing, so no secret is burnt. The 200 carries `cache-control: no-store`
+  [PROPOSED].
 
 **Secret-bearing routes** (P12; SEAM-20 §3.16 as narrowed in SEAM-20 0.26). `POST /local/v1/node/claim` (its
 session's access and refresh tokens) and `POST /local/v1/node/claim-info` (its claim secret) are the routes this seam
@@ -1542,6 +1552,12 @@ pub struct UploadSession {
 | Abort | `DELETE .../uploads/{upload_id}` | Reclaims staging; an expired session is reclaimed by the host within one compaction cycle |
 | Mode change | Any development enable/disable | Every `Open`/`Completing` session bound to the old epoch becomes `Failed` with kind `fenced` (`DEP_MODE_EPOCH_STALE`); verified unsigned artifacts become ineligible [ARCH] (ADMIN §5.2 L200; PDE §3 L68) |
 | Expiry | `expires_at` passed | Further chunk or complete requests fail with kind `state_conflict` (`MGT_UPLOAD_EXPIRED`); the client starts a new session |
+
+[PROPOSED] `nv-stxctl plugins upload` (§3.24.2) derives its two `Idempotency-Key`s from the artifact digest instead
+of drawing random ones (§3.24.1), so a retried run replays the same reservation and completion rather than opening
+a second session: reserve `ik_nvstxctl_r_<first 32 hex>`, complete `ik_nvstxctl_c_<first 32 hex>`, the first 32
+hex digits of `expected_digest` (`nv_stx_mgmt_api::package::reserve_idempotency_key`, `complete_idempotency_key`;
+#988).
 
 Permission action, channel group and permitted consumers per `artifact_kind` [PROPOSED] (enumeration SEAM-19
 OD-DEP-09). The uploads routes use `ActionSelector::ByArtifactKind` (§3.2): the reservation's kind selects the SEAM-14
@@ -2236,6 +2252,16 @@ SEAM-19 §3.21. They do not exist on `agent.mgmt.local`, any TCP listener, the c
 | `POST /local/v1/development/disable` | `agent.admin.local`, `SO_PEERCRED.uid == 0` | `{"reason": "<text ≤ 256>"}` | 202 + operation; `development_epoch` + 1 persisted at `Development → Disabling`, before fencing; on success `mode = production_ineligible` |
 | `GET /local/v1/development` | `agent.mgmt.local`, `node-root` (read-only) | none | `DevelopmentModeView` plus precondition evaluation and the mode history |
 
+[PROPOSED] Disable as built (#1056, lane nv-stx3):
+- The answer is 202 with the `DevelopmentModeView`. Its transition step names are SEAM-19 §3.21's six: `fence_roles`,
+  `stop_debug_attachments`, `revoke_development_capabilities`, `drain_transfers`, `detach_disposable_data` and
+  `mark_unsigned_ineligible`.
+- An upload completed under a stale (mode, epoch) is 409 `DEP_MODE_EPOCH_STALE`, with nothing staged.
+- The agent's `STATUS=` text reads "agent.mgmt serving (local password login at POST /v1/auth/sessions; any other
+  well-formed request without a valid session bearer is 401)".
+- Open item, not a rule (#1060): whether `DevelopmentModeView` gains `trust_domain` and `root_fingerprint`. Today the
+  development root's domain and fingerprint are only logged.
+
 [PROPOSED] Entry preconditions (SEAM-19 §3.21 checks them; this seam reports them), each named in
 `params.reasons[]` of a kind `state_conflict` (`MGT_MODE_ENTRY_REJECTED`) problem:
 
@@ -2249,6 +2275,7 @@ SEAM-19 §3.21. They do not exist on `agent.mgmt.local`, any TCP listener, the c
 | `no_active_work` | Supervisor channel `Readiness.in_flight_work`: no in-flight requests, jobs or uploads for production namespaces | RPC / EXT |
 | `no_attached_customer_data` | No customer pool attached; `disposable_data_area` is assigned and not a customer pool | PF / TOP |
 | `no_unsafe_dma` | Supervisor channel `Readiness.outstanding_registered_buffers` is zero and no role is `FencePending` | TR |
+| `transition_not_allowed` | (1.0, #1027) The current mode does not allow the transition: enable from `Disabling`, or disable outside `Development` | DEP (SEAM-19 §3.21) |
 
 All checks must pass in one evaluation. [ARCH] The operator first drains and fences production work and
 credentials through the ordinary production maintenance/drain workflow, then residual production credentials,
@@ -2887,7 +2914,7 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 | `development` | `enable`, `disable` (local only, uid 0, `agent.admin.local`), `status` (local, `agent.mgmt.local`) | §3.18.2 |
 | `console` (card side) | `register --url`, `status`, `renew` (re-authorization claim), `transfer --url`, `allow <groups>`, `deny <groups>`, `channel enable\|disable`, `credentials renew\|revoke`, `revoke`, `unregister` | §3.17; SEAM-23 §3.23 |
 | `console` (console authority, `--authority console`) | `devices list\|show\|revoke\|remove\|desired-state`, `authorizations approve\|deny`, `sources`, `packages import\|upload\|import-dir\|cache`, `deploy`, `jobs list\|show\|devices\|cancel\|retry\|pause\|resume` | SEAM-23 §3.22-§3.23 |
-| `plugins` | `catalog`, `upload`, `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
+| `plugins` | `catalog`, `upload <file.nvx> [--resume <upload_id>]`, `uploads show <upload_id>`, `uploads delete <upload_id>`, `register`, `install`, `show`, `config get\|set\|unset\|validate\|schema\|options`, `enable`, `disable`, `revoke`, `remove`, `jobs`, `bind` (bucket bindings) | §3.14, §3.16, §3.20 |
 | `providers` | `list`, `show`, `select`, `replace` | system installations, `N/provider-selections` |
 | `upgrade` | `plan`, `start`, `cancel`, `status` | §3.15, `S/upgrades` |
 | `config` | `get`, `export`, `validate`, `apply` | §3.22 |
@@ -2909,12 +2936,20 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 
 [PROPOSED] Every OpenAPI operation carries `x-nv-stxctl: {group, verb}`; `cargo xtask codegen` generates the
 command, flags and help from it. Hand-written commands are limited to: `login` (TTY/fd handling), `node claim`, `node claim-info` (0.16:
-prints the renewed secret once),
+prints the renewed secret once; 1.0, #1038: `sudo nv-stxctl node claim-info [--socket <path>]` prints `claim_id`,
+`secret`, `secret_generation` and `spki_sha256` once),
 `development *`, `console register` (orchestrates registration + display + wait), `plugins upload` (chunking,
 resume), `recovery login` (signing with a local key), `keys unseal-share submit`, `keys officer receive-share`
 (writes the share only to a descriptor or a 0600 file, never the terminal), `network check` (local socket
 comparison). Each still calls only documented operations; the coverage drift check (§3.26) fails if a CLI command
 reaches an undocumented route.
+
+[PROPOSED] `plugins upload` (WP-D0-07 S1.7 PR-3, #988) derives the §3.14.2 reservation only from the artifact,
+never from flags: `expected_digest` is `sha256:` + the SHA-256 of the `manifest.json` entry
+(`schemas/formats/artifact-container.v1.md` §3); `artifact_kind`, name, version and `release_id` are the manifest's;
+`total_size` is the file's length. `--resume <upload_id>` reads the session, requires its digest and size to be the
+file's, and plans the chunks to send from the server's `received` ranges, never from local state. `plugins uploads
+show` and `plugins uploads delete` are `GET` and `DELETE .../uploads/{upload_id}`.
 
 [PROPOSED] Local/offline commands call no management API and are exempt from the route drift check, but each is
 listed in the coverage manifest under `interface_class = development-recovery` with its owning seam: `sudo nv-stxctl
@@ -2949,6 +2984,11 @@ no codes of its own. Copied for reference (SEAM-20 is normative):
 | 14 | Integrity failure | `integrity_failure` |
 | 15 | Partially succeeded | `effect = partial` |
 | 17 | Accepted, not complete (`--no-wait`, or `--wait` timed out) | — |
+
+[PROPOSED] `plugins upload` (#988) exits 0 only when the session is `verified`; a `failed` session exits by its
+failure code's `ErrorKind` (1 when the code is unregistered); a problem document exits by its kind and effect; 17
+when the poll deadline (300 s) passes while the session is still `completing`; 12 when a mutation was sent and no
+answer came (never 13, which means nothing was done).
 
 ### 3.25 OpenAPI documents and generated clients
 
@@ -3862,4 +3902,10 @@ skill `.claude/skills/nv-stx-seam-management-api/SKILL.md` and the router skill 
 | 0.17 | 5 November 2026 | (lane nv-stx4, WP-D0-04 task 9; XO allocation of 5 November 2026; reviewed by nv-stx3, the SEAM-17 owner; merges after #650's 0.16, which holds OD-MGT-37):<br>- **§3.11.1, the JSON form of `Measured<T>`.** The section gave only the Rust shape. The wire form is now an internally tagged object: `{"status":"measured","value","interval_s","method","as_of"}` or `{"status":"unavailable","reason"}`. `method` and `reason` are non-empty, `interval_s` is at least 1, and `as_of` is §3.4's `Rfc3339Millis` (UTC, `Z`). An unknown `status`, a missing member or an unknown member is refused, and there is no default value (INV-MGT-44). Code home: `nv-stx-mgmt-api::footprint`.<br>- **The `T`s and their `value` forms:** `u64` is always a canonical decimal string (a JSON number, `"05"`, `"-1"`, `"+1"`, `""` and values above `u64::MAX` are refused); `u32`, `u16` and `u8` are JSON integers; `Decimal` is §3.16's `ExactDecimal` canonical string. There is no float `T`, so adding one needs a new version.<br>- **OD-MGT-38 (new), closed in draft (b), SEAM-17 owner ruling, 5 November 2026:** every `u64` value is a decimal string, whatever its size. Option (a), a JSON integer with `unavailable` above 2^53 - 1, is recorded and rejected.<br>- **Why:** SEAM-19 §3.23's `FootprintReport` (task 9) carries `Measured<T>` fields, and a wire contract cannot be left to a serde default.<br>- **Unchanged:** the Rust shape, `Footprint`'s fields, `FootprintState` and every route. |
 | 0.20 | 5 November 2026 | SEAM-23 OD-CON-29's SEAM-17 half (lane nv-stx3; the XO's number 0.20 of 5 November 2026; with SEAM-23 0.6 and SEAM-20 0.28, stacked on #707, SEAM-13 0.32). Text only. **§3.17.1 kind 1 (`console_pairing`):** redeem sets the keys SEAM-23 §3.5.1 reserves for non-pending records except `binding_generation`, which is the card's reservation (binding floor + 1), already in the pending record as key 6; the delivered value must equal it, otherwise `CON_OWNER_CONFLICT`, refused alone (SEAM-23 §3.4.4; SEAM-13 0.32 §3.16 rule 1); the active frame carries no key 22 or 23: the clamp map stays on the reservation frame (SEAM-23 §3.5.1, nv-stx's LOW-B on #707). **Kind 2 (`transfer`):** `old + 1` is replaced by the card's reservation, binding floor + 1, accepted by the console (SEAM-23 §3.4.2), carried in the new binding's pending record from the transfer's create. **Kind 3 (`reauthorization`):** reserves nothing, and a binding a held `ConsoleBinding` entry covers is refused (SEAM-23 §3.6.3). **§3.17.2 Register and Transfer rows:** the synchronous refusals before the pending batch, nothing journalled or sent, in SEAM-23 §3.4.1's order: `DM_GENERATION_OVERFLOW` (binding floor = `u64::MAX`), `ID_REVOCATION_FEED_STALE` (after a restart, before the first verified feed snapshot, unless the card has no feed) and `CON_CLAMP_MAP_FULL` (the clamp map the reservation must write would hold more than 64 entries after settled entries are pruned; a map of exactly 64 that the reservation does not grow succeeds). No new MGT code: each is the `detail_code` of a SEAM-20 §3.21 problem document. No route, operation name, INV, CT or OD changed |
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 8 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
+| 1.0 | 7 November 2026 | `nv-stxctl plugins upload` as #988 (WP-D0-07 S1.7 PR-3) built it (notes from lane nv-stx3): §3.24.2 lists `plugins upload <file.nvx> [--resume <upload_id>]`, `uploads show` and `uploads delete` and says the reservation comes only from the artifact and a resume plans from the server's `received`; §3.14.2 names the digest-derived `Idempotency-Key`s `ik_nvstxctl_r_` / `ik_nvstxctl_c_` + the first 32 hex digits; §3.24.3 states the command's exits (17 at the 300 s poll deadline while `completing`, 12 for a sent mutation with no answer); clarified in place at 1.0, no route, code or exit code added |
+| 1.0 | 7 November 2026 | §3.2 `audit_code` row 4 `package.upload`, the `action` of the J1 `ext.package.verified` / `ext.package.rejected` / `ext.package.upload_aborted` records since #1007 (owner text nv-stx4; XO ruling (a)); the next free code, clarified in place at 1.0 |
+| 1.0 | 7 November 2026 | §3.2 `audit_code` rows 8 `auth.sessions.create` (`POST /v1/auth/sessions`) and 9 `auth.sessions.delete_current` (`DELETE /v1/auth/sessions/current`), as #1015 built them (lane nv-stx4; S1.11); the next free codes after 4 (5 and 6 dev-mode and 7 are nv-stx3's); clarified in place at 1.0 |
+| 1.0 | 7 November 2026 | §3.18.2 adds the development-mode refusal reason `transition_not_allowed` (enable from `Disabling`, or disable outside `Development`; DEP, SEAM-19 §3.21), as #1027 built it (lane nv-stx3, S1.7/S1.8); clarified in place at 1.0 |
+| 1.0 | 7 November 2026 | §3.10.5 `claim-info`: `spki_sha256` is the lowercase hex SHA-256 of the MK certificate's SubjectPublicKeyInfo, a host without it answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing, and the 200 carries `cache-control: no-store`; §3.10.4 a non-root claim-info refusal is `mgt.local_only.refused` with action 3 in that route's own fold; §3.24 the CLI verb `sudo nv-stxctl node claim-info [--socket <path>]`, as #1038 built it (lane nv-stx4, S1.5/S1.11); [PROPOSED]; clarified in place at 1.0 |
+| 1.0 | 7 November 2026 | §3.18.2: disable answer, step names, stale-epoch 409 on upload complete, `STATUS=` text (#1056); open item on `DevelopmentModeView` `trust_domain`/`root_fingerprint` (#1060); clarified in place at 1.0 |
 <!-- nv-stx:seam-changelog end -->

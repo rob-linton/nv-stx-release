@@ -98,6 +98,34 @@ pub(crate) async fn open<Src: SnapshotSource>(
     })
 }
 
+/// A [`ScopedSnapshot`] under `scope` over a raw snapshot CP-019 itself opened at `ts` (taken at `opened`) for an
+/// earlier read of the same request: storage's exec view (`exec_reads::HeldSnapshot`). No store call is made.
+///
+/// # Errors
+/// As [`open`] with `at = None`: `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's
+/// deadline (now); `MD_AUTHORITY_UNAVAILABLE` for a timestamp of 0.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn scoped_from_open<S: PolicySnapshot>(
+    raw: S,
+    ts: u64,
+    opened: Instant,
+    scope: &MetadataScope,
+) -> Result<ScopedSnapshot<S>, MdError> {
+    // SEAM-03 INV-MD-62: the scope's deadline is checked now; the hold bound counts from the raw snapshot's own open,
+    // never from this call, so holding it across the view does not extend MAX_SNAPSHOT_HOLD
+    if scope.deadline().expired(Instant::now()) {
+        return Err(NvStxError::builder(md::MD_DEADLINE).build());
+    }
+    let kept = snapshot_scope(scope, None, opened)?;
+    let ts = NonZeroU64::new(ts)
+        .ok_or_else(|| NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())?;
+    Ok(ScopedSnapshot {
+        raw,
+        scope: kept,
+        ts,
+    })
+}
+
 impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
     fn scope(&self) -> &MetadataScope {
         &self.scope

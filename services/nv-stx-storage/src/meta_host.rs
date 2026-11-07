@@ -15,8 +15,9 @@
 //! [`build`] returns a [`BedMeta`]: the host, the one `TikvAuthority` shared as [`SharedAuthority`] (the adapter's
 //! store and, D9 E2b, the GET engine's metadata), and the bed source whose pool rows storage opens after READY.
 //!
-//! The resulting [`MetaHost`] serves each validated META request on the calling session thread through the process
-//! runtime's handle, bounded by the envelope's budget and [`MAX_META_CALL`]; a bound that runs out is
+//! The resulting [`MetaHost`] serves each validated META request as a task on the process runtime (D37: a session's
+//! calls run concurrently, never one at a time on its thread), bounded by the envelope's budget and
+//! [`MAX_META_CALL`]; a bound that runs out is
 //! `ERR_DEADLINE_EXCEEDED` (status 23 through `meta_status_for`). Nothing here logs a body or any key material.
 // SEAM-03 INV-MD-61 OD-MD-29: every bed stand-in here leaves with its owner's record or API (C4: never T1-100 evidence)
 
@@ -31,6 +32,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaTls};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
     ServeMetaError, ServiceAssignments,
@@ -40,12 +42,12 @@ use nv_stx_errors::{NvStxError, err};
 use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_metadata::authority::MetadataScope;
-use nv_stx_object_io::pipeline::get::SnapshotSource;
+use nv_stx_object_io::pipeline::get::{HeldRead, SnapshotSource};
 use nv_stx_types::ServiceInstanceRef;
 use zeroize::Zeroizing;
 
 use crate::acceptor::{
-    BedIdentity, MetaAnchors, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
+    BedIdentity, MetaAnchors, MetaDone, MetaFailure, MetaServe, ServiceAnchors, read_identity_file,
 };
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
 
@@ -102,14 +104,14 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
 
 impl<E, S, P, G, O, K, R, H> MetaServe for MetaHost<E, S, P, G, O, K, R, H>
 where
-    E: EndpointDirectory,
-    S: ServiceAssignments,
-    P: PolicyStateStore,
-    G: GuardStandIns,
-    O: SecretOpener,
-    K: Clock,
-    R: TokenRootRing,
-    H: HolderDirectory,
+    E: EndpointDirectory + 'static,
+    S: ServiceAssignments + 'static,
+    P: PolicyStateStore + 'static,
+    G: GuardStandIns + 'static,
+    O: SecretOpener + 'static,
+    K: Clock + 'static,
+    R: TokenRootRing + 'static,
+    H: HolderDirectory + 'static,
 {
     fn serve_meta(
         &self,
@@ -122,18 +124,49 @@ where
         let bound = budget.min(MAX_META_CALL);
         // the timer is created inside block_on, where the runtime's context is entered (a `timeout` built on the
         // session thread itself panics: no reactor there)
-        match self.rt.block_on(async {
+        let served = self.rt.block_on(async {
             tokio::time::timeout(bound, self.adapter.serve_meta(peer, method, body)).await
-        }) {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(ServeMetaError::MethodUnsupported)) => Err(MetaFailure::MethodUnsupported),
-            Ok(Err(ServeMetaError::Failed(e))) => Err(MetaFailure::Failed(e)),
-            Err(_) => {
-                tracing::warn!(method, bound_ms = ?bound.as_millis(), "META call ran out of its budget");
-                Err(MetaFailure::Failed(
-                    NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
-                ))
-            }
+        });
+        served_outcome(served, method, bound)
+    }
+
+    /// D37: the call runs as its own task on the process runtime, so a session's META calls never wait for each other
+    /// on its thread; the same bound applies, and `done` gets the outcome [`MetaServe::serve_meta`] returns. D37 item
+    /// 3: an async task, no longer a blocking-pool thread parked in `block_on` (CP-019's `serve_meta` future is `Send`,
+    /// asserted at compile time in CP-019), so no thread handoff per call.
+    fn spawn_meta(
+        self: Arc<Self>,
+        peer: ServiceInstanceRef,
+        method: u16,
+        body: Zeroizing<Vec<u8>>,
+        budget: Duration,
+        done: MetaDone,
+    ) {
+        let rt = self.rt.clone();
+        let bound = budget.min(MAX_META_CALL);
+        rt.spawn(async move {
+            let served =
+                tokio::time::timeout(bound, self.adapter.serve_meta(&peer, method, &body)).await;
+            done(served_outcome(served, method, bound));
+        });
+    }
+}
+
+/// One META call's outcome as the session reports it: a bound that ran out is `ERR_DEADLINE_EXCEEDED`.
+fn served_outcome(
+    served: Result<Result<Zeroizing<Vec<u8>>, ServeMetaError>, tokio::time::error::Elapsed>,
+    method: u16,
+    bound: Duration,
+) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+    match served {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(ServeMetaError::MethodUnsupported)) => Err(MetaFailure::MethodUnsupported),
+        Ok(Err(ServeMetaError::Failed(e))) => Err(MetaFailure::Failed(e)),
+        Err(_) => {
+            tracing::warn!(method, bound_ms = ?bound.as_millis(), "META call ran out of its budget");
+            Err(MetaFailure::Failed(
+                NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+            ))
         }
     }
 }
@@ -170,6 +203,19 @@ impl SnapshotSource for SharedAuthority {
         scope: &'a MetadataScope,
     ) -> impl Future<Output = Result<Self::Snap<'a>, NvStxError>> + Send + 'a {
         SnapshotSource::open_snapshot(&*self.0, scope)
+    }
+}
+
+/// D37 item 2: the snapshot a GET's exec view read at, handed to the GET engine (`GetEngine::get_held`) so that its
+/// resolve reads at the same timestamp: one TSO per GET for the view and the resolve, not two.
+#[derive(Debug)]
+pub(crate) struct HeldView(pub(crate) HeldSnapshot);
+
+impl HeldRead for HeldView {
+    type Snap = HeldScoped;
+
+    fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError> {
+        self.0.into_scoped(scope)
     }
 }
 

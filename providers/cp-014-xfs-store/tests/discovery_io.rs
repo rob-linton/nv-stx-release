@@ -285,6 +285,7 @@ fn ct_pf_32_unit_fsp01_sysfs_and_mountinfo_end_to_end() {
         mounts,
         disks,
         probes: vec![probe],
+        software: Vec::new(),
     })
     .unwrap();
     assert_eq!(rs.len(), 1);

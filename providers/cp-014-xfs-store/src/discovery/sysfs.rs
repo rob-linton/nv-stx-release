@@ -199,7 +199,8 @@ fn identity(disk_dir: &Path) -> Result<DeviceIdentity, NvStxError> {
 
 /// Every whole disk under `sys/class/block`, with its partitions' device numbers, NVMe transport, identity and media
 /// class (SEAM-04 §3.2 steps 1-3, 0.5). Software devices (`devices/virtual/block/`), stacked devices and disks with
-/// no recognisable media class are left out, so a mount on them stays unresolved and discovery fails closed.
+/// no recognisable media class are left out. A candidate mount on a software device is skipped
+/// (`read_software_devices`); one on any other unlisted device stays unresolved and discovery fails closed.
 pub fn read_disks(sys: &Path) -> Result<Vec<BlockDeviceFacts>, NvStxError> {
     let sys = resolve(sys)?;
     let class_block = sys.join("class").join("block");
@@ -239,14 +240,48 @@ pub fn read_disks(sys: &Path) -> Result<Vec<BlockDeviceFacts>, NvStxError> {
                 partitions.push(d);
             }
         }
+        let nvme_model = match (name.starts_with("nvme"), dir.parent()) {
+            (true, Some(p)) => attr_trim(&p.join("model"))?,
+            _ => None,
+        };
         out.push(BlockDeviceFacts {
             dev,
             partitions,
             nvme_transport: transport(&sys, &dir)?,
+            nvme_model,
             identity: identity(&dir)?,
             media_class,
             name,
         });
+    }
+    Ok(out)
+}
+
+/// The device numbers of the software block devices (loop, ram, zram) and their partitions: entries of
+/// `sys/class/block` under `devices/virtual/block/` that are not stacked. Per SEAM-04 §3.2 they are not candidates,
+/// so `discover` skips a mount on one instead of failing the pass. A stacked device there (device-mapper, md, with a
+/// non-empty `slaves/`) is left out, so an XFS mount on it still fails discovery closed.
+pub fn read_software_devices(sys: &Path) -> Result<Vec<DevNo>, NvStxError> {
+    let sys = resolve(sys)?;
+    let class_block = sys.join("class").join("block");
+    let software = sys.join("devices").join("virtual").join("block");
+    let mut out = Vec::new();
+    for name in class_block_entries(&class_block)? {
+        let dir = resolve(&class_block.join(&name))?;
+        if !dir.starts_with(&software) {
+            continue;
+        }
+        let whole = if dir.join("partition").exists() {
+            dir.parent().map_or_else(|| dir.clone(), Path::to_path_buf)
+        } else {
+            dir.clone()
+        };
+        if is_stacked(&whole)? {
+            continue;
+        }
+        if let Some(d) = dev_no(&dir)? {
+            out.push(d);
+        }
     }
     Ok(out)
 }

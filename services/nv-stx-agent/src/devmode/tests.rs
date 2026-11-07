@@ -24,7 +24,9 @@ use nv_stx_identity::node::activate;
 use nv_stx_journal::frame::Frame;
 use nv_stx_package::verify::AdmissionMode;
 use nv_stx_telemetry::audit::DecodedAuditEvent;
-use nv_stx_telemetry::audit::kinds::{DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_REFUSED};
+use nv_stx_telemetry::audit::kinds::{
+    DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
+};
 use nv_stx_types::generation::DevelopmentEpoch;
 
 use super::*;
@@ -58,6 +60,9 @@ pub(crate) struct TestJournal {
     pub(crate) store: Store,
     pub(crate) audit_full: bool,
     pub(crate) fail_next: bool,
+    /// `Some(n)`: the next `n` `LocalOnly` batches succeed and the one after fails as an I/O error, writing nothing (a
+    /// crash between two transition batches).
+    pub(crate) local_only_ok: Option<u32>,
 }
 
 impl Journal for TestJournal {
@@ -91,6 +96,14 @@ impl Journal for TestJournal {
     fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
         if std::mem::take(&mut self.fail_next) {
             return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        match self.local_only_ok {
+            Some(0) => {
+                self.local_only_ok = None;
+                return Err(PersistError::Io(io::Error::other("injected crash")));
+            }
+            Some(n) => self.local_only_ok = Some(n - 1),
+            None => {}
         }
         if self.audit_full {
             return Err(PersistError::AuditReserveFull);
@@ -137,6 +150,12 @@ impl DevCard {
     }
 }
 
+/// The development root's store of the card under `dir`: `dev-identity`, as under the agent's state root
+/// (`/var/lib/nv-stx/agent/dev-identity` on a card).
+pub(crate) fn dev_identity(dir: &Path) -> PathBuf {
+    dir.join("dev-identity")
+}
+
 /// The card under `dir` (`journal/`, `keys/`): activated with its first floors at the first call, reopened after.
 pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
     fs::create_dir_all(dir).unwrap();
@@ -152,6 +171,7 @@ pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
         store: Store::open_settled(&dir.join("journal"), NODE).unwrap(),
         audit_full: false,
         fail_next: false,
+        local_only_ok: None,
     }));
     let dynj: Arc<Mutex<dyn Journal>> = journal.clone();
     let floors = JournalFloorStore::open(Arc::clone(&dynj), keys).unwrap();
@@ -166,6 +186,7 @@ pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
             NODE,
             dedicated_card,
             1_793_491_200_000,
+            dev_identity(dir),
         )
         .unwrap(),
     );
@@ -306,19 +327,116 @@ fn transitions_leave_only_their_source_states() {
     assert_eq!(c.mode_frames(), 1);
 }
 
-/// SEAM-19 INV-DEP-18 (this PR's half): disable persists `Disabling` at epoch + 1 first, with its floor advance and
-/// its `dev.mode.disable` record; the production policy is back in force; the node stays in `Disabling` (task 7 owes
-/// the rest), from which enable is refused; a restart restores it.
+/// The `0x8050` records' `(mode, epoch)`, in journal order.
+fn mode_history(c: &DevCard) -> Vec<(NodeMode, u64)> {
+    crate::identity_floors::mode_records(&c.frames())
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| (r.mode, r.development_epoch.get()))
+        .collect()
+}
+
+/// The decoded J1 audit events of `kind`.
+fn audit_events(c: &DevCard, kind: u32) -> Vec<nv_stx_telemetry::audit::proto::AuditEvent> {
+    c.frames()
+        .iter()
+        .filter(|f| f.record_type == AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|e| e.kind_code == kind)
+        .collect()
+}
+
+/// SEAM-19 INV-DEP-18, CT-DEP-18 (unit half; S1.8 task 7, rulings R1, R5, R6): disable persists `Disabling` at
+/// epoch + 1 first, then the sequence runs and `ProductionIneligible` is persisted at the same epoch, each batch with
+/// its floor advance and its audit record (`dev.mode.disable`, then `dev.mode.ineligible`, action 6, node-root); the
+/// production policy is in force; a restart reads `ProductionIneligible`; enable from it works, at epoch + 1 again.
 #[test]
-fn disable_persists_disabling_at_epoch_plus_one() {
+fn ct_dep_18_disable_reaches_production_ineligible() {
     let d = tmp("disable");
     {
         let c = dev_card(&d.0, true);
         c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        let before = c.frames().len();
         let after = c.dev.disable(ROOT, "done").unwrap();
-        assert_eq!(after, state(NodeMode::Disabling, 3));
+        assert_eq!(after, state(NodeMode::ProductionIneligible, 3));
         assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
-        assert_eq!(c.audit_kinds(), vec![DEV_MODE_ENABLE, DEV_MODE_DISABLE]);
+        // two batches: floors, mode record, audit record, each
+        let new: Vec<u16> = c.frames()[before..].iter().map(|f| f.record_type).collect();
+        assert_eq!(
+            new,
+            vec![
+                FLOORS_RECORD,
+                MODE_RECORD,
+                AUDIT_RECORD,
+                FLOORS_RECORD,
+                MODE_RECORD,
+                AUDIT_RECORD
+            ]
+        );
+        assert_eq!(
+            mode_history(&c),
+            vec![
+                (NodeMode::Development, 2),
+                (NodeMode::Disabling, 3),
+                (NodeMode::ProductionIneligible, 3)
+            ]
+        );
+        assert_eq!(
+            c.audit_kinds(),
+            vec![DEV_MODE_ENABLE, DEV_MODE_DISABLE, DEV_MODE_INELIGIBLE]
+        );
+        let ev = audit_events(&c, DEV_MODE_INELIGIBLE);
+        assert_eq!(ev[0].action, audit::ACTION_DISABLE);
+        assert!(matches!(
+            ev[0].actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(nv_stx_telemetry::audit::proto::actor::Actor::NodeRoot(_))
+        ));
+        let f = c.floors.load().unwrap();
+        assert_eq!(
+            (f.mode, f.development_epoch),
+            (NodeMode::ProductionIneligible, epoch(3))
+        );
+    }
+    let c = dev_card(&d.0, true);
+    assert_eq!(
+        c.dev.state(),
+        state(NodeMode::ProductionIneligible, 3),
+        "a restart reads ProductionIneligible"
+    );
+    // ruling R7: enable from ProductionIneligible works, epoch + 1 again
+    assert_eq!(
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap(),
+        state(NodeMode::Development, 4)
+    );
+}
+
+/// SEAM-19 §3.21 "interrupted restoration stays fail-closed and recoverable" (S1.8 task 7, rulings R5, R7). A crash
+/// between the `Disabling` batch and the `ProductionIneligible` batch (the second fails as an I/O error, writing
+/// nothing): DENY the request answers `ERR_OUTCOME_UNKNOWN`, never a 2xx; the node is `Disabling` with the production
+/// policy; an enable is refused `transition_not_allowed`; the status view owes every step. A restart resumes the
+/// sequence and reaches `ProductionIneligible` at the same epoch, its `dev.mode.ineligible` record by the agent.
+#[test]
+fn ct_dep_18_an_interrupted_disable_resumes_at_start() {
+    let d = tmp("disable-crash");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.journal.lock().unwrap().local_only_ok = Some(1);
+        assert_eq!(
+            c.dev.disable(ROOT, "done"),
+            Err(Refused::Code(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN))
+        );
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
+        assert_eq!(
+            mode_history(&c),
+            vec![(NodeMode::Development, 2), (NodeMode::Disabling, 3)]
+        );
         assert_eq!(
             c.dev.enable(ROOT, &request(Some("area"))),
             Err(Refused::Entry {
@@ -326,11 +444,55 @@ fn disable_persists_disabling_at_epoch_plus_one() {
                 mode: NodeMode::Disabling
             })
         );
+        let v = c.dev.view().unwrap();
+        assert!(!v.production_eligible);
+        assert_eq!(
+            v.transition.map(|t| t.remaining),
+            Some(DISABLE_STEPS.iter().map(|(s, _)| *s).collect())
+        );
     }
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
     assert_eq!(
-        dev_card(&d.0, true).dev.state(),
-        state(NodeMode::Disabling, 3)
+        mode_history(&c),
+        vec![
+            (NodeMode::Development, 2),
+            (NodeMode::Disabling, 3),
+            (NodeMode::ProductionIneligible, 3)
+        ]
     );
+    let ev = audit_events(&c, DEV_MODE_INELIGIBLE);
+    assert_eq!(ev.len(), 1);
+    assert!(matches!(
+        ev[0].actor.as_ref().and_then(|a| a.actor.as_ref()),
+        Some(nv_stx_telemetry::audit::proto::actor::Actor::System(s)) if s.service == "agent"
+    ));
+    // a second restart has nothing left to resume
+    let n = c.frames().len();
+    drop(c);
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.frames().len(), n);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+}
+
+/// The status view in `ProductionIneligible` (ruling R7): never production-eligible, no unfinished transition, every
+/// re-entry requirement pending, the production policy.
+#[test]
+fn the_view_of_a_disabled_node_is_requalification_pending() {
+    let d = tmp("view-ineligible");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    let v = c.dev.view().unwrap();
+    assert_eq!(v.mode, NodeMode::ProductionIneligible);
+    assert!(!v.production_eligible);
+    assert!(v.transition.is_none());
+    assert_eq!(v.verification_policy, "production_signed");
+    assert_eq!(v.reentry_requirements.len(), 4);
+    assert!(v.reentry_requirements.iter().all(|r| r.state == "pending"));
+    let json = serde_json::to_value(&v).unwrap();
+    assert_eq!(json["mode"], "production_ineligible");
+    assert_eq!(json["development_epoch"], "3");
 }
 
 /// DENY (the ruling on refused audits): with the audit share full, a refused enable is still the same refusal and
@@ -416,4 +578,319 @@ fn the_view_projects_the_mode_record() {
     let json = serde_json::to_value(&v).unwrap();
     assert_eq!(json["mode"], "development");
     assert_eq!(json["development_epoch"], "2");
+    // the read-only projection (SEAM-17 §3.18.3) has no development-root field, so the view carries none
+    assert!(
+        json.as_object()
+            .unwrap()
+            .keys()
+            .all(|k| !k.contains("root") && !k.contains("trust_domain"))
+    );
+}
+
+/// The root files of the card under `dir`, sorted.
+fn root_files(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dev_identity(dir))
+        .map(|r| {
+            r.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// One `dev-*` leaf from the root `dev_root()` hands out, through a real proof of possession (SEAM-13 OD-ID-17 ruling
+/// Q3); returns the leaf's trust domain read back through the §3.15 verifier.
+fn issue_through_the_gate(c: &DevCard) -> String {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    use nv_stx_identity::cert::IssueTime;
+    use nv_stx_identity::cert::dev_root::pop_message;
+    use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+    use nv_stx_types::ServiceRole;
+    use nv_stx_types::id::NodeId;
+
+    let root = c.dev.dev_root().unwrap();
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref()).unwrap();
+    let node = NodeId::from_bytes(NODE).unwrap();
+    let nonce = root.nonce().unwrap();
+    let msg = pop_message(root.trust_domain(), &node, ServiceRole::Storage, &nonce);
+    let pop = key.sign(&rng, &msg).unwrap();
+    let now = 1_793_491_200;
+    let leaf = root
+        .issue(
+            key.public_key().as_ref(),
+            pop.as_ref(),
+            &node,
+            ServiceRole::Storage,
+            &nonce,
+            IssueTime(now),
+        )
+        .unwrap();
+    let v = VerifiedLeaf::verify(
+        &[leaf.cert_der],
+        &[root.certificate()],
+        rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(now)),
+        LeafUsage::ClientAuth,
+    )
+    .unwrap();
+    v.trust_domain().to_owned()
+}
+
+/// SEAM-13 OD-ID-17 (c), rulings Q1-Q2 (S1.8 task 5): no root before the first enable (DENY: `dev_root` refuses
+/// outside `Development`); the enable creates it after its durable batch (0700 store, 0600 files) and it issues a
+/// `dev-<id>` leaf (PRESERVE); a restart in `Development` reloads the same root (same domain and fingerprint).
+#[test]
+fn the_root_is_created_at_enable_and_reloaded_at_restart() {
+    let d = tmp("root-enable");
+    let (domain, fingerprint) = {
+        let c = dev_card(&d.0, true);
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+        assert!(
+            root_files(&d.0).is_empty(),
+            "no root before the first enable"
+        );
+        // XO ruling (a): the store directory itself is absent in Production
+        assert!(!dev_identity(&d.0).exists(), "no store in Production");
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        assert!(
+            dev_identity(&d.0).is_dir(),
+            "the store exists in Development"
+        );
+        assert_eq!(root_files(&d.0), ["root.der", "root.meta", "root.p8"]);
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dev_identity(&d.0);
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for f in root_files(&d.0) {
+            assert_eq!(
+                fs::metadata(dir.join(&f)).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{f}"
+            );
+        }
+        let root = c.dev.dev_root().unwrap();
+        assert!(nv_stx_identity::names::is_dev_trust_domain(
+            root.trust_domain()
+        ));
+        assert_eq!(issue_through_the_gate(&c), root.trust_domain());
+        (root.trust_domain().to_owned(), root.fingerprint_sha256())
+    };
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+    let root = c.dev.dev_root().unwrap();
+    assert_eq!(
+        (root.trust_domain(), root.fingerprint_sha256()),
+        (domain.as_str(), fingerprint),
+        "a restart reloads the same root"
+    );
+    assert_eq!(issue_through_the_gate(&c), domain);
+}
+
+/// SEAM-13 OD-ID-17 ruling Q1 (S1.8 task 5): disable destroys the root in its sequence, before `ProductionIneligible`:
+/// the key files are gone, `dev_root` refuses, and a restart in `ProductionIneligible` has no root. A re-entry gets a
+/// new root with a new trust domain (ruling Q2).
+#[test]
+fn disable_destroys_the_root_and_a_restart_has_none() {
+    let d = tmp("root-disable");
+    let first = {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        let first = c.dev.dev_root().unwrap().trust_domain().to_owned();
+        assert_eq!(
+            c.dev.disable(ROOT, "done").unwrap(),
+            state(NodeMode::ProductionIneligible, 3)
+        );
+        assert!(root_files(&d.0).is_empty(), "the key files are gone");
+        assert!(
+            !dev_identity(&d.0).exists(),
+            "the store directory is gone after disable"
+        );
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+        first
+    };
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    assert!(root_files(&d.0).is_empty());
+    assert!(!dev_identity(&d.0).exists());
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    let second = c.dev.dev_root().unwrap().trust_domain().to_owned();
+    assert_ne!(second, first, "a re-entry gets a new domain");
+}
+
+/// Ruling Q1 ordering: the root is destroyed before `ProductionIneligible` is persisted. A disable whose second batch
+/// fails leaves the node in `Disabling` with the root already gone (DENY: no issuance); the restart's resumed sequence
+/// destroys again idempotently and reaches `ProductionIneligible` (PRESERVE).
+#[test]
+fn the_root_is_gone_before_production_ineligible() {
+    let d = tmp("root-order");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.journal.lock().unwrap().local_only_ok = Some(1);
+        assert!(c.dev.disable(ROOT, "done").is_err());
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert!(
+            root_files(&d.0).is_empty(),
+            "destroyed before the second batch"
+        );
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    }
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert!(root_files(&d.0).is_empty());
+    assert!(!dev_identity(&d.0).exists());
+}
+
+/// XO ruling (a): a restart in the middle of a disable still removes the store. The removal fails the first time (a
+/// directory left inside the store makes its `rmdir` fail), so the node stays in `Disabling` with the store present
+/// (fail closed: production policy, no issuance); once the obstacle is gone, the restart's resumed sequence removes
+/// the store, directory included, and reaches `ProductionIneligible`.
+#[test]
+fn a_restart_mid_disable_still_removes_the_store() {
+    let d = tmp("root-mid-disable");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        fs::create_dir(dev_identity(&d.0).join("obstacle")).unwrap();
+        assert_eq!(
+            c.dev.disable(ROOT, "done"),
+            Err(Refused::Code(mgt::MGT_LOCAL_PERSIST_FAILED))
+        );
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
+        assert!(dev_identity(&d.0).is_dir(), "the store is still there");
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    }
+    fs::remove_dir(dev_identity(&d.0).join("obstacle")).unwrap();
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert!(
+        !dev_identity(&d.0).exists(),
+        "the resumed disable removed it"
+    );
+}
+
+/// The SEAM-13 owner's crash-safety condition: an agent starting outside development mode removes a root store it
+/// finds (here planted as a real root: an older agent's leftover or a restored state tree) before any request, in
+/// Production (never entered) and in ProductionIneligible (after a disable). PRESERVE: a start in Development keeps
+/// and reloads its root.
+#[test]
+fn a_root_store_found_outside_development_is_removed_at_start() {
+    use nv_stx_identity::cert::IssueTime;
+    use nv_stx_identity::cert::dev_root::DevRoot;
+    let plant = |dir: &Path| {
+        DevRoot::create(&dev_identity(dir), IssueTime(1_762_400_000)).unwrap();
+        assert_eq!(root_files(dir), ["root.der", "root.meta", "root.p8"]);
+    };
+    // Production
+    let d = tmp("stray-production");
+    drop(dev_card(&d.0, true));
+    plant(&d.0);
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state().mode, NodeMode::Production);
+    assert!(
+        !dev_identity(&d.0).exists(),
+        "removed at start in Production"
+    );
+    assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    // ProductionIneligible
+    let d2 = tmp("stray-ineligible");
+    {
+        let c = dev_card(&d2.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.dev.disable(ROOT, "done").unwrap();
+    }
+    plant(&d2.0);
+    let c = dev_card(&d2.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert!(
+        !dev_identity(&d2.0).exists(),
+        "removed at start in ProductionIneligible"
+    );
+    // PRESERVE: Development keeps its root across a restart
+    let d3 = tmp("kept-development");
+    let domain = {
+        let c = dev_card(&d3.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.dev.dev_root().unwrap().trust_domain().to_owned()
+    };
+    let c = dev_card(&d3.0, true);
+    assert!(dev_identity(&d3.0).is_dir());
+    assert_eq!(c.dev.dev_root().unwrap().trust_domain(), domain);
+}
+
+/// Ruling "a missing or corrupt root in Development is a typed error that keeps the node in Development and refuses
+/// issuance" (S1.8 task 5): a damaged root is `Fault(Corrupt)`, a removed one `Fault(Missing)`; the node stays in
+/// `Development` with the development policy; disable still completes (PRESERVE).
+#[test]
+fn a_damaged_root_in_development_is_a_fault_that_keeps_development() {
+    let d = tmp("root-fault");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    }
+    fs::write(dev_identity(&d.0).join("root.der"), b"damaged").unwrap();
+    {
+        let c = dev_card(&d.0, true);
+        assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+        assert_eq!(
+            c.dev.state().admission(),
+            AdmissionMode::Development {
+                epoch: NonZeroU64::new(2).unwrap()
+            }
+        );
+        assert_eq!(
+            c.dev.dev_root().err(),
+            Some(RootRefusal::Fault(RootFault::Corrupt))
+        );
+    }
+    for f in root_files(&d.0) {
+        fs::remove_file(dev_identity(&d.0).join(f)).unwrap();
+    }
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+    assert_eq!(
+        c.dev.dev_root().err(),
+        Some(RootRefusal::Fault(RootFault::Missing))
+    );
+    assert_eq!(
+        c.dev.disable(ROOT, "done").unwrap(),
+        state(NodeMode::ProductionIneligible, 3)
+    );
+}
+
+/// A root that cannot be created at enable (the store path is not a directory): the durable transition stands
+/// (`Development`, never rolled back) with `Fault(Unavailable)`; a disable then cannot destroy the store and stays in
+/// `Disabling` (`MGT_LOCAL_PERSIST_FAILED`, fail closed: production policy); once the path is cleared a restart resumes
+/// and reaches `ProductionIneligible`.
+#[test]
+fn a_root_that_cannot_be_created_is_a_fault_and_disable_fails_closed() {
+    let d = tmp("root-create-fails");
+    {
+        let c = dev_card(&d.0, true);
+        fs::write(dev_identity(&d.0), b"not a directory").unwrap();
+        assert_eq!(
+            c.dev.enable(ROOT, &request(Some("area"))).unwrap(),
+            state(NodeMode::Development, 2)
+        );
+        assert_eq!(
+            c.dev.dev_root().err(),
+            Some(RootRefusal::Fault(RootFault::Unavailable))
+        );
+        assert_eq!(
+            c.dev.disable(ROOT, "done"),
+            Err(Refused::Code(mgt::MGT_LOCAL_PERSIST_FAILED))
+        );
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
+    }
+    fs::remove_file(dev_identity(&d.0)).unwrap();
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
 }

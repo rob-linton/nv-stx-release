@@ -3,9 +3,10 @@
 //!
 //! The tool's own failures take the kind of what failed (usage, missing input, existing target, ...). A self-verify
 //! refusal takes its code's registered kind from the SEAM-20 registry, never a hand-picked exit. Every code the
-//! verifier raises today is registered (SEAM-16 0.7 registered `EXT_PACKAGE_REJECTED` and
-//! `EXT_CHECKS_NOT_IMPLEMENTED` in `schemas/errors/ext.v1.toml`); a code added later without a registry entry exits as
-//! `internal`, and its name stays on stderr so the cause is visible (owner ruling, 1 Nov 2026).
+//! verifier raises today is registered (`EXT_PACKAGE_REJECTED` in `schemas/errors/ext.v1.toml`; the interim
+//! `EXT_CHECKS_NOT_IMPLEMENTED` is retired there, since every step-8 extension check is implemented); a code added later
+//! without a registry entry exits as `internal`, and its name stays on stderr so the cause is visible (owner ruling,
+//! 1 Nov 2026).
 
 use nv_stx_errors::map::cli::exit_code;
 use nv_stx_errors::{Effect, ErrorKind, registry};
@@ -96,7 +97,7 @@ mod tests {
     use nv_stx_package::Rejection;
 
     /// Every `DepCode` the verifier can raise today (`crates/nv-stx-package/src/error.rs`).
-    const ALL: [DepCode; 18] = [
+    const ALL: [DepCode; 17] = [
         DepCode::ArtifactLayoutInvalid,
         DepCode::ManifestUnknownRequired,
         DepCode::ArtifactDigestMismatch,
@@ -106,7 +107,6 @@ mod tests {
         DepCode::PrivilegeExceeded,
         DepCode::PresetUnfit,
         DepCode::ExtPackageRejected,
-        DepCode::ExtensionChecksNotImplemented,
         DepCode::SourceArtifactRejected,
         DepCode::SignatureRequired,
         DepCode::SignerNotTrusted,
@@ -155,28 +155,25 @@ mod tests {
     }
 
     #[test]
-    fn the_two_ext_refusals_exit_by_their_registered_kinds() {
-        // formerly unregistered (they exited 1 as `internal`); SEAM-16 0.7 registers them. Expected kinds come from
-        // the EXT rows of SEAM-20 §3.6 and the exits from the §3.26 table text (row 2 "Usage or request invalid" = 2
-        // for validation_failed; unsupported_feature = 9, as in the_tool_kinds_exit_as_section_3_26_lists_them), not
-        // from exit_code. Owner condition (a) still holds: the code name and detail stay visible on stderr.
-        for (code, kind, exit) in [
-            (DepCode::ExtPackageRejected, ErrorKind::ValidationFailed, 2),
-            (
-                DepCode::ExtensionChecksNotImplemented,
-                ErrorKind::UnsupportedFeature,
-                9,
-            ),
-        ] {
-            let f = Failure::self_verify(&refused(code));
-            assert_eq!(f.kind, kind, "{}", code.as_str());
-            assert_eq!(f.exit(), exit, "{}", code.as_str());
-            let shown = f.to_string();
-            assert!(
-                shown.contains(code.as_str()) && shown.contains("test detail"),
-                "{shown}"
-            );
-        }
+    fn the_ext_refusal_exits_by_its_registered_kind() {
+        // formerly unregistered (it exited 1 as `internal`); SEAM-16 0.7 registers it. The expected kind comes from the
+        // EXT row of SEAM-20 §3.6 and the exit from the §3.26 table text (row 2 "Usage or request invalid" = 2 for
+        // validation_failed), not from exit_code. Owner condition (a) still holds: the code name and detail stay
+        // visible on stderr.
+        let code = DepCode::ExtPackageRejected;
+        let f = Failure::self_verify(&refused(code));
+        assert_eq!(f.kind, ErrorKind::ValidationFailed, "{}", code.as_str());
+        assert_eq!(f.exit(), 2, "{}", code.as_str());
+        let shown = f.to_string();
+        assert!(
+            shown.contains(code.as_str()) && shown.contains("test detail"),
+            "{shown}"
+        );
+        // the interim EXT_CHECKS_NOT_IMPLEMENTED is retired, never deleted: still listed, at its ordinal, never raised
+        let retired = registry::lookup_name("EXT_CHECKS_NOT_IMPLEMENTED").unwrap();
+        assert_eq!(retired.status(), registry::CodeStatus::Retired);
+        assert_eq!(retired.code().get(), 0x1000_0002);
+        assert!(retired.static_error().is_none());
     }
 
     #[test]

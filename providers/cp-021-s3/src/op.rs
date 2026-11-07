@@ -2,8 +2,8 @@
 //! DEV-0 OQ-D0-14).
 //!
 //! Anything outside the subset is [`Classified::NotImplemented`], answered `501`. That covers another operation, any
-//! query parameter the operation does not take, another method, and DEV-1 features such as ListObjects v1,
-//! DeleteObjects, versions and response overrides. Nothing outside the manifest succeeds silently or becomes a no-op
+//! query parameter the operation does not take, another method, and DEV-1 features such as versions and response
+//! overrides. Nothing outside the manifest succeeds silently or becomes a no-op
 //! (INV-S3-22).
 //!
 //! **The path is classified after its single decoding** ([`crate::http::pct::decode_once`], SEAM-07 §3.6.2). SigV4
@@ -25,10 +25,14 @@ pub enum Op {
     DeleteBucket,
     HeadBucket,
     GetBucketLocation,
+    /// (WP-D3-02) `GET /{b}?versioning` (SEAM-07 §3.8 row 6): the bucket's versioning state.
+    GetBucketVersioning,
     PutBucketPolicy,
     GetBucketPolicy,
     DeleteBucketPolicy,
     ListObjectsV2,
+    /// (WP-D3-02) `GET /{b}` with v1's parameters only (SEAM-07 §3.8 row 11).
+    ListObjects,
     /// (WP-D3-02 task 7) `GET /{b}?versions` (SEAM-07 §3.8 row 12).
     ListObjectVersions,
     DeleteObjects,
@@ -36,9 +40,13 @@ pub enum Op {
     CopyObject,
     GetObject,
     HeadObject,
+    /// (S4.6, pilot) `GET /{bucket}/{key}?tagging`: the current version's tag set. A `versionId` with it is not served.
+    GetObjectTagging,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
+    /// (S4.6, pilot) `PUT /{bucket}/{key}?partNumber&uploadId` with `x-amz-copy-source`: a part copied from an object.
+    UploadPartCopy,
     CompleteMultipartUpload,
     AbortMultipartUpload,
     ListMultipartUploads,
@@ -87,6 +95,15 @@ const LIST_V2_PARAMS: &[&[u8]] = &[
     b"max-keys",
     b"prefix",
     b"start-after",
+];
+
+/// The query parameters ListObjects v1 accepts (`list_v1::list_v1_args` refuses a bad value); none at all is v1 too.
+const LIST_V1_PARAMS: &[&[u8]] = &[
+    b"delimiter",
+    b"encoding-type",
+    b"marker",
+    b"max-keys",
+    b"prefix",
 ];
 
 /// The query parameters ListObjectVersions accepts besides `versions` (`versions::versions_args` refuses a bad value).
@@ -176,6 +193,8 @@ pub fn classify<'a>(
             {
                 Op::GetBucketLocation
             }
+            // exactly `versioning`, with no value or an empty one (PutBucketVersioning is not served)
+            b"GET" if only_flag(&ps, b"versioning") => Op::GetBucketVersioning,
             b"GET"
                 if ps
                     .iter()
@@ -197,6 +216,8 @@ pub fn classify<'a>(
             b"GET" if has(&ps, b"versions") && names_within(&ps, LIST_VERSIONS_PARAMS) => {
                 Op::ListObjectVersions
             }
+            // v1: no parameter, or v1's only (a subresource or a v2 parameter is never v1)
+            b"GET" if names_within(&ps, LIST_V1_PARAMS) => Op::ListObjects,
             _ => return Classified::NotImplemented,
         },
         // An object.
@@ -206,11 +227,15 @@ pub fn classify<'a>(
                     (false, false, false) => Op::PutObject,
                     (false, false, true) => Op::CopyObject,
                     (true, true, false) => Op::UploadPart,
-                    // UploadPartCopy is DEV-1; half a multipart pair is not an operation.
+                    // S4.6: UploadPartCopy (pilot); half a multipart pair is not an operation.
+                    (true, true, true) => Op::UploadPartCopy,
                     _ => return Classified::NotImplemented,
                 }
             }
             b"GET" if names_within(&ps, none) => Op::GetObject,
+            // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
+            // not served, never answered for the current version instead
+            b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
@@ -255,6 +280,35 @@ mod tests {
             ("HEAD", "/b", None, false, Op::HeadBucket),
             ("GET", "/b", Some("location"), false, Op::GetBucketLocation),
             ("GET", "/b", Some("location="), false, Op::GetBucketLocation),
+            (
+                "GET",
+                "/b",
+                Some("versioning"),
+                false,
+                Op::GetBucketVersioning,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("versioning="),
+                false,
+                Op::GetBucketVersioning,
+            ),
+            ("GET", "/b", None, false, Op::ListObjects),
+            (
+                "GET",
+                "/b/",
+                Some("x-id=ListObjects"),
+                false,
+                Op::ListObjects,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("prefix=a&delimiter=%2F&marker=a%2Fb&max-keys=5&encoding-type=url"),
+                false,
+                Op::ListObjects,
+            ),
             ("PUT", "/b", Some("policy"), false, Op::PutBucketPolicy),
             ("GET", "/b", Some("policy="), false, Op::GetBucketPolicy),
             (
@@ -266,6 +320,14 @@ mod tests {
             ),
             ("POST", "/b", Some("delete"), false, Op::DeleteObjects),
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
+            ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
+            (
+                "GET",
+                "/b/k/x",
+                Some("tagging=&x-id=GetObjectTagging"),
+                false,
+                Op::GetObjectTagging,
+            ),
             (
                 "GET",
                 "/b",
@@ -297,6 +359,13 @@ mod tests {
                 Some("partNumber=1&uploadId=u"),
                 false,
                 Op::UploadPart,
+            ),
+            (
+                "PUT",
+                "/b/k",
+                Some("partNumber=1&uploadId=u"),
+                true,
+                Op::UploadPartCopy,
             ),
             (
                 "POST",
@@ -421,7 +490,9 @@ mod tests {
     #[test]
     fn everything_outside_the_subset_is_not_implemented() {
         for (m, p, q, copy) in [
-            ("GET", "/b", None, false), // ListObjects v1 (DEV-1)
+            ("GET", "/b", Some("start-after=a"), false), // a v2 parameter without list-type=2 is not v1
+            ("GET", "/b", Some("list-type=1"), false),   // nor is a list-type other than 2
+            ("GET", "/b", Some("marker=a&acl"), false),  // nor a subresource beside v1's parameters
             ("GET", "/b", Some("list-type=2&versions"), false), // a parameter ListObjectsV2 does not take
             ("POST", "/b", Some("delete=x"), false),            // DeleteObjects takes no value
             ("POST", "/b", Some("delete&prefix=a"), false),     // nor another parameter
@@ -437,12 +508,19 @@ mod tests {
             ("GET", "/b", Some("policyStatus"), false),         // policy status is not served
             ("HEAD", "/b", Some("location"), false),
             ("GET", "/b/k", Some("location"), false),
-            ("PUT", "/b", Some("versioning"), false),
-            ("GET", "/b/k", Some("tagging"), false),
+            ("PUT", "/b", Some("versioning"), false), // PutBucketVersioning is not served
+            ("GET", "/b", Some("versioning=x"), false), // GetBucketVersioning takes no value
+            ("GET", "/b", Some("versioning&acl"), false), // nor a second parameter
+            ("GET", "/b/k", Some("versioning"), false), // nor a key
+            ("GET", "/b/k", Some("tagging=x"), false), // GetObjectTagging takes no value
+            ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
+            ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
+            ("PUT", "/b/k", Some("tagging"), false), // PutObjectTagging
+            ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
             ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
             ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
-            ("PUT", "/b/k", Some("partNumber=1&uploadId=u"), true), // UploadPartCopy (DEV-1)
-            ("PUT", "/b/k", Some("partNumber=1"), false),   // half a multipart pair
+            ("PUT", "/b/k", Some("partNumber=1"), true), // half a part copy's pair
+            ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),
             ("GET", "/", Some("max-buckets=5"), false),

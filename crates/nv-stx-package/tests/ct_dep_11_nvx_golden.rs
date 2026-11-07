@@ -8,9 +8,10 @@
     clippy::print_stderr
 )] // an integration-test file; SEAM-01 §3.11 allows these in tests (the run counts go to stderr)
 
+use nv_stx_package::extension::manifest::ExtensionClass;
 use nv_stx_package::{
-    AdmissionMode, ArtifactDigest, DeploymentProfile, PlatformFacts, TrustPolicy,
-    VerificationPolicy, verify_slice,
+    AdmissionMode, ArtifactDigest, CeilingSet, Ceilings, DeploymentProfile, InstallAuthority,
+    PlatformFacts, TrustPolicy, VerificationPolicy, WorkerMaxima, verify_slice,
 };
 
 /// Strict artifact-digest text parse (`ArtifactDigest`'s `FromStr`, SEAM-02 §3.7b).
@@ -24,12 +25,64 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 118; // 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
+const CASES: usize = 141; // 17 V9/V10-authority/V11 goldens in reference v11 (PR/plugin-pack-checks); 3 step-5 DT_VERNEED goldens (WP-D0-02, 7 Nov 2026); 3 WP-D0-02 task 5 negatives (unknown-signer, wrong-key-under-listed-id, too-many-files); 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
 const POLICIES: usize = 3;
-/// The Rust codes allowed where the reference says `REFERENCE_UNSUPPORTED` (an explicit set, agreed with nv-stx3 and
-/// nv-stx4): at step 8 a plugin/provider artifact that passes V10 and V12 must be refused for the checks this
-/// verifier does not implement yet. When V8, V9 or V11 land, this set and the fixtures change together.
-const REFERENCE_UNSUPPORTED_ALLOWED: [&str; 1] = ["EXT_CHECKS_NOT_IMPLEMENTED"];
+/// The ceilings file a run names by default (reference v11): the interim node ceilings.
+const DEFAULT_CEILINGS: &str = "ceilings-node.json";
+
+/// A ceilings set from the reference's JSON shape (`{capabilities: {class: [names]}, worker: {...}}`).
+fn ceiling_set(v: &Value) -> CeilingSet {
+    let capabilities = v["capabilities"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(class, names)| {
+            let class: ExtensionClass = serde_json::from_value(Value::String(class.clone()))
+                .unwrap_or_else(|e| panic!("ceilings: class {class}: {e}"));
+            let names = names
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_str().unwrap().to_owned())
+                .collect();
+            (class, names)
+        })
+        .collect();
+    let w = |k: &str| v["worker"][k].as_u64().unwrap();
+    CeilingSet {
+        capabilities,
+        worker: WorkerMaxima {
+            memory_bytes: w("memory_bytes"),
+            cpu_milli: w("cpu_milli"),
+            pids: w("pids"),
+            fds: w("fds"),
+            scratch_bytes: w("scratch_bytes"),
+            output_ratio: w("output_ratio"),
+        },
+    }
+}
+
+/// A run's ceilings (`"ceilings"`, default [`DEFAULT_CEILINGS`]; `"none"` passes none).
+fn ceilings(d: &Path, r: &Value) -> Option<Ceilings> {
+    let file = r
+        .get("ceilings")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_CEILINGS);
+    if file == "none" {
+        return None;
+    }
+    let v = json(&d.join(file));
+    Some(Ceilings {
+        node: ceiling_set(&v["node"]),
+        tenant: v.get("tenant").map(ceiling_set),
+        system_qualified_native: v["system_qualified_native"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect(),
+    })
+}
 
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/formats/fixtures/artifact")
@@ -116,6 +169,12 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
             epoch: NonZeroU64::new(2).unwrap(),
         },
     };
+    let install_authority = match r.get("authority").and_then(Value::as_str) {
+        None | Some("node") => InstallAuthority::Node,
+        Some("tenant") => InstallAuthority::Tenant,
+        Some(other) => panic!("unknown authority {other:?}"),
+    };
+    let ceilings = ceilings(d, r);
     let vp = VerificationPolicy {
         mode,
         trust: policy.as_ref(),
@@ -123,6 +182,8 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
         staging_budget_bytes: budget,
         expected_digest: r.get("expected_digest").and_then(Value::as_str).map(digest),
         now_unix_s: Some(r.get("now").and_then(Value::as_u64).unwrap_or(NOW)),
+        install_authority,
+        ceilings: ceilings.as_ref(),
     };
     match verify_slice(blob, &vp) {
         Ok(v) => Outcome {
@@ -220,17 +281,20 @@ fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
                 r["mode"],
                 r.get("policy").and_then(Value::as_str).unwrap_or("-")
             );
-            let code_ok = if want == "REFERENCE_UNSUPPORTED" {
-                REFERENCE_UNSUPPORTED_ALLOWED.contains(&got.expect.as_str())
-            } else {
-                got.expect == want
-            };
-            if !code_ok {
+            let ctx = format!(
+                "{ctx} [{} / {}]",
+                r.get("authority").and_then(Value::as_str).unwrap_or("node"),
+                r.get("ceilings")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_CEILINGS)
+            );
+            // reference v11 implements every step-8 check, so every run names an exact code (no REFERENCE_UNSUPPORTED)
+            if got.expect != want {
                 failures.push(format!("{ctx}: got {}, want {want}", got.expect));
                 continue;
             }
-            // the subcode (SEAM-16 §3.6) tells V10 (`manifest_inconsistent`) from V12 (`error_declaration_invalid`);
-            // every EXT_PACKAGE_REJECTED run must name one, so the field cannot silently go missing
+            // the subcode (SEAM-16 §3.6) tells V8, V9, V10's halves, V11 and V12 apart; every EXT_PACKAGE_REJECTED run
+            // must name one, so the field cannot silently go missing
             if want == "EXT_PACKAGE_REJECTED" {
                 match r.get("subcode").and_then(Value::as_str) {
                     None => failures.push(format!(
@@ -291,6 +355,18 @@ fn ct_dep_11_rust_verifier_agrees_with_the_reference() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[test]
+fn the_interim_node_ceilings_match_the_reference() {
+    // two implementations of OD-EXT-34 (a): the reference builds its file from the registry JSON and the §3.30 text,
+    // the verifier from its own registry parse and SANDBOX_MAXIMA; a drift in either fails here
+    let d = dir();
+    let reference = ceilings(&d, &serde_json::json!({})).unwrap();
+    assert_eq!(Ceilings::interim_node().unwrap(), reference);
+    // and the tenant file only adds a tenant ceiling equal to the node's
+    let tenant = ceilings(&d, &serde_json::json!({"ceilings": "ceilings-tenant.json"})).unwrap();
+    assert_eq!(tenant.tenant.as_ref(), Some(&reference.node));
 }
 
 #[test]

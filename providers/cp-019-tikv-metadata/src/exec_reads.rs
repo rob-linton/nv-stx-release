@@ -14,17 +14,30 @@
 //!   thing that stops a token issued before the delete).
 
 use super::{
-    GuardStandIns, PolicySnapshot, PolicyStateStore, malformed, read_record, stripe_generation,
+    GuardStandIns, MIXED_VALUE_MAX, PolicySnapshot, PolicyStateStore, Prefetch, guard_first_keys,
+    guard_second_keys, malformed, read_guard, read_record, stripe_generation,
 };
+use core::num::NonZeroU64;
+use std::time::Instant;
+
+use nv_stx_errors::md;
+use nv_stx_metadata::lb_adapter::GuardRead;
+use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+
+use super::resolve::prime_object_read;
+use crate::authority::{TikvAuthority, TikvPolicySnapshot};
+use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, MdError, NamespaceKey, PolicyStripeKey, StripeScope,
+    BucketRecordKey, MdError, MetadataScope, NamespaceKey, PolicyStripeKey, StripeScope,
 };
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
+use nv_stx_types::id::InternalGenerationId;
 use nv_stx_types::id::{BucketId, EndpointId};
+use nv_stx_types::name::ObjectKey;
 
 /// What one snapshot says about one scope and one bucket. Every field is for the asked scope only.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +64,194 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
     let mut snap = store.snapshot().await?;
+    let mut snap = Prefetch::new(&mut snap);
+    let bucket_key = bucket.map(|id| BucketRecordKey { bucket: id }.encode_in(scope));
+    prime_view(
+        &mut snap,
+        scope,
+        bucket_key.into_iter().filter_map(Result::ok).collect(),
+        stand_ins.namespace_authority(scope).is_some(),
+    )
+    .await?;
+    facts_in(&mut snap, stand_ins, scope, bucket).await
+}
+
+/// The raw snapshot [`read_exec_facts_held`] read the view at, held so that the same request's object reads (the GET
+/// engine's resolve, release row, pages and directory entries) read at the same timestamp: one TSO per GET for both.
+/// Only [`HeldSnapshot::into_scoped`] reads through it again, under the request's own kernel-minted scope. S6.11: it
+/// carries the view's read-through cache, so the reads primed with the view ([`ObjectPrime`]) are not read again.
+pub struct HeldSnapshot {
+    raw: Prefetch<TikvPolicySnapshot>,
+    ts: u64,
+    opened: Instant,
+}
+
+/// The snapshot type of a held GET: the §3.7b snapshot over the view's read-through cache.
+pub type HeldScoped = ScopedSnapshot<Prefetch<TikvPolicySnapshot>>;
+
+/// S6.11: what a GET reads next in its view's snapshot, fetched in the view's own batch rounds (the reads `ResolveRead`
+/// batched for the lb before B3 moved the resolve to storage). Only a cache: every value is read, checked and answered
+/// later exactly as an unprimed one, under the request's own scope (a key is matched by its bytes, so a value primed
+/// under this namespace is never a hit for another).
+#[derive(Clone, Copy, Debug)]
+pub struct ObjectPrime<'a> {
+    /// The object's key.
+    pub key: &'a ObjectKey,
+    /// The generation the read names, or `None` for the current version (the head is read, then what it names).
+    pub generation: Option<InternalGenerationId>,
+    /// The guard pairs the `Dispatch` carries, re-read after admission (B3).
+    pub guards: Option<&'a PolicyGuardSet>,
+}
+
+impl HeldSnapshot {
+    /// The §3.7b snapshot of `scope` at the view's timestamp, held no longer than `MAX_SNAPSHOT_HOLD` from the view's
+    /// open.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's deadline; no store call.
+    pub fn into_scoped(self, scope: &MetadataScope) -> Result<HeldScoped, MdError> {
+        crate::read_snapshot::scoped_from_open(self.raw, self.ts, self.opened, scope)
+    }
+
+    /// B3: whether every pair of `guards` (the set the lb's decision accepted, carried on the `Dispatch`) is current in
+    /// this snapshot: the check `ResolveRead`'s `check_context` made for a GET before the worker resolved it itself, in
+    /// the same two batch rounds and with the same `read_guard` (SEAM-14 INV-AUZ-29: a decision bound to a moved guard
+    /// never reads). `Ok(false)` for a moved generation and for a caller-named guard with no record (one answer, so
+    /// the two are indistinguishable); a failed read is the store's error, never `false`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for an absent NsPolicy stripe 0, an NsPolicy stripe that disagrees with stripe 0 or a
+    /// structural guard with no record; the store's failure class.
+    pub async fn guards_current<G: GuardStandIns>(
+        &mut self,
+        stand_ins: &G,
+        scope: &NamespaceScope,
+        guards: &PolicyGuardSet,
+    ) -> Result<bool, MdError> {
+        guards_current_in(&mut self.raw, stand_ins, scope, guards).await
+    }
+}
+
+/// [`HeldSnapshot::guards_current`] over any snapshot (the held one in the product, the in-memory one in tests).
+pub(crate) async fn guards_current_in<P: PolicySnapshot, G: GuardStandIns>(
+    raw: &mut P,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    guards: &PolicyGuardSet,
+) -> Result<bool, MdError> {
+    // owned pairs, so the future holds no borrowing iterator across a read (bounded by MAX_POLICY_GUARDS)
+    let pairs: Vec<(PolicyGuardKey, NonZeroU64)> =
+        guards.pairs().map(|(k, g)| (k.clone(), g)).collect();
+    let keys: Vec<PolicyGuardKey> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    let ns0 = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    };
+    let mut snap = Prefetch::new(raw);
+    let mut first = vec![ns0.clone().encode_in(scope)?];
+    first.extend(guard_first_keys(scope, &keys));
+    snap.prime(first, MIXED_VALUE_MAX).await?;
+    let second = guard_second_keys(&mut snap, scope, &keys).await;
+    snap.prime(second, MIXED_VALUE_MAX).await?;
+    let stripe0 = stripe_generation(&mut snap, scope, ns0)
+        .await?
+        .ok_or_else(malformed)?;
+    for (k, g) in &pairs {
+        match read_guard(&mut snap, scope, k, stand_ins, stripe0).await {
+            // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed state
+            Ok(GuardRead::Present(now))
+                if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now != stripe0 =>
+            {
+                return Err(malformed());
+            }
+            Ok(GuardRead::Present(now)) if now == *g => {}
+            Ok(GuardRead::Present(_)) => return Ok(false),
+            // a structural key with no record is malformed state, as ReadPolicyState answers it
+            Ok(GuardRead::Absent) => return Err(malformed()),
+            // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
+            Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+impl core::fmt::Debug for HeldSnapshot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldSnapshot")
+            .field("ts", &self.ts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`read_exec_facts`] over `authority`, also returning the snapshot it read at for the request's object reads.
+///
+/// # Errors
+/// As [`read_exec_facts`].
+pub async fn read_exec_facts_held<G: GuardStandIns>(
+    authority: &TikvAuthority,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: Option<BucketId>,
+    object: Option<ObjectPrime<'_>>,
+) -> Result<(ExecFacts, HeldSnapshot), MdError> {
+    // before the TSO, so the hold bound is never later than the snapshot's real age allows
+    let opened = Instant::now();
+    let (ts, raw) = authority.snapshot_at(None).await?;
+    let mut raw = Prefetch::new(raw);
+    let bucket_key = bucket.map(|id| BucketRecordKey { bucket: id }.encode_in(scope));
+    let bucket_key: Vec<Vec<u8>> = bucket_key.into_iter().filter_map(Result::ok).collect();
+    // SEAM-03 OD-MD-29: a scope with no stand-in is answered "no namespace", and nothing of it is primed (no stripe)
+    let has_ns = stand_ins.namespace_authority(scope).is_some();
+    match (has_ns, bucket, object) {
+        // S6.11: the view's records, the guards and the object's records in two batch rounds, not one read each
+        (true, Some(b), Some(o)) => {
+            let guard_keys: Vec<PolicyGuardKey> = o
+                .guards
+                .map(|g| g.pairs().map(|(k, _)| k.clone()).collect())
+                .unwrap_or_default();
+            prime_object_read(
+                &mut raw,
+                scope,
+                b,
+                o.key,
+                o.generation,
+                &guard_keys,
+                bucket_key,
+            )
+            .await?;
+        }
+        _ => prime_view(&mut raw, scope, bucket_key, has_ns).await?,
+    }
+    let facts = facts_in(&mut raw, stand_ins, scope, bucket).await?;
+    Ok((facts, HeldSnapshot { raw, ts, opened }))
+}
+
+/// S6.11: the view's records (the BucketRecord, and NsPolicy stripe 0 when the scope has a stand-in) in one batch round.
+async fn prime_view<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    mut keys: Vec<Vec<u8>>,
+    stripe0: bool,
+) -> Result<(), MdError> {
+    if stripe0 {
+        keys.push(
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe: 0,
+            }
+            .encode_in(scope)?,
+        );
+    }
+    snap.prime(keys, MIXED_VALUE_MAX).await
+}
+
+async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
+    snap: &mut P,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: Option<BucketId>,
+) -> Result<ExecFacts, MdError> {
     // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture or the bed source)
     let stand_in = stand_ins.namespace_authority(scope);
     let namespace = match stand_in {
@@ -59,7 +260,7 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
             // SEAM-03 INV-MD-16 OD-MD-36: NsPolicy stripe 0, read once in this snapshot, as ReadPolicyState reads it;
             // a structural key, so absent is malformed state
             let stripe0 = stripe_generation(
-                &mut snap,
+                &mut *snap,
                 scope,
                 PolicyStripeKey {
                     scope: StripeScope::Namespace,
@@ -77,7 +278,7 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
     };
     let bucket = match bucket {
         None => None,
-        Some(id) => read_active_bucket(&mut snap, scope, id).await?,
+        Some(id) => read_active_bucket(snap, scope, id).await?,
     };
     Ok(ExecFacts {
         namespace,

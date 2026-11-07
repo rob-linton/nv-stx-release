@@ -1759,3 +1759,92 @@ fn deny_a_named_ns_stripe_disagreeing_with_stripe_0_is_malformed_state() {
         );
     }
 }
+
+/// S6.11: storage's held GET (B3 moved the resolve there) reads its view, its carried guards and its object's records
+/// in `prime_object_read`'s two batch rounds, the rounds `ResolveRead` makes: after them NsPolicy stripe 0, the view's
+/// BucketRecord, the guard, the head, the current version and its release row cost no round trip (they were 6 serial
+/// reads plus the guards' own batch). A named generation's version and release row are known up front: one round.
+#[test]
+fn s6_11_a_held_gets_reads_are_two_batch_rounds() {
+    let m = store_with(&[object(a())]);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let guards = [PolicyGuardKey::NsPolicy { stripe: 3 }];
+    let bucket_record = nv_stx_metadata::authority::BucketRecordKey { bucket: bucket() }
+        .encode_in(&a())
+        .unwrap();
+    let stripe = |stripe| {
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(&a())
+        .unwrap()
+    };
+    let head = ObjectHeadKey {
+        bucket: bucket(),
+        key: key.clone(),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let version = ObjectVersionKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let row = VersionReleaseRowKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        None,
+        &guards,
+        vec![bucket_record.clone()],
+    ))
+    .unwrap();
+    assert_eq!(m.trips(), 2, "two batch rounds");
+    for k in [
+        stripe(0),
+        stripe(3),
+        bucket_record.clone(),
+        head,
+        version.clone(),
+        row.clone(),
+    ] {
+        run(pf.get(k)).unwrap();
+    }
+    assert_eq!(m.trips(), 2, "every primed read is a cache hit");
+    assert!(
+        run(pf.get(version.clone())).unwrap().is_some(),
+        "the head's current version was primed"
+    );
+    assert!(run(pf.get(row.clone())).unwrap().is_some());
+
+    // a named generation: its version and release row in the first round, no head
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        Some(gen_(0x77)),
+        &guards,
+        vec![bucket_record],
+    ))
+    .unwrap();
+    assert_eq!(m.trips(), 3, "one batch round");
+    for k in [version, row] {
+        assert!(run(pf.get(k)).unwrap().is_some());
+    }
+    assert_eq!(m.trips(), 3, "every primed read is a cache hit");
+}

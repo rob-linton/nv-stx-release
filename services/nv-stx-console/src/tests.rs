@@ -1,0 +1,226 @@
+//! WP-D0-10 slice 1, end to end over loopback: `init`, then `console.api` over TLS 1.3 with the written certificate
+//! pinned. ALLOW: the first administrator logs in and `GET /v1/me` with its console session answers 200 for
+//! `ConsoleMgmt(<this console>)`. DENY: a node's `NodeMgmt` token, a missing or non-bearer credential and a wrong
+//! password are refused (401). (TLS 1.3 only is the server config's: this workspace's rustls has no TLS 1.2 client.)
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use nv_stx_auth::local::PasswordPolicy;
+use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::{
+    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Sessions,
+};
+use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId};
+use rustls::pki_types::{CertificateDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::{Command, TLS_CERT_FILE, init, parse, prepare};
+use crate::store::tests::scratch;
+
+const PASSWORD: &str = "correct horse battery staple";
+
+fn client(
+    cert: &[u8],
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> tokio_rustls::TlsConnector {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(cert.to_vec())).unwrap();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(versions)
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
+/// One request; the status and the body (or `None` if no TLS session was established).
+async fn ask(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    req: String,
+) -> Option<(u16, String)> {
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut tls = c
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .ok()?;
+    tls.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tls.read_to_end(&mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    let status = text.get(9..12)?.parse().ok()?;
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_owned())?;
+    Some((status, body))
+}
+
+fn login(user: &str, password: &str) -> String {
+    let body = serde_json::json!({"mechanism": "local", "username": user, "password": password})
+        .to_string();
+    format!(
+        "POST /v1/auth/sessions HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn me(authorization: Option<&str>) -> String {
+    let auth = authorization.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!("GET /v1/me HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n")
+}
+
+fn code(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body).unwrap()["detail_code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A `NodeMgmt` access token of some node, from that node's own `Sessions`.
+fn node_token() -> String {
+    let node = NodeId::from_bytes([7; 16]).unwrap();
+    let s = Sessions::new(
+        MemSessionStore::default(),
+        node,
+        [1; 16],
+        NodeLifetimes::DEFAULT,
+    );
+    s.issue(
+        CredentialId::from_bytes([8; 16]).unwrap(),
+        PrincipalId::from_bytes([9; 16]).unwrap(),
+        RealmId::from_bytes([10; 16]).unwrap(),
+        Audience::NodeMgmt(node),
+        Assurance::new(1, 1).unwrap(),
+        PrincipalStanding {
+            credential_generation: CredentialGeneration::FIRST,
+            policy_generation: 0,
+        },
+        0,
+    )
+    .unwrap()
+    .access
+    .text()
+    .to_owned()
+}
+
+#[test]
+fn console_api_issues_console_sessions_and_refuses_a_node_token() {
+    let d = scratch("api");
+    let (console_id, principal) =
+        init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    // a second init never overwrites the console
+    assert!(init(&d, "other", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).is_err());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, PasswordPolicy::FLOOR).unwrap();
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+
+        // ALLOW: the first administrator's login is a ConsoleMgmt session of this console
+        let (st, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let audience = format!("nv-stx-mgmt:console:{}", console_id.to_text());
+        assert_eq!(v["session"]["audience"], audience.as_str());
+        assert_eq!(
+            v["session"]["principal"]["principal_id"],
+            principal.to_text().as_str()
+        );
+        let access = v["access_token"].as_str().unwrap().to_owned();
+        assert!(access.starts_with("nvx1a_"));
+        // ... and GET /v1/me with it answers the administrator
+        let (st, body) = ask(&c, addr, me(Some(&format!("Bearer {access}"))))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        let m: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(m["principal_id"], principal.to_text().as_str());
+        assert_eq!(m["login"], "root-admin");
+        assert_eq!(m["audience"], audience.as_str());
+        assert_eq!(m["roles"], serde_json::json!(["console.admin"]));
+
+        // DENY: a node's NodeMgmt token is no console credential (SEAM-14 INV-AUZ-49)
+        let (st, body) = ask(&c, addr, me(Some(&format!("Bearer {}", node_token()))))
+            .await
+            .unwrap();
+        assert_eq!(st, 401, "{body}");
+        assert_eq!(code(&body), "AUZ_TOKEN_INVALID");
+        // DENY: no credential, or another scheme
+        for a in [
+            None,
+            Some("Basic cm9vdDpwdw=="),
+            Some(&*format!("Token {access}")),
+        ] {
+            let (st, body) = ask(&c, addr, me(a)).await.unwrap();
+            assert_eq!(st, 401, "{a:?}: {body}");
+            assert_eq!(code(&body), "AUZ_TOKEN_INVALID");
+        }
+        // DENY: a wrong password and an unknown login are the one login failure
+        for (u, p) in [
+            ("root-admin", "not the password at all"),
+            ("nobody-here", PASSWORD),
+        ] {
+            let (st, body) = ask(&c, addr, login(u, p)).await.unwrap();
+            assert_eq!(st, 401, "{u}: {body}");
+            assert_eq!(code(&body), "AUZ_LOGIN_FAILED");
+            assert!(!body.contains("access_token"));
+        }
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn argv_is_exactly_one_of_the_three_forms() {
+    let a = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    assert_eq!(parse(&a(&["--version"])), Some(Command::Version));
+    assert!(matches!(
+        parse(&a(&["init", "--state-dir", "/s", "--admin", "root-admin"])),
+        Some(Command::Init { .. })
+    ));
+    assert!(matches!(
+        parse(&a(&[
+            "serve",
+            "--listen",
+            "127.0.0.1:8443",
+            "--state-dir",
+            "/s"
+        ])),
+        Some(Command::Serve { .. })
+    ));
+    for bad in [
+        &["init", "--state-dir", "/s"][..],
+        &[
+            "init",
+            "--state-dir",
+            "/s",
+            "--admin",
+            "a",
+            "--password",
+            "p",
+        ],
+        &["serve", "--state-dir", "/s", "--listen", "not-an-address"],
+        &["serve", "--state-dir", "/s", "--state-dir", "/t"],
+        &["--version", "x"],
+        &[],
+    ] {
+        assert_eq!(parse(&a(bad)), None, "{bad:?}");
+    }
+}
+
+mod dev;
+mod enroll;

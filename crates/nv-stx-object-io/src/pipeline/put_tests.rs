@@ -275,6 +275,26 @@ fn deny_permit_mismatch_yields_no_verdict() {
     );
 }
 
+/// G12 for a CRC-32C permit (SEAM-08 bit 18). PRESERVE: the engine's own length and a permit CRC equal to the worker's
+/// received CRC (RFC 3720's check value of "123456789" stands in: G12 compares, it does not compute) yield a verdict
+/// whose digest is still the engine's own SHA-256. DENY: another CRC, or another length, yields none.
+#[test]
+fn g12_crc32c_matches_length_and_received_crc_and_keeps_the_engines_sha256() {
+    let st = MemStore::default();
+    let r = session_over(&st, b"abc", 2);
+    let v = r
+        .verdict_crc32c(commit(), [0x5A; 16], 3, 0xE306_9283, 0xE306_9283)
+        .unwrap();
+    assert_eq!(hex(v.digest()), SHA256_ABC);
+    assert_eq!((v.actual_len(), v.commit_id()), (3, commit()));
+    assert!(
+        r.verdict_crc32c(commit(), [0x5A; 16], 3, 0xE306_9283, 0xE306_9282)
+            .is_none()
+    );
+    assert!(r.verdict_crc32c(commit(), [0x5A; 16], 4, 7, 7).is_none());
+    assert!(r.verdict_crc32c(commit(), [0x5A; 16], 2, 7, 7).is_none());
+}
+
 /// DENY: a store scope of another namespace is refused before any write.
 #[test]
 fn deny_foreign_store_scope_writes_nothing() {
@@ -876,7 +896,7 @@ async fn preserve_put_then_get_round_trip() {
             bucket: put.bucket,
             key: put.key.clone(),
             version: VersionSelector::Current,
-            range: None,
+            range: None.into(),
         };
         let mut g = engine
             .get(
@@ -1087,7 +1107,7 @@ async fn preserve_complete_then_get_round_trip() {
             bucket,
             key: okey.clone(),
             version: VersionSelector::Current,
-            range,
+            range: range.into(),
         };
         let mut g = engine
             .get(
@@ -1306,7 +1326,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             bucket: put.bucket,
             key: put.key.clone(),
             version: VersionSelector::Current,
-            range,
+            range: range.into(),
         };
         // each GET is its own request with its own 5 s deadline: the 1 GiB PUT above can outlast the PUT's context
         // on a slow (aarch64 debug) build, and a read must not inherit a deadline the write already spent
@@ -1622,7 +1642,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
         bucket: put2.bucket,
         key: put2.key.clone(),
         version: VersionSelector::Current,
-        range: None,
+        range: None.into(),
     };
     let mut g = engine
         .get(

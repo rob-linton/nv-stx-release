@@ -1,0 +1,556 @@
+//! The console store (SEAM-23 §3.24; OD-CON-01 (a)): one local append-only `NVJ1` journal, `console.journal` in the
+//! state directory, reusing the SEAM-19 frame ([`nv_stx_journal::frame`]) with console-owned record types in `0xC0xx`.
+//!
+//! Families (slice 1, then slice 2's enrollment records):
+//! - `0xC001` `console.identity` (singleton, written once by `init`): the role, the `ConsoleId` and the console realm.
+//! - `0xC002` console administrator (upsert by `PrincipalId`): the account and its local password credential
+//!   (SEAM-14 §3.4: the Argon2id verifier only, never the password).
+//! - `0xC003` `device_authorization` (upsert by `dz`) and `0xC004` `registered_device` (upsert by `node_id`): the
+//!   SEAM-23 §3.4 ceremony and §3.15.1 registry, as JSON payloads ([`enrollment`]). A redeem writes both in one batch.
+//! - `0xC005` `dev_session` (upsert by `ds`; WP-D1-01 T1, PDK role only): the SEAM-17 §3.18.5 session pin, JSON.
+//!
+//! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
+//! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
+//! the open (nothing is repaired or skipped). Each commit is durable (`fdatasync`) before it returns.
+//!
+//! Payload v1 layouts (integers big-endian):
+//! - `0xC001`: `role u8 (1 = pdk) ‖ console_id [16] ‖ realm [16]`.
+//! - `0xC002`: `principal [16] ‖ credential [16] ‖ generation u64 ‖ state u8 (1 active, 2 disabled, 3 revoked) ‖
+//!   must_change u8 (0/1) ‖ login_len u8 ‖ login ‖ verifier_len u16 ‖ verifier (PHC string)`.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use nv_stx_auth::local::{
+    CredentialState, LocalCredentialRecord, LocalCredentialStore, LoginName, PhcString, Recorded,
+    StoreError,
+};
+use nv_stx_journal::frame::{self, Decoded, FLAG_BATCH_END, FLAG_BATCH_START, Frame};
+use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
+use nv_stx_types::principal::AuthorityScope;
+
+mod enrollment;
+pub(crate) use enrollment::{
+    AuthState, DevSession, DevSessionState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice,
+    TxnError,
+};
+
+/// The journal's file name in the state directory.
+pub(crate) const JOURNAL_FILE: &str = "console.journal";
+/// `console.identity`.
+pub(crate) const REC_IDENTITY: u16 = 0xC001;
+/// A console administrator (upsert).
+pub(crate) const REC_ADMIN: u16 = 0xC002;
+/// A device authorization (SEAM-23 §3.4, upsert by `dz`; JSON payload, WP-D0-10 slice 2).
+pub(crate) const REC_DEVICE_AUTHORIZATION: u16 = 0xC003;
+/// A registered device (SEAM-23 §3.15.1, upsert by `node_id`; JSON payload, WP-D0-10 slice 2).
+pub(crate) const REC_REGISTERED_DEVICE: u16 = 0xC004;
+/// A PDK development session (SEAM-23 §3.20.1, §3.24 `dev_session`, upsert by `ds`; JSON payload, WP-D1-01 T1).
+pub(crate) const REC_DEV_SESSION: u16 = 0xC005;
+/// The only payload version slice 1 writes or reads.
+const PAYLOAD_V1: u16 = 1;
+/// The role byte of a PDK console (SEAM-23 console role).
+pub(crate) const ROLE_PDK: u8 = 1;
+/// The one role a console administrator holds in slice 1.
+pub(crate) const CONSOLE_ADMIN_ROLE: &str = "console.admin";
+
+/// The console's identity record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Identity {
+    /// The role byte ([`ROLE_PDK`]).
+    pub(crate) role: u8,
+    /// The console.
+    pub(crate) console_id: ConsoleId,
+    /// The console's local realm (its administrators' realm).
+    pub(crate) realm: RealmId,
+}
+
+/// One console administrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Admin {
+    /// The administrator.
+    pub(crate) principal_id: PrincipalId,
+    /// The login name.
+    pub(crate) login: LoginName,
+    /// Its password credential.
+    pub(crate) credential_id: CredentialId,
+    /// The Argon2id verifier.
+    pub(crate) verifier: PhcString,
+    /// Bumped by every password set.
+    pub(crate) generation: CredentialGeneration,
+    /// Must change the password (not enforced in slice 1).
+    pub(crate) must_change: bool,
+    /// Active, disabled or revoked.
+    pub(crate) state: CredentialState,
+}
+
+/// Why the store could not be opened, created or written.
+#[derive(Debug)]
+pub(crate) enum ConsoleStoreError {
+    /// An I/O error (the open or write failed; a failed write's outcome is decided by the next open's replay).
+    Io(io::Error),
+    /// The journal is damaged: a torn, invalid, unknown or out-of-order frame, or no identity record.
+    Damaged(&'static str),
+    /// `init` found an existing journal.
+    Exists,
+    /// A record could not be encoded (a field over its bound).
+    Encode,
+}
+
+impl std::fmt::Display for ConsoleStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "console store I/O error: {}", e.kind()),
+            Self::Damaged(why) => write!(f, "console store damaged: {why}"),
+            Self::Exists => f.write_str("the console store already exists"),
+            Self::Encode => f.write_str("a console store record is over its bound"),
+        }
+    }
+}
+
+impl From<io::Error> for ConsoleStoreError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+struct State {
+    file: File,
+    next_seq: u64,
+    admins: Vec<Admin>,
+    enrollment: Enrollment,
+    /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
+    broken: bool,
+}
+
+/// The journal-backed console store.
+pub(crate) struct ConsoleStore {
+    identity: Identity,
+    state: Mutex<State>,
+}
+
+impl std::fmt::Debug for ConsoleStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleStore")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+fn journal_path(dir: &Path) -> PathBuf {
+    dir.join(JOURNAL_FILE)
+}
+
+fn encode_identity(i: &Identity) -> Vec<u8> {
+    let mut p = Vec::with_capacity(33);
+    p.push(i.role);
+    p.extend_from_slice(i.console_id.as_bytes());
+    p.extend_from_slice(i.realm.as_bytes());
+    p
+}
+
+const fn state_code(s: CredentialState) -> u8 {
+    match s {
+        CredentialState::Active => 1,
+        CredentialState::Disabled => 2,
+        CredentialState::Revoked => 3,
+    }
+}
+
+fn encode_admin(a: &Admin) -> Result<Vec<u8>, ConsoleStoreError> {
+    let login = a.login.as_str().as_bytes();
+    let verifier = a.verifier.as_str().as_bytes();
+    let login_len = u8::try_from(login.len()).map_err(|_| ConsoleStoreError::Encode)?;
+    let verifier_len = u16::try_from(verifier.len()).map_err(|_| ConsoleStoreError::Encode)?;
+    let mut p = Vec::with_capacity(46 + login.len() + verifier.len());
+    p.extend_from_slice(a.principal_id.as_bytes());
+    p.extend_from_slice(a.credential_id.as_bytes());
+    p.extend_from_slice(&a.generation.get().to_be_bytes());
+    p.push(state_code(a.state));
+    p.push(u8::from(a.must_change));
+    p.push(login_len);
+    p.extend_from_slice(login);
+    p.extend_from_slice(&verifier_len.to_be_bytes());
+    p.extend_from_slice(verifier);
+    Ok(p)
+}
+
+/// A cursor over a payload that refuses to read past its end.
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n)?;
+        self.0 = rest;
+        Some(head)
+    }
+    fn id(&mut self) -> Option<[u8; 16]> {
+        self.take(16)?.try_into().ok()
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+}
+
+fn decode_identity(p: &[u8]) -> Option<Identity> {
+    let mut c = Cursor(p);
+    let role = c.u8()?;
+    let console_id = ConsoleId::from_bytes(c.id()?).ok()?;
+    let realm = RealmId::from_bytes(c.id()?).ok()?;
+    (c.0.is_empty() && role == ROLE_PDK).then_some(Identity {
+        role,
+        console_id,
+        realm,
+    })
+}
+
+fn decode_admin(p: &[u8]) -> Option<Admin> {
+    let mut c = Cursor(p);
+    let principal_id = PrincipalId::from_bytes(c.id()?).ok()?;
+    let credential_id = CredentialId::from_bytes(c.id()?).ok()?;
+    let generation = CredentialGeneration::new(u64::from_be_bytes(c.take(8)?.try_into().ok()?))?;
+    let state = match c.u8()? {
+        1 => CredentialState::Active,
+        2 => CredentialState::Disabled,
+        3 => CredentialState::Revoked,
+        _ => return None,
+    };
+    let must_change = match c.u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let login_len = usize::from(c.u8()?);
+    let login = LoginName::new(std::str::from_utf8(c.take(login_len)?).ok()?).ok()?;
+    let verifier_len = usize::from(u16::from_be_bytes(c.take(2)?.try_into().ok()?));
+    let verifier = std::str::from_utf8(c.take(verifier_len)?).ok()?.to_owned();
+    c.0.is_empty().then(|| Admin {
+        principal_id,
+        login,
+        credential_id,
+        verifier: PhcString::from_stored(verifier),
+        generation,
+        must_change,
+        state,
+    })
+}
+
+/// Appends one single-frame batch and makes it durable.
+fn append(file: &mut File, seq: u64, record_type: u16, payload: Vec<u8>) -> io::Result<()> {
+    let bytes = Frame {
+        flags: FLAG_BATCH_START | FLAG_BATCH_END,
+        seq,
+        record_type,
+        payload_version: PAYLOAD_V1,
+        payload,
+    }
+    .encode()
+    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    file.write_all(&bytes)?;
+    file.sync_data()
+}
+
+/// Upserts `a` into `admins` (by principal).
+fn apply_admin(admins: &mut Vec<Admin>, a: Admin) {
+    if let Some(slot) = admins.iter_mut().find(|x| x.principal_id == a.principal_id) {
+        *slot = a;
+    } else {
+        admins.push(a);
+    }
+}
+
+impl ConsoleStore {
+    /// Creates the journal in `dir` (an existing directory) with the identity and the first administrator, both durable
+    /// (file and directory synced) before it returns.
+    ///
+    /// # Errors
+    /// [`ConsoleStoreError::Exists`] when a journal is already there; I/O and encode errors.
+    pub(crate) fn create(
+        dir: &Path,
+        identity: Identity,
+        admin: Admin,
+    ) -> Result<Arc<Self>, ConsoleStoreError> {
+        let path = journal_path(dir);
+        let mut file = match OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(ConsoleStoreError::Exists);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let admin_payload = encode_admin(&admin)?;
+        append(&mut file, 1, REC_IDENTITY, encode_identity(&identity))?;
+        append(&mut file, 2, REC_ADMIN, admin_payload)?;
+        // the new name is durable only once its directory is
+        File::open(dir)?.sync_all()?;
+        Ok(Arc::new(Self {
+            identity,
+            state: Mutex::new(State {
+                file,
+                next_seq: 3,
+                admins: vec![admin],
+                enrollment: Enrollment::default(),
+                broken: false,
+            }),
+        }))
+    }
+
+    /// Opens the journal in `dir` and replays it.
+    ///
+    /// # Errors
+    /// I/O errors, and [`ConsoleStoreError::Damaged`] for anything but a clean sequence of known v1 frames that starts
+    /// with the identity.
+    pub(crate) fn open(dir: &Path) -> Result<Arc<Self>, ConsoleStoreError> {
+        let path = journal_path(dir);
+        let bytes = std::fs::read(&path)?;
+        let mut at = 0usize;
+        let mut expect_seq = 1u64;
+        let mut identity = None;
+        let mut admins = Vec::new();
+        let mut enrollment = Enrollment::default();
+        // the frames of the batch being read: applied only once its BATCH_END frame is read
+        let mut batch: Vec<Frame> = Vec::new();
+        while at < bytes.len() {
+            let rest = bytes
+                .get(at..)
+                .ok_or(ConsoleStoreError::Damaged("offset"))?;
+            let (f, len) = match frame::decode(rest) {
+                Decoded::Ok(f, len) => (f, len),
+                Decoded::Short => return Err(ConsoleStoreError::Damaged("torn final frame")),
+                Decoded::Invalid { .. } => return Err(ConsoleStoreError::Damaged("invalid frame")),
+            };
+            let starts = f.flags & FLAG_BATCH_START != 0;
+            if f.seq != expect_seq
+                || f.flags & !(FLAG_BATCH_START | FLAG_BATCH_END) != 0
+                || starts != batch.is_empty()
+                || f.payload_version != PAYLOAD_V1
+            {
+                return Err(ConsoleStoreError::Damaged(
+                    "frame out of order, outside a batch or of another version",
+                ));
+            }
+            let ends = f.flags & FLAG_BATCH_END != 0;
+            batch.push(f);
+            if ends {
+                for f in batch.drain(..) {
+                    match (f.record_type, identity.is_some()) {
+                        (REC_IDENTITY, false) => {
+                            identity = Some(
+                                decode_identity(&f.payload)
+                                    .ok_or(ConsoleStoreError::Damaged("identity record"))?,
+                            );
+                        }
+                        (REC_ADMIN, true) => apply_admin(
+                            &mut admins,
+                            decode_admin(&f.payload)
+                                .ok_or(ConsoleStoreError::Damaged("admin record"))?,
+                        ),
+                        (
+                            REC_DEVICE_AUTHORIZATION | REC_REGISTERED_DEVICE | REC_DEV_SESSION,
+                            true,
+                        ) => enrollment.apply(
+                            Rec::decode(f.record_type, &f.payload)
+                                .ok_or(ConsoleStoreError::Damaged("enrollment record"))?,
+                        ),
+                        // a second identity, a record before the identity, or a type this build does not know (all
+                        // critical)
+                        _ => return Err(ConsoleStoreError::Damaged("unexpected record type")),
+                    }
+                }
+            }
+            at = at.saturating_add(len);
+            expect_seq = expect_seq.saturating_add(1);
+        }
+        if !batch.is_empty() {
+            return Err(ConsoleStoreError::Damaged("torn batch"));
+        }
+        let identity = identity.ok_or(ConsoleStoreError::Damaged("no identity record"))?;
+        let file = OpenOptions::new().append(true).open(&path)?;
+        Ok(Arc::new(Self {
+            identity,
+            state: Mutex::new(State {
+                file,
+                next_seq: expect_seq,
+                admins,
+                enrollment,
+                broken: false,
+            }),
+        }))
+    }
+
+    /// Reads the enrollment state.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&Enrollment) -> R) -> Result<R, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        Ok(f(&s.enrollment))
+    }
+
+    /// One enrollment transaction under the store lock: `f` reads the state and returns the records to commit (one
+    /// durable batch, `fdatasync` before return) and its answer. The records are applied to the state only once the
+    /// batch is durable; with no records nothing is written.
+    ///
+    /// # Errors
+    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write or may or may not be
+    /// durable (the next open's replay decides; nothing more is appended until then).
+    pub(crate) fn transact<R, E>(
+        &self,
+        f: impl FnOnce(&Enrollment) -> Result<(Vec<Rec>, R), E>,
+    ) -> Result<R, TxnError<E>> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let (recs, answer) = f(&s.enrollment).map_err(TxnError::Refused)?;
+        if recs.is_empty() {
+            return Ok(answer);
+        }
+        if s.broken {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        let mut bytes = Vec::new();
+        let n = recs.len();
+        for (i, r) in recs.iter().enumerate() {
+            let mut flags = 0;
+            if i == 0 {
+                flags |= FLAG_BATCH_START;
+            }
+            if i + 1 == n {
+                flags |= FLAG_BATCH_END;
+            }
+            let (record_type, payload) =
+                r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?;
+            let frame = Frame {
+                flags,
+                seq: s.next_seq.saturating_add(i as u64),
+                record_type,
+                payload_version: PAYLOAD_V1,
+                payload,
+            }
+            .encode()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+            bytes.extend_from_slice(&frame);
+        }
+        if s.file
+            .write_all(&bytes)
+            .and_then(|()| s.file.sync_data())
+            .is_err()
+        {
+            s.broken = true;
+            return Err(TxnError::Store(StoreError::OutcomeUnknown));
+        }
+        s.next_seq = s.next_seq.saturating_add(n as u64);
+        for r in recs {
+            s.enrollment.apply(r);
+        }
+        Ok(answer)
+    }
+
+    /// The console's identity.
+    pub(crate) const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    /// The active administrator `principal`, if any: its login and credential generation.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    pub(crate) fn active_admin(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<(LoginName, CredentialGeneration)>, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        Ok(s.admins
+            .iter()
+            .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
+            .map(|a| (a.login.clone(), a.generation)))
+    }
+}
+
+/// The store as SEAM-14's local credential store for the console realm.
+#[derive(Clone, Debug)]
+pub(crate) struct Accounts(pub(crate) Arc<ConsoleStore>);
+
+impl LocalCredentialStore for Accounts {
+    fn store_scope(&self) -> AuthorityScope {
+        AuthorityScope::Console(self.0.identity.console_id)
+    }
+
+    fn lookup(
+        &self,
+        realm: RealmId,
+        login: &LoginName,
+    ) -> Result<Option<LocalCredentialRecord>, StoreError> {
+        // SEAM-14 INV-AUZ-04: only the console realm's accounts live here
+        if realm != self.0.identity.realm {
+            return Ok(None);
+        }
+        let s = self.0.state.lock().map_err(|_| StoreError::Unavailable)?;
+        Ok(s.admins
+            .iter()
+            .find(|a| a.login == *login)
+            .map(|a| LocalCredentialRecord {
+                credential_id: a.credential_id,
+                principal_id: a.principal_id,
+                realm,
+                verifier: a.verifier.clone(),
+                generation: a.generation,
+                must_change: a.must_change,
+                state: a.state,
+            }))
+    }
+
+    fn record_verified(
+        &self,
+        credential: CredentialId,
+        generation: CredentialGeneration,
+        rehash: Option<PhcString>,
+    ) -> Result<Recorded, StoreError> {
+        let mut s = self.0.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let Some(current) = s
+            .admins
+            .iter()
+            .find(|a| {
+                a.credential_id == credential
+                    && a.generation == generation
+                    && a.state == CredentialState::Active
+            })
+            .cloned()
+        else {
+            return Ok(Recorded::Stale);
+        };
+        if let Some(verifier) = rehash {
+            let updated = Admin {
+                verifier,
+                ..current
+            };
+            if s.broken {
+                return Err(StoreError::Unavailable);
+            }
+            let payload = encode_admin(&updated).map_err(|_| StoreError::Unavailable)?;
+            let seq = s.next_seq;
+            // a failed write may or may not be durable: the next open's replay decides (SEAM-20 INV-ERR-13), and no
+            // later frame is appended after a possibly partial one
+            if append(&mut s.file, seq, REC_ADMIN, payload).is_err() {
+                s.broken = true;
+                return Err(StoreError::OutcomeUnknown);
+            }
+            s.next_seq = seq.saturating_add(1);
+            apply_admin(&mut s.admins, updated);
+        }
+        Ok(Recorded::Current)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

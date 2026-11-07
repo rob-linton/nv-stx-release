@@ -66,6 +66,7 @@ pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
 mod list_buckets;
+mod md5x;
 mod mpl_list;
 mod multipart;
 mod relay;
@@ -107,14 +108,26 @@ pub(crate) use endpoint::EndpointDirectory;
 /// dispatched as a `Principal` target, the namespace owner's alone.
 /// ListObjectVersions likewise (WP-D3-02 task 7): its oracle is CP-021's `versions_args`, and it is answered over the
 /// C2 `ListObjects` head scan (`list`), never relayed.
-pub(crate) const SERVED: [S3OperationId; 23] = [
+/// GetObjectTagging likewise (S4.6, pilot): its oracle is CP-021's `get_object_tagging_args`, and it is answered from the
+/// resolved current version like a HEAD (`relay::tagging`), never relayed; its tag set is empty, as no version stores tags.
+/// GetBucketVersioning likewise (WP-D3-02): HeadBucket's checks and authorization (`s3:GetBucketVersioning`), then
+/// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026);
+/// PutBucketVersioning stays 501 (`versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved`).
+/// UploadPartCopy likewise (S4.6, pilot): its oracle is CP-021's `upload_part_copy_args`, and it is relayed as a GET of
+/// the source's range and an UploadPart of the bytes (`copy::part_copy`), never normalized as one operation.
+/// ListObjects v1 likewise (WP-D3-02): its oracle is CP-021's `list_v1_args`, and it is answered over the same head scan
+/// as ListObjectVersions (`list_versions`), never relayed.
+pub(crate) const SERVED: [S3OperationId; 27] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
+    S3OperationId::GetObjectTagging,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
+    S3OperationId::ListObjects,
     S3OperationId::HeadBucket,
     S3OperationId::GetBucketLocation,
+    S3OperationId::GetBucketVersioning,
     S3OperationId::ListBuckets,
     S3OperationId::CreateBucket,
     S3OperationId::DeleteBucket,
@@ -126,6 +139,7 @@ pub(crate) const SERVED: [S3OperationId; 23] = [
     S3OperationId::ListMultipartUploads,
     S3OperationId::ListParts,
     S3OperationId::CopyObject,
+    S3OperationId::UploadPartCopy,
     S3OperationId::PutBucketPolicy,
     S3OperationId::GetBucketPolicy,
     S3OperationId::DeleteBucketPolicy,
@@ -149,6 +163,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) meta: MetaClient,
     /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
     pub(crate) policy_cache: authz::PolicyCache,
+    /// The bucket IDs PutObject's read #1 answered, so a later PutObject reads the policy state once
+    /// (authz::BucketHints; never authority).
+    pub(crate) bucket_hints: authz::BucketHints,
     /// The grant cache and its fetch front (D4).
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.
@@ -480,13 +497,19 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // Per SEAM-07 §3.12 and §3.13, so is the ListObjectVersions query (a malformed version-id-marker included);
         // boxed, so it does not grow every request's future (clippy::large_futures)
-        let versions_args = if p.op() == S3OperationId::ListObjectVersions {
-            match nv_stx_cp_021_s3::versions::versions_args(&p) {
+        // ListObjects v1's too (WP-D3-02): the same head page, its `marker` held as the key marker
+        let versions_args = match p.op() {
+            S3OperationId::ListObjectVersions => {
+                match nv_stx_cp_021_s3::versions::versions_args(&p) {
+                    Ok(a) => Some(Box::new(a)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::ListObjects => match nv_stx_cp_021_s3::list_v1::list_v1_args(&p) {
                 Ok(a) => Some(Box::new(a)),
                 Err(e) => return fail(e, Stage::Parse),
-            }
-        } else {
-            None
+            },
+            _ => None,
         };
         // Per SEAM-07 §3.15, the multipart listings' queries are refused, like LIST's, before any metadata call
         let mpl_args = match p.op() {
@@ -502,12 +525,20 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             _ => None,
         };
-        // SEAM-07 INV-S3-22: a HeadBucket or GetBucketLocation with a body or a header this version cannot honour is
-        // refused, never ignored
+        // SEAM-07 INV-S3-22: a HeadBucket, GetBucketLocation or GetBucketVersioning with a body or a header this version
+        // cannot honour is refused, never ignored
         if matches!(
             p.op(),
-            S3OperationId::HeadBucket | S3OperationId::GetBucketLocation
+            S3OperationId::HeadBucket
+                | S3OperationId::GetBucketLocation
+                | S3OperationId::GetBucketVersioning
         ) && let Err(e) = nv_stx_cp_021_s3::adapter::head_bucket_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
+        // S4.6: GetObjectTagging's bucket, key, body and refused headers, before any lookup
+        if p.op() == S3OperationId::GetObjectTagging
+            && let Err(e) = nv_stx_cp_021_s3::adapter::get_object_tagging_args(&p)
         {
             return fail(e, Stage::Parse);
         }
@@ -567,6 +598,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
+        // S4.6: UploadPartCopy's part, source form, range form and refused headers, before any lookup
+        let part_copy = if p.op() == S3OperationId::UploadPartCopy {
+            match nv_stx_cp_021_s3::adapter::upload_part_copy_args(&p) {
+                // boxed: it is held across every await of the request future, which clippy bounds
+                Ok(pc) => Some(Box::new(pc)),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -590,13 +631,14 @@ impl<C: MonotonicClock> Pipeline<C> {
             header: &header,
         };
         let budget = deadline.remaining(Instant::now()).unwrap_or_default();
-        let verified =
-            match authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => return fail(e, Stage::Authn),
-            };
+        let timer = crate::bed_spans::Timer::start();
+        let authenticated =
+            authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget).await;
+        timer.end("lb.authn", authenticated.is_ok());
+        let verified = match authenticated {
+            Ok(v) => v,
+            Err(e) => return fail(e, Stage::Authn),
+        };
         let ev = &verified.evidence;
         // 6. Authorization
         // 6d. DeleteObjects: the body, then one decision and one key DELETE per key (the first decision gates the
@@ -757,6 +799,31 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Err((e, stage)) => fail(e, stage),
             };
         }
+        // 6b'. UploadPartCopy (S4.6): the same two decisions (source read, the upload's write), then a ranged GET and
+        // an UploadPart of its own
+        if let Some(pc) = part_copy.as_deref() {
+            let c = copy::Copy {
+                p: &p,
+                endpoint: &ep.binding,
+                ev,
+                grant: verified.grant,
+                restriction: verified.restriction.as_ref(),
+                header: &header,
+                source: &pc.source,
+            };
+            return match self.part_copy(c, pc).await {
+                Ok(response) => Answer {
+                    response,
+                    head_only: target.head_only,
+                    keep_alive,
+                    stage: Stage::Served,
+                    code: AnswerCode(None),
+                    op: Some(p.op()),
+                    streamed: None,
+                },
+                Err((e, stage)) => fail(e, stage),
+            };
+        }
         let Some(bucket) = p.bucket() else {
             tracing::error!("a served object operation without a bucket passed parse_head");
             return fail(
@@ -785,8 +852,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
         // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
         let cache = authz::policy_cacheable(p.op()).then_some(&self.policy_cache);
+        // D37 item C: a PutObject skips read #1 when the bucket's ID is known; the hint decides nothing
+        // (authz::read_policy_state_hinted)
+        let hints = (p.op() == S3OperationId::PutObject).then_some(&self.bucket_hints);
         let mut from_cache = false;
-        let read = authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+        let authz_timer = crate::bed_spans::Timer::start();
+        let read = authz::read_policy_state_via(cache, hints, &self.meta, &header, ev, bucket, key);
         let decided = match read.await {
             Ok((answer, cached)) => {
                 from_cache = cached;
@@ -801,7 +872,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 c.forget(&authz::slot_key(ev, bucket));
                 from_cache = false;
                 let read =
-                    authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+                    authz::read_policy_state_via(cache, None, &self.meta, &header, ev, bucket, key);
                 match read.await {
                     Ok((answer, _)) => authz::decide(&parts, &answer),
                     Err(code) => Err(code),
@@ -809,6 +880,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             (d, _) => d,
         };
+        authz_timer.end("lb.authz", decided.is_ok());
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
@@ -873,9 +945,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::List),
                     };
                 }
-                // 8a''. ListObjectVersions: the same head scan, read-only, no capability; never relayed
+                // 8a''. ListObjectVersions and ListObjects v1: the same head scan, read-only, no capability; never
+                // relayed
                 if let Some(args) = versions_args.as_deref() {
                     let v = list::Versions {
+                        v1: p.op() == S3OperationId::ListObjects,
                         scope: *authority.scope(),
                         bucket_name: bucket,
                         args,
@@ -931,6 +1005,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                     S3OperationId::GetBucketLocation => {
                         Some(SuccessOutcome::GetBucketLocation { region: &ep.region })
                     }
+                    // GetBucketVersioning likewise: with no versioning provider the bucket is unversioned (SERVED's
+                    // note; the bucket record never says otherwise while PutBucketVersioning is 501)
+                    S3OperationId::GetBucketVersioning => {
+                        Some(SuccessOutcome::GetBucketVersioningUnversioned)
+                    }
                     _ => None,
                 };
                 if let Some(outcome) = located {
@@ -949,7 +1028,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // fetched again after the decision for the body validator, on the asynchronous front and pinned, never
                 // through the grant cache's synchronous path (a 500 once the entry has aged past 5 s since verify)
                 let body_key = if relay::takes_body(p.op()) {
-                    match authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await {
+                    let timer = crate::bed_spans::Timer::start();
+                    let grant = authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await;
+                    timer.end("lb.body_grant", grant.is_ok());
+                    match grant {
                         Ok(k) => Some(k),
                         Err(e) => return fail(e, Stage::Relay),
                     }
@@ -1064,6 +1146,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
                 let answered = if p.op() == S3OperationId::HeadObject {
                     self.head(r).await.map(relay::Relayed::Response)
+                } else if p.op() == S3OperationId::GetObjectTagging {
+                    // S4.6: answered from metadata alone too, never relayed
+                    self.tagging(r).await.map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
                     let Some(pool) = self.exec.as_ref() else {

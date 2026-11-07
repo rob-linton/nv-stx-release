@@ -898,6 +898,9 @@ fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'stati
         staging_budget_bytes: STAGING_BUDGET,
         expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
+        // a core artifact: step 8's extension checks (and so the ceilings) never run for it; node scope as in production
+        install_authority: nv_stx_package::InstallAuthority::Node,
+        ceilings: None,
     };
     match verify_stream(
         artifact.as_slice(),
@@ -1112,20 +1115,14 @@ fn a_verified_upload_survives_a_restart() {
     // DELETE forgets the session; the staged artifact stays known
     assert_eq!(delete(&h, &admin, &id), 204);
     assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
-    assert!(p.staged_record(&digest).is_some());
+    assert!(p.staged_record(&digest).is_ok());
     assert!(tree.join("bin/nv-stxctl-fixture").is_file());
     // review H1: the DELETE is durable, so a second restart does not bring the session back; the artifact stays known
     drop(h);
     let h = host(&d.0, card_facts());
     let admin = login(&h);
     assert_eq!(detail(&get(&h, &admin, &id).1), "not_found");
-    assert!(
-        h.packages
-            .as_ref()
-            .unwrap()
-            .staged_record(&digest)
-            .is_some()
-    );
+    assert!(h.packages.as_ref().unwrap().staged_record(&digest).is_ok());
     assert!(tree.join("bin/nv-stxctl-fixture").is_file());
 }
 
@@ -1184,11 +1181,17 @@ fn an_unrecorded_staged_tree_is_removed_at_start() {
     let p = h.packages.as_ref().unwrap();
     // DENY: the unrecorded tree is gone, and neither it nor the treeless record is served
     assert_eq!(staged(&d.0), vec![recorded.to_string()]);
-    assert!(p.staged_record(&unrecorded).is_none());
-    assert!(p.staged_record(&treeless).is_none());
+    assert!(matches!(
+        p.staged_record(&unrecorded),
+        Err(StagedRefusal::NotServed)
+    ));
+    assert!(matches!(
+        p.staged_record(&treeless),
+        Err(StagedRefusal::NotServed)
+    ));
     // ALLOW: the recorded tree stays, intact and known
     assert_eq!(
-        p.staged_record(&recorded).map(|r| r.artifact),
+        p.staged_record(&recorded).ok().map(|r| r.artifact),
         Some(recorded.0)
     );
     assert_eq!(
@@ -1861,21 +1864,31 @@ fn the_cli_requests_drive_an_upload_through_the_router() {
 /// A claim host whose packages store verifies under a development card's mode (S1.8 task 3), on that card's journal;
 /// the claim host's node is the store's (the audit-only door refuses another node's event).
 fn dev_pkg_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
+    dev_pkg_host_with(d, generic_facts())
+}
+
+/// [`dev_pkg_host`] verifying with `facts`; chunk progress is journalled at every chunk (stride 1), so a reopen over
+/// the same `d` resumes a session with its ranges (a restart of the agent).
+fn dev_pkg_host_with(
+    d: &Path,
+    facts: PlatformFacts,
+) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
     let c = crate::devmode::tests::dev_card(&d.join("card"), true);
     let trust = d.join("trust");
     fs::create_dir_all(&trust).unwrap();
     fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
     let packages = d.join("packages");
     fs::create_dir_all(&packages).unwrap();
-    let p = PackageHost::open(
+    let mut p = PackageHost::open(
         &packages,
         trust.join("policy.json"),
-        generic_facts(),
+        facts,
         NOW_MS,
         c.dyn_journal(),
     )
     .unwrap()
     .with_devmode(Some(Arc::clone(&c.dev)));
+    p.progress_stride = 1;
     let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
     let h = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000)
         .unwrap()
@@ -1895,8 +1908,8 @@ fn staged_records(c: &crate::devmode::tests::DevCard) -> Vec<StagedArtifactRecor
 /// SEAM-19 INV-DEP-11, INV-DEP-14 (S1.8 task 3). DENY: the unsigned generic-x86-64-valid is refused at step 10
 /// `DEP_SIGNATURE_REQUIRED` while the node is in `Production`. ALLOW: after a local enable (`Development`, epoch 2)
 /// the same bytes are verified and staged with signature `not_required_development` and a `0x8030` record of mode
-/// `development` at epoch 2. DENY: after the disable (`Disabling`, epoch 3) the production policy is back and the
-/// bytes are refused again.
+/// `development` at epoch 2. DENY: after the disable (`ProductionIneligible`, epoch 3) the production policy is back
+/// and the bytes are refused again.
 #[test]
 fn unsigned_code_is_staged_only_in_development() {
     let d = tmp("dev-unsigned");
@@ -1935,7 +1948,7 @@ fn unsigned_code_is_staged_only_in_development() {
         (recs[0].mode, recs[0].development_epoch),
         (Mode::Development, Some(2))
     );
-    // DENY: Disabling keeps the production policy
+    // DENY: the disabled node (ProductionIneligible) keeps the production policy
     c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
     let v = upload(&h, &admin, "ik_devdisab_012345678", &body, &artifact);
     assert_eq!(
@@ -1944,6 +1957,96 @@ fn unsigned_code_is_staged_only_in_development() {
         "{v}"
     );
     assert_eq!(staged_records(&c).len(), 1);
+}
+
+/// `plugin-v10-v12-pass.nvx`: an unsigned bucket plugin (BF3 target, `platform-fixture.json`) that passes every step-8
+/// check under node authority and the interim node ceilings (its expect file, `tools/fixture-ref/nvx.py` v11).
+const PLUGIN_DIGEST: &str =
+    "sha256:1a57a4499f6d4272ef2c559251bc300c10af5ea4052f2800ff61b6d7b4fbad98";
+
+/// SEAM-16 INV-EXT-08 OD-EXT-34, SEAM-19 INV-DEP-14 (S1.8 / WP-D0-08, EX-D0-07), ALLOW: in `Development` (epoch 2)
+/// the unsigned plugin passes step 8 against the interim node ceilings the agent supplies and is staged, its view and
+/// its `0x8030` record carrying signature `not_required_development` and provenance `unverified`.
+#[test]
+fn an_unsigned_plugin_is_staged_in_development_under_the_interim_node_ceilings() {
+    let d = tmp("dev-plugin");
+    let (h, c) = dev_pkg_host_with(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let artifact = fixture("plugin-v10-v12-pass.nvx");
+    let body = reservation("plugin", "0.3.0", PLUGIN_DIGEST, artifact.len());
+    let v = upload(&h, &admin, "ik_devplugin_01234567", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(
+        (
+            v["verification"]["artifact_digest"].as_str(),
+            v["verification"]["signature_status"].as_str(),
+            v["verification"]["provenance_status"].as_str()
+        ),
+        (
+            Some(PLUGIN_DIGEST),
+            Some("not_required_development"),
+            Some("unverified")
+        ),
+        "{v}"
+    );
+    assert_eq!(staged(&d.0), vec![PLUGIN_DIGEST.to_owned()]);
+    let recs = staged_records(&c);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (
+            recs[0].kind,
+            recs[0].mode,
+            recs[0].development_epoch,
+            recs[0].signature_status,
+            recs[0].provenance_status
+        ),
+        (
+            ArtifactKind::Plugin,
+            Mode::Development,
+            Some(2),
+            SignatureCode::NotRequiredDevelopment,
+            ProvenanceCode::Unverified
+        )
+    );
+}
+
+/// SEAM-19 INV-DEP-11, SEAM-16 INV-EXT-06 (S1.8 / WP-D0-08, EX-D0-07), DENY: in `Production`, under the shipped
+/// pre-release trust policy (a non-fixture class, honoured by every build, so verification runs past the no-policy
+/// refusal), the same unsigned plugin passes step 8 (the interim node ceilings apply in both modes) and is refused at
+/// step 10 `DEP_SIGNATURE_REQUIRED` for its missing release envelope; nothing is staged and no `0x8030` record is
+/// written.
+#[test]
+fn an_unsigned_plugin_is_refused_in_production() {
+    let d = tmp("prod-plugin");
+    let (h, c) = dev_pkg_host_with(&d.0, card_facts());
+    fs::write(d.0.join("trust/policy.json"), shipped_anchors()).unwrap();
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("plugin-v10-v12-pass.nvx");
+    let body = reservation("plugin", "0.3.0", PLUGIN_DIGEST, artifact.len());
+    let v = upload(&h, &admin, "ik_prodplugin_0123456", &body, &artifact);
+    assert_eq!(
+        (
+            v["state"].as_str(),
+            v["failure"]["code"].as_str(),
+            v["failure"]["step"].as_u64(),
+            v["failure"]["detail"].as_str()
+        ),
+        (
+            Some("failed"),
+            Some("DEP_SIGNATURE_REQUIRED"),
+            Some(10),
+            Some("no release envelope")
+        ),
+        "{v}"
+    );
+    assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    assert!(staged_records(&c).is_empty());
 }
 
 /// SEAM-19 INV-DEP-14 (S1.8 task 3), DENY: an outcome verified under development epoch 2 is not journalled once the
@@ -2039,4 +2142,323 @@ fn a_stale_development_epoch_never_stages() {
     drop(inner);
     assert_eq!(staged_records(&c2).len(), 1);
     assert_eq!(staged(&d2.0), vec![GENERIC_DIGEST.to_owned()]);
+}
+
+/// A local enable on the test card.
+fn dev_enable(c: &crate::devmode::tests::DevCard) -> crate::devmode::ModeState {
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap()
+}
+
+/// SEAM-19 §3.21 "mark unsigned and development_only installations ineligible" (S1.8 task 7, ruling R2; CT-DEP-18,
+/// unit half). ALLOW: a development-verified artifact is served in `Development` at its epoch, and its session is
+/// verified. DENY: after the disable `staged_record` refuses it `DEP_DEV_ONLY_ARTIFACT` and its session shows `failed`
+/// with that code; a fresh enable at a new epoch does not make it eligible again, and neither does a restart. The
+/// derivation writes nothing (still one `0x8030`). ALLOW: a new verification in the new epoch journals a record that
+/// supersedes the ineligible one.
+#[test]
+fn ct_dep_18_a_development_artifact_is_ineligible_outside_its_epoch() {
+    let d = tmp("dev-ineligible");
+    let digest = ArtifactDigest::from_str(GENERIC_DIGEST).unwrap();
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    let dev_only = Err(StagedRefusal::Ineligible(dep::DEP_DEV_ONLY_ARTIFACT));
+    let id = {
+        let (h, c) = dev_pkg_host(&d.0);
+        let (_, admin) = tokens(&h);
+        dev_enable(&c);
+        let v = upload(&h, &admin, "ik_develig_0123456789", &body, &artifact);
+        assert_eq!(v["state"], "verified", "{v}");
+        let id = v["upload_id"].as_str().unwrap().to_owned();
+        let p = Arc::clone(h.packages.as_ref().unwrap());
+        // ALLOW: in Development at epoch 2
+        assert_eq!(
+            p.staged_record(&digest)
+                .map(|r| (r.mode, r.development_epoch)),
+            Ok((Mode::Development, Some(2)))
+        );
+        // DENY: after the disable (ProductionIneligible at 3)
+        let after = c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+        assert_eq!(after.mode, NodeMode::ProductionIneligible);
+        assert_eq!(p.staged_record(&digest).map(|r| r.artifact), dev_only);
+        let s = json(&get(&h, &admin, &id).1);
+        assert_eq!(
+            (
+                s["state"].as_str(),
+                s["failure"]["code"].as_str(),
+                s["verification"].is_null()
+            ),
+            (Some("failed"), Some("DEP_DEV_ONLY_ARTIFACT"), true),
+            "{s}"
+        );
+        // DENY: a fresh enable at epoch 4 is another epoch
+        assert_eq!(dev_enable(&c).epoch.get(), 4);
+        assert_eq!(p.staged_record(&digest).map(|r| r.artifact), dev_only);
+        assert_eq!(json(&get(&h, &admin, &id).1)["state"], "failed");
+        // nothing was rewritten: the one 0x8030 record, still development at 2
+        let recs = staged_records(&c);
+        assert_eq!(
+            recs.iter()
+                .map(|r| (r.mode, r.development_epoch))
+                .collect::<Vec<_>>(),
+            vec![(Mode::Development, Some(2))]
+        );
+        id
+    };
+    // DENY: a restart (still Development at 4) restores the verified session and still reports it ineligible
+    let (h, c) = dev_pkg_host(&d.0);
+    let admin = login(&h);
+    assert_eq!(c.dev.state().epoch.get(), 4);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    assert_eq!(p.staged_record(&digest).map(|r| r.artifact), dev_only);
+    let s = json(&get(&h, &admin, &id).1);
+    assert_eq!(s["failure"]["code"], "DEP_DEV_ONLY_ARTIFACT", "{s}");
+    // ALLOW: verified again in epoch 4, a new record supersedes the ineligible one
+    let v = upload(&h, &admin, "ik_develig_epoch4_0123", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(
+        p.staged_record(&digest)
+            .map(|r| (r.mode, r.development_epoch)),
+        Ok((Mode::Development, Some(4)))
+    );
+    assert_eq!(staged_records(&c).len(), 2);
+}
+
+/// Ruling R2's rule: a production-verified record is eligible in every state; a development-verified one only in
+/// `Development` at its own epoch.
+#[test]
+fn only_its_own_development_epoch_makes_a_development_record_eligible() {
+    let at = |mode, e| {
+        Some(ModeState {
+            mode,
+            epoch: nv_stx_types::generation::DevelopmentEpoch::new(e).unwrap(),
+        })
+    };
+    for mode in NodeMode::ALL {
+        assert!(eligible(Mode::Production, None, at(mode, 3)), "{mode:?}");
+        let want = mode == NodeMode::Development;
+        assert_eq!(
+            eligible(Mode::Development, Some(3), at(mode, 3)),
+            want,
+            "{mode:?}"
+        );
+        assert!(!eligible(Mode::Development, Some(2), at(mode, 3)));
+        assert!(!eligible(Mode::Development, None, at(mode, 3)));
+    }
+    assert!(eligible(Mode::Production, None, None));
+    assert!(!eligible(Mode::Development, Some(3), None));
+}
+
+/// PRESERVE (ruling R2): a production-verified (signed) artifact stays served through an enable and a disable. The
+/// fixture key is trusted only through a fixture-class policy, which only a `bed-probe-root` build honours.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn ct_dep_18_a_production_artifact_stays_eligible_across_mode_changes() {
+    let d = tmp("dev-prod-eligible");
+    let (h, c) = dev_pkg_host_with(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let v = upload(
+        &h,
+        &admin,
+        "ik_prodelig_012345678",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+        &artifact,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    let id = v["upload_id"].as_str().unwrap().to_owned();
+    let digest = ArtifactDigest::from_str(SIGNED_DIGEST).unwrap();
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    dev_enable(&c);
+    c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+    assert_eq!(c.dev.state().mode, NodeMode::ProductionIneligible);
+    assert_eq!(
+        p.staged_record(&digest).map(|r| r.mode),
+        Ok(Mode::Production)
+    );
+    assert_eq!(json(&get(&h, &admin, &id).1)["state"], "verified");
+}
+
+/// SEAM-17 §3.14.2 "Mode change" (S1.8 task 7, ruling R3; MED-1 of #1027). DENY: a session reserved in `Production`
+/// and completed after an enable is refused 409 kind `fenced` `DEP_MODE_EPOCH_STALE`, settles `failed` with its
+/// `failed` record journalled, and stages nothing; so is a session reserved before a restart whose enable landed while
+/// it was open. PRESERVE: a session reserved and completed in the same mode and epoch is verified and staged.
+#[test]
+fn a_session_completes_only_under_the_mode_it_was_reserved_under() {
+    let d = tmp("dev-bound");
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    let (id, before_restart) = {
+        let (h, c) = dev_pkg_host(&d.0);
+        let (_, admin) = tokens(&h);
+        // DENY: reserved and fully received in Production at 1, completed in Development at 2
+        let id = reserved(&h, &admin, "ik_devbound_01234567", &body);
+        assert_eq!(put(&h, &admin, &id, 0, &artifact, None).0, 200);
+        dev_enable(&c);
+        let (s, b) = complete(&h, &admin, &id);
+        assert_eq!(
+            (s, json(&b)["code"].as_str(), detail(&b).as_str()),
+            (409, Some("fenced"), "DEP_MODE_EPOCH_STALE"),
+            "{b}"
+        );
+        let v = json(&get(&h, &admin, &id).1);
+        assert_eq!(
+            (v["state"].as_str(), v["failure"]["code"].as_str()),
+            (Some("failed"), Some("DEP_MODE_EPOCH_STALE")),
+            "{v}"
+        );
+        assert!(staged(&d.0).is_empty());
+        assert!(staged_records(&c).is_empty());
+        let last = c
+            .frames()
+            .iter()
+            .rev()
+            .find(|f| f.record_type == progress::RECORD_TYPE)
+            .map(|f| {
+                progress::decode(&f.payload, f.payload_version)
+                    .unwrap()
+                    .state
+            });
+        assert_eq!(last, Some(ProgressState::Failed));
+        // the second session: reserved and received in Development at 2, then the node is disabled while it is open
+        let id = reserved(&h, &admin, "ik_devbound_restart_01", &body);
+        assert_eq!(put(&h, &admin, &id, 0, &artifact, None).0, 200);
+        c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+        (id, c.frames().len())
+    };
+    // DENY: after a restart the resumed session keeps its reservation's binding (Development at 2), not this start's
+    // mode (ProductionIneligible at 3)
+    let (h, c) = dev_pkg_host(&d.0);
+    assert_eq!(c.frames().len(), before_restart, "nothing written at start");
+    let admin = login(&h);
+    let v = json(&get(&h, &admin, &id).1);
+    assert_eq!(v["state"], "open", "the session resumed: {v}");
+    let (s, b) = complete(&h, &admin, &id);
+    assert_eq!(
+        (s, detail(&b).as_str()),
+        (409, "DEP_MODE_EPOCH_STALE"),
+        "{b}"
+    );
+    assert!(staged(&d.0).is_empty());
+    // PRESERVE: reserved and completed in Development at 4
+    dev_enable(&c);
+    let v = upload(&h, &admin, "ik_devbound_same_0123", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(staged(&d.0), vec![GENERIC_DIGEST.to_owned()]);
+}
+
+/// The pre-release policy `xtask package-core` bakes into the core package (WP-D0-02 task 4).
+fn shipped_anchors() -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/trust/pre-release.trust-policy.json"),
+    )
+    .unwrap()
+}
+
+/// WP-D0-02 task 4 (SEAM-19 §3.15). ALLOW: with no operator policy the built-in anchors are the policy, in any build.
+#[test]
+fn builtin_anchors_apply_when_no_operator_policy_exists() {
+    let d = tmp("builtin-allow");
+    let builtin = d.0.join("share/trust/policy.json");
+    fs::create_dir_all(builtin.parent().unwrap()).unwrap();
+    fs::write(&builtin, shipped_anchors()).unwrap();
+    let operator = d.0.join("etc/trust/policy.json");
+    let p = load_trust(&operator, Some(&builtin)).expect("the built-in anchors");
+    assert_eq!(
+        p.policy_class,
+        nv_stx_package::trust::PolicyClass::PreRelease
+    );
+    assert!(
+        p.roots
+            .iter()
+            .any(|k| k.key_id == "nvstx-prerelease-root-2026-11"),
+        "{:?}",
+        p.roots.iter().map(|k| &k.key_id).collect::<Vec<_>>()
+    );
+    // no operator policy and no built-in anchors: no policy (production then refuses at step 10)
+    assert!(load_trust(&operator, None).is_none());
+    assert!(load_trust(&operator, Some(&d.0.join("absent.json"))).is_none());
+}
+
+/// DENY: an operator policy that exists always decides, so a damaged one fails closed and never falls back to the
+/// built-in anchors. PRESERVE: a readable operator policy is the one used even when the built-in anchors exist.
+#[test]
+fn an_operator_policy_overrides_the_builtin_anchors_and_never_falls_back() {
+    let d = tmp("builtin-deny");
+    let builtin = d.0.join("builtin.json");
+    fs::write(&builtin, shipped_anchors()).unwrap();
+    let operator = d.0.join("operator.json");
+    fs::write(&operator, b"{ not a policy").unwrap();
+    assert!(load_trust(&operator, Some(&builtin)).is_none());
+    // a directory where the policy file should be is unreadable, not absent: still no fallback
+    let dir = d.0.join("operator-dir");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(load_trust(&dir, Some(&builtin)).is_none());
+    // PRESERVE: a valid operator policy is chosen over garbage built-in anchors
+    fs::write(&operator, shipped_anchors()).unwrap();
+    fs::write(&builtin, b"garbage").unwrap();
+    assert!(load_trust(&operator, Some(&builtin)).is_some());
+}
+
+/// DENY (SEAM-19 INV-DEP-52): built-in anchors of the fixture class are dropped by a default build like an operator
+/// fixture policy, so baking the wrong file into a package cannot make a card trust the fixture key.
+#[cfg(not(feature = "bed-probe-root"))]
+#[test]
+fn fixture_class_builtin_anchors_are_dropped_in_a_default_build() {
+    let d = tmp("builtin-fixture");
+    let builtin = d.0.join("policy.json");
+    fs::write(&builtin, fixture("policy-fixture.json")).unwrap();
+    assert!(load_trust(&d.0.join("absent.json"), Some(&builtin)).is_none());
+}
+
+/// The upload route verifies under the built-in anchors when the state has no trust policy. The fixture key needs a
+/// fixture-class policy, which only a `bed-probe-root` build honours.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn an_upload_verifies_under_the_builtin_anchors() {
+    let d = tmp("builtin-upload");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.0.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store;
+    let share = d.0.join("share");
+    fs::create_dir_all(share.join("trust")).unwrap();
+    fs::write(
+        share.join(BUILTIN_TRUST_REL),
+        fixture("policy-fixture.json"),
+    )
+    .unwrap();
+    let packages = d.0.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let p = PackageHost::open(
+        &packages,
+        d.0.join("trust/policy.json"),
+        card_facts(),
+        NOW_MS,
+        Arc::clone(&j),
+    )
+    .unwrap()
+    .with_builtin_trust(share.join(BUILTIN_TRUST_REL));
+    let h = Arc::new(
+        ClaimHost::open(j, node(), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_packages(Some(Arc::new(p))),
+    );
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let v = upload(
+        &h,
+        &admin,
+        "ik_builtin_trust_012",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+        &artifact,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(v["verification"]["signature_status"], "verified");
 }

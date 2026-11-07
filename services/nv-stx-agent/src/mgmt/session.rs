@@ -40,12 +40,14 @@ use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, VerifiedSession};
 use nv_stx_errors::{ErrorCode, auz, err};
 use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginRequest, ME_PATH, MeView, SESSIONS_PATH};
+use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, HealthStatus, HealthView};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_types::id::{CredentialId, RealmId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::console;
 use super::listener::{MAX_HEAD_BYTES, request_id, request_line};
 use super::local::{
     ClaimHost, Factor, Headers, MAX_BODY_BYTES, Refusal, parse_headers, problem_body, reason,
@@ -194,6 +196,8 @@ pub(crate) struct Head {
 /// What a route answered.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
+    /// A replayed answer (SEAM-20 §3.17): the first response's status and body, with `Idempotent-Replayed: true`.
+    Replayed(u16, Vec<u8>),
     NoContent,
     Refused(Refusal),
     /// `AUZ_RATE_LIMITED` with its `Retry-After`.
@@ -230,6 +234,13 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         Answer::Json(status, body) => {
             Some(response(status, reason(status), "application/json", &body))
         }
+        Answer::Replayed(status, body) => Some(response_with(
+            status,
+            reason(status),
+            "application/json",
+            "idempotent-replayed: true\r\n",
+            &body,
+        )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
         Answer::Refused(Refusal::Close) => None,
         Answer::Refused(Refusal::Problem {
@@ -394,6 +405,10 @@ async fn route<S: AsyncRead + Unpin>(
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
         return package::route(s, head, &session, host).await;
+    }
+    // MASTER_PLAN §9.4.19 task 1: the register route checks its Idempotency-Key before it reads the body
+    if head.method == "POST" && head.target == CONSOLE_BINDINGS_PATH {
+        return console::route(s, head, &session, host).await;
     }
     let rq = match small(s, head).await {
         Ok(rq) => rq,

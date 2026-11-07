@@ -130,8 +130,9 @@ fn a_non_root_peer_on_an_unrouted_path_is_audited_unrouted() {
     assert_eq!(refused_actions(&c), vec![ACTION_UNROUTED]);
 }
 
-/// ALLOW: enable then disable by node-root answer 202 with the view; the disable persists `Disabling` at epoch + 1 and
-/// keeps the production policy.
+/// ALLOW: enable then disable by node-root answer 202 with the view; the disable persists `Disabling` at epoch + 1,
+/// runs the sequence and answers `production_ineligible` at that epoch (SEAM-17 §3.18.2 "on success `mode =
+/// production_ineligible`"), with the production policy and no unfinished transition.
 #[test]
 fn root_enables_then_disables_with_202() {
     let d = tmp("admin-root");
@@ -140,11 +141,12 @@ fn root_enables_then_disables_with_202() {
     assert_eq!(status, 202);
     let (status, view) = ask(&c.dev, ROOT, &keyed(DISABLE_PATH, DISABLE_BODY));
     assert_eq!(status, 202, "{view}");
-    assert_eq!(view["mode"], "disabling");
+    assert_eq!(view["mode"], "production_ineligible");
     assert_eq!(view["development_epoch"], "3");
     assert_eq!(view["verification_policy"], "production_signed");
     assert_eq!(view["production_eligible"], false);
-    assert_eq!(c.mode_frames(), 2);
+    assert!(view["transition"].is_null(), "{view}");
+    assert_eq!(c.mode_frames(), 3);
     assert!(refused_actions(&c).is_empty());
 }
 

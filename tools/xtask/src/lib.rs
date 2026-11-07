@@ -14,6 +14,7 @@ pub mod benchmark;
 pub mod ci;
 pub mod codegen;
 pub mod consumers;
+pub mod core_nvx;
 pub mod coverage;
 pub mod deps;
 pub mod dist;
@@ -79,7 +80,10 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     per-artifact build, ELF checks, debug split, SBOM, inventory, build record (§3.16)
   dist-compare A.json B.json        same declared payload from two builders (CT-WS-29)
   package-core --agent DIR --helper DIR --ctl DIR --out DIR --source-date-epoch N [--version V]
-                                    core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16)
+       [--nvx --trust-policy FILE --kernel-min M.N --memory-bytes N --cpu-milli N --security-version N
+        --license SPDX]
+                                    core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16);
+                                    --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02)
   ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--full] [--parallel] [--nextest]
                                     the pilot gates (builds, tests, check-secrets, dependency guards); --all every
                                     gate; --only runs the named steps (repeatable, one exact name each),
@@ -226,6 +230,28 @@ pub fn run(args: &[String]) -> Result<bool> {
             let source_date_epoch = epoch.parse().map_err(|_| {
                 anyhow::anyhow!("--source-date-epoch {epoch:?} is not a whole number of seconds")
             })?;
+            let nvx = if has("--nvx") {
+                let need = |n: &str| {
+                    flag(args, n)
+                        .ok_or_else(|| anyhow::anyhow!("package-core --nvx needs {n}\n{USAGE}"))
+                };
+                let num = |n: &str| -> Result<u64> {
+                    let v = need(n)?;
+                    v.parse()
+                        .map_err(|_| anyhow::anyhow!("{n} {v:?} is not a whole number"))
+                };
+                Some(core_nvx::NvxOpts {
+                    trust_policy: PathBuf::from(need("--trust-policy")?),
+                    kernel_min: need("--kernel-min")?,
+                    memory_bytes: num("--memory-bytes")?,
+                    cpu_milli: num("--cpu-milli")?,
+                    security_version: u32::try_from(num("--security-version")?)
+                        .map_err(|_| anyhow::anyhow!("--security-version is above u32"))?,
+                    license_spdx: need("--license")?,
+                })
+            } else {
+                None
+            };
             package_core::run(
                 &root,
                 &package_core::Opts {
@@ -233,6 +259,7 @@ pub fn run(args: &[String]) -> Result<bool> {
                     out,
                     version: flag(args, "--version"),
                     source_date_epoch,
+                    nvx,
                 },
             )
         }

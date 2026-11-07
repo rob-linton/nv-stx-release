@@ -41,6 +41,7 @@
     "S3_PART_INVALID": "0x07000026 invalid_argument no none",
     "S3_PART_TOO_SMALL": "0x07000027 limit_exceeded no none",
     "S3_LOCATION_CONSTRAINT_INVALID": "0x07000028 invalid_argument no none",
-    "S3_POLICY_MALFORMED": "0x07000029 invalid_argument no none"
+    "S3_POLICY_MALFORMED": "0x07000029 invalid_argument no none",
+    "S3_COPY_SOURCE_RANGE_INVALID": "0x0700002A invalid_argument no none"
   }
 }

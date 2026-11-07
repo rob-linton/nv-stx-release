@@ -349,6 +349,66 @@ struct Sock {
     progress: Arc<AtomicU64>,
     /// How long a send to a full socket waits with no [`progress`](Self::progress) before it fails ([`SEND_IDLE`]).
     send_idle: Duration,
+    /// The received frames' buffers, reused ([`RecvPool`]).
+    pool: Arc<RecvPool>,
+}
+
+/// The buffers the reader receives frames into, reused across frames (D36 GET CPU, XO 7 November 2026): a 64 MiB GET
+/// arrives as about 1,100 `WindowPosted` frames of about 61.5 KiB, and a fresh zero-filled buffer for each one, freed on
+/// another thread, cost about 2.7 % of the lb's CPU in libc's memset and about 5 % in the kernel's page clearing and
+/// freeing (profile `nv2-lbprof-20261107T0612Z`). A buffer comes back when its frame is dropped ([`streams::Body`]) or
+/// replaced (`Conn::take`), after the SEAM-08 INV-RPC-19 wipe its frame's kind calls for; the reader receives into a
+/// buffer's spare capacity, so only the bytes this packet wrote are ever read, and nothing is zero-filled first.
+pub(crate) struct RecvPool {
+    free: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+/// Buffers a pool keeps (the rest are freed). A pool only grows to the frames in flight at once (the reader's queue of
+/// [`RX_QUEUE`], the frames streams hold, one being received), so a session keeps at most this many of its largest
+/// frames: about 2 MiB at 61.5 KiB windows, about 13 MiB at 416 KiB ones.
+const POOL_MAX: usize = 32;
+/// The least capacity a new pooled buffer gets: a full default frame (a 64 KiB body and its header).
+const POOL_BUF: usize = HEADER_LEN + 64 * 1024 + 1;
+/// The smallest frame received into a pooled buffer. A smaller one (a control frame, a credit, a short answer) gets a
+/// buffer of exactly its length, as before: allocating it is cheap, and a queued one never holds a 64 KiB buffer.
+const POOL_MIN: usize = 4 * 1024;
+
+impl RecvPool {
+    fn new() -> RecvPool {
+        RecvPool {
+            free: std::sync::Mutex::new(Vec::with_capacity(POOL_MAX)),
+        }
+    }
+
+    /// An empty buffer that can take `len` bytes (at most the session's frame bound, which the reader clamps it to). From
+    /// [`POOL_MIN`] up it is a pooled one when the pool's last buffer is large enough; else a new one of at least
+    /// [`POOL_BUF`]. The slots follow the frames the session actually gets, so a window larger than 64 KiB (a larger
+    /// negotiated `TransportPlan.window_size`) is reused too once the pool has grown to it. Under [`POOL_MIN`], a new one
+    /// of exactly `len`.
+    fn take(&self, len: usize) -> Vec<u8> {
+        if len < POOL_MIN {
+            return Vec::with_capacity(len);
+        }
+        match self.free.lock().ok().and_then(|mut f| f.pop()) {
+            Some(v) if v.capacity() >= len => v,
+            // none, or one too small for this frame (it is freed; the larger one replaces it when it comes back)
+            _ => Vec::with_capacity(len.max(POOL_BUF)),
+        }
+    }
+
+    /// Takes back a buffer whose frame has had its wipe (the caller's duty, SEAM-08 INV-RPC-19); one under
+    /// [`POOL_MIN`], or one over [`POOL_MAX`], is freed.
+    pub(crate) fn give(&self, mut v: Vec<u8>) {
+        if v.capacity() < POOL_MIN {
+            return;
+        }
+        v.clear();
+        if let Ok(mut f) = self.free.lock()
+            && f.len() < POOL_MAX
+        {
+            f.push(v);
+        }
+    }
 }
 
 /// The reader's receive timeout: how often a blocked `recv` re-checks whether the session is still listening.
@@ -371,16 +431,23 @@ impl Sock {
         let want = Arc::new(AtomicUsize::new(buf_len));
         let progress = Arc::new(AtomicU64::new(0));
         let (tx, rx) = tokio::sync::mpsc::channel(RX_QUEUE);
-        let (s2, w2, p2) = (Arc::clone(&sock), Arc::clone(&want), Arc::clone(&progress));
+        let pool = Arc::new(RecvPool::new());
+        let (s2, w2, p2, pool2) = (
+            Arc::clone(&sock),
+            Arc::clone(&want),
+            Arc::clone(&progress),
+            Arc::clone(&pool),
+        );
         std::thread::Builder::new()
             .name("lb-storage-rx".into())
-            .spawn(move || reader(&s2, &w2, &p2, &tx))?;
+            .spawn(move || reader(&s2, &w2, &p2, &pool2, &tx))?;
         Ok(Sock {
             sock,
             rx,
             want,
             progress,
             send_idle: SEND_IDLE,
+            pool,
         })
     }
 
@@ -450,7 +517,7 @@ impl Sock {
     }
 }
 
-/// The reader thread: blocking `recv`s, each packet into its own buffer of exactly its length (at most `want`),
+/// The reader thread: blocking `recv`s, each packet into a pooled buffer or one of exactly its length ([`RecvPool`]),
 /// handed to the session as it is. A reset does not stop it, so the frames storage sent before it closed still arrive after the
 /// `Reset` (storage lane, #576). Once the session has closed its end of the channel, the reader discards what is still
 /// queued (bounded), so storage reads the lb's last frame rather than a reset, then stops.
@@ -458,21 +525,18 @@ fn reader(
     sock: &SeqpacketSocket,
     want: &AtomicUsize,
     progress: &AtomicU64,
+    pool: &RecvPool,
     tx: &tokio::sync::mpsc::Sender<Rx>,
 ) {
     let mut discarded = 0usize;
     loop {
         let bound = want.load(Ordering::Relaxed).max(1);
-        // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer of
-        // exactly its size, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
-        // carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound, the bound's
-        // buffer makes `recv` refuse it as truncated; 0 (EOF) makes it report Closed.
-        let got = peek_len(sock).and_then(|full| {
-            let mut p = Zeroizing::new(vec![0u8; full.clamp(1, bound)]);
-            let k = sock.recv(&mut p[..])?;
-            p.truncate(k);
-            Ok(p)
-        });
+        // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer that
+        // takes it, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
+        // carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound it is refused as
+        // truncated; 0 (EOF) is Closed.
+        let got =
+            peek_len(sock).and_then(|full| recv_frame(sock, pool, full.clamp(1, bound), bound));
         let ev = match got {
             Ok(p) => {
                 // storage is alive and sending: a blocked send keeps waiting (Sock::send)
@@ -502,6 +566,41 @@ fn peek_len(sock: &SeqpacketSocket) -> Result<usize, SeqpacketError> {
         rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
     )?;
     Ok(full)
+}
+
+/// Receives the next packet (`len` bytes by its peeked length, at most `bound`) into a [`RecvPool`] buffer's spare
+/// capacity: nothing is zero-filled first, and the buffer's length is what the kernel wrote. The same outcomes as
+/// `SeqpacketSocket::recv`: a packet over `bound` is `Truncated` (the kernel consumed it; the bytes received are wiped
+/// before the buffer goes back), EOF is `Closed`.
+fn recv_frame(
+    sock: &SeqpacketSocket,
+    pool: &RecvPool,
+    len: usize,
+    bound: usize,
+) -> Result<Zeroizing<Vec<u8>>, SeqpacketError> {
+    let mut v = pool.take(len);
+    // MSG_TRUNC makes the kernel report the packet's full length, so an oversized packet is detected
+    let got = rustix::net::recv(
+        sock,
+        rustix::buffer::spare_capacity(&mut v),
+        rustix::net::RecvFlags::TRUNC,
+    );
+    match got {
+        Ok((_, full)) if full > bound => {
+            v.as_mut_slice().zeroize();
+            pool.give(v);
+            Err(SeqpacketError::Truncated { len: full })
+        }
+        Ok((_, 0)) => {
+            pool.give(v);
+            Err(SeqpacketError::Closed)
+        }
+        Ok(_) => Ok(Zeroizing::new(v)),
+        Err(e) => {
+            pool.give(v);
+            Err(e.into())
+        }
+    }
 }
 
 /// What the reader does after a failed peek or receive.
@@ -576,7 +675,9 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::PERMIT_SHA256)
         .with(Feature::META_POLICY_STATE)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
-        .with(Feature::EXEC_COMPLETE_CONTINUATION);
+        .with(Feature::EXEC_COMPLETE_CONTINUATION)
+        // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too
+        .with(Feature::PERMIT_CRC32C);
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Lb,
@@ -863,6 +964,15 @@ impl Conn {
             .set_buf_len(buffer_len(self.session.decode_limits()));
     }
 
+    /// Makes `p` the current frame. The previous frame's bytes are wiped (SEAM-08 INV-RPC-19) and its buffer goes back
+    /// to the reader's [`RecvPool`]; a frame routed to its stream left an empty buffer here, and its `Body` returns it.
+    fn replace_buf(&mut self, p: Zeroizing<Vec<u8>>) {
+        let mut old = std::mem::replace(&mut self.buf, p);
+        let mut v = std::mem::take(&mut *old);
+        v.as_mut_slice().zeroize();
+        self.sock.pool.give(v);
+    }
+
     /// Wipes the first `n` bytes of the receive buffer (SEAM-08 INV-RPC-19; the owed META-4 A2).
     fn wipe(&mut self, n: usize) {
         if let Some(b) = self.buf.get_mut(..n) {
@@ -1014,7 +1124,7 @@ impl Conn {
         let n = match got {
             Rx::Packet(p) => {
                 // the previous frame's copy is wiped as it is replaced
-                self.buf = p;
+                self.replace_buf(p);
                 self.buf.len()
             }
             Rx::Truncated(len) => {
@@ -1060,7 +1170,7 @@ impl Conn {
             let got = tokio::time::timeout(DRAIN_WAIT, self.sock.recv()).await;
             let n = match got {
                 Ok(Rx::Packet(p)) => {
-                    self.buf = p;
+                    self.replace_buf(p);
                     self.buf.len()
                 }
                 Ok(Rx::Reset) => continue,
@@ -1167,6 +1277,30 @@ pub(crate) struct ExecPeer {
     pub(crate) own: InstanceRef,
     /// The lb's own admission (its HELLO `admission_ref`): the request context's issuer.
     pub(crate) own_admission: AdmissionRef,
+    /// Which hop this session crosses: it decides which GET window checks the lb runs (operator q44 R-D).
+    pub(crate) hop: Hop,
+}
+
+/// The hop between the lb and the storage worker of a session (operator q44 R-D, 7 November 2026 20:07). On the
+/// same-machine hop the lb trusts the CRC-32C that storage verified against the stored record before posting a window,
+/// and does not compute it again: the kernel is the only party between the two processes, as it already is for the
+/// socket. A cross-machine hop keeps every check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hop {
+    /// An AF_UNIX `SOCK_SEQPACKET` session, whose peer is a process on this kernel (its credentials checked at
+    /// connect). Every session the lb opens today is one.
+    SameMachine,
+    /// A session to another machine (the RDMA relay, a remote transport). No such session exists yet; the window
+    /// checks for it are in place for when one does.
+    #[cfg_attr(not(test), allow(dead_code))]
+    CrossMachine,
+}
+
+impl Hop {
+    /// Whether the lb recomputes a GET window's CRC-32C on this hop.
+    pub(crate) fn verifies_window_crc(self) -> bool {
+        self == Hop::CrossMachine
+    }
 }
 
 impl core::fmt::Debug for ExecPeer {
@@ -1175,6 +1309,7 @@ impl core::fmt::Debug for ExecPeer {
         f.debug_struct("ExecPeer")
             .field("cap_key_id", &self.cap_key.key_id())
             .field("storage", &self.storage)
+            .field("hop", &self.hop)
             .finish_non_exhaustive()
     }
 }
@@ -1199,6 +1334,8 @@ impl Ready {
                 storage,
                 own,
                 own_admission,
+                // a Ready session's socket is a SeqpacketSocket: AF_UNIX, so its peer is on this machine
+                hop: Hop::SameMachine,
             },
         )
     }

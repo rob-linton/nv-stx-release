@@ -63,9 +63,11 @@ const WORKER_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 /// Blocking threads: main + 2 workers + the watchdog + these stay far under the unit's `TasksMax=64`.
 const MAX_BLOCKING_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
-/// The `STATUS=` text after `READY=1`.
-pub(crate) const STATUS_STARTED: &str =
-    "agent.mgmt serving (sessions not yet implemented: every request is 401)";
+/// The `STATUS=` text after `READY=1`. Its claim is checked against the documented routes, not this literal
+/// (`mgmt::session::tests::status_started_says_what_agent_mgmt_serves`): a malformed or oversized request is refused
+/// before authentication (400, 413 or a close), hence "well-formed".
+pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; any \
+     other well-formed request without a valid session bearer is 401)";
 /// The test-only state-root flag (sealed feature `bed-probe-root`): the node identity's directory instead of
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]
@@ -415,12 +417,22 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // verification policy reads, the status view and the agent.admin.local transitions. The identity start read the
     // same 0x8050 history first, so a refusal here is unexpected; without it the node verifies under the production
     // policy and its mode cannot change (fail closed)
+    // the development root's store (SEAM-13 OD-ID-17): /var/lib/nv-stx/agent/dev-identity on a card (the agent's own
+    // StateDirectory), <state root>/dev-identity in a bed-probe-root build that names one
+    #[cfg(feature = "bed-probe-root")]
+    let dev_identity = a.state_root.as_ref().map_or_else(
+        || PathBuf::from(crate::devmode::DEV_IDENTITY_DIR),
+        |r| r.join("dev-identity"),
+    );
+    #[cfg(not(feature = "bed-probe-root"))]
+    let dev_identity = PathBuf::from(crate::devmode::DEV_IDENTITY_DIR);
     let devmode = match crate::devmode::DevMode::open(
         node.floors.clone(),
         node.journal.clone(),
         *node.node_id.as_bytes(),
         dedicated_card,
         now.saturating_mul(1000),
+        dev_identity,
     ) {
         Ok(d) => Some(std::sync::Arc::new(d)),
         Err(e) => {
@@ -445,6 +457,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     .await
     .ok()
     .map(std::sync::Arc::new);
+    #[cfg(feature = "bed-probe-root")]
+    let share = a
+        .preset_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(preset::PRODUCTION_SHARE_DIR));
+    #[cfg(not(feature = "bed-probe-root"))]
+    let share = PathBuf::from(preset::PRODUCTION_SHARE_DIR);
     let claim_host = claim_host
         .with_packages(mgmt::package::open_for_node(
             bed_state,
@@ -452,9 +471,24 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             now.saturating_mul(1000),
             node.journal.clone(),
             devmode.clone(),
+            &share,
         ))
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
+        // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
+        // 0x8021 frame leaves it unopened and the route answers ERR_DEPENDENCY_UNAVAILABLE. Slice 2a: it signs the
+        // enrollment CSR and seals the console's secrets with the MK, and reads the key epoch from the floors
+        .with_console(
+            mgmt::console::ConsoleHost::open(
+                node.journal.clone(),
+                node.keys.clone(),
+                std::sync::Arc::new(node.floors.clone()),
+                now.saturating_mul(1000),
+            )
+            .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
+            .ok()
+            .map(std::sync::Arc::new),
+        )
         .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(

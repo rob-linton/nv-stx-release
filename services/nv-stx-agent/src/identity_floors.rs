@@ -13,7 +13,8 @@
 //!
 //!   The last record must then agree with the mode record (`check_mode`). No `0x8050` frame reads as
 //!   `NEVER_ENTERED`; otherwise every `0x8050` frame decodes through `nv_stx_config::devmode_record` (v1), each epoch
-//!   rises above the one before it, and the last record is the mode (SEAM-19 §3.21, the floor reading of `0x8050`). A
+//!   rises above the one before it (except `Disabling → ProductionIneligible`, which keeps its epoch: [`follows`]),
+//!   and the last record is the mode (SEAM-19 §3.21, the floor reading of `0x8050`). A
 //!   frame of an unknown `payload_version`, or one the codec refuses, is undecodable and latches the handle damaged
 //!   (never `Production`); a `0x8050` frame on a card with no floors is damage too.
 //! - **Mode transitions** ([`JournalFloorStore::advance_mode`]): the `0x8013` advance of `mode` and
@@ -69,18 +70,32 @@ use crate::journal::store::{PersistError, PersistPhase};
 /// SEAM-19 host-journal record type `0x8050 DevelopmentModeTransition`.
 const DEVELOPMENT_MODE_RECORD: u16 = mode_rec::RECORD_TYPE;
 
+/// Whether a `0x8050` record at `next` may follow one at `prev` (S1.8 task 7, ruling R1): its epoch rises, or it is
+/// the one step `Disabling → ProductionIneligible` at the same epoch (SEAM-19 §3.21: epoch + 1 at every enable and every
+/// disable, not per step, so the disable's last step keeps the `Disabling` record's epoch). Every other equal or lower
+/// epoch is a rollback.
+pub(crate) fn follows(
+    prev: (NodeMode, DevelopmentEpoch),
+    next: (NodeMode, DevelopmentEpoch),
+) -> bool {
+    next.1 > prev.1
+        || (next.1 == prev.1
+            && prev.0 == NodeMode::Disabling
+            && next.0 == NodeMode::ProductionIneligible)
+}
+
 /// The journal's `0x8050` records in seq order, each with its frame's seq (SEAM-19 §3.21, the floor reading of
-/// `0x8050`): every frame decodes through the v1 codec, and each record's epoch rises above the one before it,
-/// starting above `NEVER_ENTERED`'s 1 (every enable and every disable takes epoch + 1).
+/// `0x8050`): every frame decodes through the v1 codec, and each record [`follows`] the one before it, starting from
+/// `NEVER_ENTERED` (every enable and every disable takes epoch + 1; `ProductionIneligible` keeps its `Disabling`'s).
 ///
 /// # Errors
 /// [`FloorError::Damaged`]: a frame of an unknown `payload_version`, or one the codec refuses (undecodable, so
-/// management-only, never `Production`); [`FloorError::Rollback`] (`DevelopmentEpoch`): an epoch that does not rise.
+/// management-only, never `Production`); [`FloorError::Rollback`] (`DevelopmentEpoch`): a record that does not follow.
 pub(crate) fn mode_records(
     frames: &[Frame],
 ) -> Result<Vec<(u64, DevelopmentModeRecord)>, FloorError> {
     let mut out = Vec::new();
-    let mut last = NEVER_ENTERED.1;
+    let mut last = NEVER_ENTERED;
     for f in frames
         .iter()
         .filter(|f| f.record_type == DEVELOPMENT_MODE_RECORD)
@@ -92,13 +107,15 @@ pub(crate) fn mode_records(
             }
             _ => FloorError::Damaged("a 0x8050 mode record does not decode"),
         })?;
-        // SEAM-13 INV-ID-12: a replayed or reordered transition never lowers the epoch
-        if rec.development_epoch <= last {
+        // SEAM-13 INV-ID-12: a replayed or reordered transition never lowers the epoch; an equal one only completes a
+        // disable (follows)
+        let next = (rec.mode, rec.development_epoch);
+        if !follows(last, next) {
             return Err(FloorError::Rollback {
                 field: FloorField::DevelopmentEpoch,
             });
         }
-        last = rec.development_epoch;
+        last = next;
         out.push((f.seq, rec));
     }
     Ok(out)
@@ -400,7 +417,7 @@ impl JournalFloorStore {
 
     /// Writes one development-mode transition (SEAM-19 §3.21): the floors advanced to `rec`'s `mode` and
     /// `development_epoch` (`0x8013`), the `0x8050` record and `also` (its audit record), as one `LocalOnly` batch
-    /// committed by one `fdatasync`, or not at all. `rec`'s epoch must rise above the persisted one. The journal stays
+    /// committed by one `fdatasync`, or not at all. `rec` must [`follow`](follows) the persisted record. The journal stays
     /// locked from the sync through the append (module doc, "Several handles").
     ///
     /// # Errors
@@ -434,10 +451,10 @@ impl JournalFloorStore {
             inner.state = State::Latched(e.clone());
             return Err(floors_err(e));
         }
-        // SEAM-13 INV-ID-12: the transition's epoch rises above the persisted mode record's (the fold checked the
-        // history at sync, so this re-read cannot fail on a Ready handle)
-        let (_, persisted) = persisted_mode(j.frames()).map_err(floors_err)?;
-        if rec.development_epoch <= persisted {
+        // SEAM-13 INV-ID-12: the transition follows the persisted mode record: its epoch rises, or it completes a disable
+        // at the same epoch (the fold checked the history at sync, so this re-read cannot fail on a Ready handle)
+        let persisted = persisted_mode(j.frames()).map_err(floors_err)?;
+        if !follows(persisted, (rec.mode, rec.development_epoch)) {
             return Err(floors_err(FloorError::Rollback {
                 field: FloorField::DevelopmentEpoch,
             }));

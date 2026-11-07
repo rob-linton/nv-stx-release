@@ -50,11 +50,16 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     match op {
         // a HEAD reads what a GET reads, so it is the same action (AWS: HeadObject needs s3:GetObject)
         S3OperationId::GetObject | S3OperationId::HeadObject => Some("s3:GetObject"),
+        // S4.6 (AWS): its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
+        S3OperationId::GetObjectTagging => Some("s3:GetObjectTagging"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2
+        | S3OperationId::ListObjects
         | S3OperationId::HeadBucket
         | S3OperationId::GetBucketLocation => Some("s3:ListBucket"),
+        // WP-D3-02 (SEAM-14 §3.10 row 6, AWS): on the bucket target (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`)
+        S3OperationId::GetBucketVersioning => Some("s3:GetBucketVersioning"),
         S3OperationId::DeleteObject => Some("s3:DeleteObject"),
         // per SEAM-14 §3.11.1 rule 3, evaluated per candidate bucket, never once for the namespace
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
@@ -98,8 +103,10 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
     matches!(
         op,
         S3OperationId::ListObjectsV2
+            | S3OperationId::ListObjects
             | S3OperationId::HeadBucket
             | S3OperationId::GetBucketLocation
+            | S3OperationId::GetBucketVersioning
             | S3OperationId::DeleteBucket
             | S3OperationId::ListMultipartUploads
             | S3OperationId::ListObjectVersions
@@ -154,7 +161,8 @@ pub(crate) fn stripe_of(bucket: &BucketId, key: &[u8]) -> u16 {
     stripe_from_digest(&out)
 }
 
-/// The `ReadPolicyState` calls one request may make (plan revision 4 G3 condition 5): at most 4, 2 on the happy path.
+/// The `ReadPolicyState` calls one request may make (plan revision 4 G3 condition 5): at most 4, 2 on the happy path
+/// (1 for a PutObject whose bucket hint holds, [`read_policy_state_hinted`]).
 pub(crate) const POLICY_READS: usize = 4;
 /// The reads of one attempt: discovery, then decision.
 const READS_PER_ATTEMPT: usize = 2;
@@ -259,6 +267,105 @@ pub(crate) async fn read_policy_state(
         }
     }
     Err(client_code(last))
+}
+
+/// The most (endpoint, credential, bucket) slots [`BucketHints`] holds; a full store is emptied before the next insert.
+const BUCKET_HINT_SLOTS: usize = 1_024;
+
+/// The bucket ID read #1 last answered per [`slot_key`], so that a later PutObject can skip read #1 (D37 item C: two
+/// `ReadPolicyState` round trips were 5.7 of the lb's 6.9 ms at 1 MiB PUT c1). A hint is never authority: it only
+/// chooses read #2's keys, and the hinted read decides only when its own answer names the same bucket
+/// ([`read_policy_state_hinted`]). Nothing a decision binds comes from here, so there is no staleness to bound.
+#[derive(Default)]
+pub(crate) struct BucketHints {
+    ids: std::sync::Mutex<std::collections::HashMap<SlotKey, BucketId>>,
+}
+
+impl std::fmt::Debug for BucketHints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BucketHints")
+    }
+}
+
+impl BucketHints {
+    fn ids(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<SlotKey, BucketId>> {
+        self.ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, k: &SlotKey) -> Option<BucketId> {
+        self.ids().get(k).copied()
+    }
+
+    fn put(&self, k: SlotKey, id: BucketId) {
+        let mut ids = self.ids();
+        if !ids.contains_key(&k) && ids.len() >= BUCKET_HINT_SLOTS {
+            ids.clear();
+        }
+        ids.insert(k, id);
+    }
+
+    fn forget(&self, k: &SlotKey) {
+        self.ids().remove(k);
+    }
+}
+
+/// Steps 1-5 as [`read_policy_state`], with read #1 skipped when `hints` holds the bucket's ID: one `ReadPolicyState`
+/// of read #2's keys for that ID. Its answer decides only if it names that same bucket, so it is exactly read #2 of
+/// an attempt whose read #1 answered the hint, in one snapshot (SEAM-14 INV-AUZ-29; SEAM-14 §3.12's one read). Any
+/// other outcome (another bucket, no bucket, any failure: a stale hint's keys may be refused as `MD_GUARD_KEY_UNKNOWN`
+/// or malformed, which must never become the answer) drops the hint, and the request takes one full attempt, its one
+/// retry (INV-AUZ-62 OD-AUZ-19): at most 3 reads, within [`POLICY_READS`]. Without a hint, [`read_policy_state`],
+/// whose answered bucket becomes the hint.
+///
+/// # Errors
+/// As [`read_policy_state`].
+pub(crate) async fn read_policy_state_hinted(
+    hints: &BucketHints,
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+    bucket: &[u8],
+    key: Option<&[u8]>,
+) -> Result<PolicyStateAnswer, ErrorCode> {
+    let slot = slot_key(ev, bucket);
+    let Some(id) = hints.get(&slot) else {
+        let answer = read_policy_state(meta, header, ev, bucket, key).await?;
+        if let Some(b) = answer.bucket.as_ref() {
+            hints.put(slot, b.bucket);
+        }
+        return Ok(answer);
+    };
+    let stripe = key.map_or(0, |k| stripe_of(&id, k));
+    let req = ReadPolicyState {
+        endpoint: ev.endpoint,
+        endpoint_generation: ev.endpoint_generation,
+        credential: CredentialRef {
+            id: ev.credential,
+            generation: ev.credential_generation,
+        },
+        guard_keys: decision_keys(ev, id, stripe),
+        bucket: Some(bucket.to_vec()),
+    };
+    // SEAM-14 INV-AUZ-29: the hint decides nothing; only an answer naming the hinted bucket is read #2's answer
+    match read(meta, header, &req, 2).await {
+        Ok(answer) if answer.bucket.as_ref().map(|b| b.bucket) == Some(id) => return Ok(answer),
+        _ => {
+            tracing::debug!("the bucket hint did not hold: one full attempt");
+            hints.forget(&slot);
+        }
+    }
+    match attempt(meta, header, ev, bucket, key).await {
+        Ok(Some(answer)) => {
+            if let Some(b) = answer.bucket.as_ref() {
+                hints.put(slot, b.bucket);
+            }
+            Ok(answer)
+        }
+        Ok(None) => Err(err::ERR_CONCEALED_NOT_FOUND),
+        Err(Failed::Final(code) | Failed::Retry(code)) => Err(client_code(code)),
+    }
 }
 
 /// How long a read #2 answer may decide later GetObject and HeadObject requests. Freshness never rests on this bound:
@@ -383,13 +490,15 @@ impl PolicyCache {
 
 /// Steps 1-5, through `cache` when one is given and the request names a key (a GetObject or HeadObject,
 /// [`policy_cacheable`]): its answer when it holds one younger than [`POLICY_CACHE_TTL`], else
-/// [`read_policy_state`], whose answer it keeps. Without a cache, [`read_policy_state`] alone. The flag is whether the
+/// [`read_policy_state`], whose answer it keeps. Without a cache, [`read_policy_state_hinted`] when `hints` is given
+/// (a PutObject), else [`read_policy_state`] alone. The flag is whether the
 /// answer came from the cache (the caller re-decides once, uncached, when the request's ResolveRead finds it moved).
 ///
 /// # Errors
 /// As [`read_policy_state`].
 pub(crate) async fn read_policy_state_via(
     cache: Option<&PolicyCache>,
+    hints: Option<&BucketHints>,
     meta: &MetaClient,
     header: &MetaHeader,
     ev: &VerifiedRequestEvidence,
@@ -397,10 +506,11 @@ pub(crate) async fn read_policy_state_via(
     key: Option<&[u8]>,
 ) -> Result<(PolicyStateAnswer, bool), ErrorCode> {
     let (Some(cache), Some(k)) = (cache, key) else {
-        return Ok((
-            read_policy_state(meta, header, ev, bucket, key).await?,
-            false,
-        ));
+        let answer = match hints {
+            Some(h) => read_policy_state_hinted(h, meta, header, ev, bucket, key).await?,
+            None => read_policy_state(meta, header, ev, bucket, key).await?,
+        };
+        return Ok((answer, false));
     };
     let now = std::time::Instant::now();
     let slot = slot_key(ev, bucket);

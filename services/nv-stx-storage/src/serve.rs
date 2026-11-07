@@ -352,6 +352,18 @@ fn storage_runtime_dir(cfg: &StorageConfig) -> Result<OwnedFd, StartError> {
     Ok(lock)
 }
 
+/// The most worker threads of the main runtime: 8, the lab BlueField-3's core count under its `nr_cpus=8` limit (a
+/// B3220 has 16). Interim, until a ResourcePreset carries storage's CPU share (SEAM-19 §3.8), as the agent's interim
+/// worker count is.
+const MAX_RT_WORKERS: std::num::NonZeroUsize = std::num::NonZeroUsize::MIN.saturating_add(7);
+
+/// The main runtime's worker threads for a host with `cores` (none when unknown): one per core, at most
+/// [`MAX_RT_WORKERS`]. D37 MinIO follow-up item 7: on a 64-core host tokio's default of one worker per core ran 111
+/// storage threads for the work 8 workers carry (b1 A/B: throughput and CPU per GET within noise, 55 threads).
+fn rt_workers(cores: Option<std::num::NonZeroUsize>) -> std::num::NonZeroUsize {
+    cores.map_or(MAX_RT_WORKERS, |c| c.min(MAX_RT_WORKERS))
+}
+
 /// Runs storage after its configuration is valid: steps 4-9 of plan §9 D1. Returns the exit code.
 pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     // SEAM-01 OD-WS-07: (§3.12) the service policy, before any thread: a panic inside a fail-stop scope (a publication,
@@ -360,8 +372,9 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
         tracing::error!(err.code = "ERR_INTERNAL", error = %e, "panic policy");
         return 70;
     }
+    let workers = rt_workers(std::thread::available_parallelism().ok());
     let rt = match nv_stx_runtime::service::build_runtime(
-        &nv_stx_runtime::service::RuntimeSpec::new("storage"),
+        &nv_stx_runtime::service::RuntimeSpec::new("storage").with_worker_threads(workers),
     ) {
         Ok(rt) => rt,
         Err(e) => {
@@ -515,7 +528,7 @@ async fn start_and_serve(
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),
             )
-            .with_whole_digest_off(cfg.get_whole_digest_off.clone()),
+            .with_whole_digest_on(cfg.get_whole_digest_on.clone()),
         )),
         (Some(_), None) => {
             tracing::error!(
@@ -710,4 +723,27 @@ pub(crate) async fn serve_until_stop<S: StopSource, O: OpenDriver>(
     open.abort();
     drop(bridge);
     hosted
+}
+
+#[cfg(test)]
+mod rt_workers_tests {
+    use std::num::NonZeroUsize;
+
+    use super::{MAX_RT_WORKERS, rt_workers};
+
+    /// D37 MinIO follow-up item 7: the main runtime takes one worker per core up to 8, and 8 when the core count is
+    /// unknown; a host with fewer cores keeps one per core.
+    #[test]
+    fn the_main_runtime_takes_one_worker_per_core_up_to_eight() {
+        let n = |x: usize| NonZeroUsize::new(x).unwrap();
+        assert_eq!(rt_workers(Some(n(64))), n(8), "a 64-core builder");
+        assert_eq!(rt_workers(Some(n(8))), n(8), "the lab card");
+        assert_eq!(
+            rt_workers(Some(n(4))),
+            n(4),
+            "a smaller host keeps one per core"
+        );
+        assert_eq!(rt_workers(None), n(8), "unknown");
+        assert_eq!(MAX_RT_WORKERS, n(8));
+    }
 }

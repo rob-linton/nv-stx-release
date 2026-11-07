@@ -34,6 +34,15 @@
 //!   is accepted only there. Before a development outcome is journalled the mode's read lock is taken (after `inner`,
 //!   before the journal) and held across the append; an epoch that is no longer current settles the session `failed`
 //!   with `DEP_MODE_EPOCH_STALE` and removes a tree this verification created.
+//! - **Eligibility after a mode change (S1.8 task 7, ruling R2).** Derived, never a journal state: a served `0x8030`
+//!   record of mode `development` is eligible only while the node is in `Development` at that record's epoch. Otherwise
+//!   [`PackageHost::staged_record`] refuses it with `DEP_DEV_ONLY_ARTIFACT` (nothing usable for install) and a verified
+//!   session of it is shown `failed` with that code. Production-verified records are unaffected. A new verification of
+//!   a digest whose record is ineligible journals a fresh `0x8030` record, which supersedes it.
+//! - **Sessions are bound to the mode (ruling R3; SEAM-17 §3.14.2 "Mode change").** A session records the node's
+//!   `(mode, epoch)` at reservation (a session resumed at start: the mode the journal held before the session's first
+//!   surviving `0x0031` record). A complete, or a verified outcome, under another `(mode, epoch)` settles it `failed`
+//!   with kind `fenced` `DEP_MODE_EPOCH_STALE` and stages nothing.
 //!
 //! Residuals (in the PR body): `Store::compact` has no service caller yet (owed
 //! to WP-D0-05 S4c-2d), so the fold owner takes effect when it lands; no `0x0040` operation for the 202; the
@@ -48,11 +57,12 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_auth::session::{Restriction, VerifiedSession};
+use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::staged_artifact::{
     self as staged_rec, CodeTable, Mode, PlatformFact, ProvenanceCode, SignatureCode, Signer,
     SignerAlg, StagedArtifactRecord, StagedState,
@@ -69,12 +79,13 @@ use nv_stx_mgmt_api::package::{
 use nv_stx_package::verify::{
     AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified, verify_stream,
 };
-use nv_stx_package::{TrustPolicy, VerifyError, sha256};
+use nv_stx_package::{Ceilings, InstallAuthority, TrustPolicy, VerifyError, sha256};
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
 use crate::bootstrap_store::Journal;
+use crate::devmode::ModeState;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistPhase;
 use crate::mgmt::package_audit::Terminal;
@@ -87,6 +98,9 @@ use super::session::{Answer, Head, read_body};
 pub(crate) const PRODUCTION_PACKAGES_DIR: &str = "/var/lib/nv-stx/packages";
 /// The production trust policy (XO ruling Q4; seam note in the PR body).
 pub(crate) const PRODUCTION_TRUST_POLICY: &str = "/etc/nv-stx/trust/policy.json";
+/// The core package's built-in trust anchors, relative to the share directory (WP-D0-02 task 4; `xtask package-core`
+/// installs the pre-release policy there): `/usr/lib/nv-stx/core/share/trust/policy.json` in production.
+pub(crate) const BUILTIN_TRUST_REL: &str = "trust/policy.json";
 /// The chunk bound (interim: below SEAM-17's 8 MiB default because a chunk is held in memory once).
 pub(crate) const MAX_CHUNK_BYTES: u32 = 1024 * 1024;
 /// [`MAX_CHUNK_BYTES`] as a length.
@@ -122,7 +136,9 @@ pub(crate) fn open_for_node(
     wall_origin_ms: u64,
     journal: Arc<Mutex<dyn Journal>>,
     devmode: Option<Arc<crate::devmode::DevMode>>,
+    share: &Path,
 ) -> Option<Arc<PackageHost>> {
+    let builtin = share.join(BUILTIN_TRUST_REL);
     let (dir, trust) = bed_state.map_or_else(
         || {
             (
@@ -133,7 +149,9 @@ pub(crate) fn open_for_node(
         |s| (s.join("packages"), s.join("trust").join("policy.json")),
     );
     match PackageHost::open(&dir, trust, platform, wall_origin_ms, journal) {
-        Ok(p) => Some(Arc::new(p.with_devmode(devmode))),
+        Ok(p) => Some(Arc::new(
+            p.with_devmode(devmode).with_builtin_trust(builtin),
+        )),
         Err(e) => {
             tracing::warn!(
                 f.path = %dir.display(),
@@ -150,6 +168,8 @@ pub(crate) struct PackageHost {
     uploads: PathBuf,
     staged: PathBuf,
     trust_path: PathBuf,
+    /// The installed core's built-in trust anchors (WP-D0-02 task 4), read only while `trust_path` does not exist.
+    builtin_trust: Option<PathBuf>,
     platform: PlatformFacts,
     origin: Instant,
     wall_origin_ms: u64,
@@ -204,9 +224,68 @@ struct Upload {
     file: Option<Arc<File>>,
     verification: Option<VerificationResult>,
     failure: Option<UploadFailure>,
+    /// The node's `(mode, epoch)` the session is bound to (ruling R3); `None` when it could not be read (fail closed:
+    /// the session can never complete).
+    bound: Option<ModeState>,
+    /// The mode and epoch of the served `0x8030` record of a verified session (ruling R2, its eligibility).
+    staged_as: Option<(Mode, Option<u64>)>,
 }
 
-/// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
+/// Whether a staged record of `mode` at `epoch` is eligible under the node's `now` (S1.8 task 7, ruling R2): a
+/// production-verified one always; a development-verified one only in `Development` at its own epoch.
+fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
+    match mode {
+        Mode::Production => true,
+        Mode::Development => {
+            now.is_some_and(|s| s.mode == NodeMode::Development && epoch == Some(s.epoch.get()))
+        }
+    }
+}
+
+/// Why [`PackageHost::staged_record`] gives nothing usable for install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagedRefusal {
+    /// No served `0x8030` record for the digest (or its tree is gone).
+    NotServed,
+    /// Served, but not eligible: `DEP_DEV_ONLY_ARTIFACT` (ruling R2).
+    Ineligible(ErrorCode),
+}
+
+/// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
+/// ceilings, the capability registry and SEAM-16 §3.30's sandbox maxima, standing in for SEAM-21's resource ceilings.
+/// Built once; a registry that cannot load is logged once and gives `None`, which step 8 refuses (fail closed).
+fn interim_node_ceilings() -> Option<&'static Ceilings> {
+    static CEILINGS: OnceLock<Option<Ceilings>> = OnceLock::new();
+    CEILINGS
+        .get_or_init(|| match Ceilings::interim_node() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                // SEAM-16 INV-EXT-08: a missing ceiling input never passes; every plugin and provider is refused
+                tracing::warn!(
+                    error = %e,
+                    "package staging: the capability registry did not load; no ceilings, step 8 refuses every plugin and provider"
+                );
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// The trust policy a verification runs under (SEAM-19 §3.15; WP-D0-02 task 4). The operator-provisioned policy at
+/// `operator` wins whenever it exists; one that cannot be read or parsed, or is not admissible, gives no policy, and
+/// never falls back, so a damaged operator policy fails closed. Only when `operator` does not exist are the installed
+/// core's built-in anchors (`builtin`) read, under the same admissibility rule.
+pub(crate) fn load_trust(operator: &Path, builtin: Option<&Path>) -> Option<TrustPolicy> {
+    let parse = |b: Vec<u8>| TrustPolicy::from_json(&b).ok().filter(admissible_policy);
+    match fs::read(operator) {
+        Ok(b) => parse(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            builtin.and_then(|p| fs::read(p).ok()).and_then(parse)
+        }
+        Err(_) => None,
+    }
+}
+
 /// Whether the agent may verify under `policy`: never a `fixture`-class policy, except in a build with the sealed
 /// test feature `bed-probe-root`, whose bed reads the policy from its state root.
 fn admissible_policy(policy: &TrustPolicy) -> bool {
@@ -214,6 +293,7 @@ fn admissible_policy(policy: &TrustPolicy) -> bool {
     cfg!(feature = "bed-probe-root") || policy.acceptable_on_card()
 }
 
+/// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
 fn ensure_dir(d: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o750).create(d) {
         Ok(()) => Ok(()),
@@ -262,6 +342,7 @@ impl PackageHost {
             uploads,
             staged,
             trust_path,
+            builtin_trust: None,
             platform,
             origin: Instant::now(),
             wall_origin_ms,
@@ -288,6 +369,13 @@ impl PackageHost {
     /// The store verifying under the node's development-mode state (S1.8 task 3).
     pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
         self.devmode = devmode;
+        self
+    }
+
+    /// The installed core's built-in trust anchors (WP-D0-02 task 4; SEAM-19 §3.15), used only while no operator
+    /// policy exists at the trust path.
+    pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
+        self.builtin_trust = Some(path);
         self
     }
 
@@ -324,22 +412,57 @@ impl PackageHost {
         Ok(served)
     }
 
-    /// The served `0x8030` record of `digest`: its record and its `staged/<digest>` tree both exist.
+    /// The served `0x8030` record of `digest` (its record and its `staged/<digest>` tree both exist), when it is
+    /// eligible under the node's mode now (ruling R2): the one view the install path will read.
+    ///
+    /// # Errors
+    /// [`StagedRefusal::NotServed`], or [`StagedRefusal::Ineligible`] with `DEP_DEV_ONLY_ARTIFACT` for a
+    /// development-verified record outside `Development` at its epoch.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn staged_record(&self, digest: &ArtifactDigest) -> Option<StagedArtifactRecord> {
-        self.lock().staged.get(&digest.0).cloned()
+    pub(crate) fn staged_record(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Result<StagedArtifactRecord, StagedRefusal> {
+        let inner = self.lock();
+        let rec = inner
+            .staged
+            .get(&digest.0)
+            .ok_or(StagedRefusal::NotServed)?;
+        // SEAM-19 INV-DEP-14: a development-verified artifact is never usable outside its development epoch (§3.21)
+        if !eligible(rec.mode, rec.development_epoch, self.mode_now()) {
+            return Err(StagedRefusal::Ineligible(dep::DEP_DEV_ONLY_ARTIFACT));
+        }
+        Ok(rec.clone())
+    }
+
+    /// The node's `(mode, epoch)` now: the development-mode state, or for a store without one the journal's persisted
+    /// mode; `None` when neither can be read. Taken after `inner`, never before (crate::devmode "Lock order").
+    fn mode_now(&self) -> Option<ModeState> {
+        match &self.devmode {
+            Some(d) => Some(d.state()),
+            None => {
+                let j = self.journal.lock().ok()?;
+                crate::identity_floors::persisted_mode(j.frames())
+                    .ok()
+                    .map(|(mode, epoch)| ModeState { mode, epoch })
+            }
+        }
     }
 
     /// The sessions the journal proves resumable, within [`MAX_SESSIONS`] and [`RESERVED_BUDGET`]: open or completing
     /// ones ([`PackageHost::resumable`]) and verified ones whose artifact is served ([`PackageHost::restorable`]).
     fn resume(&self, staged: &HashMap<[u8; 32], StagedArtifactRecord>) -> Inner {
-        let records = match self.journal.lock() {
-            Ok(j) => fold_progress(j.frames()),
+        let (records, bindings) = match self.journal.lock() {
+            Ok(j) => {
+                let records = fold_progress(j.frames());
+                let bindings = reservation_modes(j.frames(), &records);
+                (records, bindings)
+            }
             Err(_) => {
                 tracing::warn!(
                     "package uploads: the host journal is unavailable; no upload is resumed"
                 );
-                Vec::new()
+                (Vec::new(), HashMap::new())
             }
         };
         let now_wall = self.wall_origin_ms.saturating_add(self.now_ms());
@@ -352,7 +475,11 @@ impl PackageHost {
                 self.resumable(&rec, now_wall)
             };
             let u = match u {
-                Ok(u) => u,
+                // ruling R3: a resumed session keeps the mode it was reserved under, never the mode at this start
+                Ok(u) => Upload {
+                    bound: bindings.get(rec.upload_id.as_bytes()).copied(),
+                    ..u
+                },
                 Err(why) => {
                     tracing::info!(f.upload_id = %id, reason = why, "package upload not resumed");
                     continue;
@@ -457,6 +584,7 @@ impl PackageHost {
                 signature_status: s.signature_status.as_str().to_owned(),
                 provenance_status: s.provenance_status.as_str().to_owned(),
             }),
+            staged_as: Some((s.mode, s.development_epoch)),
             ..upload_of(rec, expires_ms)
         })
     }
@@ -569,8 +697,18 @@ impl PackageHost {
         s: Staged,
     ) -> Result<VerificationResult, UploadFailure> {
         let digest = s.verified.artifact_digest;
-        // one 0x8030 per staged digest: the critical frames stay bounded by the staging budget
-        let recorded = staged.contains_key(&digest.0);
+        // the mode's read lock, before the journal's and held across the checks and the append: no transition lands
+        // between them (crate::devmode "Lock order"); a store without one reads the journal's mode first
+        let mode = self.devmode.as_ref().map(|d| d.read());
+        let now = match mode.as_deref() {
+            Some(m) => Some(*m),
+            None => self.mode_now(),
+        };
+        // one 0x8030 per staged digest, unless the served one is no longer eligible (ruling R2: the new verification's
+        // record supersedes it): the critical frames stay bounded by the staging budget and the mode changes
+        let recorded = staged
+            .get(&digest.0)
+            .is_some_and(|r| eligible(r.mode, r.development_epoch, now));
         let failed = |code: ErrorCode, detail: &str| {
             if s.created && !recorded {
                 // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never left staged
@@ -586,16 +724,14 @@ impl PackageHost {
         let verified = self
             .progress_payload(u, ProgressState::Verified, &u.received)
             .map_err(|c| failed(c, not_journalled))?;
-        // the mode's read lock, before the journal's and held across the check and the append: no transition lands
-        // between them (crate::devmode "Lock order")
-        let mode = self.devmode.as_ref().map(|d| d.read());
-        if let AdmissionMode::Development { .. } = s.verified.mode {
-            let current = mode
-                .as_deref()
-                .map_or(AdmissionMode::Production, |m| m.admission());
+        {
+            let current = now.map_or(AdmissionMode::Production, ModeState::admission);
             // SEAM-19 INV-DEP-14: an outcome verified under a development epoch is journalled only while that epoch is
-            // current; after a disable or a new enable it is DEP_MODE_EPOCH_STALE and nothing is staged
-            if current != s.verified.mode {
+            // current, and any outcome only under the mode its session was reserved under (ruling R3); after a disable
+            // or a new enable it is DEP_MODE_EPOCH_STALE and nothing is staged
+            let dev_stale = matches!(s.verified.mode, AdmissionMode::Development { .. })
+                && current != s.verified.mode;
+            if dev_stale || u.bound.is_none() || u.bound != now {
                 let code = name(dep::DEP_MODE_EPOCH_STALE);
                 if let Err(e) = self.persist_with(
                     u,
@@ -705,17 +841,37 @@ impl PackageHost {
     }
 
     fn view(&self, id: &str, u: &Upload) -> Option<UploadSession> {
+        // ruling R2: a verified session of a development-verified artifact outside its epoch is shown failed with
+        // DEP_DEV_ONLY_ARTIFACT (derived at every read, never journalled)
+        let ineligible = u.state == UploadState::Verified
+            && u.staged_as
+                .is_some_and(|(m, e)| !eligible(m, e, self.mode_now()));
+        let (state, verification, failure) = if ineligible {
+            (
+                UploadState::Failed,
+                None,
+                Some(UploadFailure {
+                    code: name(dep::DEP_DEV_ONLY_ARTIFACT),
+                    step: None,
+                    detail: "the artifact was verified under a development epoch that is no longer current; it \
+                             is not eligible"
+                        .to_owned(),
+                }),
+            )
+        } else {
+            (u.state, u.verification.clone(), u.failure.clone())
+        };
         Some(UploadSession {
             upload_id: id.to_owned(),
             reservation: u.reservation.clone(),
-            state: u.state,
+            state,
             received: u.received.clone(),
             max_chunk_bytes: MAX_CHUNK_BYTES,
             expires_at: Rfc3339Millis::from_unix_millis(
                 self.wall_origin_ms.saturating_add(u.expires_ms),
             )?,
-            verification: u.verification.clone(),
-            failure: u.failure.clone(),
+            verification,
+            failure,
         })
     }
 
@@ -856,6 +1012,9 @@ impl PackageHost {
             file: Some(Arc::new(file)),
             verification: None,
             failure: None,
+            // ruling R3: the session is bound to the node's mode and epoch at reservation
+            bound: self.mode_now(),
+            staged_as: None,
         };
         // the session exists only once its open record is durable; otherwise its directory goes with it
         if let Err(code) = self.persist(&u, ProgressState::Open, &[]) {
@@ -1065,6 +1224,35 @@ impl PackageHost {
                 return Answer::Refused(Refusal::problem(mgt::MGT_UPLOAD_EXPIRED));
             }
         }
+        // SEAM-19 INV-DEP-18: a session completes only under the mode and epoch it was reserved under (ruling R3, and
+        // the "Mode change" rule of SEAM-17 §3.14.2); otherwise it settles failed, fenced, and nothing is staged
+        let now = self.mode_now();
+        if u.bound.is_none() || u.bound != now {
+            let code = name(dep::DEP_MODE_EPOCH_STALE);
+            if let Err(c) = self.persist_with(
+                u,
+                ProgressState::Failed,
+                &u.received,
+                Some(Terminal::Rejected(&code)),
+            ) {
+                return Answer::Refused(Refusal::problem(c));
+            }
+            tracing::warn!(
+                f.upload_id = %id,
+                f.bound = ?u.bound,
+                f.now = ?now,
+                "package upload: the session's mode and epoch are no longer current; it is fenced"
+            );
+            u.state = UploadState::Failed;
+            u.failure = Some(UploadFailure {
+                code,
+                step: None,
+                detail: "the session was reserved under a mode and development epoch that are no longer current"
+                    .to_owned(),
+            });
+            let _ = fs::remove_dir_all(self.dir_of(id));
+            return Answer::Refused(Refusal::problem(dep::DEP_MODE_EPOCH_STALE));
+        }
         if !u.in_flight.is_empty() {
             return Answer::Refused(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
         }
@@ -1143,6 +1331,10 @@ impl PackageHost {
                     "package upload verified and staged"
                 );
                 u.state = UploadState::Verified;
+                // the served record this session resolved to (new, or the eligible one already recorded)
+                u.staged_as = staged
+                    .get(&v.artifact_digest.0)
+                    .map(|r| (r.mode, r.development_epoch));
                 u.verification = Some(v);
             }
             Err(f) => {
@@ -1169,10 +1361,7 @@ impl PackageHost {
             detail: detail.to_owned(),
         };
         // a missing or unreadable trust policy verifies with none: production then refuses DEP_SIGNATURE_REQUIRED
-        let trust = fs::read(&self.trust_path)
-            .ok()
-            .and_then(|b| TrustPolicy::from_json(&b).ok())
-            .filter(admissible_policy);
+        let trust = load_trust(&self.trust_path, self.builtin_trust.as_deref());
         let artifact = File::open(self.dir_of(id).join(ARTIFACT_FILE))
             .map_err(|_| internal("the uploaded artifact could not be read"))?;
         let tmp = self.staged.join(format!(".tmp-{id}"));
@@ -1195,6 +1384,12 @@ impl PackageHost {
             staging_budget_bytes: STAGING_BUDGET,
             expected_digest: Some(reservation.expected_digest),
             now_unix_s: Some(self.now_unix_s()),
+            // node-scope staging: the uploader is the node's administrator (SEAM-17 §3.14.2)
+            install_authority: InstallAuthority::Node,
+            // SEAM-16 INV-EXT-08 OD-EXT-34: node-scope staging verifies against the interim node ceilings (the
+            // capability registry and SEAM-16 §3.30's sandbox maxima, `Ceilings::interim_node`), in both modes, until the
+            // resource ceilings come from SEAM-21; a registry that cannot load passes none, which refuses
+            ceilings: interim_node_ceilings(),
         };
         let verified = verify_stream(BufReader::new(artifact), &policy, &mut sink);
         drop(sink);
@@ -1411,7 +1606,42 @@ fn upload_of(rec: &UploadProgressRecord, expires_ms: u64) -> Upload {
         file: None,
         verification: None,
         failure: None,
+        // resume binds it from the journal (reservation_modes); unbound, it can never complete
+        bound: None,
+        staged_as: None,
     }
+}
+
+/// The `(mode, epoch)` each live upload of `records` was reserved under (ruling R3): the persisted mode of the
+/// journal's frames before that upload's first surviving `0x0031` frame. An upload whose prefix does not read gets none
+/// (it can never complete). After a compaction the first surviving frame is the upload's last record, so a mode change
+/// between the reservation and that record is not seen (residual: `Store::compact` has no service caller yet).
+fn reservation_modes(
+    frames: &[Frame],
+    records: &[UploadProgressRecord],
+) -> HashMap<[u8; 16], ModeState> {
+    let wanted: HashSet<[u8; 16]> = records.iter().map(|r| *r.upload_id.as_bytes()).collect();
+    let mut first: HashMap<[u8; 16], usize> = HashMap::new();
+    for (i, f) in frames.iter().enumerate() {
+        if f.record_type != progress::RECORD_TYPE {
+            continue;
+        }
+        let id = match progress::decode(&f.payload, f.payload_version) {
+            Ok(r) => Some(r.upload_id),
+            Err(_) => progress_hint(f),
+        };
+        if let Some(id) = id.filter(|id| wanted.contains(id.as_bytes())) {
+            first.entry(*id.as_bytes()).or_insert(i);
+        }
+    }
+    first
+        .into_iter()
+        .filter_map(|(id, i)| {
+            let prefix = frames.get(..i)?;
+            let (mode, epoch) = crate::identity_floors::persisted_mode(prefix).ok()?;
+            Some((id, ModeState { mode, epoch }))
+        })
+        .collect()
 }
 
 /// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still
@@ -1752,7 +1982,9 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     }
 }
 
-fn idempotency_key(head: &Head) -> Result<String, Refusal> {
+/// The request's one `Idempotency-Key` (SEAM-20 §3.17): required, 16-128 bytes of `[A-Za-z0-9._~-]`. Read from the head,
+/// so a route checks it before a byte of the body (the upload routes and `POST /v1/system/console-bindings`).
+pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
     match head.headers.all("idempotency-key").as_slice() {
         [] => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
         [k] if valid_idempotency_key(k) => Ok((*k).to_owned()),

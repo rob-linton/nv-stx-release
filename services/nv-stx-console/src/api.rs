@@ -1,0 +1,690 @@
+//! `console.api` (SEAM-12 0x0050, TLS policy `tls.console`; WP-D0-10 slice 1): the console administrators' login and
+//! self view.
+//!
+//! - `POST /v1/auth/sessions` (SEAM-17 §3.10.2 `LoginRequest`, mechanism `local`): the console realm's local password
+//!   login through SEAM-14's authenticator and attempt throttle. Every failure is one `AUZ_LOGIN_FAILED`; a success
+//!   issues an unrestricted `ConsoleMgmt(<this console>)` session ([`Sessions::for_console`]).
+//! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
+//!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
+//! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
+//!   lookup, item, approve and the registry with this console's session.
+//! - Every other route needs the same session; a verified caller on an unknown route gets the concealed 404.
+//! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
+//!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
+//!   connections (SEAM-12 §3.21 `mgmt` row).
+//!
+//! Residuals of slice 1 (PR body): logout, refresh and session listing; login and session audit (SEAM-18 path C1, the
+//! `con.*`/`mgt.session.*` kinds); `must_change` is not enforced; the throttle's source key is the interim peer-address
+//! encoding the agent uses; the sessions are in memory, so a console restart ends them.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use nv_stx_auth::AuthError;
+use nv_stx_auth::local::{
+    AccountKey, Attempt, AttemptLimiter, LocalAccountAuthenticator, LocalCredentialStore,
+    LoginChannel, LoginName, MECHANISM_LOCAL, PasswordPolicy, SecretBytes,
+};
+use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::{
+    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Sessions, VerifiedSession,
+};
+use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
+use nv_stx_errors::{ErrorCode, auz, err, registry};
+use nv_stx_mgmt_api::auth::{
+    LoginRequest, LoginResponse, ME_PATH, MeView, PrincipalRef, SESSIONS_PATH, Secret, SessionView,
+};
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_types::DomainError;
+use nv_stx_types::id::{CredentialId, IdEntropy, PrincipalId, RequestId};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
+
+use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
+
+pub(crate) mod dev;
+pub(crate) mod enroll;
+
+/// The head and the body bound.
+pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// The body bound.
+pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
+/// The deadline of one connection (handshake, request and answer).
+pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Connections served at once (SEAM-12 §3.21 `mgmt` row: 128).
+pub(crate) const MAX_CONNECTIONS: usize = 128;
+/// The password factor bit (SEAM-14 §3.6 `FactorSet` bit 0).
+const FACTOR_PASSWORD: u16 = 1;
+
+/// The OS CSPRNG as an ID entropy source (SEAM-02 INV-DM-24: an unavailable CSPRNG yields no ID, never zeros).
+pub(crate) struct OsEntropy(pub(crate) SystemRandom);
+
+impl IdEntropy for OsEntropy {
+    fn fill(&mut self, out: &mut [u8; 16]) -> Result<(), DomainError> {
+        self.0.fill(out).map_err(|_| DomainError::InvalidId)
+    }
+}
+
+pub(crate) fn entropy() -> OsEntropy {
+    OsEntropy(SystemRandom::new())
+}
+
+/// The serving console: its store, login and sessions.
+pub(crate) struct Console {
+    store: Arc<ConsoleStore>,
+    auth: LocalAccountAuthenticator<Accounts>,
+    limiter: AttemptLimiter,
+    sessions: Sessions<MemSessionStore>,
+    origin: Instant,
+    wall_origin_ms: u64,
+}
+
+impl std::fmt::Debug for Console {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Console")
+            .field("store", &self.store)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Console {
+    /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
+    /// throttle key cannot be made.
+    pub(crate) fn new(
+        store: Arc<ConsoleStore>,
+        policy: PasswordPolicy,
+        wall_origin_ms: u64,
+    ) -> Option<Self> {
+        // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
+        // every session
+        let mut boot_id = [0u8; 16];
+        SystemRandom::new().fill(&mut boot_id).ok()?;
+        let console_id = store.identity().console_id;
+        Some(Self {
+            auth: LocalAccountAuthenticator::new(Accounts(Arc::clone(&store)), policy).ok()?,
+            limiter: AttemptLimiter::new().ok()?,
+            sessions: Sessions::for_console(
+                MemSessionStore::default(),
+                console_id,
+                boot_id,
+                NodeLifetimes::DEFAULT,
+            ),
+            store,
+            origin: Instant::now(),
+            wall_origin_ms,
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn audience(&self) -> Audience {
+        Audience::ConsoleMgmt(self.store.identity().console_id)
+    }
+
+    fn wall(&self, mono_ms: u64) -> Option<Rfc3339Millis> {
+        Rfc3339Millis::from_unix_millis(self.wall_origin_ms.saturating_add(mono_ms))
+    }
+
+    fn standing(
+        &self,
+        p: PrincipalId,
+    ) -> Result<Option<PrincipalStanding>, nv_stx_auth::local::StoreError> {
+        self.store.active_admin(p).map(|a| {
+            a.map(|(_, generation)| PrincipalStanding {
+                credential_generation: generation,
+                policy_generation: 0,
+            })
+        })
+    }
+
+    /// Verifies `secret` for `login` from `source` (SEAM-14 §3.5.1 order). Blocking: one Argon2id computation.
+    fn login(
+        &self,
+        login: &LoginName,
+        secret: &SecretBytes,
+        source: &[u8],
+    ) -> Result<nv_stx_auth::local::LocalVerified, AuthError> {
+        let realm = self.store.identity().realm;
+        // SEAM-14 INV-AUZ-41: the throttle key is exactly the account verified
+        let key = AccountKey {
+            authority: self.auth.store().store_scope(),
+            realm,
+            mechanism: MECHANISM_LOCAL,
+            login: login.as_str(),
+        };
+        let attempt = Attempt::account(key, source, LoginChannel::Remote)?;
+        let outcome = self
+            .auth
+            .login(&self.limiter, &attempt, realm, login, secret, &Instant::now);
+        for e in &outcome.audit {
+            // the login-throttled audit record is owed with the console's C1 audit path
+            tracing::warn!(event = ?e, "console login throttle entered backoff");
+        }
+        outcome.result
+    }
+
+    /// Issues the `ConsoleMgmt` session of a verified login.
+    fn issue(
+        &self,
+        v: &nv_stx_auth::local::LocalVerified,
+        login: &LoginName,
+    ) -> Option<LoginResponse> {
+        let sid = CredentialId::generate(&mut entropy()).ok()?;
+        let now = self.now_ms();
+        let issued = self
+            .sessions
+            .issue(
+                sid,
+                v.principal_id,
+                self.store.identity().realm,
+                self.audience(),
+                Assurance::new(1, FACTOR_PASSWORD).ok()?,
+                PrincipalStanding {
+                    credential_generation: v.generation,
+                    policy_generation: 0,
+                },
+                now,
+            )
+            .ok()?;
+        let refresh = issued.refresh?;
+        let l = NodeLifetimes::DEFAULT;
+        Some(LoginResponse {
+            access_token: Secret::new(issued.access.text()),
+            refresh_token: Secret::new(refresh.text()),
+            session: self.session_view(
+                sid,
+                &v.principal_id,
+                login,
+                (
+                    now,
+                    now.saturating_add(l.access_ms()),
+                    now.saturating_add(l.absolute_ms()),
+                ),
+            )?,
+        })
+    }
+
+    /// The SEAM-17 §3.10.2 view of a console session; `times` are (created, access expiry, absolute expiry).
+    fn session_view(
+        &self,
+        sid: CredentialId,
+        principal: &PrincipalId,
+        login: &LoginName,
+        times: (u64, u64, u64),
+    ) -> Option<SessionView> {
+        Some(SessionView {
+            session_id: sid.to_text(),
+            principal: PrincipalRef {
+                principal_id: principal.to_text(),
+                login: login.as_str().to_owned(),
+            },
+            issuer: format!(
+                "nv-stx-console:{}",
+                self.store.identity().console_id.to_text()
+            ),
+            audience: self.audience().text(),
+            mechanism: MECHANISM_LOCAL.to_owned(),
+            assurance: vec!["password".to_owned()],
+            created_at: self.wall(times.0)?,
+            access_expires_at: self.wall(times.1)?,
+            refresh_expires_at: self.wall(times.2)?,
+            policy_generation: 0,
+            restricted_host_maintenance: false,
+        })
+    }
+}
+
+/// The throttle's source key of a peer address: interim `[4, a, b, c, d]` or `[6, the /64 prefix]`, as the agent's
+/// (SEAM-21 `SourceKey` is owed).
+pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
+    match peer.ip() {
+        IpAddr::V4(a) => [&[4u8][..], &a.octets()].concat(),
+        IpAddr::V6(a) => [&[6u8][..], a.octets().get(..8).unwrap_or_default()].concat(),
+    }
+}
+
+/// What a request is answered with.
+pub(crate) enum Answer {
+    Json(u16, Vec<u8>),
+    /// A problem document.
+    Problem(ErrorCode, Option<u16>),
+    /// The §3.8 401 with `www-authenticate: Bearer`.
+    Unauthenticated(ErrorCode),
+    /// Closed, nothing rendered.
+    Close,
+}
+
+/// A request head: method, target, lowercased headers, the declared body length and the body bytes already read.
+struct Head {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    declared: usize,
+    prefix: Vec<u8>,
+}
+
+impl Head {
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+/// Serves `listener` until the task is dropped.
+pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console: Arc<Console>) {
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let Ok((tcp, peer)) = listener.accept().await else {
+            continue;
+        };
+        // over the cap: closed at accept, nothing rendered
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            continue;
+        };
+        let (acceptor, console) = (acceptor.clone(), Arc::clone(&console));
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = tokio::time::timeout(REQUEST_DEADLINE, async move {
+                // TLS 1.3 only, ALPN required (tls.console); a failed handshake is closed
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                respond(&mut tls, peer, &console).await;
+            })
+            .await;
+        });
+    }
+}
+
+/// Answers one request on `s` from `peer`, then closes it.
+pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    peer: SocketAddr,
+    console: &Arc<Console>,
+) {
+    let answer = match read_head(s).await {
+        Ok(head) => route(s, head, source_key(peer), console).await,
+        Err(a) => a,
+    };
+    if let Some(bytes) = render(answer) {
+        let _ = s.write_all(&bytes).await;
+    }
+    let _ = s.shutdown().await;
+}
+
+async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Result<Head, Answer> {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return Err(Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(400)));
+        }
+        let n = s.read(&mut chunk).await.map_err(|_| Answer::Close)?;
+        if n == 0 {
+            return Err(Answer::Close);
+        }
+        buf.extend_from_slice(chunk.get(..n).ok_or(Answer::Close)?);
+    };
+    if head_end > MAX_HEAD_BYTES {
+        return Err(Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(400)));
+    }
+    let text =
+        std::str::from_utf8(buf.get(..head_end).ok_or(Answer::Close)?).map_err(|_| malformed())?;
+    let mut lines = text.split("\r\n");
+    let mut line = lines.next().unwrap_or_default().split(' ');
+    let (Some(method), Some(target), Some("HTTP/1.1"), None) =
+        (line.next(), line.next(), line.next(), line.next())
+    else {
+        return Err(malformed());
+    };
+    let mut headers = Vec::new();
+    for l in lines {
+        let (n, v) = l.split_once(':').ok_or_else(malformed)?;
+        if n.is_empty() || n.bytes().any(|b| !b.is_ascii_graphic()) {
+            return Err(malformed());
+        }
+        headers.push((n.to_ascii_lowercase(), v.trim().to_owned()));
+    }
+    let mut head = Head {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        headers,
+        declared: 0,
+        prefix: buf
+            .get(head_end.saturating_add(4)..)
+            .unwrap_or_default()
+            .to_vec(),
+    };
+    // SEAM-17 INV-MGT-57: Content-Length framing only
+    if !head.all("transfer-encoding").is_empty() || !head.all("expect").is_empty() {
+        return Err(malformed());
+    }
+    head.declared = match head.all("content-length").as_slice() {
+        [] => 0,
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+            .parse::<usize>()
+            .map_err(|_| Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(413)))?,
+        _ => return Err(malformed()),
+    };
+    Ok(head)
+}
+
+async fn read_body<S: AsyncRead + Unpin>(s: &mut S, head: &Head) -> Result<Vec<u8>, Answer> {
+    if head.declared > MAX_BODY_BYTES {
+        return Err(Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(413)));
+    }
+    let mut body = head.prefix.clone();
+    let mut chunk = [0u8; 4096];
+    while body.len() < head.declared {
+        let n = s.read(&mut chunk).await.map_err(|_| Answer::Close)?;
+        if n == 0 {
+            return Err(Answer::Close);
+        }
+        body.extend_from_slice(chunk.get(..n).ok_or(Answer::Close)?);
+    }
+    // a byte after the declared body (a pipelined request)
+    if body.len() != head.declared {
+        return Err(Answer::Problem(err::ERR_MALFORMED_MESSAGE, None));
+    }
+    Ok(body)
+}
+
+async fn route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    source: Vec<u8>,
+    console: &Arc<Console>,
+) -> Answer {
+    // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
+    if head.method == "POST" && head.target == SESSIONS_PATH {
+        return match read_body(s, &head).await {
+            Ok(body) => login(&body, source, console).await,
+            Err(a) => a,
+        };
+    }
+    // The card's create and redeem (SEAM-23 §3.4.2 and §3.4.4) are pre-authentication routes (no session, no
+    // client certificate); the device_code and the MK proof are their credentials
+    let authorization = head
+        .target
+        .strip_prefix(enroll::DEVICE_AUTHORIZATIONS_PATH)
+        .map(str::to_owned);
+    if head.method == "POST" {
+        let pre_auth = match authorization.as_deref() {
+            Some("") => Some(None),
+            Some(rest) => rest
+                .strip_prefix('/')
+                .and_then(|r| r.strip_suffix("/redeem"))
+                .filter(|dz| !dz.is_empty() && !dz.contains('/'))
+                .map(|dz| Some(dz.to_owned())),
+            None => None,
+        };
+        if let Some(dz) = pre_auth {
+            return match read_body(s, &head).await {
+                Ok(body) => match dz {
+                    None => enroll::create(&body, console).await,
+                    Some(dz) => enroll::redeem(&dz, &body, console).await,
+                },
+                Err(a) => a,
+            };
+        }
+    }
+    let session = match bearer(&head, console) {
+        Ok(v) => v,
+        // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again
+        Err(code) if code == auz::AUZ_DEPENDENCY_UNAVAILABLE => {
+            return Answer::Problem(code, None);
+        }
+        Err(code) => return Answer::Unauthenticated(code),
+    };
+    let body = match read_body(s, &head).await {
+        Ok(b) => b,
+        Err(a) => return a,
+    };
+    let device = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_session = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
+    let item = authorization
+        .as_deref()
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|r| !r.is_empty());
+    match (head.method.as_str(), head.target.as_str()) {
+        ("GET", ME_PATH) => me(&session, console),
+        // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes); every slice-2 administrator holds
+        // console:devices.approve
+        ("GET", _) if authorization.as_deref().is_some_and(|r| r.starts_with('?')) => {
+            enroll::lookup(
+                authorization
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix('?'))
+                    .unwrap_or_default(),
+                console,
+            )
+        }
+        ("GET", _) if item.is_some_and(|i| !i.contains('/')) => {
+            enroll::get(item.unwrap_or_default(), console)
+        }
+        ("POST", _)
+            if item.is_some_and(|i| {
+                i.strip_suffix("/approve")
+                    .is_some_and(|dz| !dz.contains('/'))
+            }) =>
+        {
+            let dz = item
+                .and_then(|i| i.strip_suffix("/approve"))
+                .unwrap_or_default();
+            enroll::approve(dz, &body, &session, console).await
+        }
+        ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
+        ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
+        // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
+        ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
+        ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
+        ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
+        // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
+        _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+    }
+}
+
+/// The code a session refusal renders: a dependency failure is 503, everything else the 401 of its own code.
+fn session_refusal(e: AuthError) -> ErrorCode {
+    match e {
+        AuthError::TokenExpired => auz::AUZ_TOKEN_EXPIRED,
+        AuthError::SessionRevoked => auz::AUZ_SESSION_REVOKED,
+        AuthError::PrincipalInactive => auz::AUZ_PRINCIPAL_INACTIVE,
+        AuthError::DependencyUnavailable => auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        _ => auz::AUZ_TOKEN_INVALID,
+    }
+}
+
+/// The verified session of the request's one `Authorization: Bearer` header.
+fn bearer(head: &Head, console: &Console) -> Result<VerifiedSession, ErrorCode> {
+    // SEAM-14 INV-AUZ-14: only a management bearer token is a management credential (CT-AUZ-12)
+    let token = match head.all("authorization").as_slice() {
+        [one] => match one.split_once(' ') {
+            Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") && !t.is_empty() => t,
+            _ => return Err(auz::AUZ_TOKEN_INVALID),
+        },
+        _ => return Err(auz::AUZ_TOKEN_INVALID),
+    };
+    let standing = |p| console.standing(p);
+    // SEAM-14 INV-AUZ-49: verified for this console's ConsoleMgmt audience; a node's or another console's token is
+    // refused
+    console
+        .sessions
+        .verify_access(token, &console.audience(), &standing, console.now_ms())
+        .map_err(session_refusal)
+}
+
+async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    // one JSON object (serde would also take the array form of a struct)
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return malformed();
+    };
+    if !value.is_object() {
+        return malformed();
+    }
+    let Ok(req) = serde_json::from_value::<LoginRequest>(value) else {
+        return malformed();
+    };
+    if req.mechanism != MECHANISM_LOCAL {
+        return malformed();
+    }
+    // SEAM-14 INV-AUZ-41: a name that cannot exist is the same failure as an unknown one
+    let Ok(name) = LoginName::new(&req.username) else {
+        return Answer::Problem(auz::AUZ_LOGIN_FAILED, None);
+    };
+    let secret = SecretBytes::submitted(req.password.expose().as_bytes());
+    let c = Arc::clone(console);
+    let verified = tokio::task::spawn_blocking(move || {
+        c.login(&name, &secret, &source).map(|v| {
+            let r = c.issue(&v, &name);
+            (v, r)
+        })
+    })
+    .await
+    .unwrap_or(Err(AuthError::DependencyUnavailable));
+    match verified {
+        Ok((v, Some(r))) => {
+            tracing::info!(
+                f.principal_id = %v.principal_id.to_text(),
+                f.session_id = %r.session.session_id,
+                "console login on console.api"
+            );
+            serde_json::to_vec(&r).map_or_else(
+                |_| Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+                |b| Answer::Json(201, b),
+            )
+        }
+        Ok((_, None)) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        Err(AuthError::RateLimited { .. }) => Answer::Problem(auz::AUZ_RATE_LIMITED, None),
+        Err(AuthError::LoginFailed) => Answer::Problem(auz::AUZ_LOGIN_FAILED, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /v1/me`: the console administrator and its session.
+fn me(v: &VerifiedSession, console: &Console) -> Answer {
+    let unavailable = || Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+    let Ok(Some((login, _))) = console.store.active_admin(v.principal_id) else {
+        return unavailable();
+    };
+    let Some(session) = console.session_view(
+        v.session_id,
+        &v.principal_id,
+        &login,
+        (
+            v.auth_time_ms,
+            v.access_expires_at_ms,
+            v.absolute_expires_at_ms,
+        ),
+    ) else {
+        return unavailable();
+    };
+    let body = MeView {
+        principal_id: v.principal_id.to_text(),
+        login: login.as_str().to_owned(),
+        audience: v.audience.text(),
+        roles: vec![CONSOLE_ADMIN_ROLE.to_owned()],
+        session,
+    };
+    serde_json::to_vec(&body).map_or_else(|_| unavailable(), |b| Answer::Json(200, b))
+}
+
+const fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn response(status: u16, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status} {}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+         cache-control: no-store\r\n{extra}connection: close\r\n\r\n",
+        reason(status),
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+/// The SEAM-20 §3.21 problem document of `code`, or `None` (nothing rendered) for an unregistered code or a failed
+/// request-ID mint.
+fn problem(code: ErrorCode, status: Option<u16>) -> Option<(u16, Vec<u8>)> {
+    let entry = registry::lookup(code)?;
+    let request_id = RequestId::generate(&mut entropy()).ok()?.to_text();
+    let kind = entry.kind().public_code();
+    let status = status.unwrap_or_else(|| http_status_for(entry));
+    let p = Problem {
+        type_uri: format!("urn:nv-stx:problem:{kind}"),
+        title: entry.kind().title().to_owned(),
+        status,
+        code: kind.to_owned(),
+        // SEAM-20 INV-ERR-06: a concealed rejection never names itself
+        detail_code: (!CONCEALED_CODES.contains(&entry.name())).then(|| entry.name().to_owned()),
+        detail: entry.message().to_owned(),
+        request_id,
+        retry: ProblemRetry {
+            class: entry.retry(),
+            after_ms: None,
+        },
+        effect: entry.effect(),
+        reconcile: None,
+        operation_id: None,
+        field_errors: Vec::new(),
+        params: None,
+        guard: None,
+        origin: None,
+        vendor: None,
+    };
+    Some((status, serde_json::to_vec(&p).ok()?))
+}
+
+fn render(a: Answer) -> Option<Vec<u8>> {
+    match a {
+        Answer::Json(status, body) => Some(response(status, "application/json", "", &body)),
+        Answer::Problem(code, status) => {
+            problem(code, status).map(|(st, b)| response(st, "application/problem+json", "", &b))
+        }
+        Answer::Unauthenticated(code) => problem(code, Some(401)).map(|(st, b)| {
+            response(
+                st,
+                "application/problem+json",
+                "www-authenticate: Bearer\r\n",
+                &b,
+            )
+        }),
+        Answer::Close => None,
+    }
+}

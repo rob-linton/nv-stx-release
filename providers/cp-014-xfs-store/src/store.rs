@@ -461,15 +461,7 @@ impl XfsStore {
         req: ReadRequest,
         buf: &'b mut [u8],
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
-        // SEAM-04 INV-PF-09: the scope grants READ, and the locator names this pool and the scope's allocation
-        scope.ops.check(StoreOps::READ)?;
-        if req.locator.pool_id != self.cfg.pool_id
-            || req.locator.allocation_id != *scope.allocation.as_bytes()
-        {
-            return Err(mismatch());
-        }
-        let owner = self.owner(scope, *req.security_domain.as_bytes());
-        let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
+        let reader = self.open_for_read(scope, &req)?;
         let mut scratch = ReadScratch::default();
         let rid = *req.record_id.as_bytes();
         let range = match req.range {
@@ -535,6 +527,62 @@ impl XfsStore {
             payload,
             verified: range,
             blocks: None,
+        })
+    }
+
+    /// The segment reader for `req`, after the checks every read makes before it opens a segment.
+    fn open_for_read(
+        &self,
+        scope: &StoreScope,
+        req: &ReadRequest,
+    ) -> Result<SegmentReader, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants READ, and the locator names this pool and the scope's allocation
+        scope.ops.check(StoreOps::READ)?;
+        if req.locator.pool_id != self.cfg.pool_id
+            || req.locator.allocation_id != *scope.allocation.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        let owner = self.owner(scope, *req.security_domain.as_bytes());
+        SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)
+    }
+
+    /// `EncodedStore::read_record_for_seal`, synchronously: a range read is [`XfsStore::read_blocking`]; a whole read
+    /// goes straight into `buf` and, for a record of at most `MAX_VERIFIED_BLOCKS` blocks, makes no data pass and
+    /// returns every block's table CRC for the caller's sealed verifier (SEAM-04 §3.17, the sealed whole read).
+    ///
+    /// # Errors
+    /// As [`XfsStore::read_blocking`].
+    pub fn read_for_seal_blocking<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        if req.range.is_some() {
+            return self.read_blocking(scope, req, buf);
+        }
+        let reader = self.open_for_read(scope, &req)?;
+        let mut scratch = ReadScratch::default();
+        let (stored, blocks) = reader.read_whole_for_seal(
+            &req.locator,
+            req.record_id.as_bytes(),
+            buf,
+            self.reg.as_ref(),
+            &mut scratch,
+        )?;
+        let header = scratch.header().ok_or_else(mismatch)?.clone();
+        let len = usize::try_from(stored)
+            .map_err(|_| NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build())?;
+        let (payload, _) = buf.split_at_mut(len);
+        Ok(EncodedRecord {
+            header,
+            payload,
+            verified: StoredRange {
+                start: 0,
+                len: stored,
+            },
+            blocks,
         })
     }
 }
@@ -859,5 +907,14 @@ impl EncodedStore for XfsStore {
         buf: &'b mut [u8],
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
         self.read_blocking(scope, req, buf)
+    }
+
+    async fn read_record_for_seal<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        self.read_for_seal_blocking(scope, req, buf)
     }
 }

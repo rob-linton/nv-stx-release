@@ -717,8 +717,15 @@ def glue(argv):
         disk_add(read_b=moved)
     log("fsp01", "warp_flags", [op] + [x for x in rest if x in ("--list-existing", "--noclear", "--objects")])
     bump("glue-count")
-    print(f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
-          f"{rate / size:.2f} obj/s\nThroughput, split into 1 x 1s:\n")
+    report = (f"Report: {op.upper()}. Concurrency: {conc}. Ran: {secs}s\n * Average: {rate / MIB:.2f} MiB/s, "
+              f"{rate / size:.2f} obj/s\nThroughput, split into 1 x 1s:\n")
+    # as the real warp_glue: the whole output goes to <--out>.stdout, stdout keeps only its last 4000 bytes; the
+    # stub's debug head ("STUB-DEBUG-HEAD" plus 5000 bytes) is therefore only in the file
+    full = "STUB-DEBUG-HEAD " + "d" * 5000 + "\n" + report
+    out = argv[argv.index("--out") + 1]
+    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+    write(out + ".stdout", full)
+    sys.stdout.write(full[-4000:])
     return 0
 
 

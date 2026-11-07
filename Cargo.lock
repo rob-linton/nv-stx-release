@@ -2109,22 +2109,34 @@ dependencies = [
 name = "nv-stx-console"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-auth",
  "nv-stx-config",
  "nv-stx-console-proto",
  "nv-stx-errors",
  "nv-stx-identity",
+ "nv-stx-journal",
  "nv-stx-mgmt-api",
  "nv-stx-net",
  "nv-stx-package",
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
 name = "nv-stx-console-proto"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-dcbor",
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-cp-005-backup"
@@ -2638,6 +2650,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-build",
+ "nv-stx-mgmt-api",
  "nv-stx-types",
  "ruzstd",
  "serde",
@@ -4810,6 +4823,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nv-stx-build",
+ "nv-stx-package",
  "nv-stx-testkit",
  "object",
  "regex",

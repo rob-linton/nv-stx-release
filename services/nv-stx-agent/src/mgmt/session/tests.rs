@@ -526,11 +526,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         Arc::clone(&j),
     )
     .unwrap();
+    // and the console-binding store its registrations (0x8021, 0x8023)
+    let console = super::super::console::ConsoleHost::open(
+        Arc::clone(&j),
+        super::super::console_double::mk_store(&d.0.join("keys")),
+        Arc::new(super::super::console_double::FixedEpoch(1)),
+        1_762_400_000_000,
+    )
+    .unwrap();
     let h = Arc::new(
         ClaimHost::open(j, node(11), 1_762_400_000_000)
             .unwrap()
             .0
-            .with_packages(Some(Arc::new(store))),
+            .with_packages(Some(Arc::new(store)))
+            .with_console(Some(Arc::new(console))),
     );
     claim(&h, "admin");
     let bearer = format!("Bearer {}", login(&h, "admin"));
@@ -544,7 +553,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert_eq!(ops.len(), 11, "the routes main serves: {ops:?}");
+    assert_eq!(ops.len(), 12, "the routes main serves: {ops:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -590,6 +599,15 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ask(&h, &req)
         } else if (method.as_str(), path.as_str()) == ("POST", UPLOADS_PATH) {
             ask(&h, &reserve(0))
+        } else if (method.as_str(), path.as_str()) == ("POST", CONSOLE_BINDINGS_PATH) {
+            let body =
+                r#"{"console_url":"https://console.example.com/enroll","expected_trust":{}}"#;
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+                 idempotency-key: ik_ct35console0000000000\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            ask(&h, req.as_bytes())
         } else if path.starts_with("/local/") {
             // on a fresh, unclaimed host, so the documented 201 is what comes back
             let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);
@@ -733,6 +751,70 @@ fn footprint_needs_node_admin_and_serves_the_report() {
         (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
         "{body}"
     );
+}
+
+/// The agent's `STATUS=` text (lifecycle::serve::STATUS_STARTED; XO, 7 November 2026) is true of what agent.mgmt
+/// serves, checked against an oracle independent of both the literal and the session code: the documented operations
+/// of `nv-stx-management.v1.openapi.json`. ALLOW: local password login at POST /v1/auth/sessions issues a session.
+/// DENY: every other documented operation, and an undocumented path, answered without a bearer (and with a bearer that
+/// is not a valid session) is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`, before any handler.
+#[test]
+fn status_started_says_what_agent_mgmt_serves() {
+    use crate::lifecycle::serve::STATUS_STARTED;
+    let login_route = "POST /v1/auth/sessions";
+    assert!(
+        STATUS_STARTED.contains(&format!("local password login at {login_route}")),
+        "{STATUS_STARTED}"
+    );
+    assert!(
+        STATUS_STARTED
+            .contains("any other well-formed request without a valid session bearer is 401"),
+        "{STATUS_STARTED}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let d = tmp("status-text");
+    let h = host(&d.0, 15);
+    claim(&h, "admin");
+    // ALLOW: the login the text names
+    let token = login(&h, "admin");
+    assert!(!token.is_empty());
+    let mut others: Vec<(String, String)> = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            if method == "parameters" {
+                continue;
+            }
+            let m = method.to_uppercase();
+            if format!("{m} {path}") != login_route {
+                // a templated segment gets a placeholder: authentication comes before any path parameter
+                let p: String = path
+                    .split('/')
+                    .map(|s| if s.starts_with('{') { "x" } else { s })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                others.push((m, p));
+            }
+        }
+    }
+    assert!(others.len() >= 10, "the documented operations: {others:?}");
+    others.push(("GET".to_owned(), "/v1/no-such-route".to_owned()));
+    for (m, p) in &others {
+        for auth in [None, Some("Bearer nvx1a_not-a-session")] {
+            let auth_line = auth.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+            let req =
+                format!("{m} {p} HTTP/1.1\r\nhost: node\r\n{auth_line}content-length: 0\r\n\r\n");
+            let (status, head, body) = ask(&h, req.as_bytes());
+            assert_eq!(
+                (status, detail(&body)),
+                (401, "AUZ_TOKEN_INVALID".to_owned()),
+                "{m} {p} {auth:?}: {body}"
+            );
+            assert!(head.contains("www-authenticate: Bearer"), "{m} {p}: {head}");
+        }
+    }
 }
 
 #[test]

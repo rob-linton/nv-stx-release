@@ -102,6 +102,9 @@ pub const MAX_ETAG: usize = 64;
 pub const MAX_PUBLIC_VERSION_ID: usize = 27;
 /// `HeadConfirm.representation` bound.
 pub const MAX_SMALL_REF: usize = 64;
+/// B3: `HeadConfirm.content_type` bound, equal to `nv_stx_metadata::lb_adapter::CONTENT_TYPE_MAX` (the stored and
+/// `LbReadPlan` bound; storage's tests assert the equality, since this crate does not depend on nv-stx-metadata).
+pub const MAX_CONTENT_TYPE: usize = 1024;
 /// `AuditEvidence.persisted` bound: one SEAM-18 `AuditRef` (`MAX_AUDIT_REF_BYTES`, §3.5).
 pub const MAX_AUDIT_REF: usize = 128;
 /// `TraceContext` v1 length (SEAM-18 §3.13).
@@ -171,6 +174,51 @@ pub const PROTECTION_ENCRYPTED_FABRIC: u32 = 0x03;
 pub const PAYLOAD_CLASSES: core::ops::RangeInclusive<u32> = 0x0401..=0x0404;
 /// Permit digest algorithm SHA-256 (OD-RPC-12).
 pub const DIGEST_SHA256: u32 = 1;
+/// Permit digest algorithm CRC-32C (feature bit 18 `permit.crc32c`; §3.14 rule 14): the CRC-32C (Castagnoli) of the
+/// decoded payload in logical order, 4 bytes big-endian, only for a PutObject whose [`crc32c_digest_eligible`]
+/// evidence is unsigned with no SHA-256 checksum.
+pub const DIGEST_CRC32C: u32 = 2;
+/// The CRC-32C digest's length.
+pub const CRC32C_LEN: usize = 4;
+
+/// The digest length of a permit digest algorithm this release knows, `None` for any other.
+pub fn digest_len(alg: u32) -> Option<usize> {
+    match alg {
+        DIGEST_SHA256 => Some(SHA256_LEN),
+        DIGEST_CRC32C => Some(CRC32C_LEN),
+        _ => None,
+    }
+}
+
+/// Rule (SEAM-08 §3.14 rule 14, bit 18): whether a request's forwarded evidence lets its permit digest be CRC-32C. The
+/// signed `x-amz-content-sha256` must be `UNSIGNED-PAYLOAD` with no `x-amz-trailer` signed, or
+/// `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with a signed `x-amz-trailer` that names no SHA-256 checksum; and no
+/// `x-amz-checksum-sha256` is signed. Anything else (a signed payload or chunk, a mode or trailer that is not signed,
+/// so not in the evidence) is not eligible: its digest stays SHA-256, the value a signature binds. The lb decides with
+/// it and storage enforces it, over the same evidence.
+pub fn crc32c_digest_eligible(ev: &px::OriginalRequestEvidence) -> bool {
+    let signed = |name: &[u8]| {
+        ev.signed_header_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .and_then(|i| ev.signed_header_values.get(i))
+            .map(|v| v.trim_ascii())
+    };
+    let names_sha256 = |v: &[u8]| {
+        v.split(|&c| c == b',').any(|t| {
+            t.trim_ascii()
+                .eq_ignore_ascii_case(b"x-amz-checksum-sha256")
+        })
+    };
+    if signed(b"x-amz-checksum-sha256").is_some() {
+        return false;
+    }
+    match (signed(b"x-amz-content-sha256"), signed(b"x-amz-trailer")) {
+        (Some(b"UNSIGNED-PAYLOAD"), None) => true,
+        (Some(b"STREAMING-UNSIGNED-PAYLOAD-TRAILER"), Some(t)) => !t.is_empty() && !names_sha256(t),
+        _ => false,
+    }
+}
 /// SEAM-05 `ValidatedChecks` bits 0-4.
 pub const VALIDATED_KNOWN: u32 = 0x1F;
 /// `CancelReason::CLIENT_ABORT`: client disconnect or abort.
@@ -603,6 +651,19 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
                     rule: "a continued Complete requires exec.complete-continuation",
                 });
             }
+            // SEAM-08 INV-RPC-05: a CRC-32C permit digest requires bit 18, so a worker that cannot match it refuses
+            // the dispatch (validate_header held `required` to the negotiated set) and never sees an alg-2 permit
+            if d.transport
+                .as_ref()
+                .is_some_and(|p| p.digest_alg == DIGEST_CRC32C)
+                && !e
+                    .required
+                    .is_some_and(|r| FeatureSet::from(r).contains(Feature::PERMIT_CRC32C))
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "a CRC-32C permit digest requires permit.crc32c",
+                });
+            }
             Ok(ExecRequest::Dispatch(d, kind))
         }
         (method::RECONCILE, Body::Reconcile(r)) => {
@@ -760,7 +821,19 @@ pub fn validate_dispatch(
         }
         None => return Err(ExecError::UnknownVariant { field: "credit" }),
     }
-    validate_plan(need(&d.transport, "transport")?, kind)?;
+    let plan = need(&d.transport, "transport")?;
+    validate_plan(plan, kind)?;
+    // Rule (SEAM-08 §3.14 rule 14, bit 18): a signed payload's permit digest is always SHA-256; storage refuses a
+    // CRC-32C plan whose evidence is not eligible, whatever the lb decided
+    if plan.digest_alg == DIGEST_CRC32C
+        && d.evidence
+            .as_ref()
+            .is_none_or(|ev| !crc32c_digest_eligible(ev))
+    {
+        return Err(ExecError::Inconsistent {
+            rule: "digest_alg CRC-32C needs unsigned evidence with no SHA-256 checksum",
+        });
+    }
     let route = need(&d.route, "route")?;
     if route.attempt != ids.route_attempt {
         return Err(ExecError::Inconsistent {
@@ -894,12 +967,27 @@ fn key(k: &[u8], field: &'static str) -> Result<()> {
         .map_err(|_| ExecError::Length { field })
 }
 
+/// B3: a [`px::RangeSpec`] names one S3 range: `first` with an optional inclusive `last >= first`, or `suffix_len >= 1`
+/// alone. Anything else is malformed (never `416`, which is only for a range the object cannot satisfy).
+pub fn range_spec_well_formed(s: px::RangeSpec) -> bool {
+    match (s.first, s.last, s.suffix_len) {
+        (Some(first), last, None) => last.is_none_or(|l| l >= first),
+        (None, None, Some(n)) => n >= 1,
+        _ => false,
+    }
+}
+
 fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
     match &t.kind {
         Some(px::target_identity::Kind::Read(r)) => {
             id(&r.bucket, "target.bucket")?;
             key(&r.key, "target.key")?;
-            id(&r.generation, "target.generation")?;
+            // B3: an empty generation is an unresolved read of the current version (the worker resolves it); a
+            // present one is exactly 16 non-zero bytes, as before
+            let unresolved = r.generation.is_empty();
+            if !unresolved {
+                id(&r.generation, "target.generation")?;
+            }
             if let Some(range) = r.range
                 && range.start > range.end_exclusive
             {
@@ -907,6 +995,25 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     rule: "range.start <= range.end_exclusive",
                 });
             }
+            // B3: the proto's `oneof span`; a RangeSpec and an If-Match belong to an unresolved read only
+            if r.range.is_some() && r.range_spec.is_some() {
+                return Err(ExecError::Inconsistent {
+                    rule: "at most one of range and range_spec",
+                });
+            }
+            if !unresolved && (r.range_spec.is_some() || !r.if_match.is_empty()) {
+                return Err(ExecError::Inconsistent {
+                    rule: "range_spec and if_match only on an unresolved read",
+                });
+            }
+            if let Some(s) = r.range_spec
+                && !range_spec_well_formed(s)
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "range_spec: first with an optional last >= first, or suffix_len >= 1 alone",
+                });
+            }
+            bounded(&r.if_match, 0, MAX_ETAG, "target.if_match")?;
             Ok(TargetKind::Read)
         }
         Some(px::target_identity::Kind::Put(p)) => {
@@ -1070,10 +1177,16 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
             code: p.class,
         });
     }
-    if p.digest_alg != DIGEST_SHA256 {
+    if digest_len(p.digest_alg).is_none() {
         return Err(ExecError::BadCode {
             field: "transport.digest_alg",
             code: p.digest_alg,
+        });
+    }
+    // Rule (SEAM-08 §3.14 rule 14, bit 18): CRC-32C is a PutObject's only; a part keeps SHA-256
+    if p.digest_alg == DIGEST_CRC32C && kind != TargetKind::Put {
+        return Err(ExecError::Inconsistent {
+            rule: "digest_alg CRC-32C is a Put target's only",
         });
     }
     match kind {
@@ -1141,6 +1254,23 @@ pub fn validate_accepted(
             // (pilot, goal 1) the worker's GET engine has no ETag of its own yet: an empty one is accepted, and the
             // internal generation and length still pin the version (the lb renders the ETag ResolveRead gave it)
             bounded(&h.etag, 0, MAX_ETAG, "head.etag")?;
+            // B3: the head an unresolved read's lb adopts; the content type is bounded as LbReadPlan's (SEAM-03 R3)
+            if !h.public_version.is_empty() {
+                id(&h.public_version, "head.public_version")?;
+            }
+            bounded(
+                h.content_type.as_bytes(),
+                0,
+                MAX_CONTENT_TYPE,
+                "head.content_type",
+            )?;
+            if let Some(s) = h.served
+                && (s.start > s.end_exclusive || s.end_exclusive > h.length)
+            {
+                return Err(ExecError::Inconsistent {
+                    rule: "head.served within [0, length]",
+                });
+            }
         }
         // a DELETE, a Complete and a Create or Abort are unary: their only answer is the terminal response
         TargetKind::Delete
@@ -1244,6 +1374,8 @@ pub struct PermitContext<'a> {
     /// `Operation` passes back the issuer it wrote into its own permit, so its compare is only a self-check of the
     /// permit it signed, never a check of who signed it.
     pub issuer: &'a proto::InstanceRef,
+    /// The dispatch's `TransportPlan.digest_alg`: the permit's digest algorithm must be it (bit 18; §3.14 rule 14).
+    pub digest_alg: u32,
 }
 
 /// Pilot multipart: the permit names exactly this worker's part (SEAM-08 INV-RPC-06: upload, part and commit). The
@@ -1317,13 +1449,20 @@ pub fn validate_permit_binding(
         });
     }
     let d = need(&p.digest, "digest")?;
-    if d.alg != DIGEST_SHA256 {
+    let Some(len) = digest_len(d.alg) else {
         return Err(ExecError::BadCode {
             field: "digest.alg",
             code: d.alg,
         });
+    };
+    // Rule (SEAM-08 §3.14 rule 14, bit 18): the permit's algorithm is the one the dispatch declared, never the
+    // permit's own choice
+    if d.alg != cx.digest_alg {
+        return Err(ExecError::PermitBinding {
+            field: "digest.alg",
+        });
     }
-    if d.value.len() != SHA256_LEN {
+    if d.value.len() != len {
         return Err(ExecError::Length {
             field: "digest.value",
         });

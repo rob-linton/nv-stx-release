@@ -556,6 +556,47 @@ fn ct_pf_52_production_needs_a_known_dpu_attachment() {
     drop(dev.open_with(dev.fake(), &r).unwrap());
 }
 
+/// MVP §24 L1778 ("EBS never holds a data pool") for production pools (XO ruling, 7 Nov 2026): a disk discovery reads
+/// as EBS (b1's sysfs facts: transport `pcie`, model `Amazon Elastic Block Store`) is classified `unknown`, and that
+/// class refuses a production descriptor; a development-only pool on the same class opens (beds, perf PUT cells).
+#[test]
+fn ct_pf_52_an_ebs_class_disk_holds_development_pools_only() {
+    let ebs = crate::discovery::BlockDeviceFacts {
+        name: "nvme1n1".into(),
+        dev: (259, 1),
+        partitions: Vec::new(),
+        nvme_transport: Some("pcie\n".into()),
+        nvme_model: Some("Amazon Elastic Block Store".into()),
+        identity: nv_stx_encoded_store::pool::DeviceIdentity {
+            kind: nv_stx_encoded_store::pool::DeviceIdKind::None,
+            id: Vec::new(),
+            serial: String::new(),
+        },
+        media_class: nv_stx_encoded_store::pool::MediaClass::Nvme,
+    };
+    let observed = crate::discovery::classify_attachment(&ebs);
+    assert_eq!(observed, Attachment::Unknown);
+    let mut prod = golden_pool();
+    prod.qualification = Qualification::Production;
+    let bed = Bed::with("ebs-prod", &prod);
+    bed.denied(
+        bed.fake(),
+        &PoolRegistration {
+            attachment: observed,
+            ..bed.reg()
+        },
+        IdentityMismatch::HostExportedProduction,
+    );
+    assert!(!bed.pool().join(LOCK).exists());
+    // PRESERVE: a development-only pool on the same class opens
+    let dev = Bed::new("ebs-dev");
+    let r = PoolRegistration {
+        attachment: observed,
+        ..dev.reg()
+    };
+    drop(dev.open_with(dev.fake(), &r).unwrap());
+}
+
 #[test]
 fn ct_pf_52_symlinks_and_a_lock_that_is_not_a_file_are_refused() {
     // nv-stx a relative symlink to a sibling holding a valid pool: refused, the sibling untouched

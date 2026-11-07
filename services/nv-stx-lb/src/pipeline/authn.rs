@@ -156,7 +156,11 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
         restriction: p.grant.restriction,
     };
     let first = pinned(grant);
-    let v = match adapter.verify(req, ctx, &first, now) {
+    // D37 item C: CP-021's `verify` alone, as the child span `lb.sigv4` (bed_spans)
+    let timer = crate::bed_spans::Timer::start();
+    let checked = adapter.verify(req, ctx, &first, now);
+    timer.end("lb.sigv4", checked.is_ok());
+    let v = match checked {
         Ok(ev) => verified(ev, first),
         Err(e) if e.error().code() == s3_codes::S3_SIGNATURE_MISMATCH => {
             // SEAM-14 INV-AUZ-41: a mismatch is answered from one refetch, never from the cache, and never retried twice
@@ -165,9 +169,10 @@ pub(crate) async fn authenticate<C: MonotonicClock, F: CredentialFetch>(
                     .await
                     .map_err(|e| S3Error::new(e.0))?,
             );
-            adapter
-                .verify(req, ctx, &fresh, now)
-                .map(|ev| verified(ev, fresh))?
+            let timer = crate::bed_spans::Timer::start();
+            let checked = adapter.verify(req, ctx, &fresh, now);
+            timer.end("lb.sigv4", checked.is_ok());
+            checked.map(|ev| verified(ev, fresh))?
         }
         Err(e) => return Err(e),
     };
