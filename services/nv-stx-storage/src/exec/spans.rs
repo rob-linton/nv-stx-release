@@ -21,7 +21,11 @@
 //! carried guard pairs re-read in that snapshot, for an unresolved GET and a PutObject; B3 and #1159), `exec.admit`
 //! (admission, SEAM-14 §3.15 steps 1-7; not a provider call, timed for the PUT split of D37 item C), `cp019.resolve` (the
 //! GET's version resolve and plan), `cp019.publish` (the PUT's publication commit), `cp014.read` (pool reads),
-//! `cp014.write` (pool writes), `cp014.release` (the PUT's stream release) and `cp019.commit_part` (a part's commit). A child's `parent_span_id` is the
+//! `cp014.write` (pool writes), `cp014.release` (the PUT's stream release) and `cp019.commit_part` (a part's commit).
+//! Two PUT phases that are not provider calls are timed too (D36, the XO's order of 7 November 2026: split the tail
+//! of a PUT before cutting it): `exec.body` (`Accepted` sent to every window durable and the first other event in
+//! hand, so its end is the wall end of the writes `cp014.write` sums) and `exec.permit_wait` (from there to the lb's
+//! `FinalValidationPermit` received). A child's `parent_span_id` is the
 //! Dispatch's `span_id`, and its trace and request IDs are the Dispatch's. A class's calls fold into one line:
 //! `calls`, `failed`, `start_unix_ns` of the first call and `duration_ns` summed over the calls (time inside the
 //! provider, not the wall extent), so a 138-window GET writes one `cp014.read` line, never 138. At most

@@ -451,7 +451,12 @@ where
     }
     // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
     // only after every window before it is written durably
-    let (first, body_bytes) = ingest_body(put, a.session, a.rt, io, &a.meters.stage)?;
+    let t = super::spans::Timer::start();
+    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
+    t.end("exec.body", ingested.is_ok());
+    let (first, body_bytes) = ingested?;
+    // D36: from every window durable (the first other event in hand) to the lb's permit received
+    let mut permit_wait = Some(super::spans::Timer::start());
     let mut next = Some(first);
     loop {
         let ev = match next.take() {
@@ -487,6 +492,9 @@ where
             }
             Some(Event::StreamEnd(e)) => put.stream_end(a.session, &e, Instant::now())?,
             Some(Event::FinalValidationPermit(p)) => {
+                if let Some(t) = permit_wait.take() {
+                    t.end("exec.permit_wait", true);
+                }
                 let audit = px::AuditEvidence {
                     required: false,
                     persisted: Vec::new(),
