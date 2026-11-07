@@ -1627,3 +1627,164 @@ fn channel_delegation_update_pending_replay_and_paired_denies() {
         assert_eq!(renewed(&r).credential_generation.get(), 2);
     });
 }
+
+/// One `PATCH` of `node`'s registry item at `If-Match: "r<rev>"` with `body` (owned inputs, so it can be spawned while
+/// the in-test card answers the console).
+async fn patch_actions(
+    http: tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    token: String,
+    node: String,
+    rev: u64,
+    body: &'static str,
+) -> (u16, String) {
+    let req = format!(
+        "PATCH /v1/system/registered-devices/{node} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\nif-match: \"r{rev}\"\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    ask(&http, addr, req).await.unwrap()
+}
+
+/// #1244 review M2 (supersede race): the card applied the update sent on its older session A (now at revision 2) but
+/// its answer never came, and its new session B's HELLO raced the apply (at 1). B sends the pending change at key 6 = 1
+/// and the card refuses it `CON_BINDING_STALE`. That refusal does not prove the change was not applied, so:
+///
+/// - DENY (no wedge): the change stays pending and session B closes; nothing else is written;
+/// - ALLOW: the card reconnects at revision 2 without re-enrolment, gets the replay, and the console stores {observe,
+///   dev} at 2 with nothing pending.
+#[test]
+fn channel_a_stale_refusal_after_a_superseded_send_keeps_the_change_pending_and_the_card_reconnects()
+ {
+    rt().block_on(async {
+        let b = bed("chan-deleg-race").await;
+        b.console.channels.set_heartbeat_ms(2_000);
+        let a = Card::new(&b.console, 0x75, 1);
+        let node = a.node.to_text();
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let record = || {
+            let d = b
+                .console
+                .store()
+                .read(|e| e.device(&node).cloned())
+                .unwrap()
+                .unwrap();
+            (
+                d.delegation_revision,
+                d.delegated_actions,
+                d.pending_delegation,
+            )
+        };
+        let pending = Some(crate::store::PendingDelegation {
+            approval: vec!["observe".to_owned(), "dev".to_owned()],
+            proposed: 2,
+        });
+
+        // session A at 1: a live widening is sent on it; the card applies it, and its answer never comes
+        let (_, sa, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut sa = sa.unwrap();
+        handshake(&mut sa, &hello(&a, b.console_id, 1, BINDING)).await;
+        let p = tokio::spawn(patch_actions(
+            b.http.clone(),
+            b.addr,
+            b.token.clone(),
+            node.clone(),
+            1,
+            r#"{"delegated_actions":["observe","dev"]}"#,
+        ));
+        let (_, req, u) = sa.update_request().await;
+        assert_eq!((req.delegation_revision, u.proposed_revision.get()), (1, 2));
+
+        // session B, whose HELLO raced the apply (at 1), supersedes A: the admin gets 202, the change pending
+        let (_, sb, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut sb = sb.unwrap();
+        handshake(&mut sb, &hello(&a, b.console_id, 1, BINDING)).await;
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 202, "{body}");
+
+        // B sends the pending change at key 6 = 1; the card, at 2 already, refuses it as stale
+        let (stream, req, u) = sb.update_request().await;
+        assert_eq!((req.delegation_revision, u.proposed_revision.get()), (1, 2));
+        sb.refuse(stream, &req, 409, con::CON_BINDING_STALE);
+        // DENY: the session ends and the change stays pending (nothing proves it was not applied)
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            while sb.next_non_ping().await.is_some() {}
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "session B closes after the ambiguous refusal"
+        );
+        assert_eq!(record(), (1, vec!["observe".to_owned()], pending.clone()));
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+
+        // ALLOW: the card reconnects at 2 without re-enrolment and the replay settles it
+        let (_, sc, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut sc = sc.unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.delegation_revision = 2;
+        handshake(&mut sc, &h).await;
+        let (stream, req, u) = sc.update_request().await;
+        assert_eq!((req.delegation_revision, u.proposed_revision.get()), (2, 2));
+        sc.answer(stream, &req, &[ActionGroup::Observe, ActionGroup::Dev], 2);
+        sc.still_up().await;
+        assert_eq!(
+            record(),
+            (2, vec!["observe".to_owned(), "dev".to_owned()], None)
+        );
+    });
+}
+
+/// #1244 review M1: a card that does not answer within the admin's HTTP deadline. The PATCH answers 202 with the change
+/// pending before `REQUEST_DEADLINE` (never a dropped connection); the session keeps waiting for the card (its own ttl),
+/// and the card's late answer is still stored, with the session up.
+#[test]
+fn channel_a_slow_card_gets_the_admin_a_202_before_the_http_deadline() {
+    rt().block_on(async {
+        let b = bed("chan-deleg-slow").await;
+        // a silent card is not closed (3 x heartbeat) before the HTTP deadline: only the deadline is under test
+        b.console.channels.set_heartbeat_ms(20_000);
+        let a = Card::new(&b.console, 0x76, 1);
+        let node = a.node.to_text();
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&a, b.console_id, 1, BINDING)).await;
+        let started = Instant::now();
+        let p = tokio::spawn(patch_actions(
+            b.http.clone(),
+            b.addr,
+            b.token.clone(),
+            node.clone(),
+            1,
+            r#"{"delegated_actions":["observe","dev"]}"#,
+        ));
+        let (stream, req, _) = s.update_request().await;
+        // the card is slow: the admin's answer comes first, before the HTTP deadline
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 202, "{body}");
+        assert!(
+            started.elapsed() < crate::api::REQUEST_DEADLINE,
+            "answered in {:?}",
+            started.elapsed()
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["pending_delegation"]["proposed"], 2, "{body}");
+        // the late answer is still stored, and the session stays up
+        s.answer(stream, &req, &[ActionGroup::Observe, ActionGroup::Dev], 2);
+        s.still_up().await;
+        let d = b
+            .console
+            .store()
+            .read(|e| e.device(&node).cloned())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                d.delegation_revision,
+                d.delegated_actions,
+                d.pending_delegation
+            ),
+            (2, vec!["observe".to_owned(), "dev".to_owned()], None)
+        );
+    });
+}
