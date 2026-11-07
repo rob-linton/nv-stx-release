@@ -8,12 +8,118 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::discovery::DevelopmentSummary;
+use crate::discovery::{DevelopmentSummary, RoleReadiness};
 use crate::footprint::FOOTPRINT_PATH;
 use crate::meta::AuthorityScopeWire;
 
 /// `GET /v1/system/nodes/{node_id}`: the collection prefix; the item is `{NODES_PATH}/{node_id}`.
 pub const NODES_PATH: &str = "/v1/system/nodes";
+
+/// `GET /v1/system/nodes/{node_id}/roles` (S1.6 S6-R11).
+#[must_use]
+pub fn roles_path(node_id: &str) -> String {
+    format!("{NODES_PATH}/{node_id}/roles")
+}
+
+/// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11).
+#[must_use]
+pub fn services_path(node_id: &str) -> String {
+    format!("{NODES_PATH}/{node_id}/services")
+}
+
+/// The three roles a node can hold (MVP §3), in the order every role list reports them.
+pub const ROLES: [&str; 3] = ["lb", "storage", "kms"];
+
+/// The zero-plugin host's services (S6-R11): `(service, unit, state)`. The agent answers, so it is `running`; the
+/// role services are not installed.
+const EMPTY_HOST_SERVICES: [(&str, &str, &str); 4] = [
+    ("nv-stx-agent", "nv-stx-agent.service", "running"),
+    ("nv-stx-lb", "nv-stx-lb.service", "not_installed"),
+    ("nv-stx-storage", "nv-stx-storage.service", "not_installed"),
+    ("nv-stx-kms", "nv-stx-kms.service", "not_installed"),
+];
+
+/// The zero-plugin host's roles: each of [`ROLES`] unassigned and not ready. The one source the readiness, node view,
+/// node roles and system health role lists derive from (S6-R11), so they cannot disagree.
+#[must_use]
+pub fn empty_host_roles() -> Vec<RoleReadiness> {
+    ROLES
+        .into_iter()
+        .map(|role| RoleReadiness {
+            role: role.to_owned(),
+            assigned: false,
+            ready: false,
+        })
+        .collect()
+}
+
+/// The zero-plugin host's services; the one source the node services list and the system health components derive
+/// from (S6-R11).
+#[must_use]
+pub fn empty_host_services() -> Vec<NodeService> {
+    EMPTY_HOST_SERVICES
+        .into_iter()
+        .map(|(service, unit, state)| NodeService {
+            service: service.to_owned(),
+            unit: unit.to_owned(),
+            state: state.to_owned(),
+        })
+        .collect()
+}
+
+/// One service of [`NodeServices`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeService {
+    /// The service name, e.g. `nv-stx-agent`.
+    pub service: String,
+    /// Its systemd unit, e.g. `nv-stx-agent.service`.
+    pub unit: String,
+    /// `running` or `not_installed`.
+    pub state: String,
+}
+
+/// `GET /v1/system/nodes/{node_id}/roles` (S1.6 S6-R11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRoles {
+    /// This node's ID text.
+    pub node_id: String,
+    /// The three roles, as readiness reports them.
+    pub roles: Vec<RoleReadiness>,
+}
+
+impl NodeRoles {
+    /// The zero-plugin host's roles ([`empty_host_roles`]).
+    #[must_use]
+    pub fn empty_host(node_id: String) -> Self {
+        Self {
+            node_id,
+            roles: empty_host_roles(),
+        }
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeServices {
+    /// This node's ID text.
+    pub node_id: String,
+    /// The agent and the three role services.
+    pub services: Vec<NodeService>,
+}
+
+impl NodeServices {
+    /// The zero-plugin host's services ([`empty_host_services`]).
+    #[must_use]
+    pub fn empty_host(node_id: String) -> Self {
+        Self {
+            node_id,
+            services: empty_host_services(),
+        }
+    }
+}
 
 /// The reason [`NodeView::platform`] is `null` when the agent holds no platform facts.
 pub const PLATFORM_FACTS_UNAVAILABLE: &str = "platform_facts_unavailable";
@@ -121,11 +227,11 @@ impl NodeView {
             platform,
             platform_unavailable_reason,
             development,
-            roles: ["lb", "storage", "kms"]
+            roles: empty_host_roles()
                 .into_iter()
-                .map(|role| NodeRole {
-                    role: role.to_owned(),
-                    assigned: false,
+                .map(|r| NodeRole {
+                    role: r.role,
+                    assigned: r.assigned,
                 })
                 .collect(),
             installed_count: 0,
@@ -190,5 +296,58 @@ mod tests {
         }
         let extra = r#"{"node_id":"nd_x","authority_scope":"node","core":{"version":"1","source_revision":"u","build_profile":"u"},"platform":null,"development":{"mode":"production","development_epoch":"1"},"roles":[],"installed_count":0,"links":{"footprint":"/v1/system/footprint"},"x":1}"#;
         assert!(serde_json::from_str::<NodeView>(extra).is_err());
+    }
+
+    /// S6-R11: the roles and services bodies, and the one role source the node view and readiness share. The roles
+    /// are lb, storage, kms unassigned and not ready; the services are the running agent and the three role services
+    /// not installed, each with its unit; both round-trip and refuse an unknown member; the paths are the item's.
+    #[test]
+    fn the_roles_and_services_wire_form() {
+        let r = serde_json::to_value(NodeRoles::empty_host("nd_x".to_owned())).unwrap();
+        assert_eq!(
+            r,
+            serde_json::json!({"node_id": "nd_x", "roles": [
+                {"role": "lb", "assigned": false, "ready": false},
+                {"role": "storage", "assigned": false, "ready": false},
+                {"role": "kms", "assigned": false, "ready": false}]})
+        );
+        let s = serde_json::to_value(NodeServices::empty_host("nd_x".to_owned())).unwrap();
+        assert_eq!(
+            s,
+            serde_json::json!({"node_id": "nd_x", "services": [
+                {"service": "nv-stx-agent", "unit": "nv-stx-agent.service", "state": "running"},
+                {"service": "nv-stx-lb", "unit": "nv-stx-lb.service", "state": "not_installed"},
+                {"service": "nv-stx-storage", "unit": "nv-stx-storage.service", "state": "not_installed"},
+                {"service": "nv-stx-kms", "unit": "nv-stx-kms.service", "state": "not_installed"}]})
+        );
+        assert_eq!(
+            serde_json::from_value::<NodeRoles>(r).unwrap(),
+            NodeRoles::empty_host("nd_x".to_owned())
+        );
+        assert_eq!(
+            serde_json::from_value::<NodeServices>(s).unwrap(),
+            NodeServices::empty_host("nd_x".to_owned())
+        );
+        assert!(serde_json::from_str::<NodeRoles>(r#"{"node_id":"n","roles":[],"x":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<NodeServices>(
+                r#"{"node_id":"n","services":[{"service":"a","unit":"u","state":"s","x":1}]}"#
+            )
+            .is_err()
+        );
+        // one source: the node view's and readiness's role lists are the roles body's
+        let view = NodeView::empty_host("nd_x".to_owned(), core(), None, dev());
+        let ours: Vec<_> = empty_host_roles()
+            .into_iter()
+            .map(|r| (r.role, r.assigned))
+            .collect();
+        let theirs: Vec<_> = view
+            .roles
+            .into_iter()
+            .map(|r| (r.role, r.assigned))
+            .collect();
+        assert_eq!(ours, theirs);
+        assert_eq!(roles_path("nd_x"), "/v1/system/nodes/nd_x/roles");
+        assert_eq!(services_path("nd_x"), "/v1/system/nodes/nd_x/services");
     }
 }

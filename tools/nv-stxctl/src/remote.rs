@@ -9,6 +9,9 @@
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
 //! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
 //!   from `GET /v1/readiness` (one extra request, same session);
+//! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
+//!   and `.../services`, the ID taken from readiness as for `node show`;
+//! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
@@ -47,10 +50,10 @@ use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
-use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH};
+use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
-use nv_stx_mgmt_api::node::NODES_PATH;
+use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_types::id::{ConsoleBindingId, NodeId, PackageUploadId};
 use rustls::pki_types::ServerName;
@@ -64,6 +67,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      api get <path>\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
+     node roles [<node_id>]\n          \
+     node services [<node_id>]\n          \
+     system health show\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
@@ -86,6 +92,11 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node footprint", "system.footprint.get"),
     ("node show", "discovery.readiness.get"),
     ("node show", "system.nodes.get"),
+    ("node roles", "discovery.readiness.get"),
+    ("node roles", "system.nodes.roles.list"),
+    ("node services", "discovery.readiness.get"),
+    ("node services", "system.nodes.services.list"),
+    ("system health show", "discovery.system_health.get"),
     ("plugins upload", "system.plugin_packages.uploads.create"),
     (
         "plugins upload",
@@ -140,6 +151,25 @@ pub(crate) enum Command {
     ApiGet(String),
     /// `node show [<node_id>]` (S6-R8): `GET /v1/system/nodes/{node_id}`; `None` reads the ID from `/v1/readiness`.
     NodeShow(Option<String>),
+    /// `node roles [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/roles`; `None` reads the ID from readiness.
+    NodeRoles(Option<String>),
+    /// `node services [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/services`; `None` reads the ID from
+    /// readiness.
+    NodeServices(Option<String>),
+    /// `system health show` (S6-R12): `GET /v1/system/health`.
+    SystemHealthShow,
+}
+
+impl Command {
+    /// A node verb without an ID (S6-R8, S6-R12): the same verb on `id`, which readiness named; `None` for any other.
+    fn on_node(&self, id: String) -> Option<Command> {
+        match self {
+            Command::NodeShow(None) => Some(Command::NodeShow(Some(id))),
+            Command::NodeRoles(None) => Some(Command::NodeRoles(Some(id))),
+            Command::NodeServices(None) => Some(Command::NodeServices(Some(id))),
+            _ => None,
+        }
+    }
 }
 
 /// `--output` (S6-R9; SEAM-17 §3.24.1): how a response body is printed.
@@ -200,7 +230,12 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::ApiGet(p) => Some(p.clone()),
         Command::BindingShow(id) => Some(format!("{CONSOLE_BINDINGS_PATH}/{id}")),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
+        Command::NodeRoles(Some(id)) => Some(roles_path(id)),
+        Command::NodeServices(Some(id)) => Some(services_path(id)),
+        Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
         Command::NodeShow(None)
+        | Command::NodeRoles(None)
+        | Command::NodeServices(None)
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_) => None,
@@ -303,6 +338,11 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["node", "footprint"], None) => Command::NodeFootprint,
         (["node", "show"], None) => Command::NodeShow(None),
         (["node", "show", id], None) => Command::NodeShow(Some(node_id(id)?)),
+        (["node", "roles"], None) => Command::NodeRoles(None),
+        (["node", "roles", id], None) => Command::NodeRoles(Some(node_id(id)?)),
+        (["node", "services"], None) => Command::NodeServices(None),
+        (["node", "services", id], None) => Command::NodeServices(Some(node_id(id)?)),
+        (["system", "health", "show"], None) => Command::SystemHealthShow,
         (["plugins", "upload", file], resume) => Command::Upload {
             file: PathBuf::from(file),
             resume: resume.map(upload_id).transpose()?,
@@ -317,7 +357,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         _ => {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
-                 `node footprint`, `node show [<node_id>]`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
+                 `node footprint`, `node show|roles|services [<node_id>]`, `system health show`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
@@ -579,11 +619,14 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         bearer: token.as_deref(),
         user_agent: USER_AGENT,
     };
-    // S6-R8: `node show` without an ID takes this node's ID from /v1/readiness first, on the same session
+    // S6-R8, S6-R12: a node verb without an ID takes this node's ID from /v1/readiness first, on the same session
     let command = match &r.command {
-        Command::NodeShow(None) => {
+        Command::NodeShow(None) | Command::NodeRoles(None) | Command::NodeServices(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
-                Ok(id) => Command::NodeShow(Some(id)),
+                Ok(id) => match r.command.on_node(id) {
+                    Some(c) => c,
+                    None => return EXIT_INTERNAL,
+                },
                 Err(code) => return code,
             }
         }
