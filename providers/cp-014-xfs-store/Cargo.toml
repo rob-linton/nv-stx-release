@@ -63,3 +63,10 @@ test = true
 name = "bed-pool-init"
 path = "examples/bed-pool-init/main.rs"
 test = true
+
+# S0.12 / WP-M0-12 task 3: the loop-image negative cases against CP-014's real open path (xfs-METHOD.md §3 row 3);
+# run on the card by tests/benchmarks/m0/runs/s012-t3-loop-negatives.sh. Test tooling, never packaged (INV-WS-50).
+[[example]]
+name = "pool-negatives"
+path = "examples/pool-negatives/main.rs"
+test = true
