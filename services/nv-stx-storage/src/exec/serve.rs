@@ -292,10 +292,18 @@ impl ExecHost {
         mut self,
         on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     ) -> Self {
-        if !on.is_empty() {
+        // the effective mode is visible at startup: the default, then each namespace that turned the check on, so a
+        // run that claims whole-object integrity can show it was ON (the SEAM-05 owner's condition on B2)
+        tracing::info!(
+            get_whole_digest.default = "off",
+            get_whole_digest.on_namespaces = on.len(),
+            "exec: the whole-object GET digest is OFF by default; record CRC-32C and identity checks stay on in every mode"
+        );
+        for ns in &on {
             tracing::info!(
-                namespaces = on.len(),
-                "exec: the whole-object GET digest is ON for some namespaces (PILOT profile switch)"
+                get_whole_digest.namespace = %ns,
+                get_whole_digest.mode = "on",
+                "exec: the whole-object GET digest is ON for this namespace (PILOT profile switch)"
             );
         }
         self.whole_digest_on = on;
