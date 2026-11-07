@@ -7,12 +7,15 @@
 //! under the mapping (no SIGBUS) or one of a size it did not agree to.
 
 #[cfg(feature = "ipc-relay")]
+pub use pool::SlotRead;
+#[cfg(feature = "ipc-relay")]
 pub(crate) use pool::{POOL_SEALS, PoolMap};
 
 #[cfg(feature = "ipc-relay")]
 mod pool {
     use core::ffi::c_void;
     use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicU32, Ordering};
     use std::os::fd::BorrowedFd;
 
     use rustix::fs::{FileType, SealFlags, fcntl_get_seals, fstat};
@@ -27,14 +30,54 @@ mod pool {
     /// A shared read-write mapping of a whole relay pool of `slots` slots of `slot_size` bytes; unmapped on drop. Only
     /// [`PoolMap::map`] builds one.
     ///
-    /// The mapping is shared with the peer process. The relay protocol (`local_ipc::relay`, SEAM-09 INV-TR-05/31)
-    /// gives each slot to one writer at a time: storage writes a slot only between its grant and its post, and the lb
-    /// reads it only between that post and the slot's next grant. This module enforces the bounds; the protocol
-    /// enforces the turns, and a peer that breaks it fences its whole session (the lb discards the pool).
+    /// **In this process** each slot has a turn ([`PoolMap::read`] hands out a [`SlotRead`] guard; [`PoolMap::write`] and
+    /// [`PoolMap::clear`] take the slot exclusively and refuse while any guard of it is alive), so no `&[u8]` this
+    /// module hands out is ever written through by this process: the safe API is sound in-process (nv-stx4's review M4,
+    /// 7 November 2026).
+    ///
+    /// **Across processes** the mapping is shared with the peer, which Rust cannot see. The relay protocol
+    /// (`local_ipc::relay`, SEAM-09 INV-TR-05/31) gives each slot to one writer at a time: storage writes a slot only
+    /// between its grant and its post, and the lb reads it only between that post and the slot's next grant. The lb
+    /// trusts storage, its admitted session peer, to keep those turns; a storage that broke them could tear the bytes
+    /// of its own windows (plain `u8`, sealed length: never a fault, never another stream's slot), and a post outside its
+    /// grant fences the relay.
     pub(crate) struct PoolMap {
         ptr: NonNull<u8>,
         len: usize,
         slot_size: usize,
+        /// Per slot: the count of live [`SlotRead`] guards, or [`WRITING`] while `write` or `clear` holds it.
+        turns: Box<[AtomicU32]>,
+    }
+
+    /// A slot's turn while this process writes it.
+    const WRITING: u32 = u32::MAX;
+
+    /// The first `n` bytes of one slot, read in place; the slot cannot be written by this process while this lives.
+    pub struct SlotRead<'a> {
+        bytes: &'a [u8],
+        turn: &'a AtomicU32,
+    }
+
+    impl core::ops::Deref for SlotRead<'_> {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            self.bytes
+        }
+    }
+
+    impl Drop for SlotRead<'_> {
+        fn drop(&mut self) {
+            self.turn.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    impl core::fmt::Debug for SlotRead<'_> {
+        // object payload: the length only
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("SlotRead")
+                .field("len", &self.bytes.len())
+                .finish()
+        }
     }
 
     // SAFETY:
@@ -101,10 +144,12 @@ mod pool {
                 )
             }?;
             let ptr = NonNull::new(p.cast::<u8>()).ok_or(std::io::ErrorKind::InvalidData)?;
+            let turns = (0..len / slot_size).map(|_| AtomicU32::new(0)).collect();
             Ok(PoolMap {
                 ptr,
                 len,
                 slot_size,
+                turns,
             })
         }
 
@@ -133,45 +178,73 @@ mod pool {
             Some(unsafe { self.ptr.as_ptr().add(at) })
         }
 
-        /// The first `n` bytes of `slot`; `None` when the slot does not exist or `n` is over the slot size.
-        pub(crate) fn read(&self, slot: u32, n: usize) -> Option<&[u8]> {
+        /// `slot`'s turn.
+        fn turn(&self, slot: u32) -> Option<&AtomicU32> {
+            self.turns.get(usize::try_from(slot).ok()?)
+        }
+
+        /// The first `n` bytes of `slot`, held as a [`SlotRead`]; `None` when the slot does not exist, `n` is over the
+        /// slot size, or this process is writing the slot right now.
+        pub(crate) fn read(&self, slot: u32, n: usize) -> Option<SlotRead<'_>> {
             let p = self.slot_ptr(slot, n)?;
+            let turn = self.turn(slot)?;
+            turn.fetch_update(Ordering::Acquire, Ordering::Relaxed, |t| {
+                (t < WRITING - 1).then_some(t + 1)
+            })
+            .ok()?;
             // SAFETY:
             //   ownership: the bytes are inside the one live mapping `self` owns.
             //   bounds: `slot_ptr` checked `n` against the slot; the memory is initialised (a memfd reads as zeros).
-            //   aliasing: the slot protocol has posted this slot to the reader, so no writer touches it until the
-            //     reader grants it again, after this slice is gone (a peer that breaks the turn is fenced).
+            //   aliasing: in this process, the reader count just taken keeps `write` and `clear` off the slot until the
+            //     guard drops; across processes, the relay protocol keeps storage off it until the lb grants it again
+            //     (the trust in storage is stated on `PoolMap`).
             //   lifetime: the slice borrows `self`; `drop` (which unmaps) needs `&mut self`, so none outlives it.
-            Some(unsafe { core::slice::from_raw_parts(p, n) })
+            let bytes = unsafe { core::slice::from_raw_parts(p, n) };
+            Some(SlotRead { bytes, turn })
         }
 
-        /// Copies `bytes` to the start of `slot`; `false` when the slot does not exist or `bytes` is over the slot.
+        /// Takes `slot` exclusively for this process, runs `f` on its start, and gives it back; `false` (nothing run)
+        /// when the slot does not exist, `n` is over it, or a [`SlotRead`] of it is alive.
+        fn exclusive(&self, slot: u32, n: usize, f: impl FnOnce(*mut u8)) -> bool {
+            let (Some(p), Some(turn)) = (self.slot_ptr(slot, n), self.turn(slot)) else {
+                return false;
+            };
+            if turn
+                .compare_exchange(0, WRITING, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                return false;
+            }
+            f(p);
+            turn.store(0, Ordering::Release);
+            true
+        }
+
+        /// Copies `bytes` to the start of `slot`; `false` when the slot does not exist, `bytes` is over the slot, or a
+        /// [`SlotRead`] of it is alive.
         pub(crate) fn write(&self, slot: u32, bytes: &[u8]) -> bool {
-            let Some(p) = self.slot_ptr(slot, bytes.len()) else {
-                return false;
-            };
-            // SAFETY:
-            //   ownership: the destination is inside the mapping `self` owns; `bytes` is the caller's own slice.
-            //   bounds: `slot_ptr` checked `bytes.len()` against the slot.
-            //   aliasing: `bytes` is process memory outside the mapping's slot (no overlap); the slot is granted to this
-            //     writer, so no reader holds a slice of it.
-            //   lifetime: the copy completes before the call returns.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
-            true
+            self.exclusive(slot, bytes.len(), |p| {
+                // SAFETY:
+                //   ownership: the destination is inside the mapping `self` owns; `bytes` is the caller's own slice.
+                //   bounds: `exclusive` checked `bytes.len()` against the slot (`slot_ptr`).
+                //   aliasing: `bytes` is process memory outside the mapping (no overlap); `exclusive` holds the slot's
+                //     turn, so no `SlotRead` of it is alive in this process.
+                //   lifetime: the copy completes before the turn is given back.
+                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len()) };
+            })
         }
 
-        /// Zeroes all of `slot`; `false` when the slot does not exist.
+        /// Zeroes all of `slot`; `false` when the slot does not exist or a [`SlotRead`] of it is alive.
         pub(crate) fn clear(&self, slot: u32) -> bool {
-            let Some(p) = self.slot_ptr(slot, self.slot_size) else {
-                return false;
-            };
-            // SAFETY:
-            //   ownership: the slot is inside the mapping `self` owns.
-            //   bounds: one whole slot, checked by `slot_ptr`.
-            //   aliasing: the slot is between owners (released, not yet granted), so no one else touches it.
-            //   lifetime: the write completes before the call returns.
-            unsafe { core::ptr::write_bytes(p, 0, self.slot_size) };
-            true
+            let n = self.slot_size;
+            self.exclusive(slot, n, |p| {
+                // SAFETY:
+                //   ownership: the slot is inside the mapping `self` owns.
+                //   bounds: one whole slot, checked by `exclusive` (`slot_ptr`).
+                //   aliasing: `exclusive` holds the slot's turn, so no `SlotRead` of it is alive in this process.
+                //   lifetime: the write completes before the turn is given back.
+                unsafe { core::ptr::write_bytes(p, 0, n) };
+            })
         }
     }
 
@@ -180,7 +253,7 @@ mod pool {
             // SAFETY:
             //   ownership: the exact range `map` created, owned by `self` and unmapped here once.
             //   bounds: `ptr` and `len` are `mmap`'s own result and argument, unchanged.
-            //   aliasing: no slice of the mapping is alive (`read` borrows `self`, and this is `&mut self`).
+            //   aliasing: no slice of the mapping is alive (`SlotRead` borrows `self`, and this is `&mut self`).
             //   lifetime: after this call nothing refers to the range; `self` is being dropped.
             let _ = unsafe { munmap(self.ptr.as_ptr().cast::<c_void>(), self.len) };
         }

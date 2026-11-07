@@ -19,7 +19,7 @@
 use std::sync::{Arc, Mutex};
 
 use nv_stx_rpc::proto::exec as px;
-use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool};
+use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool, SlotRead};
 
 /// The slots of an lb pool: 16 × 256 KiB = 4 MiB per exec session (storage serves one exec request per session at a
 /// time, so one stream holds them all, 16 windows in flight as the inline path's event credits allowed).
@@ -145,9 +145,10 @@ impl Relay {
         Some(*g)
     }
 
-    /// The first `len` bytes of `slot` (empty when out of the pool's bounds).
-    pub(crate) fn bytes(&self, slot: u32, len: usize) -> &[u8] {
-        self.pool.read(slot, len).unwrap_or_default()
+    /// The first `len` bytes of `slot`, read in place (`None` out of the pool's bounds); the lb cannot clear the slot
+    /// while the read lives.
+    pub(crate) fn bytes(&self, slot: u32, len: usize) -> Option<SlotRead<'_>> {
+        self.pool.read(slot, len)
     }
 
     fn fence(&self, why: &'static str) -> Fenced {
@@ -221,7 +222,7 @@ impl StreamSlots {
     }
 
     /// The first `len` bytes of `slot`, after [`StreamSlots::on_posted`] accepted them.
-    pub(crate) fn bytes(&self, slot: u32, len: usize) -> &[u8] {
+    pub(crate) fn bytes(&self, slot: u32, len: usize) -> Option<SlotRead<'_>> {
         self.relay.bytes(slot, len)
     }
 
@@ -337,7 +338,7 @@ mod tests {
         let (slot, len) = s
             .on_posted(&post(seq0, r0.slot, r0.owner_gen, 5))
             .expect("granted");
-        assert_eq!(s.bytes(slot, len), b"hello");
+        assert_eq!(&*s.bytes(slot, len).expect("read"), b"hello");
         let again = refs(&s.regrant(&[slot]).expect("regrant"));
         assert_eq!(again[0].0, 2, "the next window after the two granted");
         assert_eq!(again[0].1.slot, r0.slot);
@@ -405,14 +406,18 @@ mod tests {
         let (slot, len) = b
             .on_posted(&post(gb[0].0, gb[0].1.slot, gb[0].1.owner_gen, 3))
             .expect("B's window");
-        assert_eq!(b.bytes(slot, len), b"bee");
-        assert!(b.bytes(slot, 4096)[3..].iter().all(|x| *x == 0));
+        assert_eq!(&*b.bytes(slot, len).expect("read"), b"bee");
+        assert!(
+            b.bytes(slot, 4096).expect("read")[3..]
+                .iter()
+                .all(|x| *x == 0)
+        );
         b.finish();
         // the same namespace again: no clear (the generation alone moves on)
         let mut b2 = r.take(1, B).expect("the slot, for B again");
         let g2 = refs(&b2.initial_grants().expect("grant"));
         assert!(g2[0].1.owner_gen > gb[0].1.owner_gen);
-        assert_eq!(b2.bytes(slot, 3), b"bee");
+        assert_eq!(&*b2.bytes(slot, 3).expect("read"), b"bee");
     }
 
     // a stream dropped after its grant without storage's terminal frame retires its slots: they are never granted

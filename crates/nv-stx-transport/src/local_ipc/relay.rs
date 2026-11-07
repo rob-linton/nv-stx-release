@@ -19,6 +19,8 @@ use rustix::fs::{
     MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, ftruncate, memfd_create,
 };
 
+/// A slot read in place ([`RelayPool::read`]).
+pub use crate::buffer::raw::SlotRead;
 use crate::buffer::raw::{POOL_SEALS, PoolMap};
 
 /// One slot: the lb's GET plan window (256 KiB, #1137's `PLAN_WINDOW`).
@@ -167,19 +169,21 @@ impl RelayPool {
         self.map.slot_size()
     }
 
-    /// The first `len` bytes of `slot` (the lb, after storage posted it); `None` for a slot that does not exist or a
-    /// `len` over the slot.
-    pub fn read(&self, slot: u32, len: usize) -> Option<&[u8]> {
+    /// The first `len` bytes of `slot` (the lb, after storage posted it), read in place and held as a [`SlotRead`]:
+    /// this process cannot write or clear the slot while it lives. `None` for a slot that does not exist, a `len` over
+    /// the slot, or a slot this process is writing right now.
+    pub fn read(&self, slot: u32, len: usize) -> Option<SlotRead<'_>> {
         self.map.read(slot, len)
     }
 
-    /// Writes `bytes` to the start of `slot` (storage, under a grant); `false` for a slot that does not exist or bytes
-    /// over the slot.
+    /// Writes `bytes` to the start of `slot` (storage, under a grant); `false` for a slot that does not exist, bytes
+    /// over the slot, or a slot this process holds a [`SlotRead`] of.
     pub fn write(&self, slot: u32, bytes: &[u8]) -> bool {
         self.map.write(slot, bytes)
     }
 
-    /// Zeroes `slot` (the lb, before the slot is granted to another namespace); `false` for a slot that does not exist.
+    /// Zeroes `slot` (the lb, before the slot is granted to another namespace); `false` for a slot that does not exist
+    /// or one this process holds a [`SlotRead`] of.
     pub fn clear(&self, slot: u32) -> bool {
         self.map.clear(slot)
     }
@@ -198,7 +202,7 @@ mod tests {
         let storage = RelayPool::adopt(fd, 4).unwrap();
         let bytes: Vec<u8> = (0..SLOT_SIZE as u32).map(|i| (i % 251) as u8).collect();
         assert!(storage.write(3, &bytes));
-        assert_eq!(lb.read(3, SLOT_SIZE).unwrap(), &bytes[..]);
+        assert_eq!(&*lb.read(3, SLOT_SIZE).unwrap(), &bytes[..]);
         // the neighbours are untouched (each slot is its own range)
         assert!(lb.read(2, SLOT_SIZE).unwrap().iter().all(|b| *b == 0));
         // clear: the next owner reads zeros where the last one wrote
@@ -219,6 +223,26 @@ mod tests {
         assert!(!p.write(1, &vec![0u8; SLOT_SIZE + 1]));
         assert!(!p.clear(2));
         assert!(p.read(1, SLOT_SIZE).is_some());
+    }
+
+    // nv-stx4's review M4: DENY: while a read of a slot is held, this process can neither write nor clear it (no
+    // `&[u8]` it handed out is written through); ALLOW: once the read drops, both work, and other slots never wait
+    #[test]
+    fn a_held_read_keeps_this_process_from_writing_its_slot() {
+        let p = RelayPool::create(2).unwrap();
+        assert!(p.write(0, b"first"));
+        let held = p.read(0, 5).unwrap();
+        assert!(!p.write(0, b"other"), "a write under a live read");
+        assert!(!p.clear(0), "a clear under a live read");
+        assert!(p.write(1, b"slot 1 is free"), "another slot");
+        let again = p.read(0, 5).unwrap();
+        assert_eq!(&*held, b"first");
+        drop(held);
+        assert!(!p.write(0, b"other"), "one read still held");
+        drop(again);
+        assert!(p.write(0, b"other"));
+        assert_eq!(&*p.read(0, 5).unwrap(), b"other");
+        assert!(p.clear(0));
         assert!(matches!(RelayPool::create(0), Err(RelayError::Slots)));
         assert!(matches!(
             RelayPool::create(MAX_SLOTS + 1),
