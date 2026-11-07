@@ -62,6 +62,10 @@ pub const BOOT_SCANNED: &[&str] = &[
 /// The core's systemd preset (SEAM-19 INV-DEP-01): every nv-stx unit is `disable`d, so a preset policy or first-boot
 /// `systemctl preset-all` can never enable one (#437 review N2).
 pub const PRESET_PATH: &str = "/usr/lib/systemd/system-preset/90-nv-stx.preset";
+/// The built-in trust anchors' source, relative to `packaging/core` (WP-D0-02 task 4): the shipped pre-release policy.
+pub const BUILTIN_TRUST_SOURCE: &str = "../trust/pre-release.trust-policy.json";
+/// Where the package installs them, under [`SHARE_DIR`] (the agent's `BUILTIN_TRUST_POLICY`).
+pub const BUILTIN_TRUST_REL: &str = "trust/policy.json";
 
 /// The three core binaries: (binary, Cargo package).
 pub const CORE_BINARIES: [(&str, &str); 3] = [
@@ -288,6 +292,12 @@ pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
             "tmpfiles.d/nv-stx.conf",
             format!("{SHARE_DIR}/tmpfiles.d/nv-stx.conf"),
         ),
+        // WP-D0-02 task 4 (SEAM-19 §3.15): the built-in trust anchors, the shipped pre-release policy byte for byte.
+        // The agent verifies later packages with them when no operator policy is provisioned in /etc/nv-stx/trust/
+        (
+            BUILTIN_TRUST_SOURCE,
+            format!("{SHARE_DIR}/{BUILTIN_TRUST_REL}"),
+        ),
     ] {
         e.push(Entry::File {
             path: dst,
@@ -394,6 +404,8 @@ fn tree_binding(root: &Path, rev: &str, epoch: u64) -> Findings {
         "--untracked-files=all",
         "--",
         "packaging/core",
+        // the built-in trust anchors come from packaging/trust (WP-D0-02 task 4)
+        "packaging/trust",
     ]);
     let ts = git(&["log", "-1", "--format=%ct", rev]).and_then(|s| s.trim().parse().ok());
     check_tree_binding(rev, head.as_deref(), porcelain.as_deref(), ts, epoch)
@@ -740,6 +752,7 @@ pub(crate) mod tests {
             "/usr/lib/nv-stx/core/share/bom/c2bd9cecdb0b1619f4f294a9ed9af161e515ad2056083b087ee421cf4ceb626a.json",
             "/usr/lib/nv-stx/core/share/sysusers.d/nv-stx.conf",
             "/usr/lib/nv-stx/core/share/tmpfiles.d/nv-stx.conf",
+            "/usr/lib/nv-stx/core/share/trust/policy.json",
             "/usr/lib/systemd/system-preset/90-nv-stx.preset",
             "/usr/lib/systemd/system/nv-stx-agent.service",
             "/usr/lib/systemd/system/nv-stx-helper.path",
@@ -759,6 +772,15 @@ pub(crate) mod tests {
                 .iter()
                 .any(|p| p.contains("release.json") || p.contains("release.dsse")),
             "no release manifest in the .deb (SEAM-19 0.21)"
+        );
+        // WP-D0-02 task 4: the built-in trust anchors are the shipped pre-release policy byte for byte
+        let shipped = std::fs::read(packaging().join(BUILTIN_TRUST_SOURCE)).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e, Entry::File { path, bytes, .. }
+                if path == "/usr/lib/nv-stx/core/share/trust/policy.json" && *bytes == shipped)),
+            "the built-in anchors are packaging/trust/pre-release.trust-policy.json"
         );
         // the §3.9 modes (SEAM-19): the three binaries 0555, every other file 0444
         for e in &entries {
@@ -843,6 +865,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("systemd/nv-stx-agent.service"), b"[Unit]\n").unwrap();
+        // the built-in trust anchors sit beside packaging/core, as packaging/trust does in the repository
+        let trust = dir.join(BUILTIN_TRUST_SOURCE);
+        std::fs::create_dir_all(trust.parent().unwrap()).unwrap();
+        std::fs::write(trust, b"x").unwrap();
     }
 
     /// SEAM-19 INV-DEP-01 (#437 review B2, N2): the real package installs nothing in a boot-scanned directory, the

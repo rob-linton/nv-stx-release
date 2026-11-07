@@ -2257,3 +2257,115 @@ fn a_session_completes_only_under_the_mode_it_was_reserved_under() {
     assert_eq!(v["state"], "verified", "{v}");
     assert_eq!(staged(&d.0), vec![GENERIC_DIGEST.to_owned()]);
 }
+
+/// The pre-release policy `xtask package-core` bakes into the core package (WP-D0-02 task 4).
+fn shipped_anchors() -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/trust/pre-release.trust-policy.json"),
+    )
+    .unwrap()
+}
+
+/// WP-D0-02 task 4 (SEAM-19 §3.15). ALLOW: with no operator policy the built-in anchors are the policy, in any build.
+#[test]
+fn builtin_anchors_apply_when_no_operator_policy_exists() {
+    let d = tmp("builtin-allow");
+    let builtin = d.0.join("share/trust/policy.json");
+    fs::create_dir_all(builtin.parent().unwrap()).unwrap();
+    fs::write(&builtin, shipped_anchors()).unwrap();
+    let operator = d.0.join("etc/trust/policy.json");
+    let p = load_trust(&operator, Some(&builtin)).expect("the built-in anchors");
+    assert_eq!(
+        p.policy_class,
+        nv_stx_package::trust::PolicyClass::PreRelease
+    );
+    assert!(
+        p.roots
+            .iter()
+            .any(|k| k.key_id == "nvstx-prerelease-root-2026-11"),
+        "{:?}",
+        p.roots.iter().map(|k| &k.key_id).collect::<Vec<_>>()
+    );
+    // no operator policy and no built-in anchors: no policy (production then refuses at step 10)
+    assert!(load_trust(&operator, None).is_none());
+    assert!(load_trust(&operator, Some(&d.0.join("absent.json"))).is_none());
+}
+
+/// DENY: an operator policy that exists always decides, so a damaged one fails closed and never falls back to the
+/// built-in anchors. PRESERVE: a readable operator policy is the one used even when the built-in anchors exist.
+#[test]
+fn an_operator_policy_overrides_the_builtin_anchors_and_never_falls_back() {
+    let d = tmp("builtin-deny");
+    let builtin = d.0.join("builtin.json");
+    fs::write(&builtin, shipped_anchors()).unwrap();
+    let operator = d.0.join("operator.json");
+    fs::write(&operator, b"{ not a policy").unwrap();
+    assert!(load_trust(&operator, Some(&builtin)).is_none());
+    // a directory where the policy file should be is unreadable, not absent: still no fallback
+    let dir = d.0.join("operator-dir");
+    fs::create_dir_all(&dir).unwrap();
+    assert!(load_trust(&dir, Some(&builtin)).is_none());
+    // PRESERVE: a valid operator policy is chosen over garbage built-in anchors
+    fs::write(&operator, shipped_anchors()).unwrap();
+    fs::write(&builtin, b"garbage").unwrap();
+    assert!(load_trust(&operator, Some(&builtin)).is_some());
+}
+
+/// DENY (SEAM-19 INV-DEP-52): built-in anchors of the fixture class are dropped by a default build like an operator
+/// fixture policy, so baking the wrong file into a package cannot make a card trust the fixture key.
+#[cfg(not(feature = "bed-probe-root"))]
+#[test]
+fn fixture_class_builtin_anchors_are_dropped_in_a_default_build() {
+    let d = tmp("builtin-fixture");
+    let builtin = d.0.join("policy.json");
+    fs::write(&builtin, fixture("policy-fixture.json")).unwrap();
+    assert!(load_trust(&d.0.join("absent.json"), Some(&builtin)).is_none());
+}
+
+/// The upload route verifies under the built-in anchors when the state has no trust policy. The fixture key needs a
+/// fixture-class policy, which only a `bed-probe-root` build honours.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn an_upload_verifies_under_the_builtin_anchors() {
+    let d = tmp("builtin-upload");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.0.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store;
+    let share = d.0.join("share");
+    fs::create_dir_all(share.join("trust")).unwrap();
+    fs::write(
+        share.join(BUILTIN_TRUST_REL),
+        fixture("policy-fixture.json"),
+    )
+    .unwrap();
+    let packages = d.0.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let p = PackageHost::open(
+        &packages,
+        d.0.join("trust/policy.json"),
+        card_facts(),
+        NOW_MS,
+        Arc::clone(&j),
+    )
+    .unwrap()
+    .with_builtin_trust(share.join(BUILTIN_TRUST_REL));
+    let h = Arc::new(
+        ClaimHost::open(j, node(), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_packages(Some(Arc::new(p))),
+    );
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let v = upload(
+        &h,
+        &admin,
+        "ik_builtin_trust_012",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+        &artifact,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(v["verification"]["signature_status"], "verified");
+}

@@ -457,6 +457,13 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     .await
     .ok()
     .map(std::sync::Arc::new);
+    #[cfg(feature = "bed-probe-root")]
+    let share = a
+        .preset_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(preset::PRODUCTION_SHARE_DIR));
+    #[cfg(not(feature = "bed-probe-root"))]
+    let share = PathBuf::from(preset::PRODUCTION_SHARE_DIR);
     let claim_host = claim_host
         .with_packages(mgmt::package::open_for_node(
             bed_state,
@@ -464,6 +471,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             now.saturating_mul(1000),
             node.journal.clone(),
             devmode.clone(),
+            &share,
         ))
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
