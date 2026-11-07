@@ -400,6 +400,43 @@
           }
         }
       },
+      "NodeTopology": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
+        "required": ["node_id", "authority_scope", "instance_label", "deployment_profile", "tags", "tag_status", "tag_source"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "instance_label": { "type": "string" },
+          "deployment_profile": { "type": "string", "enum": ["bluefield", "generic-host"] },
+          "tags": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["site", "rack", "server", "power_domain"],
+            "properties": {
+              "site": { "type": ["string", "null"] },
+              "rack": { "type": ["string", "null"] },
+              "server": { "type": ["string", "null"] },
+              "power_domain": { "type": ["string", "null"] }
+            }
+          },
+          "tag_status": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["state"],
+            "properties": {
+              "state": { "type": "string", "enum": ["missing", "unvalidated"] },
+              "fields": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "enum": ["site", "rack", "server"] }
+              }
+            }
+          },
+          "tag_source": { "type": "string", "enum": ["node_config"] }
+        }
+      },
       "SystemHealth": {
         "type": "object",
         "additionalProperties": false,

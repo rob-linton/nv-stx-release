@@ -495,6 +495,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.roles.list" => node_roles(&params, &session, host),
         "system.nodes.services.list" => node_services(&params, &session, host),
         "system.nodes.resource_ownership.get" => node_resource_ownership(&params, &session, host),
+        // node.toml's label and tags (SEAM-11 §3.6), self only, for node.admin only
+        "system.nodes.topology.get" => node_topology(&params, &session, host),
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
@@ -630,6 +632,41 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
         Ok(own) => json_200(&node::NodeServices::empty_host(own)),
         Err(a) => a,
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/topology` (SEAM-17 §3.12; SEAM-11 §3.6 view v1): node.toml's label and placement
+/// tags as declared, self only at node.admin, with no entity tag. No node configuration attached is 503, never
+/// invented tags (SEAM-17 INV-MGT-34).
+fn node_topology(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(source) = host.topology.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&topology_view(own, source))
+}
+
+/// The view v1 of node.toml's label and tags: the tag status and source are the mgmt-api's
+/// (`nv_stx_mgmt_api::topology`), so every wire word lives there.
+fn topology_view(
+    node_id: String,
+    source: &super::local::NodeTopologySource,
+) -> nv_stx_mgmt_api::topology::NodeTopologyView {
+    use nv_stx_mgmt_api::topology::{NodeTopologyView, TopologyTagsView};
+    let t = &source.tags;
+    NodeTopologyView::from_node_config(
+        node_id,
+        source.instance_label.clone(),
+        source.deployment_profile.as_str().to_owned(),
+        TopologyTagsView {
+            site: t.site.clone(),
+            rack: t.rack.clone(),
+            server: t.server.clone(),
+            power_domain: t.power_domain.clone(),
+        },
+    )
 }
 
 /// `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-17 §3.12, §3.20; SEAM-26 §3.26 view v1): the node's

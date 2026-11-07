@@ -314,6 +314,51 @@
         "required": ["node_id", "services"],
         "type": "object"
       },
+      "NodeTopology": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "deployment_profile": { "enum": ["bluefield", "generic-host"], "type": "string" },
+          "instance_label": { "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "tag_source": { "enum": ["node_config"], "type": "string" },
+          "tag_status": {
+            "additionalProperties": false,
+            "properties": {
+              "fields": {
+                "items": { "enum": ["site", "rack", "server"], "type": "string" },
+                "minItems": 1,
+                "type": "array"
+              },
+              "state": { "enum": ["missing", "unvalidated"], "type": "string" }
+            },
+            "required": ["state"],
+            "type": "object"
+          },
+          "tags": {
+            "additionalProperties": false,
+            "properties": {
+              "power_domain": { "type": ["string", "null"] },
+              "rack": { "type": ["string", "null"] },
+              "server": { "type": ["string", "null"] },
+              "site": { "type": ["string", "null"] }
+            },
+            "required": ["site", "rack", "server", "power_domain"],
+            "type": "object"
+          }
+        },
+        "required": [
+          "node_id",
+          "authority_scope",
+          "instance_label",
+          "deployment_profile",
+          "tags",
+          "tag_status",
+          "tag_source"
+        ],
+        "type": "object"
+      },
       "NodeView": {
         "additionalProperties": false,
         "description": "GET /v1/system/nodes/{node_id} (SEAM-17 §3.12 node routes, self only), trimmed v1 (S1.6 S6-R7): nv-stx-mgmt-api `node::NodeView`. `platform` is null, with `platform_unavailable_reason`, when the agent holds no platform facts",
@@ -1420,6 +1465,42 @@
         "security": [{ "session": [] }],
         "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.services.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/topology": {
+      "get": {
+        "operationId": "system.nodes.topology.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeTopology" } }
+            },
+            "description": "The node's topology tags"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's placement tags as its node.toml declares them (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): the card's instance label, the deployment profile, the site, rack, server and power_domain tags (null when unset), the tag status (missing with the unset site, rack or server, else unvalidated) and the tag source node_config. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented tags. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.topology.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
