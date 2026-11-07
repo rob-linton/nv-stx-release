@@ -524,6 +524,20 @@ def s3load(argv):
     v = {argv[i]: argv[i + 1] for i in range(len(argv) - 1) if argv[i].startswith("--")}
     mode, size = v.get("--mode", "get"), int(v.get("--size", "0"))
     n = int(v.get("--objects", "1"))
+    if modes().get("s3load_bytes") and mode != "populate":
+        # crediting by bytes (RDMA R4): 4 ops complete in the window, 5 ops' worth of bytes fall inside it, 6 ops
+        # are verified in all (two finish after it), and the link counters carry the 6 at the stub's overhead
+        secs = float(v.get("--window-s", "1"))
+        print(json.dumps({"kind": "s3load.window", "index": 0, "mode": mode, "size": size,
+                          "gb_per_s": 4 * size / secs / 1e9, "credited_objects": 4, "credited_bytes": 4 * size,
+                          "prorated_bytes": 5 * size, "prorated_gb_per_s": 5 * size / secs / 1e9, "refused": {}}))
+        print(json.dumps({"kind": "s3load.summary", "mode": mode, "size": size, "credited_objects": 4,
+                          "prorated_bytes": 5 * size, "verified_bytes": 6 * size, "refused": {},
+                          "product_failure": False}))
+        netdev_add(rx=6 * size * OVERHEAD) if mode == "put" else netdev_add(tx=6 * size * OVERHEAD)
+        if mode == "put":
+            disk_add(write_b=6 * size)
+        return 0
     print(json.dumps({"kind": "s3load.window", "index": 0, "mode": mode, "size": size, "gb_per_s": 1.0,
                       "credited_objects": n, "refused": {}}))
     print(json.dumps({"kind": "s3load.summary", "mode": mode, "size": size, "credited_objects": n, "refused": {},

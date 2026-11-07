@@ -156,6 +156,9 @@ pub struct Report {
     pub late_ops: u64,
     /// The windows' `prorated_bytes`, summed.
     pub prorated_bytes: u64,
+    /// Every credited op's bytes, whatever window (or none) it falls in: warm-up and late ops included, refused and
+    /// withdrawn ops never. What the link counters around the whole run should carry (the G1 driver's oracle).
+    pub verified_bytes: u64,
     /// Milliseconds from the run's start to its first completed op (any outcome), or `None` with no op: the first
     /// connect, TLS handshake and request together. It settles a stall like train-20261104T014043Z's from the record.
     pub first_completion_ms: Option<f64>,
@@ -939,6 +942,7 @@ fn tally(
         if !matches!((&o.outcome, withdrawn.get(&o.i)), (Ok(()), None)) {
             continue;
         }
+        rep.verified_bytes += cfg.size;
         let d = o.end.saturating_duration_since(o.start).as_secs_f64();
         if d == 0.0 {
             if let Some(s) = slot(o).and_then(|k| share.get_mut(k)) {
@@ -1103,6 +1107,8 @@ mod tests {
         let r = tally(&ops, &timed_cfg(), true, t0, 0.0, &withdrawn);
         assert_eq!(shares(&r), [1000, 1667], "{r:?}");
         assert_eq!(r.prorated_bytes, 2667);
+        // every credited op whole, wherever it falls: ops 0, 3, 4 and 5 (never 1, refused, or 2, withdrawn)
+        assert_eq!(r.verified_bytes, 4000);
         assert!(
             (r.windows[1].prorated_gb_per_s - (500.0 + 1000.0 / 6.0 + 1000.0) / 0.25 / 1e9).abs()
                 < 1e-15
