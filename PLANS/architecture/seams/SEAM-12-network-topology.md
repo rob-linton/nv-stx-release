@@ -577,7 +577,7 @@ pub trait EgressPolicy: Send + Sync {
 
 [PROPOSED] (#1122, lane nv-stx3) **E-01 widening: the card's pre-auth create on `console.api`. [PROPOSED]** The card dials the console before it has a management credential (no client certificate), under these conditions:
 
-- **Exact allowlist:** `POST /v1/system/device-authorizations` (create), plus `POST /v1/system/device-authorizations/{dz}/redeem` (declared only; it lands in slice 2b). Any other method or path is refused before a socket is opened.
+- **Exact allowlist:** `POST /v1/system/device-authorizations` (create), plus `POST /v1/system/device-authorizations/{dz}/redeem` (live since slice 3b, #1153: `console_contact.rs` `redeem`, SEAM-23 §3.4.4; chunk 8 review MED). Any other method or path is refused before a socket is opened.
 - **TLS:** TLS 1.3 only, no 0-RTT, no resumption. SNI and the SAN check use the pinned console identity.
 - **Trust:** the pinned anchor must be in the presented chain, and the SPKI pin is checked when present. System roots are never used.
 - **HTTP:** no redirects (a 3xx is refused). The proxy environment variables are ignored. Transfer-Encoding and a bad or duplicate Content-Length are refused. The response body is capped at 16 KiB, in a zeroizing buffer.
