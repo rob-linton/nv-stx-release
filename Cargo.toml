@@ -214,6 +214,12 @@ url                 = { version = "=2.5.8", default-features = false, features =
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.
 # 1.1.5 (2026-09-16).
 rustix        = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
+# Operator q44 R-C (7 Nov 2026 20:07; XO-approved deny review): kTLS on the lb's `lb.s3` connections. nix 0.29's safe
+# setsockopt wrappers `TcpUlp`, `TcpTlsTx`, `TcpTlsRx` and `TlsCryptoInfo` hand rustls's extracted traffic keys to the
+# kernel; rustix has no `TLS_TX` crypto-info setter. The close_notify alert needs a `TLS_SET_RECORD_TYPE` control
+# message neither crate sends, so the lb's `serve::ktls` makes one `libc::sendmsg` through nix's re-export (its one
+# allowlisted unsafe module, XO ruling (b) of 7 Nov 2026). Confined to nv-stx-lb.
+nix           = { version = "=0.29.0", default-features = false, features = ["socket", "net"] }
 # Concurrency model checker for the SEAM-10 registered-memory lifecycle (WP-M0-09 task 1 part B3b): a
 # dev-dependency of nv-stx-nvidia only, never in a release graph. The loom chain was already in Cargo.lock and
 # dependency-policy.toml [library] (WP-M0-14, cfg(loom) entries) at these versions.

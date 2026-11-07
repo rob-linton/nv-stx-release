@@ -2,7 +2,8 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! Bodies arrive with the work packages that own this crate.
-#![forbid(unsafe_code)]
+// SEAM-01 INV-WS-05: `serve::ktls` is this crate's one allowlisted unsafe module (XO ruling on R-C, 7 Nov 2026)
+#![deny(unsafe_code)]
 
 // D36 D7: the SEAM-07 §3.6.4 SigningKeyProvider; the S3 front end (WP-D0-16 P5-3d-2, `pipeline`) wires it into CP-021
 #[cfg_attr(

@@ -30,6 +30,9 @@ crate = [
   { name = "nv-stx-cp-015-nvidia-transport", policy = "restricted", modules = ["native_mem"], owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
   # the cuObject direct-client provider's dlopened rdma-core verbs and their struct mirrors (XO ruling (b), 7 Nov 2026):
   { name = "nv-stx-cuobject-rdma", policy = "restricted", modules = ["verbs"],       owner-seam = "SEAM-09", qualification = "CT-TR-*" },
+  # operator q44 R-C, XO ruling (b) of 7 Nov 2026: the kTLS close_notify alert, one `libc::sendmsg` with a SOL_TLS
+  # `TLS_SET_RECORD_TYPE` control message (nix and rustix have no safe sender for it; RFC 8446 §6.1):
+  { name = "nv-stx-lb",            policy = "restricted", modules = ["serve::ktls"],    owner-seam = "SEAM-01", qualification = "CT-S3-50" },
   # (SEAM-01 0.18) the test-only counting allocator, a single-purpose crate; T layer, dev-dependency only, never in
   # a release graph:
   { name = "nv-stx-alloc-count",   policy = "restricted", modules = ["counting"],       owner-seam = "SEAM-01", qualification = "CT-WS-56" },

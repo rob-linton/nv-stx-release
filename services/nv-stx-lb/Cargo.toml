@@ -54,6 +54,7 @@ bed-file-identity = [
   "dep:tokio-rustls",
   "dep:rustls-webpki",
   "dep:tracing-subscriber",
+  "dep:nix",
 ]
 
 [dependencies]
@@ -98,7 +99,7 @@ serde = { workspace = true }
 tracing = { workspace = true }
 # WP-D0-16 P5-3c-1, `bed-file-identity` only: the PEM decoding of the bed's service certificate chain and PKCS#8 key
 # (rustls's re-export of rustls-pki-types; [library]), and the O_NOFOLLOW open and fstat of the private files (rustix
-# `fs`, as nv-stx-agent's updater-journal reader; never `libc`, and this crate stays forbid(unsafe_code))
+# `fs`, as nv-stx-agent's updater-journal reader; never `libc`: the crate's one unsafe call is `serve::ktls`'s sendmsg)
 rustls = { workspace = true, optional = true }
 # WP-D0-16 P5-3d-2: rustix `time` for the S3 front end's `BoottimeClock` (`clock_gettime(CLOCK_BOOTTIME)`, the clock
 # SEAM-06 `MonotonicClock` names); rustix is optional and only `bed-file-identity` enables it, so the feature is
@@ -121,6 +122,10 @@ tokio-rustls = { workspace = true, optional = true }
 rustls-webpki = { workspace = true, optional = true }
 # The bed's stderr log, `bed-file-identity` only (XO ruling, 6 November 2026; [library], confined to lb and storage)
 tracing-subscriber = { workspace = true, optional = true }
+# Operator q44 R-C, `bed-file-identity` only (the `lb.s3` listener's builds): kTLS after the rustls handshake
+# (`serve::ktls`): nix's safe `TCP_ULP`/`TLS_TX`/`TLS_RX` setsockopt wrappers ([library], confined to nv-stx-lb), and
+# its `libc` re-export for the one `sendmsg` that sends close_notify (XO ruling (b), 7 Nov 2026; `unsafe-modules` below)
+nix = { workspace = true, optional = true }
 
 # D35 CT-FFI-11 (generic host): the native-absence oracle for the bin unit test and tests/ct_ffi_11_artifact.rs.
 [dev-dependencies]
@@ -154,7 +159,7 @@ seams-owned    = []
 seams-consumed = ["SEAM-02", "SEAM-03", "SEAM-06", "SEAM-07", "SEAM-08", "SEAM-09", "SEAM-11", "SEAM-12", "SEAM-13", "SEAM-14", "SEAM-15", "SEAM-16", "SEAM-17", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-21", "SEAM-25"]
 layer          = "service"
 role           = "service"
-unsafe-policy  = "forbid"
-unsafe-modules = []
+unsafe-policy  = "restricted"
+unsafe-modules = ["serve::ktls"]
 targets        = ["card"]
 owner          = "framework"

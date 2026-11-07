@@ -24,7 +24,8 @@ use super::warn_gate::WarnGate;
 use super::{ConnFacts, Pipeline, Streamed, render};
 use crate::serve::LB_S3_NAME;
 use crate::serve::gate::{ConnPermit, Gate, Limits};
-use crate::serve::respond::{self, HEAD_MAX, Head, Outcome, Tls, drain, head_outcome, read_head};
+use crate::serve::ktls::{self, S3Stream};
+use crate::serve::respond::{self, HEAD_MAX, Head, Outcome, drain, head_outcome, read_head};
 
 /// How a front-end connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +110,7 @@ pub(crate) fn source_of(peer: SocketAddr) -> SourceAddr {
 }
 
 /// Waits for the next request's first byte. `Ok(false)`: the client closed.
-async fn first_byte(tls: &mut Tls) -> std::io::Result<bool> {
+async fn first_byte(tls: &mut S3Stream) -> std::io::Result<bool> {
     std::future::poll_fn(|cx| {
         Pin::new(&mut *tls)
             .poll_fill_buf(cx)
@@ -118,11 +119,11 @@ async fn first_byte(tls: &mut Tls) -> std::io::Result<bool> {
     .await
 }
 
-/// `close_notify`, then the drain, as #608 closes.
-async fn close(tls: Tls, limits: Limits) {
+/// `close_notify` (on kTLS a FIN without it, operator q44 R-C), then the drain, as #608 closes.
+async fn close(tls: S3Stream, limits: Limits) {
     let mut tls = tls;
     let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
-    if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
+    if let Some(tcp) = tls.into_tcp() {
         drain(tcp, limits).await;
     }
 }
@@ -179,6 +180,9 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
     signed: &mut bool,
 ) -> ConnOutcome {
     let _permit = permit;
+    // operator q44 R-C: only a configuration that lets rustls give up its keys may hand the connection over; any other
+    // stays on rustls (rustls refuses the extraction only after the connection was taken)
+    let ktls_allowed = acceptor.config().enable_secret_extraction && ktls::offered();
     // boxed, as respond::connection does: the handshake's state is on the heap only while it runs
     let mut tls = match Box::pin(respond::handshake(tcp, acceptor, gate, limits)).await {
         Ok(t) => t,
@@ -203,12 +207,40 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         source: source_of(peer),
         resumed,
     };
+    // operator q44 R-C: rustls's last handshake records (its TLS 1.3 session tickets) go out first, then the traffic
+    // keys move to the kernel's TLS when every precondition holds (`ktls::switch`); otherwise the connection stays on
+    // rustls, as before
+    let flushed = tokio::time::timeout(limits.respond, tls.flush()).await;
+    if !matches!(flushed, Ok(Ok(()))) {
+        return ConnOutcome::Closed {
+            requests: 0,
+            why: "write_failed",
+        };
+    }
+    let mut tls = match ktls::switch(tls, ktls_allowed) {
+        Ok((s, how)) => {
+            tracing::debug!(
+                listener = LB_S3_NAME,
+                ktls = how.name(),
+                "lb.s3 connection TLS"
+            );
+            s
+        }
+        Err(e) => {
+            // the keys left rustls and the kernel refused them: the connection was reset
+            tracing::warn!(listener = LB_S3_NAME, err = %e, "lb.s3 kTLS refused the traffic keys");
+            return ConnOutcome::Closed {
+                requests: 0,
+                why: "ktls_refused",
+            };
+        }
+    };
     let mut buf = vec![0u8; HEAD_MAX];
     let mut answered = 0usize;
     loop {
         if answered > 0 {
             // SEAM-07 INV-S3-07: every head is read within the head phase's held-bytes bound, never only the first
-            let again = tls.get_mut().is_some_and(|s| s.get_mut().0.head_again());
+            let again = tls.head_again();
             if !again {
                 close(tls, limits).await;
                 return ConnOutcome::Closed {
@@ -242,9 +274,7 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         // the head deadline runs from the first byte (from the handshake's end for the first request, as #608)
         let started = Instant::now();
         let head = tokio::time::timeout(limits.head, read_head(&mut tls, &mut buf)).await;
-        if let Some(s) = tls.get_mut() {
-            s.get_mut().0.head_done();
-        }
+        tls.head_done();
         let len = match head {
             Ok(Ok((Head::Complete | Head::Capped, n))) => n,
             Ok(Ok((Head::Eof, _))) => {
@@ -325,7 +355,7 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
             // a streamed GET stopped after its head: the client must see the body end short of its Content-Length,
             // so the connection is reset (no close_notify that could pass for a clean end) and never reused
             Some(Streamed::Aborted) => {
-                if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
+                if let Some(tcp) = tls.into_tcp() {
                     crate::serve::refuse(tcp);
                 }
                 return ConnOutcome::Closed {
@@ -380,14 +410,14 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
 /// A head read that failed: the held-bytes refusal closes with no alert (as a refused first record), anything else is
 /// the client gone.
 fn refused_head(
-    tls: Tls,
+    tls: S3Stream,
     answered: usize,
     e: &std::io::Error,
     limit: Option<&WarnGate>,
 ) -> ConnOutcome {
     if matches!(head_outcome(e), Outcome::HeadRefused(_)) {
         // SEAM-12 INV-NET-18: closed with no alert, nothing rendered (SEAM-07 §3.3)
-        if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
+        if let Some(tcp) = tls.into_tcp() {
             crate::serve::refuse(tcp);
         }
         return ConnOutcome::Closed {

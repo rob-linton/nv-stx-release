@@ -98,6 +98,11 @@ impl CertResolver for One {
 
 /// nv-stx-net's `tls.s3` configuration over [`One`], and the issuer the client trusts.
 pub(crate) fn acceptor() -> (TlsAcceptor, CertificateDer<'static>) {
+    acceptor_with(false)
+}
+
+/// [`acceptor`], with rustls's secret extraction as the lb sets it for kTLS (operator q44 R-C).
+pub(crate) fn acceptor_with(extract: bool) -> (TlsAcceptor, CertificateDer<'static>) {
     let id = id();
     let key = rustls::crypto::aws_lc_rs::default_provider()
         .key_provider
@@ -105,11 +110,12 @@ pub(crate) fn acceptor() -> (TlsAcceptor, CertificateDer<'static>) {
         .expect("key");
     let issuer = id.chain[1].clone();
     let ck = Arc::new(CertifiedKey::new(id.chain, key));
-    let cfg = server_config(
+    let mut cfg = server_config(
         TlsPolicyId::S3,
         ServerIdentity::Endpoints(Arc::new(One(ck))),
     )
     .expect("tls.s3");
+    cfg.enable_secret_extraction = extract;
     (TlsAcceptor::from(Arc::new(cfg)), issuer)
 }
 

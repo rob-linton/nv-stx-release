@@ -63,6 +63,10 @@ crates = [
   # (`local_ipc::seqpacket`, the SOCK_SEQPACKET control socket, P5-3c-0); linux_raw backend on Linux, so `libc` and `errno`
   # are not linked there; the windows crates are lockfile-only on our targets
   "rustix", "bitflags", "linux-raw-sys", "errno", "windows-sys", "windows-link",
+  # Operator q44 R-C (7 Nov 2026; XO-approved deny review): nix 0.29's safe kTLS setsockopt wrappers for nv-stx-lb's
+  # `lb.s3` connections (confined below), and memoffset, which its `socket` feature brings; the lb also calls one
+  # `sendmsg` through nix's `libc` re-export for the kTLS close_notify (unsafe-allowlist.toml, `serve::ktls`)
+  "nix", "memoffset",
   # TLS stack of nv-stx-identity (WP-M0-10 task 1; rustls on the aws-lc-rs provider, SEAM-13 §3.13, SEAM-15 §3.12.2)
   "rustls", "rustls-webpki", "rustls-pki-types", "untrusted", "subtle", "once_cell", "thiserror", "thiserror-impl",
   # in Cargo.lock only because the lockfile resolves every optional feature: `ring` is an optional dependency of
@@ -220,6 +224,9 @@ crates = [
 [build-scripts] # packages whose build.rs runs on the builders (isolated, offline, no credentials; INV-WS-29)
 crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2", "quote", "rustix", "serde",
           "serde_core", "serde_json", "zmij",
+          # operator q44 R-C: nix's build.rs sets target cfg aliases (cfg_aliases); memoffset's probes the compiler
+          # (autocfg); neither reads the environment beyond cargo's CARGO_CFG_* variables
+          "nix", "memoffset",
           # WP-M0-10 task 1 (rustls, thiserror: rustc cfg probes; the rest lockfile-only or test-only, see above)
           "rustls", "thiserror", "num-traits", "oid-registry", "ring", "windows_aarch64_gnullvm", "windows_aarch64_msvc",
           "windows_i686_gnu", "windows_i686_gnullvm", "windows_i686_msvc", "windows_x86_64_gnu",
@@ -361,5 +368,8 @@ tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
 # in nv-stx-storage is unaffected. Its chain (http, bytes, tokio-util, slab, indexmap, fnv, atomic-waker,
 # futures-core, futures-sink, tracing) was already classed with the CP-019 stack, so this adds no class row.
 h2            = ["nv-stx-agent", "nv-stx-console"]
+# Operator q44 R-C (7 Nov 2026): kTLS setsockopt wrappers, and the `libc` re-export of the close_notify `sendmsg`,
+# for the lb's `lb.s3` connections (`serve::ktls`) only.
+nix = ["nv-stx-lb"]
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart

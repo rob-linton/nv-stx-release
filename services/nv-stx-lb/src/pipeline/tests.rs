@@ -39,7 +39,7 @@ use super::double::{self, Cred, CredState, Double, Sel};
 use super::*;
 use crate::serve::gate::{Gate, Limits};
 use crate::serve::respond::Entropy;
-use crate::serve::tests::{NAME, acceptor, connector, name};
+use crate::serve::tests::{NAME, acceptor_with, connector, name};
 use crate::session::tests::acceptor::{Script, StorageId};
 use crate::session::tests::{case, with_streams};
 
@@ -5874,8 +5874,20 @@ async fn closes(s: &mut tokio_rustls::client::TlsStream<TcpStream>) -> bool {
     )
 }
 
-/// Runs `client` against one front-end connection served under `limits`, on a pipeline over `d`.
+/// Runs `client` against one front-end connection served under `limits`, on a pipeline over `d`, with the product's
+/// TLS setting (serve.rs): the connection moves to kTLS wherever this kernel offers it.
 fn over_tls<T>(
+    tag: &str,
+    d: Double,
+    limits: Limits,
+    client: impl AsyncFnOnce(tokio_rustls::client::TlsStream<TcpStream>) -> T,
+) -> (T, connection::ConnOutcome) {
+    over_tls_with(crate::serve::ktls::offered(), tag, d, limits, client)
+}
+
+/// [`over_tls`] with the acceptor's secret extraction set to `extract`: `false` keeps the connection on rustls.
+fn over_tls_with<T>(
+    extract: bool,
     tag: &str,
     d: Double,
     limits: Limits,
@@ -5886,7 +5898,7 @@ fn over_tls<T>(
     let sc = script(&storage, &d);
     let (out, _, _) = with_streams(&c, storage, sc, async move |session| {
         let p = Arc::new(pipeline(directory(NAME), true, session));
-        let (acc, issuer) = acceptor();
+        let (acc, issuer) = acceptor_with(extract);
         let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
             .await
             .unwrap();
@@ -6004,9 +6016,11 @@ fn ct_s3_50_every_head_is_read_within_the_held_bytes_bound() {
         held_below: 4_096,
         ..Limits::s3()
     };
+    // The lowered bound is the rustls path's (`Replay`'s `HeldBytes`), so both halves stay on rustls; on kTLS the bound
+    // holds by construction (`serve::ktls`, KERNEL_READ_BUF < HELD_BELOW)
     // DENY: the second head in one record of about 6 KiB: closed with nothing rendered
     let pad = "p".repeat(6_000);
-    let ((first, second), o) = over_tls("t-held", world(), limits, async |mut s| {
+    let ((first, second), o) = over_tls_with(false, "t-held", world(), limits, async |mut s| {
         s.write_all(&get_own()).await.unwrap();
         let first = response(&mut s, false).await;
         s.write_all(&signed("GET", "/own/k", &[("x-pad", &pad)]))
@@ -6024,7 +6038,7 @@ fn ct_s3_50_every_head_is_read_within_the_held_bytes_bound() {
         }
     );
     // PRESERVE: a second head under the bound is served
-    let (second, _) = over_tls("t-held-ok", world(), limits, async |mut s| {
+    let (second, _) = over_tls_with(false, "t-held-ok", world(), limits, async |mut s| {
         s.write_all(&get_own()).await.unwrap();
         response(&mut s, false).await.expect("first");
         s.write_all(&get_own()).await.unwrap();

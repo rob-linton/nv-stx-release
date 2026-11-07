@@ -696,6 +696,23 @@ impl<S> Replay<S> {
     pub(crate) fn into_inner(self) -> S {
         self.inner
     }
+
+    /// The inner stream, borrowed (operator q44 R-C: the kTLS socket options are set on it).
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
+    /// (operator q44 R-C) rustls has been handed every byte of every record it was given and no byte of the next: the
+    /// prefix is replayed whole and the record cursor sits between records. Only then may the kernel's TLS take over
+    /// the socket's read side with no byte decrypted twice or lost.
+    pub(crate) fn at_record_boundary(&self) -> bool {
+        self.at >= PREFIX_LEN
+            && match &self.phase {
+                Phase::Handshake(b) => b.header_at == 0,
+                Phase::Head(h) | Phase::Open(Some(h)) => h.header_at == 0,
+                Phase::Open(None) => false,
+            }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Replay<S> {

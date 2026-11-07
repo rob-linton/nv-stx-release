@@ -41,6 +41,11 @@ use crate::config::{LB_S3, LB_S3_DEFAULT_PORT, LbConfig, LbConfigError, field};
 pub(crate) mod gate;
 pub(crate) mod held;
 pub(crate) mod hello;
+/// kTLS for the `lb.s3` connections after the rustls handshake (operator q44 R-C).
+// SEAM-01 INV-WS-05: the only module of this crate where `unsafe` is allowed (schemas/workspace/unsafe-allowlist.toml):
+// the close_notify `sendmsg`
+#[allow(unsafe_code)]
+pub(crate) mod ktls;
 pub(crate) mod respond;
 
 pub(crate) use gate::Limits;
@@ -235,11 +240,14 @@ impl Inputs {
         }
         let names = resolver.names().len();
         // SEAM-12 INV-NET-06: nv-stx-net's tls.s3 configuration as it is: TLS 1.3, no early data, SNI required
-        let tls = server_config(
+        let mut tls = server_config(
             TlsPolicyId::S3,
             ServerIdentity::Endpoints(Arc::new(resolver)),
         )
         .map_err(|_| LoadError::Internal("nv-stx-net's tls.s3 configuration"))?;
+        // operator q44 R-C: rustls may hand a connection's traffic keys (never the private key) to the kernel's TLS
+        // once its handshake completes (`ktls::switch`); `NVSTX_KTLS=0` keeps every connection on rustls
+        tls.enable_secret_extraction = ktls::offered();
         let (addr, interface) = plan(cfg, node)?;
         Ok(Inputs {
             addr,
