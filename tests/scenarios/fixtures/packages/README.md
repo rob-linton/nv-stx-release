@@ -48,8 +48,11 @@ The positives built from the same fixture artifact are `valid-signed-fixture` (p
   `plugin-v9-subset-pass` is a non-configless descriptor inside the admission subset, and `plugin-v9-*` hold its
   refusals. What is still missing is the agent's install, configure and remove routes
   (`services/nv-stx-agent/src/mgmt/package.rs`: upload, verify and inert staging only), so the CPD §6
-  install/configure/remove test has nothing to run against. The agent also passes no ceilings to step 8 yet, so it
-  refuses every plugin upload (`capability_ceiling`, fail closed) until a node ceiling source exists.
+  install/configure/remove test has nothing to run against. Node-scope staging passes the interim node ceilings to
+  step 8 (`Ceilings::interim_node()`: the capability registry and the SEAM-16 §3.30 maxima; #1116), so an unsigned
+  dev plugin stages in Development and is refused in Production (`DEP_SIGNATURE_REQUIRED`). Staging checks the `abi`
+  keys against the platform release's host ABIs (`worker_rpc` included); installation re-checks them against the
+  installed host (nv-stx ruling R2, #1126).
 
 ## Development plugin
 
