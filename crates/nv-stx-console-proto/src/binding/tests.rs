@@ -121,13 +121,67 @@ fn console_claim_round_trips_and_refuses_rev_0() {
         claim_id: EnrollmentClaimId::from_bytes(id16(0x1B)).unwrap(),
         binding_id: binding_id(),
         request_id: RequestId::from_bytes(id16(0x16)).unwrap(),
+        state: ClaimState::Pending,
         rev: 1,
+        sealed: None,
     };
     let bytes = encode_console_claim(&c).unwrap();
     assert_eq!(decode_console_claim(&bytes, PAYLOAD_VERSION).unwrap(), c);
-    let zero = ConsoleClaim { rev: 0, ..c };
+    let zero = ConsoleClaim {
+        rev: 0,
+        ..c.clone()
+    };
     assert!(matches!(
         encode_console_claim(&zero),
         Err(CodecError::Rule(_))
     ));
+}
+
+/// R-S1/R-S2: an authorized claim with keys 6 and 7 round-trips (ALLOW); the encoder refuses keys 6 and 7 in state
+/// 1, their absence in state 2, a key 6 of another length and a key 7 of 0 (DENY).
+#[test]
+fn an_authorized_claim_carries_keys_6_and_7_exactly() {
+    let sealed = SealedSecrets {
+        sealed: vec![0xa5; SEALED_LEN],
+        seal_key_epoch: 1,
+    };
+    let c = ConsoleClaim {
+        kind: ConsoleClaimKind::ConsolePairing,
+        claim_id: EnrollmentClaimId::from_bytes(id16(0x1B)).unwrap(),
+        binding_id: binding_id(),
+        request_id: RequestId::from_bytes(id16(0x16)).unwrap(),
+        state: ClaimState::Authorized,
+        rev: 2,
+        sealed: Some(sealed.clone()),
+    };
+    let bytes = encode_console_claim(&c).unwrap();
+    assert_eq!(decode_console_claim(&bytes, PAYLOAD_VERSION).unwrap(), c);
+    let pending_with = ConsoleClaim {
+        state: ClaimState::Pending,
+        ..c.clone()
+    };
+    let authorized_without = ConsoleClaim {
+        sealed: None,
+        ..c.clone()
+    };
+    let short = ConsoleClaim {
+        sealed: Some(SealedSecrets {
+            sealed: vec![0xa5; SEALED_LEN - 1],
+            ..sealed.clone()
+        }),
+        ..c.clone()
+    };
+    let epoch0 = ConsoleClaim {
+        sealed: Some(SealedSecrets {
+            seal_key_epoch: 0,
+            ..sealed
+        }),
+        ..c
+    };
+    for bad in [pending_with, authorized_without, short, epoch0] {
+        assert!(matches!(
+            encode_console_claim(&bad),
+            Err(CodecError::Rule(_))
+        ));
+    }
 }

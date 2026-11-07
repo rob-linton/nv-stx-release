@@ -6,6 +6,10 @@ pub(crate) mod admin;
 pub(crate) mod claim_audit;
 pub(crate) mod console;
 pub(crate) mod console_audit;
+pub(crate) mod console_contact;
+#[cfg(test)]
+pub(crate) mod console_double;
+pub(crate) mod console_seal;
 pub(crate) mod core_audit;
 pub(crate) mod identity;
 pub(crate) mod listener;

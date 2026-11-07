@@ -17,6 +17,9 @@
 //! (§3.15a "Symmetric bed checks"): [`verify_chain_to_bundle`] verifies a peer's HELLO `service_cert_chain` to the
 //! anchors of a trust-bundle PEM ([`trust_anchors`]) through `rustls-webpki`, with no first-party ASN.1 parsing.
 //!
+//! WP-D0-09 slice 2a adds [`enroll`]: the enrollment CSR a card sends in its device-authorization create (SEAM-13
+//! §3.6 `csr` row), built over the same store adapter and verified by [`verify_enrollment_csr`].
+//!
 //! [`dev_root`] is the development root of SEAM-13 OD-ID-17 (c): a card-local CA created at development-mode entry
 //! that issues `dev-<id>` leaves against a proof of possession of a bare P-256 key, with no CSR (INV-ID-32 unchanged).
 
@@ -48,6 +51,13 @@ pub mod bed_pki;
 
 /// The development root (SEAM-13 OD-ID-17 (c)): product code, no feature gate.
 pub mod dev_root;
+
+/// The enrollment CSR (SEAM-13 §3.6 `csr` row; SEAM-23 §3.4.2): its builder, its verifier and the nv-stx OIDs.
+pub mod enroll;
+pub use enroll::{
+    ENROLL_REQUEST_DIGEST, NVSTX_OID_ROOT, enroll_request_digest, enrollment_csr,
+    verify_enrollment_csr,
+};
 
 /// Certificate-signature algorithms a service chain may use: ECDSA P-256 and P-384 on aws-lc-rs only, as the KMS
 /// profile lists them (`tls.rs`).

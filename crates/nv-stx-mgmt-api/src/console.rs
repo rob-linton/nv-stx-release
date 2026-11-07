@@ -2,13 +2,17 @@
 //! (MASTER_PLAN §9.4.19 task 1, slice 1).
 //!
 //! Slice-1 interim (nv-stx3's rulings R2 and R4 of 7 November 2026; the seam rows go to the docs PR):
-//! - the route reserves a pending binding and its `console_pairing` claim on the card and answers `202` with
-//!   [`RegisterConsoleAccepted`]; it makes no console contact and sets no `Location`;
+//! - the route reserves a pending binding and its `console_pairing` claim on the card and sets no `Location`;
 //! - the body is [`RegisterConsoleRequest`]; [`RegisterConsoleRequest::validate`] checks every member and names the
 //!   first bad one, never echoing its value. The action-group names are checked by the agent against SEAM-23 §3.5.3
 //!   (this L1 crate has no edge to `nv-stx-console-proto`).
+//!
+//! Slice 2a (rulings G2 and "Response shape" of 7 November 2026): the card contacts the console synchronously before it
+//! answers (SEAM-17 §3.17.3 order), so the `202` [`RegisterConsoleAccepted`] carries the operator's display fields
+//! (verification URI, user code, console identity, card fingerprint) and never the `device_code`. `expected_trust`
+//! must name `ca_sha256` (G2: provisioned trust, trust-ref 0, is refused for now).
 
-use nv_stx_types::id::{ConsoleBindingId, EnrollmentClaimId};
+use nv_stx_types::id::{ConsoleBindingId, ConsoleId, EnrollmentClaimId};
 use serde::{Deserialize, Serialize};
 
 /// The registration collection (SEAM-17 §3.17.2).
@@ -26,7 +30,8 @@ pub const MAX_GROUP_NAME: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpectedTrust {
-    /// The lowercase hex SHA-256 of the console CA file; absent means the provisioned trust (trust-ref 0).
+    /// The lowercase hex SHA-256 of the anchor certificate's DER, which the console must present (G2). Required:
+    /// absent (the provisioned trust, trust-ref 0) is refused as `expected_trust`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_sha256: Option<String>,
     /// The lowercase hex SHA-256 of the console's SPKI (pin key 2).
@@ -57,8 +62,8 @@ pub struct ValidRegistration {
     pub console_url: String,
     /// The URL's host, lowercased: SEAM-23 §3.5.1 key 3.
     pub console_identity: String,
-    /// `expected_trust.ca_sha256`, decoded.
-    pub ca_sha256: Option<[u8; 32]>,
+    /// `expected_trust.ca_sha256`, decoded (required, G2).
+    pub ca_sha256: [u8; 32],
     /// `expected_trust.spki_sha256`, decoded.
     pub spki_sha256: Option<[u8; 32]>,
     /// The names as sent (unique), or `None` for the default ceiling.
@@ -79,7 +84,9 @@ impl RegisterConsoleRequest {
     pub fn validate(&self) -> Result<ValidRegistration, RegisterRefused> {
         let console_identity =
             console_host(&self.console_url).ok_or(RegisterRefused("console_url"))?;
-        let ca_sha256 = digest(self.expected_trust.ca_sha256.as_deref())?;
+        // G2: the card stores no CA bytes and has no provisioned console trust yet, so the anchor hash is required
+        let ca_sha256 = digest(self.expected_trust.ca_sha256.as_deref())?
+            .ok_or(RegisterRefused("expected_trust"))?;
         let spki_sha256 = digest(self.expected_trust.spki_sha256.as_deref())?;
         if let Some(groups) = &self.requested_groups {
             let bad = groups.len() > MAX_REQUESTED_GROUPS
@@ -165,8 +172,10 @@ fn digest(hex: Option<&str>) -> Result<Option<[u8; 32]>, RegisterRefused> {
     Ok(Some(out))
 }
 
-/// The `202` body: the reserved binding and claim. `binding_generation` is the reservation g, as a decimal string
-/// (SEAM-17 §3.4: generations in JSON are decimal strings); `state` is always `pending` in slice 1.
+/// The `202` body: the reserved binding and claim, and the operator's display fields from the console's checked `201`
+/// (SEAM-23 §3.4.1 "operation pending + display fields (device_code withheld)"). `binding_generation` is the
+/// reservation g, as a decimal string (SEAM-17 §3.4: generations in JSON are decimal strings); `state` is the
+/// binding's, `pending` until redeem. There is no `device_code` member, by construction (SEAM-23 INV-CON-05).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterConsoleAccepted {
@@ -174,6 +183,21 @@ pub struct RegisterConsoleAccepted {
     pub claim_id: EnrollmentClaimId,
     pub binding_generation: String,
     pub state: String,
+    /// `XXXX-XXXX`, as the console issued it.
+    pub user_code: String,
+    /// On the console's origin (checked by the card).
+    pub verification_uri: String,
+    /// On the console's origin (checked by the card).
+    pub verification_uri_complete: String,
+    /// Seconds, from the console's `201`.
+    pub expires_in: u32,
+    pub console_id: ConsoleId,
+    /// Equal to the binding's key 3 (checked by the card).
+    pub console_identity: String,
+    /// `production` or `pdk`.
+    pub console_role: String,
+    /// The card's `nvfp1:` fingerprint (SEAM-13 §3.5), for the approver to compare.
+    pub fingerprint: String,
 }
 
 #[cfg(test)]
@@ -187,7 +211,7 @@ mod tests {
         RegisterConsoleRequest {
             console_url: url.to_owned(),
             expected_trust: ExpectedTrust {
-                ca_sha256: None,
+                ca_sha256: Some(D.to_owned()),
                 spki_sha256: None,
             },
             requested_groups: None,
@@ -209,17 +233,14 @@ mod tests {
         assert_eq!(v.console_identity, "console.example.com");
         assert_eq!(v.console_url, "https://Console.Example.com:8443/enroll?x=1");
         assert!(v.channel_enabled);
-        assert_eq!(
-            (v.ca_sha256, v.spki_sha256, v.requested_groups),
-            (None, None, None)
-        );
+        assert_eq!(v.ca_sha256[0], 0xe3);
+        assert_eq!((v.spki_sha256, v.requested_groups), (None, None));
         let mut r = req("https://c.test");
-        r.expected_trust.ca_sha256 = Some(D.to_owned());
         r.expected_trust.spki_sha256 = Some(D.to_owned());
         r.requested_groups = Some(vec!["observe".to_owned(), "packages".to_owned()]);
         r.channel_enabled = Some(false);
         let v = r.validate().unwrap();
-        assert_eq!(v.ca_sha256.unwrap()[0], 0xe3);
+        assert_eq!(v.ca_sha256[31], 0x09);
         assert_eq!(v.spki_sha256.unwrap()[31], 0x09);
         assert!(!v.channel_enabled);
         let mut long = "https://".to_owned();
@@ -279,6 +300,19 @@ mod tests {
         }
     }
 
+    /// DENY (G2): an absent `ca_sha256` (the provisioned trust) names `expected_trust`, with or without an SPKI pin;
+    /// PRESERVE: the same body with the anchor hash validates.
+    #[test]
+    fn a_missing_anchor_hash_is_refused_as_expected_trust() {
+        let mut r = req("https://c.test");
+        r.expected_trust.ca_sha256 = None;
+        assert_eq!(field(&r), "expected_trust");
+        r.expected_trust.spki_sha256 = Some(D.to_owned());
+        assert_eq!(field(&r), "expected_trust");
+        r.expected_trust.ca_sha256 = Some(D.to_owned());
+        assert!(r.validate().is_ok());
+    }
+
     /// DENY: more than 16 groups, a duplicate, an empty or over-long name name `requested_groups`; PRESERVE 16.
     #[test]
     fn bad_group_lists_are_refused_as_requested_groups() {
@@ -316,7 +350,7 @@ mod tests {
         }
     }
 
-    /// The 202 body's JSON shape: text IDs, a decimal-string generation, no other member.
+    /// The 202 body's JSON shape: text IDs, a decimal-string generation, the display fields, and no `device_code`.
     #[test]
     fn the_accepted_body_serializes_with_text_ids() {
         let a = RegisterConsoleAccepted {
@@ -324,13 +358,28 @@ mod tests {
             claim_id: EnrollmentClaimId::from_bytes([0x41; 16]).unwrap(),
             binding_generation: "2".to_owned(),
             state: "pending".to_owned(),
+            user_code: "BCDF-GHJK".to_owned(),
+            verification_uri: "https://c.test/device".to_owned(),
+            verification_uri_complete: "https://c.test/device?user_code=BCDF-GHJK".to_owned(),
+            expires_in: 900,
+            console_id: ConsoleId::from_bytes([0x42; 16]).unwrap(),
+            console_identity: "c.test".to_owned(),
+            console_role: "production".to_owned(),
+            fingerprint: "nvfp1:AAAA".to_owned(),
         };
         let v: serde_json::Value = serde_json::to_value(&a).unwrap();
         let o = v.as_object().unwrap();
-        assert_eq!(o.len(), 4);
+        assert_eq!(o.len(), 12);
         assert!(o["binding_id"].as_str().unwrap().starts_with("cb_"));
         assert!(o["claim_id"].as_str().unwrap().starts_with("nc_"));
+        assert!(o["console_id"].as_str().unwrap().starts_with("cs_"));
         assert_eq!(o["binding_generation"], "2");
         assert_eq!(o["state"], "pending");
+        assert_eq!(o["expires_in"], 900);
+        assert!(!o.contains_key("device_code"));
+        assert_eq!(
+            serde_json::from_value::<RegisterConsoleAccepted>(v).unwrap(),
+            a
+        );
     }
 }
