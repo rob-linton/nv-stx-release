@@ -1,0 +1,443 @@
+nv-stx patch 0006 (D37 (A) async commit, lane nv-stx5, XO GO of 8 Nov 2026): a transaction with async commit set
+commits at its prewrite when every region answers a non-zero min_commit_ts (commit RPCs then only clean up); a region
+that answers 0 (fallback) makes it an ordinary 2PC transaction committed through its primary at a fresh timestamp,
+never at timestamp 0. The prewrite carries min_commit_ts = max(start, for_update) + 1 and max_commit_ts = start + 2 s;
+an up-front gate (256 mutations, 4,096 key bytes) keeps larger write sets on 2PC; a 1PC decline that answers an
+async-commit min_commit_ts is undetermined. The read path's resolve_locks resolves an expired async-commit lock through
+its secondaries (client-go resolveAsyncCommitLock) instead of keeping it live; a secondary with no lock and no commit
+(CheckSecondaryLocks rolled it back) rolls the transaction back, here and in cleanup_locks (client-go addKeys). The
+per-shard 1PC check runs before an async non-primary shard's secondaries are cleared. A fallback found through the secondaries is
+settled by a force-sync check_txn_status from a fresh resolver (the cached "Locked" answer would hide it), here and
+in cleanup_locks. Feature `nvstx-test-hooks`
+(src/nvstx_hooks.rs) adds crash-case switches (incl. a primary-only and a mixed accept/fallback prewrite); without it they are constant false.
+Apply from the tree root with `patch -p1`.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index ca1029f33..2f9989c1d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,6 +15,8 @@ prometheus = ["prometheus/push", "prometheus/process"]
+ # Enable integration tests with a running TiKV and PD instance.
+ # Use $PD_ADDRS, comma separated, to set the addresses the tests use.
+ integration-tests = []
++# nv-stx patch 0006: async-commit crash-case switches (src/nvstx_hooks.rs); only CP-019's sealed `test-doubles` enables it
++nvstx-test-hooks = []
+ 
+ [lib]
+ name = "tikv_client"
+diff --git a/src/lib.rs b/src/lib.rs
+index ddb6ceac5..80ee539a7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -94,6 +94,8 @@
+ #![allow(clippy::result_large_err)]
+ 
+ pub mod backoff;
++/// nv-stx patch 0006: async-commit test hooks (feature `nvstx-test-hooks` only; inert otherwise).
++pub mod nvstx_hooks;
+ #[doc(hidden)]
+ pub mod raw;
+ pub mod request;
+diff --git a/src/nvstx_hooks.rs b/src/nvstx_hooks.rs
+new file mode 100644
+index 000000000..c7c8428ff
+--- /dev/null
++++ b/src/nvstx_hooks.rs
+@@ -0,0 +1,90 @@
++// nv-stx patch 0006: test hooks for async commit's crash cases.
++//
++// They exist only with the feature `nvstx-test-hooks`, which only nv-stx's CP-019 `test-doubles` feature enables
++// (sealed to dev-dependencies; never in a product artifact). Without it every check below is a constant `false` and
++// every counter a no-op, so a product build has no switch to flip.
++
++/// The switches and counters (feature `nvstx-test-hooks` only).
++#[cfg(feature = "nvstx-test-hooks")]
++pub mod switches {
++    use std::sync::atomic::AtomicBool;
++    use std::sync::atomic::AtomicU64;
++
++    /// After its prewrite, a commit sends no commit RPC and no rollback and returns, as if the client died there.
++    pub static STOP_AFTER_PREWRITE: AtomicBool = AtomicBool::new(false);
++    /// After a successful async-commit prewrite, the commit reports an undetermined outcome and sends no commit RPC,
++    /// as if the prewrite's answer was lost.
++    pub static UNDETERMINED_AFTER_PREWRITE: AtomicBool = AtomicBool::new(false);
++    /// An async-commit prewrite carries `max_commit_ts` = start_ts, below every min_commit_ts (at least start_ts + 1),
++    /// so every region must fall back to 2PC.
++    pub static FORCE_FALLBACK: AtomicBool = AtomicBool::new(false);
++    /// An async-commit prewrite carries only the primary's mutation (still listing every secondary), so the
++    /// secondaries are never prewritten: a client that died between its regions' prewrites.
++    pub static PREWRITE_PRIMARY_ONLY: AtomicBool = AtomicBool::new(false);
++    /// Every prewrite shard without the primary carries `max_commit_ts` = start_ts, so those regions fall back while
++    /// the primary's accepts async commit (a mixed transaction).
++    pub static MIXED_FALLBACK: AtomicBool = AtomicBool::new(false);
++    /// The read path keeps an expired async-commit lock as live, as upstream's resolver does (the deny arm).
++    pub static UPSTREAM_RESOLVER: AtomicBool = AtomicBool::new(false);
++    /// How many times the read path met an async-commit lock its primary reported as still locked.
++    pub static ASYNC_LOCKS_MET: AtomicU64 = AtomicU64::new(0);
++    /// How many of those it resolved through the secondaries.
++    pub static ASYNC_LOCKS_RESOLVED: AtomicU64 = AtomicU64::new(0);
++}
++
++#[cfg(feature = "nvstx-test-hooks")]
++fn on(s: &std::sync::atomic::AtomicBool) -> bool {
++    s.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++pub(crate) fn stop_after_prewrite() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::STOP_AFTER_PREWRITE);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
++pub(crate) fn undetermined_after_prewrite() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::UNDETERMINED_AFTER_PREWRITE);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
++pub(crate) fn force_fallback() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::FORCE_FALLBACK);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
++pub(crate) fn prewrite_primary_only() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::PREWRITE_PRIMARY_ONLY);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
++pub(crate) fn mixed_fallback() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::MIXED_FALLBACK);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
++pub(crate) fn upstream_resolver() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::UPSTREAM_RESOLVER);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
++pub(crate) fn count_async_lock_met() {
++    #[cfg(feature = "nvstx-test-hooks")]
++    switches::ASYNC_LOCKS_MET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub(crate) fn count_async_lock_resolved() {
++    #[cfg(feature = "nvstx-test-hooks")]
++    switches::ASYNC_LOCKS_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
+diff --git a/src/transaction/lock.rs b/src/transaction/lock.rs
+index 98bb36837..fdd233ed7 100644
+--- a/src/transaction/lock.rs
++++ b/src/transaction/lock.rs
+@@ -146,8 +146,71 @@ pub async fn resolve_locks(
+                         Some(0)
+                     }
+                     TransactionStatusKind::Locked(_, lock_info) => {
+-                        live_locks.push(lock_info.clone());
+-                        None
++                        if lock_info.use_async_commit {
++                            crate::nvstx_hooks::count_async_lock_met();
++                        }
++                        if lock_info.use_async_commit
++                            && status.is_expired
++                            && !crate::nvstx_hooks::upstream_resolver()
++                        {
++                            // nv-stx patch 0006 (client-go resolveAsyncCommitLock): check_txn_status never rolls back
++                            // an expired async-commit primary, so upstream kept it live and readers were refused until
++                            // GC's cleanup_locks. Its secondaries decide (client-go addKeys): one already committed =>
++                            // committed at its commit_ts; one fell back (a lock without async commit) =>
++                            // check_txn_status (force_sync_commit) settles it; one missing (no lock and no commit:
++                            // CheckSecondaryLocks rolled it back) => rolled back; else all prewritten => committed at
++                            // the largest min_commit_ts
++                            let asked = lock_info.secondaries.len();
++                            let sec = lock_resolver
++                                .check_all_secondaries(
++                                    pd_client.clone(),
++                                    keyspace,
++                                    lock_info.secondaries.clone(),
++                                    lock.lock_version,
++                                )
++                                .await?;
++                            let decided = if sec.fallback_2pc {
++                                // a fresh resolver: this resolver's cache holds the primary's "Locked, expired"
++                                // answer from above, which would answer this force-sync check without asking TiKV
++                                let st = LockResolver::new(ResolveLocksContext::default())
++                                    .check_txn_status(
++                                        pd_client.clone(),
++                                        keyspace,
++                                        lock.lock_version,
++                                        lock.primary_lock.clone(),
++                                        caller_start_ts,
++                                        current_ts,
++                                        true,
++                                        true,
++                                        lock.lock_type == kvrpcpb::Op::PessimisticLock as i32,
++                                        lock.is_txn_file,
++                                    )
++                                    .await?;
++                                match &st.kind {
++                                    TransactionStatusKind::Committed(ts) => Some(ts.version()),
++                                    TransactionStatusKind::RolledBack => Some(0),
++                                    TransactionStatusKind::Locked(_, li) => {
++                                        live_locks.push(li.clone());
++                                        None
++                                    }
++                                }
++                            } else if sec.missing_lock(asked) {
++                                Some(0)
++                            } else {
++                                Some(sec.commit_ts.as_ref().map_or_else(
++                                    || sec.min_commit_ts.max(lock_info.min_commit_ts),
++                                    |t| t.version(),
++                                ))
++                            };
++                            if let Some(v) = decided {
++                                crate::nvstx_hooks::count_async_lock_resolved();
++                                commit_versions.insert(lock.lock_version, v);
++                            }
++                            decided
++                        } else {
++                            live_locks.push(lock_info.clone());
++                            None
++                        }
+                     }
+                 }
+             }
+@@ -389,7 +452,9 @@ impl LockResolver {
+ 
+                 if secondary_status.fallback_2pc {
+                     debug!("fallback to 2pc, txn_id:{}, check_txn_status again", txn_id);
+-                    status = self
++                    // nv-stx patch 0006: a fresh resolver, so the cached "Locked" answer above cannot answer this
++                    // force-sync check
++                    status = LockResolver::new(ResolveLocksContext::default())
+                         .check_txn_status(
+                             pd_client.clone(),
+                             keyspace,
+@@ -406,8 +471,11 @@ impl LockResolver {
+                 } else {
+                     let commit_ts = if let Some(commit_ts) = &secondary_status.commit_ts {
+                         commit_ts.version()
++                    } else if secondary_status.missing_lock(lock_info.secondaries.len()) {
++                        // nv-stx patch 0006: a secondary was never prewritten (rolled back by the check): roll back
++                        0
+                     } else {
+-                        secondary_status.min_commit_ts
++                        secondary_status.min_commit_ts.max(lock_info.min_commit_ts)
+                     };
+                     txn_infos.insert(txn_id, (commit_ts, l.is_txn_file));
+                     continue;
+diff --git a/src/transaction/requests.rs b/src/transaction/requests.rs
+index 92064bf81..2b01128c8 100644
+--- a/src/transaction/requests.rs
++++ b/src/transaction/requests.rs
+@@ -274,14 +274,22 @@ impl Shardable for kvrpcpb::PrewriteRequest {
+     }
+ 
+     fn apply_shard(&mut self, shard: Self::Shard) {
++        // Only if there is only one request to send. nv-stx patch 0006: checked before the secondaries are cleared
++        // below, so a one-key shard without the primary never keeps 1PC on under async commit
++        if self.try_one_pc && shard.len() != self.secondaries.len() + 1 {
++            self.try_one_pc = false;
++        }
++
+         // Only need to set secondary keys if we're sending the primary key.
+         if self.use_async_commit && !self.mutations.iter().any(|m| m.key == self.primary_lock) {
+             self.secondaries = vec![];
+         }
+-
+-        // Only if there is only one request to send
+-        if self.try_one_pc && shard.len() != self.secondaries.len() + 1 {
+-            self.try_one_pc = false;
++        // nv-stx patch 0006 test hook: a shard without the primary falls back (max_commit_ts below its min_commit_ts)
++        if self.use_async_commit
++            && crate::nvstx_hooks::mixed_fallback()
++            && !shard.iter().any(|m| m.key == self.primary_lock)
++        {
++            self.max_commit_ts = self.start_version;
+         }
+ 
+         // nv-stx patch 0004: the per-mutation actions follow their mutations into the shard (TiKV pairs them by
+@@ -804,9 +812,13 @@ impl Merge<kvrpcpb::CheckSecondaryLocksResponse> for Collect {
+             commit_ts: None,
+             min_commit_ts: 0,
+             fallback_2pc: false,
++            locks_found: 0,
+         };
+         for resp in input {
+             let resp = resp?;
++            // nv-stx patch 0006: a key with no lock gets no entry (TiKV rolled it back, or it committed and
++            // commit_ts says so); the caller compares this count with the keys it asked about (client-go addKeys)
++            out.locks_found += resp.locks.len();
+             for lock in resp.locks.into_iter() {
+                 if !lock.use_async_commit {
+                     out.fallback_2pc = true;
+@@ -835,6 +847,17 @@ pub struct SecondaryLocksStatus {
+     pub commit_ts: Option<Timestamp>,
+     pub min_commit_ts: u64,
+     pub fallback_2pc: bool,
++    /// nv-stx patch 0006: how many locks the responses carried (one per key that still holds one).
++    pub locks_found: usize,
++}
++
++impl SecondaryLocksStatus {
++    /// nv-stx patch 0006 (client-go addKeys): no key reports a commit and fewer locks came back than the `asked`
++    /// secondaries, so one was never prewritten: CheckSecondaryLocks rolled it back, and the transaction must be rolled
++    /// back, never committed at the largest min_commit_ts.
++    pub fn missing_lock(&self, asked: usize) -> bool {
++        self.commit_ts.is_none() && !self.fallback_2pc && self.locks_found < asked
++    }
+ }
+ 
+ pair_locks!(kvrpcpb::BatchGetResponse);
+diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
+index 177fd036c..57e83d7d1 100644
+--- a/src/transaction/transaction.rs
++++ b/src/transaction/transaction.rs
+@@ -1172,6 +1172,13 @@ impl<PdC: PdClient> Drop for Transaction<PdC> {
+ const MAX_TTL: u64 = 20000;
+ /// The default TTL of a lock in milliseconds.
+ const DEFAULT_LOCK_TTL: u64 = 3000;
++/// nv-stx patch 0006: async commit's up-front gate (client-go's checkAsyncCommit defaults): at most this many mutations
++/// and this many key bytes, else the transaction commits in 2PC.
++const ASYNC_COMMIT_MAX_KEYS: usize = 256;
++const ASYNC_COMMIT_MAX_KEY_BYTES: usize = 4096;
++/// nv-stx patch 0006: `max_commit_ts` = start_ts + this window (client-go's async-commit safe window); a store whose
++/// max_ts is past it answers min_commit_ts 0 and the transaction falls back to 2PC.
++const ASYNC_COMMIT_WINDOW_MS: u64 = 2000;
+ /// The default heartbeat interval
+ const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(MAX_TTL / 2);
+ /// TiKV recommends each RPC packet should be less than around 1MB. We keep KV size of
+@@ -1391,6 +1398,16 @@ impl<PdC: PdClient> Committer<PdC> {
+             "committing (2pc), start_ts: {}",
+             self.start_version.version()
+         );
++        // nv-stx patch 0006: async commit only for a write set inside the gate (client-go's checkAsyncCommit);
++        // a larger one commits in 2PC, its prewrite carrying no async-commit fields at all
++        if self.options.async_commit {
++            let key_bytes: usize = self.mutations.iter().map(|m| m.key.len()).sum();
++            if self.mutations.len() > ASYNC_COMMIT_MAX_KEYS
++                || key_bytes > ASYNC_COMMIT_MAX_KEY_BYTES
++            {
++                self.options.async_commit = false;
++            }
++        }
+ 
+         let min_commit_ts = match self.prewrite().await {
+             Ok(ts) => ts,
+@@ -1432,9 +1449,29 @@ impl<PdC: PdClient> Committer<PdC> {
+             return Ok(min_commit_ts);
+         }
+ 
+-        let commit_ts = if self.options.async_commit {
+-            // FIXME: min_commit_ts == 0 => fallback to normal 2PC
+-            min_commit_ts.unwrap()
++        // nv-stx patch 0006: an async-commit transaction every region accepted (each answered a non-zero
++        // min_commit_ts) is committed now, at the largest of them; the commit RPCs that follow only clean up. A region
++        // that fell back (min_commit_ts 0; prewrite() then answers None) makes it an ordinary 2PC transaction, committed
++        // through its primary at a fresh timestamp: never a commit at timestamp 0
++        let async_ts = match min_commit_ts {
++            Some(ts) if self.options.async_commit && ts.version() > 0 => Some(ts),
++            _ => None,
++        };
++        if async_ts.is_none() {
++            self.options.async_commit = false;
++        }
++        if crate::nvstx_hooks::stop_after_prewrite() {
++            // test hook: the client dies here (no commit RPC, no rollback); readers resolve its locks
++            return Ok(async_ts);
++        }
++        if async_ts.is_some() && crate::nvstx_hooks::undetermined_after_prewrite() {
++            // test hook: the async prewrite (the commit point) succeeded but its answer was lost
++            return Err(Error::UndeterminedError(Box::new(Error::StringError(
++                "test hook: async-commit prewrite answer lost".to_owned(),
++            ))));
++        }
++        let commit_ts = if let Some(ts) = async_ts {
++            ts
+         } else {
+             match self.commit_primary_with_retry().await {
+                 Ok(commit_ts) => commit_ts,
+@@ -1506,7 +1543,45 @@ impl<PdC: PdClient> Committer<PdC> {
+             .filter(|m| self.primary_key.as_ref().unwrap() != m.key.as_ref())
+             .map(|m| m.key.clone())
+             .collect();
+-        // FIXME set max_commit_ts and min_commit_ts
++        // nv-stx patch 0006: min_commit_ts above every timestamp the transaction read or locked at, and max_commit_ts a
++        // bounded window past the start; a commit timestamp past it makes TiKV fall back (min_commit_ts 0)
++        if self.options.async_commit {
++            let for_update = match &self.options.kind {
++                TransactionKind::Pessimistic(t) => t.version(),
++                TransactionKind::Optimistic => 0,
++            };
++            let start = self.start_version.version();
++            request.min_commit_ts = start.max(for_update) + 1;
++            request.max_commit_ts = if crate::nvstx_hooks::force_fallback() {
++                // below every min_commit_ts (at least start + 1): TiKV must answer CommitTsTooLarge's fallback
++                start
++            } else {
++                start + (ASYNC_COMMIT_WINDOW_MS << 18)
++            };
++            if crate::nvstx_hooks::prewrite_primary_only() {
++                // test hook: only the primary is prewritten (it still lists every secondary), as if the client died
++                // before its other regions' prewrites landed; a write set split over regions never tries 1PC
++                request.try_one_pc = false;
++                self.options.try_one_pc = false;
++                let keep: Vec<bool> = request
++                    .mutations
++                    .iter()
++                    .map(|m| m.key == request.primary_lock)
++                    .collect();
++                let mut i = 0;
++                request.mutations.retain(|_| {
++                    i += 1;
++                    keep[i - 1]
++                });
++                if !request.pessimistic_actions.is_empty() {
++                    let mut j = 0;
++                    request.pessimistic_actions.retain(|_| {
++                        j += 1;
++                        keep[j - 1]
++                    });
++                }
++            }
++        }
+ 
+         let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
+             self.start_version.clone(),
+@@ -1529,6 +1604,15 @@ impl<PdC: PdClient> Committer<PdC> {
+ 
+         if self.options.try_one_pc && response.len() == 1 {
+             if response[0].one_pc_commit_ts == 0 {
++                if self.options.async_commit && response[0].min_commit_ts != 0 {
++                    // nv-stx patch 0006: TiKV declined 1PC but answered an async-commit min_commit_ts, so the write
++                    // may already be committed (client-go treats this answer as an error): undetermined, never a
++                    // failure the caller would roll back
++                    self.undetermined = true;
++                    return Err(Error::UndeterminedError(Box::new(Error::StringError(
++                        "1PC declined with an async-commit min_commit_ts".to_owned(),
++                    ))));
++                }
+                 return Err(Error::OnePcFailure);
+             }
+ 
+@@ -1537,6 +1621,10 @@ impl<PdC: PdClient> Committer<PdC> {
+ 
+         self.options.try_one_pc = false;
+ 
++        // nv-stx patch 0006: one region's 0 (it fell back from async commit) must not be hidden by another's max
++        if self.options.async_commit && response.iter().any(|r| r.min_commit_ts == 0) {
++            return Ok(None);
++        }
+         let min_commit_ts = response
+             .iter()
+             .map(|r| {

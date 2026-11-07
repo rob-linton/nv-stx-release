@@ -1172,6 +1172,13 @@ impl<PdC: PdClient> Drop for Transaction<PdC> {
 const MAX_TTL: u64 = 20000;
 /// The default TTL of a lock in milliseconds.
 const DEFAULT_LOCK_TTL: u64 = 3000;
+/// nv-stx patch 0006: async commit's up-front gate (client-go's checkAsyncCommit defaults): at most this many mutations
+/// and this many key bytes, else the transaction commits in 2PC.
+const ASYNC_COMMIT_MAX_KEYS: usize = 256;
+const ASYNC_COMMIT_MAX_KEY_BYTES: usize = 4096;
+/// nv-stx patch 0006: `max_commit_ts` = start_ts + this window (client-go's async-commit safe window); a store whose
+/// max_ts is past it answers min_commit_ts 0 and the transaction falls back to 2PC.
+const ASYNC_COMMIT_WINDOW_MS: u64 = 2000;
 /// The default heartbeat interval
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(MAX_TTL / 2);
 /// TiKV recommends each RPC packet should be less than around 1MB. We keep KV size of
@@ -1391,6 +1398,16 @@ impl<PdC: PdClient> Committer<PdC> {
             "committing (2pc), start_ts: {}",
             self.start_version.version()
         );
+        // nv-stx patch 0006: async commit only for a write set inside the gate (client-go's checkAsyncCommit);
+        // a larger one commits in 2PC, its prewrite carrying no async-commit fields at all
+        if self.options.async_commit {
+            let key_bytes: usize = self.mutations.iter().map(|m| m.key.len()).sum();
+            if self.mutations.len() > ASYNC_COMMIT_MAX_KEYS
+                || key_bytes > ASYNC_COMMIT_MAX_KEY_BYTES
+            {
+                self.options.async_commit = false;
+            }
+        }
 
         let min_commit_ts = match self.prewrite().await {
             Ok(ts) => ts,
@@ -1432,9 +1449,29 @@ impl<PdC: PdClient> Committer<PdC> {
             return Ok(min_commit_ts);
         }
 
-        let commit_ts = if self.options.async_commit {
-            // FIXME: min_commit_ts == 0 => fallback to normal 2PC
-            min_commit_ts.unwrap()
+        // nv-stx patch 0006: an async-commit transaction every region accepted (each answered a non-zero
+        // min_commit_ts) is committed now, at the largest of them; the commit RPCs that follow only clean up. A region
+        // that fell back (min_commit_ts 0; prewrite() then answers None) makes it an ordinary 2PC transaction, committed
+        // through its primary at a fresh timestamp: never a commit at timestamp 0
+        let async_ts = match min_commit_ts {
+            Some(ts) if self.options.async_commit && ts.version() > 0 => Some(ts),
+            _ => None,
+        };
+        if async_ts.is_none() {
+            self.options.async_commit = false;
+        }
+        if crate::nvstx_hooks::stop_after_prewrite() {
+            // test hook: the client dies here (no commit RPC, no rollback); readers resolve its locks
+            return Ok(async_ts);
+        }
+        if async_ts.is_some() && crate::nvstx_hooks::undetermined_after_prewrite() {
+            // test hook: the async prewrite (the commit point) succeeded but its answer was lost
+            return Err(Error::UndeterminedError(Box::new(Error::StringError(
+                "test hook: async-commit prewrite answer lost".to_owned(),
+            ))));
+        }
+        let commit_ts = if let Some(ts) = async_ts {
+            ts
         } else {
             match self.commit_primary_with_retry().await {
                 Ok(commit_ts) => commit_ts,
@@ -1506,7 +1543,45 @@ impl<PdC: PdClient> Committer<PdC> {
             .filter(|m| self.primary_key.as_ref().unwrap() != m.key.as_ref())
             .map(|m| m.key.clone())
             .collect();
-        // FIXME set max_commit_ts and min_commit_ts
+        // nv-stx patch 0006: min_commit_ts above every timestamp the transaction read or locked at, and max_commit_ts a
+        // bounded window past the start; a commit timestamp past it makes TiKV fall back (min_commit_ts 0)
+        if self.options.async_commit {
+            let for_update = match &self.options.kind {
+                TransactionKind::Pessimistic(t) => t.version(),
+                TransactionKind::Optimistic => 0,
+            };
+            let start = self.start_version.version();
+            request.min_commit_ts = start.max(for_update) + 1;
+            request.max_commit_ts = if crate::nvstx_hooks::force_fallback() {
+                // below every min_commit_ts (at least start + 1): TiKV must answer CommitTsTooLarge's fallback
+                start
+            } else {
+                start + (ASYNC_COMMIT_WINDOW_MS << 18)
+            };
+            if crate::nvstx_hooks::prewrite_primary_only() {
+                // test hook: only the primary is prewritten (it still lists every secondary), as if the client died
+                // before its other regions' prewrites landed; a write set split over regions never tries 1PC
+                request.try_one_pc = false;
+                self.options.try_one_pc = false;
+                let keep: Vec<bool> = request
+                    .mutations
+                    .iter()
+                    .map(|m| m.key == request.primary_lock)
+                    .collect();
+                let mut i = 0;
+                request.mutations.retain(|_| {
+                    i += 1;
+                    keep[i - 1]
+                });
+                if !request.pessimistic_actions.is_empty() {
+                    let mut j = 0;
+                    request.pessimistic_actions.retain(|_| {
+                        j += 1;
+                        keep[j - 1]
+                    });
+                }
+            }
+        }
 
         let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
             self.start_version.clone(),
@@ -1529,6 +1604,15 @@ impl<PdC: PdClient> Committer<PdC> {
 
         if self.options.try_one_pc && response.len() == 1 {
             if response[0].one_pc_commit_ts == 0 {
+                if self.options.async_commit && response[0].min_commit_ts != 0 {
+                    // nv-stx patch 0006: TiKV declined 1PC but answered an async-commit min_commit_ts, so the write
+                    // may already be committed (client-go treats this answer as an error): undetermined, never a
+                    // failure the caller would roll back
+                    self.undetermined = true;
+                    return Err(Error::UndeterminedError(Box::new(Error::StringError(
+                        "1PC declined with an async-commit min_commit_ts".to_owned(),
+                    ))));
+                }
                 return Err(Error::OnePcFailure);
             }
 
@@ -1537,6 +1621,10 @@ impl<PdC: PdClient> Committer<PdC> {
 
         self.options.try_one_pc = false;
 
+        // nv-stx patch 0006: one region's 0 (it fell back from async commit) must not be hidden by another's max
+        if self.options.async_commit && response.iter().any(|r| r.min_commit_ts == 0) {
+            return Ok(None);
+        }
         let min_commit_ts = response
             .iter()
             .map(|r| {

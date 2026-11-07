@@ -1200,8 +1200,15 @@ impl TikvAuthority {
         // Any other write set is sent with 1PC off on every shard (the client's per-shard gate) and commits in 2PC.
         // Either way INV-MD-60 (SEAM-03) holds: the PublicationMarker is in the same write set, and a 1PC prewrite
         // whose outcome is unknown is undetermined, never a failure (the client's commit point classification).
-        // `one_pc` is off for ONE_PC_HOLD_MS after TiKV declined one (OnePcGate)
-        let o = TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn);
+        // `one_pc` is off for ONE_PC_HOLD_MS after TiKV declined one (OnePcGate).
+        // D37 (A) (XO GO, 8 November 2026): async commit for every write set that is not one-phase. Its prewrite is
+        // the commit point (the commit TSO and the primary's commit round leave the publication's path); a write set
+        // over the vendored client's gate (256 keys, 4 KiB of keys) or a region that falls back commits in 2PC; an
+        // unknown prewrite outcome is undetermined (INV-MD-60, reconciled by CommitId), and a reader resolves an
+        // expired async-commit lock through its secondaries (vendored patch 0006)
+        let o = TransactionOptions::new_pessimistic()
+            .drop_check(CheckLevel::Warn)
+            .use_async_commit();
         if one_pc { o.try_one_pc() } else { o }
     }
 }
