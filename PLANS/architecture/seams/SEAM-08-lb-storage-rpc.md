@@ -206,8 +206,16 @@ protobuf body (OD-RPC-01). All integers are big-endian. Over Unix-domain sockets
 [PROPOSED] (Clarified in place at 1.0, 7 November 2026; XO ruling.) Whatever `max_frame_body` a session agrees,
 every frame body is at most 65 536 bytes, with one exception: a `REQUEST` whose envelope is an EXEC `Dispatch`
 targeting CompleteMultipartUpload may reach the agreed `max_frame_body`, up to the 1 048 576 hard cap, so a
-10,000-part list fits in one frame. Any other frame over 65 536 bytes is `PROTOCOL_VIOLATION`. Both sides check
-it: the receiver in the session machine (`nv_stx_rpc::exec::body_within_bound`), and nv-stx-lb before it sends.
+10,000-part list fits in one frame. A second exception (clarified in place at 1.0; XO approval of 7 November
+2026, stage 1 of the lb analysis; #1137, 13873d3d1): an `EVENT` whose whole body is exactly one `StreamEvent` member 3
+(`WindowPosted`; its key and length varint span the body, so no later member can replace it on decode;
+`WINDOW_BODY_MAX`) may reach the agreed `max_frame_body`, up to the 1 048 576 hard cap, so a GET window follows the
+plan's `window_size`; the stream's own check against that `window_size` bounds it further. Every other frame, PUT
+windows and META stay at 65 536. Storage raises `SO_SNDBUF` on every connection, as nv-stx-lb does, and sends GET
+windows of min(plan `window_size`, min(agreed body bound, packet cap) − 64); nv-stx-lb plans `window_size` = 262 144
+(16 credits × 256 KiB × 32 streams = the SEAM-19 128 MiB relay budget). Any other frame over 65 536 bytes is
+`PROTOCOL_VIOLATION`. Both sides check it: the receiver in the session machine
+(`nv_stx_rpc::exec::body_within_bound`), and nv-stx-lb before it sends.
 - **Offers:** nv-stx-storage offers the hard cap. nv-stx-lb offers it on exec sessions and 65 536 on META-only sessions.
 - **Packet size:** an AF_UNIX `SOCK_SEQPACKET` packet is refused above `SO_SNDBUF` − 32 bytes, and `SO_SNDBUF` is capped
   at twice the host's `net.core.wmem_max`. On a stock host (212 992) that is 425 952 bytes, measured 7 November 2026.
@@ -1169,8 +1177,15 @@ uncertain relayed write into exactly one definitive outcome without blind replay
 [ARCH] Duplicate dispatch is prevented by route attempt ID, execution generation and bounded delegation
 depth (MVP §12 L971). [PROPOSED] A worker keeps a bounded dedupe table keyed by (`request_id`,
 `route_attempt`) for the stream lifetime plus `grant_ttl_ms`, at most `exec.dedupe_entries_per_session` entries
-(default 2 048, twice `rpc.max_streams_per_session`); when full, new `Dispatch` frames on that session get
-`RESOURCE_EXHAUSTED` rather than evicting a live entry.
+(default 16,384, at least twice `rpc.max_streams_per_session`); when full, new `Dispatch` frames on that session get
+`RESOURCE_EXHAUSTED` rather than evicting a live entry, and the worker logs a rate-limited warn with the refused count.
+The bound is sized from the admission rate: entries ≥ peak admissions/s per session × `grant_ttl_ms`, so 16,384
+admits about 8.2k `Dispatch`/s per session over a 2 s `grant_ttl_ms` (#1200, bbacfcc4e; it was 2,048 until
+8 November 2026, which capped a session near 1k/s: arm64 64 KiB GET c32 refused 4,203 dispatches). An entry holds a
+SHA-256 digest of the admitted terms, never the terms: domain `nv-stx/rpc/exec-dedupe-terms/v1\0`, then tenant,
+namespace, `capability_id`, bucket and generation (16 B each), `declared_len` tagged (0, or 1 then 8 B), and the key
+with a u64 length prefix; an equal digest is the dedupe answer and any other digest is the concealed refusal. Expired
+entries leave through a FIFO queue. About 2.4 MiB per session at the bound. The lb's `SeenTable` is unchanged.
 
 ### 3.20 Placement-hint query and invalidations (C2)
 
@@ -1402,7 +1417,7 @@ Keys owned by this seam:
 | `route.max_alternates` | 1 | fixed | [ARCH] (MVP §12 L896) |
 | `route.max_get_recovery_attempts` | 2 | 0..4 | [PROPOSED]; safe same-version recovery (MVP §12 L870, L971) |
 | `queue.pending_dispatch_per_session` | 256 | 16..4 096 | [ARCH] bounded per-role queues (MVP §12 L938); value [PROPOSED] |
-| `exec.dedupe_entries_per_session` | 2 048 | ≥ 2 x `rpc.max_streams_per_session` | [PROPOSED] (§3.19) |
+| `exec.dedupe_entries_per_session` | 16 384 (2 048 until #1200, 8 November 2026) | ≥ 2 x `rpc.max_streams_per_session`; ≥ peak admissions/s per session × `grant_ttl_ms` | [PROPOSED] (§3.19) |
 | `hints.invalidation_backlog` | 4 096 entries per namespace subscription | 256..65 536 | [ARCH] gaps invalidate (MVP §12 L886); value [PROPOSED]; overflow sends `ResetRequired` (C2 subscription backlog, not a SEAM-11 hint-cache key) |
 | `credits.grant_ttl_ms` | 2 000 | 100..10 000 | [PROPOSED] |
 | `transport.fallback_profile` | none | explicit named profile only | [ARCH] (MVP §12 L958) |
@@ -1510,6 +1525,14 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   `Dispatch` always carries a capability, and the only PUT capability binds a generation, so there is no PUT without
   one. The worker's step 5 compares the token with this field, never with the token's own value (§3.8 check 5).
   Part, Complete, Copy and Delete targets stay reserved.
+- **Content-Type and user metadata (1.x, #1238, bffe43175).** PutTarget field 5 `content_type` (bytes, ≤ 1,024,
+  empty = none) and field 6 `user_metadata` (repeated `UserMetadataEntry {bytes name = 1; bytes value = 2}`; each name
+  1..=2,048 B; names strictly ascending by bytes, so one encoding and no duplicate; names plus values ≤ 2,048 B in
+  total) carry the client's Content-Type and x-amz-meta-* as CP-021 parsed them; absent = none; storage refuses an
+  out-of-bound or unsorted set `PROTOCOL_VIOLATION` (Length / Malformed) in `validate_target`, before check 1;
+  additive under core.v1. No feature bit, because no released storage serves a PUT (§5, as for X7's field 4: every PUT
+  version mix fails closed); once a release serves PUT, a new PutTarget field that changes what storage stores needs a
+  feature bit [PROPOSED].
 - **The declared length (0.12).** `declared_len` is optional on the wire, but this release serves only a PUT whose
   decoded length is declared: the lb always knows it, and it binds the decoded length (`FinalValidation`'s decoded
   length), never the wire `Content-Length`. A put target without it is refused with 8 `METHOD_UNSUPPORTED`
