@@ -603,3 +603,32 @@ fn a_decayed_key_2_never_lowers_the_rollback_floor() {
         (Some(100), 101, 0)
     );
 }
+
+/// #1249 review MED-1: the `mgt.trust.reprovisioned` record names the caller exactly: node-root with the peer's own
+/// uid, gid and pid from SO_PEERCRED (distinct values, so a swapped or dropped field cannot pass).
+#[test]
+fn the_reprovision_audit_names_the_calling_root_process() {
+    use nv_stx_telemetry::audit::proto::actor::Actor as ActorForm;
+    let d = tmp("reprov-actor");
+    let (h, c) = card_host(&d.0, &[trust_record_at(5)]);
+    let caller = Peer {
+        uid: 0,
+        gid: 4242,
+        pid: 31_999,
+    };
+    let (status, _, body) =
+        reprovision(&h, &c, caller, &post("", true, &admissible_policy_json(6)));
+    assert_eq!(status, 200, "{body}");
+    let actors: Vec<_> = c
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == AUDIT_RECORD)
+        .map(|f| nv_stx_telemetry::audit::decode(&f.payload).unwrap())
+        .filter(|e| e.event().kind_code == MGT_TRUST_REPROVISIONED)
+        .map(|e| match e.event().actor.clone().and_then(|a| a.actor) {
+            Some(ActorForm::NodeRoot(r)) => (r.uid, r.gid, r.pid),
+            other => panic!("actor {other:?}"),
+        })
+        .collect();
+    assert_eq!(actors, vec![(caller.uid, caller.gid, caller.pid)]);
+}

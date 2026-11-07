@@ -531,4 +531,106 @@ mod tests {
             TrustRecordError::Generation
         );
     }
+
+    /// The reference vector `name`'s record bytes and decoded policy.
+    fn vector(name: &str) -> (Vec<u8>, TrustPolicy) {
+        let line = VECTORS
+            .lines()
+            .find(|l| l.split(' ').nth(1) == Some(name))
+            .unwrap();
+        let bytes = unhex(line.split(' ').nth(4).unwrap());
+        let policy = decode_trust_record(&bytes, 1).unwrap().1;
+        (bytes, policy)
+    }
+
+    fn frame(seq: u64, record_type: u16, payload: Vec<u8>) -> Frame {
+        Frame {
+            flags: 0,
+            seq,
+            record_type,
+            payload_version: PAYLOAD_VERSION,
+            payload,
+        }
+    }
+
+    /// #1249 review MED-3: `fold_history` over valid records takes the highest generation and its class, ignores other
+    /// record types, and names the latest record (admissible: no failure; inadmissible: `Inadmissible`).
+    #[test]
+    fn the_history_fold_takes_the_highest_valid_generation_and_names_the_latest() {
+        let ((g5, _), (g6, p6)) = (vector("gen-5"), vector("gen-6"));
+        let frames = [
+            frame(1, RECORD_TYPE, g6.clone()),
+            frame(2, 0x0100, b"not a trust record".to_vec()),
+            frame(3, RECORD_TYPE, g5),
+        ];
+        let h = fold_history(&frames, |_| true);
+        assert_eq!(h.highest, Some(6));
+        assert_eq!(h.class, Some(p6.policy_class));
+        assert!(h.unreadable.is_empty());
+        assert_eq!(h.latest, Some((3, None)));
+        let h = fold_history(&frames, |_| false);
+        assert_eq!(h.latest, Some((3, Some(LatestFailure::Inadmissible))));
+        assert_eq!(h.highest, Some(6));
+        assert_eq!(fold_history(&[], |_| true), TrustHistory::default());
+    }
+
+    /// #1249 review MED-3: a corrupt record whose key 2 decodes counts at its generation (never in `unreadable`); a
+    /// record whose generation cannot be read is listed by seq; either as the latest is `Unreadable`.
+    #[test]
+    fn the_history_fold_salvages_a_readable_generation_and_lists_the_rest() {
+        let ((g5, _), (mut g6, p6)) = (vector("gen-5"), vector("gen-6"));
+        if let Some(b) = g6.last_mut() {
+            *b ^= 0x01; // key 3, the digest: the record no longer decodes, key 2 still reads 6
+        }
+        assert!(decode_trust_record(&g6, 1).is_err());
+        assert_eq!(rec::salvage(&g6, 1).map(|s| s.0), Some(6));
+        let frames = [
+            frame(1, RECORD_TYPE, g5),
+            frame(2, RECORD_TYPE, b"\xff\x00".to_vec()),
+            frame(3, RECORD_TYPE, g6),
+        ];
+        let h = fold_history(&frames, |_| true);
+        assert_eq!(h.highest, Some(6));
+        assert_eq!(h.class, Some(p6.policy_class));
+        assert_eq!(h.unreadable, vec![2]);
+        assert_eq!(h.latest, Some((3, Some(LatestFailure::Unreadable))));
+        // a record whose generation cannot be read as the latest is `Unreadable` too, and adds nothing to `highest`
+        let frames = [frame(7, RECORD_TYPE, b"\xa0".to_vec())];
+        let h = fold_history(&frames, |_| true);
+        assert_eq!(
+            (h.highest, h.class, h.unreadable, h.latest),
+            (
+                None,
+                None,
+                vec![7],
+                Some((7, Some(LatestFailure::Unreadable)))
+            )
+        );
+    }
+
+    /// #1249 review HIGH-1 at the fold: a key 2 that decayed BELOW its policy's generation (6 read as 3) counts at the
+    /// policy's 6; one that decayed ABOVE (6 read as 9) counts at 9. The floor never goes down.
+    #[test]
+    fn the_history_fold_counts_a_corrupt_record_at_its_higher_generation() {
+        let (g6, p6) = vector("gen-6");
+        // key 2 = 6 (`02 06`) followed by key 3's header (`03 58 20`): unique in the record
+        let at: Vec<usize> = g6
+            .windows(5)
+            .enumerate()
+            .filter(|(_, w)| *w == [0x02, 0x06, 0x03, 0x58, 0x20])
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "key 2 then key 3 must occur once");
+        for (decayed, want) in [(0x03u8, 6u64), (0x09, 9)] {
+            let mut bad = g6.clone();
+            if let Some(b) = bad.get_mut(at[0] + 1) {
+                *b = decayed;
+            }
+            assert!(decode_trust_record(&bad, 1).is_err());
+            let h = fold_history(&[frame(1, RECORD_TYPE, bad)], |_| true);
+            assert_eq!(h.highest, Some(want), "key 2 read as {decayed}");
+            assert_eq!(h.class, Some(p6.policy_class));
+            assert!(h.unreadable.is_empty());
+        }
+    }
 }

@@ -473,7 +473,9 @@ fn reprovision(
     let Some(packages) = trust.packages else {
         return Err(Answer::Problem(err::ERR_DEPENDENCY_UNAVAILABLE, None));
     };
-    match packages.reprovision_trust((peer.uid, peer.gid), &body, over_unreadable) {
+    // `reprovision_trust` takes node-root's (gid, pid) for the audit actor; the uid is 0 by the check above (#1249
+    // review MED-1: this passed (uid, gid), so the record lost the calling pid)
+    match packages.reprovision_trust((peer.gid, peer.pid), &body, over_unreadable) {
         Reprovision::Done { body, tag } => Ok(Reply::Tagged(body, tag)),
         Reprovision::Refused {
             code,
