@@ -278,10 +278,16 @@
       "title": "logging, auditing and observability exports",
       "interface_class": "public-management",
       "stage": "M1",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-B26"]
+      "state": "implemented-unqualified",
+      "operations": ["system.audit.list"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "the_system_audit_list_needs_node_admin_and_serves_the_journal", "the_system_audit_pages_forward_and_refuses_bad_queries", "the_system_audit_reports_unreadable_records_and_reads_compacted_files", "the_audit_cursor_round_trips_and_every_bad_cursor_is_one_refusal", "the_audit_query_refuses_rather_than_clamps", "the_audit_page_walks_forward_and_reports_a_gap", "the_audit_event_view_maps_a_session_event", "the_audit_view_round_trips_in_its_wire_form", "the_audit_words_and_members_are_pinned", "the_audit_verb_parses_and_renders_its_table", "system_audit_list_runs_readiness_free_against_the_double"],
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": null
+      },
+      "requirement_refs": ["COV API-B26", "SEAM-17 §3.12", "SEAM-18 §3.10"],
+      "cli_commands": ["nv-stxctl system audit list"],
+      "notes": "GET /v1/system/audit (system.audit.list, S6m view v1; SEAM-17 §3.12 Evidence row, SEAM-18 §3.10), node authority, builtin, not channel-delegable in v1: this node's SEAM-18 audit events from its host journal (the compacted audit- files and the live log, each record once), oldest first, position = the journal sequence number as a decimal string. Deny: no session 401, the restricted claim session 403 AUZ_DENIED, before the query or the journal is looked at; allow: node.admin 200. Query: page_size 1..=500 (default 100; 0, 501, a non-decimal, a parameter given twice or any other parameter is 422 MGT_FIELD_INVALID, never clamped) and cursor (lowercase hex of version 1, the last position and a SHA-256 binding to the principal, the node and the empty v1 filter; any bad cursor, another principal's or node's included, is the one 400 MGT_INVALID_CURSOR). A record that does not decode is {position, unreadable: true}, never skipped; an unreadable journal is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty list. sealed and verified are false, independent_copy none, truncated_before null (the host journal removes no audit record). `nv-stxctl system audit list [--page-size N] [--cursor C] [--output json]` prints POSITION OCCURRED KIND ACTION OUTCOME ACTOR (`-` for null, UNREADABLE for an unreadable record) and the next cursor on stderr. Planned: the filters kind[], actor, target, outcome[], from/to; system.audit.export; details rendering; sealed/verified; tenant audit; channel delegation; logs, traces, metrics and diagnostic bundles."
     },
     {
       "feature_id": "API-B27",

@@ -610,9 +610,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 27 = S6l's GET /v1/system/nodes/{node_id}/resource-policy beside S6k's topology (26), S6j's
+    // 28 = S6m's GET /v1/system/audit beside S6l's resource-policy (27), S6k's topology (26), S6j's
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 27, "the routes this host serves: {ops:?}");
+    assert_eq!(ops.len(), 28, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -2371,4 +2371,297 @@ fn development_routes_do_not_exist_on_the_tcp_listeners() {
             );
         }
     }
+}
+
+/// S6m: a host for node `n` over a journal handle the test keeps, so it can inject records.
+fn audit_host(dir: &Path, n: u8) -> (Arc<Mutex<Store>>, Arc<ClaimHost>) {
+    let s = Arc::new(Mutex::new(
+        Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = s.clone();
+    let h = Arc::new(ClaimHost::open(j, node(n), 1_762_400_000_000).unwrap().0);
+    (s, h)
+}
+
+/// `GET /v1/system/audit<query>` as `nv-stxctl system audit list` sends it.
+fn audit_get(h: &Arc<ClaimHost>, query: &str, t: Option<&str>) -> (u16, String, String) {
+    let target = format!("{}{query}", nv_stx_mgmt_api::audit::AUDIT_PATH);
+    let rq =
+        nv_stx_mgmt_api::health::get_request(&target, "node:7443", t, "nv-stxctl/test").unwrap();
+    ask(h, rq.as_bytes())
+}
+
+/// Appends a session event with fixed IDs and time through the journal's audit-only door; returns its seq.
+fn inject_session_event(
+    j: &Arc<Mutex<Store>>,
+    n: u8,
+    id: u8,
+    e: super::super::session_audit::SessionEvent,
+) -> u64 {
+    let ev = super::super::session_audit::event(
+        [id; 16],
+        *node(n).as_bytes(),
+        1_762_400_000_123_000_000,
+        [0x22; 16],
+        [0x33; 16],
+        e,
+    );
+    let bytes = nv_stx_telemetry::audit::encode(&ev).unwrap();
+    let decoded = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    j.lock().unwrap().append_audit_event(&decoded).unwrap()
+}
+
+fn positions(v: &serde_json::Value) -> Vec<u64> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["position"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// `GET /v1/system/audit` (S6m-R1, R6, R7). DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED`
+/// with no audit in the body, also with a bad query or cursor (guard order: node.admin before the query). ALLOW:
+/// node.admin gets every audit event of the host journal in ascending position, the two injected session events
+/// (created, revoked; fixed IDs and time) exactly as view v1 renders them, with `next_cursor`, `truncated_before` null
+/// and `independent_copy` none.
+#[test]
+fn the_system_audit_list_needs_node_admin_and_serves_the_journal() {
+    use super::super::session_audit::SessionEvent;
+    let d = tmp("audit-allow");
+    let (j, h) = audit_host(&d.0, 50);
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+
+    // DENY: no session
+    let (status, _, body) = audit_get(&h, "", None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session, before any query check
+    for q in ["", "?page_size=0", "?cursor=zz", "?kind=x"] {
+        let (status, _, body) = audit_get(&h, q, Some(&restricted));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{q}: {body}"
+        );
+        assert!(
+            !body.contains("items") && !body.contains("mgt.session"),
+            "{body}"
+        );
+    }
+
+    let created = inject_session_event(&j, 50, 0xa1, SessionEvent::Created);
+    let revoked = inject_session_event(&j, 50, 0xa2, SessionEvent::Revoked);
+    let (status, head, body) = audit_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let v = json(&body);
+    assert_eq!(v["node_id"], node(50).to_text());
+    assert_eq!(v["authority_scope"], "node");
+    assert_eq!(v["independent_copy"], "none");
+    assert!(
+        v["next_cursor"].is_null() && v["truncated_before"].is_null(),
+        "{body}"
+    );
+    let pos = positions(&v);
+    assert!(
+        pos.windows(2).all(|w| w[0] < w[1]),
+        "ascending, no duplicates: {pos:?}"
+    );
+    // every 0x0100 record of the journal is an item, the claim's and the login's included
+    let in_journal: Vec<u64> = j
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| f.seq)
+        .collect();
+    assert_eq!(pos, in_journal);
+    assert!(pos.len() >= 4, "claim, login and the two injected: {pos:?}");
+    let items = v["items"].as_array().unwrap();
+    assert!(
+        items[..items.len() - 2]
+            .iter()
+            .any(|i| i["kind"] == "mgt.session.created" && i["actor"]["form"] == "principal"),
+        "{body}"
+    );
+    let pr = PrincipalId::from_bytes([0x22; 16]).unwrap().to_text();
+    let cr = CredentialId::from_bytes([0x33; 16]).unwrap().to_text();
+    let expect = |seq: u64, id: u8, kind: &str, code: u32, action: u32| {
+        serde_json::json!({
+            "position": seq.to_string(),
+            "event_id": nv_stx_types::id::AuditEventId::from_bytes([id; 16]).unwrap().to_text(),
+            "kind": kind,
+            "kind_code": code,
+            "occurred_at": "2025-11-06T03:33:20.123Z",
+            "action": action,
+            "outcome": {"result": "succeeded", "code": null},
+            "actor": {"form": "principal", "principal_id": pr, "session_id": cr},
+            "target": {"kind": "node_session", "id": cr},
+            "source": {"service": "agent", "node_id": node(50).to_text()},
+            "request_id": null,
+            "operation_id": null,
+            "reason": null,
+            "mode": {"mode": "production", "development_epoch": null},
+            "claim_class": "runtime_observed",
+            "sealed": false,
+            "verified": false,
+            "details_omitted": false
+        })
+    };
+    assert_eq!(
+        items[items.len() - 2..].to_vec(),
+        vec![
+            expect(created, 0xa1, "mgt.session.created", 0x0007_0004, 8),
+            expect(revoked, 0xa2, "mgt.session.revoked", 0x0007_0005, 9),
+        ]
+    );
+    // nothing of the credential or the login name reaches the view
+    assert!(!body.contains(PW) && !body.contains("\"admin\""), "{body}");
+}
+
+/// Paging (S6m-R2, R3, R4): `page_size=1` walks every record once, in ascending position, with `next_cursor` null only
+/// on the last page, and gives the same positions as one page of 500. A cursor from another node's host, one bound to
+/// another principal, and garbage are the one 400 `MGT_INVALID_CURSOR`, body-equal; `page_size` 0, 501 and `ten`, a
+/// parameter twice and an unknown parameter are 422 `MGT_FIELD_INVALID`, never clamped.
+#[test]
+fn the_system_audit_pages_forward_and_refuses_bad_queries() {
+    use super::super::session_audit::SessionEvent;
+    let (d, d2) = (tmp("audit-page"), tmp("audit-page-other"));
+    let (j, h) = audit_host(&d.0, 51);
+    let _ = claim(&h, "admin");
+    let token = login(&h, "admin");
+    inject_session_event(&j, 51, 0xb1, SessionEvent::Revoked);
+    let (status, _, body) = audit_get(&h, "?page_size=500", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    let all = positions(&json(&body));
+    assert!(all.len() >= 3, "{all:?}");
+    assert!(json(&body)["next_cursor"].is_null());
+
+    let (mut walked, mut q, mut pages) = (Vec::new(), "?page_size=1".to_owned(), 0);
+    loop {
+        let (status, _, body) = audit_get(&h, &q, Some(&token));
+        assert_eq!(status, 200, "{q}: {body}");
+        let v = json(&body);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1, "{body}");
+        walked.extend(positions(&v));
+        pages += 1;
+        match v["next_cursor"].as_str() {
+            Some(c) => q = format!("?page_size=1&cursor={c}"),
+            None => break,
+        }
+        assert!(pages <= all.len(), "the walk ends");
+    }
+    assert_eq!((walked.clone(), pages), (all.clone(), all.len()));
+
+    // a cursor issued by another node's host to its own admin
+    let (_, other) = audit_host(&d2.0, 52);
+    let _ = claim(&other, "admin");
+    let t2 = login(&other, "admin");
+    let (status, _, body) = audit_get(&other, "?page_size=1", Some(&t2));
+    assert_eq!(status, 200, "{body}");
+    let foreign = json(&body)["next_cursor"].as_str().unwrap().to_owned();
+    let other_principal =
+        super::super::audit_read::cursor(all[0], &[0x77; 16], node(51).as_bytes());
+    let mut refusals = Vec::new();
+    for c in [foreign.as_str(), other_principal.as_str(), "garbage", "01"] {
+        let (status, _, body) = audit_get(&h, &format!("?cursor={c}"), Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (400, "MGT_INVALID_CURSOR".to_owned()),
+            "{c}: {body}"
+        );
+        refusals.push(without_request_id(&body));
+    }
+    assert!(
+        refusals.windows(2).all(|w| w[0] == w[1]),
+        "identical: {refusals:?}"
+    );
+
+    for q in [
+        "?page_size=0",
+        "?page_size=501",
+        "?page_size=ten",
+        "?page_size=1&page_size=2",
+        "?kind=x",
+        "?from=1",
+    ] {
+        let (status, _, body) = audit_get(&h, q, Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{q}: {body}"
+        );
+        assert!(!body.contains("items"), "{body}");
+    }
+    // the bounds themselves are accepted
+    for q in ["?page_size=1", "?page_size=500"] {
+        assert_eq!(audit_get(&h, q, Some(&token)).0, 200, "{q}");
+    }
+}
+
+/// S6m-R5 and R3: an injected `0x0100` record that does not decode is the item `{position, unreadable: true}` and the
+/// event after it is still returned; after compaction moves the records to `audit-` files, the same positions come
+/// back, each once.
+#[test]
+fn the_system_audit_reports_unreadable_records_and_reads_compacted_files() {
+    use super::super::session_audit::SessionEvent;
+    let (d, d2) = (tmp("audit-unreadable"), tmp("audit-compact"));
+    let (j, h) = audit_host(&d.0, 53);
+    let _ = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bad = j
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            crate::journal::store::AUDIT_RECORD,
+            1,
+            vec![0xde, 0xad, 0xbe, 0xef],
+        )])
+        .unwrap();
+    let after = inject_session_event(&j, 53, 0xc1, SessionEvent::Created);
+    let (status, _, body) = audit_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    let items = json(&body)["items"].as_array().unwrap().clone();
+    let at = items
+        .iter()
+        .position(|i| i["unreadable"] == true)
+        .expect("the unreadable record is an item");
+    assert_eq!(
+        items[at],
+        serde_json::json!({"position": bad.to_string(), "unreadable": true})
+    );
+    assert_eq!(items[at + 1]["position"], after.to_string());
+    assert_eq!(items[at + 1]["kind"], "mgt.session.created");
+
+    // compaction: the records leave the live log for audit- files and are served once each
+    let (j2, h2) = audit_host(&d2.0, 54);
+    let _ = claim(&h2, "admin");
+    let t2 = login(&h2, "admin");
+    inject_session_event(&j2, 54, 0xc2, SessionEvent::Revoked);
+    let (_, _, before) = audit_get(&h2, "", Some(&t2));
+    let before = json(&before);
+    let archived =
+        |j: &Arc<Mutex<Store>>| Journal::audit_archive(&*j.lock().unwrap()).unwrap().len();
+    assert_eq!(archived(&j2), 0, "nothing archived yet");
+    let r = j2
+        .lock()
+        .unwrap()
+        .compact(&[&crate::bootstrap_store::BootstrapFold]);
+    assert!(matches!(r, Ok(Some(_))), "{r:?}");
+    let archived = archived(&j2);
+    assert!(archived > 0, "compaction moved the records to audit- files");
+    let (status, _, now) = audit_get(&h2, "", Some(&t2));
+    assert_eq!(status, 200, "{now}");
+    let now = json(&now);
+    assert_eq!(
+        positions(&now),
+        positions(&before),
+        "the same records, each once"
+    );
+    assert_eq!(now["items"], before["items"]);
 }

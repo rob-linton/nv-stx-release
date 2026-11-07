@@ -346,6 +346,30 @@
       }
     },
     {
+      "operation": "system.audit.list",
+      "method": "GET",
+      "path_template": "/v1/system/audit",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.audit.list" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": { "min": 1, "max": 500 },
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "AuditEventList",
+      "openapi": {
+        "summary": "This node's SEAM-18 audit events from its host journal (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1), oldest first: the compacted audit- files and the live log, each record once, position = the journal sequence number as a decimal string. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version or is bound to another principal, node or filter is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. A record that does not decode is an item {position, unreadable: true}, never skipped. sealed and verified are false, independent_copy none. Needs an unrestricted node.admin session; an unreadable journal is 503, never an empty list",
+        "success": { "status": 200, "description": "One page of the node's audit events" },
+        "problems": [400, 401, 403, 422, 500, 503]
+      }
+    },
+    {
       "operation": "discovery.system_health.get",
       "method": "GET",
       "path_template": "/v1/system/health",

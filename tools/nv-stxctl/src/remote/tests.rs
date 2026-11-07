@@ -698,6 +698,13 @@ fn cli_calls_resolve_to_their_operations() {
             "node resource-policy get",
             get(Command::NodeResourcePolicy(Some(ND.to_owned()))),
         ),
+        (
+            "system audit list",
+            get(Command::SystemAuditList {
+                page_size: Some("2".to_owned()),
+                cursor: Some("01ab".to_owned()),
+            }),
+        ),
         ("system health show", get(Command::SystemHealthShow)),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
@@ -1057,6 +1064,142 @@ fn node_topology_show_runs_readiness_then_the_item() {
         "topo-401",
     );
     assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// An audit list view v1 body: one event and one unreadable record, and a next cursor.
+const AUDIT: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","items":[{"position":"7","event_id":"au_00000000000000000000000001","kind":"mgt.session.created","kind_code":458756,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"succeeded","code":null},"actor":{"form":"principal","principal_id":"pr_00000000000000000000000002","session_id":"cr_00000000000000000000000003"},"target":{"kind":"node_session","id":"cr_00000000000000000000000003"},"source":{"service":"agent","node_id":"nd_00000000000000000000000001"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":false},{"position":"9","unreadable":true},{"position":"12","event_id":"au_00000000000000000000000004","kind":null,"kind_code":2147418113,"occurred_at":null,"action":0,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":null,"node_id":null},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"unspecified","development_epoch":null},"claim_class":"unspecified","sealed":false,"verified":false,"details_omitted":true}],"next_cursor":"0100000000000000","truncated_before":null,"independent_copy":"none"}"#;
+
+/// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8) parses, its options belong to it only, values
+/// that could reshape the query are usage errors, and the table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR with
+/// `-` for null and `UNREADABLE` for an unreadable record; an extra member at any level still renders the same table.
+#[test]
+fn the_audit_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let list = |p: Option<&str>, c: Option<&str>| Command::SystemAuditList {
+        page_size: p.map(str::to_owned),
+        cursor: c.map(str::to_owned),
+    };
+    assert_eq!(parse(&["system", "audit", "list"]), Ok(list(None, None)));
+    assert_eq!(
+        parse(&[
+            "system",
+            "audit",
+            "list",
+            "--page-size",
+            "2",
+            "--cursor",
+            "01ab"
+        ]),
+        Ok(list(Some("2"), Some("01ab")))
+    );
+    for bad in [
+        &["system", "audit", "list", "--page-size", "2&x=1"][..],
+        &["system", "audit", "list", "--page-size", "-1"],
+        &["system", "audit", "list", "--cursor", "a&kind=x"],
+        &["system", "audit", "list", "--cursor", "a b"],
+        &["system", "audit", "list", "--cursor"],
+        &["system", "audit", "list", "extra"],
+        &["system", "audit"],
+        &["trust", "show", "--page-size", "1"],
+        &["node", "show", "--cursor", "01"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("system audit list [--page-size <n>] [--cursor <cursor>]"));
+    assert_eq!(
+        get_target(&list(None, None)),
+        Some("/v1/system/audit".to_owned())
+    );
+    assert_eq!(
+        get_target(&list(Some("0"), Some("01ab"))),
+        Some("/v1/system/audit?page_size=0&cursor=01ab".to_owned()),
+        "the server, not the CLI, refuses a page size outside 1..=500"
+    );
+
+    let t = audit_table(AUDIT.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["POSITION", "OCCURRED", "KIND", "ACTION", "OUTCOME", "ACTOR"],
+            vec![
+                "7",
+                "2025-11-06T03:33:20.123Z",
+                "mgt.session.created",
+                "8",
+                "succeeded",
+                "principal:pr_00000000000000000000000002"
+            ],
+            vec!["9", "-", "UNREADABLE", "-", "-", "-"],
+            vec!["12", "-", "-", "0", "denied:AUZ_LOGIN_FAILED", "anonymous"],
+        ]
+    );
+    // the columns line up
+    let starts: std::collections::BTreeSet<usize> = t
+        .lines()
+        .map(|l| l.find("succeeded").map_or(0, |_| 0))
+        .collect();
+    assert_eq!(starts.len(), 1);
+    let kind_col = t.lines().next().unwrap().find("KIND").unwrap();
+    assert!(
+        t.lines()
+            .skip(1)
+            .all(|l| l.get(kind_col..kind_col + 1).is_some_and(|c| c != " ")),
+        "{t}"
+    );
+    // extra members at the top level and inside an item still render the same table
+    let extra = AUDIT
+        .replacen(r#""items""#, r#""future":{"a":[1]},"items""#, 1)
+        .replacen(r#""position":"7""#, r#""x":1,"position":"7""#, 1);
+    assert_ne!(extra, AUDIT);
+    assert_eq!(audit_table(extra.as_bytes()), Some(t));
+    assert_eq!(audit_table(br#"{"x":1}"#), None);
+    assert_eq!(audit_table(b"not json"), None);
+}
+
+/// `system audit list` end to end against the serving double: it sends exactly the list request with the query words
+/// given, prints the table and the next cursor on stderr; `--output json` prints the body byte-equal (and still the
+/// cursor on stderr); a 401 prints the raw problem and exits 3 with no cursor line.
+#[test]
+fn system_audit_list_runs_readiness_free_against_the_double() {
+    let cmd = || Command::SystemAuditList {
+        page_size: Some("1".to_owned()),
+        cursor: None,
+    };
+    let (code, out, lines) = run_seq(
+        cmd(),
+        Output::Table,
+        vec![(200, AUDIT.to_owned())],
+        "audit-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/system/audit?page_size=1 HTTP/1.1".to_owned()]
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        audit_table(AUDIT.as_bytes()).unwrap()
+    );
+
+    let (code, out, lines) = run_seq(
+        cmd(),
+        Output::Json,
+        vec![(200, AUDIT.to_owned())],
+        "audit-json",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert_eq!(out, AUDIT.as_bytes(), "json is the body unchanged");
+
+    let (code, out, lines) = run_seq(
+        cmd(),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "audit-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
 }
 

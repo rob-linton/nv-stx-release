@@ -460,6 +460,96 @@
           }
         }
       },
+      "AuditEventList": {
+        "type": "object",
+        "description": "GET /v1/system/audit (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1): nv-stx-mgmt-api `audit::AuditListView`. One page of this node's SEAM-18 audit events from its host journal, in ascending journal position (the record's sequence number, a decimal string); time is advisory. next_cursor is null when nothing followed at the time of reading; truncated_before is the first retained position when records before the page's start were removed, else null; independent_copy is none (the host journal has no R2 copy). An item is an event or, for a record that does not decode, {position, unreadable: true}. Every u64 is a decimal string. A response view: clients ignore members they do not know",
+        "required": ["node_id", "authority_scope", "items", "next_cursor", "truncated_before", "independent_copy"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "items": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "description": "An event (`audit::AuditEventView`): kind is the audit-kinds registry name or null for an unregistered code; IDs are SEAM-02 text forms, lowercase hex where the kind has no TypedId; the actor never carries a secret, a login name or a source key; details are not rendered in v1 (details_omitted); sealed and verified are false in v1",
+                  "required": ["position", "event_id", "kind", "kind_code", "occurred_at", "action", "outcome", "actor", "target", "source", "request_id", "operation_id", "reason", "mode", "claim_class", "sealed", "verified", "details_omitted"],
+                  "properties": {
+                    "position": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "event_id": { "type": "string" },
+                    "kind": { "type": ["string", "null"] },
+                    "kind_code": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                    "occurred_at": { "type": ["string", "null"], "format": "date-time" },
+                    "action": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                    "outcome": {
+                      "type": "object",
+                      "required": ["result", "code"],
+                      "properties": {
+                        "result": { "type": "string", "enum": ["succeeded", "denied", "failed", "ambiguous", "interrupted", "unspecified"] },
+                        "code": { "type": ["string", "null"] }
+                      }
+                    },
+                    "actor": {
+                      "type": "object",
+                      "required": ["form"],
+                      "properties": {
+                        "form": { "type": "string", "enum": ["principal", "node_root", "local_peer", "system", "anonymous", "unspecified"] },
+                        "principal_id": { "type": "string" },
+                        "session_id": { "type": "string" }
+                      }
+                    },
+                    "target": {
+                      "type": "object",
+                      "required": ["kind", "id"],
+                      "properties": {
+                        "kind": { "type": "string" },
+                        "id": { "type": ["string", "null"] }
+                      }
+                    },
+                    "source": {
+                      "type": "object",
+                      "required": ["service", "node_id"],
+                      "properties": {
+                        "service": { "type": ["string", "null"] },
+                        "node_id": { "type": ["string", "null"] }
+                      }
+                    },
+                    "request_id": { "type": ["string", "null"] },
+                    "operation_id": { "type": ["string", "null"] },
+                    "reason": { "type": ["string", "null"] },
+                    "mode": {
+                      "type": "object",
+                      "required": ["mode", "development_epoch"],
+                      "properties": {
+                        "mode": { "type": "string", "enum": ["production", "development", "unspecified"] },
+                        "development_epoch": { "type": ["string", "null"], "pattern": "^[0-9]{1,20}$" }
+                      }
+                    },
+                    "claim_class": { "type": "string", "enum": ["hardware_measured", "administrator_authorized", "runtime_observed", "unspecified"] },
+                    "sealed": { "type": "boolean", "enum": [false] },
+                    "verified": { "type": "boolean", "enum": [false] },
+                    "details_omitted": { "type": "boolean" }
+                  }
+                },
+                {
+                  "type": "object",
+                  "description": "A record that does not decode (`audit::UnreadableItemView`): never skipped",
+                  "required": ["position", "unreadable"],
+                  "properties": {
+                    "position": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "unreadable": { "type": "boolean", "enum": [true] }
+                  }
+                }
+              ]
+            }
+          },
+          "next_cursor": { "type": ["string", "null"] },
+          "truncated_before": { "type": ["string", "null"], "pattern": "^[1-9][0-9]{0,19}$" },
+          "independent_copy": { "type": "string", "enum": ["none"] }
+        }
+      },
       "SystemHealth": {
         "type": "object",
         "additionalProperties": false,
