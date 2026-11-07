@@ -25,6 +25,7 @@ use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
     create_bucket, delete_bucket, put_bucket_policy,
 };
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
     CreatePrincipalRequest, CreatedPrincipal, create_principal,
 };
@@ -690,10 +691,12 @@ impl SessionExec {
     }
 
     /// [`SessionExec::view`] for a GET: the view and the snapshot it read at, which the GET's resolve reads at too.
+    /// S6.11: `object` (the GET's object records and carried guards) is fetched in the view's batch rounds.
     fn view_held(
         &self,
         scope: NamespaceScope,
         bucket: Option<BucketId>,
+        object: Option<ObjectPrime<'_>>,
     ) -> (
         Option<super::bed_authority::ExecView>,
         Option<crate::meta_host::HeldView>,
@@ -705,6 +708,7 @@ impl SessionExec {
             self.lb_admission,
             scope,
             bucket,
+            object,
         ));
         t.end("cp019.view", v.is_ok());
         match v {
@@ -1651,9 +1655,26 @@ impl SessionExec {
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
+        let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
-        let (view, mut held) = if matches!(target, Some(px::target_identity::Kind::Read(_))) {
-            self.view_held(scope, bucket)
+        let (view, mut held) = if let Some(px::target_identity::Kind::Read(t)) = target {
+            // S6.11: the GET's object records (and an unresolved GET's carried guards, re-read below) come in the view's
+            // batch rounds. A cache only: everything is still read and checked after admission, under the request's
+            // own scope; a malformed key or generation primes nothing (or only the head) and is refused as before
+            let key = ObjectKey::from_wire_bytes(&t.key).ok();
+            let generation = <[u8; 16]>::try_from(t.generation.as_slice())
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok());
+            let object = key.as_ref().map(|key| ObjectPrime {
+                key,
+                generation,
+                guards: if t.generation.is_empty() {
+                    carried.as_ref().ok()
+                } else {
+                    None
+                },
+            });
+            self.view_held(scope, bucket, object)
         } else {
             (self.view(scope, bucket), None)
         };
@@ -1662,23 +1683,21 @@ impl SessionExec {
         // failed read (unavailable). No held snapshot means no re-read: refused, never served unchecked
         let live_guards = match (target, held.as_mut()) {
             (Some(px::target_identity::Kind::Read(t)), h) if t.generation.is_empty() => {
-                Some(
-                    match (h, PolicyGuardSet::from_cbe_slice(&d.policy_guards)) {
-                        (Some(h), Ok(set)) => {
-                            let t = super::spans::Timer::start();
-                            let r = self
-                                .host
-                                .rt
-                                .block_on(self.host.reads.guards_current(h, &scope, &set));
-                            // part of the view's read, in its snapshot (no span class of its own)
-                            t.end("cp019.view", r.is_ok());
-                            r
-                        }
-                        // an undecodable carried set has no digest either, so step 6 refuses it as stale
-                        (Some(_), Err(_)) => Ok(false),
-                        (None, _) => Err(ReadFailed),
-                    },
-                )
+                Some(match (h, &carried) {
+                    (Some(h), Ok(set)) => {
+                        let t = super::spans::Timer::start();
+                        let r = self
+                            .host
+                            .rt
+                            .block_on(self.host.reads.guards_current(h, &scope, set));
+                        // part of the view's read, in its snapshot (no span class of its own)
+                        t.end("cp019.view", r.is_ok());
+                        r
+                    }
+                    // an undecodable carried set has no digest either, so step 6 refuses it as stale
+                    (Some(_), Err(_)) => Ok(false),
+                    (None, _) => Err(ReadFailed),
+                })
             }
             _ => None,
         };
