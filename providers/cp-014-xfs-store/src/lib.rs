@@ -23,3 +23,5 @@ pub mod pool_identity;
 pub mod probe;
 // D36 WP-D0-15 S4b-1: the SEAM-04 0.10 §3.21a `EncodedStore` over the lanes (`XfsStore`).
 pub mod store;
+// D36 (XO GO, 7 Nov 2026): written zeros ahead of a lane's records, off the PUT path (SEAM-04 §3.7 preallocation).
+pub mod zero_ahead;

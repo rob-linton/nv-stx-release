@@ -842,6 +842,8 @@ fn ct_pf_53_an_abandoned_streams_segments_are_reclaimed_exactly() {
     let mut o = record(100, OWNER.security_domain_id, &other, &tlvs);
     o.staging_lease = other_lease;
     let kept = block_on(st.write_records(&sc, batch(&[o]))).unwrap();
+    // zero-ahead (D36): the kept lane's file grows with zeros until its zeroer is idle
+    st.quiesce_zero_ahead();
     let (base_bytes, base_segs) = (pool_bytes(&pool), segments(&pool));
     assert_eq!(base_segs, 1);
 
@@ -890,6 +892,7 @@ fn ct_pf_53_an_abandoned_streams_segments_are_reclaimed_exactly() {
 
     // PRESERVE: exactly the stream's segment goes, and the pool is back to its baseline
     block_on(st.release_stream(&rc, stream(), &named)).unwrap();
+    st.quiesce_zero_ahead();
     assert_eq!(segments(&pool), base_segs);
     assert_eq!(pool_bytes(&pool), base_bytes);
     assert_eq!(read_all(&st, &sc, &kept[0]), other);
