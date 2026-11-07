@@ -755,6 +755,11 @@ fn accept_loop(listener: &SeqpacketListener, ctx: &Arc<ProcessCtx>, stop: &Arc<A
     }
 }
 
+/// Whether this storage offers SEAM-08 bit 19 `transport.local-relay` (operator q44 R-E): on unless `NVSTX_IPC_RELAY=0`.
+fn relay_offered() -> bool {
+    std::env::var_os("NVSTX_IPC_RELAY").is_none_or(|v| v != "0")
+}
+
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
 /// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported). Q8: `META_POLICY_STATE` (bit 15) is
 /// supported only when this process has a META host (`meta_host`), and is never required.
@@ -773,6 +778,10 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         supported = supported.with(Feature::META_POLICY_STATE);
+    }
+    // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
+    if relay_offered() {
+        supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
     }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
@@ -1022,6 +1031,13 @@ struct Conn {
     /// The largest frame body the kernel takes in one packet on this socket ([`send_cap`]).
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     send_cap: usize,
+    /// (operator q44 R-E) The session's bound GET relay pool, once `BindRelayPool` was accepted.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    relay: Option<nv_stx_transport::local_ipc::relay::RelayPool>,
+    /// (operator q44 R-E) Reads take a passed descriptor: set at Ready when bit 19 was negotiated, cleared at the bind.
+    take_fd: bool,
+    /// The descriptor the last packet carried, for the `BindRelayPool` it came with; dropped (closed) otherwise.
+    passed_fd: Option<std::os::fd::OwnedFd>,
 }
 
 /// Raises the socket's send buffer so one packet can carry a hard-cap frame (a GET window at the lb's plan size), and
@@ -1248,7 +1264,17 @@ impl Conn {
                     Err(_) => return Recv::Closed,
                 }
             }
-            let n = match self.sock.recv(&mut self.buf) {
+            let got = if self.take_fd {
+                // operator q44 R-E: until the bind, a packet may carry the relay pool's descriptor (one, CLOEXEC; a
+                // packet with more, or with other control data, is refused by recv_with_fd)
+                self.sock.recv_with_fd(&mut self.buf).map(|(n, fd)| {
+                    self.passed_fd = fd;
+                    n
+                })
+            } else {
+                self.sock.recv(&mut self.buf)
+            };
+            let n = match got {
                 Ok(n) => n,
                 Err(SeqpacketError::Truncated { .. }) => {
                     // a frame over the agreed bound (SEAM-08 INV-RPC-28)
@@ -1373,6 +1399,9 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         reading_since: std::cell::Cell::new(None),
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         send_cap,
+        relay: None,
+        take_fd: false,
+        passed_fd: None,
     };
     conn.size_buffer();
     #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
@@ -1667,6 +1696,8 @@ fn handshake(
         return None;
     }
     conn.size_buffer();
+    // operator q44 R-E: the lb binds its relay pool after Ready, with the descriptor on that request's packet
+    conn.take_fd = features.contains(Feature::TRANSPORT_LOCAL_RELAY);
     Some(ReadyKeys {
         cap_key: Some(cap_key),
         permit_key: Some(permit_key),
@@ -2079,6 +2110,8 @@ fn answer_exec(
     stop: &AtomicBool,
 ) -> bool {
     use nv_stx_rpc::exec::{ExecRequest, validate_envelope};
+    // a descriptor rides only on the BindRelayPool packet; any other request's is closed here
+    let passed = conn.passed_fd.take();
     let resp = match validate_envelope(env, keys.negotiated) {
         Err(e) => {
             let status = e.status();
@@ -2091,6 +2124,7 @@ fn answer_exec(
             }
         }
         Ok(ExecRequest::ReserveCredits(r)) => exec.reserve(env, r),
+        Ok(ExecRequest::BindRelayPool(b)) => conn.bind_relay(b, passed),
         Ok(ExecRequest::Dispatch(d, kind)) => {
             let mut io = ConnStream {
                 conn: &mut *conn,
@@ -2406,10 +2440,68 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     fn max_window(&self) -> usize {
         self.conn.window_cap()
     }
+
+    fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
+        self.conn.relay.as_ref()
+    }
 }
 
 #[cfg(feature = "bed-config-source")]
 impl Conn {
+    /// (operator q44 R-E) `BindRelayPool`: takes `fd`, the descriptor its packet carried, as the session's GET relay
+    /// pool of `b.slots` slots (`RelayPool::adopt` checks it is a regular file sealed against shrink, grow and seal
+    /// changes and not against writes, of exactly that size). Once per session: OK with no body, or a refusal that
+    /// closes the descriptor and leaves every GET of the session on inline windows. Reads take no descriptor after it.
+    fn bind_relay(
+        &mut self,
+        b: &nv_stx_rpc::proto::exec::BindRelayPool,
+        fd: Option<std::os::fd::OwnedFd>,
+    ) -> proto::ResponseEnvelope {
+        use nv_stx_transport::local_ipc::relay::RelayPool;
+        self.take_fd = false;
+        let refused = |why: &str| {
+            tracing::warn!(
+                why,
+                "exec: BindRelayPool refused; the session stays on inline windows"
+            );
+            proto::ResponseEnvelope {
+                status: RpcStatus::TransportUnavailable.to_wire(),
+                error: Some(
+                    NvStxError::builder(err::ERR_UNSUPPORTED)
+                        .build()
+                        .to_status()
+                        .into(),
+                ),
+                required: None,
+                body: None,
+            }
+        };
+        if self.relay.is_some() {
+            return refused("a second bind");
+        }
+        let Some(fd) = fd else {
+            return refused("no descriptor on the packet");
+        };
+        let slots = usize::try_from(b.slots).unwrap_or(usize::MAX);
+        match RelayPool::adopt(fd, slots) {
+            Ok(p) => {
+                tracing::info!(
+                    slots = p.slots(),
+                    slot_size = p.slot_size(),
+                    "exec: relay pool bound"
+                );
+                self.relay = Some(p);
+                proto::ResponseEnvelope {
+                    status: RpcStatus::Ok.to_wire(),
+                    error: None,
+                    required: None,
+                    body: None,
+                }
+            }
+            Err(e) => refused(&e.to_string()),
+        }
+    }
+
     /// The most window bytes one GET `WindowPosted` frame can carry on this connection: the session's agreed frame
     /// bound or the socket's packet cap, whichever is lower, less the event's own fields.
     fn window_cap(&self) -> usize {
@@ -3021,6 +3113,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         conn.size_buffer();
         let h = FrameHeader::new(FrameType::Hello, 0, 0, 8, DecodeLimits::PRE_HELLO).expect("hdr");
@@ -3257,6 +3352,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3463,6 +3561,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3582,6 +3683,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3660,6 +3764,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3698,6 +3805,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         (conn, peer)
     }
@@ -3897,6 +4007,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: cap,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         assert!(conn.send_window(&h, &w));
         let mut buf = vec![0u8; HEADER_LEN + HARD_MAX_FRAME_BODY as usize + 1];

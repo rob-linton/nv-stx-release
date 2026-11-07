@@ -112,6 +112,10 @@ pub(crate) trait StreamIo {
             })),
         })
     }
+    /// (operator q44 R-E) The session's bound GET relay pool, if any. The default (test doubles) has none.
+    fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
+        None
+    }
     /// The most payload bytes one GET `WindowPosted` frame of this stream can carry (the session's frame bound and the
     /// socket's packet cap, less the frame header and the event's own fields). The default (test doubles) is the 64 KiB
     /// frame's [`super::serve::WINDOW_BYTES`].
