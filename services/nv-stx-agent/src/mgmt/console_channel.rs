@@ -120,6 +120,10 @@ impl ChannelTiming {
 const FRACTION_PM: (u64, u64) = (400, 600);
 /// The longest single wait for a renewal point; a later one is re-computed after it.
 const MAX_RENEW_WAIT_S: u64 = 86_400;
+/// The shortest interval between a renewal this task installed and its next one, in thousandths of the lifetime
+/// (RN-7's lower bound of f). A renewal point already in the past (a card clock ahead of the console's, a leaf shorter
+/// than the profile's lifetime) can then never renew again at once in a loop (C2c review HIGH-2).
+const MIN_RENEW_INTERVAL_PM: u64 = FRACTION_PM.0;
 
 /// RN-7: the renewal point of a leaf whose `notAfter` is `not_after` (Unix s): notBefore + lifetime × f, f in
 /// thousandths. The lifetime is the credential profile's (`MGMT_CREDENTIAL_TTL_S`; the leaf is valid from issue to
@@ -143,6 +147,9 @@ pub(crate) struct Renewal {
     fraction_pm: u64,
     /// Set by a failure: the next session renews at once, and this session retries at this time (Unix s).
     retry_at_s: Option<u64>,
+    /// When this task last installed a renewed credential (Unix s): no renewal is due before
+    /// [`MIN_RENEW_INTERVAL_PM`] of the lifetime after it.
+    installed_at_s: Option<u64>,
 }
 
 impl Renewal {
@@ -156,7 +163,21 @@ impl Renewal {
             renew_below: timing.renew_below,
             fraction_pm: FRACTION_PM.0.saturating_add(jitter() % span),
             retry_at_s: None,
+            installed_at_s: None,
         }
+    }
+
+    /// A renewed credential was installed now: no retry is pending, and the next renewal waits at least
+    /// [`MIN_RENEW_INTERVAL_PM`] of the lifetime.
+    fn installed(&mut self) {
+        self.retry_at_s = None;
+        self.installed_at_s = Some(self.now_s());
+    }
+
+    /// Whether a renewal is due at `now_s`. The renewal timer firing is not enough: its wait is capped at
+    /// [`MAX_RENEW_WAIT_S`], so a later point is only re-armed (C2c review HIGH-1).
+    pub(crate) fn renew_now(&self, t: &ChannelTarget, now_s: u64, failed_here: bool) -> bool {
+        now_s >= self.due_s(t, now_s, failed_here)
     }
 
     fn now_s(&self) -> u64 {
@@ -167,16 +188,22 @@ impl Renewal {
     /// under the test override or after a failure in an earlier session; else the RN-7 schedule.
     pub(crate) fn due_s(&self, t: &ChannelTarget, now_s: u64, failed_here: bool) -> u64 {
         let scheduled = scheduled_renewal_s(t.credential_not_after, self.fraction_pm);
-        if failed_here {
-            return self.retry_at_s.unwrap_or(scheduled);
-        }
         let forced = self
             .renew_below
             .is_some_and(|n| t.credential_generation < n);
-        if forced || self.retry_at_s.is_some() {
+        let due = if failed_here {
+            self.retry_at_s.unwrap_or(scheduled)
+        } else if forced || self.retry_at_s.is_some() {
             now_s
         } else {
             scheduled
+        };
+        // C2c review HIGH-2: never sooner than the minimum interval after this task's last install
+        match self.installed_at_s {
+            Some(at) => due.max(at.saturating_add(
+                MGMT_CREDENTIAL_TTL_S.saturating_mul(MIN_RENEW_INTERVAL_PM) / 1000,
+            )),
+            None => due,
         }
     }
 
@@ -861,6 +888,8 @@ impl Session {
                     if inflight.take().is_some() {
                         renewal.failed(t, "timeout", 0);
                         failed_here = true;
+                    } else if !renewal.renew_now(t, renewal.now_s(), failed_here) {
+                        // the capped wait ended before the renewal point: re-armed below (C2c review HIGH-1)
                     } else if let Some((request_id, body)) = renew_request(t, ack, seq, keys) {
                         if let Err(c) = self.send_frame_on(next_stream, FrameType::Request, 0, &body) {
                             return c;
@@ -919,7 +948,7 @@ impl Session {
                                 };
                                 match renew_outcome(&body, f.request_id, t, &renewal.store) {
                                     Ok(_) => {
-                                        renewal.retry_at_s = None;
+                                        renewal.installed();
                                         // RN-7 step 4: the new credential is durable; close and reconnect with it
                                         let goaway = GoAway {
                                             last_accepted_stream: 0,
@@ -1058,6 +1087,30 @@ mod tests {
             );
             assert_eq!(r.due_s(&t2, now, false), now);
         }
+        // C2c review HIGH-2: a renewal point already in the past (a card clock ahead, a short leaf) renews once, and
+        // after that install not again before the minimum interval
+        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        let mut late = t.clone();
+        late.credential_not_after = 1_000;
+        let now = 10 * MGMT_CREDENTIAL_TTL_S;
+        assert!(r.renew_now(&late, now, false));
+        r.installed_at_s = Some(now);
+        let floor = now + MGMT_CREDENTIAL_TTL_S * MIN_RENEW_INTERVAL_PM / 1000;
+        assert_eq!(r.due_s(&late, now, false), floor);
+        assert!(!r.renew_now(&late, now + 1, false));
+        assert!(r.renew_now(&late, floor, false));
+        // a failure after the install does not bring the next attempt before the floor either
+        r.retry_at_s = Some(now + 1);
+        assert!(!r.renew_now(&late, now + 1, true));
+        assert!(!r.renew_now(&late, now + 1, false));
+        // C2c review HIGH-1: a renewal point beyond the 24 h wait cap is not due when the capped wait ends
+        let r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        assert!(!r.renew_now(&t, nb + MAX_RENEW_WAIT_S, false));
+        assert!(r.renew_now(
+            &t,
+            scheduled_renewal_s(t.credential_not_after, r.fraction_pm),
+            false
+        ));
         let _ = std::fs::remove_dir_all(&d);
     }
 
