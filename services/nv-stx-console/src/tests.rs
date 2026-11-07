@@ -221,3 +221,5 @@ fn argv_is_exactly_one_of_the_three_forms() {
         assert_eq!(parse(&a(bad)), None, "{bad:?}");
     }
 }
+
+mod enroll;

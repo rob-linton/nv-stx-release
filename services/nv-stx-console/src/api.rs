@@ -6,6 +6,8 @@
 //!   issues an unrestricted `ConsoleMgmt(<this console>)` session ([`Sessions::for_console`]).
 //! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
+//! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
+//!   lookup, item, approve and the registry with this console's session.
 //! - Every other route needs the same session; a verified caller on an unknown route gets the concealed 404.
 //! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
 //!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
@@ -43,6 +45,8 @@ use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
+
+pub(crate) mod enroll;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -245,7 +249,7 @@ pub(crate) fn source_key(peer: SocketAddr) -> Vec<u8> {
 }
 
 /// What a request is answered with.
-enum Answer {
+pub(crate) enum Answer {
     Json(u16, Vec<u8>),
     /// A problem document.
     Problem(ErrorCode, Option<u16>),
@@ -410,6 +414,32 @@ async fn route<S: AsyncRead + Unpin>(
             Err(a) => a,
         };
     }
+    // The card's create and redeem (SEAM-23 §3.4.2 and §3.4.4) are pre-authentication routes (no session, no
+    // client certificate); the device_code and the MK proof are their credentials
+    let authorization = head
+        .target
+        .strip_prefix(enroll::DEVICE_AUTHORIZATIONS_PATH)
+        .map(str::to_owned);
+    if head.method == "POST" {
+        let pre_auth = match authorization.as_deref() {
+            Some("") => Some(None),
+            Some(rest) => rest
+                .strip_prefix('/')
+                .and_then(|r| r.strip_suffix("/redeem"))
+                .filter(|dz| !dz.is_empty() && !dz.contains('/'))
+                .map(|dz| Some(dz.to_owned())),
+            None => None,
+        };
+        if let Some(dz) = pre_auth {
+            return match read_body(s, &head).await {
+                Ok(body) => match dz {
+                    None => enroll::create(&body, console).await,
+                    Some(dz) => enroll::redeem(&dz, &body, console).await,
+                },
+                Err(a) => a,
+            };
+        }
+    }
     let session = match bearer(&head, console) {
         Ok(v) => v,
         // a failed store read is the dependency's 503, never a 401 that would tell the client to log in again
@@ -418,11 +448,48 @@ async fn route<S: AsyncRead + Unpin>(
         }
         Err(code) => return Answer::Unauthenticated(code),
     };
-    if let Err(a) = read_body(s, &head).await {
-        return a;
-    }
+    let body = match read_body(s, &head).await {
+        Ok(b) => b,
+        Err(a) => return a,
+    };
+    let device = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
+    let item = authorization
+        .as_deref()
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|r| !r.is_empty());
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes); every slice-2 administrator holds
+        // console:devices.approve
+        ("GET", _) if authorization.as_deref().is_some_and(|r| r.starts_with('?')) => {
+            enroll::lookup(
+                authorization
+                    .as_deref()
+                    .and_then(|r| r.strip_prefix('?'))
+                    .unwrap_or_default(),
+                console,
+            )
+        }
+        ("GET", _) if item.is_some_and(|i| !i.contains('/')) => {
+            enroll::get(item.unwrap_or_default(), console)
+        }
+        ("POST", _)
+            if item.is_some_and(|i| {
+                i.strip_suffix("/approve")
+                    .is_some_and(|dz| !dz.contains('/'))
+            }) =>
+        {
+            let dz = item
+                .and_then(|i| i.strip_suffix("/approve"))
+                .unwrap_or_default();
+            enroll::approve(dz, &body, &session, console).await
+        }
+        ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
+        ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
     }
