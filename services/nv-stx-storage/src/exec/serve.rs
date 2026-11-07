@@ -2544,7 +2544,6 @@ mod tests {
         }
     }
 
-    // ALLOW: storage writes each window into the slot granted for it and posts that slot's reference, in order
     #[test]
     fn a_relay_plan_is_relayed_only_inside_the_size_band() {
         use nv_stx_rpc::exec::{RELAY_BAND_MAX, RELAY_BAND_MIN};
@@ -2570,6 +2569,7 @@ mod tests {
         }
     }
 
+    // ALLOW: storage writes each window into the slot granted for it and posts that slot's reference, in order
     #[test]
     fn a_relay_window_goes_into_its_granted_slot_and_posts_the_reference() {
         use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool};

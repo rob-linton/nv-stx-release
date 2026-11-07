@@ -96,7 +96,9 @@ impl Relay {
     }
 
     /// Takes `k` free slots for one GET stream of `namespace`, all or none (`None`: too few free, or fenced; the
-    /// stream then runs inline). A slot last written for another namespace is zeroed before it is taken.
+    /// stream then runs inline). A slot last written for another namespace is zeroed at the stream's first grant
+    /// ([`StreamSlots::initial_grants`]), never before: a GET storage serves inline (outside the size band) grants
+    /// nothing, so it zeroes nothing.
     pub(crate) fn take(self: &Arc<Self>, k: usize, namespace: [u8; 16]) -> Option<StreamSlots> {
         let mut l = self.ledger();
         if l.fenced || k == 0 {
@@ -114,15 +116,16 @@ impl Relay {
             return None;
         }
         let mut held = Vec::with_capacity(k);
+        let mut unclear = Vec::new();
         for i in free {
             let last = match l.slots.get(i) {
                 Some(Slot::Free { namespace }) => *namespace,
                 _ => return None,
             };
             let slot = u32::try_from(i).ok()?;
-            // ruling (a): a cross-namespace relabel clears the slot first (INV-TR-05)
-            if last.is_some_and(|n| n != namespace) && !self.pool.clear(slot) {
-                return None;
+            // ruling (a): a cross-namespace relabel clears the slot before storage is granted it (INV-TR-05)
+            if let Some(n) = last.filter(|n| *n != namespace) {
+                unclear.push((slot, n));
             }
             *l.slots.get_mut(i)? = Slot::Held { namespace };
             held.push(slot);
@@ -131,6 +134,7 @@ impl Relay {
         Some(StreamSlots {
             relay: Arc::clone(self),
             held,
+            unclear,
             windows: std::collections::VecDeque::new(),
             next_seq: 0,
             finished: false,
@@ -162,6 +166,8 @@ impl Relay {
 pub(crate) struct StreamSlots {
     relay: Arc<Relay>,
     held: Vec<u32>,
+    /// Held slots still holding another namespace's bytes, with that namespace: cleared at the first grant.
+    unclear: Vec<(u32, [u8; 16])>,
     /// Granted windows in order: (window_seq, slot, generation).
     windows: std::collections::VecDeque<(u32, u32, u64)>,
     next_seq: u32,
@@ -169,8 +175,15 @@ pub(crate) struct StreamSlots {
 }
 
 impl StreamSlots {
-    /// One grant entry per held slot, for windows 0..k (sent after the `Dispatch`, before storage posts).
+    /// One grant entry per held slot, for windows 0..k (sent once storage's `Accepted` says the GET is relayed, before
+    /// it posts). Every slot another namespace last wrote is zeroed first (ruling (a)); `None` if one cannot be.
     pub(crate) fn initial_grants(&mut self) -> Option<px::WindowGrant> {
+        for (slot, _) in &self.unclear {
+            if !self.relay.pool.clear(*slot) {
+                return None;
+            }
+        }
+        self.unclear.clear();
         let held = self.held.clone();
         let grants = held
             .into_iter()
@@ -252,15 +265,21 @@ impl StreamSlots {
         self.finished = true;
     }
 
-    /// The held slots go back to the pool, labelled with their namespace.
+    /// The held slots go back to the pool, labelled with the namespace whose bytes they hold: this stream's, or for a
+    /// slot never cleared (no grant), the namespace that last wrote it.
     fn release(&self) {
         let mut l = self.relay.ledger();
         for s in &self.held {
             if let Some(e) = usize::try_from(*s).ok().and_then(|i| l.slots.get_mut(i))
                 && let Slot::Held { namespace } = *e
             {
+                let last = self
+                    .unclear
+                    .iter()
+                    .find(|(u, _)| u == s)
+                    .map_or(namespace, |(_, n)| *n);
                 *e = Slot::Free {
-                    namespace: Some(namespace),
+                    namespace: Some(last),
                 };
             }
         }
@@ -418,6 +437,38 @@ mod tests {
         let g2 = refs(&b2.initial_grants().expect("grant"));
         assert!(g2[0].1.owner_gen > gb[0].1.owner_gen);
         assert_eq!(&*b2.bytes(slot, 3).expect("read"), b"bee");
+    }
+
+    // XO (8 November 2026, review LOW 4): a GET storage serves inline (outside the size band) grants nothing, so it
+    // zeroes nothing; the slots keep the label of the namespace whose bytes they still hold, so the next GET of another
+    // namespace still zeroes them before its grant (DENY: B never reads A's bytes) and A's own next GET does not
+    #[test]
+    fn a_declined_get_zeroes_no_slot_and_keeps_the_last_owners_label() {
+        let (r, storage) = relay(1);
+        let mut a = r.take(1, A).expect("slot");
+        let ga = refs(&a.initial_grants().expect("grant"));
+        assert!(storage.write(ga[0].1.slot, &[0xAA; 4096]));
+        a.on_posted(&post(ga[0].0, ga[0].1.slot, ga[0].1.owner_gen, 4096))
+            .expect("A's window");
+        a.finish();
+        // B's GET is declined (served inline): its slots are taken and finished with no grant, and nothing is zeroed
+        let declined = r.take(1, B).expect("the slot, for B");
+        declined.finish();
+        assert_eq!(&*r.bytes(ga[0].1.slot, 4).expect("read"), &[0xAA; 4]);
+        // A again: still A's bytes, no clear
+        let a2 = r.take(1, A).expect("the slot, for A again");
+        assert_eq!(&*r.bytes(ga[0].1.slot, 4).expect("read"), &[0xAA; 4]);
+        a2.finish();
+        // B relayed: the first grant zeroes the slot before storage may name it
+        let mut b = r.take(1, B).expect("the slot, for B relayed");
+        let gb = refs(&b.initial_grants().expect("grant"));
+        assert!(
+            r.bytes(gb[0].1.slot, 4096)
+                .expect("read")
+                .iter()
+                .all(|x| *x == 0)
+        );
+        b.finish();
     }
 
     // a stream dropped after its grant without storage's terminal frame retires its slots: they are never granted

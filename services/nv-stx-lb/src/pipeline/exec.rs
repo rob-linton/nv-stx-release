@@ -1211,18 +1211,6 @@ impl ExecClient {
             )
             .await?,
         );
-        if let Some(s) = slots.as_mut() {
-            let g = s
-                .initial_grants()
-                .ok_or_else(|| internal("a relay slot generation out of range"))?;
-            send(
-                &stream,
-                event(px::stream_event::Event::WindowGrant(g)),
-                false,
-                until,
-            )
-            .await?;
-        }
         // relay slots whose window went to the client, not yet granted again
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
         // the last relay window posted (its seq ends the lb's half)
@@ -1299,6 +1287,20 @@ impl ExecClient {
                                     ));
                                 }
                                 _ => return Err(internal("an Accepted out of order")),
+                            }
+                            // the relay's first grant goes only to a GET storage relays (in the size band): it zeroes
+                            // any slot another namespace last wrote, so a declined GET costs no zeroing (XO, 8 Nov)
+                            if relay && let Some(s) = slots.as_mut() {
+                                let g = s.initial_grants().ok_or_else(|| {
+                                    internal("a relay slot generation out of range")
+                                })?;
+                                send(
+                                    &stream,
+                                    event(px::stream_event::Event::WindowGrant(g)),
+                                    false,
+                                    until,
+                                )
+                                .await?;
                             }
                         }
                         px::stream_event::Event::WindowPosted(w) => {
@@ -2030,7 +2032,6 @@ fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
         .ok_or_else(|| fail(err::ERR_MALFORMED_MESSAGE, "an empty StreamEvent"))
 }
 
-/// [`event_of`] on a relay GET (operator q44 R-E): a window names its slot (12 bytes), never carries bytes.
 /// (operator q44 R-E, the size band) Whether a GET's windows still come in its relay slots once storage's `Accepted`
 /// arrived: a relay plan stays relayed unless storage announces it serves the GET inline (`served_inline`, its length
 /// outside the band). An inline plan never has a relay to decline, so that announcement is refused.
@@ -2044,6 +2045,7 @@ fn relay_after_accepted(relay: bool, served_inline: bool) -> Result<bool, ExecFa
     }
 }
 
+/// [`event_of`] on a relay GET (operator q44 R-E): a window names its slot (12 bytes), never carries bytes.
 fn relay_event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
         fail(
