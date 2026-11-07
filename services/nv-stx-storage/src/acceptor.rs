@@ -1017,7 +1017,33 @@ struct Conn {
     /// wiped once, when the connection drops. Every other frame gets its own packet, wiped after its send.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     send_buf: std::cell::RefCell<Zeroizing<Vec<u8>>>,
+    /// The largest frame body the kernel takes in one packet on this socket ([`send_cap`]).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    send_cap: usize,
 }
+
+/// Raises the socket's send buffer so one packet can carry a hard-cap frame (a GET window at the lb's plan size), and
+/// returns the largest frame body the kernel then takes in one packet. An AF_UNIX `SOCK_SEQPACKET` packet is refused
+/// above `SO_SNDBUF` − 32 bytes, and the kernel caps `SO_SNDBUF` at twice `net.core.wmem_max`, which storage never
+/// changes: on a stock host (212,992) a packet is at most 425,952 bytes, as nv-stx-lb measured (its `send_cap`).
+fn send_cap(s: &SeqpacketSocket) -> usize {
+    use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
+    let want = HEADER_LEN.saturating_add(usize::try_from(HARD_MAX_FRAME_BODY).unwrap_or(0));
+    // the kernel caps it at wmem_max; what it granted is read back below
+    let _ = set_socket_send_buffer_size(s, want.saturating_add(UNIX_PACKET_OVERHEAD));
+    socket_send_buffer_size(s)
+        .unwrap_or(0)
+        .saturating_sub(UNIX_PACKET_OVERHEAD)
+        .saturating_sub(HEADER_LEN)
+}
+
+/// The bytes of `SO_SNDBUF` an AF_UNIX datagram cannot use (Linux `unix_dgram_sendmsg`; nv-stx-lb's measurement).
+const UNIX_PACKET_OVERHEAD: usize = 32;
+
+/// The most bytes a GET `WindowPosted` event adds around its window: the oneof key and length, `seq`, `logical_offset`,
+/// `len`, the window's key and length, and `crc32c`, each at its longest varint (41 bytes), rounded up.
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+const WINDOW_EVENT_OVERHEAD: usize = 64;
 
 /// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
 /// hold off the drain budget).
@@ -1336,6 +1362,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
     {
         return;
     }
+    let send_cap = send_cap(&sock);
     let mut conn = Conn {
         sock,
         session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
@@ -1343,6 +1370,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         buf: Zeroizing::new(Vec::new()),
         reading_since: std::cell::Cell::new(None),
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        send_cap,
     };
     conn.size_buffer();
     #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
@@ -2363,6 +2391,22 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
         self.event_header(w.body_len())
             .is_some_and(|h| self.conn.send_window(&h, &w))
     }
+
+    fn max_window(&self) -> usize {
+        self.conn.window_cap()
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl Conn {
+    /// The most window bytes one GET `WindowPosted` frame can carry on this connection: the session's agreed frame
+    /// bound or the socket's packet cap, whichever is lower, less the event's own fields.
+    fn window_cap(&self) -> usize {
+        usize::try_from(self.session.decode_limits().body_bound())
+            .unwrap_or(0)
+            .min(self.send_cap)
+            .saturating_sub(WINDOW_EVENT_OVERHEAD)
+    }
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -2965,6 +3009,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let h = FrameHeader::new(FrameType::Hello, 0, 0, 8, DecodeLimits::PRE_HELLO).expect("hdr");
@@ -3200,6 +3245,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3293,6 +3339,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3410,6 +3457,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3487,6 +3535,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3524,6 +3573,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         (conn, peer)
     }
@@ -3683,5 +3733,61 @@ mod tests {
             // the reused buffer holds the header and fields only, never the payload
             assert!(conn.send_buf.borrow().len() < HEADER_LEN + 32, "case {seq}");
         }
+    }
+
+    /// Stage 1 (XO GO, 7 November 2026): a GET window at the lb's 256 KiB plan size. DENY: on a socket with the default
+    /// send buffer the packet is refused (it exceeds `SO_SNDBUF` − 32), and a session before HELLO caps a window under
+    /// 64 KiB. ALLOW: after [`send_cap`]'s raise the same frame crosses in one packet, decodes as prost's `WindowPosted`
+    /// with every byte, and passes §3.3's bound.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_256_kib_get_window_crosses_in_one_packet_after_the_sndbuf_raise() {
+        use nv_stx_rpc::proto::exec as px;
+        let n = 262_144usize;
+        let window: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let w = WindowRef {
+            seq: 3,
+            logical_offset: 1 << 20,
+            len: u32::try_from(n).expect("len"),
+            window: &window,
+            crc32c: 9,
+        };
+        let limits = DecodeLimits {
+            max_body: HARD_MAX_FRAME_BODY,
+            inline_payload: false,
+        };
+        let body_len = u32::try_from(w.body_len()).expect("len");
+        let h = FrameHeader::new(FrameType::Event, 0, 7, body_len, limits).expect("hdr");
+        // DENY: the default buffer refuses the packet
+        let (plain, _plain_peer) = send_conn("window-plain");
+        assert!(!plain.send_window(&h, &w));
+        // ALLOW: after the raise
+        let (me, peer) = pair("window-big");
+        let cap = send_cap(&me);
+        assert!(cap >= w.body_len(), "send cap {cap}");
+        let conn = Conn {
+            sock: me,
+            session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: cap,
+        };
+        assert!(conn.send_window(&h, &w));
+        let mut buf = vec![0u8; HEADER_LEN + HARD_MAX_FRAME_BODY as usize + 1];
+        let got = peer.recv(&mut buf).expect("recv");
+        assert_eq!(got, HEADER_LEN + w.body_len());
+        let body = &buf[HEADER_LEN..got];
+        assert!(nv_stx_rpc::exec::body_within_bound(FrameType::Event, body));
+        match px::StreamEvent::decode(body).expect("decode").event {
+            Some(px::stream_event::Event::WindowPosted(p)) => {
+                assert_eq!((p.seq, p.len, p.crc32c), (3, w.len, 9));
+                assert!(p.window == window, "the window's bytes");
+            }
+            other => panic!("not a window: {other:?}"),
+        }
+        // DENY: before HELLO the session's 64 KiB bound caps the window, whatever the socket takes
+        assert_eq!(conn.window_cap(), 65_536 - WINDOW_EVENT_OVERHEAD);
     }
 }
