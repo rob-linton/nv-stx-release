@@ -487,7 +487,7 @@ fn channel_allow_and_paired_authn_denies() {
         let other_keys: Arc<dyn ServiceKeyStore + Send + Sync> =
             Arc::new(FileKeyStore::create(scratch("chan-other-ca").join("keys")).unwrap());
         let now_s = b.console.wall_s_for_test();
-        let other = Issuer::open(other_keys, b.console_id, now_s).unwrap();
+        let other = Issuer::open(other_keys, b.console_id, now_s, false).unwrap();
         let forged = other
             .issue(&card.spki, "localhost", &card.node, g, now_s)
             .unwrap();
