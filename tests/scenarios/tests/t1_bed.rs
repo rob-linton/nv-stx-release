@@ -577,6 +577,87 @@ print(json.dumps({{'ok1': ok1, 'mode': mode, 'ok2': ok2, 'ok3': ok3, 'out2': os.
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// Step P (T1-37 plan §4, `step_p: true`) runs only its configurations, with the stages, the planner and the scored
+/// tiers left out. The test replaces the measuring methods with recorders, so no host is touched.
+/// - **PRESERVE:** L three times (once plus its two repeats); then one 64 MiB c32 GET on both arms (10 windows); then
+///   one 64 MiB c32 PUT on the nv-stx arm alone. The arms are restored afterwards, no profile window runs, and a
+///   MinIO-only config runs the GET and no PUT.
+/// - **DENY:** when the cap watchdog fires in the GET configuration, the PUT never starts, every arm is stopped and the
+///   session jumps to closing. The stages never run in either case.
+#[test]
+fn step_p_runs_only_its_configurations_and_honours_the_cap_watchdog() {
+    let d = scratch("step-p");
+    let code = r#"import os
+import t1_bed, t1_bed_run
+d = D_PATH
+class T:
+    def run(self, h, argv, timeout=0, env=None): return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+def go(arms, cap_in_get):
+    cfg = {'hosts': {'storage': {'alias': 'l'}, 'client': {'alias': 'l'}}, 'outbox': os.path.join(d, 'ob'),
+           'run_dir': d, 'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': arms,
+           'step_p': True, 'cap_min': 60}
+    s = t1_bed.Session('rehearsal', cfg, transport=T(), clock=lambda: 0.0)
+    r = t1_bed_run.Run(s); r.bg = []; r.cuts = []
+    calls = []
+    r.line_rate = lambda tag: calls.append(('L', tag)) or 10.0
+    r.line_rate_repeats = lambda tag: calls.append(('L2', tag)) or [10.0, 10.0]
+    def stages(): raise AssertionError('stages ran')
+    r.stages = stages
+    r.arm_stop = lambda arm: calls.append(('stop', arm))
+    def tier(n, specs, w):
+        calls.append(('tier', n, [list(x) for x in specs], w, list(r.arms)))
+        if cap_in_get and specs[0][0] == 'get': raise t1_bed_run.CapReached('get')
+    r.tier = tier
+    nodata = t1_bed_run.sessions_body(r, s)
+    steps = [e['step'] for e in s.ledger]
+    return {'calls': calls, 'arms': r.arms, 'nodata': nodata, 'steps': steps, 'step_p': s.session.get('step_p'),
+            'cuts': r.cuts, 'L': [s.session.get('L_pre_gbit'), s.session.get('L_pre_repeat_gbit')]}
+print(json.dumps({'preserve': go(['minio', 'nvstx'], False), 'minio_only': go(['minio'], False),
+                  'deny': go(['minio', 'nvstx'], True)}))"#;
+    let r = py(&code.replace("D_PATH", &format!("{d:?}")));
+    let m = 64 << 20;
+    let p = &r["preserve"];
+    assert_eq!(
+        p["calls"],
+        json!([
+            ["L", "pre"],
+            ["L2", "pre"],
+            ["tier", 1, [["get", m, 32]], 10, ["minio", "nvstx"]],
+            ["tier", 1, [["put", m, 32]], 10, ["nvstx"]]
+        ]),
+        "{r}"
+    );
+    assert_eq!(p["arms"], json!(["minio", "nvstx"]), "arms restored: {r}");
+    assert_eq!(p["step_p"], json!(true));
+    assert_eq!(p["L"], json!([10.0, [10.0, 10.0]]));
+    assert!(p["cuts"].as_array().unwrap().contains(&json!("profile")));
+    assert_eq!(p["nodata"], Value::Null);
+    let mo = &r["minio_only"]["calls"];
+    assert_eq!(mo.as_array().unwrap().len(), 3, "GET only, no PUT: {r}");
+    let dn = &r["deny"];
+    assert_eq!(
+        dn["calls"],
+        json!([
+            ["L", "pre"],
+            ["L2", "pre"],
+            ["tier", 1, [["get", m, 32]], 10, ["minio", "nvstx"]],
+            ["stop", "minio"],
+            ["stop", "nvstx"]
+        ]),
+        "{r}"
+    );
+    assert!(
+        dn["steps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cap watchdog")),
+        "{r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// The cap watchdog (§9, A2.4 step 5): a configuration that would eat into the 20 min closing reserve is never
 /// started. DENY: with 15 min left of a 30 min cap, `config` raises CapReached before any host is touched. PRESERVE:
 /// with 60 min left it starts (its first remote call is the kit's start). An injected clock and a recording transport.
