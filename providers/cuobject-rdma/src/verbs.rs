@@ -623,11 +623,6 @@ pub(crate) struct DciEngine {
     lkey: u32,
     buf: Vec<u8>,
     poll_cq: PollCq,
-    wr_start: WrStart,
-    wr_complete: WrComplete,
-    wr_rdma_write: WrRdma,
-    wr_set_sge: WrSetSge,
-    wr_set_dc_addr: WrSetDcAddr,
     ahs: Vec<(AhKey, *mut IbvAh)>,
     next_wr: u64,
     /// The QP and the bounce region are gone (a write's completion never came): every later write is `Unavailable`.
@@ -651,11 +646,6 @@ impl DciEngine {
             lkey: 0,
             buf: vec![0u8; cfg.bounce_bytes],
             poll_cq: noop_poll,
-            wr_start: noop_qpx,
-            wr_complete: noop_complete,
-            wr_rdma_write: noop_rdma,
-            wr_set_sge: noop_sge,
-            wr_set_dc_addr: noop_dc,
             ahs: Vec::new(),
             next_wr: 1,
             dead: false,
@@ -744,21 +734,12 @@ impl DciEngine {
         if self.mqpx.is_null() {
             return Err(OpenError::Device("mlx5dv_qp_ex_from_ibv_qp_ex", errno()));
         }
-        // SAFETY: ownership: `qpx` is our live QP's view; bounds: reads members of the mirror before `wr_abort`;
-        // aliasing: read only; lifetime: the QP's (the function pointers are the provider's).
-        let (start, complete, write, sge) = unsafe {
-            let q = &*self.qpx;
-            (q.wr_start, q.wr_complete, q.wr_rdma_write, q.wr_set_sge)
-        };
-        // SAFETY: ownership: `mqpx` is our live QP's mlx5 view; bounds: reads `wr_set_dc_addr`; aliasing: read only;
-        // lifetime: the QP's.
-        let dc = unsafe { (*self.mqpx).wr_set_dc_addr };
-        let missing = OpenError::Device("ibv_qp_ex ops", 0);
-        self.wr_start = start.ok_or(missing.clone())?;
-        self.wr_complete = complete.ok_or(missing.clone())?;
-        self.wr_rdma_write = write.ok_or(missing.clone())?;
-        self.wr_set_sge = sge.ok_or(missing.clone())?;
-        self.wr_set_dc_addr = dc.ok_or(missing)?;
+        // only checked here, never kept: the provider swaps them with the QP's state (see `post_dc`)
+        // SAFETY: ownership: `qpx` and `mqpx` are our live QP's views; bounds: `ops` reads members of the two mirrors;
+        // aliasing: read only; lifetime: the QP's.
+        if unsafe { ops(self.qpx, self.mqpx) }.is_none() {
+            return Err(OpenError::Device("ibv_qp_ex ops", 0));
+        }
         self.bring_up()
             .map_err(|rc| OpenError::Device("ibv_modify_qp (DCI)", rc))?;
         // SAFETY: ownership: `buf` is never resized while registered (deregistered in Drop or quiesce first);
@@ -887,29 +868,27 @@ impl DciEngine {
         remote: u64,
         len: u32,
     ) -> Result<u64, DirectError> {
-        let q = self.qpx;
         let id = self.next_wr;
         self.next_wr = self.next_wr.wrapping_add(1);
-        // SAFETY: ownership: our live QP; bounds: none; aliasing: the worker thread is the QP's only user; lifetime:
-        // the QP's.
-        unsafe { (self.wr_start)(q) };
-        // SAFETY: ownership: our live QP's `wr_id` member, between wr_start and wr_complete; bounds: one u64 write;
-        // aliasing: the only writer; lifetime: the QP's.
-        unsafe { (*q).wr_id = id };
-        // SAFETY: ownership: our live QP's `wr_flags` member, between wr_start and wr_complete; bounds: one u32
-        // write; aliasing: the only writer; lifetime: the QP's.
-        unsafe { (*q).wr_flags = IBV_SEND_SIGNALED };
-        // SAFETY: ownership: our live QP; bounds: the remote range was checked inside the client's region by the
-        // caller; aliasing: none; lifetime: the QP's.
-        unsafe { (self.wr_rdma_write)(q, d.rkey, remote) };
-        // SAFETY: ownership: our live QP's mlx5 view and an AH this engine holds; bounds: none; aliasing: none;
-        // lifetime: both live until the write is reaped.
-        unsafe { (self.wr_set_dc_addr)(self.mqpx, ah, d.dctn, self.cfg.dc_key) };
-        // SAFETY: ownership: the registered bounce buffer; bounds: `len` ≤ its length; aliasing: untouched until the
-        // completion is reaped; lifetime: the registration outlives the write.
-        unsafe { (self.wr_set_sge)(q, self.lkey, self.buf.as_ptr() as u64, len) };
-        // SAFETY: ownership: our live QP; bounds: none; aliasing: none; lifetime: the QP's.
-        let rc = unsafe { (self.wr_complete)(q) };
+        let wr = DcWr {
+            id,
+            rkey: d.rkey,
+            remote,
+            ah,
+            dctn: d.dctn,
+            dc_key: self.cfg.dc_key,
+            lkey: self.lkey,
+            addr: self.buf.as_ptr() as u64,
+            len,
+        };
+        // SAFETY: ownership: `qpx` and `mqpx` are our live QP's views, and the worker thread is the QP's only user;
+        // bounds: the remote range was checked inside the client's region by the caller and `len` ≤ the bounce
+        // buffer; aliasing: the bounce buffer is untouched until the completion is reaped; lifetime: the QP, the AH and
+        // the registration all outlive the work request.
+        let rc = match unsafe { post_dc(self.qpx, self.mqpx, &wr) } {
+            Ok(()) => 0,
+            Err(rc) => rc,
+        };
         if rc != 0 {
             tracing::warn!(
                 rc,
@@ -1077,13 +1056,89 @@ impl Drop for DciEngine {
 unsafe extern "C" fn noop_poll(_: *mut IbvCq, _: c_int, _: *mut IbvWc) -> c_int {
     0
 }
-unsafe extern "C" fn noop_qpx(_: *mut IbvQpEx) {}
-unsafe extern "C" fn noop_complete(_: *mut IbvQpEx) -> c_int {
-    -1
+
+/// One DC RDMA work request: what `post_dc` hands the provider.
+struct DcWr {
+    id: u64,
+    rkey: u32,
+    remote: u64,
+    ah: *mut IbvAh,
+    dctn: u32,
+    dc_key: u64,
+    lkey: u32,
+    addr: u64,
+    len: u32,
 }
-unsafe extern "C" fn noop_rdma(_: *mut IbvQpEx, _: u32, _: u64) {}
-unsafe extern "C" fn noop_sge(_: *mut IbvQpEx, _: u32, _: u64, _: u32) {}
-unsafe extern "C" fn noop_dc(_: *mut Mlx5QpEx, _: *mut IbvAh, _: u32, _: u64) {}
+
+/// The work-request functions of one QP, read from its views now.
+struct Ops {
+    start: WrStart,
+    complete: WrComplete,
+    rdma_write: WrRdma,
+    set_sge: WrSetSge,
+    set_dc_addr: WrSetDcAddr,
+}
+
+/// Reads the QP's work-request functions; `None` when the provider left one out.
+///
+/// # Safety
+/// `q` and `mq` point at the live views of one QP.
+unsafe fn ops(q: *mut IbvQpEx, mq: *mut Mlx5QpEx) -> Option<Ops> {
+    // SAFETY: ownership: the caller's live QP view; bounds: reads members of the mirror before `wr_abort`; aliasing:
+    // read only; lifetime: the QP's (the function pointers are the provider's).
+    let q = unsafe { &*q };
+    // SAFETY: ownership: the caller's live mlx5 view of the same QP; bounds: reads `wr_set_dc_addr`; aliasing: read
+    // only; lifetime: the QP's.
+    let set_dc_addr = unsafe { (*mq).wr_set_dc_addr }?;
+    Some(Ops {
+        start: q.wr_start?,
+        complete: q.wr_complete?,
+        rdma_write: q.wr_rdma_write?,
+        set_sge: q.wr_set_sge?,
+        set_dc_addr,
+    })
+}
+
+/// Posts one signalled DC RDMA_WRITE on the QP, with its work-request functions read from the QP at this call and
+/// never from a copy. mlx5 swaps `wr_complete` with the QP's state: outside RTS it is `mlx5_send_wr_complete_error`,
+/// which always returns EINVAL, and the move to RTS installs the real one (rdma-core `providers/mlx5/verbs.c`
+/// `set_qp_operational_state`). A copy taken when the QP was created, before RTS, therefore refused every post with
+/// rc 22 and nothing on the wire (the R2 card run of 04:07Z, 7 November 2026). `recover` resets the QP, so the same
+/// holds after it. Returns `wr_complete`'s code, or `ENOSYS` when the provider left a function out.
+///
+/// # Safety
+/// `q` and `mq` are the live views of one QP whose only user is the caller; `wr.ah` and the registered local range
+/// `wr.addr..wr.addr + wr.len` (key `wr.lkey`) outlive the work request, and the remote range lies in the client's
+/// region.
+unsafe fn post_dc(q: *mut IbvQpEx, mq: *mut Mlx5QpEx, wr: &DcWr) -> Result<(), c_int> {
+    // SAFETY: ownership: the caller's live QP views; bounds: `ops` only reads; aliasing: the caller is the QP's only
+    // user; lifetime: the QP's.
+    let Some(f) = (unsafe { ops(q, mq) }) else {
+        return Err(libc::ENOSYS);
+    };
+    // SAFETY: ownership: the caller's live QP; bounds: none; aliasing: its only user; lifetime: the QP's.
+    unsafe { (f.start)(q) };
+    // SAFETY: ownership: the QP's `wr_id` member, between wr_start and wr_complete; bounds: one u64 write; aliasing:
+    // the only writer; lifetime: the QP's.
+    unsafe { (*q).wr_id = wr.id };
+    // SAFETY: ownership: the QP's `wr_flags` member, between wr_start and wr_complete; bounds: one u32 write;
+    // aliasing: the only writer; lifetime: the QP's.
+    unsafe { (*q).wr_flags = IBV_SEND_SIGNALED };
+    // SAFETY: ownership: the caller's live QP; bounds: the caller checked the remote range; aliasing: none; lifetime:
+    // the QP's.
+    unsafe { (f.rdma_write)(q, wr.rkey, wr.remote) };
+    // SAFETY: ownership: the QP's mlx5 view and the caller's AH; bounds: none; aliasing: none; lifetime: both outlive
+    // the work request.
+    unsafe { (f.set_dc_addr)(mq, wr.ah, wr.dctn, wr.dc_key) };
+    // SAFETY: ownership: the caller's registered range; bounds: `len` bytes of it; aliasing: untouched until the
+    // completion is reaped; lifetime: the registration outlives the work request.
+    unsafe { (f.set_sge)(q, wr.lkey, wr.addr, wr.len) };
+    // SAFETY: ownership: the caller's live QP; bounds: none; aliasing: none; lifetime: the QP's.
+    match unsafe { (f.complete)(q) } {
+        0 => Ok(()),
+        rc => Err(rc),
+    }
+}
 
 // ---- the host test client's half (feature `client`; test tooling, no artifact enables it) ----
 
@@ -1385,5 +1440,96 @@ mod tests {
         assert_eq!(core::mem::offset_of!(IbvQpEx, wr_start), base + 24 + 17 * 8);
         assert_eq!(core::mem::offset_of!(Mlx5QpEx, wr_set_dc_addr), 8);
         assert_eq!(core::mem::offset_of!(IbvMr, lkey), 36);
+    }
+
+    /// What the fake provider saw: the calls in order.
+    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+    unsafe extern "C" fn fake_start(_: *mut IbvQpEx) {
+        SEEN.lock().unwrap().push("start");
+    }
+    unsafe extern "C" fn fake_write(_: *mut IbvQpEx, _: u32, _: u64) {
+        SEEN.lock().unwrap().push("rdma_write");
+    }
+    unsafe extern "C" fn fake_dc(_: *mut Mlx5QpEx, _: *mut IbvAh, _: u32, _: u64) {
+        SEEN.lock().unwrap().push("dc_addr");
+    }
+    unsafe extern "C" fn fake_sge(_: *mut IbvQpEx, _: u32, _: u64, _: u32) {
+        SEEN.lock().unwrap().push("sge");
+    }
+    /// mlx5's `mlx5_send_wr_complete_error`: the QP is not in RTS.
+    unsafe extern "C" fn fake_complete_error(_: *mut IbvQpEx) -> c_int {
+        SEEN.lock().unwrap().push("complete_error");
+        libc::EINVAL
+    }
+    unsafe extern "C" fn fake_complete(_: *mut IbvQpEx) -> c_int {
+        SEEN.lock().unwrap().push("complete");
+        0
+    }
+
+    /// The R2 card run of 04:07Z: the engine copied `wr_complete` while the QP was still in RESET, so every post met
+    /// mlx5's error variant (rc 22) even after RTS. The provider swaps the pointer on the move to RTS (and back on a
+    /// reset); `post_dc` must read it at each post.
+    /// - DENY: before RTS, the error variant refuses the post with EINVAL.
+    /// - PRESERVE: once the QP's `wr_complete` is the real one, the next post goes through it, in the order
+    ///   start, rdma_write, dc_addr, sge, complete, with `wr_id` and the signalled flag set.
+    #[test]
+    fn a_post_reads_wr_complete_from_the_qp_at_each_call() {
+        // SAFETY: ownership: a local, test-owned mirror; bounds: every member of both mirrors is an integer, a raw
+        // pointer, an Option of a function pointer or a pthread type, all valid when zeroed; aliasing: only this test
+        // touches it; lifetime: the test's.
+        let mut q: IbvQpEx = unsafe { core::mem::zeroed() };
+        let mut mq = Mlx5QpEx {
+            comp_mask: 0,
+            wr_set_dc_addr: Some(fake_dc),
+        };
+        q.wr_start = Some(fake_start);
+        q.wr_rdma_write = Some(fake_write);
+        q.wr_set_sge = Some(fake_sge);
+        q.wr_complete = Some(fake_complete_error);
+        let wr = DcWr {
+            id: 7,
+            rkey: 1,
+            remote: 0,
+            ah: core::ptr::null_mut(),
+            dctn: 0x12a,
+            dc_key: 0xffee_ddcc,
+            lkey: 2,
+            addr: 0,
+            len: 4096,
+        };
+        // SAFETY: ownership: the test's mirrors; bounds: the fakes touch nothing; aliasing: the only user; lifetime:
+        // the test's.
+        let before = unsafe { post_dc(&mut q, &mut mq, &wr) };
+        assert_eq!(
+            before,
+            Err(libc::EINVAL),
+            "outside RTS mlx5 refuses the post"
+        );
+        // the move to RTS: the provider installs the real wr_complete in the QP
+        q.wr_complete = Some(fake_complete);
+        SEEN.lock().unwrap().clear();
+        // SAFETY: ownership: the test's mirrors; bounds: the fakes touch nothing; aliasing: the only user; lifetime:
+        // the test's.
+        let after = unsafe { post_dc(&mut q, &mut mq, &wr) };
+        assert_eq!(
+            after,
+            Ok(()),
+            "the post after RTS goes through the real wr_complete"
+        );
+        assert_eq!(
+            *SEEN.lock().unwrap(),
+            ["start", "rdma_write", "dc_addr", "sge", "complete"]
+        );
+        assert_eq!((q.wr_id, q.wr_flags), (7, IBV_SEND_SIGNALED));
+        q.wr_set_sge = None;
+        // SAFETY: ownership: the test's mirrors; bounds: the fakes touch nothing; aliasing: the only user; lifetime:
+        // the test's.
+        let missing = unsafe { post_dc(&mut q, &mut mq, &wr) };
+        assert_eq!(
+            missing,
+            Err(libc::ENOSYS),
+            "a provider without a function never posts"
+        );
     }
 }
