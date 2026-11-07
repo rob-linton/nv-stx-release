@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
-    REC_OS_ACTION, REC_REGISTERED_DEVICE,
+    REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION,
+    REC_DEVICE_AUTHORIZATION, REC_OS_ACTION, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -301,6 +301,43 @@ pub(crate) struct DevBundle {
     pub(crate) created_unix_ms: u64,
 }
 
+/// How the bootstrapped core package was verified before it was installed (SEAM-23 §3.20 "Bootstrap record"
+/// verification summary): a signed core checked against the trust anchors named beside it, or an unsigned development
+/// core whose signature is not required (§3.20 "Unsigned artifacts", `not_required_development`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BootstrapVerification {
+    Verified,
+    NotRequiredDevelopment,
+}
+
+/// One `nv-stx-plugin core bootstrap` record (SEAM-23 §3.20 "Bootstrap record"), keyed by (`session`, `seq`): which
+/// core package was installed over SSH, on which host, as which account, and how it was verified. It records SSH
+/// activity in the session and nothing else: it never creates or changes a binding or a registered device, it is
+/// never enrollment, and it holds no SSH credential (the account is a name; `deny_unknown_fields` keeps any other
+/// field out of the store).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CoreBootstrap {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    /// The target's SSH host key fingerprint, OpenSSH's `SHA256:<43 base64>` form.
+    pub(crate) host_key_fingerprint: String,
+    /// The SSH account the tooling used (a login name only).
+    pub(crate) account: String,
+    /// The installed core package, `sha256:<64 lowercase hex>`: one of the session's recorded artifacts.
+    pub(crate) artifact_digest: String,
+    pub(crate) verification: BootstrapVerification,
+    /// The trust anchors the signature was checked against (key IDs); empty for a development core.
+    pub(crate) trust_anchors: Vec<String>,
+    /// The administrator who reported it, `pr_…`.
+    pub(crate) actor: String,
+    /// Unix milliseconds: the console's receipt of the report (the console's system clock).
+    pub(crate) installed_unix_ms: u64,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
@@ -311,6 +348,7 @@ pub(crate) enum Rec {
     Build(DevBuild),
     Artifact(DevArtifact),
     Bundle(DevBundle),
+    CoreBootstrap(CoreBootstrap),
 }
 
 impl Rec {
@@ -323,6 +361,7 @@ impl Rec {
             Self::Build(x) => Some((REC_DEV_BUILD, serde_json::to_vec(x).ok()?)),
             Self::Artifact(x) => Some((REC_DEV_ARTIFACT, serde_json::to_vec(x).ok()?)),
             Self::Bundle(x) => Some((REC_DEV_BUNDLE, serde_json::to_vec(x).ok()?)),
+            Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -337,6 +376,9 @@ impl Rec {
             REC_DEV_BUILD => serde_json::from_slice(payload).ok().map(Self::Build),
             REC_DEV_ARTIFACT => serde_json::from_slice(payload).ok().map(Self::Artifact),
             REC_DEV_BUNDLE => serde_json::from_slice(payload).ok().map(Self::Bundle),
+            REC_CORE_BOOTSTRAP => serde_json::from_slice(payload)
+                .ok()
+                .map(Self::CoreBootstrap),
             _ => None,
         }
     }
@@ -352,10 +394,11 @@ pub(crate) struct Enrollment {
     pub(crate) builds: Vec<DevBuild>,
     pub(crate) artifacts: Vec<DevArtifact>,
     pub(crate) bundles: Vec<DevBundle>,
+    pub(crate) core_bootstraps: Vec<CoreBootstrap>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`)).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -421,6 +464,16 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.bundles.push(x);
+                }
+            }
+            // insert only: a record, once written, is never replaced
+            Rec::CoreBootstrap(x) => {
+                if !self
+                    .core_bootstraps
+                    .iter()
+                    .any(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    self.core_bootstraps.push(x);
                 }
             }
         }

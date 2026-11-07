@@ -26,6 +26,14 @@
 //!   create/list/detail (SEAM-17 §3.18.5-§3.18.6). A bundle names a subset of the session's cards (default all) and
 //!   of its recorded artifacts, is labelled `crash_consistent` (no real quiescing yet, so never `consistent`) and stays
 //!   `requested` until the channel's `dev.bundles.capture` exists; restore and export come with the capture.
+//! - `POST /dev/v1/sessions/{ds}/core-bootstraps`, `GET …/core-bootstraps`, `GET …/core-bootstraps/{seq}` (console
+//!   session): the `nv-stx-plugin core bootstrap` records of SEAM-23 §3.20 ("Bootstrap record"): the target's SSH host
+//!   key fingerprint, the account, the installed core package (one of the session's recorded artifacts), how it was
+//!   verified and the trust anchors used, keyed by (`ds`, `seq`), durable before the 201 and never replaced. A record
+//!   is SSH activity in the session only: it never creates or changes a binding or a registered device and is never
+//!   enrollment, and it never holds an SSH credential (the request takes only these fields, so a key, password or
+//!   token field is refused before anything is written). Needs the session's `core_bootstraps` operation. The
+//!   readiness projection's "core installed" state is a later slice.
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds` and recording an artifact
 //! needs `artifacts` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write needs a live session.
@@ -48,8 +56,9 @@ use serde::{Deserialize, Serialize};
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, entropy};
 use crate::store::{
-    BuildProfile, BuildState, BundleState, DevArtifact, DevBuild, DevBundle, DevSession,
-    DevSessionState, Enrollment, OsAction, OsActionKind, ROLE_PDK, Rec,
+    BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap, DevArtifact,
+    DevBuild, DevBundle, DevSession, DevSessionState, Enrollment, OsAction, OsActionKind, ROLE_PDK,
+    Rec,
 };
 
 /// The session collection.
@@ -76,6 +85,10 @@ pub(crate) const OS_ACTIONS_SUFFIX: &str = "/os-actions";
 const OP_BUILDS: &str = "builds";
 const OP_ARTIFACTS: &str = "artifacts";
 const OP_BUNDLES: &str = "bundles";
+const OP_CORE_BOOTSTRAPS: &str = "core_bootstraps";
+/// Core bootstrap records per session, and trust anchors per record.
+const MAX_CORE_BOOTSTRAPS: usize = 256;
+const MAX_TRUST_ANCHORS: usize = 8;
 /// Bundles per session.
 const MAX_BUNDLES: usize = 64;
 /// Artifacts per session.
@@ -1034,6 +1047,201 @@ pub(crate) fn bundles(ds: &str, one: Option<u32>, console: &Console) -> Answer {
                     200,
                     &Items {
                         items: of.map(bundle_view).collect::<Vec<_>>(),
+                    },
+                )
+            }),
+        }
+    });
+    match read {
+        Ok(Some(a)) => a,
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// Parses a `D/core-bootstraps` target: `(ds, None)` for the collection, `(ds, Some(seq))` for one record.
+pub(crate) fn core_bootstrap_path(target: &str) -> Option<(&str, Option<u32>)> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (ds, rest) = rest.split_once("/core-bootstraps")?;
+    if ds.is_empty() || ds.contains('/') {
+        return None;
+    }
+    match rest {
+        "" => Some((ds, None)),
+        r => r.strip_prefix('/').and_then(seq).map(|n| (ds, Some(n))),
+    }
+}
+
+/// A `core bootstrap` report. Only these fields: no SSH key, password, token or any other credential can reach the
+/// store (`deny_unknown_fields`, SEAM-23 §3.20 "never stores SSH credentials").
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoreBootstrapRequest {
+    host_key_fingerprint: String,
+    account: String,
+    artifact_digest: String,
+    verification: BootstrapVerification,
+    #[serde(default)]
+    trust_anchors: Vec<String>,
+}
+
+/// OpenSSH's SHA-256 host key fingerprint: `SHA256:` and 43 unpadded base64 characters.
+fn valid_host_key_fingerprint(f: &str) -> bool {
+    f.strip_prefix("SHA256:").is_some_and(|b| {
+        b.len() == 43
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    })
+}
+
+/// A login name: 1-32 of `[a-z0-9_-]`, starting with a letter or `_` (no room for a credential).
+fn valid_account(a: &str) -> bool {
+    (1..=32).contains(&a.len())
+        && a.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && a.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+impl CoreBootstrapRequest {
+    /// The field rules: a canonical digest, a signed core names 1..=8 distinct trust anchors and a development core
+    /// none.
+    fn valid(&self) -> bool {
+        let mut anchors = self.trust_anchors.clone();
+        anchors.sort_unstable();
+        anchors.dedup();
+        let anchors_ok = match self.verification {
+            BootstrapVerification::Verified => {
+                (1..=MAX_TRUST_ANCHORS).contains(&self.trust_anchors.len())
+                    && anchors.len() == self.trust_anchors.len()
+                    && self.trust_anchors.iter().all(|k| valid_action(k))
+            }
+            BootstrapVerification::NotRequiredDevelopment => self.trust_anchors.is_empty(),
+        };
+        valid_host_key_fingerprint(&self.host_key_fingerprint)
+            && valid_account(&self.account)
+            && canonical_artifact_digest(&self.artifact_digest)
+            && anchors_ok
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct CoreBootstrapView {
+    session_id: String,
+    seq: u32,
+    host_key_fingerprint: String,
+    account: String,
+    artifact_digest: String,
+    verification: BootstrapVerification,
+    trust_anchors: Vec<String>,
+    actor: String,
+    installed_at: Option<Rfc3339Millis>,
+}
+
+fn core_bootstrap_view(x: &CoreBootstrap) -> CoreBootstrapView {
+    CoreBootstrapView {
+        session_id: x.session.clone(),
+        seq: x.seq,
+        host_key_fingerprint: x.host_key_fingerprint.clone(),
+        account: x.account.clone(),
+        artifact_digest: x.artifact_digest.clone(),
+        verification: x.verification,
+        trust_anchors: x.trust_anchors.clone(),
+        actor: x.actor.clone(),
+        installed_at: Rfc3339Millis::from_unix_millis(x.installed_unix_ms),
+    }
+}
+
+/// `POST /dev/v1/sessions/{ds}/core-bootstraps`.
+pub(crate) async fn create_core_bootstrap(
+    ds: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    // the bootstrap record stores no SSH credential (SEAM-23 §3.20): a body with any field besides the record's (a
+    // key, a password, a token) is refused here, before the store is touched
+    let Some(req) = parse::<CoreBootstrapRequest>(body).filter(CoreBootstrapRequest::valid) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let (c, ds, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            if !permits(x, OP_CORE_BOOTSTRAPS) {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            // the installed core is one of this session's recorded artifacts
+            if !e
+                .artifacts
+                .iter()
+                .any(|a| a.session == ds && a.artifact_digest == req.artifact_digest)
+            {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            }
+            let n = e.core_bootstraps.iter().filter(|b| b.session == ds).count();
+            if n >= MAX_CORE_BOOTSTRAPS {
+                return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            let rec = CoreBootstrap {
+                session: ds.clone(),
+                seq: u32::try_from(n + 1).map_err(|_| err::ERR_LIMIT_EXCEEDED)?,
+                host_key_fingerprint: req.host_key_fingerprint,
+                account: req.account,
+                artifact_digest: req.artifact_digest,
+                verification: req.verification,
+                trust_anchors: req.trust_anchors,
+                actor: by,
+                installed_unix_ms: now,
+            };
+            let answer = core_bootstrap_view(&rec);
+            // the batch holds this record only: no binding, registered device or authorization is written
+            Ok((vec![Rec::CoreBootstrap(rec)], answer))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: core bootstrap recorded"
+            );
+            json(201, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/core-bootstraps` and `…/core-bootstraps/{seq}`.
+pub(crate) fn core_bootstraps(ds: &str, one: Option<u32>, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let read = console.store.read(|e| {
+        let mut of = e.core_bootstraps.iter().filter(|b| b.session == ds);
+        match one {
+            Some(n) => of
+                .find(|b| b.seq == n)
+                .map(|b| json(200, &core_bootstrap_view(b))),
+            None => e.session(ds).map(|_| {
+                json(
+                    200,
+                    &Items {
+                        items: of.map(core_bootstrap_view).collect::<Vec<_>>(),
                     },
                 )
             }),

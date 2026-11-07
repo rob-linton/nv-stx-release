@@ -21,6 +21,14 @@
 //!   seq 1, `requested`, `crash_consistent`), read, listed and replayed. DENY: a node token or no credential is 401; a
 //!   card outside the session is `CON_TARGET_MISMATCH`; an unrecorded artifact is the concealed 404; a session without
 //!   `bundles` is `CON_ACTION_NOT_DELEGATED`; none writes a bundle.
+//! - Core bootstraps (`D/core-bootstraps`, SEAM-23 §3.20): DENY first, the credential rule: a report with an SSH key,
+//!   a password or a `credentials` object beside the record's fields, or a password in the account, is malformed and
+//!   neither value is in the journal afterwards (read as bytes). DENY: a node token or no credential is 401; a non-
+//!   OpenSSH fingerprint, a non-canonical digest, a signed core without anchors, a development core with anchors or an
+//!   unknown verification is malformed; an unrecorded artifact, an unknown or invalidated session is the concealed
+//!   404; a session without `core_bootstraps` is `CON_ACTION_NOT_DELEGATED`; none writes a record. ALLOW: a signed
+//!   and a development core are recorded (seq 1, 2), read, listed and replayed, and no registered device or
+//!   authorization changed.
 
 use std::net::SocketAddr;
 
@@ -29,7 +37,15 @@ use nv_stx_types::id::NodeId;
 
 use super::{PASSWORD, ask, client, code, login, node_token};
 use crate::store::tests::scratch;
-use crate::store::{BuildState, ConsoleStore, Rec, RegisteredDevice, TxnError};
+use crate::store::{
+    BootstrapVerification, BuildState, ConsoleStore, DevSessionState, JOURNAL_FILE, Rec,
+    RegisteredDevice, TxnError,
+};
+
+/// Stand-ins for an SSH key and password a tool might wrongly send with a core bootstrap report: the journal must
+/// never hold either (SEAM-23 §3.20). Plain markers, not key material.
+const SSH_KEY_CANARY: &str = "canary-ssh-private-key-0c9d5e";
+const SSH_PASSWORD_CANARY: &str = "canary-ssh-password-4a7f21";
 use crate::{TLS_CERT_FILE, init, prepare};
 
 fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
@@ -101,6 +117,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
         let server = tokio::spawn(crate::api::serve(
             listener,
             tokio_rustls::TlsAcceptor::from(cfg),
@@ -119,7 +136,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             serde_json::json!({
                 "cards": cards,
                 "workspace": "ws-lab-1",
-                "permitted_operations": ["dev.capabilities.get", "builds", "artifacts", "bundles"],
+                "permitted_operations": ["dev.capabilities.get", "builds", "artifacts", "bundles", "core_bootstraps"],
                 "external_test_endpoints": ["https://s3.test.local:9000"],
             })
         };
@@ -369,6 +386,115 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
         assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([bundle])));
         let (st, _) = ask(get(&format!("{bundles}/2"), Some(&admin))).await.unwrap();
         assert_eq!(st, 404);
+
+        // core bootstrap records in the session (SEAM-23 §3.20 "Bootstrap record")
+        let boots = format!("{sessions}/{ds}/core-bootstraps");
+        let fingerprint = format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz");
+        let boot_req = serde_json::json!({
+            "host_key_fingerprint": fingerprint,
+            "account": "ubuntu",
+            "artifact_digest": digest,
+            "verification": "verified",
+            "trust_anchors": ["nvstx-core-dev-2026"],
+        });
+        let registry_before = held
+            .store()
+            .read(|e| serde_json::to_string(&(&e.devices, &e.authorizations)).unwrap())
+            .unwrap();
+        // DENY (SEAM-23 §3.20 "never stores SSH credentials"): a report carrying any credential, as an extra field or in
+        // the account, is refused before the store is touched; the journal is scanned for the values after the restart
+        for (field, value) in [
+            ("ssh_private_key", serde_json::json!(SSH_KEY_CANARY)),
+            ("password", serde_json::json!(SSH_PASSWORD_CANARY)),
+            ("credentials", serde_json::json!({"password": SSH_PASSWORD_CANARY})),
+        ] {
+            let mut leaky = boot_req.clone();
+            leaky[field] = value;
+            let (st, body) = ask(post(&boots, Some(&admin), &leaky)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{field}: {body}");
+        }
+        let mut in_account = boot_req.clone();
+        in_account["account"] = serde_json::json!(format!("ubuntu:{SSH_PASSWORD_CANARY}"));
+        let (st, body) = ask(post(&boots, Some(&admin), &in_account)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
+        // DENY: no or a node credential; a bad fingerprint, digest or anchor rule; an unrecorded artifact; an unknown
+        // session; a session without `core_bootstraps`; an invalidated session
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(post(&boots, a, &boot_req)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+            let (st, body) = ask(get(&boots, a)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        for (field, value) in [
+            ("host_key_fingerprint", serde_json::json!("MD5:aa:bb")),
+            ("artifact_digest", serde_json::json!("ab".repeat(32))),
+            ("trust_anchors", serde_json::json!([])),
+            ("verification", serde_json::json!("skipped")),
+        ] {
+            let mut bad = boot_req.clone();
+            bad[field] = value;
+            let (st, body) = ask(post(&boots, Some(&admin), &bad)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{field}: {body}");
+        }
+        let mut dev_with_anchor = boot_req.clone();
+        dev_with_anchor["verification"] = serde_json::json!("not_required_development");
+        let (st, body) = ask(post(&boots, Some(&admin), &dev_with_anchor)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
+        let mut unrecorded = boot_req.clone();
+        unrecorded["artifact_digest"] = serde_json::json!(format!("sha256:{}", "ee".repeat(32)));
+        let (st, _) = ask(post(&boots, Some(&admin), &unrecorded)).await.unwrap();
+        assert_eq!(st, 404);
+        let (st, _) = ask(post(&format!("{sessions}/ds_unknown/core-bootstraps"), Some(&admin), &boot_req))
+            .await
+            .unwrap();
+        assert_eq!(st, 404);
+        let (st, body) = ask(post(&format!("{sessions}/{narrow_ds}/core-bootstraps"), Some(&admin), &boot_req))
+            .await
+            .unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_ACTION_NOT_DELEGATED"), "{body}");
+        let (st, body) = ask(post(sessions, Some(&admin), &request(&[&dev_card]))).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let gone_ds = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let invalidated: Result<(), TxnError<()>> = held.store().transact(|e| {
+            let mut x = e.session(&gone_ds).cloned().ok_or(())?;
+            x.state = DevSessionState::Invalidated;
+            Ok((vec![Rec::Session(x)], ()))
+        });
+        assert!(invalidated.is_ok());
+        let (st, _) = ask(post(&format!("{sessions}/{gone_ds}/core-bootstraps"), Some(&admin), &boot_req))
+            .await
+            .unwrap();
+        assert_eq!(st, 404);
+        let (st, body) = ask(get(&boots, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].as_array().map(Vec::len)), (200, Some(0)), "{body}");
+        // ALLOW: a signed core, then a development core
+        let (st, body) = ask(post(&boots, Some(&admin), &boot_req)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let boot = val(&body);
+        assert_eq!(boot["seq"], 1);
+        assert_eq!(boot["host_key_fingerprint"], fingerprint.as_str());
+        assert_eq!(boot["account"], "ubuntu");
+        assert_eq!(boot["artifact_digest"], digest.as_str());
+        assert_eq!(boot["verification"], "verified");
+        assert_eq!(boot["trust_anchors"], serde_json::json!(["nvstx-core-dev-2026"]));
+        let mut dev_core = boot_req.clone();
+        dev_core["verification"] = serde_json::json!("not_required_development");
+        dev_core["trust_anchors"] = serde_json::json!([]);
+        let (st, body) = ask(post(&boots, Some(&admin), &dev_core)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        assert_eq!(val(&body)["seq"], 2);
+        let (st, body) = ask(get(&format!("{boots}/1"), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, boot.clone()));
+        let (st, body) = ask(get(&boots, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].as_array().map(Vec::len)), (200, Some(2)), "{body}");
+        let (st, _) = ask(get(&format!("{boots}/3"), Some(&admin))).await.unwrap();
+        assert_eq!(st, 404);
+        // a bootstrap is never enrollment: no registered device or authorization changed
+        let registry_after = held
+            .store()
+            .read(|e| serde_json::to_string(&(&e.devices, &e.authorizations)).unwrap())
+            .unwrap();
+        assert_eq!(registry_before, registry_after);
         server.abort();
         ds
     });
@@ -416,8 +542,30 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             .map(|b| (b.session.clone(), b.seq))
             .collect::<Vec<_>>())
             .unwrap(),
-        vec![(session_id, 1)]
+        vec![(session_id.clone(), 1)]
     );
+    assert_eq!(
+        s.read(|e| e
+            .core_bootstraps
+            .iter()
+            .map(|b| (b.session.clone(), b.seq, b.verification))
+            .collect::<Vec<_>>())
+            .unwrap(),
+        vec![
+            (session_id.clone(), 1, BootstrapVerification::Verified),
+            (session_id, 2, BootstrapVerification::NotRequiredDevelopment)
+        ]
+    );
+    // no refused credential reached the journal (SEAM-23 §3.20) (an oracle independent of the handler: the file's bytes)
+    let journal = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+    for canary in [SSH_KEY_CANARY, SSH_PASSWORD_CANARY] {
+        assert!(
+            !journal
+                .windows(canary.len())
+                .any(|w| w == canary.as_bytes()),
+            "{canary} is in the journal"
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -479,5 +627,28 @@ fn artifact_paths_take_only_the_canonical_artifact_digest() {
         format!("{p}/ds_a/builds"),
     ] {
         assert_eq!(artifact_path(&bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn core_bootstrap_paths_parse_only_the_collection_and_one_record() {
+    use crate::api::dev::core_bootstrap_path;
+    assert_eq!(
+        core_bootstrap_path("/dev/v1/sessions/ds_a/core-bootstraps"),
+        Some(("ds_a", None))
+    );
+    assert_eq!(
+        core_bootstrap_path("/dev/v1/sessions/ds_a/core-bootstraps/12"),
+        Some(("ds_a", Some(12)))
+    );
+    for t in [
+        "/dev/v1/sessions/ds_a/core-bootstraps/",
+        "/dev/v1/sessions/ds_a/core-bootstraps/0",
+        "/dev/v1/sessions/ds_a/core-bootstraps/01",
+        "/dev/v1/sessions/ds_a/core-bootstraps/1/x",
+        "/dev/v1/sessions//core-bootstraps",
+        "/dev/v1/sessions/ds_a/bundles",
+    ] {
+        assert_eq!(core_bootstrap_path(t), None, "{t}");
     }
 }

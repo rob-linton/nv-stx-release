@@ -16,6 +16,8 @@
 //!   record (SEAM-17 §3.18.5, SEAM-23 §3.20.1 unsigned artifacts), JSON.
 //! - `0xC009` `dev_bundle` (upsert by (`ds`, `seq`); WP-D1-01 T1, PDK role only): a `D/bundles` reproduction-bundle
 //!   record (SEAM-17 §3.18.5-§3.18.6), JSON.
+//! - `0xC00A` `core_bootstrap` (insert by (`ds`, `seq`); WP-D1-01 T1, PDK role only): an `nv-stx-plugin core
+//!   bootstrap` record (SEAM-23 §3.20 "Bootstrap record"): never a binding, never an SSH credential, JSON.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -43,9 +45,9 @@ use nv_stx_types::principal::AuthorityScope;
 
 mod enrollment;
 pub(crate) use enrollment::{
-    AuthState, BuildProfile, BuildState, BundleState, DevArtifact, DevBuild, DevBundle, DevSession,
-    DevSessionState, DeviceAuthorization, Enrollment, OsAction, OsActionKind, Rec,
-    RegisteredDevice, TxnError,
+    AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap,
+    DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState, DeviceAuthorization, Enrollment,
+    OsAction, OsActionKind, Rec, RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -68,6 +70,9 @@ pub(crate) const REC_DEV_BUILD: u16 = 0xC007;
 pub(crate) const REC_DEV_ARTIFACT: u16 = 0xC008;
 /// A `D/bundles` record of a PDK session (SEAM-17 §3.18.5-§3.18.6; JSON payload, WP-D1-01 T1).
 pub(crate) const REC_DEV_BUNDLE: u16 = 0xC009;
+/// An `nv-stx-plugin core bootstrap` record of a PDK session (SEAM-23 §3.20 "Bootstrap record"; JSON payload,
+/// WP-D1-01 T1).
+pub(crate) const REC_CORE_BOOTSTRAP: u16 = 0xC00A;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -389,7 +394,8 @@ impl ConsoleStore {
                             | REC_OS_ACTION
                             | REC_DEV_BUILD
                             | REC_DEV_ARTIFACT
-                            | REC_DEV_BUNDLE,
+                            | REC_DEV_BUNDLE
+                            | REC_CORE_BOOTSTRAP,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)
