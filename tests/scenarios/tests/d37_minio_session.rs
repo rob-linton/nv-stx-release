@@ -2689,3 +2689,79 @@ fn deny_a_hosts_file_without_a_final_newline_is_never_appended_to() {
     assert!(!b.p("stub/shared/sudo-hosts-add").exists(), "no sudo write");
     assert_eq!(b.ledger()["teardown"], "complete", "{}", b.ledger());
 }
+
+/// RDMA R4 (MASTER_PLAN S6.17): the N-RDMA arm's config, an s3-load client with `host_cuobject` on fsp01 and
+/// `lb_cuobject` on the card, all on the nvstx arm.
+fn n_rdma_config() -> Value {
+    json!({"client": "s3load", "s3load_amd64": "/nonexistent/s3-load", "s3load_sha256": "ab".repeat(32),
+           "host_cuobject": "mlx5_0:1:3", "lb_cuobject": "mlx5_2:1:1"})
+}
+
+/// PRESERVE: an N-RDMA config is accepted, and the listener definition card-guard gets carries the lb's cuobject
+/// table (`--lb-cuobject DEVICE:PORT:GID_INDEX`); without `lb_cuobject` (N-TCP) the argument is absent. Nothing runs.
+#[test]
+fn preserve_the_n_rdma_arm_passes_the_lb_cuobject_table() {
+    for (tag, rdma) in [("n-rdma", true), ("n-tcp", false)] {
+        let mut cfg = n_rdma_config();
+        if !rdma {
+            cfg["host_cuobject"] = Value::Null;
+            cfg["lb_cuobject"] = Value::Null;
+        }
+        let b = Bed::new(tag, json!({"arm": "nvstx", "config": cfg}));
+        let p = b.p("config.json");
+        let o = b.driver(&["defs", "--config", p.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        let defs: Vec<RunDefinition> = serde_json::from_slice(&o.stdout).unwrap();
+        validate_definition(&defs[0]).unwrap();
+        let w = &defs[0].workload;
+        let at = w.iter().position(|a| a == "--lb-cuobject");
+        if rdma {
+            let i = at.unwrap_or_else(|| panic!("{tag}: {w:?}"));
+            assert_eq!(w[i + 1], "mlx5_2:1:1", "{tag}: {w:?}");
+        } else {
+            assert!(at.is_none(), "{tag}: {w:?}");
+        }
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
+
+/// DENY: a half or misplaced N-RDMA config stops before any host command, naming the key: host_cuobject without
+/// lb_cuobject, a cuobject client on the MinIO arm, warp with cuobject, s3load without its pinned sha, a malformed
+/// DEVICE:PORT:GID_INDEX.
+#[test]
+fn deny_a_half_or_misplaced_n_rdma_config() {
+    let cases: [(&str, &str, &str, Value); 5] = [
+        ("half", "nvstx", "lb_cuobject", json!({"lb_cuobject": null})),
+        ("minio-arm", "minio", "host_cuobject", json!({})),
+        ("warp", "nvstx", "host_cuobject", json!({"client": "warp"})),
+        (
+            "no-sha",
+            "nvstx",
+            "s3load_sha256",
+            json!({"s3load_sha256": null}),
+        ),
+        (
+            "bad-form",
+            "nvstx",
+            "lb_cuobject",
+            json!({"lb_cuobject": "mlx5_2:1"}),
+        ),
+    ];
+    for (tag, arm, key, over) in cases {
+        let mut cfg = n_rdma_config();
+        for (k, v) in over.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let opts = if arm == "nvstx" {
+            json!({"arm": "nvstx", "config": cfg})
+        } else {
+            json!({"config": cfg})
+        };
+        let b = Bed::new(&format!("nrdma-{tag}"), opts);
+        let p = b.p("config.json");
+        let o = b.driver(&["defs", "--config", p.to_str().unwrap()], true);
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert!(text(&o).contains(key), "{tag}: {}", text(&o));
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
