@@ -55,6 +55,10 @@ const RENEW_REQUEST_LAST: u64 = 5;
 const RENEW_RESPONSE_LAST: u64 = 3;
 /// The `con.delegation.update` request and answer bodies' highest key (nv-stx3's ruling R-C3-5).
 const DELEGATION_LAST: u64 = 2;
+/// The `dev.capabilities.get` answer's highest key.
+const DEV_CAPABILITIES_LAST: u64 = 3;
+/// The most entries in each list of a `dev.capabilities.get` answer.
+pub const MAX_DEV_CAPABILITIES: usize = 64;
 
 /// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 15 `trace`.
 pub const UNBUILT_REQUEST_KEYS: [u64; 2] = [13, 15];
@@ -95,11 +99,16 @@ pub const TRANSFER_OFFER_OP: &str = "con.transfer.offer";
 /// How long the console waits for the card's answer to `con.delegation.update` (`ttl_ms`, key 12).
 pub const DELEGATION_TTL_MS: u64 = 30_000;
 
-/// The fixed action group of a §3.13 console-originated named operation; `None` for any other name.
+/// SEAM-17 §3.18.4 (WP-D1-01 T6c): which debug, trace and fault capabilities this card build has. A read; no grant.
+pub const DEV_CAPABILITIES_GET_OP: &str = "dev.capabilities.get";
+
+/// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
+/// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
 pub fn console_op_group(name: &str) -> Option<ActionGroup> {
     match name {
         DELEGATION_UPDATE_OP | DESIRED_STATE_PUT_OP => Some(ActionGroup::Observe),
         TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
+        DEV_CAPABILITIES_GET_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -1382,5 +1391,116 @@ mod tests {
             Some(ActionGroup::Transfer)
         );
         assert_eq!(console_op_group(RENEW_OP), None);
+    }
+}
+
+// ---- dev.capabilities.get (WP-D1-01 T6c)
+
+/// The `dev.capabilities.get` 200 body (nv-stx3's T6c ruling): `{1: [* tstr] ops, 2: [* uint] debug, 3: [* tstr]
+/// faults}`, each strictly ascending (sorted, no repeats) and at most [`MAX_DEV_CAPABILITIES`] long; `ops` are the
+/// `dev.*` operations this card build serves, `debug` its SEAM-17 `DebugCapability` codes, `faults` its named
+/// failpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevCapabilities {
+    /// Key 1: every name starts with `dev.` and is at most [`MAX_OP_NAME`] bytes.
+    pub ops: Vec<String>,
+    /// Key 2.
+    pub debug: Vec<u64>,
+    /// Key 3: 1-[`MAX_OP_NAME`] bytes each.
+    pub faults: Vec<String>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+fn strictly_ascending<T: Ord>(v: &[T]) -> bool {
+    v.windows(2).all(|w| matches!(w, [a, b] if a < b))
+}
+
+impl DevCapabilities {
+    fn check(&self) -> Res<()> {
+        let names_ok = |v: &[String]| {
+            v.len() <= MAX_DEV_CAPABILITIES
+                && strictly_ascending(v)
+                && v.iter().all(|n| !n.is_empty() && n.len() <= MAX_OP_NAME)
+        };
+        if !names_ok(&self.ops) || !self.ops.iter().all(|n| n.starts_with(DEV_OP_PREFIX)) {
+            return Err(BodyError::Rule(
+                "key 1 ops is not a strictly ascending list of dev.* names",
+            ));
+        }
+        if self.debug.len() > MAX_DEV_CAPABILITIES || !strictly_ascending(&self.debug) {
+            return Err(BodyError::Rule(
+                "key 2 debug is not a strictly ascending list of codes",
+            ));
+        }
+        if !names_ok(&self.faults) {
+            return Err(BodyError::Rule(
+                "key 3 faults is not a strictly ascending list of names",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a list that is unordered, repeats, is too long or holds a bad name; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let names =
+            |v: &[String]| DValue::Array(v.iter().map(|n| DValue::Text(n.clone())).collect());
+        encode_body(
+            vec![
+                (u(1), names(&self.ops)),
+                (
+                    u(2),
+                    DValue::Array(self.debug.iter().map(|c| u(*c)).collect()),
+                ),
+                (u(3), names(&self.faults)),
+            ],
+            &self.critical_keys,
+            DEV_CAPABILITIES_LAST,
+        )
+    }
+
+    /// Decode a `dev.capabilities.get` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a wrong type, a list breaking the encode rules).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevCapabilities, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(
+            &v,
+            DEV_CAPABILITIES_LAST,
+            "the capabilities answer is not a map",
+        )?;
+        let names = |k: u64, missing: &'static str, what: &'static str| -> Res<Vec<String>> {
+            array(b.need(k, missing)?, what)?
+                .iter()
+                .map(|n| text(n, what).map(str::to_owned))
+                .collect()
+        };
+        let r = DevCapabilities {
+            ops: names(
+                1,
+                "key 1 ops is missing",
+                "key 1 ops is not an array of text",
+            )?,
+            debug: array(
+                b.need(2, "key 2 debug is missing")?,
+                "key 2 debug is not an array",
+            )?
+            .iter()
+            .map(|c| uint(c, "key 2 debug is not an array of uints"))
+            .collect::<Res<Vec<_>>>()?,
+            faults: names(
+                3,
+                "key 3 faults is missing",
+                "key 3 faults is not an array of text",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
     }
 }
