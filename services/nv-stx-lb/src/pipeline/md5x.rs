@@ -177,7 +177,7 @@ impl Md5State {
         self.len += tail.len() as u64;
     }
 
-    /// Scalar update: the reference path, and the path for a body that hashes alone.
+    /// Scalar update: the reference path, and a body's path when the pool could not start.
     pub(crate) fn update(&mut self, data: &[u8]) {
         let rest = self.prelude(data);
         let (blocks, tail) = rest.as_chunks::<64>();
@@ -213,11 +213,22 @@ impl Md5State {
 pub(crate) fn hash_runs(states: &mut [&mut Md5State], runs: &[&[u8]]) {
     debug_assert!(states.len() == runs.len() && states.len() <= LANES);
     debug_assert!(runs.iter().all(|r| r.len() % 64 == 0));
+    // the batch's width follows the bodies in it: a body hashed alone runs the scalar function, not four lanes of
+    // which three hash zeros (arm64 A/B, 7 November 2026: 64 MiB PUT c1 on four lanes cost the lb +26 % CPU/GiB)
+    match states.len() {
+        0 => {}
+        1 => hash_runs_w::<1>(states, runs),
+        2 => hash_runs_w::<2>(states, runs),
+        _ => hash_runs_w::<LANES>(states, runs),
+    }
+}
+
+fn hash_runs_w<const W: usize>(states: &mut [&mut Md5State], runs: &[&[u8]]) {
     let n = states.len();
     let zero = [0u8; 64];
-    let mut st = [[0u32; LANES]; 4];
-    let mut left = [0usize; LANES];
-    let mut at = [0usize; LANES];
+    let mut st = [[0u32; W]; 4];
+    let mut left = [0usize; W];
+    let mut at = [0usize; W];
     for l in 0..n {
         for (row, h) in st.iter_mut().zip(states[l].h) {
             row[l] = h;
@@ -229,14 +240,14 @@ pub(crate) fn hash_runs(states: &mut [&mut Md5State], runs: &[&[u8]]) {
     // chaining value is written back to its message the moment its run ends.
     while let Some(k) = left[..n].iter().copied().filter(|&b| b > 0).min() {
         for _ in 0..k {
-            let mut blocks = [&zero; LANES];
+            let mut blocks = [&zero; W];
             for l in 0..n {
                 if left[l] > 0 {
                     blocks[l] = runs[l][at[l]..at[l] + 64].try_into().unwrap_or(&zero);
                     at[l] += 64;
                 }
             }
-            compress::<LANES>(&mut st, blocks);
+            compress::<W>(&mut st, blocks);
         }
         for l in 0..n {
             if left[l] == 0 {
