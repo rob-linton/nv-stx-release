@@ -672,6 +672,7 @@ pub enum WholeDigest {
 /// ever read. Object Lock COMPLIANCE and an end-to-end-digest profile have no representation yet; the change that adds
 /// either one adds it here.
 pub(crate) fn whole_digest_for(trust: TrustClass, requested: WholeDigest) -> WholeDigest {
+    // SEAM-05 INV-IO-12: G-digest, the one choke point for the whole-object digest mode; a profile that may never skip it is forced to Verify here
     match trust {
         TrustClass::TrustedInfrastructure => requested,
         TrustClass::ConfidentialNamespace => WholeDigest::Verify,
