@@ -357,11 +357,18 @@ fn main() -> ExitCode {
 /// WP-M0-10 task 3: `kms-mtls-v1` between an aarch64 card build and an x86_64 workstation build (CT-KEY-05,
 /// CT-KEY-06, CT-KEY-35 wire capture, CT-ID-27, CT-ID-28).
 ///
-/// - `tls-server --port P [--accept N]`: listens on **127.0.0.1:P only** (port 1-65535; no wildcard or other address),
-///   serves N connections with `kms_server_config`, prints one JSON line per connection.
-/// - `tls-client --port P [--classical | --early-data]`: connects to 127.0.0.1:P (the SSH forward's local end).
-///   Default: hybrid client, must pass. `--classical`: X25519-only test client, must be refused. `--early-data`: tries
+/// - `tls-server --port P [--accept N] [--classical-server | --ticket-server]`: listens on **127.0.0.1:P only** (port
+///   1-65535; no wildcard or other address), serves N connections with `kms_server_config` (or one of the two test
+///   servers, never a product configuration: X25519 only, or a ticket-issuing non-KMS server), one JSON line each.
+/// - `tls-client --port P [--classical | --aes128 | --tls12 | --early-data | --expect-refused |
+///   --early-data-foreign --ticket-port Q | --resumption --ticket-port Q]`: connects to 127.0.0.1:P (the SSH forward's
+///   local end). Default: hybrid client, must pass. `--classical` (T3.2) and `--aes128` (T3.3): test clients, must be
+///   refused. `--tls12` (T3.6): a hand-built TLS 1.2 ClientHello, must get a `protocol_version` alert.
+///   `--expect-refused` (T3.4): the hybrid client against `--classical-server`, must be refused. `--early-data`: tries
 ///   0-RTT on a second connection, which must not be accepted (no tickets, `max_early_data_size = 0`).
+///   `--early-data-foreign` (T3.5): 0-RTT really offered with a ticket from the ticket server, still not accepted.
+///   `--resumption` (T3.7): the product client never resumes or offers early data, even holding the ticket server's
+///   tickets.
 ///
 /// Both ends derive the same **public test PKI** in memory from a fixed label: a P-384 CA and P-256 leaves whose
 /// private scalars are HMAC outputs of that label. Anyone with the label can derive them, so they authenticate nothing
@@ -389,6 +396,7 @@ mod task3 {
     };
     use rustls::crypto::{CryptoProvider, aws_lc_rs as rustls_aws_lc};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::server::{ServerSessionMemoryCache, WebPkiClientVerifier};
     use rustls::{
         ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     };
@@ -496,30 +504,88 @@ mod task3 {
         .map_err(e2s)
     }
 
+    /// The server a `tls-server` run plays. Only `Kms` is the product configuration; the other two exist so a client
+    /// can be shown to refuse a weaker peer (T3.4) and to hold a ticket from some other server (T3.5, T3.7).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum ServerKind {
+        Kms,
+        /// T3.4: offers only X25519. Never a product configuration.
+        Classical,
+        /// T3.5/T3.7: a non-KMS server under the same name and PKI that issues TLS 1.3 tickets and allows 0-RTT, so a
+        /// client that keeps tickets holds one when it next reaches the KMS server. Never a product configuration.
+        Ticket,
+    }
+
+    pub(crate) fn server_config_for(p: &Pki, kind: ServerKind) -> R<ServerConfig> {
+        match kind {
+            ServerKind::Kms => server_config(p),
+            ServerKind::Classical => {
+                let provider = Arc::new(CryptoProvider {
+                    kx_groups: vec![rustls_aws_lc::kx_group::X25519],
+                    ..kms_crypto_provider()
+                });
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    Arc::clone(&p.roots),
+                    Arc::clone(&provider),
+                )
+                .build()
+                .map_err(e2s)?;
+                ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(e2s)?
+                    .with_client_cert_verifier(verifier)
+                    .with_single_cert(p.server.0.clone(), p.server.1.clone_key())
+                    .map_err(e2s)
+            }
+            ServerKind::Ticket => {
+                // Stateful tickets (a session store, no ticketer): rustls offers 0-RTT only on stateful resumption.
+                let mut cfg = server_config(p)?;
+                cfg.send_tls13_tickets = 2;
+                cfg.session_storage = ServerSessionMemoryCache::new(32);
+                cfg.max_early_data_size = 16 * 1024;
+                Ok(cfg)
+            }
+        }
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Mode {
         Hybrid,
         Classical,
         EarlyData,
+        /// T3.3: the profile provider restricted to `TLS_AES_128_GCM_SHA256`. Test-only; must be refused.
+        Aes128,
+    }
+
+    /// A TLS 1.3 test client on `provider` with the test PKI (never a product configuration).
+    fn test_client(p: &Pki, provider: CryptoProvider) -> R<ClientConfig> {
+        ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(e2s)?
+            .with_root_certificates(Arc::clone(&p.roots))
+            .with_client_auth_cert(p.client.0.clone(), p.client.1.clone_key())
+            .map_err(e2s)
     }
 
     pub(crate) fn client_config(p: &Pki, mode: Mode) -> R<ClientConfig> {
         let (chain, key) = (p.client.0.clone(), p.client.1.clone_key());
         match mode {
             Mode::Hybrid => kms_client_config(Arc::clone(&p.roots), chain, key).map_err(e2s),
-            Mode::Classical => {
-                // Test-only classical client (never a product configuration): must be refused.
-                let provider = CryptoProvider {
+            // Test-only classical client (never a product configuration): must be refused.
+            Mode::Classical => test_client(
+                p,
+                CryptoProvider {
                     kx_groups: vec![rustls_aws_lc::kx_group::X25519],
                     ..kms_crypto_provider()
-                };
-                ClientConfig::builder_with_provider(Arc::new(provider))
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .map_err(e2s)?
-                    .with_root_certificates(Arc::clone(&p.roots))
-                    .with_client_auth_cert(chain, key)
-                    .map_err(e2s)
-            }
+                },
+            ),
+            Mode::Aes128 => test_client(
+                p,
+                CryptoProvider {
+                    cipher_suites: vec![rustls_aws_lc::cipher_suite::TLS13_AES_128_GCM_SHA256],
+                    ..kms_crypto_provider()
+                },
+            ),
             Mode::EarlyData => {
                 // The profile client with early data and resumption switched on, to show the server never
                 // accepts 0-RTT.
@@ -595,9 +661,11 @@ mod task3 {
         tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
         let name = ServerName::try_from(SERVER_NAME).map_err(e2s)?;
         let mut conn = ClientConnection::new(Arc::clone(cfg), name).map_err(e2s)?;
-        // Offer 0-RTT when asked; whether rustls even has a ticket to offer it with is part of what is tested.
+        // Offer 0-RTT when asked; whether rustls even has a ticket to offer it with is part of what is tested, so the
+        // line says whether early data was actually written (#994's run never offered it: no ticket).
+        let mut offered = false;
         if try_early && let Some(mut ed) = conn.early_data() {
-            let _ = ed.write(HELLO);
+            offered = ed.write(HELLO).is_ok_and(|n| n > 0);
         }
         let mut s = StreamOwned::new(conn, tcp);
         while s.conn.is_handshaking() {
@@ -615,10 +683,80 @@ mod task3 {
         s.read_exact(&mut buf)
             .map_err(|e| format!("read echo: {e}"))?;
         let extra = format!(
-            ",\"hello\":{},\"early_data_accepted\":{early}",
+            ",\"hello\":{},\"early_data_offered\":{offered},\"early_data_accepted\":{early}",
             &buf == HELLO
         );
         Ok((json_ok("client", &n, &extra), early))
+    }
+
+    /// T3.6: a TLS 1.2 ClientHello built by hand (RFC 5246 §7.4.1.2: legacy version 0x0303, ECDHE suites, no
+    /// `supported_versions` extension). The pinned rustls is built without TLS 1.2, so it cannot be the client here,
+    /// and building the bytes by hand keeps this check independent of it. Public, fixed bytes.
+    pub(crate) fn tls12_client_hello() -> Vec<u8> {
+        let mut body = vec![0x03, 0x03];
+        body.extend([0x5a; 32]); // random
+        body.push(0); // empty session id
+        let suites: [u16; 4] = [0xc02b, 0xc02f, 0xc02c, 0xc030];
+        body.extend(((suites.len() * 2) as u16).to_be_bytes());
+        for s in suites {
+            body.extend(s.to_be_bytes());
+        }
+        body.extend([1, 0]); // compression: null only
+        let ext = [
+            // supported_groups: x25519, secp256r1
+            &[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17][..],
+            // ec_point_formats: uncompressed
+            &[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00][..],
+            // signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256
+            &[0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x04][..],
+        ]
+        .concat();
+        body.extend((ext.len() as u16).to_be_bytes());
+        body.extend(ext);
+        let mut hs = vec![0x01];
+        hs.extend(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend(body);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend((hs.len() as u16).to_be_bytes());
+        rec.extend(hs);
+        rec
+    }
+
+    /// Sends [`tls12_client_hello`] and reads the server's first record. Returns the JSON line and the alert
+    /// description when that record is an alert (`Some(70)`: `protocol_version`).
+    pub(crate) fn tls12_probe(port: u16) -> R<(String, Option<u8>)> {
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        let mut tcp = TcpStream::connect_timeout(&addr.into(), IO_TIMEOUT)
+            .map_err(|e| format!("connect: {e}"))?;
+        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(e2s)?;
+        tcp.write_all(&tls12_client_hello())
+            .map_err(|e| format!("send ClientHello: {e}"))?;
+        let mut head = [0u8; 5];
+        if let Err(e) = tcp.read_exact(&mut head) {
+            return Ok((
+                format!(
+                    "{{\"role\":\"client\",\"mode\":\"Tls12\",\"outcome\":\"no_record\",\"error\":\"{}\"}}",
+                    e.to_string().replace(['"', '\\', '\n'], "'")
+                ),
+                None,
+            ));
+        }
+        let len = usize::from(u16::from_be_bytes([head[3], head[4]])).min(16 * 1024);
+        let mut rest = vec![0u8; len];
+        tcp.read_exact(&mut rest)
+            .map_err(|e| format!("read record body: {e}"))?;
+        let alert = (head[0] == 0x15 && rest.len() == 2).then(|| (rest[0], rest[1]));
+        let line = match alert {
+            Some((level, desc)) => format!(
+                "{{\"role\":\"client\",\"mode\":\"Tls12\",\"outcome\":\"refused\",\"record_type\":{},\"record_version\":\"0x{:02x}{:02x}\",\"alert_level\":{level},\"alert_description\":{desc}}}",
+                head[0], head[1], head[2]
+            ),
+            None => format!(
+                "{{\"role\":\"client\",\"mode\":\"Tls12\",\"outcome\":\"not_an_alert\",\"record_type\":{}}}",
+                head[0]
+            ),
+        };
+        Ok((line, alert.map(|(_, d)| d)))
     }
 
     pub(crate) fn parse_port(args: &[String]) -> R<u16> {
@@ -655,11 +793,18 @@ mod task3 {
                     .ok_or("--accept N (N >= 1)")?,
                 None => 1,
             };
-            let cfg = Arc::new(server_config(&test_pki(PKI_LABEL)?)?);
+            let kind = if args.iter().any(|a| a == "--classical-server") {
+                ServerKind::Classical
+            } else if args.iter().any(|a| a == "--ticket-server") {
+                ServerKind::Ticket
+            } else {
+                ServerKind::Kms
+            };
+            let cfg = Arc::new(server_config_for(&test_pki(PKI_LABEL)?, kind)?);
             let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
                 .map_err(|e| format!("NO DATA: bind 127.0.0.1:{port}: {e}"))?;
             println!(
-                "{{\"role\":\"server\",\"listening\":\"127.0.0.1:{port}\",\"accept\":{accept}}}"
+                "{{\"role\":\"server\",\"kind\":\"{kind:?}\",\"listening\":\"127.0.0.1:{port}\",\"accept\":{accept}}}"
             );
             for _ in 0..accept {
                 println!("{}", serve_one(&listener, &cfg)?);
@@ -675,39 +820,117 @@ mod task3 {
         }
     }
 
-    /// Exit 0 only when the mode's expectation holds: hybrid passes, classical is refused, early data is never
-    /// accepted (and the full handshake still passes).
+    /// `--ticket-port Q`: the ticket server's port for `--early-data-foreign` and `--resumption`.
+    fn ticket_port(args: &[String]) -> R<u16> {
+        let i = args
+            .iter()
+            .position(|a| a == "--ticket-port")
+            .ok_or("--ticket-port Q is required")?;
+        args.get(i + 1)
+            .and_then(|v| v.parse().ok())
+            .filter(|p| *p != 0)
+            .ok_or_else(|| "--ticket-port Q (1-65535)".to_string())
+    }
+
+    fn pass(line: &str) -> bool {
+        line.contains("\"outcome\":\"pass\"") && line.contains("\"hello\":true")
+    }
+
+    /// T3.5: a test client with early data and resumption on gets a ticket from the non-KMS ticket server, then
+    /// reaches the KMS server under the same name, offering 0-RTT with that ticket. The KMS server must accept no
+    /// early data and must not resume; the full handshake still passes.
+    pub(crate) fn early_data_foreign(port: u16, ticket: u16) -> R<(Vec<String>, bool)> {
+        let cfg = Arc::new(client_config(&test_pki(PKI_LABEL)?, Mode::EarlyData)?);
+        let (a, _) = connect_once(ticket, &cfg, false)?;
+        let (b, early) = connect_once(port, &cfg, true)?;
+        let ok = pass(&a) && pass(&b) && !early && b.contains("\"resumed\":false");
+        Ok((vec![a, b], ok))
+    }
+
+    /// T3.7: the product client config twice on the ticket server (scope A, one config instance) and once more from a
+    /// fresh instance (scope B). The product config disables resumption (SEAM-15 §3.12.2), so no connection resumes
+    /// or offers early data even though the server issued tickets. The wire half (no `pre_shared_key` in any
+    /// ClientHello) is the relay capture checked by `tools/fixture-ref/tls_hello.py`.
+    pub(crate) fn resumption(ticket: u16) -> R<(Vec<String>, bool)> {
+        let pki = test_pki(PKI_LABEL)?;
+        let a = Arc::new(client_config(&pki, Mode::Hybrid)?);
+        let b = Arc::new(client_config(&pki, Mode::Hybrid)?);
+        let mut lines = Vec::new();
+        for cfg in [&a, &a, &b] {
+            lines.push(connect_once(ticket, cfg, true)?.0);
+        }
+        let ok = lines.iter().all(|l| {
+            pass(l) && l.contains("\"resumed\":false") && l.contains("\"early_data_offered\":false")
+        });
+        Ok((lines, ok))
+    }
+
+    /// Exit 0 only when the mode's expectation holds: hybrid passes (or, with `--expect-refused`, is refused by a
+    /// weaker server: T3.4), classical (T3.2) and AES-128 (T3.3) clients are refused, a TLS 1.2 ClientHello gets a
+    /// `protocol_version` alert (T3.6), early data is never accepted (T3.5) and the product client never resumes
+    /// (T3.7).
     pub(crate) fn client_main(args: Vec<String>) -> ExitCode {
         let run = || -> R<bool> {
             let port = parse_port(&args)?;
-            let mode = if args.iter().any(|a| a == "--classical") {
-                Mode::Classical
-            } else if args.iter().any(|a| a == "--early-data") {
-                Mode::EarlyData
+            let has = |f: &str| args.iter().any(|a| a == f);
+            let (label, ok) = if has("--tls12") {
+                let (line, alert) = tls12_probe(port)?;
+                println!("{line}");
+                ("Tls12", alert == Some(70))
+            } else if has("--early-data-foreign") {
+                let (lines, ok) = early_data_foreign(port, ticket_port(&args)?)?;
+                lines.iter().for_each(|l| println!("{l}"));
+                ("EarlyDataForeign", ok)
+            } else if has("--resumption") {
+                let (lines, ok) = resumption(ticket_port(&args)?)?;
+                lines.iter().for_each(|l| println!("{l}"));
+                ("Resumption", ok)
             } else {
-                Mode::Hybrid
+                let mode = if has("--classical") {
+                    Mode::Classical
+                } else if has("--aes128") {
+                    Mode::Aes128
+                } else if has("--early-data") {
+                    Mode::EarlyData
+                } else {
+                    Mode::Hybrid
+                };
+                let cfg = Arc::new(client_config(&test_pki(PKI_LABEL)?, mode)?);
+                let ok = match mode {
+                    Mode::Hybrid => {
+                        let (line, _) = connect_once(port, &cfg, false)?;
+                        println!("{line}");
+                        if has("--expect-refused") {
+                            line.contains("\"outcome\":\"refused\"")
+                        } else {
+                            pass(&line)
+                        }
+                    }
+                    Mode::Classical | Mode::Aes128 => {
+                        let (line, _) = connect_once(port, &cfg, false)?;
+                        println!("{line}");
+                        line.contains("\"outcome\":\"refused\"")
+                    }
+                    Mode::EarlyData => {
+                        let (first, _) = connect_once(port, &cfg, false)?;
+                        println!("{first}");
+                        let (second, early) = connect_once(port, &cfg, true)?;
+                        println!("{second}");
+                        !early && second.contains("\"outcome\":\"pass\"")
+                    }
+                };
+                (
+                    match mode {
+                        Mode::Hybrid if has("--expect-refused") => "HybridExpectRefused",
+                        Mode::Hybrid => "Hybrid",
+                        Mode::Classical => "Classical",
+                        Mode::Aes128 => "Aes128",
+                        Mode::EarlyData => "EarlyData",
+                    },
+                    ok,
+                )
             };
-            let cfg = Arc::new(client_config(&test_pki(PKI_LABEL)?, mode)?);
-            let ok = match mode {
-                Mode::Hybrid => {
-                    let (line, _) = connect_once(port, &cfg, false)?;
-                    println!("{line}");
-                    line.contains("\"outcome\":\"pass\"") && line.contains("\"hello\":true")
-                }
-                Mode::Classical => {
-                    let (line, _) = connect_once(port, &cfg, false)?;
-                    println!("{line}");
-                    line.contains("\"outcome\":\"refused\"")
-                }
-                Mode::EarlyData => {
-                    let (first, _) = connect_once(port, &cfg, false)?;
-                    println!("{first}");
-                    let (second, early) = connect_once(port, &cfg, true)?;
-                    println!("{second}");
-                    !early && second.contains("\"outcome\":\"pass\"")
-                }
-            };
-            println!("{{\"role\":\"client\",\"mode\":\"{mode:?}\",\"expectation_met\":{ok}}}");
+            println!("{{\"role\":\"client\",\"mode\":\"{label}\",\"expectation_met\":{ok}}}");
             Ok(ok)
         };
         match run() {
@@ -961,6 +1184,147 @@ mod task3_tests {
         assert_ne!(a, d);
         // A leaf from one derivation verifies against a CA certificate from an independent derivation (the two
         // hosts' situation): pass already shown above with separate test_pki() calls for server and client.
+    }
+
+    fn server_of(kind: ServerKind, accept: usize) -> (u16, thread::JoinHandle<Vec<String>>) {
+        let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = l.local_addr().expect("addr").port();
+        let cfg =
+            Arc::new(server_config_for(&test_pki(PKI_LABEL).expect("pki"), kind).expect("cfg"));
+        let h = thread::spawn(move || {
+            (0..accept)
+                .map(|_| serve_one(&l, &cfg).expect("serve"))
+                .collect()
+        });
+        (port, h)
+    }
+
+    /// The extension types of the ClientHello in `rec` (one TLS record; RFC 8446 §4.1.2), parsed here rather than by
+    /// rustls.
+    fn hello_extensions(rec: &[u8]) -> Vec<u16> {
+        let be = |i: usize| usize::from(u16::from_be_bytes([rec[i], rec[i + 1]]));
+        let mut i = 5 + 4 + 2 + 32; // record header, handshake header, legacy_version, random
+        i += 1 + usize::from(rec[i]); // session id
+        i += 2 + be(i); // cipher suites
+        i += 1 + usize::from(rec[i]); // compression methods
+        let end = i + 2 + be(i);
+        i += 2;
+        let mut out = Vec::new();
+        while i + 4 <= end {
+            out.push(u16::from_be_bytes([rec[i], rec[i + 1]]));
+            i += 4 + be(i + 2);
+        }
+        out
+    }
+
+    /// T3.3 (CT-KEY-05) DENY bracketed by PRESERVE: a client offering only TLS_AES_128_GCM_SHA256 is refused, then a
+    /// hybrid client on the same server passes.
+    #[test]
+    fn task3_aes128_client_refused() {
+        let (port, h) = server(2);
+        let (bad, _) = connect_once(port, &client(Mode::Aes128), false).expect("aes128");
+        let (good, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let s = h.join().expect("join");
+        assert!(bad.contains("\"outcome\":\"refused\""), "{bad}");
+        assert!(s[0].contains("\"outcome\":\"refused\""), "{s:?}");
+        assert!(
+            good.contains("\"outcome\":\"pass\"") && s[1].contains("\"outcome\":\"pass\""),
+            "{good} {s:?}"
+        );
+    }
+
+    /// T3.4 (CT-KEY-05, client side) DENY: the profile client refuses a server offering only classical groups, with no
+    /// application frame (no echo). PRESERVE: the same client passes on the KMS server.
+    #[test]
+    fn task3_hybrid_client_refuses_classical_server() {
+        let (weak, hw) = server_of(ServerKind::Classical, 1);
+        let (line, _) = connect_once(weak, &client(Mode::Hybrid), false).expect("client");
+        let s = hw.join().expect("join");
+        assert!(line.contains("\"outcome\":\"refused\""), "{line}");
+        assert!(!line.contains("\"hello\":"), "no application frame: {line}");
+        assert!(s[0].contains("\"outcome\":\"refused\""), "{s:?}");
+        let (port, h) = server(1);
+        let (good, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        h.join().expect("join");
+        assert!(good.contains("\"outcome\":\"pass\""), "{good}");
+    }
+
+    /// T3.6 (INV-KEY-15) DENY: a TLS 1.2 ClientHello gets a fatal `protocol_version` alert (level 2, description 70).
+    /// PRESERVE: a hybrid client on the same server passes afterwards.
+    #[test]
+    fn task3_tls12_client_hello_gets_protocol_version_alert() {
+        let (port, h) = server(2);
+        let (line, alert) = tls12_probe(port).expect("tls12");
+        let (good, _) = connect_once(port, &client(Mode::Hybrid), false).expect("hybrid");
+        let s = h.join().expect("join");
+        assert_eq!(alert, Some(70), "{line}");
+        assert!(line.contains("\"alert_level\":2"), "{line}");
+        assert!(s[0].contains("\"outcome\":\"refused\""), "{s:?}");
+        assert!(good.contains("\"outcome\":\"pass\""), "{good}");
+    }
+
+    /// T3.5 (CT-KEY-06): 0-RTT really offered (a ticket from the non-KMS ticket server) is not accepted by the KMS
+    /// server, which does not resume either; the full handshake passes. Control: the ticket server itself accepts the
+    /// same offer, so the probe can see an acceptance when one happens.
+    #[test]
+    fn task3_early_data_with_a_foreign_ticket_is_not_accepted() {
+        let (tp, th) = server_of(ServerKind::Ticket, 1);
+        let (port, h) = server(1);
+        let (lines, ok) = early_data_foreign(port, tp).expect("run");
+        th.join().expect("join");
+        h.join().expect("join");
+        assert!(ok, "{lines:?}");
+        assert!(
+            lines[1].contains("\"early_data_offered\":true")
+                && lines[1].contains("\"early_data_accepted\":false"),
+            "0-RTT must be offered and refused: {lines:?}"
+        );
+
+        let (tp, th) = server_of(ServerKind::Ticket, 2);
+        let cfg = client(Mode::EarlyData);
+        connect_once(tp, &cfg, false).expect("first");
+        let (control, accepted) = connect_once(tp, &cfg, true).expect("second");
+        th.join().expect("join");
+        assert!(
+            accepted && control.contains("\"resumed\":true"),
+            "{control}"
+        );
+    }
+
+    /// T3.7 (CT-KEY-06; INV-KEY-16): holding the ticket server's tickets, the product client config never resumes or
+    /// offers early data, from the same instance (scope A) or a fresh one (scope B). Wire DENY: its next ClientHello
+    /// carries no pre_shared_key (41) or early_data (42) extension. Control: a test config with resumption on carries
+    /// both after the same exchange.
+    #[test]
+    fn task3_product_client_never_resumes() {
+        let (tp, th) = server_of(ServerKind::Ticket, 3);
+        let (lines, ok) = resumption(tp).expect("run");
+        th.join().expect("join");
+        assert!(ok, "{lines:?}");
+
+        let (tp, th) = server_of(ServerKind::Ticket, 2);
+        let product = client(Mode::Hybrid);
+        let test = client(Mode::EarlyData);
+        connect_once(tp, &product, false).expect("product");
+        connect_once(tp, &test, false).expect("test");
+        th.join().expect("join");
+        let p = hello_extensions(&super::first_record((*product).clone()).expect("record"));
+        let t = hello_extensions(&super::first_record((*test).clone()).expect("record"));
+        assert!(!p.contains(&41) && !p.contains(&42), "product: {p:?}");
+        assert!(p.contains(&51), "key_share present: {p:?}");
+        assert!(t.contains(&41) && t.contains(&42), "control: {t:?}");
+    }
+
+    /// The hand-built TLS 1.2 ClientHello is a well-formed record: lengths agree, no supported_versions extension.
+    #[test]
+    fn task3_tls12_client_hello_is_well_formed() {
+        let r = tls12_client_hello();
+        assert_eq!(r[0], 0x16);
+        assert_eq!(usize::from(u16::from_be_bytes([r[3], r[4]])), r.len() - 5);
+        assert_eq!(r[5], 0x01);
+        let ext = hello_extensions(&r);
+        assert_eq!(ext, vec![10, 11, 13]);
+        assert!(!ext.contains(&43));
     }
 
     /// Only an explicit port on 127.0.0.1 is accepted.
