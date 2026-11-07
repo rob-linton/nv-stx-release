@@ -61,7 +61,7 @@ pub mod dev_root;
 pub mod enroll;
 pub use enroll::{
     ENROLL_REQUEST_DIGEST, NVSTX_OID_ROOT, enroll_request_digest, enrollment_csr,
-    enrollment_csr_spki, redeem_digest, verify_enrollment_csr,
+    enrollment_csr_spki, redeem_digest, renew_digest, renew_operation_key, verify_enrollment_csr,
 };
 
 /// The card management credential (SEAM-13 §3.6 profile; SEAM-23 §3.4.4): the console's device-management CA, the

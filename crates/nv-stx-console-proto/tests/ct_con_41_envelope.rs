@@ -1,0 +1,469 @@
+//! SEAM-23 CT-CON-41 (bodies refused before use; unknown critical keys rejected, never stripped) and CT-CON-44 (one
+//! deterministic encoding pinned by golden bytes) for the §3.11 `channel-request` / `channel-response` envelopes and
+//! the §3.6.1 credential-renewal bodies (owner rulings RN-1..RN-3), S1.9 C2a. (Named for CT-CON-41, not CT-CON-45:
+//! CT-CON-45 is the job-targeting test of INV-CON-45.)
+//!
+//! The vectors come from `tools/fixture-ref/con_channel_ref.py --print-envelope`, a stdlib encoder written from the
+//! seam text and the rulings, never from this crate; `python3 -I tools/fixture-ref/con_channel_ref.py --check` holds
+//! the file to it. Refusals are decoded only, never re-encoded to compare. Every refusal class has accepted partners,
+//! so a decoder that refused everything fails the suite. The size, path and query boundaries are built here from
+//! nv-stx-dcbor values (never the envelope encoder), like ct_con_41_channel's pending-operations boundary.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::BTreeSet;
+
+use nv_stx_console_proto::cbor::{BodyError, MAX_BODY_CBOR};
+use nv_stx_console_proto::envelope::{
+    AllowedHeader, BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, HttpMethod,
+    MAX_INLINE_BODY, RENEW_OP, RENEW_TTL_MS, RenewRequest, RenewResponse, is_renew_operation_key,
+};
+use nv_stx_dcbor::{DValue, DcborError};
+use nv_stx_errors::map::rpc::{ErrorStatus, WireParam, WireValue};
+
+const VECTORS: &str = include_str!("vectors/channel-envelope-con-v1.txt");
+const MSGS: [&str; 4] = ["request", "response", "renew-req", "renew-resp"];
+
+fn unhex(s: &str) -> Vec<u8> {
+    assert!(s.len().is_multiple_of(2), "odd hex length");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn hx(b: &[u8]) -> String {
+    if b.is_empty() { "-".into() } else { hex(b) }
+}
+
+fn lines(verb: &str) -> Vec<Vec<&'static str>> {
+    VECTORS
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| l.split(' ').collect::<Vec<_>>())
+        .filter(|f| f[0] == verb)
+        .collect()
+}
+
+fn opt(v: Option<&str>) -> String {
+    v.map_or_else(|| "-".into(), str::to_owned)
+}
+
+fn crit(c: &[u64]) -> String {
+    if c.is_empty() {
+        "-".into()
+    } else {
+        c.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+    }
+}
+
+fn headers<H: AllowedHeader>(h: &[(H, String)]) -> String {
+    if h.is_empty() {
+        return "-".into();
+    }
+    h.iter()
+        .map(|(n, v)| format!("{}={v}", n.name()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn request_expect(r: &ChannelRequest) -> String {
+    let op = match &r.op {
+        ChannelOp::Http {
+            method,
+            path,
+            query,
+        } => format!(
+            "{}:{path}{}",
+            method.code(),
+            query.as_ref().map_or_else(String::new, |q| format!("?{q}"))
+        ),
+        ChannelOp::Named(n) => format!("name:{n}"),
+    };
+    [
+        format!("rid={}", hex(r.request_id.as_bytes())),
+        format!("seq={}", r.seq),
+        format!("target={}", hex(r.target.as_bytes())),
+        format!("bg={}", r.binding_generation),
+        format!("cg={}", r.credential_generation),
+        format!("dr={}", r.delegation_revision),
+        format!("group={}", r.action_group.code()),
+        format!("op={op}"),
+        format!("okey={}", opt(r.operation_key.as_deref())),
+        format!("rev={}", opt(r.expected_revision.as_deref())),
+        format!("headers={}", headers(&r.headers)),
+        format!("ttl={}", r.ttl_ms),
+        format!("body={}", hx(r.body.bytes())),
+        format!("crit={}", crit(&r.critical_keys)),
+    ]
+    .join(";")
+}
+
+fn status_expect(s: Option<&ErrorStatus>) -> String {
+    let Some(s) = s else { return "-".into() };
+    let rec = s.reconcile.as_ref().map_or_else(
+        || "-".into(),
+        |r| {
+            format!(
+                "{}/{}/{}/{}/{}",
+                r.kind,
+                hex(&r.id),
+                r.part,
+                hx(&r.digest),
+                r.attempt
+            )
+        },
+    );
+    let guard = if s.guard.is_empty() { "-" } else { &s.guard };
+    format!(
+        "{}/{}/{}/{}/{guard}/{}/{rec}",
+        s.code, s.kind, s.retry, s.effect, s.retry_after_ms
+    )
+}
+
+fn response_expect(r: &ChannelResponse) -> String {
+    [
+        format!("rid={}", hex(r.request_id.as_bytes())),
+        format!("status={}", r.http_status),
+        format!("error={}", status_expect(r.error.as_ref())),
+        format!("headers={}", headers(&r.headers)),
+        format!(
+            "opid={}",
+            r.operation_id
+                .as_ref()
+                .map_or_else(|| "-".into(), |o| hex(o.as_bytes()))
+        ),
+        format!("body={}", hx(r.body.bytes())),
+        format!("crit={}", crit(&r.critical_keys)),
+    ]
+    .join(";")
+}
+
+fn renew_req_expect(r: &RenewRequest) -> String {
+    format!(
+        "bg={};cg={};ke={};nonce={};sig={};crit={}",
+        r.binding_generation,
+        r.credential_generation,
+        r.key_epoch,
+        hex(&r.renew_nonce),
+        hex(&r.pop_sig),
+        crit(&r.critical_keys)
+    )
+}
+
+fn renew_resp_expect(r: &RenewResponse) -> String {
+    format!(
+        "cg={};chain={};na={};crit={}",
+        r.credential_generation,
+        r.credential_chain
+            .iter()
+            .map(|c| hex(c))
+            .collect::<Vec<_>>()
+            .join(","),
+        r.credential_not_after,
+        crit(&r.critical_keys)
+    )
+}
+
+/// Decode `raw` as `msg`; on success, its expect string and its re-encoding.
+fn roundtrip(msg: &str, raw: &[u8]) -> Result<(String, Vec<u8>), BodyError> {
+    Ok(match msg {
+        "request" => {
+            let r = ChannelRequest::decode(raw)?;
+            (request_expect(&r), r.encode()?)
+        }
+        "response" => {
+            let r = ChannelResponse::decode(raw)?;
+            (response_expect(&r), r.encode()?)
+        }
+        "renew-req" => {
+            let r = RenewRequest::decode(raw)?;
+            (renew_req_expect(&r), r.encode()?)
+        }
+        "renew-resp" => {
+            let r = RenewResponse::decode(raw)?;
+            (renew_resp_expect(&r), r.encode()?)
+        }
+        other => panic!("unknown message {other}"),
+    })
+}
+
+/// Decode only (refusals are never re-encoded to compare).
+fn decode_only(msg: &str, raw: &[u8]) -> Result<(), BodyError> {
+    match msg {
+        "request" => ChannelRequest::decode(raw).map(drop),
+        "response" => ChannelResponse::decode(raw).map(drop),
+        "renew-req" => RenewRequest::decode(raw).map(drop),
+        "renew-resp" => RenewResponse::decode(raw).map(drop),
+        other => panic!("unknown message {other}"),
+    }
+}
+
+#[test]
+fn ct_con_41_envelope_vectors_cover_every_message_and_class() {
+    for msg in MSGS {
+        for verb in ["accept", "ignore", "refuse"] {
+            assert!(
+                lines(verb).iter().any(|f| f[1] == msg),
+                "no {verb} vector for {msg}"
+            );
+        }
+    }
+    let classes: BTreeSet<&str> = lines("refuse").iter().map(|f| f[3]).collect();
+    assert_eq!(
+        classes,
+        BTreeSet::from(["Malformed", "Rule", "UnknownCriticalKey", "UnknownKey"])
+    );
+    // the RN-1 refusals the brief names are present by label
+    let labels: BTreeSet<String> = lines("refuse")
+        .iter()
+        .map(|f| format!("{} {}", f[1], f[2]))
+        .collect();
+    for want in [
+        "request key-13-present",
+        "request key-14-present",
+        "request key-15-present",
+        "request critical-lists-14-absent",
+        "request body-streamed",
+        "response body-streamed",
+        "request op-path-local",
+        "request op-name-65-bytes",
+        "request ttl-999",
+        "request ttl-900001",
+        "request headers-9",
+        "request header-not-allowlisted",
+        "renew-req nonce-31-bytes",
+        "renew-req credential-generation-0",
+        "renew-resp chain-empty",
+    ] {
+        assert!(labels.contains(want), "missing refusal vector {want}");
+    }
+}
+
+#[test]
+fn ct_con_44_envelopes_decode_to_the_reference_and_reencode_byte_identically() {
+    let mut n = 0;
+    for f in lines("accept") {
+        let raw = unhex(f[4]);
+        let (expect, again) =
+            roundtrip(f[1], &raw).unwrap_or_else(|e| panic!("{} {}: {e}", f[1], f[2]));
+        assert_eq!(expect, f[3], "{} {}", f[1], f[2]);
+        assert_eq!(hex(&again), f[4], "{} {} re-encoding", f[1], f[2]);
+        n += 1;
+    }
+    assert!(n >= 30, "only {n} accept vectors");
+}
+
+#[test]
+fn ct_con_41_unlisted_unknown_keys_are_ignored() {
+    for f in lines("ignore") {
+        let (_, again) =
+            roundtrip(f[1], &unhex(f[4])).unwrap_or_else(|e| panic!("{} {}: {e}", f[1], f[2]));
+        assert_eq!(hex(&again), f[3], "{} {}", f[1], f[2]);
+    }
+}
+
+#[test]
+fn ct_con_41_bad_envelopes_are_refused_with_their_class() {
+    let mut n = 0;
+    for f in lines("refuse") {
+        match decode_only(f[1], &unhex(f[4])) {
+            Ok(()) => panic!("{} {} was accepted", f[1], f[2]),
+            Err(e) => assert_eq!(e.class(), f[3], "{} {}: {e}", f[1], f[2]),
+        }
+        n += 1;
+    }
+    assert!(n >= 100, "only {n} refusal vectors");
+}
+
+#[test]
+fn ct_con_41_the_renew_envelope_has_the_rn2_shape() {
+    let f = lines("accept")
+        .into_iter()
+        .find(|f| f[1] == "request" && f[2] == "renew")
+        .unwrap();
+    let r = ChannelRequest::decode(&unhex(f[4])).unwrap();
+    assert_eq!(r.op, ChannelOp::Named(RENEW_OP.into()));
+    assert_eq!(r.ttl_ms, RENEW_TTL_MS);
+    assert!(is_renew_operation_key(r.operation_key.as_deref().unwrap()));
+    // the body is the RN-3 renew request, carried inline unchanged
+    let body = RenewRequest::decode(r.body.bytes()).unwrap();
+    assert_eq!(body.credential_generation, r.credential_generation);
+    assert_eq!(body.binding_generation, r.binding_generation);
+}
+
+// ---- boundaries built from nv-stx-dcbor values
+
+fn u(n: u64) -> DValue {
+    DValue::Uint(n)
+}
+
+fn id(tag: u8) -> DValue {
+    let mut b = vec![0x40];
+    b.extend([0u8; 14]);
+    b.push(tag);
+    DValue::Bytes(b)
+}
+
+fn request_value(op: DValue, body: Vec<u8>) -> DValue {
+    DValue::Map(vec![
+        (u(1), id(0x16)),
+        (u(2), u(1)),
+        (u(3), id(0x10)),
+        (u(4), u(1)),
+        (u(5), u(1)),
+        (u(6), u(0)),
+        (u(7), u(1)),
+        (u(8), op),
+        (u(11), DValue::Array(vec![])),
+        (u(12), u(30_000)),
+        (u(16), DValue::Map(vec![(u(1), DValue::Bytes(body))])),
+    ])
+}
+
+fn http_op(path: &str, query: Option<&str>) -> DValue {
+    let mut m = vec![(u(1), u(1)), (u(2), DValue::text(path))];
+    if let Some(q) = query {
+        m.push((u(3), DValue::text(q)));
+    }
+    DValue::Map(m)
+}
+
+fn enc(v: &DValue) -> Vec<u8> {
+    nv_stx_dcbor::encode(v).unwrap()
+}
+
+#[test]
+fn ct_con_41_path_and_query_boundaries() {
+    let path = |n: usize| format!("/v1/{}", "a".repeat(n - 4));
+    let ok = enc(&request_value(http_op(&path(2048), None), vec![]));
+    assert!(ChannelRequest::decode(&ok).is_ok());
+    let long = enc(&request_value(http_op(&path(2049), None), vec![]));
+    assert_eq!(ChannelRequest::decode(&long).unwrap_err().class(), "Rule");
+    let q = |n: usize| "q".repeat(n);
+    let ok = enc(&request_value(http_op("/v1/x", Some(&q(2048))), vec![]));
+    assert!(ChannelRequest::decode(&ok).is_ok());
+    let long = enc(&request_value(http_op("/v1/x", Some(&q(2049))), vec![]));
+    assert_eq!(ChannelRequest::decode(&long).unwrap_err().class(), "Rule");
+}
+
+/// R-C2: the 64 KiB structured-body cap covers the whole envelope, so the largest inline body is the cap less the
+/// envelope's own bytes; one byte more is refused on decode and on encode.
+#[test]
+fn ct_con_41_the_64_kib_cap_covers_the_whole_envelope() {
+    let op = || http_op("/v1/system/info", None);
+    let probe = 1000;
+    let overhead = enc(&request_value(op(), vec![0x5a; probe])).len() - probe;
+    let largest = MAX_BODY_CBOR - overhead;
+    assert!(largest < MAX_INLINE_BODY);
+    let fits = enc(&request_value(op(), vec![0x5a; largest]));
+    assert_eq!(fits.len(), MAX_BODY_CBOR);
+    let r = ChannelRequest::decode(&fits).unwrap();
+    assert_eq!(r.body.bytes().len(), largest);
+    assert_eq!(r.encode().unwrap(), fits);
+    let over = enc(&request_value(op(), vec![0x5a; largest + 1]));
+    assert_eq!(
+        ChannelRequest::decode(&over),
+        Err(BodyError::Malformed(DcborError::TooLarge))
+    );
+    let mut big = r.clone();
+    big.body = BodyDescriptor::Inline(vec![0x5a; largest + 1]);
+    assert_eq!(
+        big.encode(),
+        Err(BodyError::Malformed(DcborError::TooLarge))
+    );
+    big.body = BodyDescriptor::Inline(vec![0x5a; MAX_INLINE_BODY + 1]);
+    assert!(big.encode().is_err());
+}
+
+// ---- the encoder never writes what the decoder refuses
+
+fn accepted<T>(msg: &str, label: &str, dec: fn(&[u8]) -> Result<T, BodyError>) -> T {
+    let f = lines("accept")
+        .into_iter()
+        .find(|f| f[1] == msg && f[2] == label)
+        .unwrap();
+    dec(&unhex(f[4])).unwrap()
+}
+
+#[test]
+fn ct_con_41_encoders_refuse_what_decoders_refuse() {
+    let base: ChannelRequest = accepted("request", "full", ChannelRequest::decode);
+    let refused = |m: &dyn Fn(&mut ChannelRequest)| {
+        let mut r = base.clone();
+        m(&mut r);
+        r.encode().unwrap_err()
+    };
+    // RN-1: a critical list naming an unbuilt key
+    assert_eq!(
+        refused(&|r| r.critical_keys = vec![14]),
+        BodyError::UnknownCriticalKey(14)
+    );
+    assert_eq!(refused(&|r| r.ttl_ms = 999).class(), "Rule");
+    assert_eq!(refused(&|r| r.ttl_ms = 900_001).class(), "Rule");
+    assert_eq!(
+        refused(&|r| r.op = ChannelOp::Named("A".into())).class(),
+        "Rule"
+    );
+    assert_eq!(
+        refused(&|r| r.op = ChannelOp::Http {
+            method: HttpMethod::Get,
+            path: "/local/v1/x".into(),
+            query: None,
+        })
+        .class(),
+        "Rule"
+    );
+    assert_eq!(
+        refused(&|r| r.body = BodyDescriptor::Inline(vec![])).class(),
+        "Rule"
+    );
+    assert_eq!(
+        refused(&|r| r.operation_key = Some("short".into())).class(),
+        "Rule"
+    );
+    assert_eq!(
+        refused(&|r| {
+            let h = r.headers[0].0;
+            r.headers.push((h, "again".into()));
+        })
+        .class(),
+        "Rule"
+    );
+    // the paired positive: the unchanged envelope encodes
+    assert!(base.encode().is_ok());
+
+    let resp: ChannelResponse = accepted("response", "full-error", ChannelResponse::decode);
+    let mut r = resp.clone();
+    r.error.as_mut().unwrap().params.push(WireParam {
+        key: "k".into(),
+        value: Some(WireValue::U(1)),
+        owner_scope: vec![],
+    });
+    assert_eq!(r.encode().unwrap_err().class(), "Rule");
+    let mut r = resp.clone();
+    r.error.as_mut().unwrap().origin = "nv-stx-agent".into();
+    assert_eq!(r.encode().unwrap_err().class(), "Rule");
+    let mut r = resp.clone();
+    r.http_status = 200;
+    assert_eq!(r.encode().unwrap_err().class(), "Rule");
+    assert!(resp.encode().is_ok());
+
+    let mut q: RenewRequest = accepted("renew-req", "minimal", RenewRequest::decode);
+    assert!(q.encode().is_ok());
+    q.pop_sig.clear();
+    assert_eq!(q.encode().unwrap_err().class(), "Rule");
+    let mut p: RenewResponse = accepted("renew-resp", "minimal", RenewResponse::decode);
+    assert!(p.encode().is_ok());
+    p.credential_chain.clear();
+    assert_eq!(p.encode().unwrap_err().class(), "Rule");
+}

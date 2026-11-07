@@ -27,11 +27,11 @@ use x509_parser::prelude::X509Certificate;
 use nv_stx_identity::cert::{
     CertError, CertificateDer, CredentialRefusal, CredentialRequest, IssueTime,
     MGMT_CREDENTIAL_TTL_S, MgmtCredential, SKEW_S, check_mgmt_credential, issue_device_mgmt_ca,
-    issue_mgmt_credential, mgmt_credential_uri, redeem_digest,
+    issue_mgmt_credential, mgmt_credential_uri, redeem_digest, renew_digest, renew_operation_key,
 };
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
-use nv_stx_types::id::{ConsoleId, NodeId};
+use nv_stx_types::id::{ConsoleBindingId, ConsoleId, NodeId};
 
 /// The issue instant (2026-10-26T…Z), Unix seconds.
 const NOW: u64 = 1_793_000_000;
@@ -553,6 +553,64 @@ fn the_redeem_digest_and_the_san_equal_the_reference_vectors() {
         }
     }
     assert_eq!((redeems, sans), (5, 3));
+}
+
+/// `tools/fixture-ref/con_channel_ref.py --print-renew` vectors (hashlib, written from SEAM-23 §3.6.1 and owner
+/// rulings RN-2/RN-3): the renew proof digest and the renew `operation_key`.
+#[test]
+fn the_renew_digest_and_operation_key_equal_the_reference_vectors() {
+    let text = include_str!("vectors/con-renew-v1.txt");
+    let (mut digests, mut keys) = (0, 0);
+    for line in text
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let f: Vec<&str> = line.split(' ').collect();
+        match f[0] {
+            "renew-digest" => {
+                let node: [u8; 16] = unhex(f[1]).try_into().unwrap();
+                let session: [u8; 16] = unhex(f[2]).try_into().unwrap();
+                let nonce: [u8; 32] = unhex(f[3]).try_into().unwrap();
+                let g: u64 = f[4].parse().unwrap();
+                assert_eq!(
+                    renew_digest(&node, &session, &nonce, g).to_vec(),
+                    unhex(f[5]),
+                    "{line}"
+                );
+                // DENY: each input is bound; changing one byte of any of them changes the digest
+                assert_ne!(
+                    renew_digest(&node, &session, &nonce, g ^ 1).to_vec(),
+                    unhex(f[5])
+                );
+                assert_ne!(
+                    renew_digest(&session, &node, &nonce, g).to_vec(),
+                    unhex(f[5])
+                );
+                let mut other = nonce;
+                other[31] ^= 1;
+                assert_ne!(
+                    renew_digest(&node, &session, &other, g).to_vec(),
+                    unhex(f[5])
+                );
+                // the redeem digest of the same bytes is domain-separated from it
+                assert_ne!(redeem_digest(&node, &nonce, g).to_vec(), unhex(f[5]));
+                digests += 1;
+            }
+            "renew-okey" => {
+                let binding =
+                    ConsoleBindingId::from_bytes(unhex(f[1]).try_into().unwrap()).unwrap();
+                let g: u64 = f[2].parse().unwrap();
+                let key = renew_operation_key(&binding, g);
+                assert_eq!(key, f[3], "{line}");
+                // a retry of the same renewal reuses the key; the next generation gets another
+                assert_eq!(renew_operation_key(&binding, g), key);
+                assert_ne!(renew_operation_key(&binding, g.wrapping_add(1)), key);
+                keys += 1;
+            }
+            other => panic!("unknown vector line {other}"),
+        }
+    }
+    assert_eq!((digests, keys), (4, 3));
 }
 
 /// The committed credential this crate's issuer produced (`crypto-probe mgmt-credential-fixture`), which the pyca

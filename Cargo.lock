@@ -2141,6 +2141,7 @@ name = "nv-stx-console-proto"
 version = "0.1.0"
 dependencies = [
  "nv-stx-dcbor",
+ "nv-stx-errors",
  "nv-stx-types",
 ]
 
