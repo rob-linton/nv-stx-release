@@ -318,7 +318,7 @@ flowchart TB
 | L6 plugins | L5p only | Author's choice within `deny.toml` | Worker process | [ARCH] same public SDK (MKT §1 L25; PDE §7 L153) |
 | L7 services | L0-L4, L5 providers per the linkage plan (§3.6); each artifact's allowed first-party edges are listed in `layers.toml` `[artifacts]` | HTTP server, supervision and signal-handling crates listed in `dependency-policy.toml` `[service]` | Process entry points | [PROPOSED] |
 | L8 tools | L0-L1, `nv-stx-package`, `nv-stx-identity` (TLS client); same-layer edge, complete list (mirrored in `layers.toml`): `nv-stx-plugin` → `nv-stx-build` (0.15: `pack` builds through the one pipeline, §3.16). `nv-stx-build` itself has no first-party edge | Argument-parsing and MCP stdio crates listed in `dependency-policy.toml` `[tool]` | Workstation/card CLI | [PROPOSED] |
-| T test/build | Anything, as dev-dependency only; `xtask` depends only on `nv-stx-testkit` and `nv-stx-build` (0.15). A T crate may link the L8 library `nv-stx-build`: `nv-stx-testkit` does, to re-export its `record` as `build_record` (0.15) | `cargo_metadata`, `toml`, `jsonschema` | Never shipped | [PROPOSED] |
+| T test/build | Anything, as dev-dependency only; `xtask` depends only on `nv-stx-testkit`, `nv-stx-build` (0.15) and `nv-stx-package`, the `.nvx` container codec `package-core --nvx` writes with, as `nv-stx-plugin pack` does (#1068, WP-D0-02 task 2). A T crate may link the L8 library `nv-stx-build`: `nv-stx-testkit` does, to re-export its `record` as `build_record` (0.15) | `cargo_metadata`, `toml`, `jsonschema` | Never shipped | [PROPOSED] |
 
 Forbidden edges (checked by `cargo xtask check-layers` and cargo-deny `wrappers`, §3.14):
 

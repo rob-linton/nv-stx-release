@@ -1525,6 +1525,17 @@ Initial trust for the very first core bootstrap comes from operator-provisioned 
 [PROPOSED]; the bootstrap package is verified through the normal trust policy before it is enabled
 [ARCH] (PDE §2 L27; DIST §2.2 L69).
 
+Built-in pre-release anchors [PROPOSED] (#1078, WP-D0-02 task 4):
+- The core package installs `packaging/trust/pre-release.trust-policy.json` read-only (0444) at
+  `/usr/lib/nv-stx/core/share/trust/policy.json`.
+- The agent reads the operator policy `/etc/nv-stx/trust/policy.json` whenever it exists.
+  - An operator policy that cannot be read or parsed, or that INV-DEP-52 does not admit, means no trust policy (fail
+    closed); the built-in policy is never consulted.
+  - The built-in policy is read only when the operator file is absent (`NotFound`).
+- INV-DEP-52's admissibility filter (`admissible_policy`) applies to both, so a fixture-class anchor shipped by
+  mistake is dropped in a default build.
+- These are anchors from inside the core package, not from the package being verified, so the rule above holds.
+
 **Verification policy** is computed per verification and never accepted from a request:
 
 ```rust
@@ -1707,8 +1718,12 @@ Package details [PROPOSED] (0.24, WP-D0-02):
   - no debug file (`*.debug`), source or build input enters `data.tar` (the excluded list above).
 - **The core `.nvx` around the `.deb`** is open: OD-DEP-34 asks how its manifest exposes the core executables to step 9
   while the payload is the `.deb` (recommended default (a): the binaries as entrypoints plus the `.deb`, and a
-  byte-identity check before install). Until it is decided, `cargo xtask package-core` builds the `.deb` and its
-  installed-bytes report only, and no core `.nvx` is produced.
+  byte-identity check before install). The pilot's interim follows (a) (#1068). `cargo xtask package-core --nvx`
+  writes the unsigned core `.nvx`: `nv-stx-agent`, `nv-stx-helper` and `nv-stxctl` are its entrypoints, so step 9 sees
+  their ELF facts, and the `.deb` rides beside them as `payload/<deb>`. It also writes `signing-request.json`. Nothing
+  is signed on the builder: `tools/signing/nvx-sign.py` signs on the signing host and appends the release and
+  provenance envelopes. The bootstrap tool's byte-identity check before install is still owed, so OD-DEP-34 stays
+  open.
 - **Installed bytes** are the sum of `data.tar` regular-file sizes, reported per budget row above, with `NEEDED`
   libraries outside the base-OS allowlist counted against their row (none are expected). A build whose total exceeds
   64 MiB, or whose row exceeds its budget, is refused off card (CT-DEP-41 build half).
