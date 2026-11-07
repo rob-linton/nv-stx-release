@@ -61,6 +61,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod issuer;
+pub(crate) mod local;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -148,6 +149,11 @@ impl std::fmt::Debug for Console {
 }
 
 impl Console {
+    /// The console's role byte (`store::ROLE_PDK` for a PDK console).
+    pub(crate) fn role(&self) -> u8 {
+        self.store.identity().role
+    }
+
     /// The console's store, for tests that read or seed it beside the running API.
     #[cfg(test)]
     pub(crate) fn store(&self) -> &ConsoleStore {
@@ -553,8 +559,17 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     peer: SocketAddr,
     console: &Arc<Console>,
 ) {
+    respond_from(s, source_key(peer), console).await;
+}
+
+/// Answers one HTTP/1.1 request on `s` whose throttle source key is `source` (an address's, or `console.pdk.local`'s).
+pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    console: &Arc<Console>,
+) {
     let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source_key(peer), console).await,
+        Ok(head) => route(s, head, source, console).await,
         Err(a) => a,
     };
     if let Some(bytes) = render(answer) {

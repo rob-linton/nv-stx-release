@@ -434,6 +434,22 @@ fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(),
         "nv-stx-console",
     ))
     .map_err(|_| Failure(EX_SOFTWARE, "the runtime could not be built".into()))?;
+    // console.pdk.local (SEAM-12 0x0051, WP-D1-01 T7): a pdk console refuses to start without it
+    if console.role() == ROLE_PDK {
+        let local = api::local::bind(state_dir)
+            .map_err(|e| Failure(EX_IOERR, format!("console.pdk.local not bound: {e}")))?;
+        let (c, handle) = (Arc::clone(&console), rt.handle().clone());
+        std::thread::Builder::new()
+            .name("console.pdk.local".into())
+            .spawn(move || api::local::serve(&local, &c, &handle))
+            .map_err(|_| {
+                Failure(
+                    EX_SOFTWARE,
+                    "the local listener thread could not start".into(),
+                )
+            })?;
+        tracing::info!(f.socket = api::local::SOCKET, "console.pdk.local serving");
+    }
     rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind(listen)
             .await

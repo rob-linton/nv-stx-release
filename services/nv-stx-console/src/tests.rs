@@ -290,6 +290,7 @@ mod dev;
 mod enroll;
 mod grants;
 mod keys;
+mod local;
 mod password;
 mod registry;
 mod restart;
