@@ -1475,6 +1475,22 @@ L358). Routes are registered by SEAM-17; NVP supplies bodies [PROPOSED where mar
 | `S/maintenance-jobs`, `/v1/operations`; `POST /v1/operations/{operation_id}/approve` and `/reject` (SEAM-17 §3.12) | Maintenance phases, `ControllerTaskRecord` view, proposals as operations of kind `platform.enforcement-proposal`, approved or rejected through those two routes | System administrator | [ARCH] (ADMIN §9.7 L358); proposal kind and approval routes [PROPOSED] (OD-NVP-07) |
 | System installations `/status`, `/health`, `/jobs` | `IntegrationStatus` | System administrator | [ARCH] (ADMIN §9.7 L358) |
 
+**The resource-ownership GET body, view v1** [PROPOSED] (#1260, S1.6 S6j; ruling by lane nv-stx8, SEAM-26 owner):
+- **Source.** The agent serves its live ownership registry, built from `nv_stx_platform::ownership::m0_baseline()`.
+  `Registry::snapshot()` reads the records and the generation under one read lock. On a card today that is one record:
+  `clock-servo/system`, owned by `platform-os`, with nv-stx delegated `observe`.
+- **Fields.** `node_id` and `registry_generation`.
+  - `owners`: every owner id a record or delegation names, ascending by number, without 0. Only 1 `nv-stx` and 2
+    `platform-os` carry a name; the others are null.
+  - `records`: sorted by `PlatformResourceKind::name()`, then by resource, compared as byte strings. Each record has
+    `kind`, `resource`, `generation`, `state`, `owner_id` and `delegations {delegate_id, rights, active}`.
+- **Encoding.** u64 values are decimal strings. `rights` is one closed snake_case word (`observe|use|own`); future quota
+  and operations go in separate additive fields. The `ETag` is `"<registry_generation>"`.
+- **Wire text.** `name()`, the state words and the rights words are append-only wire text, and a rename is a new view
+  version. `active: bool` stays, and a later delegation `state` goes beside it. The §3.5 fields the code does not hold
+  yet are added later, additively.
+- **As built.** The GET needs `node.admin`, so the `node.read-only` read in the table above is not served yet.
+
 `nv-stxctl` command group [PROPOSED] (grammar owned by SEAM-17):
 
 ```text
