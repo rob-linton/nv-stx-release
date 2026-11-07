@@ -16,8 +16,12 @@
 use super::{
     GuardStandIns, PolicySnapshot, PolicyStateStore, malformed, read_record, stripe_generation,
 };
+use std::time::Instant;
+
+use crate::authority::{TikvAuthority, TikvPolicySnapshot};
+use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, MdError, NamespaceKey, PolicyStripeKey, StripeScope,
+    BucketRecordKey, MdError, MetadataScope, NamespaceKey, PolicyStripeKey, StripeScope,
 };
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
@@ -51,6 +55,63 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
     bucket: Option<BucketId>,
 ) -> Result<ExecFacts, MdError> {
     let mut snap = store.snapshot().await?;
+    facts_in(&mut snap, stand_ins, scope, bucket).await
+}
+
+/// The raw snapshot [`read_exec_facts_held`] read the view at, held so that the same request's object reads (the GET
+/// engine's resolve, release row, pages and directory entries) read at the same timestamp: one TSO per GET for both.
+/// Only [`HeldSnapshot::into_scoped`] reads through it again, under the request's own kernel-minted scope.
+pub struct HeldSnapshot {
+    raw: TikvPolicySnapshot,
+    ts: u64,
+    opened: Instant,
+}
+
+impl HeldSnapshot {
+    /// The §3.7b snapshot of `scope` at the view's timestamp, held no longer than `MAX_SNAPSHOT_HOLD` from the view's
+    /// open.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's deadline; no store call.
+    pub fn into_scoped(
+        self,
+        scope: &MetadataScope,
+    ) -> Result<ScopedSnapshot<TikvPolicySnapshot>, MdError> {
+        crate::read_snapshot::scoped_from_open(self.raw, self.ts, self.opened, scope)
+    }
+}
+
+impl core::fmt::Debug for HeldSnapshot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldSnapshot")
+            .field("ts", &self.ts)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`read_exec_facts`] over `authority`, also returning the snapshot it read at for the request's object reads.
+///
+/// # Errors
+/// As [`read_exec_facts`].
+pub async fn read_exec_facts_held<G: GuardStandIns>(
+    authority: &TikvAuthority,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: Option<BucketId>,
+) -> Result<(ExecFacts, HeldSnapshot), MdError> {
+    // before the TSO, so the hold bound is never later than the snapshot's real age allows
+    let opened = Instant::now();
+    let (ts, mut raw) = authority.snapshot_at(None).await?;
+    let facts = facts_in(&mut raw, stand_ins, scope, bucket).await?;
+    Ok((facts, HeldSnapshot { raw, ts, opened }))
+}
+
+async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
+    snap: &mut P,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: Option<BucketId>,
+) -> Result<ExecFacts, MdError> {
     // SEAM-03 OD-MD-29: the stand-ins answer only for the asked scope (the sealed fixture or the bed source)
     let stand_in = stand_ins.namespace_authority(scope);
     let namespace = match stand_in {
@@ -59,7 +120,7 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
             // SEAM-03 INV-MD-16 OD-MD-36: NsPolicy stripe 0, read once in this snapshot, as ReadPolicyState reads it;
             // a structural key, so absent is malformed state
             let stripe0 = stripe_generation(
-                &mut snap,
+                &mut *snap,
                 scope,
                 PolicyStripeKey {
                     scope: StripeScope::Namespace,
@@ -77,7 +138,7 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
     };
     let bucket = match bucket {
         None => None,
-        Some(id) => read_active_bucket(&mut snap, scope, id).await?,
+        Some(id) => read_active_bucket(snap, scope, id).await?,
     };
     Ok(ExecFacts {
         namespace,

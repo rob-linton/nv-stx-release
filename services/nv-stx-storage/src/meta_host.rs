@@ -32,6 +32,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaTls};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeldSnapshot;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
     ServeMetaError, ServiceAssignments,
@@ -41,7 +42,7 @@ use nv_stx_errors::{NvStxError, err};
 use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_metadata::authority::MetadataScope;
-use nv_stx_object_io::pipeline::get::SnapshotSource;
+use nv_stx_object_io::pipeline::get::{HeldRead, SnapshotSource};
 use nv_stx_types::ServiceInstanceRef;
 use zeroize::Zeroizing;
 
@@ -197,6 +198,19 @@ impl SnapshotSource for SharedAuthority {
         scope: &'a MetadataScope,
     ) -> impl Future<Output = Result<Self::Snap<'a>, NvStxError>> + Send + 'a {
         SnapshotSource::open_snapshot(&*self.0, scope)
+    }
+}
+
+/// D37 item 2: the snapshot a GET's exec view read at, handed to the GET engine (`GetEngine::get_held`) so that its
+/// resolve reads at the same timestamp: one TSO per GET for the view and the resolve, not two.
+#[derive(Debug)]
+pub(crate) struct HeldView(pub(crate) HeldSnapshot);
+
+impl HeldRead for HeldView {
+    type Snap = <TikvAuthority as SnapshotSource>::Snap<'static>;
+
+    fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError> {
+        self.0.into_scoped(scope)
     }
 }
 

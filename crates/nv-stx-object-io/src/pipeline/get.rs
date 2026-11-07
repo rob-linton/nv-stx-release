@@ -117,6 +117,30 @@ impl<A: MetadataAuthority> SnapshotSource for A {
     }
 }
 
+/// A snapshot the caller already holds from an earlier read of the same request, opened by the store (SEAM-03 §3.7b:
+/// one timestamp), which [`GetEngine::get_held`] scopes to the GET's own kernel-minted scope before any read.
+pub trait HeldRead {
+    /// The snapshot type.
+    type Snap: ReadSnapshot + Send;
+
+    /// The held snapshot under `scope`; the implementor builds it with `snapshot_scope` and keeps that scope.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a non-`ObjectIo` scope, `MD_DEADLINE` past the scope's deadline.
+    fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError>;
+}
+
+/// The admission checks of every GET, before any metadata read.
+fn admit_and_bind(
+    ctx: &RequestContext,
+    req: &GetRequest,
+    store_scope: &StoreScope,
+) -> Result<(), GetError> {
+    // SEAM-05 INV-IO-14: the request's bucket is the context's, so every key below is in its own namespace
+    admit_get(ctx, req).map_err(|_| GetError::NotFound)?;
+    bind_store_scope(ctx, store_scope, StoreOps::READ).map_err(GetError::Scope)
+}
+
 /// Why a GET refused something it was asked to read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsupported {
@@ -824,10 +848,48 @@ impl<M: SnapshotSource> GetEngine<M> {
         exec: ExecutionGeneration,
         whole_digest: WholeDigest,
     ) -> Result<GetSession, GetError> {
-        // SEAM-05 INV-IO-14: the request's bucket is the context's, so every key below is in its own namespace
-        admit_get(&ctx, req).map_err(|_| GetError::NotFound)?;
-        bind_store_scope(&ctx, &store_scope, StoreOps::READ).map_err(GetError::Scope)?;
+        admit_and_bind(&ctx, req, &store_scope)?;
         let plan = self.plan(&ctx, req, whole_digest).await?;
+        self.open_session(ctx, store_scope, exec, plan)
+    }
+
+    /// [`GetEngine::get_with`] reading at the timestamp of a snapshot the caller already holds from an earlier read of
+    /// the same request (storage's exec view): the engine scopes it to this GET's own context ([`HeldRead::scoped`]),
+    /// so the resolve, release row, pages and directory entries are read at that one timestamp with no TSO of their
+    /// own. The admission checks are [`GetEngine::get`]'s, in the same order, before the snapshot is touched.
+    ///
+    /// # Errors
+    /// As [`GetEngine::get`]; a held snapshot that cannot be scoped (past its deadline) is a metadata error.
+    pub async fn get_held<H: HeldRead>(
+        &self,
+        ctx: Arc<RequestContext>,
+        req: &GetRequest,
+        store_scope: StoreScope,
+        exec: ExecutionGeneration,
+        whole_digest: WholeDigest,
+        held: H,
+    ) -> Result<GetSession, GetError> {
+        debug_assert!(
+            ctx.bucket().is_some_and(|b| b.bucket == req.bucket),
+            "GetEngine::get precondition: the caller admits the context for the request's bucket"
+        );
+        admit_and_bind(&ctx, req, &store_scope)?;
+        let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
+            .map_err(GetError::Metadata)?;
+        // SEAM-03 INV-MD-62: the held snapshot is re-scoped under this request's own kernel-minted scope, so every
+        // key below is built and checked under it, exactly as a fresh snapshot's would be
+        let snap = held.scoped(&scope).map_err(md)?;
+        let plan = self.plan_in(snap, &ctx, req, whole_digest).await?;
+        self.open_session(ctx, store_scope, exec, plan)
+    }
+
+    fn open_session(
+        &self,
+        ctx: Arc<RequestContext>,
+        store_scope: StoreScope,
+        exec: ExecutionGeneration,
+        plan: Plan,
+    ) -> Result<GetSession, GetError> {
         let mut session = GetSession {
             meta: plan.meta,
             stream: None,
@@ -902,7 +964,18 @@ impl<M: SnapshotSource> GetEngine<M> {
     ) -> Result<Plan, GetError> {
         let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)
             .map_err(GetError::Metadata)?;
-        let mut snap = self.meta.open_snapshot(&scope).await.map_err(md)?;
+        let snap = self.meta.open_snapshot(&scope).await.map_err(md)?;
+        self.plan_in(snap, ctx, req, whole_digest).await
+    }
+
+    /// [`GetEngine::plan`] over a snapshot already open under the request's scope.
+    async fn plan_in<Sn: ReadSnapshot>(
+        &self,
+        mut snap: Sn,
+        ctx: &RequestContext,
+        req: &GetRequest,
+        whole_digest: WholeDigest,
+    ) -> Result<Plan, GetError> {
         let view = match req.version {
             VersionSelector::Current => {
                 snap.resolve(&ObjectSelector {
