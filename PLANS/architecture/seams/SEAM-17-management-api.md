@@ -895,8 +895,8 @@ metadata quorum loss as `dependency_unavailable` (`MD_QUORUM_UNAVAILABLE`, OD-ER
 
 [PROPOSED] (#1103, lane nv-stx3) **§3.8 / SEAM-20 INV-ERR-13, finding.** An Io append failure maps to `ERR_OUTCOME_UNKNOWN` (effect unknown).
 `Problem::check` refuses effect=unknown without `reconcile`, so nothing is rendered and the connection closes.
-package.rs's Io path has the same gap. It stays until 0x0042 gives a reconcile identity, and needs a SEAM-17/20
-ruling.
+package.rs's Io path has the same gap. It stays until 0x0042 gives a reconcile identity (an open SEAM-17/SEAM-20
+residual).
 
 ### 3.9 Warnings
 
@@ -2230,8 +2230,9 @@ pub struct ConsoleBindingView {
 | Card ceiling | `PATCH /{binding_id}/ceiling`, body `{"allow": [ActionGroup], "deny": [ActionGroup]}`, `If-Match` | Local authority only (`agent.mgmt.local`), never over the channel; narrowing applies at once and increments `delegation_revision`; widening also needs the console administrator's `PATCH` (SEAM-23 §3.5.3) [PROPOSED] |
 | Unregister | `DELETE /{binding_id}` | Removes the management relationship only; never erases data, leaves the cluster or removes providers [ARCH] (DIST §3 L96) |
 
-[PROPOSED] (#1103, lane nv-stx3) **§3.17.2 / §3.23, audit_code.** audit_code 10 = `system.console_bindings.create`. Code 7 was skipped because it
-is unaccounted for in the current table, so please confirm or fill 7.
+[PROPOSED] (#1103, lane nv-stx3) **§3.17.2 / §3.23, audit_code.** audit_code 10 = `system.console_bindings.create`, the next free row
+after 9 as `console_audit.rs` assigns it. Code 7 is unaccounted for in the current table and stays unused until the
+SEAM-17 owner assigns or retires it (open).
 
 [PROPOSED] (#1103, lane nv-stx3) **§3.17.2, slice-1 interim (R2).**
 
@@ -2249,14 +2250,14 @@ is unaccounted for in the current table, so please confirm or fill 7.
 - OpenAPI: operation `system.console_bindings.create`, coverage row API-P14 implemented-unqualified (slice-1 scope
   in the row's notes).
 
-[PROPOSED] (#1103, lane nv-stx3) **§3.17.2, body refusals (R4), plan conflict to rule on.** The plan's test line says 400 for every bad body, but R4
-says "the SEAM-20 validation problem the other /v1 routes use". The code follows the other routes:
+[PROPOSED] (#1103, lane nv-stx3) **§3.17.2, body refusals (R4).** R4 says "the SEAM-20 validation problem the other /v1 routes use"
+(the slice plan's test line said 400 for every bad body), and the code follows the other routes:
 
 - a parse failure or an unknown member is 400 `ERR_MALFORMED_MESSAGE`;
 - an invalid value is 422 `MGT_FIELD_INVALID`, with the constraint naming `console_url`, `expected_trust` or
   `requested_groups`.
 
-Please confirm. Two more points:
+Two more points:
 
 - The URL host grammar is [A-Za-z0-9.-]. IPv6 literals are refused (residual).
 - An optional port of 1-65535 is accepted and is not part of console_identity.
@@ -3158,7 +3159,7 @@ SDK delivery does not wait for later worker integrations (MKT §9 L304; MKT §16
 
 [PROPOSED] (#1192, lane nv-stx3) **OpenAPI extensions:** `x-nv-stx-authority` is an array, and `x-nv-stx-listener` is kept.
 
-[PROPOSED] (#1193, lane nv-stx3) **§3.25:** the served document drops Reserved, staged and planned operations and empty paths. LocalOnly rows are still listed (LOW-4, to be ruled).
+[PROPOSED] (#1193, lane nv-stx3) **§3.25:** the served document drops Reserved, staged and planned operations and empty paths. LocalOnly rows are still listed (an open residual, #1193 review LOW-4).
 
 [PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.25:** the registry `success.headers` (documented response headers).
 
