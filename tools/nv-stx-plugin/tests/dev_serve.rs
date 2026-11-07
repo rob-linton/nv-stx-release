@@ -146,6 +146,65 @@ fn dev_serve_answers_storage_s_put_admit_continue_with_dataset_id_and_deny_witho
         ),
         Err(ExtError::ProviderUnavailable)
     );
+    drop(other);
+    // the built worker, run again with --worker (a host with no cargo): same executable, so the same release digest
+    let worker = PathBuf::from(ready["worker"].as_str().unwrap());
+    // DENY: a second instance on the first one's live socket fails to bind and leaves that socket in place
+    let out = Command::new(BIN)
+        .args(["dev", "--worker"])
+        .arg(&worker)
+        .arg("--serve")
+        .arg(&sock)
+        .output()
+        .unwrap();
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "a bound path is never taken over"
+    );
+    assert!(sock.exists(), "the first instance's socket was unlinked");
+    let again = DevGate::new(DevGateConfig {
+        socket: sock.clone(),
+        release_digest,
+        provider_uid,
+    });
+    let view = MetadataView {
+        content_type: b"text/csv",
+        user_metadata: &with,
+    };
+    assert_eq!(
+        again.gate(4, put_admit, view, DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    drop(again);
+    // ALLOW: --worker serves on a fresh socket with the same digest, and answers the same gate
+    let sock2 = parent.join("gate2.sock");
+    let mut child = Command::new(BIN)
+        .args(["dev", "--worker"])
+        .arg(&worker)
+        .arg("--serve")
+        .arg(&sock2)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let _serving2 = Serving(child);
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let ready2: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+    assert_eq!(ready2["release_digest"], ready["release_digest"]);
+    let second = DevGate::new(DevGateConfig {
+        socket: sock2,
+        release_digest,
+        provider_uid,
+    });
+    assert_eq!(
+        second.gate(5, put_admit, view, DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    drop(second);
+    drop(_serving2);
     drop(_serving);
     let _ = std::fs::remove_dir_all(&parent);
 }
