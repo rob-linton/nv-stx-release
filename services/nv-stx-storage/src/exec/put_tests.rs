@@ -1806,7 +1806,8 @@ mod bed_rerun {
         use nv_stx_rpc::proto::exec::stream_event::Event;
 
         use crate::exec::route_put::{
-            CREDITS, PutArgs, PutFailure, PutMeters, StreamClosed, StreamIo, route_put_with,
+            CREDITS, INGEST_THREADS, INLINE_BODY_MAX, INLINE_MAX, MAX_WINDOW, PutArgs, PutFailure,
+            PutMeters, StreamClosed, StreamIo, inline_body, route_put_with,
         };
         use nv_stx_kms_client::KeyProviderHandle;
 
@@ -2076,6 +2077,102 @@ mod bed_rerun {
             );
             assert_eq!(s.sent.len(), 1, "only Accepted: {:?}", s.sent);
             assert_eq!(publisher.count(), 0);
+        }
+
+        /// One body window at `seq` and `logical_offset`, with its own CRC-32C.
+        fn body_window(seq: u32, logical_offset: u64, bytes: &[u8]) -> px::StreamEvent {
+            ev(Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset,
+                len: bytes.len() as u32,
+                window: bytes.to_vec(),
+                crc32c: crc32c(bytes),
+            }))
+        }
+
+        fn ingest_threads() -> u32 {
+            INGEST_THREADS.with(std::cell::Cell::get)
+        }
+
+        fn releases(s: &Script) -> usize {
+            s.sent
+                .iter()
+                .filter(|e| matches!(e.event, Some(Event::WindowReleased(_))))
+                .count()
+        }
+
+        /// A body the `Accepted` grants cover (up to [`INLINE_BODY_MAX`], 4 × [`MAX_WINDOW`]) is written in-line on the
+        /// session's thread, with no ingest thread, and served to `Completed` with the same events and meters; a body
+        /// over the bound still goes through the ingest thread (the bound lowered on this thread to 2 bytes, since the
+        /// fixture tokens cover only 1024) and is served the same way.
+        #[test]
+        fn a_small_body_is_written_in_line_and_a_larger_one_through_the_ingest_thread() {
+            assert_eq!(INLINE_BODY_MAX, u64::from(CREDITS) * MAX_WINDOW as u64);
+            assert!(inline_body(INLINE_BODY_MAX) && !inline_body(INLINE_BODY_MAX + 1));
+            for (bound, threads) in [(None, 0), (Some(2), 1)] {
+                INLINE_MAX.with(|m| m.set(bound));
+                let before = ingest_threads();
+                let meters = PutMeters::default();
+                let mut s = Script::default();
+                s.inbox.extend([
+                    body_window(0, 0, b"ab"),
+                    body_window(1, 2, b"c"),
+                    ev(Event::StreamEnd(px::StreamEnd { total_len: 3 })),
+                    ev(Event::FinalValidationPermit(permit_abc())),
+                ]);
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve_metered(&mut s, &publisher, None, &meters, None);
+                INLINE_MAX.with(|m| m.set(None));
+                assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+                assert_eq!(ingest_threads() - before, threads, "bound {bound:?}");
+                assert_eq!(publisher.count(), 1);
+                assert_eq!(releases(&s), 2);
+                assert_eq!(s.sent.len(), 5, "{:?}", s.sent);
+                let (stage, publish) = (meters.stage.snapshot(), meters.publish.snapshot());
+                assert_eq!((stage.bytes, stage.ops), (3, 2));
+                assert_eq!((publish.bytes, publish.ops), (3, 1));
+            }
+        }
+
+        /// DENY (XO condition, 7 November 2026): an in-line body that sends more bytes than it declared is refused at
+        /// the window that crosses the declared length, whether it comes within the grants or as more windows than
+        /// the grants; that window is never released or re-granted and nothing publishes. PRESERVE: the windows
+        /// within the declared length were written and released.
+        #[test]
+        fn deny_an_in_line_body_past_its_declared_length_is_refused() {
+            let before = ingest_threads();
+            for windows in [
+                vec![b"ab".as_slice(), b"cd"],
+                vec![b"a".as_slice(), b"b", b"c", b"d", b"e"],
+            ] {
+                let mut s = Script::default();
+                let mut off = 0u64;
+                for (seq, w) in windows.iter().enumerate() {
+                    s.inbox.push_back(body_window(seq as u32, off, w));
+                    off += w.len() as u64;
+                }
+                s.inbox
+                    .push_back(ev(Event::StreamEnd(px::StreamEnd { total_len: off })));
+                s.inbox
+                    .push_back(ev(Event::FinalValidationPermit(permit_abc())));
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve(&mut s, &publisher);
+                let f = r.unwrap_err();
+                assert_ne!(f.status, RpcStatus::Ok, "{f:?}");
+                // the windows before the crossing one (3 declared bytes) were released; the crossing one was not
+                let within = windows
+                    .iter()
+                    .scan(0usize, |n, w| {
+                        *n += w.len();
+                        Some(*n)
+                    })
+                    .take_while(|n| *n <= 3)
+                    .count();
+                assert_eq!(releases(&s), within, "{:?}", s.sent);
+                assert_eq!(s.sent.len(), 1 + 2 * within);
+                assert_eq!(publisher.count(), 0);
+            }
+            assert_eq!(ingest_threads(), before, "never the ingest thread");
         }
     }
 }
