@@ -247,7 +247,7 @@
       "interface_class": "public-management",
       "stage": "M0",
       "state": "implemented-unqualified",
-      "operations": ["local.node.claim", "discovery.health.get", "node.footprint.get"],
+      "operations": ["local.node.claim", "discovery.health.get", "system.footprint.get", "discovery.capabilities.get", "discovery.readiness.get", "discovery.openapi.get"],
       "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once", "ct_mgt_77_the_refusals_answer_before_the_handler_and_never_burn_the_claim", "ct_mgt_77_the_connection_cap_keeps_a_slot_for_uid_0", "ct_mgt_70_health_needs_a_session_and_answers_pass", "pinned_tls_then_401_and_foreign_pin_or_h2_refused", "the_token_file_is_0600_and_becomes_the_bearer", "footprint_needs_node_admin_and_serves_the_report"],
       "owner": {
         "seam": "SEAM-17",
@@ -255,7 +255,7 @@
       },
       "requirement_refs": ["ADMIN §1.1 L21", "ADMIN §1.1 L46", "SEAM-17 §3.10.5"],
       "cli_commands": ["nv-stxctl node claim", "nv-stxctl health show", "nv-stxctl node footprint", "nv-stxctl core enable", "nv-stxctl core disable"],
-      "notes": "The zero-plugin host's first claim on agent.mgmt.local (deny: non-root peer 403, a second claim; allow: uid 0 claims once). GET /v1/health with a session answers {\"status\":\"pass\"} (deny: no session, another node's, a logged-out one; allow: the admin and the restricted claim session); `nv-stxctl health show --token-file` sends the token from a 0600 file. `core enable|disable` are local/offline and call no route (SEAM-17 §3.24.2). Planned: /v1/capabilities, /v1/readiness, /v1/openapi.json, POST /local/v1/node/claim-info, package inventory/import/install, /v1/recovery. GET /v1/system/footprint serves the footprint-report.v1 record from the agent's start to the request (EX-D0-11; deny: no session 401, the restricted claim session 403; allow: node.admin 200); `nv-stxctl node footprint` calls it."
+      "notes": "The zero-plugin host's first claim on agent.mgmt.local (deny: non-root peer 403, a second claim; allow: uid 0 claims once). GET /v1/health with a session answers {\"status\":\"pass\"} (deny: no session, another node's, a logged-out one; allow: the admin and the restricted claim session); `nv-stxctl health show --token-file` sends the token from a 0600 file. `core enable|disable` are local/offline and call no route (SEAM-17 §3.24.2). GET /v1/capabilities, /v1/readiness and /v1/openapi.json (discovery.capabilities.get, discovery.readiness.get, discovery.openapi.get) are compiled route-registry rows since S6a, and the agent does not serve them yet: until S1.6 S6b dispatches them they answer the concealed 404 (CT-MGT-35 checks exactly that). Planned: POST /local/v1/node/claim-info, package inventory/import/install, /v1/recovery. GET /v1/system/footprint serves the footprint-report.v1 record from the agent's start to the request (EX-D0-11; deny: no session 401, the restricted claim session 403; allow: node.admin 200); `nv-stxctl node footprint` calls it."
     },
     {
       "feature_id": "API-B25",
@@ -293,9 +293,10 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "planned",
-      "operations": [],
+      "operations": ["system.upgrades.list", "operations.list"],
       "tests": [],
-      "requirement_refs": ["COV API-B28"]
+      "requirement_refs": ["COV API-B28"],
+      "notes": "GET /v1/system/upgrades (system.upgrades.list) and GET /v1/operations (operations.list) are Reserved route-registry rows, stage M1 (SEAM-17 §3.2): they answer ERR_FEATURE_PLANNED once S1.6 S6b dispatches Reserved rows (INV-MGT-34), and the concealed 404 until then."
     },
     {
       "feature_id": "API-B29",
@@ -303,7 +304,7 @@
       "interface_class": "public-management",
       "stage": "M0",
       "state": "implemented-unqualified",
-      "operations": ["system.plugin_packages.uploads.create", "system.plugin_packages.uploads.get", "system.plugin_packages.uploads.delete", "system.plugin_packages.uploads.chunks.put", "system.plugin_packages.uploads.complete"],
+      "operations": ["system.plugin_packages.uploads.create", "system.plugin_packages.uploads.get", "system.plugin_packages.uploads.delete", "system.plugin_packages.uploads.chunks.update", "system.plugin_packages.uploads.complete"],
       "tests": ["ct_mgt_35_every_documented_operation_is_routed", "uploads_need_an_unrestricted_node_admin", "chunks_are_bounded_checked_and_idempotent", "a_fixture_policy_is_honoured_only_in_a_bed_build", "a_signed_artifact_is_verified_and_staged_inert", "refused_artifacts_stage_nothing", "the_staging_sink_bounds_what_an_unverified_manifest_declares", "step_6_admits_the_binary_abi_and_refuses_another", "the_cli_requests_drive_an_upload_through_the_router", "the_client_requests_are_the_route_bytes", "missing_chunks_are_the_gaps_split_at_the_bound", "the_plugins_upload_grammar", "the_reservation_comes_from_the_artifact"],
       "owner": {
         "seam": "SEAM-17",
@@ -440,7 +441,7 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "implemented-unqualified",
-      "operations": ["system.plugin_packages.uploads.create", "system.plugin_packages.uploads.get", "system.plugin_packages.uploads.delete", "system.plugin_packages.uploads.chunks.put", "system.plugin_packages.uploads.complete"],
+      "operations": ["system.plugin_packages.uploads.create", "system.plugin_packages.uploads.get", "system.plugin_packages.uploads.delete", "system.plugin_packages.uploads.chunks.update", "system.plugin_packages.uploads.complete"],
       "tests": ["ct_mgt_35_every_documented_operation_is_routed", "uploads_need_an_unrestricted_node_admin", "chunks_are_bounded_checked_and_idempotent", "a_fixture_policy_is_honoured_only_in_a_bed_build", "a_signed_artifact_is_verified_and_staged_inert", "refused_artifacts_stage_nothing", "the_cli_requests_drive_an_upload_through_the_router", "the_plugins_upload_grammar", "the_reservation_comes_from_the_artifact"],
       "owner": {
         "seam": "SEAM-17",

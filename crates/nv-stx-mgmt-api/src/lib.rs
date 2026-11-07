@@ -15,12 +15,17 @@ pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
 pub mod footprint;
+pub mod generated;
 pub mod health;
 pub mod meta;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+/// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
+pub mod route;
 pub mod upgrade;
+
+pub use route::{REGISTRY_VERSION, ROUTES};
 
 /// The management API ABI the agent implements: the `major.minor` that an artifact manifest's `abi.mgmt_api`
 /// (SEAM-19 §3.14) must name for step 6 to pass (SEAM-17 §5); the routes are served under `/v1`. It is NOT

@@ -1178,7 +1178,7 @@ fn regen(view: &mut View, spec: &Spec, errs: &mut Vec<String>, drift: &mut Vec<S
 /// The generators the stamp re-runs on its view, as `(name, output directory, source)`: every entry of
 /// `codegen::GENERATORS`, since each output's line 1 names its source's digest and a stamped schema header changes that
 /// digest (`the_stamp_reruns_every_codegen_generator` holds the two lists equal).
-const VIEW_GENERATORS: [(&str, &str, &str); 3] = [
+const VIEW_GENERATORS: [(&str, &str, &str); 4] = [
     (
         crate::errors_registry::NAME,
         crate::errors_registry::OUT_DIR,
@@ -1193,6 +1193,11 @@ const VIEW_GENERATORS: [(&str, &str, &str); 3] = [
         crate::audit_kinds::NAME,
         crate::audit_kinds::OUT_DIR,
         crate::audit_kinds::SOURCE,
+    ),
+    (
+        crate::route_registry::NAME,
+        crate::route_registry::OUT_DIR,
+        crate::route_registry::SOURCE,
     ),
 ];
 
@@ -1226,6 +1231,23 @@ fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
         match crate::audit_kinds::generate_from(&src) {
             Ok(o) => outputs.extend(o),
             Err(e) => errs.push(format!("INV-WS-63: audit-kinds on the stamped view: {e:#}")),
+        }
+    }
+    // route-registry also writes the OpenAPI document outside its out_dir (codegen's extra_outputs); regen compares it
+    // like any other output
+    if let Some(src) = view.read_opt(crate::route_registry::SOURCE) {
+        let r = match view.read_opt(crate::route_registry::COMPONENTS) {
+            Some(frame) => crate::route_registry::generate_from(&src, &frame),
+            None => Err(anyhow::anyhow!(
+                "{} is absent",
+                crate::route_registry::COMPONENTS
+            )),
+        };
+        match r {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!(
+                "INV-WS-63: route-registry on the stamped view: {e:#}"
+            )),
         }
     }
     outputs
@@ -4001,8 +4023,10 @@ mod tests {
                 g.name
             );
             let mut theirs = (g.generate)(&root).unwrap();
+            // an extra output outside out_dir (a JSON document) carries no line-1 header; it is compared below
             let sources: BTreeSet<String> = theirs
                 .iter()
+                .filter(|(p, _)| !g.extra_outputs.contains(&p.as_str()))
                 .map(|(p, t)| {
                     let line1 = t.lines().next().unwrap_or_default();
                     let rest = line1.split_once("; source: ").map(|(_, r)| r);
@@ -4047,7 +4071,10 @@ mod tests {
             // generate_on's hand-written branch renders exactly what codegen renders for this generator.
             let mut ours: Vec<(String, String)> = outputs
                 .iter()
-                .filter(|(p, _)| p.starts_with(&format!("{}/", g.out_dir)))
+                .filter(|(p, _)| {
+                    p.starts_with(&format!("{}/", g.out_dir))
+                        || g.extra_outputs.contains(&p.as_str())
+                })
                 .cloned()
                 .collect();
             ours.sort();
