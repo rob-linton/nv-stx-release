@@ -2275,6 +2275,10 @@ pub(crate) async fn run(
         Err(e) => return vec![("setup", Err(e))],
     };
 
+    // S0 (D37 key layout K-1): as at storage's start, the empty store records layout 2 before anything is written,
+    // and the next check reads it back (ALLOW); S30 holds the refusals
+    out.push(("s0_metadata_layout", s0_metadata_layout(auth).await));
+
     // S1: publication, then resolve
     let s1 = async {
         step_ok(
@@ -2681,7 +2685,84 @@ pub(crate) async fn run(
             Err(e) => Err(e),
         },
     ));
+    // S30 last: it removes and rewrites the DeploymentDescriptor, restoring layout 2 before it returns
+    out.push((
+        "s30_metadata_layout_refusals",
+        s30_metadata_layout_refusals(auth, raw).await,
+    ));
     out
+}
+
+/// S0 (D37 key layout K-1, ALLOW): the first check on an empty store records layout 2 (`Recorded2Now`); the next
+/// finds it (`Recorded`).
+async fn s0_metadata_layout(auth: &TikvAuthority) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::layout::LayoutGate;
+    match auth.check_metadata_layout().await {
+        Ok(LayoutGate::Recorded2Now) => {}
+        r => return Err(format!("first check on the empty store: {r:?}")),
+    }
+    match auth.check_metadata_layout().await {
+        Ok(LayoutGate::Recorded) => Ok(()),
+        r => Err(format!("second check: {r:?}")),
+    }
+}
+
+/// S30 (D37 key layout K-1, DENY): a store holding namespace records (every earlier scenario's) is refused when no
+/// layout is recorded (a store written before K1), and nothing is written by the refusal; a store recording layout 1
+/// is refused; with layout 2 restored it serves again (ALLOW).
+async fn s30_metadata_layout_refusals(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::layout::{LayoutGate, LayoutRefusal};
+    use nv_stx_metadata::records::deployment_gc::{
+        self as dg, DeploymentDescriptor, METADATA_LAYOUT_GROUPED,
+    };
+    let key = dg::deployment_descriptor_key().map_err(|e| format!("{e:?}"))?;
+    let set = |layout: Option<u32>| {
+        let key = key.clone();
+        async move {
+            let value = match layout {
+                None => None,
+                Some(l) => Some(
+                    dg::encode_record(&key, &DeploymentDescriptor { metadata_layout: l }, 1)
+                        .map_err(|e| format!("{e:?}"))?,
+                ),
+            };
+            let mut t = raw.begin_optimistic().await.map_err(|e| e.to_string())?;
+            match value {
+                None => t.delete(key).await,
+                Some(v) => t.put(key, v).await,
+            }
+            .map_err(|e| e.to_string())?;
+            t.commit().await.map(|_| ()).map_err(|e| e.to_string())
+        }
+    };
+    let stored = || async {
+        let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+        raw.snapshot(ts, TransactionOptions::new_optimistic().read_only())
+            .get(key.clone())
+            .await
+            .map_err(|e| e.to_string())
+    };
+    set(None).await?;
+    match auth.check_metadata_layout().await {
+        Err(LayoutRefusal::PreK1Store) => {}
+        r => return Err(format!("namespace records, no layout: {r:?}")),
+    }
+    if stored().await?.is_some() {
+        return Err("the refused check wrote a layout".into());
+    }
+    set(Some(1)).await?;
+    match auth.check_metadata_layout().await {
+        Err(LayoutRefusal::Layout(1)) => {}
+        r => return Err(format!("layout 1: {r:?}")),
+    }
+    set(Some(METADATA_LAYOUT_GROUPED)).await?;
+    match auth.check_metadata_layout().await {
+        Ok(LayoutGate::Recorded) => Ok(()),
+        r => Err(format!("layout 2 restored: {r:?}")),
+    }
 }
 
 /// S24 (SEAM-03 §3.14, WP-D3-02 task 3; XO GO of 8 November 2026): the broker instance lease and the GC coordinator on

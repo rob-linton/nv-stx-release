@@ -1175,6 +1175,10 @@ pub async fn seed_credential(
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
+    if let Err(r) = crate::layout::check_in(&mut txn).await {
+        let _ = txn.rollback().await;
+        return Err(r.into_md());
+    }
     match seed_credential_in(&mut txn, rec, PolicyStripes::BED_DEFAULT).await {
         Ok(stripes) => match txn.commit().await {
             Ok(_) => Ok(stripes),
@@ -1339,6 +1343,10 @@ pub async fn seed_bucket(
         .begin_optimistic()
         .await
         .map_err(|e| map_client_error(&e, None))?;
+    if let Err(r) = crate::layout::check_in(&mut txn).await {
+        let _ = txn.rollback().await;
+        return Err(r.into_md());
+    }
     match seed_bucket_in(&mut txn, seed).await {
         Ok(BucketSeedOutcome::Written) => match txn.commit().await {
             Ok(_) => Ok(BucketSeedOutcome::Written),
