@@ -2,529 +2,1068 @@
   "openapi": "3.1.0",
   "x-nv-stx-seam": "SEAM-17",
   "x-nv-stx-seam-version": "1.0",
-  "info": {
-    "title": "nv-stx management API (node authority)",
-    "version": "1.0.0-m0",
-    "description": "The operations nv-stx-agent serves on main, and only those (SEAM-17 §3.25; COV §6 L155: the document exposes only the supported scope). Every other interface is listed planned or unavailable in coverage-manifest.json, never here. Hand-written until the route registry and `cargo xtask codegen` exist (SEAM-17 §3.2); services/nv-stx-agent's `ct_mgt_35_every_documented_operation_is_routed` checks each operation here against the agent's router."
-  },
-  "servers": [
-    {"url": "https://{node}:7443", "description": "agent.mgmt (SEAM-12 0x0001), node authority", "variables": {"node": {"default": "node"}}},
-    {"url": "https://{node}:7445", "description": "agent.mgmt.cluster (SEAM-12 0x0007), cluster authority: bound only when node.toml sets [management] cluster_bind. This release has no product realm, so every operation there answers 503 AUZ_DEPENDENCY_UNAVAILABLE (SEAM-14 INV-AUZ-04; the cluster login is SEAM-17 OD-MGT-19's)", "variables": {"node": {"default": "node"}}}
-  ],
   "components": {
-    "securitySchemes": {
-      "session": {"type": "http", "scheme": "bearer", "description": "A node-realm access token `nvx1a_...` (SEAM-17 §3.10.2)."},
-      "localRoot": {"type": "apiKey", "in": "header", "name": "x-nv-stx-local-peer", "description": "Not a header: the caller is proven by SO_PEERCRED uid 0 on the agent.mgmt.local Unix socket (SEAM-17 §3.10.5, OD-MGT-13). Declared so the operation is not read as unauthenticated."}
-    },
-    "schemas": {
+    "responses": {
       "Problem": {
-        "type": "object",
-        "description": "SEAM-20 §3.21 problem document (application/problem+json).",
-        "required": ["type", "title", "status", "code"],
-        "properties": {
-          "type": {"type": "string"},
-          "title": {"type": "string"},
-          "status": {"type": "integer"},
-          "code": {"type": "string", "description": "SEAM-20 ErrorKind"},
-          "detail_code": {"type": "string", "description": "Registered code, absent when concealed"},
-          "request_id": {"type": "string"}
-        }
-      },
-      "PrincipalRef": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["principal_id", "login"],
-        "properties": {"principal_id": {"type": "string"}, "login": {"type": "string"}}
-      },
-      "SessionView": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["session_id", "principal", "issuer", "audience", "mechanism", "assurance", "created_at", "access_expires_at", "refresh_expires_at", "policy_generation", "restricted_host_maintenance"],
-        "properties": {
-          "session_id": {"type": "string", "description": "SEAM-02 CredentialId text form `cr_...`"},
-          "principal": {"$ref": "#/components/schemas/PrincipalRef"},
-          "issuer": {"type": "string"},
-          "audience": {"type": "string"},
-          "mechanism": {"type": "string"},
-          "assurance": {"type": "array", "items": {"type": "string"}},
-          "created_at": {"type": "string", "format": "date-time"},
-          "access_expires_at": {"type": "string", "format": "date-time"},
-          "refresh_expires_at": {"type": "string", "format": "date-time"},
-          "policy_generation": {"type": "integer", "minimum": 0},
-          "restricted_host_maintenance": {"type": "boolean"}
-        }
-      },
-      "LoginRequest": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["mechanism", "username", "password"],
-        "properties": {
-          "mechanism": {"type": "string", "enum": ["local"]},
-          "username": {"type": "string"},
-          "password": {"type": "string", "writeOnly": true}
-        }
-      },
-      "LoginResponse": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["access_token", "refresh_token", "session"],
-        "properties": {
-          "access_token": {"type": "string", "description": "`nvx1a_...`, returned once"},
-          "refresh_token": {"type": "string", "description": "`nvx1r_...`, returned once"},
-          "session": {"$ref": "#/components/schemas/SessionView"}
-        }
-      },
-      "MeView": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["principal_id", "login", "audience", "roles", "session"],
-        "properties": {
-          "principal_id": {"type": "string"},
-          "login": {"type": "string"},
-          "audience": {"type": "string"},
-          "roles": {"type": "array", "items": {"type": "string"}},
-          "session": {"$ref": "#/components/schemas/SessionView"}
-        }
-      },
-      "HealthView": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["status"],
-        "properties": {"status": {"type": "string", "enum": ["pass", "fail"]}}
-      },
-      "FootprintReport": {
-        "type": "object",
-        "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)"
-      },
-      "ClaimRequest": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["admin", "password"],
-        "properties": {
-          "admin": {"type": "string"},
-          "password": {"type": "string", "writeOnly": true}
-        }
-      },
-      "Warning": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["code", "text"],
-        "properties": {"code": {"type": "string"}, "text": {"type": "string"}}
-      },
-      "ClaimResponse": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["account_id", "warnings"],
-        "properties": {
-          "account_id": {"type": "string"},
-          "session": {"description": "The restricted host-maintenance session; null when the consume is durable and the session issue failed (warning `login_required`); omitted on a replay", "oneOf": [{"$ref": "#/components/schemas/LoginResponse"}, {"type": "null"}]},
-          "warnings": {"type": "array", "items": {"$ref": "#/components/schemas/Warning"}}
-        }
-      },
-      "ArtifactDigest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "description": "SEAM-19 `artifact_digest`"},
-      "ReleaseIdentity": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["package_id", "release_id", "version"],
-        "properties": {
-          "package_id": {"type": "string", "description": "The manifest's `name`"},
-          "release_id": {"type": "string"},
-          "version": {"type": "string"}
-        }
-      },
-      "UploadReservation": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["artifact_kind", "release", "expected_digest", "total_size"],
-        "properties": {
-          "artifact_kind": {"type": "string", "enum": ["core", "data-service", "kms-service", "management-service", "provider", "plugin", "native-dependency", "third-party-runtime", "debug-tool", "profile"], "description": "SEAM-02 §3.7c `ArtifactKind`, immutable for the session (OD-MGT-05)"},
-          "release": {"$ref": "#/components/schemas/ReleaseIdentity"},
-          "expected_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
-          "total_size": {"type": "integer", "minimum": 1, "maximum": 2147483648},
-          "expires_in_s": {"type": "integer", "minimum": 1, "maximum": 604800, "description": "Default 86400"}
-        }
-      },
-      "ExpectedTrust": {
-        "type": "object",
-        "additionalProperties": false,
-        "description": "What the card pins when it first meets the console (SEAM-23 §3.5.1 key 4). ca_sha256 is required: the provisioned trust (trust-ref 0) is refused for now (G2, 422 MGT_FIELD_INVALID naming expected_trust)",
-        "required": ["ca_sha256"],
-        "properties": {
-          "ca_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the anchor certificate's DER; the console must present that certificate in its chain"},
-          "spki_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the console's SubjectPublicKeyInfo"}
-        }
-      },
-      "RegisterConsoleRequest": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["console_url", "expected_trust"],
-        "properties": {
-          "console_url": {"type": "string", "maxLength": 2048, "pattern": "^https://", "description": "https only, a DNS host of at most 253 bytes, no userinfo; the host, lowercased, is the console identity"},
-          "expected_trust": {"$ref": "#/components/schemas/ExpectedTrust"},
-          "requested_groups": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "enum": ["observe", "packages", "installations", "core_upgrade", "node_config", "service_ops", "dev", "transfer"]}, "description": "SEAM-23 §3.5.3 action groups, the card-side ceiling; absent means observe..dev (codes 1-7)"},
-          "channel_enabled": {"type": "boolean", "description": "Default true"}
-        }
-      },
-      "RegisterConsoleAccepted": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["binding_id", "claim_id", "binding_generation", "state", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "console_id", "console_identity", "console_role", "fingerprint"],
-        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
-        "properties": {
-          "binding_id": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"},
-          "claim_id": {"type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$"},
-          "binding_generation": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "The reservation g, a decimal string"},
-          "state": {"type": "string", "enum": ["pending"], "description": "The binding's state, pending until redeem"},
-          "user_code": {"type": "string", "pattern": "^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$"},
-          "verification_uri": {"type": "string", "format": "uri", "description": "Absolute https, on the console URL's origin (checked by the card)"},
-          "verification_uri_complete": {"type": "string", "format": "uri", "description": "Absolute https, on the console URL's origin (checked by the card)"},
-          "expires_in": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds, from the console's 201"},
-          "console_id": {"type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$"},
-          "console_identity": {"type": "string", "maxLength": 253, "description": "Equal to the binding's console identity (checked by the card)"},
-          "console_role": {"type": "string", "enum": ["production", "pdk"]},
-          "fingerprint": {"type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare"}
-        }
-      },
-      "EnrollmentView": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["claim_id", "state"],
-        "properties": {
-          "claim_id": {"type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$"},
-          "state": {"type": "string", "enum": ["pending", "authorized", "failed", "consumed"]},
-          "cause": {"type": "string", "enum": ["denied", "expired", "consumed", "owner_conflict", "unknown", "pop_refused", "unsealable", "expired_local"], "description": "Present exactly when state is failed"}
-        }
-      },
-      "ConsoleBindingView": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["binding_id", "state", "binding_generation", "console_identity", "delegated_actions", "card_ceiling", "channel"],
-        "description": "One binding's latest 0x8021 record and its claim; never a certificate, key, trust digest, device code or nonce. The console_id, console_role, credential_generation, delegation_revision and credential_not_after members are present exactly when the binding has been established",
-        "properties": {
-          "binding_id": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"},
-          "state": {"type": "string", "enum": ["pending", "active", "transferring", "revoked", "removed"]},
-          "binding_generation": {"type": "string", "pattern": "^[1-9][0-9]*$"},
-          "console_identity": {"type": "string", "maxLength": 253},
-          "console_id": {"type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$"},
-          "console_role": {"type": "string", "enum": ["production", "pdk"]},
-          "credential_generation": {"type": "string", "pattern": "^[1-9][0-9]*$"},
-          "delegation_revision": {"type": "string", "pattern": "^[1-9][0-9]*$"},
-          "credential_not_after": {"type": "string", "format": "date-time", "description": "The credential leaf's notAfter (the console's clock)"},
-          "delegated_actions": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["observe", "packages", "installations", "core_upgrade", "node_config", "service_ops", "dev", "transfer"]}},
-          "card_ceiling": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["observe", "packages", "installations", "core_upgrade", "node_config", "service_ops", "dev", "transfer"]}},
-          "channel": {"type": "string", "enum": ["disabled"]},
-          "enrollment": {"$ref": "#/components/schemas/EnrollmentView"}
-        }
-      },
-      "ByteRange": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["start", "end"],
-        "properties": {"start": {"type": "integer", "minimum": 0}, "end": {"type": "integer", "minimum": 1, "description": "Exclusive"}}
-      },
-      "VerificationResult": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["artifact_digest", "signature_status", "provenance_status", "abi_basis"],
-        "properties": {
-          "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
-          "signature_status": {"type": "string", "enum": ["verified", "not_required_development"]},
-          "provenance_status": {"type": "string", "enum": ["verified", "unverified"]},
-          "abi_basis": {"type": "string", "enum": ["platform_release"], "description": "The inventory SEAM-19 §3.15 step 6 checked the artifact's `abi` keys against: `platform_release`, the host ABIs the nv-stx release defines (staging is inert; ADMIN §5.2 L196, L200). Installation re-checks every key against the installed host"}
-        }
-      },
-      "UploadFailure": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["code", "detail"],
-        "properties": {
-          "code": {"type": "string", "description": "The registered SEAM-19 code, e.g. `DEP_SIGNATURE_REQUIRED`"},
-          "step": {"type": "integer", "minimum": 1, "maximum": 14, "description": "The SEAM-19 §3.15 step that refused"},
-          "detail": {"type": "string"}
-        }
-      },
-      "UploadSession": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["upload_id", "reservation", "state", "received", "max_chunk_bytes", "expires_at"],
-        "properties": {
-          "upload_id": {"type": "string", "description": "SEAM-02 PackageUploadId text form `pu_...`"},
-          "reservation": {"$ref": "#/components/schemas/UploadReservation"},
-          "state": {"type": "string", "enum": ["open", "completing", "verified", "failed", "aborted", "expired"]},
-          "received": {"type": "array", "items": {"$ref": "#/components/schemas/ByteRange"}, "description": "Merged, digest-checked ranges, ascending"},
-          "max_chunk_bytes": {"type": "integer", "minimum": 1},
-          "expires_at": {"type": "string", "format": "date-time"},
-          "verification": {"$ref": "#/components/schemas/VerificationResult"},
-          "failure": {"$ref": "#/components/schemas/UploadFailure"}
-        }
+        "content": {
+          "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+        },
+        "description": "A SEAM-20 problem document"
       }
     },
-    "responses": {
-      "Problem": {"description": "A SEAM-20 problem document", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}}
+    "schemas": {
+      "ArtifactDigest": {
+        "description": "SEAM-19 `artifact_digest`",
+        "pattern": "^sha256:[0-9a-f]{64}$",
+        "type": "string"
+      },
+      "ByteRange": {
+        "additionalProperties": false,
+        "properties": {
+          "end": { "description": "Exclusive", "minimum": 1, "type": "integer" },
+          "start": { "minimum": 0, "type": "integer" }
+        },
+        "required": ["start", "end"],
+        "type": "object"
+      },
+      "ClaimRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "admin": { "type": "string" },
+          "password": { "type": "string", "writeOnly": true }
+        },
+        "required": ["admin", "password"],
+        "type": "object"
+      },
+      "ClaimResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": { "type": "string" },
+          "session": {
+            "description": "The restricted host-maintenance session; null when the consume is durable and the session issue failed (warning `login_required`); omitted on a replay",
+            "oneOf": [{ "$ref": "#/components/schemas/LoginResponse" }, { "type": "null" }]
+          },
+          "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
+        },
+        "required": ["account_id", "warnings"],
+        "type": "object"
+      },
+      "ConsoleBindingView": {
+        "additionalProperties": false,
+        "description": "One binding's latest 0x8021 record and its claim; never a certificate, key, trust digest, device code or nonce. The console_id, console_role, credential_generation, delegation_revision and credential_not_after members are present exactly when the binding has been established",
+        "properties": {
+          "binding_generation": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+          "binding_id": { "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "card_ceiling": {
+            "items": {
+              "enum": [
+                "observe",
+                "packages",
+                "installations",
+                "core_upgrade",
+                "node_config",
+                "service_ops",
+                "dev",
+                "transfer"
+              ],
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
+          },
+          "channel": { "enum": ["disabled"], "type": "string" },
+          "console_id": { "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "console_identity": { "maxLength": 253, "type": "string" },
+          "console_role": { "enum": ["production", "pdk"], "type": "string" },
+          "credential_generation": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+          "credential_not_after": {
+            "description": "The credential leaf's notAfter (the console's clock)",
+            "format": "date-time",
+            "type": "string"
+          },
+          "delegated_actions": {
+            "items": {
+              "enum": [
+                "observe",
+                "packages",
+                "installations",
+                "core_upgrade",
+                "node_config",
+                "service_ops",
+                "dev",
+                "transfer"
+              ],
+              "type": "string"
+            },
+            "maxItems": 8,
+            "type": "array"
+          },
+          "delegation_revision": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+          "enrollment": { "$ref": "#/components/schemas/EnrollmentView" },
+          "state": {
+            "enum": ["pending", "active", "transferring", "revoked", "removed"],
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding_id",
+          "state",
+          "binding_generation",
+          "console_identity",
+          "delegated_actions",
+          "card_ceiling",
+          "channel"
+        ],
+        "type": "object"
+      },
+      "EnrollmentView": {
+        "additionalProperties": false,
+        "properties": {
+          "cause": {
+            "description": "Present exactly when state is failed",
+            "enum": [
+              "denied",
+              "expired",
+              "consumed",
+              "owner_conflict",
+              "unknown",
+              "pop_refused",
+              "unsealable",
+              "expired_local"
+            ],
+            "type": "string"
+          },
+          "claim_id": { "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["pending", "authorized", "failed", "consumed"], "type": "string" }
+        },
+        "required": ["claim_id", "state"],
+        "type": "object"
+      },
+      "ExpectedTrust": {
+        "additionalProperties": false,
+        "description": "What the card pins when it first meets the console (SEAM-23 §3.5.1 key 4). ca_sha256 is required: the provisioned trust (trust-ref 0) is refused for now (G2, 422 MGT_FIELD_INVALID naming expected_trust)",
+        "properties": {
+          "ca_sha256": {
+            "description": "SHA-256 of the anchor certificate's DER; the console must present that certificate in its chain",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "spki_sha256": {
+            "description": "SHA-256 of the console's SubjectPublicKeyInfo",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": ["ca_sha256"],
+        "type": "object"
+      },
+      "FootprintReport": {
+        "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)",
+        "type": "object"
+      },
+      "HealthView": {
+        "additionalProperties": false,
+        "properties": { "status": { "enum": ["pass", "fail"], "type": "string" } },
+        "required": ["status"],
+        "type": "object"
+      },
+      "LoginRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "mechanism": { "enum": ["local"], "type": "string" },
+          "password": { "type": "string", "writeOnly": true },
+          "username": { "type": "string" }
+        },
+        "required": ["mechanism", "username", "password"],
+        "type": "object"
+      },
+      "LoginResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "access_token": { "description": "`nvx1a_...`, returned once", "type": "string" },
+          "refresh_token": { "description": "`nvx1r_...`, returned once", "type": "string" },
+          "session": { "$ref": "#/components/schemas/SessionView" }
+        },
+        "required": ["access_token", "refresh_token", "session"],
+        "type": "object"
+      },
+      "MeView": {
+        "additionalProperties": false,
+        "properties": {
+          "audience": { "type": "string" },
+          "login": { "type": "string" },
+          "principal_id": { "type": "string" },
+          "roles": { "items": { "type": "string" }, "type": "array" },
+          "session": { "$ref": "#/components/schemas/SessionView" }
+        },
+        "required": ["principal_id", "login", "audience", "roles", "session"],
+        "type": "object"
+      },
+      "PrincipalRef": {
+        "additionalProperties": false,
+        "properties": { "login": { "type": "string" }, "principal_id": { "type": "string" } },
+        "required": ["principal_id", "login"],
+        "type": "object"
+      },
+      "Problem": {
+        "description": "SEAM-20 §3.21 problem document (application/problem+json).",
+        "properties": {
+          "code": { "description": "SEAM-20 ErrorKind", "type": "string" },
+          "detail_code": { "description": "Registered code, absent when concealed", "type": "string" },
+          "request_id": { "type": "string" },
+          "status": { "type": "integer" },
+          "title": { "type": "string" },
+          "type": { "type": "string" }
+        },
+        "required": ["type", "title", "status", "code"],
+        "type": "object"
+      },
+      "RegisterConsoleAccepted": {
+        "additionalProperties": false,
+        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
+        "properties": {
+          "binding_generation": {
+            "description": "The reservation g, a decimal string",
+            "pattern": "^[1-9][0-9]*$",
+            "type": "string"
+          },
+          "binding_id": { "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "claim_id": { "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "console_id": { "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "console_identity": {
+            "description": "Equal to the binding's console identity (checked by the card)",
+            "maxLength": 253,
+            "type": "string"
+          },
+          "console_role": { "enum": ["production", "pdk"], "type": "string" },
+          "expires_in": {
+            "description": "Seconds, from the console's 201",
+            "maximum": 3600,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "fingerprint": {
+            "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare",
+            "pattern": "^nvfp1:",
+            "type": "string"
+          },
+          "state": {
+            "description": "The binding's state, pending until redeem",
+            "enum": ["pending"],
+            "type": "string"
+          },
+          "user_code": {
+            "pattern": "^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$",
+            "type": "string"
+          },
+          "verification_uri": {
+            "description": "Absolute https, on the console URL's origin (checked by the card)",
+            "format": "uri",
+            "type": "string"
+          },
+          "verification_uri_complete": {
+            "description": "Absolute https, on the console URL's origin (checked by the card)",
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "binding_id",
+          "claim_id",
+          "binding_generation",
+          "state",
+          "user_code",
+          "verification_uri",
+          "verification_uri_complete",
+          "expires_in",
+          "console_id",
+          "console_identity",
+          "console_role",
+          "fingerprint"
+        ],
+        "type": "object"
+      },
+      "RegisterConsoleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "channel_enabled": { "description": "Default true", "type": "boolean" },
+          "console_url": {
+            "description": "https only, a DNS host of at most 253 bytes, no userinfo; the host, lowercased, is the console identity",
+            "maxLength": 2048,
+            "pattern": "^https://",
+            "type": "string"
+          },
+          "expected_trust": { "$ref": "#/components/schemas/ExpectedTrust" },
+          "requested_groups": {
+            "description": "SEAM-23 §3.5.3 action groups, the card-side ceiling; absent means observe..dev (codes 1-7)",
+            "items": {
+              "enum": [
+                "observe",
+                "packages",
+                "installations",
+                "core_upgrade",
+                "node_config",
+                "service_ops",
+                "dev",
+                "transfer"
+              ],
+              "type": "string"
+            },
+            "maxItems": 16,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": ["console_url", "expected_trust"],
+        "type": "object"
+      },
+      "ReleaseIdentity": {
+        "additionalProperties": false,
+        "properties": {
+          "package_id": { "description": "The manifest's `name`", "type": "string" },
+          "release_id": { "type": "string" },
+          "version": { "type": "string" }
+        },
+        "required": ["package_id", "release_id", "version"],
+        "type": "object"
+      },
+      "SessionView": {
+        "additionalProperties": false,
+        "properties": {
+          "access_expires_at": { "format": "date-time", "type": "string" },
+          "assurance": { "items": { "type": "string" }, "type": "array" },
+          "audience": { "type": "string" },
+          "created_at": { "format": "date-time", "type": "string" },
+          "issuer": { "type": "string" },
+          "mechanism": { "type": "string" },
+          "policy_generation": { "minimum": 0, "type": "integer" },
+          "principal": { "$ref": "#/components/schemas/PrincipalRef" },
+          "refresh_expires_at": { "format": "date-time", "type": "string" },
+          "restricted_host_maintenance": { "type": "boolean" },
+          "session_id": { "description": "SEAM-02 CredentialId text form `cr_...`", "type": "string" }
+        },
+        "required": [
+          "session_id",
+          "principal",
+          "issuer",
+          "audience",
+          "mechanism",
+          "assurance",
+          "created_at",
+          "access_expires_at",
+          "refresh_expires_at",
+          "policy_generation",
+          "restricted_host_maintenance"
+        ],
+        "type": "object"
+      },
+      "UploadFailure": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "description": "The registered SEAM-19 code, e.g. `DEP_SIGNATURE_REQUIRED`",
+            "type": "string"
+          },
+          "detail": { "type": "string" },
+          "step": {
+            "description": "The SEAM-19 §3.15 step that refused",
+            "maximum": 14,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": ["code", "detail"],
+        "type": "object"
+      },
+      "UploadReservation": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_kind": {
+            "description": "SEAM-02 §3.7c `ArtifactKind`, immutable for the session (OD-MGT-05)",
+            "enum": [
+              "core",
+              "data-service",
+              "kms-service",
+              "management-service",
+              "provider",
+              "plugin",
+              "native-dependency",
+              "third-party-runtime",
+              "debug-tool",
+              "profile"
+            ],
+            "type": "string"
+          },
+          "expected_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "expires_in_s": {
+            "description": "Default 86400",
+            "maximum": 604800,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "release": { "$ref": "#/components/schemas/ReleaseIdentity" },
+          "total_size": { "maximum": 2147483648, "minimum": 1, "type": "integer" }
+        },
+        "required": ["artifact_kind", "release", "expected_digest", "total_size"],
+        "type": "object"
+      },
+      "UploadSession": {
+        "additionalProperties": false,
+        "properties": {
+          "expires_at": { "format": "date-time", "type": "string" },
+          "failure": { "$ref": "#/components/schemas/UploadFailure" },
+          "max_chunk_bytes": { "minimum": 1, "type": "integer" },
+          "received": {
+            "description": "Merged, digest-checked ranges, ascending",
+            "items": { "$ref": "#/components/schemas/ByteRange" },
+            "type": "array"
+          },
+          "reservation": { "$ref": "#/components/schemas/UploadReservation" },
+          "state": {
+            "enum": ["open", "completing", "verified", "failed", "aborted", "expired"],
+            "type": "string"
+          },
+          "upload_id": {
+            "description": "SEAM-02 PackageUploadId text form `pu_...`",
+            "type": "string"
+          },
+          "verification": { "$ref": "#/components/schemas/VerificationResult" }
+        },
+        "required": [
+          "upload_id",
+          "reservation",
+          "state",
+          "received",
+          "max_chunk_bytes",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "VerificationResult": {
+        "additionalProperties": false,
+        "properties": {
+          "abi_basis": {
+            "description": "The inventory SEAM-19 §3.15 step 6 checked the artifact's `abi` keys against: `platform_release`, the host ABIs the nv-stx release defines (staging is inert; ADMIN §5.2 L196, L200). Installation re-checks every key against the installed host",
+            "enum": ["platform_release"],
+            "type": "string"
+          },
+          "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
+          "provenance_status": { "enum": ["verified", "unverified"], "type": "string" },
+          "signature_status": { "enum": ["verified", "not_required_development"], "type": "string" }
+        },
+        "required": ["artifact_digest", "signature_status", "provenance_status", "abi_basis"],
+        "type": "object"
+      },
+      "Warning": {
+        "additionalProperties": false,
+        "properties": { "code": { "type": "string" }, "text": { "type": "string" } },
+        "required": ["code", "text"],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "localRoot": {
+        "description": "Not a header: the caller is proven by SO_PEERCRED uid 0 on the agent.mgmt.local Unix socket (SEAM-17 §3.10.5, OD-MGT-13). Declared so the operation is not read as unauthenticated.",
+        "in": "header",
+        "name": "x-nv-stx-local-peer",
+        "type": "apiKey"
+      },
+      "session": {
+        "description": "A node-realm access token `nvx1a_...` (SEAM-17 §3.10.2).",
+        "scheme": "bearer",
+        "type": "http"
+      }
     }
   },
+  "info": {
+    "description": "Generated by `cargo xtask codegen` (generator route-registry) from schemas/openapi/route-registry.v1.json and schemas/openapi/components.v1.json; never edited by hand (SEAM-17 §3.2, §3.25). It lists every compiled registry row, Reserved rows included with x-nv-stx-stage; the host serves it filtered to the operations whose feature state is not planned (SEAM-17 §3.25; COV §6 L155). services/nv-stx-agent's `ct_mgt_35_every_documented_operation_is_routed` checks every row against the agent's router.",
+    "title": "nv-stx management API (node authority)",
+    "version": "1.0.0-m0"
+  },
   "paths": {
+    "/local/v1/node/claim": {
+      "post": {
+        "operationId": "local.node.claim",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ClaimRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ClaimResponse" } }
+            },
+            "description": "Claimed"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": {
+            "content": {
+              "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            },
+            "description": "The claim is already consumed (`AUZ_BOOTSTRAP_CLOSED`)"
+          },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "localRoot": [] }],
+        "summary": "Consume the node's activation claim and create its first administrator (SEAM-17 §3.10.5)",
+        "x-nv-stx-action": "mgmt:local.node.claim",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.local",
+        "x-nv-stx-route-class": "LocalOnly"
+      }
+    },
     "/v1/auth/sessions": {
       "post": {
         "operationId": "auth.sessions.create",
-        "summary": "Local-account login (SEAM-17 §3.10.1; SEAM-14 §3.4)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginRequest"}}}},
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/LoginRequest" } }
+          },
+          "required": true
+        },
         "responses": {
-          "201": {"description": "Session issued", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginResponse"}}}},
-          "400": {"$ref": "#/components/responses/Problem"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "429": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LoginResponse" } }
+            },
+            "description": "Session issued"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [],
+        "summary": "Local-account login (SEAM-17 §3.10.1; SEAM-14 §3.4)",
+        "x-nv-stx-action": "mgmt:auth.sessions.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
     "/v1/auth/sessions/current": {
       "delete": {
         "operationId": "auth.sessions.delete_current",
-        "summary": "Logout: revoke the presented session (SEAM-14 §3.7)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
         "responses": {
-          "204": {"description": "Revoked"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "204": { "description": "Revoked" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Logout: revoke the presented session (SEAM-14 §3.7)",
+        "x-nv-stx-action": "mgmt:auth.sessions.delete_current",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
-    "/v1/me": {
+    "/v1/capabilities": {
       "get": {
-        "operationId": "me.get",
-        "summary": "The caller's identity, roles and session (SEAM-17 §3.10.1)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
+        "operationId": "discovery.capabilities.get",
         "responses": {
-          "200": {"description": "Identity", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MeView"}}}},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "200": { "description": "Capabilities" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The serving node's API versions, registry version and feature states (SEAM-17 §3.11); needs a session (OD-MGT-27 (b))",
+        "x-nv-stx-action": "mgmt:discovery.capabilities.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
     "/v1/health": {
       "get": {
         "operationId": "discovery.health.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/HealthView" } }
+            },
+            "description": "Verdict"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
         "summary": "The serving host's liveness (SEAM-17 §3.11); needs a session, like every discovery route (OD-MGT-27 (b), CT-MGT-70)",
-        "x-nv-stx-authority": "node",
+        "x-nv-stx-action": "mgmt:discovery.health.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
-        "responses": {
-          "200": {"description": "Verdict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HealthView"}}}},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+        "x-nv-stx-route-class": "Builtin"
       }
     },
-    "/v1/system/footprint": {
+    "/v1/me": {
       "get": {
-        "operationId": "node.footprint.get",
-        "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted node.admin session",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
+        "operationId": "me.get",
         "responses": {
-          "200": {"description": "footprint-report.v1", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FootprintReport"}}}},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "200": {
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MeView" } } },
+            "description": "Identity"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The caller's identity, roles and session (SEAM-17 §3.10.1)",
+        "x-nv-stx-action": "mgmt:me.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B03",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
-    "/local/v1/node/claim": {
-      "post": {
-        "operationId": "local.node.claim",
-        "summary": "Consume the node's activation claim and create its first administrator (SEAM-17 §3.10.5)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt.local",
-        "x-nv-stx-route-class": "LocalOnly",
-        "security": [{"localRoot": []}],
-        "parameters": [
-          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
-        ],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimRequest"}}}},
+    "/v1/openapi.json": {
+      "get": {
+        "operationId": "discovery.openapi.get",
         "responses": {
-          "201": {"description": "Claimed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClaimResponse"}}}},
-          "400": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"description": "The claim is already consumed (`AUZ_BOOTSTRAP_CLOSED`)", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}},
-          "409": {"$ref": "#/components/responses/Problem"},
-          "413": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "200": { "description": "The OpenAPI 3.1 document" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This document, filtered to the operations whose feature state is not planned (SEAM-17 §3.25); needs a session (OD-MGT-27 (b))",
+        "x-nv-stx-action": "mgmt:discovery.openapi.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/operations": {
+      "get": {
+        "operationId": "operations.list",
+        "responses": {
+          "200": { "description": "Operations" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The caller's long-running operations (SEAM-17 §3.4). Reserved until M1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:operations.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "M1"
+      }
+    },
+    "/v1/readiness": {
+      "get": {
+        "operationId": "discovery.readiness.get",
+        "responses": {
+          "200": { "description": "Readiness" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The serving node's management, data and role readiness (SEAM-17 §3.11); needs a session (OD-MGT-27 (b))",
+        "x-nv-stx-action": "mgmt:discovery.readiness.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
     "/v1/system/console-bindings": {
       "post": {
         "operationId": "system.console_bindings.create",
-        "summary": "Register with a console (SEAM-17 §3.17.2, SEAM-23 §3.4.1): journal a pending binding and its console_pairing claim in one batch, send the device-authorization create to the pinned console synchronously, check its 201, seal its secrets into the claim (second batch) and answer the display fields. Needs an unrestricted node.admin session",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
         "parameters": [
-          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
         ],
         "requestBody": {
-          "required": true,
-          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterConsoleRequest"}}}
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RegisterConsoleRequest" } }
+          },
+          "required": true
         },
         "responses": {
           "202": {
-            "description": "Reserved and authorized by the console (or the replay of the same key and body, with Idempotent-Replayed: true)",
-            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterConsoleAccepted"}}}
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RegisterConsoleAccepted" } }
+            },
+            "description": "Reserved and authorized by the console (or the replay of the same key and body, with Idempotent-Replayed: true)"
           },
-          "400": {"$ref": "#/components/responses/Problem"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "409": {"$ref": "#/components/responses/Problem"},
-          "413": {"$ref": "#/components/responses/Problem"},
-          "421": {"$ref": "#/components/responses/Problem"},
-          "422": {"$ref": "#/components/responses/Problem"},
-          "429": {"$ref": "#/components/responses/Problem"},
-          "500": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "429": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Register with a console (SEAM-17 §3.17.2, SEAM-23 §3.4.1): journal a pending binding and its console_pairing claim in one batch, send the device-authorization create to the pinned console synchronously, check its 201, seal its secrets into the claim (second batch) and answer the display fields. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.console_bindings.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-P14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
     "/v1/system/console-bindings/{binding_id}": {
-      "parameters": [
-        {"name": "binding_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"}}
-      ],
       "get": {
         "operationId": "system.console_bindings.get",
-        "summary": "One console binding and its enrollment claim, folded from the host journal (SEAM-17 §3.17.2 ConsoleBindingView, flat interim form; slice 3b). Needs an unrestricted node.admin session; an unknown or malformed binding ID is the concealed 404",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
         "responses": {
-          "200": {"description": "The binding", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConsoleBindingView"}}}},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "500": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/ConsoleBindingView" } }
+            },
+            "description": "The binding"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One console binding and its enrollment claim, folded from the host journal (SEAM-17 §3.17.2 ConsoleBindingView, flat interim form; slice 3b). Needs an unrestricted node.admin session; an unknown or malformed binding ID is the concealed 404",
+        "x-nv-stx-action": "mgmt:system.console_bindings.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-P14",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "binding_id",
+          "required": true,
+          "schema": { "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
+      ]
+    },
+    "/v1/system/footprint": {
+      "get": {
+        "operationId": "system.footprint.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/FootprintReport" } }
+            },
+            "description": "footprint-report.v1"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.footprint.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
     "/v1/system/plugin-packages/uploads": {
       "post": {
         "operationId": "system.plugin_packages.uploads.create",
-        "summary": "Reserve a bounded upload session (SEAM-17 §3.14.2); needs an unrestricted node.admin session",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
         "parameters": [
-          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
         ],
-        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadReservation"}}}},
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/UploadReservation" } }
+          },
+          "required": true
+        },
         "responses": {
-          "201": {"description": "Reserved (or the replay of the same key and body)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
-          "400": {"$ref": "#/components/responses/Problem"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "409": {"$ref": "#/components/responses/Problem"},
-          "413": {"$ref": "#/components/responses/Problem"},
-          "422": {"$ref": "#/components/responses/Problem"},
-          "500": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UploadSession" } }
+            },
+            "description": "Reserved (or the replay of the same key and body)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Reserve a bounded upload session (SEAM-17 §3.14.2); needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.create",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
     "/v1/system/plugin-packages/uploads/{upload_id}": {
-      "parameters": [
-        {"name": "upload_id", "in": "path", "required": true, "schema": {"type": "string"}}
-      ],
-      "get": {
-        "operationId": "system.plugin_packages.uploads.get",
-        "summary": "Inspect a session: state, received ranges, verification outcome (SEAM-17 §3.14.2)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
-        "responses": {
-          "200": {"description": "Session", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "500": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
-      },
       "delete": {
         "operationId": "system.plugin_packages.uploads.delete",
-        "summary": "Abort an open session and reclaim its bytes, or forget a settled one (a staged artifact stays)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
         "responses": {
-          "204": {"description": "Removed"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "409": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
+          "204": { "description": "Removed" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Abort an open session and reclaim its bytes, or forget a settled one (a staged artifact stays)",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.delete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "get": {
+        "operationId": "system.plugin_packages.uploads.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UploadSession" } }
+            },
+            "description": "Session"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Inspect a session: state, received ranges, verification outcome (SEAM-17 §3.14.2)",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "upload_id",
+          "required": true,
+          "schema": { "type": "string" }
         }
-      }
+      ]
     },
     "/v1/system/plugin-packages/uploads/{upload_id}/chunks/{offset}": {
       "parameters": [
-        {"name": "upload_id", "in": "path", "required": true, "schema": {"type": "string"}},
-        {"name": "offset", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^(0|[1-9][0-9]*)$"}}
+        {
+          "in": "path",
+          "name": "upload_id",
+          "required": true,
+          "schema": { "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "offset",
+          "required": true,
+          "schema": { "pattern": "^(0|[1-9][0-9]*)$", "type": "string" }
+        }
       ],
       "put": {
-        "operationId": "system.plugin_packages.uploads.chunks.put",
-        "summary": "Write one chunk at a byte offset; its digest is checked before the range is recorded (SEAM-17 §3.14.2)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
+        "operationId": "system.plugin_packages.uploads.chunks.update",
         "parameters": [
-          {"name": "nv-stx-chunk-sha256", "in": "header", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+          {
+            "in": "header",
+            "name": "nv-stx-chunk-sha256",
+            "required": true,
+            "schema": { "pattern": "^[0-9a-f]{64}$", "type": "string" }
+          }
         ],
-        "requestBody": {"required": true, "content": {"application/octet-stream": {"schema": {"type": "string", "contentEncoding": "binary", "maxLength": 1048576}}}},
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": { "contentEncoding": "binary", "maxLength": 1048576, "type": "string" }
+            }
+          },
+          "required": true
+        },
         "responses": {
-          "200": {"description": "Recorded (identical overlapping bytes too)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
-          "400": {"$ref": "#/components/responses/Problem"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "409": {"$ref": "#/components/responses/Problem"},
-          "413": {"$ref": "#/components/responses/Problem"},
-          "422": {"$ref": "#/components/responses/Problem"},
-          "500": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UploadSession" } }
+            },
+            "description": "Recorded (identical overlapping bytes too)"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Write one chunk at a byte offset; its digest is checked before the range is recorded (SEAM-17 §3.14.2)",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.chunks.update",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
       }
     },
     "/v1/system/plugin-packages/uploads/{upload_id}/complete": {
       "parameters": [
-        {"name": "upload_id", "in": "path", "required": true, "schema": {"type": "string"}}
+        {
+          "in": "path",
+          "name": "upload_id",
+          "required": true,
+          "schema": { "type": "string" }
+        }
       ],
       "post": {
         "operationId": "system.plugin_packages.uploads.complete",
-        "summary": "Verify the whole artifact (SEAM-19 §3.15) and stage it inert; nothing is installed (SEAM-17 §3.14.2, INV-MGT-15)",
-        "x-nv-stx-authority": "node",
-        "x-nv-stx-listener": "agent.mgmt",
-        "security": [{"session": []}],
         "parameters": [
-          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
         ],
         "responses": {
-          "202": {"description": "Verification started; inspect the session for its outcome", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UploadSession"}}}},
-          "400": {"$ref": "#/components/responses/Problem"},
-          "401": {"$ref": "#/components/responses/Problem"},
-          "403": {"$ref": "#/components/responses/Problem"},
-          "404": {"$ref": "#/components/responses/Problem"},
-          "409": {"$ref": "#/components/responses/Problem"},
-          "500": {"$ref": "#/components/responses/Problem"},
-          "503": {"$ref": "#/components/responses/Problem"}
-        }
+          "202": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UploadSession" } }
+            },
+            "description": "Verification started; inspect the session for its outcome"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Verify the whole artifact (SEAM-19 §3.15) and stage it inert; nothing is installed (SEAM-17 §3.14.2, INV-MGT-15)",
+        "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.complete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/upgrades": {
+      "get": {
+        "operationId": "system.upgrades.list",
+        "responses": {
+          "200": { "description": "Upgrades" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The node's core upgrades (SEAM-17 §3.15). Reserved until M1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "x-nv-stx-action": "mgmt:system.upgrades.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Reserved",
+        "x-nv-stx-stage": "M1"
       }
     }
-  }
+  },
+  "servers": [
+    {
+      "description": "agent.mgmt (SEAM-12 0x0001), node authority",
+      "url": "https://{node}:7443",
+      "variables": { "node": { "default": "node" } }
+    },
+    {
+      "description": "agent.mgmt.cluster (SEAM-12 0x0007), cluster authority: bound only when node.toml sets [management] cluster_bind. This release has no product realm, so every operation there answers 503 AUZ_DEPENDENCY_UNAVAILABLE (SEAM-14 INV-AUZ-04; the cluster login is SEAM-17 OD-MGT-19's)",
+      "url": "https://{node}:7445",
+      "variables": { "node": { "default": "node" } }
+    }
+  ]
 }

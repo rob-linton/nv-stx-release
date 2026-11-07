@@ -9,7 +9,9 @@
 //! `errors-registry` (SEAM-20, `schemas/errors/` → `crates/nv-stx-errors/src/generated/`); since DM slice 3a,
 //! `dm-registry` (SEAM-02 §3.2, `schemas/records/dm/id-kinds.v1.json` → `crates/nv-stx-types/src/generated/`); since
 //! SEAM-18 0.10, `audit-kinds` (SEAM-18 §3.6, `schemas/telemetry/audit-kinds.v1.toml` →
-//! `crates/nv-stx-telemetry/src/generated/`).
+//! `crates/nv-stx-telemetry/src/generated/`); since SEAM-17 S6a, `route-registry` (SEAM-17 §3.2, §3.25,
+//! `schemas/openapi/route-registry.v1.json` + `components.v1.json` → `crates/nv-stx-mgmt-api/src/generated/` and the
+//! extra output `schemas/openapi/nv-stx-management.v1.openapi.json`).
 
 use crate::util::{Findings, read, rel, sha256_file, sha256_hex, walk};
 use anyhow::Result;
@@ -27,6 +29,10 @@ pub struct Generator {
     pub version: &'static str,
     /// Directory (relative to the root) that holds only this generator's outputs.
     pub out_dir: &'static str,
+    /// Outputs outside `out_dir` (paths relative to the root) that the generator also owns: `--check` reads each from
+    /// disk and compares it with the fresh output like a file of `out_dir`. Such a file cannot carry the `@generated`
+    /// line (route-registry's OpenAPI document is JSON), so the byte-for-byte compare is its only check.
+    pub extra_outputs: &'static [&'static str],
     /// Validates the sources and renders every output as `(path relative to the root, full text)`.
     pub generate: fn(&Path) -> Result<Outputs>,
 }
@@ -37,19 +43,29 @@ pub const GENERATORS: &[Generator] = &[
         name: crate::errors_registry::NAME,
         version: crate::errors_registry::VERSION,
         out_dir: crate::errors_registry::OUT_DIR,
+        extra_outputs: &[],
         generate: crate::errors_registry::generate,
     },
     Generator {
         name: crate::dm_registry::NAME,
         version: crate::dm_registry::VERSION,
         out_dir: crate::dm_registry::OUT_DIR,
+        extra_outputs: &[],
         generate: crate::dm_registry::generate,
     },
     Generator {
         name: crate::audit_kinds::NAME,
         version: crate::audit_kinds::VERSION,
         out_dir: crate::audit_kinds::OUT_DIR,
+        extra_outputs: &[],
         generate: crate::audit_kinds::generate,
+    },
+    Generator {
+        name: crate::route_registry::NAME,
+        version: crate::route_registry::VERSION,
+        out_dir: crate::route_registry::OUT_DIR,
+        extra_outputs: crate::route_registry::EXTRA_OUTPUTS,
+        generate: crate::route_registry::generate,
     },
 ];
 
@@ -146,6 +162,13 @@ pub fn run(root: &Path, check: bool) -> Result<bool> {
             let mut on_disk = vec![];
             for p in walk(&dir) {
                 on_disk.push((rel(root, &p), read(&p)?));
+            }
+            // an extra output that is absent is reported missing by compare_outputs
+            for e in g.extra_outputs {
+                let p = root.join(e);
+                if p.is_file() {
+                    on_disk.push(((*e).to_owned(), read(&p)?));
+                }
             }
             compare_outputs(g.name, &outputs, &on_disk, &mut f);
         } else {

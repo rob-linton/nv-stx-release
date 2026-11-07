@@ -25,6 +25,7 @@ mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
 pub mod package_core;
+pub mod route_registry;
 pub mod schemas;
 pub mod seam_freeze;
 pub mod seam_migrate;

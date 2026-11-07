@@ -1,0 +1,931 @@
+//! Generator `route-registry` (SEAM-17 §3.2, §3.25; SEAM-01 §3.17): `schemas/openapi/route-registry.v1.json` plus the
+//! document frame `schemas/openapi/components.v1.json` → `crates/nv-stx-mgmt-api/src/generated/routes.rs` (`ROUTES`,
+//! `REGISTRY_VERSION`) and `schemas/openapi/nv-stx-management.v1.openapi.json`.
+//!
+//! The registry is validated before anything is rendered. A duplicate `(method, path)` (parameters compared by
+//! position, not name) or operation, an operation name that breaks §3.2's spelling rule, an action other than
+//! `mgmt:<operation>`, a schema name that is not a key of the frame's `components.schemas`, and a path template whose
+//! parameter is not `{snake_case}` (or has no `path_params` schema) all fail `cargo xtask codegen` and `--check`.
+//!
+//! The OpenAPI document lives outside this generator's `out_dir`, so it is registered as an extra output
+//! ([`EXTRA_OUTPUTS`]): `--check` reads it from disk and compares it byte for byte with what this generator renders now.
+//! It carries no `@generated` header (JSON has no comments); its description names the generator instead.
+
+use crate::codegen::header_for;
+use crate::util::{read, sha256_hex};
+use anyhow::{Result, bail};
+use regex::Regex;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::path::Path;
+
+/// Generator name in the header.
+pub const NAME: &str = "route-registry";
+/// Generator version in the header.
+pub const VERSION: &str = "1";
+/// Output directory of the Rust table.
+pub const OUT_DIR: &str = "crates/nv-stx-mgmt-api/src/generated";
+/// Source registry.
+pub const SOURCE: &str = "schemas/openapi/route-registry.v1.json";
+/// The document frame: `info`, `servers` and `components`.
+pub const COMPONENTS: &str = "schemas/openapi/components.v1.json";
+/// The generated OpenAPI document.
+pub const OPENAPI: &str = "schemas/openapi/nv-stx-management.v1.openapi.json";
+/// Outputs outside [`OUT_DIR`] that `--check` compares too.
+pub const EXTRA_OUTPUTS: &[&str] = &[OPENAPI];
+
+/// The one route served without a session (SEAM-17 OD-MGT-27): its OpenAPI `security` is empty.
+const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
+/// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
+const CHANNEL_GROUPS: [(&str, &str); 8] = [
+    ("observe", "Observe"),
+    ("packages", "Packages"),
+    ("installations", "Installations"),
+    ("core_upgrade", "CoreUpgrade"),
+    ("node_config", "NodeConfig"),
+    ("service_ops", "ServiceOps"),
+    ("dev", "Dev"),
+    ("transfer", "Transfer"),
+];
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    #[serde(rename = "x-nv-stx-seam")]
+    seam: String,
+    #[serde(rename = "x-nv-stx-seam-version")]
+    seam_version: String,
+    schema: String,
+    registry_version: u16,
+    description: String,
+    path_params: BTreeMap<String, Value>,
+    routes: Vec<Row>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    operation: String,
+    method: String,
+    path_template: String,
+    authorities: Vec<String>,
+    class: Class,
+    action: Action,
+    body: Body,
+    idempotency: String,
+    revision: String,
+    async_kind: Option<String>,
+    feature: String,
+    channel_delegable: bool,
+    channel_group: Option<String>,
+    page_bounds: Option<Bounds>,
+    dev_only: bool,
+    audit_code: Option<u16>,
+    #[serde(default)]
+    request_schema: Option<String>,
+    #[serde(default)]
+    response_schema: Option<String>,
+    openapi: Doc,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Class {
+    kind: String,
+    #[serde(default)]
+    stage: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Action {
+    fixed: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    kind: String,
+    #[serde(default)]
+    max_bytes: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bounds {
+    min: u32,
+    max: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Doc {
+    summary: String,
+    success: Success,
+    problems: Vec<ProblemStatus>,
+    #[serde(default)]
+    headers: Vec<Header>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Success {
+    status: u16,
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ProblemStatus {
+    Plain(u16),
+    Described { status: u16, description: String },
+}
+
+impl ProblemStatus {
+    fn status(&self) -> u16 {
+        match self {
+            Self::Plain(s) | Self::Described { status: s, .. } => *s,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    name: String,
+    required: bool,
+    schema: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Frame {
+    #[serde(rename = "x-nv-stx-seam")]
+    seam: String,
+    #[serde(rename = "x-nv-stx-seam-version")]
+    seam_version: String,
+    description: String,
+    info: Value,
+    servers: Value,
+    components: Value,
+}
+
+/// A pattern of this file; one that fails to compile matches nothing, so a validation built on it fails closed.
+struct Re(Option<Regex>);
+
+impl Re {
+    fn is_match(&self, s: &str) -> bool {
+        self.0.as_ref().is_some_and(|r| r.is_match(s))
+    }
+    fn captures<'s>(&self, s: &'s str) -> Option<regex::Captures<'s>> {
+        self.0.as_ref().and_then(|r| r.captures(s))
+    }
+}
+
+fn re(p: &str) -> Re {
+    Re(Regex::new(p).ok())
+}
+
+/// The template's parameter names, or the reason it is malformed.
+fn template_params(t: &str) -> Result<Vec<String>, String> {
+    let Some(rest) = t.strip_prefix('/') else {
+        return Err("does not start with /".into());
+    };
+    let (lit, param) = (
+        re(r"^[a-z0-9][a-z0-9._-]*$"),
+        re(r"^\{([a-z][a-z0-9_]*)\}$"),
+    );
+    let mut names = vec![];
+    for s in rest.split('/') {
+        if let Some(c) = param.captures(s) {
+            let n = c[1].to_owned();
+            if names.contains(&n) {
+                return Err(format!("parameter {{{n}}} appears twice"));
+            }
+            names.push(n);
+        } else if s.contains('{') || s.contains('}') {
+            return Err(format!("segment `{s}` is not a {{snake_case}} parameter"));
+        } else if !lit.is_match(s) || s == "." || s == ".." {
+            return Err(format!("segment `{s}` is empty or not a lowercase literal"));
+        }
+    }
+    Ok(names)
+}
+
+/// Every rule violation, each prefixed `SEAM-17 §3.2:`; empty when the registry and frame are valid.
+fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
+    let mut e = vec![];
+    let mut err = |s: String| e.push(format!("SEAM-17 §3.2: {SOURCE}: {s}"));
+    if r.seam != "SEAM-17" || frame.seam != "SEAM-17" {
+        err(format!(
+            "x-nv-stx-seam is {} / {} ({COMPONENTS}), not SEAM-17",
+            r.seam, frame.seam
+        ));
+    }
+    if r.schema != "nv-stx.route-registry.v1" {
+        err(format!(
+            "schema is {}, not nv-stx.route-registry.v1",
+            r.schema
+        ));
+    }
+    if r.registry_version == 0 {
+        err("registry_version must be at least 1".into());
+    }
+    let schemas: BTreeSet<&str> = frame.components["schemas"]
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if schemas.is_empty() {
+        err(format!(
+            "{COMPONENTS}: components.schemas is missing or empty"
+        ));
+    }
+    let name_re = re(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$");
+    let (stage_re, feature_re, kind_re) = (
+        re(r"^[A-Z][A-Z0-9-]*$"),
+        re(r"^API-[A-Z][0-9]{2}$"),
+        re(r"^[a-z][a-z0-9_]*$"),
+    );
+    let mut ops = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut used_params = BTreeSet::new();
+    for row in &r.routes {
+        let op = row.operation.as_str();
+        let mut err = |s: String| err(format!("{op}: {s}"));
+        if !ops.insert(op) {
+            err("duplicate operation".into());
+        }
+        if !name_re.is_match(op) {
+            err("operation name breaks the §3.2 spelling rule (lowercase dot-separated segments, `_` for `-`, at least two segments)".into());
+        }
+        if !["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&row.method.as_str()) {
+            err(format!("unknown method {}", row.method));
+        }
+        match template_params(&row.path_template) {
+            Ok(names) => {
+                for n in &names {
+                    used_params.insert(n.clone());
+                    if !r.path_params.contains_key(n) {
+                        err(format!(
+                            "{}: parameter {{{n}}} has no path_params schema",
+                            row.path_template
+                        ));
+                    }
+                    if op.split('.').any(|s| s == n) {
+                        err(format!("operation name contains the path parameter {n}"));
+                    }
+                }
+            }
+            Err(why) => err(format!("bad path template {}: {why}", row.path_template)),
+        }
+        let normalized: Vec<&str> = row
+            .path_template
+            .split('/')
+            .map(|s| if s.starts_with('{') { "{}" } else { s })
+            .collect();
+        if !keys.insert((row.method.clone(), normalized.join("/"))) {
+            err(format!(
+                "duplicate route {} {}",
+                row.method, row.path_template
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        if row.authorities.is_empty()
+            || row
+                .authorities
+                .iter()
+                .any(|a| !["node", "cluster"].contains(&a.as_str()) || !seen.insert(a))
+        {
+            err(format!(
+                "authorities {:?} must be a non-empty set of node, cluster",
+                row.authorities
+            ));
+        }
+        match (row.class.kind.as_str(), &row.class.stage) {
+            ("builtin" | "local_only", None) => {}
+            ("reserved", Some(s)) if stage_re.is_match(s) => {}
+            (k, s) => err(format!(
+                "class {k} with stage {s:?}: builtin and local_only take no stage, reserved needs one"
+            )),
+        }
+        if row.action.fixed != format!("mgmt:{op}") {
+            err(format!("action {} is not mgmt:{op}", row.action.fixed));
+        }
+        match (
+            row.body.kind.as_str(),
+            row.body.max_bytes,
+            &row.request_schema,
+        ) {
+            ("none", None, None) | ("chunk", Some(1..), None) | ("json", Some(1..), Some(_)) => {}
+            (k, m, s) => err(format!(
+                "body {k} with max_bytes {m:?} and request_schema {s:?}: none takes neither, chunk a max_bytes, json both"
+            )),
+        }
+        for s in [&row.request_schema, &row.response_schema]
+            .into_iter()
+            .flatten()
+        {
+            if !schemas.contains(s.as_str()) {
+                err(format!(
+                    "schema {s} is not in {COMPONENTS} components.schemas"
+                ));
+            }
+        }
+        if !["required", "optional", "not_applicable"].contains(&row.idempotency.as_str()) {
+            err(format!("unknown idempotency {}", row.idempotency));
+        }
+        if !["if_match_required", "none"].contains(&row.revision.as_str()) {
+            err(format!("unknown revision {}", row.revision));
+        }
+        if row
+            .async_kind
+            .as_ref()
+            .is_some_and(|k| !kind_re.is_match(k))
+        {
+            err(format!("async_kind {:?} is not snake_case", row.async_kind));
+        }
+        if !feature_re.is_match(&row.feature) {
+            err(format!(
+                "feature {} is not API-<letter><two digits>",
+                row.feature
+            ));
+        }
+        match &row.channel_group {
+            None if !row.channel_delegable => {}
+            Some(g) if row.channel_delegable && CHANNEL_GROUPS.iter().any(|(n, _)| n == g) => {}
+            g => err(format!(
+                "channel_group {g:?} must be a §3.25 group exactly when channel_delegable"
+            )),
+        }
+        if row
+            .page_bounds
+            .as_ref()
+            .is_some_and(|b| b.min == 0 || b.min > b.max)
+        {
+            err("page_bounds need 1 <= min <= max".into());
+        }
+        if row.audit_code == Some(0) {
+            err("audit_code 0 is not a code".into());
+        }
+        if !(200..300).contains(&row.openapi.success.status) {
+            err(format!(
+                "success status {} is not 2xx",
+                row.openapi.success.status
+            ));
+        }
+        let mut statuses = BTreeSet::new();
+        for p in &row.openapi.problems {
+            if !(400..600).contains(&p.status()) || !statuses.insert(p.status()) {
+                err(format!(
+                    "problem status {} is not a unique 4xx/5xx",
+                    p.status()
+                ));
+            }
+        }
+        for h in &row.openapi.headers {
+            let n = h.name.to_ascii_lowercase();
+            if n == "idempotency-key" || n == "if-match" || !re(r"^[a-z0-9-]+$").is_match(&n) {
+                err(format!(
+                    "header {}: not a lowercase token, or generated from idempotency/revision",
+                    h.name
+                ));
+            }
+        }
+    }
+    for n in r.path_params.keys() {
+        if !used_params.contains(n) {
+            err(format!("path_params {n} is used by no template"));
+        }
+    }
+    e
+}
+
+fn rust_row(b: &mut String, row: &Row) -> std::fmt::Result {
+    let p = "crate::route::";
+    writeln!(b, "    {p}RouteSpec {{")?;
+    writeln!(
+        b,
+        "        operation: {p}OperationName({:?}),",
+        row.operation
+    )?;
+    let m = match row.method.as_str() {
+        "GET" => "Get",
+        "POST" => "Post",
+        "PUT" => "Put",
+        "PATCH" => "Patch",
+        _ => "Delete",
+    };
+    writeln!(b, "        method: {p}Method::{m},")?;
+    writeln!(b, "        path_template: {:?},", row.path_template)?;
+    let has = |a: &str| row.authorities.iter().any(|x| x == a);
+    writeln!(
+        b,
+        "        authorities: {p}AuthoritySet {{ node: {}, cluster: {} }},",
+        has("node"),
+        has("cluster")
+    )?;
+    match (row.class.kind.as_str(), &row.class.stage) {
+        ("local_only", _) => writeln!(b, "        class: {p}RouteClass::LocalOnly,")?,
+        ("reserved", Some(s)) => writeln!(
+            b,
+            "        class: {p}RouteClass::Reserved {{ stage: {s:?} }},"
+        )?,
+        _ => writeln!(b, "        class: {p}RouteClass::Builtin,")?,
+    }
+    writeln!(
+        b,
+        "        action: {p}ActionSelector::Fixed({p}ActionName({:?})),",
+        row.action.fixed
+    )?;
+    match (row.body.kind.as_str(), row.body.max_bytes) {
+        ("json", Some(n)) => writeln!(b, "        body: {p}BodyKind::Json {{ max_bytes: {n} }},")?,
+        ("chunk", Some(n)) => {
+            writeln!(b, "        body: {p}BodyKind::Chunk {{ max_bytes: {n} }},")?
+        }
+        _ => writeln!(b, "        body: {p}BodyKind::None,")?,
+    }
+    let idem = match row.idempotency.as_str() {
+        "required" => "Required",
+        "optional" => "Optional",
+        _ => "NotApplicable",
+    };
+    writeln!(b, "        idempotency: {p}IdempotencyRule::{idem},")?;
+    let rev = if row.revision == "if_match_required" {
+        "IfMatchRequired"
+    } else {
+        "None"
+    };
+    writeln!(b, "        revision: {p}RevisionRule::{rev},")?;
+    match &row.async_kind {
+        Some(k) => writeln!(b, "        async_kind: Some({k:?}),")?,
+        None => writeln!(b, "        async_kind: None,")?,
+    }
+    writeln!(b, "        feature: {:?},", row.feature)?;
+    writeln!(b, "        channel_delegable: {},", row.channel_delegable)?;
+    match CHANNEL_GROUPS
+        .iter()
+        .find(|(n, _)| Some(*n) == row.channel_group.as_deref())
+    {
+        Some((_, v)) => writeln!(b, "        channel_group: Some({p}ChannelGroup::{v}),")?,
+        None => writeln!(b, "        channel_group: None,")?,
+    }
+    match &row.page_bounds {
+        Some(pb) => writeln!(
+            b,
+            "        page_bounds: Some({p}PageBounds {{ min: {}, max: {} }}),",
+            pb.min, pb.max
+        )?,
+        None => writeln!(b, "        page_bounds: None,")?,
+    }
+    writeln!(b, "        dev_only: {},", row.dev_only)?;
+    match row.audit_code {
+        Some(c) => writeln!(b, "        audit_code: Some({c}),")?,
+        None => writeln!(b, "        audit_code: None,")?,
+    }
+    writeln!(b, "    }},")
+}
+
+fn render_rust(r: &Registry, source_sha: &str) -> Result<String> {
+    let mut b = String::new();
+    writeln!(
+        b,
+        "// The compiled management route registry of SEAM-17 §3.2, generated from {SOURCE}."
+    )?;
+    writeln!(
+        b,
+        "// Declared as `crate::generated::routes`; read through `crate::route`."
+    )?;
+    writeln!(b)?;
+    writeln!(b, "/// `registry_version` of {SOURCE} (SEAM-17 §5).")?;
+    writeln!(
+        b,
+        "pub const REGISTRY_VERSION: u16 = {};",
+        r.registry_version
+    )?;
+    writeln!(b)?;
+    writeln!(b, "/// Every compiled route, in registry order.")?;
+    writeln!(b, "pub static ROUTES: &[crate::route::RouteSpec] = &[")?;
+    for row in &r.routes {
+        rust_row(&mut b, row)?;
+    }
+    writeln!(b, "];")?;
+    let h = header_for(NAME, VERSION, SOURCE, source_sha, &b);
+    Ok(format!("{h}\n{b}"))
+}
+
+fn openapi_operation(row: &Row) -> Value {
+    let mut op = Map::new();
+    op.insert("operationId".into(), json!(row.operation));
+    op.insert("summary".into(), json!(row.openapi.summary));
+    op.insert("x-nv-stx-authority".into(), json!(row.authorities));
+    let (class, listener) = match row.class.kind.as_str() {
+        "local_only" => ("LocalOnly", "agent.mgmt.local"),
+        "reserved" => ("Reserved", "agent.mgmt"),
+        _ => ("Builtin", "agent.mgmt"),
+    };
+    op.insert("x-nv-stx-listener".into(), json!(listener));
+    op.insert("x-nv-stx-route-class".into(), json!(class));
+    if let Some(s) = &row.class.stage {
+        op.insert("x-nv-stx-stage".into(), json!(s));
+    }
+    op.insert("x-nv-stx-action".into(), json!(row.action.fixed));
+    op.insert("x-nv-stx-feature".into(), json!(row.feature));
+    op.insert("x-nv-stx-idempotency".into(), json!(row.idempotency));
+    if let Some(k) = &row.async_kind {
+        op.insert("x-nv-stx-async".into(), json!(k));
+    }
+    op.insert(
+        "x-nv-stx-channel-delegable".into(),
+        json!(row.channel_delegable),
+    );
+    if let Some(g) = &row.channel_group {
+        let code = CHANNEL_GROUPS
+            .iter()
+            .position(|(n, _)| n == g)
+            .map_or(0, |i| i + 1);
+        op.insert(
+            "x-nv-stx-channel-group".into(),
+            json!({ "name": g, "code": code }),
+        );
+    }
+    op.insert("x-nv-stx-dev-only".into(), json!(row.dev_only));
+    let security = if row.class.kind == "local_only" {
+        json!([{ "localRoot": [] }])
+    } else if (row.method.as_str(), row.path_template.as_str()) == AUTH_ENTRY {
+        json!([])
+    } else {
+        json!([{ "session": [] }])
+    };
+    op.insert("security".into(), security);
+    let mut params = vec![];
+    if row.idempotency != "not_applicable" {
+        params.push(json!({ "name": "Idempotency-Key", "in": "header",
+            "required": row.idempotency == "required", "schema": { "type": "string" } }));
+    }
+    if row.revision == "if_match_required" {
+        params.push(json!({ "name": "If-Match", "in": "header", "required": true, "schema": { "type": "string" } }));
+    }
+    for h in &row.openapi.headers {
+        params.push(
+            json!({ "name": h.name, "in": "header", "required": h.required, "schema": h.schema }),
+        );
+    }
+    if !params.is_empty() {
+        op.insert("parameters".into(), Value::Array(params));
+    }
+    match (row.body.kind.as_str(), &row.request_schema) {
+        ("json", Some(s)) => {
+            op.insert(
+                "requestBody".into(),
+                json!({ "required": true, "content": { "application/json": {
+                "schema": { "$ref": format!("#/components/schemas/{s}") } } } }),
+            );
+        }
+        ("chunk", _) => {
+            op.insert("requestBody".into(), json!({ "required": true, "content": { "application/octet-stream": {
+                "schema": { "type": "string", "contentEncoding": "binary", "maxLength": row.body.max_bytes } } } }));
+        }
+        _ => {}
+    }
+    let mut responses = Map::new();
+    let mut ok = Map::new();
+    ok.insert("description".into(), json!(row.openapi.success.description));
+    if let Some(s) = &row.response_schema {
+        ok.insert(
+            "content".into(),
+            json!({ "application/json": {
+            "schema": { "$ref": format!("#/components/schemas/{s}") } } }),
+        );
+    }
+    responses.insert(row.openapi.success.status.to_string(), Value::Object(ok));
+    for p in &row.openapi.problems {
+        let v = match p {
+            ProblemStatus::Plain(_) => json!({ "$ref": "#/components/responses/Problem" }),
+            ProblemStatus::Described { description, .. } => json!({ "description": description,
+                "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }),
+        };
+        responses.insert(p.status().to_string(), v);
+    }
+    op.insert("responses".into(), Value::Object(responses));
+    Value::Object(op)
+}
+
+fn render_openapi(r: &Registry, frame: &Frame) -> Result<String> {
+    let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    for row in &r.routes {
+        let item = paths.entry(row.path_template.clone()).or_default();
+        if !item.contains_key("parameters") {
+            let names = template_params(&row.path_template).map_err(anyhow::Error::msg)?;
+            if !names.is_empty() {
+                let ps: Vec<Value> = names
+                    .iter()
+                    .map(|n| {
+                        let schema = r.path_params.get(n).cloned().unwrap_or(Value::Null);
+                        json!({ "name": n, "in": "path", "required": true, "schema": schema })
+                    })
+                    .collect();
+                item.insert("parameters".into(), Value::Array(ps));
+            }
+        }
+        item.insert(row.method.to_ascii_lowercase(), openapi_operation(row));
+    }
+    let doc = json!({
+        "openapi": "3.1.0",
+        "x-nv-stx-seam": r.seam,
+        "x-nv-stx-seam-version": r.seam_version,
+        "info": frame.info,
+        "servers": frame.servers,
+        "components": frame.components,
+        "paths": paths,
+    });
+    let mut out = String::new();
+    pretty(&doc, 0, &mut out)?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Keys written before the sorted rest: the schema header must sit in a JSON file's first 15 lines
+/// (`schemas/workspace/seam-derived.toml` `max-line`), or `seam-stamp` cannot rewrite it.
+const FIRST_KEYS: [&str; 3] = ["openapi", "x-nv-stx-seam", "x-nv-stx-seam-version"];
+
+/// An object's members in output order: [`FIRST_KEYS`] first, then the rest sorted.
+fn ordered(m: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut v: Vec<(&String, &Value)> = m.iter().collect();
+    v.sort_by_key(|(k, _)| {
+        let rank = FIRST_KEYS
+            .iter()
+            .position(|f| f == k)
+            .unwrap_or(FIRST_KEYS.len());
+        (rank, (*k).clone())
+    });
+    v
+}
+
+/// One line, object keys ordered, `": "` and `", "` separators.
+fn compact(v: &Value, out: &mut String) -> Result<()> {
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            let sorted = ordered(m);
+            out.push_str("{ ");
+            for (i, (k, x)) in sorted.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write!(out, "{}: ", serde_json::to_string(k)?)?;
+                compact(x, out)?;
+            }
+            out.push_str(" }");
+        }
+        Value::Array(a) if !a.is_empty() => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                compact(x, out)?;
+            }
+            out.push(']');
+        }
+        _ => out.push_str(&serde_json::to_string(v)?),
+    }
+    Ok(())
+}
+
+/// Deterministic pretty printer: two-space indent, object keys [`ordered`] whatever map type serde_json was built with, and
+/// a container whose one-line form fits in 80 columns past the indent kept on one line.
+fn pretty(v: &Value, indent: usize, out: &mut String) -> Result<()> {
+    let pad = " ".repeat(indent + 2);
+    let mut one = String::new();
+    compact(v, &mut one)?;
+    if one.len() <= 80 {
+        out.push_str(&one);
+        return Ok(());
+    }
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            let sorted = ordered(m);
+            out.push_str("{\n");
+            for (i, (k, x)) in sorted.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                write!(out, "{pad}{}: ", serde_json::to_string(k)?)?;
+                pretty(x, indent + 2, out)?;
+            }
+            write!(out, "\n{}}}", " ".repeat(indent))?;
+        }
+        Value::Array(a) if !a.is_empty() => {
+            out.push_str("[\n");
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str(&pad);
+                pretty(x, indent + 2, out)?;
+            }
+            write!(out, "\n{}]", " ".repeat(indent))?;
+        }
+        _ => out.push_str(&serde_json::to_string(v)?),
+    }
+    Ok(())
+}
+
+/// Validates the registry and frame texts and renders both outputs.
+///
+/// # Errors
+/// A parse failure or any rule violation (all of them, one per line).
+pub fn generate_from(registry: &str, components: &str) -> Result<Vec<(String, String)>> {
+    let r: Registry = serde_json::from_str(registry)?;
+    let frame: Frame = serde_json::from_str(components)?;
+    let e = validate(&r, &frame);
+    if !e.is_empty() {
+        bail!("{}", e.join("\n"));
+    }
+    let _ = (&r.description, &frame.description, &frame.seam_version);
+    Ok(vec![
+        (
+            format!("{OUT_DIR}/routes.rs"),
+            render_rust(&r, &sha256_hex(registry.as_bytes()))?,
+        ),
+        (OPENAPI.to_owned(), render_openapi(&r, &frame)?),
+    ])
+}
+
+/// Reads the sources from the workspace and renders the outputs.
+///
+/// # Errors
+/// As [`generate_from`], plus a read failure.
+pub fn generate(root: &Path) -> Result<Vec<(String, String)>> {
+    generate_from(&read(&root.join(SOURCE))?, &read(&root.join(COMPONENTS))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: &str = r#"{"x-nv-stx-seam":"SEAM-17","x-nv-stx-seam-version":"1.0","description":"t",
+        "info":{"title":"t"},"servers":[],"components":{"schemas":{"MeView":{"type":"object"}}}}"#;
+
+    fn row(op: &str, method: &str, path: &str) -> String {
+        format!(
+            r#"{{"operation":"{op}","method":"{method}","path_template":"{path}","authorities":["node"],
+            "class":{{"kind":"builtin"}},"action":{{"fixed":"mgmt:{op}"}},"body":{{"kind":"none"}},
+            "idempotency":"not_applicable","revision":"none","async_kind":null,"feature":"API-B03",
+            "channel_delegable":false,"channel_group":null,"page_bounds":null,"dev_only":false,"audit_code":null,
+            "response_schema":"MeView","openapi":{{"summary":"s","success":{{"status":200,"description":"d"}},
+            "problems":[401,{{"status":404,"description":"gone"}}]}}}}"#
+        )
+    }
+
+    fn reg(rows: &[String]) -> String {
+        format!(
+            r#"{{"x-nv-stx-seam":"SEAM-17","x-nv-stx-seam-version":"1.0","schema":"nv-stx.route-registry.v1",
+            "registry_version":1,"description":"t","path_params":{{"item_id":{{"type":"string"}}}},"routes":[{}]}}"#,
+            rows.join(",")
+        )
+    }
+
+    fn errs(rows: &[String]) -> String {
+        match generate_from(&reg(rows), FRAME) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    fn good() -> Vec<String> {
+        vec![
+            row("me.get", "GET", "/v1/me"),
+            row("things.get", "GET", "/v1/things/{item_id}"),
+        ]
+    }
+
+    /// PRESERVE: a valid registry renders both outputs, and the OpenAPI carries the row's facts.
+    #[test]
+    fn valid_registry_renders_rust_and_openapi() {
+        let out = generate_from(&reg(&good()), FRAME).unwrap();
+        assert_eq!(out[0].0, "crates/nv-stx-mgmt-api/src/generated/routes.rs");
+        assert!(out[0].1.starts_with(
+            "// @generated by route-registry 1; source: schemas/openapi/route-registry.v1.json"
+        ));
+        assert!(
+            out[0]
+                .1
+                .contains("operation: crate::route::OperationName(\"things.get\"),")
+        );
+        assert!(out[0].1.contains("pub const REGISTRY_VERSION: u16 = 1;"));
+        assert_eq!(out[1].0, OPENAPI);
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let op = &doc["paths"]["/v1/things/{item_id}"]["get"];
+        assert_eq!(op["operationId"], "things.get");
+        assert_eq!(op["x-nv-stx-action"], "mgmt:things.get");
+        assert_eq!(op["security"], json!([{ "session": [] }]));
+        assert_eq!(op["responses"]["404"]["description"], "gone");
+        assert_eq!(
+            op["responses"]["401"]["$ref"],
+            "#/components/responses/Problem"
+        );
+        assert_eq!(
+            doc["paths"]["/v1/things/{item_id}"]["parameters"][0]["name"],
+            "item_id"
+        );
+        // the schema header sits where seam-stamp looks for it (seam-derived.toml max-line 15)
+        assert!(out[1].1.lines().take(15).any(|l| {
+            l.trim_start()
+                .starts_with("\"x-nv-stx-seam-version\": \"1.0\"")
+        }));
+        // the same input renders the same bytes
+        assert_eq!(generate_from(&reg(&good()), FRAME).unwrap(), out);
+    }
+
+    /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.
+    #[test]
+    fn duplicates_are_refused() {
+        let mut rows = good();
+        rows.push(row("me.get", "POST", "/v1/me"));
+        assert!(
+            errs(&rows).contains("me.get: duplicate operation"),
+            "{}",
+            errs(&rows)
+        );
+        let mut rows = good();
+        rows.push(row("me.other", "GET", "/v1/me"));
+        assert!(errs(&rows).contains("duplicate route GET /v1/me"));
+        let r = reg(&[
+            row("things.get", "GET", "/v1/things/{item_id}"),
+            row("things.again", "GET", "/v1/things/{other_id}"),
+        ])
+        .replace(
+            r#""item_id":{"type":"string"}"#,
+            r#""item_id":{"type":"string"},"other_id":{"type":"string"}"#,
+        );
+        let e = generate_from(&r, FRAME).unwrap_err().to_string();
+        assert!(
+            e.contains("duplicate route GET /v1/things/{other_id}"),
+            "{e}"
+        );
+    }
+
+    /// DENY: names that break the §3.2 spelling rule.
+    #[test]
+    fn bad_names_are_refused() {
+        for bad in [
+            "Me.get",
+            "me",
+            "system.plugin-packages.get",
+            "me..get",
+            "me.get.",
+            "1me.get",
+        ] {
+            let e = errs(&[row(bad, "GET", "/v1/me")]);
+            assert!(e.contains("spelling rule"), "{bad}: {e}");
+        }
+        let e = errs(&[row("things.item_id.get", "GET", "/v1/things/{item_id}")]);
+        assert!(e.contains("contains the path parameter item_id"), "{e}");
+    }
+
+    /// DENY: a schema name the frame does not define, and an action that is not mgmt:<operation>.
+    #[test]
+    fn unknown_schema_and_wrong_action_are_refused() {
+        let e = errs(&[row("me.get", "GET", "/v1/me").replace("\"MeView\"", "\"NoSuchView\"")]);
+        assert!(e.contains("schema NoSuchView is not in"), "{e}");
+        let e = errs(&[row("me.get", "GET", "/v1/me").replace("mgmt:me.get", "mgmt:me.put")]);
+        assert!(e.contains("action mgmt:me.put is not mgmt:me.get"), "{e}");
+    }
+
+    /// DENY: templates whose parameter is not {snake_case}, has no schema, repeats, or whose literal is malformed.
+    #[test]
+    fn bad_templates_are_refused() {
+        for bad in [
+            "/v1/things/{ItemId}",
+            "/v1/things/{item-id}",
+            "/v1/things/x{item_id}",
+            "/v1/things//x",
+            "v1/things",
+            "/v1/Things",
+            "/v1/things/{item_id}/{item_id}",
+        ] {
+            let e = errs(&[row("things.get", "GET", bad)]);
+            assert!(e.contains("bad path template"), "{bad}: {e}");
+        }
+        let e = errs(&[row("things.get", "GET", "/v1/things/{thing_id}")]);
+        assert!(
+            e.contains("parameter {thing_id} has no path_params schema"),
+            "{e}"
+        );
+    }
+
+    /// The committed registry validates and renders (the drift itself is `codegen --check`'s).
+    #[test]
+    fn committed_registry_generates() {
+        let out = generate(&crate::root()).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let ops = crate::coverage::operations(&doc);
+        assert_eq!(ops.len(), 18, "{ops:?}");
+        assert_eq!(
+            doc["paths"]["/v1/operations"]["get"]["x-nv-stx-stage"], "M1",
+            "a Reserved row keeps its stage"
+        );
+    }
+}

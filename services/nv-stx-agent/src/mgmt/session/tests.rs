@@ -484,11 +484,14 @@ fn login_refuses_malformed_requests_before_any_hash() {
     login(&h, "admin");
 }
 
-/// CT-MGT-35 (SEAM-17 §3.26 rule 3, the half that can run before the route registry exists): every operation in
-/// the committed OpenAPI document reaches a handler of this router, never the concealed 404 an unrouted path gets.
-/// The independent side is the router itself: a documented operation the agent does not serve fails here, whatever
-/// `coverage-manifest.json` says. PRESERVE: an undocumented path (`/v1/readiness`, listed planned) is the concealed
-/// 404 for the same verified caller, so the check can tell routed from unrouted.
+/// CT-MGT-35 (SEAM-17 §3.26 rule 3): every row of the compiled route registry (`nv_stx_mgmt_api::ROUTES`, the
+/// source the OpenAPI document is generated from) that has a handler today reaches it, never the concealed 404 an
+/// unrouted path gets, and answers a status the generated document lists. The independent side is the router itself,
+/// which still dispatches by hand (S6a): a registry row the agent does not serve fails here, whatever the registry or
+/// `coverage-manifest.json` says. The three discovery rows and the two Reserved rows have no handler until S1.6 S6b
+/// (discovery bodies; `ERR_FEATURE_PLANNED` for Reserved, INV-MGT-34), so they must still give the concealed 404.
+/// PRESERVE: a path no row names is the concealed 404 for the same verified caller, so the check can tell routed from
+/// unrouted.
 #[test]
 fn ct_mgt_35_every_documented_operation_is_routed() {
     let doc: serde_json::Value = serde_json::from_str(include_str!(
@@ -555,17 +558,38 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     );
     claim(&h, "admin");
     let bearer = format!("Bearer {}", login(&h, "admin"));
+    // S6b serves these: until then they reach no handler (dispatch is unchanged in S6a)
+    const AWAITING_S6B: [&str; 5] = [
+        "discovery.capabilities.get",
+        "discovery.readiness.get",
+        "discovery.openapi.get",
+        "system.upgrades.list",
+        "operations.list",
+    ];
     let mut ops: Vec<(String, String)> = Vec::new();
-    for (path, item) in doc["paths"].as_object().unwrap() {
-        for (method, op) in item.as_object().unwrap() {
-            if method == "parameters" {
-                continue; // path-level parameters, not an operation
-            }
-            assert!(op["operationId"].is_string(), "{method} {path}");
-            ops.push((method.to_uppercase(), path.clone()));
+    let mut pending: Vec<(String, String)> = Vec::new();
+    for r in nv_stx_mgmt_api::ROUTES {
+        let (method, path) = (r.method.as_str(), r.path_template);
+        // the generated document carries every row under its operation name
+        assert_eq!(
+            doc["paths"][path][method.to_lowercase()]["operationId"],
+            r.operation.0,
+            "{method} {path}"
+        );
+        let reserved = matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. });
+        if reserved || AWAITING_S6B.contains(&r.operation.0) {
+            assert!(
+                AWAITING_S6B.contains(&r.operation.0),
+                "{:?}: a Reserved row S6b does not answer",
+                r.operation
+            );
+            pending.push((method.to_owned(), path.to_owned()));
+        } else {
+            ops.push((method.to_owned(), path.to_owned()));
         }
     }
     assert_eq!(ops.len(), 13, "the routes main serves: {ops:?}");
+    assert_eq!(pending.len(), 5, "the rows S6b serves: {pending:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -679,10 +703,21 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             "{method} {path} answered {status}, which the document does not list: {body}"
         );
     }
-    // PRESERVE: a fresh verified caller on a path the document does not list
     let bearer = format!("Bearer {}", login(&h, "admin"));
-    assert!(doc["paths"].get("/v1/readiness").is_none());
-    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/readiness", Some(&bearer)));
+    // the discovery and Reserved rows: compiled, documented, and still the concealed 404 until S6b dispatches them
+    for (method, path) in &pending {
+        let (status, _, body) = ask(&h, &with_auth(method, path, Some(&bearer)));
+        assert_eq!(status, 404, "{method} {path}: {body}");
+        assert!(
+            json(&body).get("detail_code").is_none(),
+            "{method} {path}: concealed"
+        );
+    }
+    // PRESERVE: a fresh verified caller on a path no row names
+    let unnamed = "/v1/no-such-route";
+    assert!(nv_stx_mgmt_api::route::resolve("GET", unnamed).is_none());
+    assert!(doc["paths"].get(unnamed).is_none());
+    let (status, _, body) = ask(&h, &with_auth("GET", unnamed, Some(&bearer)));
     assert_eq!(status, 404, "{body}");
     assert!(json(&body).get("detail_code").is_none(), "concealed");
 }
