@@ -754,20 +754,21 @@ fn front_end_inputs(
     })
 }
 
+/// The adapter (with its cuObject flags) and the provider's writer and reader halves (RDMA R2, R3).
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+type CuObjectWiring = (
+    nv_stx_cp_021_s3::adapter::Cp021Adapter,
+    Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
+    Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
+);
+
 /// The adapter's cuObject flag and the provider it relays through (RDMA R2, dev-only): both only when the config's
 /// `cuobject` table names a device, which opens before anything is served (a device that does not open is exit 78).
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
 fn cuobject_provider(
     cfg: &config::LbConfig,
     adapter: nv_stx_cp_021_s3::adapter::Cp021Adapter,
-) -> Result<
-    (
-        nv_stx_cp_021_s3::adapter::Cp021Adapter,
-        Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
-        Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
-    ),
-    config::LbConfigError,
-> {
+) -> Result<CuObjectWiring, config::LbConfigError> {
     #[cfg(feature = "provider-cuobject-rdma")]
     if let Some(c) = &cfg.cuobject {
         let p = nv_stx_cuobject_rdma::CuObjectRdma::open(c.clone()).map_err(|e| {
