@@ -348,7 +348,7 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
             let exe = exe.clone();
             let spawned = std::thread::Builder::new()
                 .name("dev-serve-session".to_owned())
-                .spawn(move || serve_session(&exe, stream));
+                .spawn(move || serve_session(&exe, digest, stream));
             if let Err(e) = spawned {
                 eprintln!("nv-stx-plugin dev --serve: session thread failed: {e}");
             }
@@ -361,9 +361,10 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
 
 /// One host session of `dev --serve`, on a worker launched for it (its scratch directory its own, removed after). The
 /// worker is launched from this thread, so it dies with the session; a launch that fails closes the stream unanswered,
-/// and the host's gate fails closed (SEAM-16 INV-EXT-18).
+/// and the host's gate fails closed (SEAM-16 INV-EXT-18). Every launch, the session's first included, runs only the
+/// release the ready line announced (`pinned`): bytes swapped on disk are refused before the spawn, never run.
 #[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
-fn serve_session(exe: &Path, mut stream: std::os::unix::net::UnixStream) {
+fn serve_session(exe: &Path, pinned: [u8; 32], mut stream: std::os::unix::net::UnixStream) {
     let scratch = match make_scratch() {
         Ok(s) => s,
         Err(e) => {
@@ -371,12 +372,12 @@ fn serve_session(exe: &Path, mut stream: std::os::unix::net::UnixStream) {
             return;
         }
     };
-    match local_dev::launch(exe, &scratch) {
+    // SEAM-16 INV-EXT-29: the session's first worker is the announced release too, checked before the spawn
+    match local_dev::launch_pinned(exe, &scratch, Some(pinned)) {
         // WP-D1-07 task 7: a worker that crashed or timed out is replaced by a fresh one before the session's next
         // dispatch, so one bad hook never wedges the session; the replacement runs only if the executable's bytes are
         // still the release this session's HELLO pinned (checked on the descriptor it executes, before the spawn)
         Ok(mut worker) => {
-            let pinned = worker.digest();
             let served = local_dev::serve_dev_gate(&mut stream, &mut worker, || {
                 local_dev::launch_pinned(exe, &scratch, Some(pinned))
             });
