@@ -1241,6 +1241,72 @@ fn an_abandoned_stream_is_cancelled_and_frees_its_slot() {
     );
 }
 
+/// R-E review M1 (XO, 8 November 2026), the drain an aborted relay GET hands its slots to (`Owned`'s drop calls
+/// `abandon_then(cancel, move || slots.finish())`):
+/// - ALLOW: a stream abandoned before storage answers runs `on_end` once the drain reaches storage's RESPONSE with
+///   END_STREAM, the frame after which storage writes nothing (so the GET's slots go back to the pool and the session's
+///   next GET relays).
+/// - DENY: a stream storage never ends drops `on_end` uncalled when the session goes, so the slots are retired, never
+///   returned while storage may still write them.
+#[test]
+fn an_abandoned_stream_runs_on_end_at_storages_terminal_frame_and_drops_it_if_none_comes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Records whether the closure that owns it was dropped (without being called, or after).
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let flags = || Arc::new(AtomicBool::new(false));
+    let (ran, never_ran, never_dropped) = (flags(), flags(), flags());
+    let (c, storage) = case("abandon-then");
+    let script = Script::meta(
+        &storage,
+        vec![
+            Answer::Golden("meta-response-credential-answer"),
+            Answer::Never,
+        ],
+    );
+    let (ended, _, _) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let mut answered = client.open(lookup_envelope(1), false).await.expect("open");
+        let r = Arc::clone(&ran);
+        answered.abandon_then(Zeroizing::new(vec![0x08, 0x01]), move || {
+            r.store(true, Ordering::SeqCst)
+        });
+        let mut silent = client.open(lookup_envelope(2), false).await.expect("open");
+        let (n, guard) = (Arc::clone(&never_ran), Dropped(Arc::clone(&never_dropped)));
+        silent.abandon_then(Zeroizing::new(vec![0x08, 0x01]), move || {
+            let _guard = &guard;
+            n.store(true, Ordering::SeqCst);
+        });
+        for _ in 0..400 {
+            if ran.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    });
+    assert!(ended, "ALLOW: on_end ran at storage's terminal RESPONSE");
+    // the session is gone: the silent stream's drain ends without its terminal frame
+    for _ in 0..400 {
+        if never_dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        never_dropped.load(Ordering::SeqCst),
+        "DENY: the closure went with the drain"
+    );
+    assert!(
+        !never_ran.load(Ordering::SeqCst),
+        "DENY: never called without storage's terminal frame"
+    );
+}
+
 /// (SEAM-08 0.14 revision 2, §3.28 "Frame budget") A structurally valid PUT `Dispatch` envelope: SEAM-08's golden
 /// `dispatch-guards-32-max-bytes` case (`tools/fixture-ref/nvrpc_exec.py`, an oracle the lb's code did not write),
 /// decoded and re-encoded with nv-stx-rpc's prost mirror, with `op` at its 16,384-byte SEAM-07 carriage bound (the
