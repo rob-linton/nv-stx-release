@@ -31,6 +31,7 @@ use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
+use nv_stx_s3::adapter::ReceivedDigest;
 use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
 use prost::Message as _;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
@@ -391,6 +392,9 @@ pub(crate) struct DispatchParts {
     pub(crate) pins: px::PinnedGenerations,
     /// The accepted decision's guard set, as carried (SEAM-08 0.14 `policy_guards`).
     pub(crate) policy_guards: Vec<u8>,
+    /// The permit digest algorithm the dispatch declares (`TransportPlan.digest_alg`): SHA-256, or CRC-32C for a
+    /// PutObject the relay found eligible on a session with bit 18 ([`ExecClient::permit_crc32c`]).
+    pub(crate) digest_alg: u32,
 }
 
 /// What a committed PUT answers.
@@ -644,13 +648,19 @@ impl ExecClient {
             .map_err(|_| fail(err::ERR_DEADLINE_EXCEEDED, "no budget left to forward"))?;
         // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
         // instead of publishing the first chunk alone
-        let required = if is_continued_complete(&body) {
+        let mut required = if is_continued_complete(&body) {
             FeatureSet::EMPTY
                 .with(Feature::CORE_V1)
                 .with(Feature::EXEC_COMPLETE_CONTINUATION)
         } else {
             FeatureSet::EMPTY.with(Feature::CORE_V1)
         };
+        // SEAM-08 INV-RPC-05: a CRC-32C permit digest requires bit 18, so a worker that cannot match it refuses it
+        if matches!(&body, proto::envelope::Body::Dispatch(d)
+            if d.transport.as_ref().is_some_and(|p| p.digest_alg == exec::DIGEST_CRC32C))
+        {
+            required = required.with(Feature::PERMIT_CRC32C);
+        }
         let e = proto::Envelope {
             service: service::EXEC,
             method: m,
@@ -782,6 +792,7 @@ impl ExecClient {
                 | px::target_identity::Kind::Read(_)
         );
         let storage = self.peer.storage.instance;
+        let digest_alg = parts.digest_alg;
         let d = px::Dispatch {
             op: parts.op,
             context: parts.context,
@@ -800,7 +811,7 @@ impl ExecClient {
                 window_size: PLAN_WINDOW,
                 initial_window_credits: PLAN_CREDITS,
                 class: PLAN_CLASS,
-                digest_alg: exec::DIGEST_SHA256,
+                digest_alg,
                 release_token: if read { random_vec(32)? } else { Vec::new() },
             }),
             // SEAM-08 INV-RPC-24: the chosen worker is the session's storage instance at its HELLO generation; the
@@ -839,6 +850,11 @@ impl ExecClient {
         self.session
             .features()
             .contains(Feature::EXEC_COMPLETE_CONTINUATION)
+    }
+
+    /// Whether the session enabled `permit.crc32c` (SEAM-08 §3.14 rule 14, bit 18).
+    pub(crate) fn permit_crc32c(&self) -> bool {
+        self.session.features().contains(Feature::PERMIT_CRC32C)
     }
 
     /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
@@ -1514,10 +1530,10 @@ impl PutStream {
         self,
         peer: &ExecPeer,
         md5: [u8; 16],
-        sha256: [u8; 32],
+        digest: ReceivedDigest,
         validated: u32,
     ) -> Result<Committed, ExecFail> {
-        match self.finish_outcome(peer, md5, sha256, validated).await? {
+        match self.finish_outcome(peer, md5, digest, validated).await? {
             px::outcome::Kind::Committed(o) => Ok(Committed {
                 etag: o.etag,
                 public_version_id: o.public_version_id,
@@ -1532,10 +1548,10 @@ impl PutStream {
         self,
         peer: &ExecPeer,
         md5: [u8; 16],
-        sha256: [u8; 32],
+        digest: ReceivedDigest,
         validated: u32,
     ) -> Result<Vec<u8>, ExecFail> {
-        match self.finish_outcome(peer, md5, sha256, validated).await? {
+        match self.finish_outcome(peer, md5, digest, validated).await? {
             px::outcome::Kind::PartStaged(s) => Ok(s.etag),
             _ => Err(internal("a part Completed that is not its staged part")),
         }
@@ -1545,7 +1561,7 @@ impl PutStream {
         mut self,
         peer: &ExecPeer,
         md5: [u8; 16],
-        sha256: [u8; 32],
+        digest: ReceivedDigest,
         validated: u32,
     ) -> Result<px::outcome::Kind, ExecFail> {
         // SEAM-09 INV-TR-12: the permit covers what was posted, so the last window is confirmed sent before it
@@ -1577,9 +1593,18 @@ impl PutStream {
             }),
             exec: self.exec.clone(),
             actual_len: self.op.bytes(),
-            digest: Some(px::Digest {
-                alg: exec::DIGEST_SHA256,
-                value: sha256.to_vec(),
+            // the validator's digest: SHA-256, or CRC-32C only from body_validator_crc32c (bit 18); storage holds the
+            // alg to its dispatch's and matches it with its own
+            digest: Some(match (digest.as_sha256(), digest.as_crc32c()) {
+                (Some(sha256), _) => px::Digest {
+                    alg: exec::DIGEST_SHA256,
+                    value: sha256.to_vec(),
+                },
+                (None, Some(crc)) => px::Digest {
+                    alg: exec::DIGEST_CRC32C,
+                    value: crc.to_be_bytes().to_vec(),
+                },
+                (None, None) => return Err(internal("a received digest of neither form")),
             }),
             content_md5: md5.to_vec(),
             // the trailer checksum the validator matched (MAC-covered, §3.28): storage keeps it with a part

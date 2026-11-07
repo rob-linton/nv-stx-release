@@ -101,6 +101,7 @@ fn check(p: &FinalValidationPermit, keys: &impl PermitKeys) -> Result<(), ExecEr
         commit_id: &COMMIT,
         total_len: p.actual_len,
         issuer: &i,
+        digest_alg: p.digest.as_ref().map_or(exec::DIGEST_SHA256, |d| d.alg),
     };
     verify_permit(p, &cx, keys)
 }
@@ -410,4 +411,38 @@ fn the_key_is_never_shown_and_lookup_needs_both_name_and_generation() {
     // Equality looks at the key bytes as well as the name.
     assert_eq!(k, key());
     assert_ne!(k, PermitKey::new([0x6B; 16], k.generation(), [0x4C; 32]));
+}
+
+/// Bit 18 (nv-stx condition 2): the digest algorithm is inside the MAC. PRESERVE: a CRC-32C permit (4-byte value) signs
+/// and verifies, its input holding alg 2 then the 4 bytes. DENY: relabelled to alg 1 with its value padded to 32 bytes
+/// under the old tag (`Tag`); a 32-byte value under alg 2 cannot be encoded (`Length`); alg 3 (`BadCode`).
+#[test]
+fn the_digest_alg_is_inside_the_mac() {
+    let mut p = unsigned();
+    p.digest = Some(Digest {
+        alg: exec::DIGEST_CRC32C,
+        value: vec![0xE3, 0x06, 0x92, 0x83],
+    });
+    sign_permit(&mut p, &key()).expect("sign");
+    assert_eq!(check(&p, &key()), Ok(()));
+    let m = permit_mac_input(&p).expect("input");
+    let tail = [0, 0, 0, 2, 0xE3, 0x06, 0x92, 0x83];
+    assert!(
+        m.windows(tail.len()).any(|w| w == tail),
+        "alg ‖ value in the input"
+    );
+    let mut relabelled = p.clone();
+    let d = relabelled.digest.as_mut().expect("digest");
+    d.alg = exec::DIGEST_SHA256;
+    d.value.resize(32, 0);
+    assert_eq!(check(&relabelled, &key()).map_err(|e| e.name()), Err("Tag"));
+    let mut long = p.clone();
+    long.digest.as_mut().expect("digest").value = vec![0xEE; 32];
+    assert_eq!(permit_mac_input(&long).map_err(|e| e.name()), Err("Length"));
+    let mut unknown = p;
+    unknown.digest.as_mut().expect("digest").alg = 3;
+    assert_eq!(
+        permit_mac_input(&unknown).map_err(|e| e.name()),
+        Err("BadCode")
+    );
 }

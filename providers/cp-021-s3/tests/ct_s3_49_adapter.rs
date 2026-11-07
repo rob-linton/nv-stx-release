@@ -1682,7 +1682,7 @@ fn ct_s3_49_the_example_body_decodes_and_nothing_past_it_is_consumed() {
         assert_eq!(d.decoded, want);
         let fin = v.finish().unwrap();
         assert_eq!(fin.decoded_length, 66_560);
-        assert_eq!(fin.received_digest, sha256(&want));
+        assert_eq!(fin.received_digest.as_sha256(), Some(&sha256(&want)));
     }
     // DENY M7: a pipelined request after the body is left for the next parse
     let mut pipelined = body.clone();
@@ -1809,8 +1809,8 @@ fn ct_s3_49_body_signatures_lengths_and_digests_are_enforced() {
     assert_eq!(d.decoded, b"hello");
     let fin = v.finish().unwrap();
     assert_eq!(
-        (fin.decoded_length, fin.received_digest),
-        (5, sha256(b"hello"))
+        (fin.decoded_length, fin.received_digest.as_sha256()),
+        (5, Some(&sha256(b"hello")))
     );
 }
 
@@ -2401,13 +2401,124 @@ fn run_trailer(req: &Owned, body: &[u8], piece: usize) -> Result<Vec<u8>, S3Erro
     assert_eq!(d.consumed, body.len());
     let fin = v.finish()?;
     assert_eq!(fin.decoded_length, d.decoded.len() as u64);
-    assert_eq!(hex(&fin.received_digest), HELLO_SHA256_HEX);
+    assert_eq!(
+        fin.received_digest.as_sha256().map(|d| hex(d)).as_deref(),
+        Some(HELLO_SHA256_HEX)
+    );
     Ok(d.decoded)
 }
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+/// `req` through `parse_head` → `verify` → `body_validator_crc32c` (SEAM-08 bit 18), the lb's order.
+fn crc_validator(req: &Owned) -> Result<Box<dyn BodyValidator>, S3Error> {
+    let a = adapter();
+    let conn = Conn::example();
+    let keys = Keys::new();
+    let t = now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS);
+    let head = wire(req);
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let ev = a.verify(&p, &conn.ctx(), &keys, &t).unwrap();
+    a.body_validator_crc32c(&p, &ev, &keys)
+}
+
+/// SEAM-08 §3.14 rule 14, bit 18, CP-021's half (nv-stx8 condition 3). The CRC-32C oracles are a bitwise Python
+/// CRC-32C (reflected 0x82F63B78), not crc_fast: "hello" 0x9A71BB4C, "hello world" 0xC99465AA.
+/// PRESERVE: `UNSIGNED-PAYLOAD` "hello" and `STREAMING-UNSIGNED-PAYLOAD-TRAILER` "hello world" with a CRC32C trailer
+/// finish with the CRC-32C of the decoded bytes and no SHA-256, and their trailer and framing checks still run (a wrong
+/// trailer value is still `BadDigest`). DENY: a signed single-shot payload and an unsigned trailer naming SHA-256 get no
+/// CRC-32C validator (`ERR_INTERNAL`: the lb asks only for eligible requests); a signed payload with a wrong hash is
+/// still refused by its SHA-256 validator.
+#[test]
+fn ct_s3_49_the_crc32c_validator_serves_only_unsigned_payloads() {
+    let unsigned = signed_with(
+        "PUT",
+        "s3.amazonaws.com",
+        "/examplebucket/u.txt",
+        "",
+        &[("content-length", "5")],
+        Payload::Unsigned,
+        "s3",
+        "us-east-1",
+    )
+    .0;
+    let mut v = crc_validator(&unsigned).unwrap();
+    let d = drain(&mut v, b"hello", 2, 3).unwrap();
+    assert_eq!(d.decoded, b"hello");
+    let fin = v.finish().unwrap();
+    assert_eq!(fin.decoded_length, 5);
+    assert_eq!(fin.received_digest.as_crc32c(), Some(0x9A71_BB4C));
+    assert_eq!(fin.received_digest.as_sha256(), None);
+
+    let body = unsigned_trailer_body("x-amz-checksum-crc32c", HELLO_CRC32C);
+    let req = unsigned_trailer_request("", "CRC32C", body.len(), &[]);
+    for piece in [body.len(), 1, 5] {
+        let mut v = crc_validator(&req).unwrap();
+        let d = drain(&mut v, &body, piece, 7).unwrap();
+        assert_eq!(d.decoded, b"hello world");
+        let fin = v.finish().unwrap();
+        assert_eq!(
+            fin.received_digest.as_crc32c(),
+            Some(0xC994_65AA),
+            "piece {piece}"
+        );
+        assert!(
+            fin.checksum.is_some(),
+            "the trailer checksum is still matched"
+        );
+    }
+    // the trailer is still compared under the CRC-32C validator
+    let bad = unsigned_trailer_body("x-amz-checksum-crc32c", "AAAAAA==");
+    let mut v = crc_validator(&req).unwrap();
+    let e = drain(&mut v, &bad, bad.len(), 7)
+        .err()
+        .or_else(|| v.finish().err())
+        .expect("a wrong trailer value is refused");
+    assert_eq!(code(&e), "S3_BAD_DIGEST");
+
+    // DENY: an unsigned trailer naming SHA-256 keeps the SHA-256 digest
+    let sha_body = unsigned_trailer_body("x-amz-checksum-sha256", HELLO_SHA256_B64);
+    let sha_req = unsigned_trailer_request("", "SHA256", sha_body.len(), &[]);
+    assert_eq!(
+        code(&crc_validator(&sha_req).err().unwrap()),
+        "ERR_INTERNAL"
+    );
+    // DENY: a signed single-shot payload keeps SHA-256, and its wrong hash is still refused
+    let signed = signed_with(
+        "PUT",
+        "s3.amazonaws.com",
+        "/examplebucket/u.txt",
+        "",
+        &[("content-length", "5")],
+        Payload::Sha256Hex(HELLO_SHA256_HEX_OF_HELLO.into()),
+        "s3",
+        "us-east-1",
+    )
+    .0;
+    assert_eq!(code(&crc_validator(&signed).err().unwrap()), "ERR_INTERNAL");
+    let a = adapter();
+    let conn = Conn::example();
+    let keys = Keys::new();
+    let head = wire(&signed);
+    let p = a.parse_head(&conn.ctx(), &head).unwrap();
+    let ev = a
+        .verify(
+            &p,
+            &conn.ctx(),
+            &keys,
+            &now(EXAMPLE_TIME_MS, EXAMPLE_TIME_MS),
+        )
+        .unwrap();
+    let mut v = a.body_validator(&p, &ev, &keys).unwrap();
+    drain(&mut v, b"hellp", 5, 64).unwrap();
+    assert_eq!(code(&v.finish().unwrap_err()), "S3_CONTENT_SHA256_MISMATCH");
+}
+
+/// FIPS 180-2-style known answer: SHA-256("hello"), lowercase hex (Python hashlib).
+const HELLO_SHA256_HEX_OF_HELLO: &str =
+    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
 /// SEAM-07 §3.6.1 and INV-S3-20, the signed trailer mode (deny + allow on the oracle's fixture). PRESERVE: the oracle's
 /// request verifies as `Streaming { chunk_signed, trailer }`, normalizes to its decoded length with `x-amz-trailer`,
@@ -2632,7 +2743,10 @@ fn ct_s3_49_the_botocore_chunked_transfer_trailer_put_completes() {
             assert_eq!(d.decoded, b"hello world");
             let fin = v.finish().unwrap();
             assert_eq!(fin.decoded_length, 11);
-            assert_eq!(hex(&fin.received_digest), HELLO_SHA256_HEX);
+            assert_eq!(
+                fin.received_digest.as_sha256().map(|d| hex(d)).as_deref(),
+                Some(HELLO_SHA256_HEX)
+            );
         }
     }
     // DENY: a wrong checksum inside the HTTP chunks

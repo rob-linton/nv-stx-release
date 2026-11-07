@@ -523,3 +523,76 @@ fn part_staged_only_through_the_permit_gate_and_under_the_streams_commit() {
     assert_eq!(w.state(), PutState::Committed);
     assert!(w.part_staged(part_staged(&COMMIT), audit()).is_err());
 }
+
+fn crc_permit(crc: u32) -> FinalValidationPermit {
+    let mut p = permit(10, DIGEST, &key());
+    p.digest = Some(Digest {
+        alg: exec::DIGEST_CRC32C,
+        value: crc.to_be_bytes().to_vec(),
+    });
+    sign_permit(&mut p, &key()).expect("sign");
+    p
+}
+
+/// Bit 18 on the worker's machine. PRESERVE: on an alg-2 stream, a CRC-32C permit equal to the worker's own CRC-32C
+/// matches, and the verdict's digest is the worker's own SHA-256. DENY: another CRC, or no own CRC (`on_permit`), is
+/// a digest mismatch; a SHA-256 permit on the alg-2 stream, and a CRC-32C permit on a SHA-256 stream, are refused by
+/// the binding.
+#[test]
+fn a_crc32c_permit_matches_only_the_workers_own_crc_on_an_alg_2_stream() {
+    let crc_stream = || body_received().with_digest_alg(exec::DIGEST_CRC32C);
+    let mut w = crc_stream();
+    match w.on_permit_with_crc32c(
+        &crc_permit(0xE306_9283),
+        &DIGEST,
+        Some(0xE306_9283),
+        &key(),
+        4,
+    ) {
+        PutStep::PersistVerdict(v) => assert_eq!(v.digest, DIGEST),
+        other => panic!("matched: {other:?}"),
+    }
+    let digest = |s: PutStep| {
+        matches!(
+            s,
+            PutStep::Abandon(AbandonReason::PermitMismatch(PermitFailure::Digest))
+        )
+    };
+    let refused = |s: PutStep| {
+        matches!(
+            s,
+            PutStep::Abandon(AbandonReason::PermitMismatch(PermitFailure::Refused(_)))
+        )
+    };
+    let mut w = crc_stream();
+    assert!(digest(w.on_permit_with_crc32c(
+        &crc_permit(1),
+        &DIGEST,
+        Some(0xE306_9283),
+        &key(),
+        4
+    )));
+    let mut w = crc_stream();
+    assert!(digest(w.on_permit(
+        &crc_permit(0xE306_9283),
+        &DIGEST,
+        &key(),
+        4
+    )));
+    let mut w = crc_stream();
+    assert!(refused(w.on_permit_with_crc32c(
+        &permit(10, DIGEST, &key()),
+        &DIGEST,
+        Some(1),
+        &key(),
+        4
+    )));
+    let mut w = body_received();
+    assert!(refused(w.on_permit_with_crc32c(
+        &crc_permit(7),
+        &DIGEST,
+        Some(7),
+        &key(),
+        4
+    )));
+}

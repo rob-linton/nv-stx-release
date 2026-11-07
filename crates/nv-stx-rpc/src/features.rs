@@ -45,11 +45,13 @@ impl Feature {
     pub const META_TIME_STATE: Feature = Feature(16);
     /// A CompleteMultipartUpload part list continued in `CompleteParts` EVENTs (§3.3, in place at 1.0).
     pub const EXEC_COMPLETE_CONTINUATION: Feature = Feature(17);
+    /// Permit digest algorithm CRC-32C (alg 2) for an unsigned PutObject with no SHA-256 checksum (§3.14 rule 14).
+    pub const PERMIT_CRC32C: Feature = Feature(18);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 19] = [
+    pub const ALL: [Feature; 20] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -68,6 +70,7 @@ impl Feature {
         Feature::META_POLICY_STATE,
         Feature::META_TIME_STATE,
         Feature::EXEC_COMPLETE_CONTINUATION,
+        Feature::PERMIT_CRC32C,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -102,6 +105,7 @@ impl Feature {
             15 => "meta.policy-state",
             16 => "meta.time-state",
             17 => "exec.complete-continuation",
+            18 => "permit.crc32c",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -120,8 +124,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-17 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_0003_FFFF);
+    /// Every registered bit (bits 0-18 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_0007_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {

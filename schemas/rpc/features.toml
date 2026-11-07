@@ -120,6 +120,12 @@ first_stage = "DEV-0"
 meaning = "A CompleteMultipartUpload part list continued in CompleteParts EVENTs (§3.3)"
 
 [[feature]]
+bit = 18
+name = "permit.crc32c"
+first_stage = "DEV-0"
+meaning = "Permit digest algorithm CRC-32C (alg 2) for an unsigned PutObject with no SHA-256 checksum (§3.14 rule 14)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"

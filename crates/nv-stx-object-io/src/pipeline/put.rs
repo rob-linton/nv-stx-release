@@ -272,6 +272,31 @@ impl PutReady {
             },
         )
     }
+
+    /// Guard G12 for a CRC-32C permit (SEAM-08 §3.14 rule 14, bit 18): the permit's `actual_len` must equal the
+    /// engine's own length, and its CRC-32C the worker's `received_crc32c`, the combine of the window CRC-32Cs the
+    /// worker verified over the bytes it received, in posting order. `None` is a mismatch, as for [`PutReady::verdict`].
+    /// The verdict's digest is still the engine's own SHA-256, the version's `payload_sha256`: a CRC-32C permit changes
+    /// what binds the lb's bytes to the worker's, never what the version records.
+    pub fn verdict_crc32c(
+        &self,
+        commit_id: CommitId,
+        permit_id: [u8; 16],
+        permit_actual_len: u64,
+        permit_crc32c: u32,
+        received_crc32c: u32,
+    ) -> Option<PermitVerdict> {
+        // SEAM-05 INV-IO-19: the worker matches its own length and the CRC of the bytes it verified, never the permit's
+        // word for them
+        (permit_actual_len == self.logical_length && permit_crc32c == received_crc32c).then_some(
+            PermitVerdict {
+                commit_id,
+                permit_id,
+                actual_len: self.logical_length,
+                digest: self.sha256,
+            },
+        )
+    }
 }
 
 /// One PUT's ingest. Not `Clone`; dropped on any error.

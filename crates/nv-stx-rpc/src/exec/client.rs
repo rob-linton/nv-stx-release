@@ -589,6 +589,11 @@ impl Operation {
             commit_id: &commit_id,
             total_len: total,
             issuer: &issuer,
+            // a self-check of the lb's own permit, as `issuer`: the worker holds the alg to its dispatch (bit 18)
+            digest_alg: permit
+                .digest
+                .as_ref()
+                .map_or(exec::DIGEST_SHA256, |d| d.alg),
         };
         // SEAM-08 INV-RPC-06: the permit binds the stream's namespace, commit, ExecutionRef and actual length
         permit::sign_permit(&mut permit, key).map_err(OrderError::Invalid)?;

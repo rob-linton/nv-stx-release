@@ -1484,7 +1484,8 @@ fn transport_plans() {
         ("credits 0", |p| p.initial_window_credits = 0, "BadCode", RpcStatus::ProtocolViolation),
         ("credits above u16", |p| p.initial_window_credits = 65_536, "BadCode", RpcStatus::ProtocolViolation),
         ("class outside 0x04", |p| p.class = 0x0301, "BadCode", RpcStatus::ProtocolViolation),
-        ("digest unknown", |p| p.digest_alg = 2, "BadCode", RpcStatus::ProtocolViolation),
+        // alg 2 is CRC-32C since bit 18; 3 is the first unknown one
+        ("digest unknown", |p| p.digest_alg = 3, "BadCode", RpcStatus::ProtocolViolation),
         ("release token on put", |p| p.release_token = vec![1], "Unexpected", RpcStatus::ProtocolViolation),
     ];
     for (what, m, name, status) in deny {
@@ -1773,6 +1774,7 @@ fn permit_binding_both_halves() {
         commit_id: &COMMIT,
         total_len: 5,
         issuer: &i,
+        digest_alg: DIGEST_SHA256,
     };
     assert!(validate_permit_binding(&permit(), &cx).is_ok());
     type M = fn(&mut FinalValidationPermit);
@@ -1819,6 +1821,7 @@ fn only_the_registered_auth_algorithm_is_accepted() {
         commit_id: &COMMIT,
         total_len: 5,
         issuer: &i,
+        digest_alg: DIGEST_SHA256,
     };
     let key = PermitKey::new(
         [0x6B; 16],
@@ -2026,4 +2029,133 @@ fn cancels() {
         validate_cancel(&c(1, None, &"x".repeat(257))).map_err(ExecError::name),
         Err("Length")
     );
+}
+
+fn evidence_with(headers: &[(&str, &str)]) -> OriginalRequestEvidence {
+    let mut ev = dispatch(false).evidence.expect("evidence");
+    for (n, v) in headers {
+        ev.signed_header_names.push(n.as_bytes().to_vec());
+        ev.signed_header_values.push(v.as_bytes().to_vec());
+    }
+    ev
+}
+
+/// Bit 18's eligibility rule over the forwarded evidence. PRESERVE: `UNSIGNED-PAYLOAD` with no trailer, and
+/// `STREAMING-UNSIGNED-PAYLOAD-TRAILER` naming CRC-32C or CRC-32 (any case). DENY: a signed single-shot payload, signed
+/// chunks (with or without a trailer), a SHA-256 trailer (alone or in a list), a signed `x-amz-checksum-sha256`, an
+/// unsigned trailer mode with no signed `x-amz-trailer`, `UNSIGNED-PAYLOAD` with a trailer, and no signed
+/// `x-amz-content-sha256` at all.
+#[test]
+fn crc32c_eligibility_both_halves() {
+    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let mode = "x-amz-content-sha256";
+    let unsigned_trailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
+    #[rustfmt::skip]
+    let allow: &[&[(&str, &str)]] = &[
+        &[(mode, "UNSIGNED-PAYLOAD")],
+        &[(mode, unsigned_trailer), ("x-amz-trailer", "x-amz-checksum-crc32c")],
+        &[(mode, unsigned_trailer), ("X-Amz-Trailer", " x-amz-checksum-CRC32 ")],
+    ];
+    #[rustfmt::skip]
+    let deny: &[&[(&str, &str)]] = &[
+        &[(mode, sha)],
+        &[(mode, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD")],
+        &[(mode, "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"), ("x-amz-trailer", "x-amz-checksum-crc32c")],
+        &[(mode, unsigned_trailer), ("x-amz-trailer", "x-amz-checksum-sha256")],
+        &[(mode, unsigned_trailer), ("x-amz-trailer", "x-amz-checksum-crc32c, x-amz-checksum-SHA256")],
+        &[(mode, unsigned_trailer), ("x-amz-trailer", "")],
+        &[(mode, "UNSIGNED-PAYLOAD"), ("x-amz-checksum-sha256", "AAAA")],
+        &[(mode, unsigned_trailer)],
+        &[(mode, "UNSIGNED-PAYLOAD"), ("x-amz-trailer", "x-amz-checksum-crc32c")],
+        &[],
+    ];
+    for h in allow {
+        assert!(crc32c_digest_eligible(&evidence_with(h)), "{h:?}");
+    }
+    for h in deny {
+        assert!(!crc32c_digest_eligible(&evidence_with(h)), "{h:?}");
+    }
+}
+
+/// Bit 18 at the worker (nv-stx condition 1). PRESERVE: a PutObject dispatch declaring CRC-32C with unsigned evidence
+/// and bit 18 in `required`, on a session that negotiated it, is valid. DENY on the same fixture: a signed payload's
+/// evidence (`Inconsistent`, the worker refuses whatever the lb decided); CRC-32C on an UploadPart (`Inconsistent`);
+/// bit 18 not in `required` (`Inconsistent`); bit 18 required on a session that did not negotiate it
+/// (`RequiredFeatureUnknown`).
+#[test]
+fn a_crc32c_dispatch_needs_bit_18_a_put_and_unsigned_evidence() {
+    let with_18 = negotiated().with(Feature::PERMIT_CRC32C);
+    let crc_put = |headers: &[(&str, &str)]| {
+        let mut e = put();
+        e.required = Some(with_18.into());
+        let d = dmut(&mut e);
+        d.transport.as_mut().expect("plan").digest_alg = DIGEST_CRC32C;
+        d.evidence = Some(evidence_with(headers));
+        e
+    };
+    let unsigned = [("x-amz-content-sha256", "UNSIGNED-PAYLOAD")];
+    let ok = crc_put(&unsigned);
+    assert!(matches!(
+        validate_envelope(&ok, with_18),
+        Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+    ));
+    let name =
+        |e: &Envelope, n: FeatureSet| validate_envelope(e, n).map(|_| ()).map_err(|x| x.name());
+    // a signed payload: its digest stays SHA-256
+    let signed = crc_put(&[(
+        "x-amz-content-sha256",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    )]);
+    assert_eq!(name(&signed, with_18), Err("Inconsistent"));
+    // the same signed request on SHA-256 is fine
+    let mut sha = signed.clone();
+    dmut(&mut sha).transport.as_mut().expect("plan").digest_alg = DIGEST_SHA256;
+    assert_eq!(name(&sha, with_18), Ok(()));
+    // bit 18 not required
+    let mut unrequired = ok.clone();
+    unrequired.required = Some(negotiated().into());
+    assert_eq!(name(&unrequired, with_18), Err("Inconsistent"));
+    // required but not negotiated
+    assert_eq!(name(&ok, negotiated()), Err("RequiredFeatureUnknown"));
+    // an UploadPart keeps SHA-256 (validate_plan)
+    let mut p = plan(false);
+    p.digest_alg = DIGEST_CRC32C;
+    assert_eq!(
+        validate_plan(&p, TargetKind::Part).map_err(ExecError::name),
+        Err("Inconsistent")
+    );
+    assert!(validate_plan(&p, TargetKind::Put).is_ok());
+}
+
+/// The permit's digest algorithm is the dispatch's (bit 18). PRESERVE: a CRC-32C permit with a 4-byte value binds under
+/// a CRC-32C context. DENY: the same permit under a SHA-256 context, and a SHA-256 permit under a CRC-32C one
+/// (`PermitBinding`); a CRC-32C value of 32 bytes (`Length`); alg 3 (`BadCode`).
+#[test]
+fn the_permit_digest_alg_is_the_dispatchs() {
+    let (s, x, i) = (scope(), exec_ref(), peer());
+    let cx = |alg| PermitContext {
+        scope: &s,
+        exec: &x,
+        commit_id: &COMMIT,
+        total_len: 5,
+        issuer: &i,
+        digest_alg: alg,
+    };
+    let mut crc = permit();
+    crc.digest = Some(Digest {
+        alg: DIGEST_CRC32C,
+        value: vec![0xE3, 0x06, 0x92, 0x83],
+    });
+    assert!(validate_permit_binding(&crc, &cx(DIGEST_CRC32C)).is_ok());
+    let name = |p: &FinalValidationPermit, alg| {
+        validate_permit_binding(p, &cx(alg)).map_err(ExecError::name)
+    };
+    assert_eq!(name(&crc, DIGEST_SHA256), Err("PermitBinding"));
+    assert_eq!(name(&permit(), DIGEST_CRC32C), Err("PermitBinding"));
+    let mut long = crc.clone();
+    long.digest.as_mut().expect("digest").value = vec![0xEE; 32];
+    assert_eq!(name(&long, DIGEST_CRC32C), Err("Length"));
+    let mut unknown = crc;
+    unknown.digest.as_mut().expect("digest").alg = 3;
+    assert_eq!(name(&unknown, 3), Err("BadCode"));
 }

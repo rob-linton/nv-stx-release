@@ -200,6 +200,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             pins: pins(c.decided, c.header.config_generation.get()),
             // SEAM-14 INV-AUZ-68: the accepted decision's guard set, exactly as accepted
             policy_guards: accepted.guard_bytes().to_vec(),
+            digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
         };
         let target = px::BucketTarget {
             op: px::BUCKET_OP_CREATE,
@@ -311,6 +312,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             pins: decided_pins(d.decided, d.header.config_generation.get()),
             // SEAM-14 INV-AUZ-68: the accepted decision's guard set, exactly as accepted
             policy_guards: d.decided.accepted.guard_bytes().to_vec(),
+            digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
         };
         let target = px::BucketTarget {
             op: target_op,
