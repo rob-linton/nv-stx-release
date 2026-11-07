@@ -600,7 +600,14 @@ impl Lane {
             rh.segment_generation = h.segment_generation;
             rh.record_sequence = seq;
             block_crcs_into(r.payload, h.check_block_size, &mut self.crcs)?;
-            let payload_crc = crc32c(r.payload);
+            // one CRC pass per record: payload_crc32c (the CRC32C of the whole payload, §3.8) is combined from the
+            // block table just computed over the same bytes, not a second pass over a payload gone cold by now (a
+            // batch gathers several 4 MiB records); the value is identical, and a full read still checks it with its
+            // own pass over the bytes
+            let payload_crc = crc32c_of_blocks(&self.crcs, u64::from(h.check_block_size), stored)
+                .ok_or(FormatError::LengthOverflow(
+                "block table does not tile the payload",
+            ))?;
             let prefix_crc = encode_record_prefix_into(rh, &self.crcs, reg, &mut self.one_prefix)?;
             let prefix_len = self.one_prefix.len();
             let span = span_len(

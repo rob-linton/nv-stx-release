@@ -173,6 +173,14 @@ fn t1_round_trip_at_the_size_edges() {
         assert_eq!(l, r.locator);
         l.check_segment(reader.header()).unwrap();
         assert_eq!(r.stored_length, p.len() as u64);
+        // the receipt's payload CRC (combined from the block table since the lane makes one CRC pass per record)
+        // equals the byte-table reference CRC of the caller's bytes: an oracle independent of crc-fast and the combine
+        assert_eq!(
+            r.payload_crc32c,
+            nv_stx_format::crc32c::crc32c_table(0, p),
+            "payload of {} bytes",
+            p.len()
+        );
         // full read (trailer and payload CRC checked)
         let mut all = vec![0u8; p.len()];
         reader
