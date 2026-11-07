@@ -25,6 +25,7 @@
 )]
 
 pub mod assemble;
+pub mod core_deb;
 pub mod digest;
 pub mod dsse;
 mod elf;
