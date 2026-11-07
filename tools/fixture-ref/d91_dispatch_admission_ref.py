@@ -101,13 +101,13 @@ def capability_binding(ns, generation, rng, op, worker_node, policy):
 
 
 def token(kind="ObjectRead", ops=OPS["READ"], ns=NS_A, cap_id=CAP_ID, generation=GEN, rng=(0, 1024), op=OP_GET,
-          worker_node=WORKER_NODE, policy=POLICY, principal=PRINCIPAL):
+          worker_node=WORKER_NODE, policy=POLICY, principal=PRINCIPAL, ttl=30000):
     header = u16(0x1401) + u16(1)
     header += u8(1) + u8(KIND[kind]) + u16(0)                    # version, kind, flags (not renewable)
     header += cap_id + u8(0)                                     # capability_id, parent: None
     header += instance_ref(0x29, 1)                              # issuer (the lb kernel)
     header += instance_ref(0x28, 3) + DEVICE                     # holder: instance, device context digest
-    header += u32(KEY_ID) + u64(0) + u32(30000)                  # session_key_id, issued_at_ms, ttl_ms
+    header += u32(KEY_ID) + u64(0) + u32(ttl)                    # session_key_id, issued_at_ms, ttl_ms
     body = u16(0x1402) + u16(1)
     body += capability_binding(ns, generation, rng, op, worker_node, policy)
     body += principal                                            # principal
@@ -168,6 +168,9 @@ def render():
         "token-get-a=" + token().hex(),
         "token-get-b=" + token(ns=NS_B).hex(),
         "token-put-stage-a=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT).hex(),
+        # the lb's 5 s object-token TTL (DATA_TOKEN_TTL_MS; SeenTable rate fix, 7 Nov 2026)
+        "token-put-stage-a-ttl5s=" + token(kind="ObjectStage", ops=OPS["STAGE"] | OPS["PUBLISH"], op=OP_PUT,
+                                            ttl=5000).hex(),
         "token-get-a-cap2=" + token(cap_id=CAP_ID2).hex(),
         "token-get-a-gen2=" + token(generation=GEN2).hex(),
         "token-get-a-worker-other=" + token(worker_node=WORKER_OTHER_NODE).hex(),
@@ -208,6 +211,12 @@ def render():
         "token-principal-create-b=" + bucket_token(ns=NS_B, op=OP_CREATE_PRINCIPAL, create_principal=True).hex(),
         "token-principal-create-a-principal-other="
         + bucket_token(op=OP_CREATE_PRINCIPAL, create_principal=True, principal=PRINCIPAL_OTHER).hex(),
+        # B3 (SEAM-02 §3.13): A's ObjectRead GET of the current version, unresolved (all-zero generation), range
+        # [0, 2^64 - 1); and an ObjectDelete token carrying the same zero generation, which every non-ObjectRead decoder
+        # refuses
+        "token-get-a-unresolved=" + token(generation=bytes(16), rng=(0, 2**64 - 1)).hex(),
+        "token-delete-a-unresolved=" + token(kind="ObjectDelete", ops=OPS["DELETE"], op=OP_DELETE,
+                                             generation=bytes(16)).hex(),
     ]
     return "\n".join(lines) + "\n"
 

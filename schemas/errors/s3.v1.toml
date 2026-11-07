@@ -567,3 +567,16 @@ message        = "The bucket policy document is malformed or exceeds its bound."
 status         = "active"
 since          = "1.0"
 source         = "[PROPOSED] SEAM-07 §3.23 ordinal 41 (WP-D0-17 PR-2, lane nv-stx7): a PutBucketPolicy document outside the SEAM-14 §3.13 grammar, or empty or over 20 KiB"
+
+[[code]]
+name           = "S3_COPY_SOURCE_RANGE_INVALID"
+ordinal        = 42
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "s3.copy_source_range_invalid"
+message        = "The x-amz-copy-source-range is not of the form bytes=first-last or is not within the source object."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-07 §3.23 ordinal 42 (S4.6, lane nv-stx8; the §3.23 row is owed in the daily docs PR): an UploadPartCopy x-amz-copy-source-range of another form than bytes=first-last with first <= last, or one reaching past the source's end; 400 InvalidArgument by the kind's default, as AWS answers (MinIO answers the same, but 416 InvalidRange for a first byte past the end)"

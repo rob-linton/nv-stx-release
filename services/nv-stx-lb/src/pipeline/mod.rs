@@ -66,6 +66,7 @@ pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
 mod list_buckets;
+mod md5x;
 mod mpl_list;
 mod multipart;
 mod relay;
@@ -114,13 +115,16 @@ pub(crate) use endpoint::EndpointDirectory;
 /// PutBucketVersioning stays 501 (`versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved`).
 /// UploadPartCopy likewise (S4.6, pilot): its oracle is CP-021's `upload_part_copy_args`, and it is relayed as a GET of
 /// the source's range and an UploadPart of the bytes (`copy::part_copy`), never normalized as one operation.
-pub(crate) const SERVED: [S3OperationId; 26] = [
+/// ListObjects v1 likewise (WP-D3-02): its oracle is CP-021's `list_v1_args`, and it is answered over the same head scan
+/// as ListObjectVersions (`list_versions`), never relayed.
+pub(crate) const SERVED: [S3OperationId; 27] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
+    S3OperationId::ListObjects,
     S3OperationId::HeadBucket,
     S3OperationId::GetBucketLocation,
     S3OperationId::GetBucketVersioning,
@@ -490,13 +494,19 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // Per SEAM-07 §3.12 and §3.13, so is the ListObjectVersions query (a malformed version-id-marker included);
         // boxed, so it does not grow every request's future (clippy::large_futures)
-        let versions_args = if p.op() == S3OperationId::ListObjectVersions {
-            match nv_stx_cp_021_s3::versions::versions_args(&p) {
+        // ListObjects v1's too (WP-D3-02): the same head page, its `marker` held as the key marker
+        let versions_args = match p.op() {
+            S3OperationId::ListObjectVersions => {
+                match nv_stx_cp_021_s3::versions::versions_args(&p) {
+                    Ok(a) => Some(Box::new(a)),
+                    Err(e) => return fail(e, Stage::Parse),
+                }
+            }
+            S3OperationId::ListObjects => match nv_stx_cp_021_s3::list_v1::list_v1_args(&p) {
                 Ok(a) => Some(Box::new(a)),
                 Err(e) => return fail(e, Stage::Parse),
-            }
-        } else {
-            None
+            },
+            _ => None,
         };
         // Per SEAM-07 §3.15, the multipart listings' queries are refused, like LIST's, before any metadata call
         let mpl_args = match p.op() {
@@ -926,9 +936,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::List),
                     };
                 }
-                // 8a''. ListObjectVersions: the same head scan, read-only, no capability; never relayed
+                // 8a''. ListObjectVersions and ListObjects v1: the same head scan, read-only, no capability; never
+                // relayed
                 if let Some(args) = versions_args.as_deref() {
                     let v = list::Versions {
+                        v1: p.op() == S3OperationId::ListObjects,
                         scope: *authority.scope(),
                         bucket_name: bucket,
                         args,

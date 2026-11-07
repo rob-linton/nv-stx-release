@@ -1090,6 +1090,10 @@ impl MetadataAuthority for TikvAuthority {
             public_version,
             kind,
             payload_sha256: v.payload_digest(),
+            // B3: the response headers a worker that resolves Current itself reports; None for a delete marker
+            etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
+            content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
+            committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
             manifest_root: v.manifest_root,
             logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
             owner_tenant: t,

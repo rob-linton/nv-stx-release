@@ -1807,6 +1807,12 @@ pub struct VersionRecordView {
     /// ObjectVersion `payload_sha256` (§3.6.11 R19, 0.24): the recorded whole-object SHA-256, `None` when the version
     /// records none. The reader checks it on whole-object GETs only (SEAM-05).
     pub payload_sha256: Option<[u8; 32]>,
+    /// B3: ObjectVersion `etag` (field 8), `content_type` (field 10) and `committed_at_ns` (field 6), the response
+    /// headers a worker that resolves the version itself reports in SEAM-08 `HeadConfirm`; all `None` for a delete
+    /// marker.
+    pub etag: Option<Vec<u8>>,
+    pub content_type: Option<Vec<u8>>,
+    pub committed_at_ns: Option<i64>,
     pub owner_tenant: TenantId,
     pub owner_namespace: NamespaceId,
 }
@@ -2350,6 +2356,9 @@ fn version_view(
         manifest_root: v.manifest_root.clone(),
         logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
         payload_sha256: v.payload_digest(),
+        etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
+        content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
+        committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
         owner_tenant: scope.tenant,
         owner_namespace: scope.namespace,
     })

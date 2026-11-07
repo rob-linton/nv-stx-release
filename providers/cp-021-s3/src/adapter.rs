@@ -218,6 +218,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
         Op::ListObjectsV2 => S3OperationId::ListObjectsV2,
+        Op::ListObjects => S3OperationId::ListObjects,
         Op::ListObjectVersions => S3OperationId::ListObjectVersions,
         Op::PutObject => S3OperationId::PutObject,
         Op::CopyObject => S3OperationId::CopyObject,
@@ -673,7 +674,8 @@ pub struct PartCopy {
 ///
 /// # Errors
 /// As [`copy_object_args`], plus [`upload_id`]'s and `S3_URI_INVALID` for a part number outside 1-10,000;
-/// `DM_RANGE_INVALID` for a range of any other form; `S3_SIGNATURE_MISMATCH` (403) for a range outside
+/// `S3_COPY_SOURCE_RANGE_INVALID` (400 `InvalidArgument`) for a range of any other form; `S3_SIGNATURE_MISMATCH` (403)
+/// for a range outside
 /// `SignedHeaders`.
 pub fn upload_part_copy_args(req: &ParsedRequest<'_>) -> Result<PartCopy, S3Error> {
     target(req)?;
@@ -715,7 +717,7 @@ pub fn upload_part_copy_args(req: &ParsedRequest<'_>) -> Result<PartCopy, S3Erro
             }
             Some(copy_range(v)?)
         }
-        Err(()) => return Err(fail(dm::DM_RANGE_INVALID)),
+        Err(()) => return Err(fail(codes::S3_COPY_SOURCE_RANGE_INVALID)),
     };
     let if_match = if_match_header(req, b"x-amz-copy-source-if-match")?;
     if if_match.is_some() && !auth.is_signed(b"x-amz-copy-source-if-match") {
@@ -743,9 +745,10 @@ fn part_copy_header_unsupported(name: &[u8]) -> bool {
         || name.eq_ignore_ascii_case(b"x-amz-storage-class")
 }
 
-/// `x-amz-copy-source-range: bytes=a-b`, `a ≤ b`, as `(a, b)`; any other form is `DM_RANGE_INVALID`.
+/// `x-amz-copy-source-range: bytes=a-b`, `a ≤ b`, as `(a, b)`; any other form is `S3_COPY_SOURCE_RANGE_INVALID`
+/// (400 `InvalidArgument`, as AWS and MinIO answer it).
 fn copy_range(v: &[u8]) -> Result<(u64, u64), S3Error> {
-    let bad = || fail(dm::DM_RANGE_INVALID);
+    let bad = || fail(codes::S3_COPY_SOURCE_RANGE_INVALID);
     let num = |s: &[u8]| -> Option<u64> {
         if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
             return None;
@@ -1871,6 +1874,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 body: Vec::new(),
             },
             SuccessOutcome::ListObjectsV2 { document }
+            | SuccessOutcome::ListObjects { document }
             | SuccessOutcome::ListObjectVersions { document }
             | SuccessOutcome::ListMultipartUploads { document }
             | SuccessOutcome::ListParts { document } => {

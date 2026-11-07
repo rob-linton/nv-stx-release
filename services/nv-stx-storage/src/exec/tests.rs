@@ -27,8 +27,9 @@ use nv_stx_rpc::exec::{ExecRequest, validate_envelope};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::proto::envelope::Body;
 use nv_stx_types::context::{
-    AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
-    EndpointBinding, ObjectTargetClaim, OperationCode, ResolvedVersionClaim, StorageFormatVersion,
+    AccessClass, AdmissionRef, BoundGeneration, BucketContext, BucketEncryptionSummary,
+    EncryptionSummary, EndpointBinding, ObjectTargetClaim, OperationCode, ResolvedVersionClaim,
+    StorageFormatVersion,
 };
 use nv_stx_types::generation::{
     AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
@@ -159,6 +160,17 @@ fn lb_authority(n: u8) -> AuthenticatedNamespaceAuthority {
 
 /// The lb's claim for namespace `n`, bucket `b`, key `key`, request `req`, as it crossed the wire.
 fn lb_claim_for(n: u8, b: u8, key: &[u8], req: u8) -> ContextClaim {
+    lb_claim_ranged(n, b, key, req, ByteRange::new(0, 1024))
+}
+
+/// `lb_claim_for` with its authorized range; B3's unresolved GET has none (the lb does not know the length).
+fn lb_claim_ranged(
+    n: u8,
+    b: u8,
+    key: &[u8],
+    req: u8,
+    authorized_range: Option<ByteRange>,
+) -> ContextClaim {
     let parts = RequestParts {
         request_id: tid(req),
         target_scope: ns(n),
@@ -175,7 +187,7 @@ fn lb_claim_for(n: u8, b: u8, key: &[u8], req: u8) -> ContextClaim {
             key: ObjectKey::from_wire_bytes(key).unwrap(),
             selector: PublicVersionSelector::Current,
         }),
-        authorized_range: ByteRange::new(0, 1024),
+        authorized_range,
         writer: None,
         placement: None,
         deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
@@ -208,6 +220,8 @@ struct MapAuthority {
     /// test can commit a version after an admission (plan §6.2).
     versions: Mutex<HashMap<VersionAt, (VersionKind, CommitId)>>,
     fail_versions: bool,
+    /// B3: the verdict of an unresolved GET's guard re-read (`None`: no re-read owed, `Ok(true)`).
+    guards_live: Option<Result<bool, ReadFailed>>,
     reads: AtomicUsize,
 }
 
@@ -246,6 +260,9 @@ impl ExecAuthority for MapAuthority {
             return after;
         }
         self.guards.get(&(*s, b)).copied().ok_or(ReadFailed)
+    }
+    fn guards_live(&self) -> Result<bool, ReadFailed> {
+        self.guards_live.unwrap_or(Ok(true))
     }
     fn writer_fence(
         &self,
@@ -424,6 +441,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
             key: KEY.to_vec(),
             generation: raw(GEN).to_vec(),
             range: None,
+            ..px::ReadTarget::default()
         })
     };
     px::Dispatch {
@@ -615,10 +633,8 @@ impl Fx {
         let Ok(ExecRequest::ReserveCredits(r)) = validate_envelope(&env, negotiated()) else {
             panic!("a valid ReserveCredits");
         };
-        // the authority is passed per call, as storage passes its per-Dispatch view
-        let live = self.live.clone();
-        let source: AuthoritySource<'_> = live.as_deref().map(|l| l as &dyn ExecAuthority);
-        self.s.reserve_credits(source, &env, r, at)
+        // D37 item 4: a reservation reads no authority; only the Dispatch does
+        self.s.reserve_credits(&env, r, at)
     }
 
     fn reserve(&mut self, n: u8, attempt: u32, at: Instant) -> u64 {
@@ -739,7 +755,7 @@ fn preserve_a_consistent_get_is_admitted() {
     assert_eq!(
         a.target,
         AdmittedTarget::Read {
-            generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap()
+            generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap().into()
         }
     );
     assert_eq!(
@@ -865,12 +881,101 @@ fn deny_0_no_authority_refuses_before_anything() {
         RpcStatus::AuthorityUnavailable,
         md::MD_AUTHORITY_UNAVAILABLE,
     );
-    // a reservation is refused the same way
-    let e = fx.reserve_class(A, 1, 1, fx.t0).unwrap_err();
-    assert_eq!(
-        (e.check, e.status),
-        (AdmitCheck::Authority, RpcStatus::AuthorityUnavailable)
+}
+
+/// D37 item 4 (XO ruling (a), condition 1): with no authority source, a reservation is granted (a local credit, no
+/// metadata read), its `Dispatch` is refused at row 0 before any work, and the grant it names goes back to the table at
+/// once (never redeemed: the refusal releases it). A Dispatch naming another session's grant releases nothing.
+#[test]
+fn deny_0_a_reserved_dispatch_is_refused_and_its_credit_returns() {
+    let credits = Arc::new(WorkerCredits::new(4, credits::GRANT_TTL));
+    let mut fx = Fx::from(Spec {
+        live: None,
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let mut other = Fx::from(Spec {
+        live: None,
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    // PRESERVE: the reservation is granted with metadata down
+    let g = fx.reserve(A, 1, fx.t0);
+    let foreign = other.reserve(A, 1, other.t0);
+    assert_eq!(credits.live(fx.t0), 2);
+    // DENY: its Dispatch is refused first, at row 0, and its credit returns to the table at once
+    let env = get(A, "token-get-a", g);
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Authority,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_AUTHORITY_UNAVAILABLE,
     );
+    assert_eq!(
+        credits.live(fx.at(1)),
+        1,
+        "the refused Dispatch's grant is back"
+    );
+    // DENY: a Dispatch naming another session's grant is refused and leaves that grant alone
+    let env = get(A, "token-get-a", foreign);
+    deny(
+        fx.admit(&env, fx.at(2)),
+        AdmitCheck::Authority,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    );
+    assert_eq!(
+        credits.live(fx.at(2)),
+        1,
+        "another session's grant is untouched"
+    );
+    // and an unused grant still expires after GRANT_TTL
+    assert_eq!(credits.live(other.t0 + credits::GRANT_TTL), 0);
+}
+
+/// D37 item 4 (XO condition 2): with metadata down, a peer's reserve-then-Dispatch loop never holds credits (each
+/// refused Dispatch returns its grant), and bare reservations without a Dispatch stop at the table's bound
+/// (`DECLINED_OVERLOAD`, never an eviction) and expire after `GRANT_TTL`.
+#[test]
+fn deny_0_reservations_with_metadata_down_stay_bounded() {
+    let cap = 8;
+    let credits = Arc::new(WorkerCredits::new(cap, credits::GRANT_TTL));
+    let mut fx = Fx::from(Spec {
+        live: None,
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let at = fx.at(1);
+    // the lb's pattern: reserve, then Dispatch; every one is granted and refused, and nothing accumulates
+    for attempt in 1..=u32::try_from(cap * 4).unwrap() {
+        let g = fx.reserve(A, attempt, at);
+        let mut env = get(A, "token-get-a", g);
+        set_attempt(&mut env, attempt);
+        deny(
+            fx.admit(&env, at),
+            AdmitCheck::Authority,
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        );
+        assert_eq!(credits.live(at), 0);
+    }
+    // bare reservations (no Dispatch) are bounded by the table and declined past it
+    let mut granted = 0;
+    for attempt in 1_000..1_000 + u32::try_from(cap * 2).unwrap() {
+        match fx.reserve_class(A, attempt, 1, at) {
+            Ok(_) => granted += 1,
+            Err(e) => assert_eq!(
+                (e.check, e.status),
+                (AdmitCheck::Credit, RpcStatus::DeclinedOverload)
+            ),
+        }
+        assert!(credits.live(at) <= cap);
+    }
+    assert_eq!(granted, cap);
+    // PRESERVE: past GRANT_TTL the unused grants have expired and a reservation is granted again
+    let later = at + credits::GRANT_TTL;
+    assert!(fx.reserve_class(A, 5_000, 1, later).is_ok());
+    assert_eq!(credits.live(later), 1);
 }
 
 /// Check 1: a scope outside the peer's namespaces, and a peer authorized for none (the kernel's form of a `Pool`
@@ -2113,6 +2218,111 @@ fn deny_pilot_delete_with_a_read_or_put_token() {
     assert_eq!(fx.s.dedupe_len(), 0);
     // PRESERVE on the same session: the unspent grant still admits the DELETE token
     admitted(fx.admit(&delete_with(A, "token-delete-a", g), fx.at(3)));
+}
+
+// =====================================================================================================================
+// B3: one metadata snapshot per GET. The lb sends an unresolved Current read; this worker resolves it (XO GO, SEAM-02)
+// =====================================================================================================================
+
+/// An unresolved GET in namespace A: no generation on the target, a context with no authorized range, and `token`.
+fn unresolved_get(token: &str, grant: u64) -> proto::Envelope {
+    let claim = lb_claim_ranged(A, BUCKET, KEY, REQUEST, None);
+    let mut env = get_with(A, &claim, v(token), grant);
+    target(&mut env).generation = Vec::new();
+    env
+}
+
+/// B3 PRESERVE: an unresolved GET with the unbound token is admitted as a Read of `UnresolvedCurrent`. DENY (1): the
+/// unbound token presented with a named generation; DENY (2): a resolved token presented for an unresolved read, and a
+/// DELETE token carrying the zero generation (refused at decode: only an ObjectRead body may be unbound). None of the
+/// refusals spends the grant.
+#[test]
+fn b3_an_unresolved_get_is_admitted_only_with_an_unbound_read_token() {
+    let mut fx = Fx::std();
+    let g = fx.reserve(A, 1, fx.t0);
+    // DENY (1): the unbound claim never reads a named version
+    let claim = lb_claim_ranged(A, BUCKET, KEY, REQUEST, None);
+    let named = get_with(A, &claim, v("token-get-a-unresolved"), g);
+    deny_capability(fx.admit(&named, fx.at(1)));
+    // DENY (2): a token bound to a generation never admits an unresolved read
+    deny_capability(fx.admit(&unresolved_get("token-get-a", g), fx.at(2)));
+    // DENY (2): the zero generation in a DELETE token is refused before step 5
+    let gw = reserve_write(&mut fx, A, 2);
+    let mut del = delete_with(A, "token-delete-a-unresolved", gw);
+    if let Some(Body::Dispatch(d)) = del.body.as_mut()
+        && let Some(px::target_identity::Kind::Delete(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+    {
+        t.generation = raw(GEN).to_vec();
+    }
+    deny_capability(fx.admit(&del, fx.at(3)));
+    assert_eq!(fx.s.dedupe_len(), 0);
+    // PRESERVE: the unbound token for the unresolved read, on the same unspent grant
+    let a = admitted(fx.admit(&unresolved_get("token-get-a-unresolved", g), fx.at(4)));
+    assert_eq!(
+        a.target,
+        AdmittedTarget::Read {
+            generation: BoundGeneration::UnresolvedCurrent
+        }
+    );
+    assert_eq!(
+        a.capability.body().binding.generation,
+        BoundGeneration::UnresolvedCurrent
+    );
+}
+
+/// B3 (pilot review H1; SEAM-14 INV-AUZ-29): an unresolved GET reads only while its decision's guard pairs are current
+/// where this worker re-read them (the lb made no ResolveRead). DENY: a moved guard is refused as stale at step 6, and a
+/// failed re-read as dependency-unavailable (never stale); neither spends the grant. PRESERVE: current guards admit.
+#[test]
+fn b3_an_unresolved_get_is_refused_when_its_guards_moved() {
+    for (live, want) in [
+        (
+            Ok(false),
+            Some((RpcStatus::StaleGeneration, auz::AUZ_STALE_GENERATION)),
+        ),
+        (
+            Err(ReadFailed),
+            Some((
+                RpcStatus::AuthorityUnavailable,
+                auz::AUZ_DEPENDENCY_UNAVAILABLE,
+            )),
+        ),
+        (Ok(true), None),
+    ] {
+        let mut fx = Fx::from(Spec {
+            live: Some(live_with(|m| m.guards_live = Some(live))),
+            ..spec()
+        });
+        let g = fx.reserve(A, 1, fx.t0);
+        let r = fx.admit(&unresolved_get("token-get-a-unresolved", g), fx.at(1));
+        match want {
+            Some((status, code)) => {
+                deny(r, AdmitCheck::Capability, status, code);
+                assert_eq!(fx.s.dedupe_len(), 0, "{live:?}: nothing recorded");
+            }
+            None => {
+                admitted(r);
+            }
+        }
+    }
+}
+
+/// B3: the If-Match comparison is the lb's (strong, byte-exact, quotes stripped from the stored ETag, weak never
+/// matches), and HeadConfirm's Content-Type bound is the read plan's. `serve` exists in a bed-config-source build only.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn b3_if_match_and_content_type_bound() {
+    use super::serve::etag_matches;
+    assert!(etag_matches(b"\"abc\"", b"abc"));
+    assert!(etag_matches(b"abc", b"abc"));
+    assert!(!etag_matches(b"\"abc\"", b"abd"));
+    assert!(!etag_matches(b"\"abc\"", b"\"abc\""));
+    assert!(!etag_matches(b"W/\"abc\"", b"W/\"abc\""));
+    assert_eq!(
+        nv_stx_rpc::exec::MAX_CONTENT_TYPE,
+        nv_stx_metadata::lb_adapter::CONTENT_TYPE_MAX
+    );
 }
 
 // =====================================================================================================================

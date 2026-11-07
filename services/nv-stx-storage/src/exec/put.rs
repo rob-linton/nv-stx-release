@@ -920,7 +920,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         // SEAM-14 INV-AUZ-64: step 5 compares PutTarget.generation, never the token's
         let facts = RequestFacts {
             object: &object,
-            generation: self.req.generation,
+            generation: self.req.generation.into(),
             range,
             operation: self.ctx.operation(),
             ops: CapOps::PUBLISH,

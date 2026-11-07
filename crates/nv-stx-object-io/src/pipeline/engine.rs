@@ -90,8 +90,62 @@ pub struct GetRequest {
     pub key: ObjectKey,
     /// The version.
     pub version: VersionSelector,
-    /// The authorized range, if ranged; resolved against the version's length at read time.
-    pub range: Option<ByteRange>,
+    /// The range asked for, resolved against the version's length at read time.
+    pub range: ReadRange,
+}
+
+/// The bytes a GET asks for, before the version's length is known (B3: the worker resolves the version itself, so an
+/// S3 `Range` header that needs the length, SEAM-07 §3.11, is resolved here, at read time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadRange {
+    /// The whole object.
+    Whole,
+    /// Exactly these bytes; refused unless non-empty and within the length.
+    Exact(ByteRange),
+    /// `bytes=first-last` (`last` inclusive, clamped to the last byte) or `bytes=first-`; refused when `first` is past
+    /// the last byte, or `last < first`.
+    From {
+        /// The first byte.
+        first: u64,
+        /// The last byte, inclusive; `None` is the end of the object.
+        last: Option<u64>,
+    },
+    /// `bytes=-n`: the last `n` bytes (all of them when `n` is larger); refused for `n == 0` or an empty object.
+    Suffix(u64),
+}
+
+impl From<Option<ByteRange>> for ReadRange {
+    fn from(r: Option<ByteRange>) -> Self {
+        r.map_or(Self::Whole, Self::Exact)
+    }
+}
+
+impl ReadRange {
+    /// The served range for a version of `length` bytes, or `None` when the ask is unsatisfiable (S3 416).
+    pub fn resolve(self, length: u64) -> Option<ByteRange> {
+        match self {
+            Self::Whole => ByteRange::new(0, length),
+            Self::Exact(r) => (!r.is_empty() && r.end_exclusive() <= length).then_some(r),
+            Self::From { first, last } => {
+                let end = length.checked_sub(1)?;
+                let last = match last {
+                    Some(l) if l < first => return None,
+                    Some(l) => l.min(end),
+                    None => end,
+                };
+                if first > end {
+                    return None;
+                }
+                ByteRange::new(first, last.checked_add(1)?)
+            }
+            Self::Suffix(n) => {
+                if n == 0 || length == 0 {
+                    return None;
+                }
+                ByteRange::new(length.saturating_sub(n), length)
+            }
+        }
+    }
 }
 
 /// How an admitted PUT is cut into records: `count` records, each `record_size` long except the last, which is

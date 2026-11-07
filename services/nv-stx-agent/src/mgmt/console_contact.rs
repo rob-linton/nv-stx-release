@@ -1,0 +1,559 @@
+//! The card's one outbound console call of slice 2a: the SEAM-23 §3.4.2 device-authorization create (WP-D0-09 slice
+//! 2a; MASTER_PLAN §9.4.19 task 1).
+//!
+//! SEAM-12 E-01 is widened to this pre-authentication call on `console.api` (owner ruling G4 of 7 November 2026), on
+//! these conditions, all enforced here:
+//! - **Exact allowlist** by method and path ([`check_route`]): `POST /v1/system/device-authorizations` and `POST
+//!   /v1/system/device-authorizations/{dz}/redeem` (declared; redeem lands with slice 2b). Anything else is refused
+//!   before a socket is opened.
+//! - **TLS** ([`nv_stx_identity::tls::console::console_client_config`]): TLS 1.3 only, no 0-RTT, no resumption, the SNI
+//!   and the leaf's SAN are the pinned `console_identity`, the pinned anchor must be in the presented chain, the SPKI
+//!   pin is checked when present, and no system root is ever consulted.
+//! - **HTTP**: one HTTP/1.1 request with `Connection: close`; no redirect is followed (a `3xx` is a refusal), no
+//!   `HTTP(S)_PROXY` variable is read (the agent never reads the environment for a dial), chunked responses are
+//!   refused, the response is capped at [`MAX_RESPONSE`] in a [`Zeroizing`] buffer, connect and the whole exchange have
+//!   deadlines, and nothing is retried (SEAM-20 §3.10: the operator retries the register with the same key).
+//! - **Secrets**: the response body is never logged and never put on an argv; the `device_code` goes from the buffer
+//!   straight into a [`DeviceCode`] (zeroized, `Debug` redacted).
+//!
+//! Refusals (owner ruling G3): a TLS anchor, SPKI or chain failure is `ID_CERT_CHAIN_INVALID`, an expired leaf
+//! `ID_CERT_EXPIRED`, a SAN or 201 identity mismatch `CON_WRONG_CONSOLE`, a 201 whose `binding_generation` is not the
+//! card's g `CON_OWNER_CONFLICT`, a `verification_uri` off `console_url`'s https origin `CON_WRONG_CONSOLE`. A console
+//! problem passes through only for the [`PASSTHROUGH`] codes; anything else is `ERR_DEPENDENCY_UNAVAILABLE`.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use nv_stx_errors::{ErrorCode, con, err, id};
+use nv_stx_identity::keystore::Zeroizing;
+use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
+use nv_stx_types::id::{ConsoleId, DeviceAuthorizationId, EnrollmentClaimId, NodeId, RequestId};
+use rustls::pki_types::ServerName;
+use rustls::{CertificateError, Error as TlsError};
+use serde::Deserialize;
+use serde::de::{self, Deserializer, Visitor};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+/// The device-authorization create route (SEAM-23 §3.4.2).
+pub(crate) const CREATE_PATH: &str = "/v1/system/device-authorizations";
+/// The request schema of the create body.
+pub(crate) const CREATE_SCHEMA: &str = "nv-stx.device-authorization-request.v1";
+/// The largest response read (bytes, head and body).
+pub(crate) const MAX_RESPONSE: usize = 16 * 1024;
+/// The connect deadline.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The whole exchange's deadline (connect, handshake, request and response).
+pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The console problems a register passes through (owner ruling G3); every other one is `ERR_DEPENDENCY_UNAVAILABLE`.
+pub(crate) const PASSTHROUGH: [ErrorCode; 6] = [
+    con::CON_FINGERPRINT_MISMATCH,
+    con::CON_WRONG_CONSOLE,
+    con::CON_OWNER_CONFLICT,
+    con::CON_ENROLLMENT_BUDGET_EXHAUSTED,
+    con::CON_SCHEMA_UNSUPPORTED,
+    id::ID_KEY_POSSESSION_FAILED,
+];
+
+const USER_CODE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// The console's device polling credential: 32 bytes, zeroized on drop, never displayed (SEAM-23 INV-CON-05).
+pub(crate) struct DeviceCode(Zeroizing<[u8; 32]>);
+
+impl DeviceCode {
+    /// The raw bytes (sealed at once, R-S1).
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-18 INV-TEL-07: the device polling credential has no telemetry form
+        f.write_str("DeviceCode(<redacted>)")
+    }
+}
+
+impl<'de> Deserialize<'de> for DeviceCode {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = DeviceCode;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("32 bytes in unpadded base64url")
+            }
+            // the text is read where serde_json found it (the zeroized response buffer) and never copied to a String
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<DeviceCode, E> {
+                unb64url_32(s)
+                    .map(DeviceCode)
+                    .ok_or_else(|| E::custom("device_code is not 32 bytes of base64url"))
+            }
+        }
+        d.deserialize_str(V)
+    }
+}
+
+/// The create request the card sends (SEAM-23 §3.4.2 fields; `device_hint`, `agent`, `prior_binding` and the optional
+/// grants are absent in slice 2a: a `console_pairing` claim carries no prior binding).
+pub(crate) struct CreateRequest {
+    pub(crate) request_id: RequestId,
+    pub(crate) node_id: NodeId,
+    pub(crate) key_epoch: u64,
+    pub(crate) csr_der: Vec<u8>,
+    pub(crate) request_nonce: Zeroizing<[u8; 32]>,
+    pub(crate) binding_floor: u64,
+    /// The `nvfp1:` display form.
+    pub(crate) fingerprint: String,
+    pub(crate) expected_console_identity: String,
+    pub(crate) requested_actions: Vec<&'static str>,
+    pub(crate) claim_ref: EnrollmentClaimId,
+}
+
+impl CreateRequest {
+    fn body(&self) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+        let v = serde_json::json!({
+            "schema": CREATE_SCHEMA,
+            "request_id": self.request_id.to_text(),
+            "node_id": self.node_id.to_text(),
+            "key_epoch": self.key_epoch,
+            "csr_der_b64": b64(&self.csr_der),
+            "request_nonce_b64": b64(&self.request_nonce[..]),
+            "binding_floor": self.binding_floor,
+            "fingerprint": self.fingerprint,
+            "expected_console_identity": self.expected_console_identity,
+            "requested_actions": self.requested_actions,
+            "claim_ref": self.claim_ref.to_text(),
+        });
+        serde_json::to_vec(&v)
+            .map(Zeroizing::new)
+            .map_err(|_| err::ERR_INTERNAL)
+    }
+}
+
+/// A checked `201` (SEAM-23 §3.4.2): the display fields and the secret the card seals.
+#[derive(Debug)]
+pub(crate) struct Authorized {
+    pub(crate) dz: DeviceAuthorizationId,
+    pub(crate) user_code: String,
+    pub(crate) verification_uri: String,
+    pub(crate) verification_uri_complete: String,
+    pub(crate) expires_in: u32,
+    pub(crate) device_code: DeviceCode,
+    pub(crate) console_id: ConsoleId,
+    pub(crate) console_identity: String,
+    pub(crate) console_role: String,
+}
+
+#[derive(Deserialize)]
+struct Created {
+    device_authorization_id: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: String,
+    expires_in: u32,
+    interval: u32,
+    device_code: DeviceCode,
+    console_id: String,
+    console_identity: String,
+    console_role: String,
+    binding_generation: u64,
+}
+
+/// The https origin of a URL: lowercase host, explicit port (443 by default).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+}
+
+impl Origin {
+    /// The origin of an absolute `https://` URL; `None` for any other scheme, userinfo, an empty host or a bad port.
+    pub(crate) fn of(url: &str) -> Option<Self> {
+        let rest = url.strip_prefix("https://")?;
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = rest.get(..end)?;
+        if authority.is_empty() || authority.contains('@') {
+            return None;
+        }
+        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
+            let close = v6.find(']')?;
+            let host = v6.get(..close)?;
+            let after = v6.get(close.saturating_add(1)..)?;
+            let port = match after {
+                "" => 443,
+                p => p.strip_prefix(':')?.parse::<u16>().ok()?,
+            };
+            (host, port)
+        } else {
+            match authority.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().ok()?),
+                None => (authority, 443),
+            }
+        };
+        if host.is_empty() || port == 0 {
+            return None;
+        }
+        Some(Self {
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+}
+
+/// The G4 allowlist: `Ok` only for the exact method and path pairs this card may send to a console.
+///
+/// # Errors
+/// `ERR_DEPENDENCY_UNAVAILABLE` for every other pair (nothing is dialled).
+pub(crate) fn check_route(method: &str, path: &str) -> Result<(), ErrorCode> {
+    if method != "POST" {
+        return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+    }
+    if path == CREATE_PATH {
+        return Ok(());
+    }
+    let redeem = path
+        .strip_prefix(CREATE_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix("/redeem"))
+        .is_some_and(|dz| DeviceAuthorizationId::parse_text(dz).is_ok());
+    if redeem {
+        Ok(())
+    } else {
+        Err(err::ERR_DEPENDENCY_UNAVAILABLE)
+    }
+}
+
+/// The status and body of one exchange. The body stays zeroized.
+pub(crate) struct Response {
+    pub(crate) status: u16,
+    pub(crate) body: Zeroizing<Vec<u8>>,
+}
+
+/// Sends `body` as `method path` to `console_url`'s origin over a pinned TLS connection, and reads the whole response.
+///
+/// # Errors
+/// The G3/G4 refusal codes: `ERR_DEPENDENCY_UNAVAILABLE` for a refused route (before any socket), an unreachable or
+/// misbehaving console and an exceeded deadline; `ID_CERT_CHAIN_INVALID`, `ID_CERT_EXPIRED` or `CON_WRONG_CONSOLE` for
+/// a refused handshake (no request byte is sent then).
+pub(crate) async fn exchange(
+    console_url: &str,
+    pin: &ConsolePin,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<Response, ErrorCode> {
+    // SEAM-12 INV-NET-28: only the allowlisted calls are dialled; a refused pair opens no socket
+    check_route(method, path)?;
+    let origin = Origin::of(console_url).ok_or(err::ERR_DEPENDENCY_UNAVAILABLE)?;
+    match tokio::time::timeout(EXCHANGE_TIMEOUT, dial(&origin, pin, method, path, body)).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::warn!("console contact: the exchange deadline passed");
+            Err(err::ERR_DEPENDENCY_UNAVAILABLE)
+        }
+    }
+}
+
+async fn dial(
+    origin: &Origin,
+    pin: &ConsolePin,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<Response, ErrorCode> {
+    let unavailable = err::ERR_DEPENDENCY_UNAVAILABLE;
+    // SEAM-12 INV-NET-06: TLS 1.3, no early data, no resumption, the pinned anchor and identity, never system roots
+    let cfg = console_client_config(pin.clone()).map_err(|_| err::ERR_INTERNAL)?;
+    let name = ServerName::try_from(pin.identity.clone()).map_err(|_| unavailable)?;
+    let tcp = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((origin.host.as_str(), origin.port)),
+    )
+    .await
+    {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            tracing::warn!(error.kind = ?e.kind(), "console contact: connect failed");
+            return Err(unavailable);
+        }
+        Err(_) => {
+            tracing::warn!("console contact: the connect deadline passed");
+            return Err(unavailable);
+        }
+    };
+    let mut tls = TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| handshake_refusal(&e))?;
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: application/json\r\n\
+         Content-Length: {len}\r\nConnection: close\r\n\r\n",
+        host = host_header(origin),
+        len = body.len()
+    );
+    tls.write_all(head.as_bytes())
+        .await
+        .map_err(|_| unavailable)?;
+    tls.write_all(body).await.map_err(|_| unavailable)?;
+    tls.flush().await.map_err(|_| unavailable)?;
+    let mut resp = Zeroizing::new(Vec::with_capacity(4096));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
+    loop {
+        match tls.read(&mut chunk[..]).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if resp.len().saturating_add(n) > MAX_RESPONSE {
+                    tracing::warn!(
+                        max = MAX_RESPONSE,
+                        "console contact: the response is too large"
+                    );
+                    return Err(unavailable);
+                }
+                resp.extend_from_slice(chunk.get(..n).unwrap_or_default());
+            }
+            // a peer that closes without close_notify after its Connection: close response
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !resp.is_empty() => break,
+            Err(_) => return Err(unavailable),
+        }
+    }
+    parse_response(&resp)
+}
+
+fn host_header(o: &Origin) -> String {
+    let host = if o.host.contains(':') {
+        format!("[{}]", o.host)
+    } else {
+        o.host.clone()
+    };
+    if o.port == 443 {
+        host
+    } else {
+        format!("{host}:{}", o.port)
+    }
+}
+
+/// The G3 code of a refused handshake.
+fn handshake_refusal(e: &std::io::Error) -> ErrorCode {
+    let code = match e.get_ref().and_then(|i| i.downcast_ref::<TlsError>()) {
+        // SEAM-13 INV-ID-15: the console pin is checked before any pairing byte is sent
+        Some(TlsError::InvalidCertificate(CertificateError::Expired)) => id::ID_CERT_EXPIRED,
+        Some(TlsError::InvalidCertificate(CertificateError::NotValidForName)) => {
+            con::CON_WRONG_CONSOLE
+        }
+        Some(TlsError::InvalidCertificate(_)) => id::ID_CERT_CHAIN_INVALID,
+        _ => err::ERR_DEPENDENCY_UNAVAILABLE,
+    };
+    tracing::warn!(
+        code = code.name().unwrap_or("?"),
+        "console contact: the handshake was refused"
+    );
+    code
+}
+
+fn parse_response(resp: &[u8]) -> Result<Response, ErrorCode> {
+    let unavailable = err::ERR_DEPENDENCY_UNAVAILABLE;
+    let at = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(unavailable)?;
+    let head = std::str::from_utf8(resp.get(..at).ok_or(unavailable)?).map_err(|_| unavailable)?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().ok_or(unavailable)?;
+    let status = status_line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
+        .and_then(|s| s.get(..3))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|s| (100..=599).contains(s))
+        .ok_or(unavailable)?;
+    let body = resp.get(at.saturating_add(4)..).ok_or(unavailable)?;
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or(unavailable)?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            // one framing only: Content-Length or the close
+            return Err(unavailable);
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let n = value.parse::<usize>().map_err(|_| unavailable)?;
+            if length.replace(n).is_some_and(|m| m != n) {
+                return Err(unavailable);
+            }
+        }
+    }
+    if length.is_some_and(|n| n != body.len()) {
+        return Err(unavailable);
+    }
+    // SEAM-12 INV-NET-28: redirects are never followed
+    if (300..400).contains(&status) {
+        tracing::warn!(status, "console contact: a redirect was refused");
+        return Err(unavailable);
+    }
+    Ok(Response {
+        status,
+        body: Zeroizing::new(body.to_vec()),
+    })
+}
+
+/// The code of a console's non-`201` answer: the problem's `detail_code` if it is a [`PASSTHROUGH`] code, else
+/// `ERR_DEPENDENCY_UNAVAILABLE`.
+pub(crate) fn refusal_of(status: u16, body: &[u8]) -> ErrorCode {
+    #[derive(Deserialize)]
+    struct P {
+        detail_code: Option<String>,
+    }
+    let passed = serde_json::from_slice::<P>(body)
+        .ok()
+        .and_then(|p| p.detail_code)
+        .and_then(|d| {
+            PASSTHROUGH
+                .into_iter()
+                .find(|c| c.name() == Some(d.as_str()))
+        });
+    let code = passed.unwrap_or(err::ERR_DEPENDENCY_UNAVAILABLE);
+    tracing::warn!(
+        status,
+        code = code.name().unwrap_or("?"),
+        "console contact: the console refused the create"
+    );
+    code
+}
+
+/// Sends `req` to `console_url` and checks the `201` against the pin, the card's `g` and `console_url`'s origin.
+///
+/// # Errors
+/// The G3 codes (module doc).
+pub(crate) async fn create(
+    console_url: &str,
+    pin: &ConsolePin,
+    req: &CreateRequest,
+    g: u64,
+) -> Result<Authorized, ErrorCode> {
+    let body = req.body()?;
+    let resp = exchange(console_url, pin, "POST", CREATE_PATH, &body).await?;
+    if resp.status != 201 {
+        return Err(refusal_of(resp.status, &resp.body));
+    }
+    check_created(console_url, pin, &resp.body, g)
+}
+
+/// The `201` checks (owner ruling G3), in order: the body's shape, `binding_generation` = g, `console_identity` = the
+/// pin's, both verification URIs on `console_url`'s origin, then each field's form.
+///
+/// # Errors
+/// `CON_OWNER_CONFLICT`, `CON_WRONG_CONSOLE` or `ERR_DEPENDENCY_UNAVAILABLE`.
+pub(crate) fn check_created(
+    console_url: &str,
+    pin: &ConsolePin,
+    body: &[u8],
+    g: u64,
+) -> Result<Authorized, ErrorCode> {
+    let unavailable = err::ERR_DEPENDENCY_UNAVAILABLE;
+    let c: Created = serde_json::from_slice(body).map_err(|_| {
+        tracing::warn!("console contact: the 201 is not a device authorization");
+        unavailable
+    })?;
+    // SEAM-13 INV-ID-38: the card accepts only its own reservation g, whatever the console answers
+    if c.binding_generation != g {
+        tracing::warn!(
+            binding_generation = g,
+            answered = c.binding_generation,
+            "console contact: the 201 names another generation"
+        );
+        return Err(con::CON_OWNER_CONFLICT);
+    }
+    // SEAM-23 INV-CON-03: the 201 is from the pinned console only
+    if c.console_identity != pin.identity {
+        tracing::warn!("console contact: the 201 names another console identity");
+        return Err(con::CON_WRONG_CONSOLE);
+    }
+    let origin = Origin::of(console_url).ok_or(unavailable)?;
+    for uri in [&c.verification_uri, &c.verification_uri_complete] {
+        if Origin::of(uri).as_ref() != Some(&origin) {
+            tracing::warn!("console contact: a verification URI is off the console's origin");
+            return Err(con::CON_WRONG_CONSOLE);
+        }
+    }
+    let user_code_ok = c.user_code.len() == 9
+        && c.user_code.bytes().enumerate().all(|(i, b)| {
+            if i == 4 {
+                b == b'-'
+            } else {
+                USER_CODE_ALPHABET.contains(&b)
+            }
+        });
+    let dz = DeviceAuthorizationId::parse_text(&c.device_authorization_id);
+    let console_id = ConsoleId::parse_text(&c.console_id);
+    let (Ok(dz), Ok(console_id)) = (dz, console_id) else {
+        return Err(unavailable);
+    };
+    if !user_code_ok
+        || c.expires_in == 0
+        || c.interval == 0
+        || !matches!(c.console_role.as_str(), "production" | "pdk")
+    {
+        tracing::warn!("console contact: the 201 has a malformed field");
+        return Err(unavailable);
+    }
+    Ok(Authorized {
+        dz,
+        user_code: c.user_code,
+        verification_uri: c.verification_uri,
+        verification_uri_complete: c.verification_uri_complete,
+        expires_in: c.expires_in,
+        device_code: c.device_code,
+        console_id,
+        console_identity: c.console_identity,
+        console_role: c.console_role,
+    })
+}
+
+/// Padded standard base64 (the create's `_b64` fields).
+pub(crate) fn b64(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len().div_ceil(3).saturating_mul(4));
+    for c in b.chunks(3) {
+        let at = |i: usize| u32::from(c.get(i).copied().unwrap_or(0));
+        let n = (at(0) << 16) | (at(1) << 8) | at(2);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= c.len() {
+                let idx = usize::try_from((n >> shift) & 63).unwrap_or(0);
+                out.push(char::from(B64.get(idx).copied().unwrap_or(b'A')));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Strict unpadded base64url of exactly 32 bytes (43 characters, the last one's two low bits zero), decoded straight
+/// into a zeroized array.
+fn unb64url_32(s: &str) -> Option<Zeroizing<[u8; 32]>> {
+    if s.len() != 43 {
+        return None;
+    }
+    let mut out = Zeroizing::new([0u8; 32]);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut at = 0usize;
+    for ch in s.bytes() {
+        let v = u32::try_from(B64URL.iter().position(|&x| x == ch)?).ok()?;
+        acc = ((acc << 6) | v) & 0xffff;
+        bits = bits.saturating_add(6);
+        if bits >= 8 {
+            bits = bits.saturating_sub(8);
+            *out.get_mut(at)? = u8::try_from((acc >> bits) & 0xff).ok()?;
+            at = at.saturating_add(1);
+        }
+    }
+    (at == 32 && bits == 2 && acc & 0b11 == 0).then_some(out)
+}
+
+#[cfg(test)]
+mod tests;

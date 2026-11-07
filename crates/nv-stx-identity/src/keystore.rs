@@ -26,7 +26,9 @@ use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Salt};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_net::proc_ids::{self, OwnerRefusal, ProcessIds};
-use zeroize::Zeroizing;
+/// The zeroizing buffer of [`ServiceKeyStore::derive_secret`], re-exported so a consumer holds derived secrets and
+/// other key-adjacent plaintext in the same type without naming `zeroize` itself.
+pub use zeroize::Zeroizing;
 
 /// HKDF salt of [`ServiceKeyStore::derive_secret`] (SEAM-13 §3.5 baseline item 3).
 pub const DERIVE_SALT_V1: &[u8] = b"nv-stx/keystore-derive/v1";

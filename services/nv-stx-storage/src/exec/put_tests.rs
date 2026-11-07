@@ -1950,6 +1950,40 @@ fn preserve_rerun_after_ttl_with_the_entry_held() {
     assert_eq!(fx.s.seen.len(), 1);
 }
 
+/// PRESERVE (SEAM-14 step 4 at the head only; the SEAM-14 owner nv-stx7's condition on the lb's 5 s object-token
+/// TTL, 7 November 2026): a PUT whose token lives 5 s (`DATA_TOKEN_TTL_MS`) publishes when its permit arrives 5 s + 1 ms
+/// after the Dispatch head: the PUBLISH re-run never repeats step 4. The head refuses the same token at that time, so
+/// the token really is a 5 s one.
+#[test]
+fn preserve_a_5s_token_publishes_after_its_ttl() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Commit);
+    let mut put = open_with(
+        &mut fx,
+        &store,
+        v("token-put-stage-a-ttl5s"),
+        3,
+        1,
+        Seq(0xC1),
+    );
+    send(&fx, &mut put, b"abc");
+    let late = fx.at(5_002);
+    completed(run_at(&fx, &mut put, &permit_abc(), &publisher, late));
+    assert_eq!(publisher.count(), 1);
+    let g = fx.reserve_class(A, 2, 2, late).unwrap().grant_id;
+    let mut env = put_with(
+        A,
+        &lb_put_claim(A),
+        v("token-put-stage-a-ttl5s"),
+        GEN,
+        Some(3),
+        g,
+    );
+    set_attempt(&mut env, 2);
+    deny_capability(fx.admit(&env, late));
+}
+
 /// PRESERVE (ii) (M22's red test): the entry has been reclaimed and the one-entry table refilled with a live entry (a
 /// GET of capability 64 admitted after the PUT token's `ttl_ms`), and the PUT still publishes: the re-run takes no
 /// `SeenTable`.

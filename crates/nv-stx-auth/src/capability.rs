@@ -24,14 +24,12 @@ use nv_stx_types::canon::{Reader, StructCode};
 #[cfg(feature = "mint")]
 use nv_stx_types::context::CapabilityBinding;
 use nv_stx_types::context::{
-    AdmissionRef, CapabilityBindingClaim, ExtensionContext, OperationCode,
+    AdmissionRef, BoundGeneration, CapabilityBindingClaim, ExtensionContext, OperationCode,
 };
 use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::{ExecutionGeneration, PolicyGeneration};
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{
-    AdmissionId, BucketId, InternalGenerationId, NodeId, PrincipalId, ScopedCapabilityId,
-};
+use nv_stx_types::id::{AdmissionId, BucketId, NodeId, PrincipalId, ScopedCapabilityId};
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
 use nv_stx_types::version::ObjectIdentity;
@@ -609,7 +607,14 @@ fn decode_body(r: &mut Reader<'_>, kind: CapKind) -> Result<CapBodyClaim, AuthEr
     if r.struct_header(body_code()?).map_err(dm)? != 1 {
         return Err(invalid());
     }
-    let binding = CapabilityBindingClaim::decode(r).map_err(dm)?;
+    // SEAM-14 INV-AUZ-68: only an ObjectRead body may name the current version unresolved; every other kind refuses
+    // the all-zero generation at decode
+    let binding = if kind == CapKind::ObjectRead {
+        CapabilityBindingClaim::decode_object_read(r)
+    } else {
+        CapabilityBindingClaim::decode(r)
+    }
+    .map_err(dm)?;
     let principal = PrincipalId::decode(r).map_err(dm)?;
     let guard_digest = r.array::<16>().map_err(dm)?;
     let admission = AdmissionRef::decode(r).map_err(dm)?;
@@ -658,8 +663,10 @@ pub struct HolderContext<'a> {
 pub struct RequestFacts<'a> {
     /// Tenant, namespace, bucket and exact key.
     pub object: &'a ObjectIdentity,
-    /// The internal generation.
-    pub generation: InternalGenerationId,
+    /// The internal generation the request names, or [`BoundGeneration::UnresolvedCurrent`] for a read of the current
+    /// version the holder resolves itself (B3). Step 5 compares it by equality: an unresolved claim admits only an
+    /// unresolved request, and a resolved claim only its own generation.
+    pub generation: BoundGeneration,
     /// The byte range the request touches.
     pub range: ByteRange,
     /// The operation.
@@ -727,7 +734,8 @@ impl SeenTable {
         }
     }
 
-    /// Records the token at first sight and returns its first-seen time; expired entries are reclaimed.
+    /// Records the token at first sight and returns its first-seen time; expired entries are reclaimed only when the
+    /// table is full (one walk per fill, not one per new token).
     fn first_seen(
         &mut self,
         id: &ScopedCapabilityId,
@@ -738,7 +746,9 @@ impl SeenTable {
         if let Some((first, _)) = self.first_seen.get(&key) {
             return Ok(*first);
         }
-        self.first_seen.retain(|_, (_, expires)| *expires > now_ns);
+        if self.first_seen.len() >= self.max {
+            self.first_seen.retain(|_, (_, expires)| *expires > now_ns);
+        }
         // SEAM-14 INV-AUZ-32: fail closed rather than evict a live entry
         if self.first_seen.len() >= self.max {
             return Err(invalid());
@@ -748,7 +758,7 @@ impl SeenTable {
         Ok(now_ns)
     }
 
-    /// Live entries.
+    /// Entries held: the live ones, and expired ones not yet reclaimed (they go when room is needed).
     pub fn len(&self) -> usize {
         self.first_seen.len()
     }
@@ -1438,7 +1448,7 @@ mod stage_pass {
             },
             &RequestFacts {
                 object: &object,
-                generation: tid(4),
+                generation: BoundGeneration::Resolved(tid(4)),
                 range: ByteRange::new(0, 512).unwrap(),
                 operation: OperationCode(op),
                 ops,
@@ -1615,5 +1625,84 @@ mod ct_auz_63 {
             !shown.to_lowercase().contains("a5") && !shown.contains("77076d"),
             "{shown}"
         );
+    }
+}
+
+#[cfg(test)]
+mod seen_table {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::*;
+
+    const S: u64 = 1_000_000_000;
+
+    fn id(n: u64) -> ScopedCapabilityId {
+        let mut b = [0u8; 16];
+        b[8..].copy_from_slice(&(n + 1).to_be_bytes());
+        ScopedCapabilityId::from_bytes(b).unwrap()
+    }
+
+    /// SEAM-14 INV-AUZ-32, DENY: a full table of live entries refuses a new token and evicts nothing; each held token
+    /// still answers its own first sight.
+    #[test]
+    fn a_full_table_of_live_entries_never_admits() {
+        let mut t = SeenTable::new(3);
+        for n in 0..3 {
+            assert_eq!(t.first_seen(&id(n), n * S, 5_000), Ok(n * S));
+        }
+        assert_eq!(
+            t.first_seen(&id(9), 4 * S, 5_000),
+            Err(AuthError::CapabilityInvalid)
+        );
+        for n in 0..3 {
+            assert_eq!(t.first_seen(&id(n), 4 * S, 5_000), Ok(n * S));
+        }
+        assert_eq!(t.len(), 3);
+    }
+
+    /// DENY: with room in the table nothing is reclaimed, so a token re-presented past its TTL keeps its first sight
+    /// and step 4 refuses it (`now - first > ttl`); pruning only when full never restarts a held token's lifetime.
+    #[test]
+    fn deny_a_token_re_presented_past_its_ttl_keeps_its_first_sight() {
+        let mut t = SeenTable::new(8);
+        assert_eq!(t.first_seen(&id(1), 0, 5_000), Ok(0));
+        assert_eq!(t.first_seen(&id(2), 6 * S, 5_000), Ok(6 * S));
+        assert_eq!(t.first_seen(&id(1), 6 * S, 5_000), Ok(0));
+        // a full table reclaims only expired entries, then admits
+        let mut t = SeenTable::new(2);
+        assert_eq!(t.first_seen(&id(1), 0, 5_000), Ok(0));
+        assert_eq!(t.first_seen(&id(2), S, 5_000), Ok(S));
+        assert_eq!(t.first_seen(&id(3), 11 * S / 2, 5_000), Ok(11 * S / 2));
+        assert_eq!(
+            t.len(),
+            2,
+            "at 5.5 s id 1 (expired at 5 s) is reclaimed, id 2 (live to 6 s) kept"
+        );
+        assert_eq!(t.first_seen(&id(2), 11 * S / 2, 5_000), Ok(S));
+    }
+
+    /// ALLOW: the b1 ceiling (7 November 2026): 2,048 entries at a 30 s TTL refused new tokens past ~68/s per session.
+    /// At the lb's 5 s object TTL and storage's 16,384 entries, 3,200 new tokens/s for 60 s are every one admitted.
+    #[test]
+    fn allow_a_sustained_new_token_rate_past_the_old_ceiling() {
+        let mut t = SeenTable::new(16_384);
+        let step = S / 3_200;
+        for n in 0..192_000u64 {
+            assert!(
+                t.first_seen(&id(n), n * step, 5_000).is_ok(),
+                "token {n} refused"
+            );
+        }
+        // the old sizing refuses well inside the same stream
+        let mut old = SeenTable::new(2_048);
+        let refused = (0..192_000u64)
+            .filter(|n| old.first_seen(&id(*n), n * step, 30_000).is_err())
+            .count();
+        assert!(refused > 0, "the old ceiling is real");
     }
 }

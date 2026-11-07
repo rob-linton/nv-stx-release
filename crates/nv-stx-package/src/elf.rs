@@ -30,6 +30,11 @@ const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
 const DT_STRTAB: u64 = 5;
 const DT_STRSZ: u64 = 10;
+const DT_VERNEED: u64 = 0x6fff_fffe;
+const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
+/// Bounds of the version-needs walk (real binaries: 2-4 files, under 40 versions).
+const VERNEED_MAX: u64 = 64;
+const VERNAUX_MAX: u64 = 1024;
 
 fn rd(b: &[u8], off: u64, n: usize) -> Option<u64> {
     let start = usize::try_from(off).ok()?;
@@ -207,6 +212,7 @@ impl ElfCapture {
         classify: impl Fn(&[u8]) -> Option<NeededClass>,
     ) -> Finished {
         let (verdict, names) = self.inspect();
+        let glibc_need = self.glibc_need();
         let mut first = [None, None];
         for name in names {
             if let Some(class) = classify(name) {
@@ -226,9 +232,130 @@ impl ElfCapture {
         Finished {
             head,
             verdict,
+            glibc_need,
             undeclared_cxx: cxx,
             undeclared_other: other,
         }
+    }
+
+    /// Step 5 (WP-D0-02, XO ruling of 7 November 2026): the highest `GLIBC_<release version>` the entrypoint's
+    /// `DT_VERNEED` table names, `Ok(None)` when it has none. Only an ELF whose program headers and dynamic section read
+    /// cleanly is inspected; any other structure is step 9's to refuse, so it gives `Ok(None)` here. The table and its
+    /// names must lie in the prefix. Other names (`GLIBC_PRIVATE`, `GCC_3.0`) are ignored. `tools/fixture-ref/nvx.py`
+    /// `glibc_need` applies the same rules and bounds.
+    fn glibc_need(&self) -> Result<Option<Vec<u64>>, &'static str> {
+        let Ok(Some(phdrs)) = program_headers(&self.prefix) else {
+            return Ok(None);
+        };
+        let DynState::Range { off, len } = self.state else {
+            return Ok(None);
+        };
+        let Some(dynamic) = self.dynamic_bytes(off, len) else {
+            return Ok(None);
+        };
+        let (mut strtab, mut strsz, mut verneed, mut num) = (None, None, None, None);
+        let mut terminated = false;
+        for e in dynamic.as_chunks::<16>().0 {
+            let (tag, val) = (rd(e, 0, 8).unwrap_or(0), rd(e, 8, 8).unwrap_or(0));
+            match tag {
+                DT_NULL => {
+                    terminated = true;
+                    break;
+                }
+                DT_STRTAB => strtab = Some(val),
+                DT_STRSZ => strsz = Some(val),
+                DT_VERNEED => verneed = Some(val),
+                DT_VERNEEDNUM => num = Some(val),
+                _ => {}
+            }
+        }
+        let (true, Some(vn_vaddr)) = (terminated, verneed) else {
+            return Ok(None);
+        };
+        let num = num.unwrap_or(0);
+        if num == 0 {
+            return Err("DT_VERNEED without DT_VERNEEDNUM");
+        }
+        if num > VERNEED_MAX {
+            return Err("too many version-needs entries");
+        }
+        let (Some(st_vaddr), Some(size)) = (strtab, strsz) else {
+            return Err("DT_VERNEED without DT_STRTAB and DT_STRSZ");
+        };
+        let to_off = |va: u64| {
+            phdrs
+                .loads
+                .iter()
+                .find(|(_, lva, sz)| va >= *lva && va.saturating_sub(*lva) < *sz)
+                .and_then(|(o, lva, _)| o.checked_add(va.saturating_sub(*lva)))
+        };
+        let table = to_off(st_vaddr)
+            .and_then(|a| usize::try_from(a).ok())
+            .and_then(|a| Some(a..a.checked_add(usize::try_from(size).ok()?)?))
+            .and_then(|r| self.prefix.get(r))
+            .ok_or("the dynamic string table lies outside the bounded prefix")?;
+        let mut at = to_off(vn_vaddr).ok_or("DT_VERNEED is not inside a PT_LOAD")?;
+        const OUTSIDE: &str = "the version-needs table lies outside the bounded prefix";
+        let p = &self.prefix;
+        let field = |base: u64, o: u64, n: usize| base.checked_add(o).and_then(|x| rd(p, x, n));
+        let (mut best, mut aux_total): (Option<Vec<u64>>, u64) = (None, 0);
+        for i in 0..num {
+            let (Some(ver), Some(cnt), Some(aux), Some(next)) = (
+                field(at, 0, 2),
+                field(at, 2, 2),
+                field(at, 8, 4),
+                field(at, 12, 4),
+            ) else {
+                return Err(OUTSIDE);
+            };
+            if ver != 1 {
+                return Err("a version-needs entry is not version 1");
+            }
+            let mut a = at.checked_add(aux).ok_or(OUTSIDE)?;
+            for j in 0..cnt {
+                aux_total = aux_total.saturating_add(1);
+                if aux_total > VERNAUX_MAX {
+                    return Err("too many version-needs entries");
+                }
+                let (Some(name_at), Some(anext)) = (field(a, 8, 4), field(a, 12, 4)) else {
+                    return Err(OUTSIDE);
+                };
+                let name = usize::try_from(name_at)
+                    .ok()
+                    .and_then(|x| table.get(x..))
+                    .filter(|s| !s.is_empty())
+                    .ok_or("a version name lies outside the string table")?;
+                let end = name
+                    .iter()
+                    .position(|c| *c == 0)
+                    .ok_or("a version name is not terminated")?;
+                let v = name
+                    .get(..end)
+                    .and_then(|n| n.strip_prefix(b"GLIBC_"))
+                    .and_then(|r| std::str::from_utf8(r).ok())
+                    .and_then(|r| crate::verify::release_version(r, 3));
+                if let Some(v) = v
+                    && best
+                        .as_deref()
+                        .is_none_or(|b| !crate::verify::version_le(&v, b))
+                {
+                    best = Some(v);
+                }
+                if j.saturating_add(1) < cnt {
+                    if anext == 0 {
+                        return Err("a version-needs aux chain ends early");
+                    }
+                    a = a.checked_add(anext).ok_or(OUTSIDE)?;
+                }
+            }
+            if i.saturating_add(1) < num {
+                if next == 0 {
+                    return Err("the version-needs chain ends early");
+                }
+                at = at.checked_add(next).ok_or(OUTSIDE)?;
+            }
+        }
+        Ok(best)
     }
 
     /// Step 9's interpreter rules (SEAM-19 INV-DEP-10, CT-DEP-48): a reason when the entrypoint is refused.
@@ -387,6 +514,8 @@ pub(crate) enum NeededClass {
 pub(crate) struct Finished {
     pub(crate) head: Vec<u8>,
     pub(crate) verdict: Result<(), &'static str>,
+    /// Step 5: the highest `GLIBC_x.y` the entrypoint needs (`DT_VERNEED`), or why it cannot be read.
+    pub(crate) glibc_need: Result<Option<Vec<u64>>, &'static str>,
     pub(crate) undeclared_cxx: Option<String>,
     pub(crate) undeclared_other: Option<String>,
 }
@@ -634,5 +763,21 @@ mod tests {
         table_far[strtab_entry + 8..strtab_entry + 16]
             .copy_from_slice(&(ELF_PREFIX as u64 + 10).to_le_bytes());
         assert!(verdict(&table_far, 64 << 10).is_err());
+    }
+
+    /// Step 5's `DT_VERNEED` read on a real layout: this test binary is a dynamically linked glibc ELF, so its
+    /// highest `GLIBC_x.y` need is found within the bounded prefix (streamed in 64 KiB chunks as the verifier does),
+    /// and it is a 2.x release at least 2.17 (the oldest glibc any supported target ships).
+    #[test]
+    fn a_real_binary_reports_its_glibc_need() {
+        let me = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mut c = ElfCapture::new(None);
+        for chunk in me.chunks(64 << 10) {
+            c.push(chunk);
+        }
+        let need = c.finish_classified(|_| None).glibc_need;
+        let v = need.unwrap().expect("a glibc binary has DT_VERNEED");
+        assert_eq!(v.first(), Some(&2), "{v:?}");
+        assert!(crate::verify::version_le(&[2, 17], &v), "{v:?}");
     }
 }

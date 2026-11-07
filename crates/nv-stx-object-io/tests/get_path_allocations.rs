@@ -560,7 +560,7 @@ fn streaming_a_get_allocates_nothing_per_record() {
             bucket: BucketId::from_bytes([3; 16]).unwrap(),
             key: ObjectKey::from_wire_bytes(key).unwrap(),
             version: VersionSelector::Current,
-            range: None,
+            range: None.into(),
         };
         let mut session = rt
             .block_on(engine.get(Arc::clone(&ctx), &req, scope.clone(), exec))
@@ -641,7 +641,7 @@ fn streaming_a_sub_record_range_allocates_nothing_per_window() {
             bucket: BucketId::from_bytes([3; 16]).unwrap(),
             key: ObjectKey::from_wire_bytes(key).unwrap(),
             version: VersionSelector::Current,
-            range: ByteRange::new(1, len as u64 - 1),
+            range: ByteRange::new(1, len as u64 - 1).into(),
         };
         let mut session = rt
             .block_on(engine.get(Arc::clone(&ctx), &req, scope.clone(), exec))

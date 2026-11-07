@@ -24,6 +24,7 @@ use rustls::{
     RootCertStore, ServerConfig, SignatureScheme,
 };
 
+pub mod console;
 pub mod mgmt;
 
 /// Certificate-signature verification algorithms of the KMS profile at M1: ECDSA P-256 leaves and

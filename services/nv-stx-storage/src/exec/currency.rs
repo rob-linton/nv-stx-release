@@ -44,6 +44,14 @@ impl CurrencyCheck for Currency<'_> {
         if guard != body.guard_digest {
             return Ok(false);
         }
+        // SEAM-14 INV-AUZ-29: (B3) every bound guard pair is current where it was re-read; a failed read refuses
+        if !self
+            .authority
+            .guards_live()
+            .map_err(|_| AuthError::DependencyUnavailable)?
+        {
+            return Ok(false);
+        }
         if let Some(fence) = body.binding.fence {
             let live = self
                 .authority

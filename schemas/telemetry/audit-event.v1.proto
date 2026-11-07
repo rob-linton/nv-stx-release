@@ -291,6 +291,7 @@ message AuditDetails {
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
     MgtLoginRefused mgt_session_login_throttled = 458759;             // 0x00070007, SEAM-14 (held here)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
+    ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
@@ -348,6 +349,21 @@ message MgtLoginRefused {
                                                 // (interim: [4, IPv4] or [6, the IPv6 /64]; SEAM-21's is owed)
   uint32 suppressed = 3;                        // refusals of the same kind from the same source folded into the
                                                 // source's previous window (or a clean stop's outstanding count)
+}
+
+// --- SEAM-23 members (held here until SEAM-23 publishes them in its own file; the bytes do not change) ---
+
+// con.binding.requested: the card reserved a pending console binding and its console_pairing claim (SEAM-23 §3.4.1,
+// §3.5.1). Never the URL's path or query, a trust digest or a secret.
+message ConBindingRequested {
+  bytes binding_id = 1;                         // 16 B, the 0x8021 binding_id (cb)
+  bytes claim_id = 2;                           // 16 B, the 0x8023 claim_id (nc)
+  uint64 binding_generation = 3;                // >= 1, the reservation g (0x8021 key 6)
+  uint64 binding_floor = 4;                     // = binding_generation - 1 (0x8021 key 22)
+  string console_identity = 5;                  // 1-253 B, the URL's host (0x8021 key 3)
+  bytes requested_groups = 6;                   // 0-8 B, one byte per SEAM-23 §3.5.3 code (1-8), strictly ascending:
+                                                // the card-side ceiling (0x8021 key 12)
+  bool channel_enabled = 7;                     // 0x8021 key 15
 }
 
 // --- SEAM-18 members ---

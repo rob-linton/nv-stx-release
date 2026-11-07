@@ -11,12 +11,15 @@
 )]
 
 pub mod auth;
+pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
 pub mod footprint;
 pub mod health;
 pub mod meta;
 pub mod package;
+/// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
+pub mod pcfg;
 pub mod upgrade;
 
 /// The management API ABI the agent implements: the `major.minor` that an artifact manifest's `abi.mgmt_api`
