@@ -164,8 +164,9 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// An `MK` (P-256) signature over `msg`, given the key as a SubjectPublicKeyInfo.
-fn verify(spki: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+/// An `MK` (P-256) signature over `msg`, given the key as a SubjectPublicKeyInfo (the redeem `pop`, and the channel's
+/// renew `pop_sig`, S1.9 C2b).
+pub(super) fn verify(spki: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Some(point) = spki.strip_prefix(&P256_SPKI_PREFIX[..]) else {
         return false;
     };
@@ -1015,6 +1016,9 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                             .collect(),
                         credential_not_after_unix_s: credential.not_after,
                         binding_id: None,
+                        previous_credential_generation: None,
+                        overlap_until_unix_ms: None,
+                        last_renew_operation_key: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
