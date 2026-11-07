@@ -87,6 +87,7 @@ fn bed_sized(faults: Faults, content: Content, size: u64) -> Bed {
         health_path: "/health".into(),
         health_probe: HealthProbe::Head,
         direct: None,
+        stage_hook: None,
     };
     // harness health: the sink answers before any counted operation (a run that cannot reach it is NO DATA)
     assert_eq!(

@@ -7,6 +7,8 @@
 //! - ALLOW: PUT and GET in cuObject mode credit every object, read-back included, with no wire body either way.
 //! - DENY: a 200 without `x-amz-rdma-reply` is never credited, and bytes in the region that are not the object are a
 //!   digest mismatch, never a credit.
+//! - Both arms time the same work: a timed PUT's body is staged (generated and MD5'd) before the op's clock, in the
+//!   cuObject region and on the connection arm alike (the XO's ruling of 7 November 2026 on the RDMA R4 split).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nv_stx_scenarios::s3load::data::{self, Content};
@@ -37,6 +39,7 @@ struct Fabric {
 struct MemRegion {
     desc: String,
     mem: Mem,
+    slow: Duration,
 }
 
 impl DirectRegion for MemRegion {
@@ -48,6 +51,7 @@ impl DirectRegion for MemRegion {
         m.get(..n).map(f).is_some()
     }
     fn write(&mut self, n: usize, f: &mut dyn FnMut(&mut [u8])) -> bool {
+        std::thread::sleep(self.slow);
         let mut m = self.mem.lock().unwrap();
         m.get_mut(..n).map(f).is_some()
     }
@@ -61,6 +65,8 @@ struct Faults {
     flip: bool,
     /// Answer every direct GET after the first 200 with the reply but write nothing (a server that skipped the RDMA).
     skip_after_first: bool,
+    /// How long each client write into a region takes (a stand-in for slow staging work).
+    slow_write: Duration,
 }
 
 fn pki() -> (
@@ -152,6 +158,15 @@ async fn conn<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     respond(&mut c, "200 OK", h).await?;
                 }
             }
+            // the connection arm's PUT: the body on the wire, answered with its MD5
+            ("PUT", None) if token.is_none() => {
+                let fr = http1::framing(&req.headers, false)?;
+                let mut h = md5::Md5::new();
+                http1::read_body(&mut c, fr, 1 << 30, |b| h.update(b)).await?;
+                let mut hs = empty();
+                hs.push(("etag".into(), format!("\"{}\"", data::hex(&h.finalize()))));
+                respond(&mut c, "200 OK", hs).await?;
+            }
             // the driver's read-back: a plain GET on the connection
             ("GET", None) if token.is_none() => {
                 let (seed, i) = data::parse_key(key).unwrap();
@@ -219,7 +234,11 @@ fn bed(faults: Faults) -> Bed {
             .lock()
             .unwrap()
             .insert(desc.clone(), mem.clone());
-        Ok(Box::new(MemRegion { desc, mem }))
+        Ok(Box::new(MemRegion {
+            desc,
+            mem,
+            slow: faults.slow_write,
+        }))
     };
     let target = Target {
         addr,
@@ -231,6 +250,7 @@ fn bed(faults: Faults) -> Bed {
         health_path: "/health".into(),
         health_probe: HealthProbe::Head,
         direct: Some(Arc::new(open)),
+        stage_hook: None,
     };
     assert_eq!(rt.block_on(driver::probe(&target)), Ok(200));
     Bed { rt, target }
@@ -333,4 +353,48 @@ fn deny_bytes_an_earlier_get_left_in_the_region_never_pass_for_a_later_one() {
         "{:?}",
         get.total.refused
     );
+}
+
+/// Before the ruling, the cuObject arm generated and MD5'd its body into the region inside the timed op while the
+/// connection arm streamed it with the send, so the cuObject PUT carried about 1.9 ms per MiB of client work
+/// (measured on the card, window 04). Each arm here stands in `SLOW` of staging work per body: the region's own write
+/// (cuObject arm) and the stage hook (both arms). Every object is still credited and read back, so the staging ran,
+/// and every op answers in under a third of `SLOW`, so it ran before the clock, in both arms.
+#[test]
+fn both_arms_stage_a_timed_put_body_before_the_clock() {
+    const SLOW: Duration = Duration::from_millis(300);
+    for direct in [true, false] {
+        let mut b = bed(Faults {
+            slow_write: SLOW,
+            ..Faults::default()
+        });
+        if !direct {
+            b.target.direct = None;
+        }
+        let staged = Arc::new(AtomicU64::new(0));
+        let s = staged.clone();
+        b.target.stage_hook = Some(Arc::new(move || {
+            s.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(SLOW);
+        }));
+        let r =
+            b.rt.block_on(driver::run(b.target.clone(), cfg(Mode::Put, 4, Some(4), 1)))
+                .unwrap();
+        assert_eq!(
+            (
+                r.total.credited_objects,
+                r.readback_checked,
+                r.readback_failed,
+                staged.load(Ordering::Relaxed)
+            ),
+            (4, 4, 0, 4),
+            "direct {direct}: {:?}",
+            r.total
+        );
+        let p99 = r.windows[0].p99_ms;
+        assert!(
+            p99 < SLOW.as_secs_f64() * 1e3 / 3.0,
+            "direct {direct}: a timed PUT took {p99} ms, so staging work was inside its clock"
+        );
+    }
 }

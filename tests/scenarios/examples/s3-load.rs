@@ -135,6 +135,7 @@ fn main() -> ExitCode {
                 Some(v) => return Err(format!("--health-probe `{v}` is not head or canary")),
             },
             direct: arg(&a, "--cuobject").as_deref().map(regions).transpose()?,
+            stage_hook: None,
         };
         let c = Config {
             mode,
