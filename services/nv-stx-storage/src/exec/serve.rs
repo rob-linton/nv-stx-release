@@ -1465,16 +1465,12 @@ impl ExecConn for SessionExec {
         env: &proto::Envelope,
         r: &px::ReserveCredits,
     ) -> proto::ResponseEnvelope {
-        let Some(scope) = env.scope.as_ref().and_then(envelope_scope) else {
+        if env.scope.as_ref().and_then(envelope_scope).is_none() {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
-        };
-        let view = self.view(scope, None);
-        let pilot = view.as_ref().map(|v| PilotView::new(v, None));
-        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
-        match self
-            .session
-            .reserve_credits(authority, env, r, Instant::now())
-        {
+        }
+        // D37 item 4: no CP-019 view (one TSO and one TiKV read per operation, used only as a liveness check); the
+        // reservation's tenancy check is row 1, and the Dispatch's own view runs row 0 before any work
+        match self.session.reserve_credits(env, r, Instant::now()) {
             Ok(g) => ok_with(proto::response_envelope::Body::CreditGrant(g)),
             Err(refused) => refused.to_response(),
         }

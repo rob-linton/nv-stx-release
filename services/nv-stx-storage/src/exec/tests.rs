@@ -615,10 +615,8 @@ impl Fx {
         let Ok(ExecRequest::ReserveCredits(r)) = validate_envelope(&env, negotiated()) else {
             panic!("a valid ReserveCredits");
         };
-        // the authority is passed per call, as storage passes its per-Dispatch view
-        let live = self.live.clone();
-        let source: AuthoritySource<'_> = live.as_deref().map(|l| l as &dyn ExecAuthority);
-        self.s.reserve_credits(source, &env, r, at)
+        // D37 item 4: a reservation reads no authority; only the Dispatch does
+        self.s.reserve_credits(&env, r, at)
     }
 
     fn reserve(&mut self, n: u8, attempt: u32, at: Instant) -> u64 {
@@ -865,12 +863,78 @@ fn deny_0_no_authority_refuses_before_anything() {
         RpcStatus::AuthorityUnavailable,
         md::MD_AUTHORITY_UNAVAILABLE,
     );
-    // a reservation is refused the same way
-    let e = fx.reserve_class(A, 1, 1, fx.t0).unwrap_err();
-    assert_eq!(
-        (e.check, e.status),
-        (AdmitCheck::Authority, RpcStatus::AuthorityUnavailable)
+}
+
+/// D37 item 4 (XO ruling (a)): with no authority source, a reservation is granted (a local credit, no metadata read),
+/// its `Dispatch` is refused at row 0 before any work and without spending the grant, and the unused grant goes back
+/// to the table: released by `ReleaseCredits`, or expired after `GRANT_TTL`.
+#[test]
+fn deny_0_a_reserved_dispatch_is_refused_and_its_credit_returns() {
+    let credits = Arc::new(WorkerCredits::new(4, credits::GRANT_TTL));
+    let mut fx = Fx::from(Spec {
+        live: None,
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let session = fx.s.session.unwrap();
+    // PRESERVE: the reservation is granted with metadata down
+    let g = fx.reserve(A, 1, fx.t0);
+    assert_eq!(credits.live(fx.t0), 1);
+    // DENY: its Dispatch is refused first, at row 0, and the grant is not consumed by the refusal
+    let env = get(A, "token-get-a", g);
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Authority,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_AUTHORITY_UNAVAILABLE,
     );
+    assert_eq!(credits.live(fx.at(1)), 1, "unused, still the grant's");
+    // the credit returns: ReleaseCredits frees it at once
+    assert!(credits.release(session, g));
+    assert_eq!(credits.live(fx.at(2)), 0);
+    // or, unreleased, it expires after GRANT_TTL
+    let g2 = fx.reserve(A, 2, fx.at(3));
+    let env2 = get(A, "token-get-a", g2);
+    deny(
+        fx.admit(&env2, fx.at(4)),
+        AdmitCheck::Authority,
+        RpcStatus::AuthorityUnavailable,
+        md::MD_AUTHORITY_UNAVAILABLE,
+    );
+    assert_eq!(credits.live(fx.at(4)), 1);
+    assert_eq!(credits.live(fx.at(3) + credits::GRANT_TTL), 0);
+}
+
+/// D37 item 4 (XO condition 2): with metadata down, a peer's repeated reservations stop at the table's bound
+/// (`DECLINED_OVERLOAD`, never an eviction) and never exceed it, so an outage cannot drain the table beyond its bound
+/// for longer than `GRANT_TTL`; once they expire, the table serves again.
+#[test]
+fn deny_0_reservations_with_metadata_down_stay_bounded() {
+    let cap = 8;
+    let credits = Arc::new(WorkerCredits::new(cap, credits::GRANT_TTL));
+    let mut fx = Fx::from(Spec {
+        live: None,
+        credits: Some(credits.clone()),
+        ..spec()
+    });
+    let at = fx.at(1);
+    let mut granted = 0;
+    for attempt in 1..=u32::try_from(cap * 4).unwrap() {
+        match fx.reserve_class(A, attempt, 1, at) {
+            Ok(_) => granted += 1,
+            Err(e) => assert_eq!(
+                (e.check, e.status),
+                (AdmitCheck::Credit, RpcStatus::DeclinedOverload)
+            ),
+        }
+        assert!(credits.live(at) <= cap);
+    }
+    assert_eq!(granted, cap);
+    assert_eq!(credits.live(at), cap);
+    // PRESERVE: past GRANT_TTL the unused grants have expired and a reservation is granted again
+    let later = at + credits::GRANT_TTL;
+    assert!(fx.reserve_class(A, 1_000, 1, later).is_ok());
+    assert_eq!(credits.live(later), 1);
 }
 
 /// Check 1: a scope outside the peer's namespaces, and a peer authorized for none (the kernel's form of a `Pool`

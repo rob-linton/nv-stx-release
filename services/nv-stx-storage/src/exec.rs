@@ -635,22 +635,16 @@ impl ExecSession {
         }
     }
 
-    /// `ReserveCredits` (SEAM-08 §3.9) on this session, after the same rows 0 and 1 as a `Dispatch`.
+    /// `ReserveCredits` (SEAM-08 §3.9) on this session, after row 1 of a `Dispatch` (the tenancy check). D37 item 4
+    /// (XO ruling (a)): no metadata read and no row 0. A reservation is a local credit, never an authorization fact,
+    /// and the `Dispatch` it pays for runs row 0 (authority available) before any work. With metadata down, the grant
+    /// is refused at its `Dispatch` and expires unused after `GRANT_TTL`, inside the table's bound.
     pub(crate) fn reserve_credits(
         &mut self,
-        authority: AuthoritySource<'_>,
         env: &proto::Envelope,
         r: &px::ReserveCredits,
         now: Instant,
     ) -> Result<px::CreditGrant, Refused> {
-        if authority.is_none() {
-            return Err(refused(
-                AdmitCheck::Authority,
-                RpcStatus::AuthorityUnavailable,
-                md::MD_AUTHORITY_UNAVAILABLE,
-                false,
-            ));
-        }
         let (Some(ids), Some(wire)) = (env.ids.as_ref(), env.scope.as_ref()) else {
             return Err(structure());
         };
