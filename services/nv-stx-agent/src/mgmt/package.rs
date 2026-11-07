@@ -82,7 +82,7 @@ use nv_stx_package::verify::{
     verify_stream,
 };
 use nv_stx_package::{Ceilings, InstallAuthority, TrustPolicy, VerifyError, sha256};
-use nv_stx_types::id::{OperationId, PackageUploadId, PrincipalId};
+use nv_stx_types::id::{OperationId, PackageUploadId, PrincipalId, RequestId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
@@ -512,6 +512,7 @@ pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
     head: Head,
     v: &VerifiedSession,
     host: &ClaimHost,
+    request: &RequestId,
 ) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
     // SEAM-14 INV-AUZ-13: node configuration is node.admin's, never the claim's restricted session
@@ -533,7 +534,7 @@ pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
         Err(r) => return refuse(r),
     };
     match host.packages.as_deref() {
-        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &body),
+        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &body, request),
         // SEAM-17 INV-MGT-34: no packages store, no verifier policy to replace
         None => refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
@@ -877,6 +878,7 @@ impl PackageHost {
         key: &str,
         if_match: &str,
         body: &[u8],
+        request: &RequestId,
     ) -> Answer {
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
         let digest = sha256(body);
@@ -944,14 +946,17 @@ impl PackageHost {
             let Some(node) = journal.node_id() else {
                 return refuse(err::ERR_INTERNAL);
             };
-            let audit = match super::trust_record::update_audit_record(
-                node,
-                at,
-                *principal.as_bytes(),
-                current.generation,
-                &next,
-                body,
-            ) {
+            // the batch's audit record carries this request's ID (field 12), so an unknown outcome reconciles by it
+            let audit = match super::claim_audit::in_request(request, || {
+                super::trust_record::update_audit_record(
+                    node,
+                    at,
+                    *principal.as_bytes(),
+                    current.generation,
+                    &next,
+                    body,
+                )
+            }) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!(error = %e, "trust update: no audit record");
@@ -969,7 +974,15 @@ impl PackageHost {
             // SEAM-19 INV-DEP-09: one change is one batch, in force only after its fdatasync
             if let Err(e) = journal.append_batch(&batch) {
                 tracing::warn!(error = %e, "trust update: the 0x8011 batch was not journalled");
-                return refuse(e.code(PersistPhase::Append));
+                let code = e.code(PersistPhase::Append);
+                // SEAM-20 INV-ERR-13: the batch may be durable; its trust audit record holds `request`
+                // (built under `in_request` above), so that record's presence is the batch's durability
+                if code == err::ERR_OUTCOME_UNKNOWN {
+                    return Answer::Refused(Refusal::outcome_unknown(
+                        super::local::request_reconcile(request),
+                    ));
+                }
+                return refuse(code);
             }
         }
         let generation = next.generation;

@@ -109,6 +109,10 @@ pub enum ProblemReconcileKind {
     Job,
     /// A commit identity (operator only).
     Commit,
+    /// The request itself: `id` is the document's `request_id` (`rq_` text). Allowed only where the route's journal
+    /// batch carries an audit record holding that same request ID, so the record's presence is exactly the batch's
+    /// durability (SEAM-20 owner ruling, 8 November 2026). Appended; never reordered.
+    Request,
 }
 
 /// One field error (SEAM-20 §3.21; PCFG §4 L93). Never echoes a credential, foreign ID or sensitive value.
@@ -174,6 +178,8 @@ pub enum ProblemRuleViolation {
     /// per-code override when it has one, otherwise the status of the `code` kind (413 is also allowed for
     /// `limit_exceeded`, the §3.21 400 row's call-site choice).
     StatusMismatch,
+    /// A `request` reconcile reference with an empty `id`: nothing to reconcile by.
+    RequestReconcileWithoutId,
 }
 
 /// Registered codes whose names are never rendered as `detail_code` (SEAM-20 §3.9; `schemas/errors/err.v1.toml`).
@@ -280,6 +286,7 @@ impl ProblemRuleViolation {
             Self::StatusMismatch => {
                 "problem status is not the detail_code's management status (SEAM-20 §3.21)"
             }
+            Self::RequestReconcileWithoutId => "a request reconcile reference needs the request ID",
         }
     }
 }
@@ -330,6 +337,15 @@ impl Problem {
         let body_too_large = kind == Some(ErrorKind::LimitExceeded) && self.status == 413;
         if expected.is_some_and(|s| s != self.status) && !(overridden.is_none() && body_too_large) {
             return Err(ProblemRuleViolation::StatusMismatch);
+        }
+        // SEAM-20 INV-ERR-13: a `request` reference names the request whose batch carries its audit record; an empty
+        // ID names nothing.
+        if self
+            .reconcile
+            .as_ref()
+            .is_some_and(|r| r.kind == ProblemReconcileKind::Request && r.id.is_empty())
+        {
+            return Err(ProblemRuleViolation::RequestReconcileWithoutId);
         }
         match self.effect {
             // SEAM-20 INV-ERR-13: an unknown effect always carries the identity to reconcile by.
@@ -617,6 +633,75 @@ mod tests {
         assert_eq!(v["effect"], json!("unknown"));
     }
 
+    /// DENY: a `request` reconcile reference with an empty ID is refused by `check` and never serialised.
+    #[test]
+    fn ct_err_05_a_request_reconcile_without_an_id_is_refused() {
+        let mut p: Problem = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        p.effect = Effect::Unknown;
+        p.reconcile = Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Request,
+            id: String::new(),
+        });
+        assert_eq!(
+            p.check(),
+            Err(ProblemRuleViolation::RequestReconcileWithoutId)
+        );
+        assert!(serde_json::to_value(&p).is_err());
+    }
+
+    /// ALLOW: a `request` reconcile reference naming the document's own request ID passes, renders as
+    /// `{"kind": "request", "id": <rq_ text>}` and reads back equal.
+    #[test]
+    fn ct_err_05_a_request_reconcile_with_the_request_id_passes() {
+        let mut p: Problem = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        p.effect = Effect::Unknown;
+        p.reconcile = Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Request,
+            id: p.request_id.clone(),
+        });
+        assert_eq!(p.check(), Ok(()));
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            v["reconcile"],
+            json!({"kind": "request", "id": p.request_id.clone()})
+        );
+        assert_eq!(serde_json::from_value::<Problem>(v).unwrap(), p);
+    }
+
+    /// DENY: an unknown `reconcile.kind` is still refused on read; PRESERVE: each known one, `request` included, reads.
+    #[test]
+    fn ct_err_05_an_unknown_reconcile_kind_is_refused_on_read() {
+        let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        v["effect"] = json!("unknown");
+        for (kind, reads) in [
+            ("request", true),
+            ("operation", true),
+            ("requests", false),
+            ("Request", false),
+            ("transaction", false),
+        ] {
+            v["reconcile"] = json!({"kind": kind, "id": "rq_x"});
+            assert_eq!(
+                serde_json::from_value::<Problem>(v.clone()).is_ok(),
+                reads,
+                "{kind}"
+            );
+        }
+    }
+
+    /// DENY: INV-ERR-13 is unchanged by the `request` kind: `effect: unknown` without `reconcile` is still refused.
+    #[test]
+    fn ct_err_05_unknown_effect_without_reconcile_is_still_refused() {
+        let mut p: Problem = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        p.effect = Effect::Unknown;
+        p.reconcile = None;
+        assert_eq!(
+            p.check(),
+            Err(ProblemRuleViolation::UnknownEffectWithoutReconcile)
+        );
+        assert!(serde_json::to_value(&p).is_err());
+    }
+
     #[test]
     fn partial_effect_is_read_but_never_emitted() {
         let mut v: Value = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
@@ -820,6 +905,7 @@ mod tests {
             ProblemReconcileKind::Upload,
             ProblemReconcileKind::Job,
             ProblemReconcileKind::Commit,
+            ProblemReconcileKind::Request,
         ];
         let kind_names: BTreeSet<String> = kinds
             .iter()

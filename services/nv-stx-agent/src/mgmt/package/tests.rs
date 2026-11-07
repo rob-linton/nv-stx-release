@@ -554,6 +554,78 @@ fn trust_in_force(h: &Arc<ClaimHost>, admin: &str) -> u64 {
 
 const TRUST_KEY: &str = "trust-put-key-0000000001";
 
+/// SEAM-20 INV-ERR-13, kind `request` on `PUT /v1/system/trust` (type A; SEAM-20 owner ruling, 8 November 2026). DENY:
+/// a batch whose append reports `Io` after it landed is no 200: the 5xx `ERR_OUTCOME_UNKNOWN` passes `Problem::check`
+/// and reconciles by its own `request_id` (kind `request`). ALLOW: after reopening the journal, the `0x8011` batch is
+/// durable and its audit record holds that same request ID, 16 bytes.
+#[test]
+fn ct_err_13_an_unknown_trust_put_reconciles_by_its_request_id() {
+    let d = tmp("trust-put-unknown");
+    let lj = Arc::new(Mutex::new(crate::mgmt::local::tests::LandThenFail::new(
+        Store::open_settled_with(&d.0.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    )));
+    let j: Arc<Mutex<dyn Journal>> = lj.clone();
+    fs::create_dir_all(d.0.join("trust")).unwrap();
+    let packages = d.0.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let operator = d.0.join("trust/policy.json");
+    fs::write(&operator, admissible_policy_json(3)).unwrap();
+    let p = PackageHost::open(&packages, operator, card_facts(), NOW_MS, Arc::clone(&j)).unwrap();
+    let h = Arc::new(
+        ClaimHost::open(j, node(), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_packages(Some(Arc::new(p))),
+    );
+    let (_, admin) = tokens(&h);
+    lj.lock().unwrap().land_then_fail = true;
+    let (status, _, body) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"3\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(4),
+    );
+    let problem: nv_stx_errors::map::problem::Problem = serde_json::from_str(&body).unwrap();
+    assert_eq!(problem.check(), Ok(()), "{body}");
+    assert!((500..=599).contains(&status), "{status}: {body}");
+    let v = json(&body);
+    assert_eq!(v["detail_code"], "ERR_OUTCOME_UNKNOWN", "{body}");
+    assert_eq!(v["effect"], "unknown", "{body}");
+    assert_eq!(v["reconcile"]["kind"], "request", "{body}");
+    assert_eq!(v["reconcile"]["id"], v["request_id"], "{body}");
+    let rq = nv_stx_types::id::RequestId::parse_text(&problem.request_id).unwrap();
+    drop((h, lj));
+
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let s = Store::open_settled_with(&d.0.join("journal"), *node().as_bytes(), BUDGETS).unwrap();
+    let (mut batch, mut found) = (Vec::new(), Vec::new());
+    for f in Journal::frames(&s) {
+        if f.flags & FLAG_BATCH_START != 0 {
+            batch.clear();
+        }
+        batch.push(f.clone());
+        if f.flags & FLAG_BATCH_END != 0
+            && batch
+                .iter()
+                .any(|f| f.record_type == crate::mgmt::trust_record::RECORD_TYPE)
+        {
+            for a in batch
+                .iter()
+                .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            {
+                let ev = nv_stx_telemetry::audit::decode(&a.payload).unwrap();
+                found.push(ev.event().request_id.clone());
+            }
+        }
+    }
+    assert_eq!(
+        found,
+        vec![rq.as_bytes().to_vec()],
+        "one landed trust batch, its audit record holding the request ID"
+    );
+}
+
 /// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
 mod reprovision;
 

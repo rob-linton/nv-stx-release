@@ -845,3 +845,197 @@ fn claim_info_over_tls_is_no_route() {
     assert!(!text.contains("secret_generation"), "{text}");
     assert_eq!(secret_generation(&h), before);
 }
+
+// ---- SEAM-20 INV-ERR-13: the `request` reconcile kind (SEAM-20 owner ruling, 8 November 2026) ----
+
+/// A journal double over a real store: with `land_then_fail` set, the next batch reaches the store (durable) and the
+/// append then reports `Io`, the outcome unknown to the caller; from then on the double is read-only, as the store is
+/// after a failed write. A restart over the same directory sees the landed batch.
+pub(crate) struct LandThenFail {
+    pub(crate) store: Store,
+    pub(crate) land_then_fail: bool,
+    broken: bool,
+}
+
+impl LandThenFail {
+    pub(crate) fn new(store: Store) -> Self {
+        Self {
+            store,
+            land_then_fail: false,
+            broken: false,
+        }
+    }
+
+    fn after(
+        &mut self,
+        landed: Result<u64, crate::journal::store::PersistError>,
+    ) -> Result<u64, crate::journal::store::PersistError> {
+        let seq = landed?;
+        if std::mem::take(&mut self.land_then_fail) {
+            self.broken = true;
+            return Err(crate::journal::store::PersistError::Io(io::Error::other(
+                "injected after the batch landed",
+            )));
+        }
+        Ok(seq)
+    }
+}
+
+impl Journal for LandThenFail {
+    fn append_batch(
+        &mut self,
+        records: &[(u16, u16, Vec<u8>)],
+    ) -> Result<u64, crate::journal::store::PersistError> {
+        if self.broken {
+            return Err(crate::journal::store::PersistError::ReadOnly);
+        }
+        let r = Journal::append_batch(&mut self.store, records);
+        self.after(r)
+    }
+    fn append_local_only(
+        &mut self,
+        records: &[(u16, u16, Vec<u8>)],
+    ) -> Result<u64, crate::journal::store::PersistError> {
+        if self.broken {
+            return Err(crate::journal::store::PersistError::ReadOnly);
+        }
+        let r = Journal::append_local_only(&mut self.store, records);
+        self.after(r)
+    }
+    fn append_audit_event(
+        &mut self,
+        ev: &nv_stx_telemetry::audit::DecodedAuditEvent,
+    ) -> Result<u64, crate::journal::store::PersistError> {
+        if self.broken {
+            return Err(crate::journal::store::PersistError::ReadOnly);
+        }
+        let r = Journal::append_audit_event(&mut self.store, ev);
+        self.after(r)
+    }
+    fn frames(&self) -> &[nv_stx_journal::frame::Frame] {
+        Journal::frames(&self.store)
+    }
+    fn read_only(&self) -> bool {
+        self.broken || Journal::read_only(&self.store)
+    }
+    fn state_share(&self) -> Option<(u64, u64)> {
+        Journal::state_share(&self.store)
+    }
+    fn node_id(&self) -> Option<[u8; 16]> {
+        Journal::node_id(&self.store)
+    }
+    fn audit_archive(
+        &self,
+    ) -> Result<Vec<nv_stx_journal::frame::Frame>, crate::journal::store::PersistError> {
+        Journal::audit_archive(&self.store)
+    }
+}
+
+/// A claim host over a [`LandThenFail`] double of the journal under `d`, with the `MK` pin.
+fn faulty_host(d: &std::path::Path) -> (Arc<Mutex<LandThenFail>>, Arc<ClaimHost>) {
+    let j = Arc::new(Mutex::new(LandThenFail::new(
+        Store::open_settled(d, NODE_BYTES).unwrap(),
+    )));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let (h, _) = ClaimHost::open(dj, node(), 1_762_400_000_000).unwrap();
+    (j, Arc::new(h.with_mgmt_spki_sha256(Some(PIN))))
+}
+
+/// The 5xx `ERR_OUTCOME_UNKNOWN` body: it passes `Problem::check`, its effect is `unknown` and it reconciles by its own
+/// `request_id` (kind `request`). Returns that request ID.
+fn outcome_unknown_by_request(status: u16, body: &str) -> RequestId {
+    let p: Problem = serde_json::from_str(body).unwrap();
+    assert_eq!(p.check(), Ok(()), "{body}");
+    assert!((500..=599).contains(&status), "{status}: {body}");
+    assert_eq!(status, p.status, "{body}");
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["detail_code"], "ERR_OUTCOME_UNKNOWN", "{body}");
+    assert_eq!(v["effect"], "unknown", "{body}");
+    assert_eq!(v["reconcile"]["kind"], "request", "{body}");
+    assert_eq!(v["reconcile"]["id"], v["request_id"], "{body}");
+    RequestId::parse_text(&p.request_id).unwrap()
+}
+
+/// SEAM-20 INV-ERR-13, kind `request` on the claim consume (type A). DENY: an unknown outcome is no 201 and no session;
+/// the latched handle refuses a second consume. ALLOW: the 5xx answer reconciles by its request ID, and after a restart
+/// the consume batch (claim, administrator, audit) is durable and its `mgt.session.bootstrap_consumed` record holds
+/// that same request ID, 16 bytes. PRESERVE: a claim consumed without a fault also carries its request ID.
+#[test]
+fn ct_err_13_an_unknown_claim_consume_reconciles_by_its_request_id() {
+    use nv_stx_telemetry::audit::kinds::MGT_SESSION_BOOTSTRAP_CONSUMED;
+    let d = tmp("consume-unknown");
+    let (j, h) = faulty_host(&d.0);
+    j.lock().unwrap().land_then_fail = true;
+    let (status, body) = ask(&h, 0, &good("admin"));
+    assert!(!body.contains("access_token"), "{body}");
+    let rq = outcome_unknown_by_request(status, &body);
+    // DENY: latched until restart; the claim is never consumed twice
+    let (status, body) = ask(&h, 0, &good("admin"));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    drop((h, j));
+
+    let consumed: Vec<_> = audits(&d.0)
+        .into_iter()
+        .filter(|(_, ev)| ev.kind_code == MGT_SESSION_BOOTSTRAP_CONSUMED)
+        .collect();
+    assert_eq!(consumed.len(), 1, "the batch landed once");
+    let (types, ev) = &consumed[0];
+    assert_eq!(
+        types,
+        &vec![
+            nv_stx_auth::node::journal::CLAIM_RECORD_TYPE,
+            nv_stx_auth::node::journal::ACCOUNT_RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        ],
+        "the audit record is in the consume batch"
+    );
+    assert_eq!(ev.request_id, rq.as_bytes().to_vec());
+    let (h, _) = host(&d.0);
+    assert!(!open_claim(&h), "the restart refolds the durable consume");
+
+    // PRESERVE: the ordinary consume's record carries its request ID too
+    let d = tmp("consume-known");
+    let (h, _) = host(&d.0);
+    let (status, body) = ask(&h, 0, &good("admin"));
+    assert_eq!(status, 201, "{body}");
+    drop(h);
+    let ev = audits(&d.0)
+        .into_iter()
+        .find(|(_, ev)| ev.kind_code == MGT_SESSION_BOOTSTRAP_CONSUMED)
+        .unwrap()
+        .1;
+    assert_eq!(ev.request_id.len(), 16);
+    assert_ne!(ev.request_id, rq.as_bytes().to_vec(), "one ID per request");
+}
+
+/// SEAM-20 INV-ERR-13, kind `request` on `claim-info` (type A): an unknown renewal answers 5xx with no secret, reconciles
+/// by its request ID, and after a restart its `mgt.claim.renewed` record, in the renewal's batch, holds that request ID.
+/// A refusal's own audit record (written outside the renewal) carries none.
+#[test]
+fn ct_err_13_an_unknown_claim_info_renewal_reconciles_by_its_request_id() {
+    let d = tmp("claim-info-unknown");
+    let (j, h) = faulty_host(&d.0);
+    let (status, _) = ask(&h, 1000, &claim_info());
+    assert_eq!(status, 403);
+    j.lock().unwrap().land_then_fail = true;
+    let (status, body) = ask(&h, 0, &claim_info());
+    assert!(!body.contains("secret_generation"), "{body}");
+    let rq = outcome_unknown_by_request(status, &body);
+    drop((h, j));
+
+    let renewed = renewals(&d.0);
+    assert_eq!(renewed.len(), 1, "the renewal batch landed once");
+    assert_eq!(renewed[0].1.request_id, rq.as_bytes().to_vec());
+    let refused: Vec<_> = audits(&d.0)
+        .into_iter()
+        .filter(|(_, ev)| ev.kind_code == nv_stx_telemetry::audit::kinds::MGT_LOCAL_ONLY_REFUSED)
+        .collect();
+    assert_eq!(refused.len(), 1);
+    assert!(
+        refused[0].1.request_id.is_empty(),
+        "no request reference outside the batch"
+    );
+}

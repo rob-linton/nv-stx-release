@@ -124,7 +124,7 @@ pub(crate) fn update_audit_record(
         aws_lc_rs::rand::SystemRandom::new(),
     ))
     .map_err(|_| CoreAuditError::Entropy)?;
-    let ev = update_event(
+    let mut ev = update_event(
         *id.as_bytes(),
         node,
         occurred_unix_ns,
@@ -133,6 +133,7 @@ pub(crate) fn update_audit_record(
         to,
         json,
     );
+    crate::mgmt::claim_audit::stamp_request(&mut ev);
     let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
     let version = u16::try_from(SCHEMA_VERSION)
         .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;

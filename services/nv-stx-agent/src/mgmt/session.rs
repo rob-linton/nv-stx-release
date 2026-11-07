@@ -54,7 +54,7 @@ use nv_stx_types::id::{CredentialId, OperationId, RealmId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::console;
-use super::listener::{MAX_HEAD_BYTES, request_id, request_line};
+use super::listener::{MAX_HEAD_BYTES, request_line};
 use super::local::{
     ClaimHost, Factor, Headers, MAX_BODY_BYTES, Refusal, parse_headers, problem_body, reason,
     response, response_with,
@@ -231,8 +231,14 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     authority: Authority,
 ) {
     let src = source.clone();
+    // minted before the route, so a batch's audit record and the answer's problem carry the one request ID; no ID
+    // from the CSPRNG: closed, nothing run or rendered
+    let Some(request) = super::listener::mint_request_id() else {
+        let _ = s.shutdown().await;
+        return;
+    };
     let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source, host, authority).await,
+        Ok(head) => route(s, head, source, host, authority, &request).await,
         Err(r) => Answer::Refused(r),
     };
     // only the login route answers these two (SEAM-14 §3.5.1, INV-AUZ-41)
@@ -243,10 +249,7 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         }
         _ => None,
     };
-    let Some(rq) = request_id() else {
-        let _ = s.shutdown().await;
-        return;
-    };
+    let rq = request.to_text();
     let bytes = match answer {
         Answer::Json(status, body) => {
             Some(response(status, reason(status), "application/json", &body))
@@ -285,8 +288,11 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             code,
             status,
             field,
-        }) => problem_body(code, status, field, &rq, None)
-            .map(|(st, b)| response(st, reason(st), "application/problem+json", &b)),
+            reconcile,
+        }) => {
+            super::local::problem_body_reconciled(code, status, field, &rq, None, None, reconcile)
+                .map(|(st, b)| response(st, reason(st), "application/problem+json", &b))
+        }
         Answer::RefusedWith(code, params) => {
             super::local::problem_body_with(code, None, None, &rq, None, Some(params))
                 .map(|(st, b)| response(st, reason(st), "application/problem+json", &b))
@@ -424,6 +430,7 @@ async fn route<S: AsyncRead + Unpin>(
     source: Vec<u8>,
     host: &Arc<ClaimHost>,
     authority: Authority,
+    request: &nv_stx_types::id::RequestId,
 ) -> Answer {
     // SEAM-17 OD-MGT-27: the authentication entry point is the only route served without a session
     if head.method == "POST" && head.target == SESSIONS_PATH {
@@ -454,7 +461,7 @@ async fn route<S: AsyncRead + Unpin>(
     }
     // S1.6 S6-R24: the trust PUT checks node.admin, Idempotency-Key and If-Match before it reads the body
     if head.method == "PUT" && head.target == nv_stx_mgmt_api::trust::TRUST_PATH {
-        return package::trust_update_route(s, head, &session, host).await;
+        return package::trust_update_route(s, head, &session, host, request).await;
     }
     let rq = match small(s, head).await {
         Ok(rq) => rq,

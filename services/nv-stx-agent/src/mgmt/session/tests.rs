@@ -2834,3 +2834,53 @@ fn the_system_audit_reports_unreadable_records_and_reads_compacted_files() {
     );
     assert_eq!(now["items"], before["items"]);
 }
+
+/// SEAM-20 owner ruling of 8 November 2026, condition 3: the audit read waits for a settled journal. DENY: after an
+/// injected unknown outcome (a login whose J1 record landed but whose append reported `Io`), `GET /v1/system/audit`
+/// answers 503 with no list, for every query. PRESERVE: before the fault it serves the list, and after a restart the
+/// journal is settled and the list serves the landed record.
+#[test]
+fn ct_err_13_the_audit_read_is_503_after_an_unknown_outcome_until_a_restart() {
+    let d = tmp("audit-unknown");
+    let j = Arc::new(Mutex::new(local::tests::LandThenFail::new(
+        Store::open_settled(&d.0, *node(52).as_bytes()).unwrap(),
+    )));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let h = Arc::new(ClaimHost::open(dj, node(52), 1_762_400_000_000).unwrap().0);
+    let _ = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = audit_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "PRESERVE: served before the fault: {body}");
+
+    j.lock().unwrap().land_then_fail = true;
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    for q in ["", "?page_size=1", "?page_size=500"] {
+        let (status, _, body) = audit_get(&h, q, Some(&token));
+        assert_eq!(status, 503, "{q}: {body}");
+        assert!(
+            !body.contains("items") && !body.contains("mgt.session"),
+            "{q}: {body}"
+        );
+    }
+    drop((h, j));
+
+    // PRESERVE: the restart settles the journal; the landed login's record is served
+    let (_s, h) = audit_host(&d.0, 52);
+    let token = login(&h, "admin");
+    let (status, _, body) = audit_get(&h, "?page_size=500", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    let created = json(&body)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "mgt.session.created")
+        .count();
+    assert_eq!(
+        created, 4,
+        "the claim's session, the first login, the landed login and this one: {body}"
+    );
+}
