@@ -1076,7 +1076,7 @@ fn get_req(
         bucket: bucket_id(bucket),
         key: ObjectKey::from_wire_bytes(key).unwrap(),
         version,
-        range,
+        range: range.into(),
     }
 }
 

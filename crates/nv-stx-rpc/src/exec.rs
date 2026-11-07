@@ -907,22 +907,6 @@ pub fn range_spec_well_formed(s: px::RangeSpec) -> bool {
     }
 }
 
-/// B3: the inclusive `(first, last)` bytes a well-formed [`px::RangeSpec`] selects of an object of `length` bytes, by
-/// SEAM-07 §3.11's rules (`nv_stx_s3::op::RangeSpec::resolve`): a `last` past the end is clamped, a suffix longer than
-/// the object is the whole object; `None` is unsatisfiable (`416`): a first byte at or past the end, or any range of an
-/// empty object.
-pub fn resolve_range_spec(s: px::RangeSpec, length: u64) -> Option<(u64, u64)> {
-    let end = length.checked_sub(1)?;
-    match (s.first, s.last, s.suffix_len) {
-        (Some(first), Some(last), None) if first <= last && first <= end => {
-            Some((first, last.min(end)))
-        }
-        (Some(first), None, None) if first <= end => Some((first, end)),
-        (None, None, Some(n)) if n >= 1 => Some((length.saturating_sub(n), end)),
-        _ => None,
-    }
-}
-
 fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
     match &t.kind {
         Some(px::target_identity::Kind::Read(r)) => {

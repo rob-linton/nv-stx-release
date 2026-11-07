@@ -74,7 +74,7 @@ use nv_stx_metadata::authority::{
     ManifestPageKey, MetadataAuthority, MetadataScope, ObjectSelector, ReadSnapshot,
     RecordDirectoryKey, ScopePurpose, VersionReleaseRowKey,
 };
-use nv_stx_metadata::records::publication::VersionReleaseRow;
+use nv_stx_metadata::records::publication::{PublicVersionKind, VersionReleaseRow};
 use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
@@ -82,7 +82,7 @@ use nv_stx_types::id::{InternalGenerationId, ManifestId, RecordId, SecurityDomai
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::{ByteRange, PublicVersionSelector, VersionKind};
 
-use super::engine::{GetRequest, VersionSelector, admit_get, bind_store_scope};
+use super::engine::{GetRequest, ReadRange, VersionSelector, admit_get, bind_store_scope};
 use super::read::{ReadConfig, ReadMeters, ReadPath, ReadRefused, ReadStream, start_read_path};
 
 /// Where the GET's metadata snapshot comes from: every [`MetadataAuthority`] (CP-019 in nv-stx-storage), through its
@@ -638,6 +638,21 @@ pub struct GetMeta {
     pub range: ByteRange,
 }
 
+/// B3: the version's response headers, read in the same snapshot as [`GetMeta`], so a worker that resolved the
+/// version itself can report them (SEAM-08 `HeadConfirm` fields 3, 5-7) and check `If-Match` against them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GetHead {
+    /// ObjectVersion `etag`, as stored.
+    pub etag: Vec<u8>,
+    /// ObjectVersion `content_type`, as stored (may be empty).
+    pub content_type: Vec<u8>,
+    /// `committed_at_ns` in milliseconds; 0 when the record holds none usable (the lb refuses to render that, as C2
+    /// `ResolveRead` refuses to answer it).
+    pub last_modified_ms: u64,
+    /// The version has a version ID (`PublicVersionKind::Versioned`); `false` is the null version.
+    pub versioned: bool,
+}
+
 /// What the session has proven about the bytes it sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PayloadCheck {
@@ -687,11 +702,11 @@ impl<M> std::fmt::Debug for GetEngine<M> {
 }
 
 /// The served range: the whole object, or a non-empty `[start, end)` inside it (SEAM-02 INV-DM-21: never truncated).
-fn served_range(asked: Option<ByteRange>, length: u64) -> Result<ByteRange, GetError> {
-    match asked {
-        None => ByteRange::new(0, length).ok_or(GetError::Internal),
-        Some(r) if !r.is_empty() && r.end_exclusive() <= length => Ok(r),
-        Some(_) => Err(GetError::InvalidRange),
+fn served_range(asked: ReadRange, length: u64) -> Result<ByteRange, GetError> {
+    match (asked, asked.resolve(length)) {
+        (_, Some(r)) => Ok(r),
+        (ReadRange::Whole, None) => Err(GetError::Internal),
+        (_, None) => Err(GetError::InvalidRange),
     }
 }
 
@@ -744,6 +759,7 @@ struct PlannedRead {
 
 struct Plan {
     meta: GetMeta,
+    head: GetHead,
     /// The version's `payload_sha256`, kept only for a whole-object GET whose profile checks it.
     digest: Option<[u8; 32]>,
     /// A whole-object GET of a version with a recorded digest whose profile turned the check off.
@@ -892,6 +908,7 @@ impl<M: SnapshotSource> GetEngine<M> {
     ) -> Result<GetSession, GetError> {
         let mut session = GetSession {
             meta: plan.meta,
+            head: plan.head,
             stream: None,
             windows: Vec::new(),
             submitted: 0,
@@ -1097,6 +1114,17 @@ impl<M: SnapshotSource> GetEngine<M> {
             }
         }
         drop(snap);
+        // B3: the headers come from the same version record, in the same snapshot, as the bytes (SEAM-05 INV-IO-28)
+        let head = GetHead {
+            etag: view.etag.clone().ok_or(GetError::Internal)?,
+            content_type: view.content_type.clone().unwrap_or_default(),
+            // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
+            last_modified_ms: view
+                .committed_at_ns
+                .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+                .unwrap_or(0),
+            versioned: view.public_version == PublicVersionKind::Versioned,
+        };
         Ok(Plan {
             meta: GetMeta {
                 generation,
@@ -1104,6 +1132,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 logical_length: length,
                 range,
             },
+            head,
             // SEAM-05 INV-IO-12: with the digest skipped, each record's CRC-32C still verifies every byte before it is
             // sent; only the whole-object check of the version's `payload_sha256` is not made
             digest: match whole_digest {
@@ -1293,6 +1322,7 @@ impl<M: SnapshotSource> GetEngine<M> {
 /// One open GET: its verified buffers in object order through [`GetSession::next`].
 pub struct GetSession {
     meta: GetMeta,
+    head: GetHead,
     stream: Option<ReadStream<InternalGenerationId, Window, VerifiedLease, GetError>>,
     windows: Vec<Window>,
     submitted: usize,
@@ -1478,6 +1508,11 @@ impl GetSession {
     /// What the GET resolved.
     pub fn meta(&self) -> &GetMeta {
         &self.meta
+    }
+
+    /// B3: the resolved version's response headers, from the same snapshot as [`GetSession::meta`].
+    pub fn head(&self) -> &GetHead {
+        &self.head
     }
 
     /// What has been proven about the bytes sent so far.

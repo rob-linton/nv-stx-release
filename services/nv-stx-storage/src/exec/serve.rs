@@ -36,7 +36,7 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
-use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
+use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
@@ -50,7 +50,7 @@ use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
-use nv_stx_types::context::{AdmissionRef, RequestContext};
+use nv_stx_types::context::{AdmissionRef, BoundGeneration, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
@@ -60,6 +60,7 @@ use nv_stx_types::id::{
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
+use nv_stx_types::version::VersionToken;
 use tokio::runtime::Handle;
 
 use super::audit_sealer::{AuditSealer, SEAL_TICK, SealFailpoint, SealSigner};
@@ -638,6 +639,16 @@ pub(crate) fn create_principal_with(
 /// The decline of a GET or PUT while no pool is open (`pools_not_open`): a dependency or startup condition, so SEAM-20's
 /// retryable `ERR_DEPENDENCY_UNAVAILABLE` (503), never `ERR_NOT_AVAILABLE` (a feature not installed: a 501 the client
 /// never retries). The lb passes this code through (#917).
+/// B3: SEAM-07 §3.11 `If-Match` with one entity tag, `tag` (unquoted, as the lb parsed it), against the stored ETag:
+/// strong and byte-exact (RFC 9110 §8.8.3.2), the comparison `nv_stx_s3::op::IfMatch::matches` makes.
+pub(super) fn etag_matches(stored: &[u8], tag: &[u8]) -> bool {
+    let s = stored
+        .strip_prefix(b"\"")
+        .and_then(|t| t.strip_suffix(b"\""))
+        .unwrap_or(stored);
+    !s.starts_with(b"W/") && s == tag
+}
+
 fn no_open_pool() -> proto::ResponseEnvelope {
     code(RpcStatus::DeclinedOverload, err::ERR_DEPENDENCY_UNAVAILABLE)
 }
@@ -714,12 +725,28 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
-        let range = match t.range {
-            Some(r) => match ByteRange::new(r.start, r.end_exclusive) {
-                Some(r) => Some(r),
+        // B3: an absolute range (a resolved read), or the S3 Range as sent, cut from the length this worker resolves
+        // (validate_target admitted at most one of them, and a RangeSpec only well formed and only unresolved)
+        let range = match (t.range, t.range_spec) {
+            (Some(r), None) => match ByteRange::new(r.start, r.end_exclusive) {
+                Some(r) => ReadRange::Exact(r),
                 None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
             },
-            None => None,
+            (None, Some(s)) => match (s.first, s.last, s.suffix_len) {
+                (Some(first), last, None) => ReadRange::From { first, last },
+                (None, None, Some(n)) => ReadRange::Suffix(n),
+                _ => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+            },
+            (None, None) => ReadRange::Whole,
+            (Some(_), Some(_)) => {
+                return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+            }
+        };
+        // SEAM-05 INV-IO-28: a named generation is read as named; an unresolved read resolves Current once, in the
+        // held snapshot, and that one generation is pinned and reported in HeadConfirm.internal_generation
+        let version = match generation {
+            BoundGeneration::Resolved(g) => VersionSelector::Generation(g),
+            BoundGeneration::UnresolvedCurrent => VersionSelector::Current,
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         let Some(store_scope) = data.store_scope(&a.ctx, cap, StoreOps::READ) else {
@@ -729,9 +756,10 @@ impl SessionExec {
         let req = GetRequest {
             bucket,
             key,
-            version: VersionSelector::Generation(generation),
+            version,
             range,
         };
+        let if_match: &[u8] = &t.if_match;
         let rt = self.host.rt.clone();
         let t = super::spans::Timer::start();
         let whole = self.host.whole_digest(&scope.namespace);
@@ -754,6 +782,17 @@ impl SessionExec {
             Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
         };
         let meta = *get.meta();
+        let head = get.head();
+        // B3: SEAM-07 §3.11 If-Match against the version this worker resolved, before Accepted and before any byte;
+        // the same strong, byte-exact comparison as the lb's (`nv_stx_s3::op::IfMatch::matches`, one tag)
+        if !if_match.is_empty() && !etag_matches(&head.etag, if_match) {
+            return code(RpcStatus::Failed, io::IO_PRECONDITION_FAILED);
+        }
+        // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
+        let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {
+            return code(RpcStatus::Failed, err::ERR_INTERNAL);
+        };
+        let whole = meta.range.start() == 0 && meta.range.end_exclusive() == meta.logical_length;
         let Some(token) = payload_token() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
@@ -761,13 +800,27 @@ impl SessionExec {
             exec: Some(self.execution_ref(a)),
             commit_id: Vec::new(),
             windows: Vec::new(),
+            // B3: everything the lb renders, from the one snapshot the bytes come from (SEAM-08 HeadConfirm 5-8)
             head: Some(px::HeadConfirm {
                 internal_generation: meta.generation.as_bytes().to_vec(),
                 length: meta.logical_length,
                 representation: Vec::new(),
-                // PILOT: no etag in the engine's version view; the lb compares generation and length
-                etag: Vec::new(),
-                ..px::HeadConfirm::default()
+                etag: head.etag.clone(),
+                // SEAM-02 OD-DM-02: a versioned public versionId is the generation's token, i.e. its bytes
+                public_version: if head.versioned {
+                    VersionToken::of(meta.generation)
+                        .generation()
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    Vec::new()
+                },
+                last_modified_ms: head.last_modified_ms,
+                content_type,
+                served: (!whole).then(|| px::ByteRange {
+                    start: meta.range.start(),
+                    end_exclusive: meta.range.end_exclusive(),
+                }),
             }),
             payload_bind: Some(px::PayloadChannelToken {
                 namespace: scope.namespace.as_bytes().to_vec(),

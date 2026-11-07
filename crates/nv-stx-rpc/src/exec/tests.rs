@@ -273,40 +273,6 @@ fn b3_unresolved_read_targets() {
     assert!(validate_envelope(&e, negotiated()).is_err());
 }
 
-/// B3: `resolve_range_spec` follows SEAM-07 §3.11 (as `nv_stx_s3::op::RangeSpec::resolve`): clamp, suffix, 416.
-#[test]
-fn b3_range_spec_resolution() {
-    let spec = |first, last, suffix_len| RangeSpec {
-        first,
-        last,
-        suffix_len,
-    };
-    assert_eq!(
-        resolve_range_spec(spec(Some(0), Some(9), None), 100),
-        Some((0, 9))
-    );
-    assert_eq!(
-        resolve_range_spec(spec(Some(90), Some(500), None), 100),
-        Some((90, 99))
-    );
-    assert_eq!(
-        resolve_range_spec(spec(Some(10), None, None), 100),
-        Some((10, 99))
-    );
-    assert_eq!(
-        resolve_range_spec(spec(None, None, Some(30)), 100),
-        Some((70, 99))
-    );
-    assert_eq!(
-        resolve_range_spec(spec(None, None, Some(300)), 100),
-        Some((0, 99))
-    );
-    // unsatisfiable: a first byte at or past the end, any range of an empty object
-    assert_eq!(resolve_range_spec(spec(Some(100), None, None), 100), None);
-    assert_eq!(resolve_range_spec(spec(None, None, Some(1)), 0), None);
-    assert_eq!(resolve_range_spec(spec(Some(0), Some(0), None), 0), None);
-}
-
 #[test]
 fn valid_requests_pass() {
     assert_eq!(
