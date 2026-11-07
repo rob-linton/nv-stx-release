@@ -842,7 +842,7 @@ internal stage that must exercise the operation on the card / public contract st
 | 9 | GetBucketPolicy | `GET /{b}?policy` | M | DEV-0 / M1 | Returns the stored document byte for byte [PROPOSED] (WP-D0-17 PR-2) |
 | 10 | ListObjectsV2 | `GET /{b}?list-type=2` | M | DEV-0 / M1 | §3.13 [ARCH] (MVP §7 L520) |
 | 11 | ListObjects (v1) | `GET /{b}` | M | DEV-1 / M1 | Compatibility listing [ARCH] (MVP §7 L512) |
-| 12 | ListObjectVersions | `GET /{b}?versions` | M | DEV-3 / M1 | Versions and delete markers [ARCH] (MVP §7 L512) |
+| 12 | ListObjectVersions | `GET /{b}?versions` | M | DEV-3 / M1 | Versions and delete markers [ARCH] (MVP §7 L512). Served (1.0, #1043, WP-D3-02 task 7) over the C2 ListObjects head scan while every bucket is Unversioned: each visible head is its key's one version (VersionId `null`, IsLatest true, Owner the bucket owner); ObjectVersionOrder `0x19` is not read; `version-id-marker` only with a `key-marker` (malformed is `DM_INVALID_ID` 400); an empty truncated page is continued at most 10 calls / 2 s, then 503 `S3_LIST_SCAN_BUDGET_EXHAUSTED` (OD-S3-27) [PROPOSED] |
 | 13 | DeleteBucketPolicy | `DELETE /{b}?policy` | M | DEV-0 / M1 | Removes the stored document; with no authorization plugin selected the bucket stays owner-only (private, fail closed) [ARCH] (MVP §13 L977) [PROPOSED code] (WP-D0-17 PR-2) |
 | 20 | PutObject | `PUT /{b}/{k}` | D | DEV-0 / M1 | §3.11, §3.21; rack-local ingestion preference [ARCH] (MVP §12 L906) |
 | 21 | GetObject | `GET /{b}/{k}` | D | DEV-0 / M1 | Ranges, `partNumber`, `versionId`, response-header overrides |

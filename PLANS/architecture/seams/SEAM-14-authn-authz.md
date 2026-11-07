@@ -547,6 +547,10 @@ values are the current contract awaiting the M0 freeze:
 | Table bound | 16,384 entries per window per broker instance. When a table is full, the entry with the oldest last counted failure is evicted. Refilling a table costs one hash computation per entry, so eviction is not a cheap reset | [PROPOSED] |
 | Audit | When a key enters backoff, and at most once per backoff period per key afterwards, the broker emits `mgt.session.login_throttled` (§3.21; SEAM-18 row requested). Details: authority, realm, mechanism, key class (`account` or `account_source`), counted failures, backoff seconds, the `SourceKey`, and the number of attempts rejected in the previous period. The login identifier appears only as the per-boot keyed digest of the account key, never in clear, and never the secret or whether the account exists | [PROPOSED]; authentication audited [ARCH] (MVP §16 L1091; ADMIN §3 L106) |
 
+(1.0, #1033) Refused logins are audited as SEAM-18 `mgt.session.login_failed` (0x00070006) and
+`mgt.session.login_throttled` (0x00070007), and the source key is the interim peer-address encoding (IPv4 address,
+IPv6 /64) until SEAM-21 `SourceKey` exists [PROPOSED].
+
 ### 3.6 AuthenticationProvider contract
 
 [ARCH] External identity mechanisms (selected OIDC, SAML, directory/AD, MFA) are independently installable,
@@ -1711,6 +1715,14 @@ default and fails closed.
 10. **(0.27) No restriction of its own.** `OwnerOnlyEvaluator` applies no credential restriction. Credential binding
     check 6 (§3.8) has already refused every request outside it, so the owner rules above only narrow further.
 
+**Read decision cache (1.0, #1032)** [PROPOSED]. nv-stx-lb may decide GetObject and HeadObject from a cached
+ReadPolicyState answer. TTL 2 s; at most 1,024 slots, keyed on endpoint id and generation, credential id and
+generation, and bucket name; one answer per policy stripe. This is sound because their ResolveRead rechecks the
+decision's policy generation and every guard pair in the snapshot it resolves from (SEAM-03 §3.16 item (f),
+AUZ_POLICY_CHANGED, fail closed). On AUZ_POLICY_CHANGED, or on any refusal decided from a cached answer, the lb drops
+the slot and runs authz once more, uncached; only that fresh decision may refuse. No other operation reads the cache.
+INV-AUZ-29.
+
 #### 3.11.2 Swapping providers (0.14)
 
 [PROPOSED] (INV-AUZ-63, CT-AUZ-65).
@@ -2872,8 +2884,9 @@ requested by SEAM-18 0.10 §13). AUZ defines its fields.
 - **The node login and logout kinds** [PROPOSED] (S1.11, #1015). `mgt.session.created` (0x00070004) and
   `mgt.session.revoked` (0x00070005) are registered code-first (SEAM-18 §3.6), and the agent writes them through the
   journal's audit-only door before the 201/204. A login whose record fails revokes the session and answers
-  `AUZ_DEPENDENCY_UNAVAILABLE`; a logout whose record fails stays revoked and answers 503. `login_failed` and
-  `login_throttled` are still owed (they need a per-source fold).
+  `AUZ_DEPENDENCY_UNAVAILABLE`; a logout whose record fails stays revoked and answers 503. (1.0, #1033)
+  `login_failed` (0x00070006) and `login_throttled` (0x00070007) are registered and folded per source (SEAM-18 §3.7;
+  §3.5.1).
 - **The S3 access kinds.** `s3.access.allowed`/`s3.access.denied` are registered as 0x00010001/0x00010002 (SEAM-18
   0.10). Their `details` `S3AccessAllowed`/`S3AccessDenied` (members 65537/65538) are owed with nv-stx-lb's
   admission slice, with SEAM-07, before nv-stx-lb emits those events.

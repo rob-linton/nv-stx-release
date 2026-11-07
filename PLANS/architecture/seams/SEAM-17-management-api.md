@@ -1044,6 +1044,9 @@ audited as `mgt.local_only.refused`, with these rules:
     the bound.
 - **The `route` field.** It is the matched registry row's `path_template` (§3.2), never the raw request path or
   query string. A request that matched no compiled row records the fixed token `unrouted`.
+- **claim-info (1.0, #1038).** A non-root claim-info refusal is `mgt.local_only.refused` with action 3
+  (`local.node.claim_info`) and `route` `/local/v1/node/claim-info`, folded per uid in that route's own fold
+  [PROPOSED].
 - **The `transport` field.** It is `local_socket` for a non-root peer on `agent.mgmt.local`, `tcp_listener` for a
   local-only path on a TCP listener, and `console_channel` for one over the channel.
 - **The refusal comes first.** It is decided before any handler runs and before the request body is read. A refused
@@ -1140,6 +1143,10 @@ journal write. `nv-stxctl` mints one key per invocation and reuses it on every r
   and dependency rows, plus 400 `ERR_MALFORMED_MESSAGE` for a non-empty body.
 - **Audit.** `mgt.claim.renewed` (SEAM-18 kind 0x00070002), with `MgtClaimRenewed` `{claim_id, secret_generation}`.
   The secret itself is never recorded.
+- **`spki_sha256` (1.0, #1038).** `spki_sha256` is the lowercase hex SHA-256 of the node's MK certificate's
+  SubjectPublicKeyInfo. It is stable across restarts, unlike the per-start MTK leaf. A host without it answers
+  `AUZ_DEPENDENCY_UNAVAILABLE` before renewing, so no secret is burnt. The 200 carries `cache-control: no-store`
+  [PROPOSED].
 
 **Secret-bearing routes** (P12; SEAM-20 §3.16 as narrowed in SEAM-20 0.26). `POST /local/v1/node/claim` (its
 session's access and refresh tokens) and `POST /local/v1/node/claim-info` (its claim secret) are the routes this seam
@@ -2919,7 +2926,8 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 
 [PROPOSED] Every OpenAPI operation carries `x-nv-stxctl: {group, verb}`; `cargo xtask codegen` generates the
 command, flags and help from it. Hand-written commands are limited to: `login` (TTY/fd handling), `node claim`, `node claim-info` (0.16:
-prints the renewed secret once),
+prints the renewed secret once; 1.0, #1038: `sudo nv-stxctl node claim-info [--socket <path>]` prints `claim_id`,
+`secret`, `secret_generation` and `spki_sha256` once),
 `development *`, `console register` (orchestrates registration + display + wait), `plugins upload` (chunking,
 resume), `recovery login` (signing with a local key), `keys unseal-share submit`, `keys officer receive-share`
 (writes the share only to a descriptor or a 0600 file, never the terminal), `network check` (local socket
