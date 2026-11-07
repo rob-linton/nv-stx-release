@@ -1697,16 +1697,9 @@ impl ExecConn for SessionExec {
         let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let span = super::spans::span_id();
-        self.host
-            .spans
-            .record(&super::spans::line(env, op, start_ns, took, span, &answer));
-        if let Some(span) = span {
-            for c in &children {
-                self.host
-                    .spans
-                    .record(&super::spans::child_line(env, span, c));
-            }
-        }
+        self.host.spans.record(&super::spans::dispatch_lines(
+            env, op, start_ns, took, span, &answer, &children,
+        ));
         answer
     }
 }
