@@ -844,6 +844,16 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::META_POLICY_STATE)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
+            // operator q44 R-E: an exec session offers the relay (NVSTX_IPC_RELAY unset in the test environment)
+            .with(Feature::TRANSPORT_LOCAL_RELAY)
+    );
+    // a META session binds no pool: it never offers the relay
+    assert!(
+        !local_hello(SessionKind::Meta)
+            .expect("offer")
+            .offer
+            .supported()
+            .contains(Feature::TRANSPORT_LOCAL_RELAY)
     );
     assert_eq!(o.role, ServiceRole::Lb);
     let _ = fixtures::NOW_MS;
