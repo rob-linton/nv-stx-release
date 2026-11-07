@@ -474,6 +474,10 @@ impl Flat {
                         u64::from(x.unreadable_skipped),
                     );
                 }
+                Some(Details::TelAuditRefusalCeilingReached(x)) => {
+                    let p = f.m("details.tel_audit_refusal_ceiling_reached");
+                    f.u(&format!("{p}ceiling"), x.ceiling);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

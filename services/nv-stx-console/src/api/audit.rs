@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_telemetry::audit::kinds::{
     MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
-    MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED,
+    MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED, TEL_AUDIT_REFUSAL_CEILING_REACHED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
@@ -61,6 +61,10 @@ pub(crate) const FOLD_KEYS: usize = 32;
 /// The global ceiling: once the store holds this many refused sign-in records (`mgt.session.login_failed` and
 /// `_login_throttled`), no more are written (each skipped one is logged with its count), so refusals cannot grow the
 /// store past it. Sign-in answers, the throttle and every other record are unaffected.
+///
+/// Past it (the XO's ruling on #1259): no per-source records, but each kind's one overflow record per window is still
+/// written with the folded count, so at most two records a minute and the audit never goes blind; the first time it
+/// trips, one durable `tel.audit.refusal_ceiling_reached` record says so.
 pub(crate) const REFUSAL_CEILING: u64 = 10_000;
 /// The source's `service`.
 const SERVICE: &str = "console";
@@ -297,6 +301,21 @@ pub(crate) fn session_expired(session: [u8; 16]) -> Draft {
     }
 }
 
+/// The `tel.audit.refusal_ceiling_reached` draft of `ceiling`: by the console itself, on the sign-in operation (action
+/// 8), details the ceiling in force (nv-stx3's ruling).
+pub(crate) fn refusal_ceiling_reached(ceiling: u64) -> Draft {
+    Draft {
+        kind: TEL_AUDIT_REFUSAL_CEILING_REACHED,
+        action: ACTION_SESSION_CREATE,
+        who: Who::System,
+        what: What::Console,
+        refused: None,
+        details: Some(Details::TelAuditRefusalCeilingReached(
+            proto::TelAuditRefusalCeilingReached { ceiling },
+        )),
+    }
+}
+
 /// Why a sign-in was refused: the kind it records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginRefusal {
@@ -359,29 +378,48 @@ pub(crate) struct RefusalFold {
 }
 
 impl RefusalFold {
-    /// Notes a refusal from `source` at `now_ms` (monotonic): `Some(suppressed)` when it opens a window, so a record is
-    /// written carrying the earlier window's folded count; `None` when it folds into the open window.
-    pub(crate) fn note(&mut self, source: &[u8], now_ms: u64) -> Option<u32> {
+    /// Notes a refusal from `source` at `now_ms` (monotonic): `Some((suppressed, overflow))` when it opens a window, so
+    /// a record is written carrying the earlier window's folded count (`overflow` when that window is the overflow
+    /// key's); `None` when it folds into the open window. `overflow_only` (past the ceiling) folds every source into
+    /// the overflow key.
+    pub(crate) fn note(
+        &mut self,
+        source: &[u8],
+        now_ms: u64,
+        overflow_only: bool,
+    ) -> Option<(u32, bool)> {
+        let fresh = Window {
+            start_ms: now_ms,
+            folded: 0,
+        };
+        if overflow_only {
+            let Some(w) = self.spill.as_mut() else {
+                self.spill = Some(fresh);
+                return Some((0, true));
+            };
+            return Self::open_or_fold(w, fresh, now_ms).map(|s| (s, true));
+        }
         if !self.keys.contains_key(source) && self.keys.len() >= FOLD_KEYS {
             // a closed window with nothing folded holds nothing to lose: its place is free
             self.keys
                 .retain(|_, w| w.folded > 0 || now_ms.saturating_sub(w.start_ms) < FOLD_WINDOW_MS);
         }
-        let fresh = Window {
-            start_ms: now_ms,
-            folded: 0,
-        };
-        let w = if let Some(w) = self.keys.get_mut(source) {
-            w
+        let (w, overflow) = if let Some(w) = self.keys.get_mut(source) {
+            (w, false)
         } else if self.keys.len() < FOLD_KEYS {
             self.keys.insert(source.to_vec(), fresh);
-            return Some(0);
+            return Some((0, false));
         } else if let Some(w) = self.spill.as_mut() {
-            w
+            (w, true)
         } else {
             self.spill = Some(fresh);
-            return Some(0);
+            return Some((0, true));
         };
+        Self::open_or_fold(w, fresh, now_ms).map(|s| (s, overflow))
+    }
+
+    /// `w` at `now_ms`: a closed window reopens (its folded count returned), an open one folds this refusal.
+    fn open_or_fold(w: &mut Window, fresh: Window, now_ms: u64) -> Option<u32> {
         if now_ms.saturating_sub(w.start_ms) >= FOLD_WINDOW_MS {
             let suppressed = w.folded;
             *w = fresh;
@@ -392,9 +430,15 @@ impl RefusalFold {
         }
     }
 
-    /// A record that opened `source`'s window was not written: its count (and itself) carry into the next record.
-    pub(crate) fn unwritten(&mut self, source: &[u8], suppressed: u32) {
-        if let Some(w) = self.keys.get_mut(source).or(self.spill.as_mut()) {
+    /// A record that opened `source`'s window (the overflow key's when `overflow`) was not written: its count (and
+    /// itself) carry into the next record.
+    pub(crate) fn unwritten(&mut self, source: &[u8], suppressed: u32, overflow: bool) {
+        let w = if overflow {
+            self.spill.as_mut()
+        } else {
+            self.keys.get_mut(source)
+        };
+        if let Some(w) = w {
             w.folded = w.folded.saturating_add(suppressed).saturating_add(1);
         }
     }
