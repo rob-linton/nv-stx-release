@@ -190,6 +190,8 @@ pub(crate) fn init(
     }
     let keys = FileKeyStore::create(state_dir.join(KEYS_DIR)).map_err(|e| key_failure(&e))?;
     keys.generate(TLS_KEY).map_err(|e| key_failure(&e))?;
+    // WP-D0-09 PR 3a: the device-management CA key and the separate desired-state key (SEAM-23 INV-CON-48)
+    api::issuer::create_keys(&keys).map_err(|e| key_failure(&e))?;
     let mut e = api::entropy();
     let mint = || Failure(EX_SOFTWARE, "the CSPRNG failed".into());
     let console_id = ConsoleId::generate(&mut e).map_err(|_| mint())?;
@@ -344,7 +346,10 @@ pub(crate) fn prepare(
     .map_err(|_| tls_err("the tls.console configuration was refused"))?;
     // this server speaks HTTP/1.1 only (the tls.console row allows narrowing the ALPN list)
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let console = api::Console::new(store, policy, now_ms, public).ok_or_else(|| {
+    // WP-D0-09 PR 3a: the device-management CA certificate over its stored key (the keys created if absent)
+    let issuer = api::issuer::Issuer::open(Arc::clone(&keys), store.identity().console_id, now_s)
+        .map_err(|why| Failure(EX_CONFIG, format!("console key store: {why}")))?;
+    let console = api::Console::new(store, policy, now_ms, public, issuer).ok_or_else(|| {
         Failure(
             EX_SOFTWARE,
             "the CSPRNG or the login verifier failed".into(),

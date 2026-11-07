@@ -4,6 +4,12 @@
 //!   approves it with a console session, and the card's redeem at a fresh `poll_seq` with its `device_code` and `MK`
 //!   proof answers 200 and registers the device, listed and read with the console session. A repeat redeem re-delivers
 //!   the same body. The registration survives a store reopen.
+//! - WP-D0-09 PR 3a: the 200 is the full §3.4.4 body, its chain `[leaf, CA]` passes the card's
+//!   `check_mgmt_credential` at g over the card's `MK` (and is refused for g + 1, another console, another node), the
+//!   re-delivery is byte-identical, and the body holds no run of any console private key (paired with the delivered
+//!   desired-state public key, which it does hold). Deny is a console-session route (a node token or none is 401);
+//!   after it the card's redeem is 403 `CON_AUTHORIZATION_DENIED` and nothing registers, while another pending
+//!   authorization still approves and redeems.
 //! - DENY:
 //!   - a node's `NodeMgmt` token or no credential on approve and on the registry is 401;
 //!   - an unapproved code's redeem is `CON_AUTHORIZATION_PENDING` and registers nothing;
@@ -16,16 +22,20 @@
 use std::net::SocketAddr;
 
 use nv_stx_auth::local::PasswordPolicy;
-use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr};
-use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::cert::{
+    CertificateDer, CredentialRefusal, MGMT_CREDENTIAL_TTL_S, check_mgmt_credential,
+    enroll_request_digest, enrollment_csr, mgmt_credential_uri, redeem_digest,
+};
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore, key_path};
 use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
 use nv_stx_types::id::NodeId;
 
 use super::{PASSWORD, ask, client, code, login, node_token};
-use crate::api::enroll::{CREATE_SCHEMA, POP_ALG, b64, redeem_digest, unb64};
+use crate::api::enroll::{CREATE_SCHEMA, POP_ALG, b64, hex, unb64};
+use crate::api::issuer::{DESIRED_STATE_KEY, DEVICE_CA_KEY};
 use crate::store::ConsoleStore;
 use crate::store::tests::scratch;
-use crate::{TLS_CERT_FILE, init, prepare};
+use crate::{KEYS_DIR, TLS_CERT_FILE, TLS_KEY, init, prepare};
 
 /// The card: its node, `MK` (in a role key store, as on the card) and request nonce.
 struct Card {
@@ -118,6 +128,242 @@ fn get(path: &str, auth: Option<&str>) -> String {
 
 fn val(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap()
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The console's key store under `state_dir`.
+fn console_keys(state_dir: &std::path::Path) -> FileKeyStore {
+    FileKeyStore::open(state_dir.join(KEYS_DIR)).unwrap()
+}
+
+/// SEAM-23 §3.4.4's success body for `card` at g = 1, checked field by field; the chain through the card-side check.
+fn assert_success_body(
+    r: &serde_json::Value,
+    card: &Card,
+    identity: &str,
+    origin: &str,
+    state_dir: &std::path::Path,
+) {
+    let mut keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "alg",
+            "binding_generation",
+            "channel_params",
+            "channel_url",
+            "console_id",
+            "console_identity",
+            "console_role",
+            "credential_chain_der_b64",
+            "credential_generation",
+            "credential_not_after",
+            "delegated_actions",
+            "delegation_revision",
+            "desired_state_key_spki_b64",
+        ]
+    );
+    assert_eq!(r["console_identity"], identity);
+    assert_eq!(
+        r["alg"],
+        serde_json::json!({"credential_sig": "ecdsa-p256-sha256", "desired_state_sig": "ecdsa-p256-sha256"})
+    );
+    assert_eq!(r["channel_params"], serde_json::json!({}));
+    assert_eq!(
+        r["channel_url"],
+        format!(
+            "{origin}/v1/system/registered-devices/{}/channel",
+            card.node.to_text()
+        )
+        .as_str()
+    );
+    let chain: Vec<CertificateDer<'static>> = r["credential_chain_der_b64"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| CertificateDer::from(unb64(c.as_str().unwrap(), false).unwrap()))
+        .collect();
+    assert_eq!(chain.len(), 2, "[leaf, CA]");
+    let now_s = crate::now_unix().0;
+    // ALLOW: the card's own check accepts it at g = 1 for this console and node, over MK
+    let facts = check_mgmt_credential(&chain, &card.spki, identity, &card.node, 1, now_s).unwrap();
+    assert!(facts.not_after > now_s && facts.not_after <= now_s + MGMT_CREDENTIAL_TTL_S);
+    assert!(
+        facts.not_after + 120 >= now_s + MGMT_CREDENTIAL_TTL_S,
+        "issue + 7 d"
+    );
+    let want_not_after =
+        nv_stx_mgmt_api::meta::Rfc3339Millis::from_unix_millis(facts.not_after * 1000).unwrap();
+    assert_eq!(
+        r["credential_not_after"],
+        serde_json::to_value(&want_not_after).unwrap()
+    );
+    assert!(contains(
+        chain[0].as_ref(),
+        mgmt_credential_uri(identity, &card.node, 1).as_bytes()
+    ));
+    // DENY: the same chain refused for another generation, another console or another node
+    assert_eq!(
+        check_mgmt_credential(&chain, &card.spki, identity, &card.node, 2, now_s),
+        Err(CredentialRefusal::BindingGeneration)
+    );
+    assert_eq!(
+        check_mgmt_credential(&chain, &card.spki, "console.other", &card.node, 1, now_s),
+        Err(CredentialRefusal::ConsoleOrNode)
+    );
+    let other = NodeId::from_bytes([0x23; 16]).unwrap();
+    assert_eq!(
+        check_mgmt_credential(&chain, &card.spki, identity, &other, 1, now_s),
+        Err(CredentialRefusal::ConsoleOrNode)
+    );
+    // the CA is the console's device-management CA key; the desired-state key is the separate one (INV-CON-48)
+    let ks = console_keys(state_dir);
+    let ca_spki = ks.public_key_spki(DEVICE_CA_KEY).unwrap();
+    let ds_spki = ks.public_key_spki(DESIRED_STATE_KEY).unwrap();
+    assert!(contains(chain[1].as_ref(), &ca_spki));
+    assert!(!contains(chain[0].as_ref(), &ds_spki) && !contains(chain[1].as_ref(), &ds_spki));
+    let delivered_ds = unb64(r["desired_state_key_spki_b64"].as_str().unwrap(), false).unwrap();
+    assert_eq!(delivered_ds, ds_spki);
+    assert!(delivered_ds != ca_spki && delivered_ds != card.spki);
+}
+
+/// No private key of the console's key store appears in `body`: neither a PKCS#8 document nor any run of its private
+/// scalar (16 bytes as hex, 12 as standard or URL base64). Paired ALLOW: the desired-state public key does appear.
+fn assert_no_private_key_material(body: &str, state_dir: &std::path::Path) {
+    let ks = console_keys(state_dir);
+    let ds_spki = ks.public_key_spki(DESIRED_STATE_KEY).unwrap();
+    assert!(
+        body.contains(&b64(&ds_spki, false)),
+        "the scan sees the delivered public key"
+    );
+    for name in [TLS_KEY, DEVICE_CA_KEY, DESIRED_STATE_KEY] {
+        let p8 = std::fs::read(key_path(&ks, name)).unwrap();
+        // the whole PKCS#8 document in no encoding
+        for enc in [hex(&p8), b64(&p8, false), b64(&p8, true)] {
+            assert!(!body.contains(&enc), "{name}: the PKCS#8 document");
+        }
+        // the private scalar: RFC 5915 ECPrivateKey `INTEGER 1, OCTET STRING (32)`, exactly once in the document (the
+        // document also carries the public point, which the certificates legitimately hold)
+        let tag = [0x02, 0x01, 0x01, 0x04, 0x20];
+        let at: Vec<usize> = p8
+            .windows(tag.len())
+            .enumerate()
+            .filter(|(_, w)| *w == tag)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "{name}: one ECPrivateKey scalar");
+        let scalar = &p8[at[0] + tag.len()..at[0] + tag.len() + 32];
+        for w in scalar.windows(16) {
+            assert!(
+                !body.contains(&hex(w)),
+                "{name}: hex run of the private scalar"
+            );
+        }
+        for w in scalar.windows(12) {
+            assert!(
+                !body.contains(&b64(w, false)),
+                "{name}: base64 run of the private scalar"
+            );
+            assert!(
+                !body.contains(&b64(w, true)),
+                "{name}: base64url run of the private scalar"
+            );
+        }
+    }
+}
+
+#[test]
+fn deny_is_a_console_session_route_and_a_denied_authorization_never_redeems() {
+    let d = scratch("deny");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let card = Card::new();
+    let second = Card::new();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(&std::fs::read(d.join(TLS_CERT_FILE)).unwrap(), &[&rustls::version::TLS13]);
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let node = node_token();
+        let auths = "/v1/system/device-authorizations";
+
+        let (st, body) = ask(post(auths, None, &card.create(&identity, None))).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let created = val(&body);
+        let dz = created["device_authorization_id"].as_str().unwrap().to_owned();
+        let device_code = created["device_code"].as_str().unwrap().to_owned();
+        let deny = format!("{auths}/{dz}/deny");
+        let redeem = format!("{auths}/{dz}/redeem");
+        let reason = serde_json::json!({"reason": "not one of ours"});
+
+        // DENY: a node's token or no credential cannot deny, and the authorization stays pending
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(post(&deny, a, &reason)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        let (st, body) = ask(get(&format!("{auths}/{dz}"), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["state"].clone()), (200, serde_json::json!("pending")), "{body}");
+        let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 1))).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "CON_AUTHORIZATION_PENDING"), "{body}");
+        // DENY: a malformed body and an unknown authorization
+        let (_, body) = ask(post(&deny, Some(&admin), &serde_json::json!({"why": "x"}))).await.unwrap();
+        assert_eq!(code(&body), "ERR_MALFORMED_MESSAGE", "{body}");
+        let unknown = format!("{auths}/dz_00000000000000000000000000/deny");
+        let (st, _) = ask(post(&unknown, Some(&admin), &reason)).await.unwrap();
+        assert_eq!(st, 404);
+
+        // ALLOW: the administrator denies it
+        let (st, body) = ask(post(&deny, Some(&admin), &reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["state"], "denied");
+        assert_eq!(val(&body)["device_authorization_id"], dz.as_str());
+
+        // DENY: the denied authorization's redeem is 403 CON_AUTHORIZATION_DENIED with a valid proof, and neither an
+        // approval nor a second deny moves it; nothing is registered
+        let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 2))).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_AUTHORIZATION_DENIED"), "{body}");
+        let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let (_, body) = ask(post(&format!("{auths}/{dz}/approve"), Some(&admin), &approval)).await.unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_DENIED", "{body}");
+        let (_, body) = ask(post(&deny, Some(&admin), &reason)).await.unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_DENIED", "{body}");
+        let one = format!("/v1/system/registered-devices/{}", card.node.to_text());
+        let (st, _) = ask(get(&one, Some(&admin))).await.unwrap();
+        assert_eq!(st, 404);
+
+        // ALLOW: another pending authorization is untouched by that deny; it approves and redeems with its credential
+        let (st, body) = ask(post(auths, None, &second.create(&identity, None))).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let created = val(&body);
+        let dz2 = created["device_authorization_id"].as_str().unwrap().to_owned();
+        let code2 = created["device_code"].as_str().unwrap().to_owned();
+        let approval = serde_json::json!({"expected_fingerprint": second.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let (st, body) = ask(post(&format!("{auths}/{dz2}/approve"), Some(&admin), &approval)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let (st, body) = ask(post(&format!("{auths}/{dz2}/redeem"), None, &second.redeem(&dz2, &code2, 1)))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_success_body(&val(&body), &second, &identity, &format!("https://localhost:{}", addr.port()), &d);
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -253,7 +499,8 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         let (st, body) = ask(get(&pending, Some(&admin))).await.unwrap();
         assert_eq!((st, val(&body)["items"].as_array().map(Vec::len)), (200, Some(0)), "{body}");
 
-        // ALLOW: the approved redeem registers the device, and a repeat re-delivers the same body
+        // ALLOW: the approved redeem registers the device with its management credential, and a repeat re-delivers
+        // the same bytes (INV-CON-06)
         let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 3))).await.unwrap();
         assert_eq!(st, 200, "{body}");
         let r = val(&body);
@@ -261,8 +508,11 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         assert_eq!(r["credential_generation"], 1);
         assert_eq!(r["delegated_actions"], serde_json::json!(["dev"]));
         assert_eq!(r["console_id"], console_id.to_text().as_str());
+        assert_success_body(&r, &card, &identity, &format!("https://localhost:{}", addr.port()), &d);
         let (st, again) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 4))).await.unwrap();
-        assert_eq!((st, val(&again)), (200, r));
+        assert_eq!((st, again.as_str()), (200, body.as_str()), "a re-delivery is byte-identical");
+        // DENY: the redeem body carries no private material: no byte run of any console key-store private key
+        assert_no_private_key_material(&body, &d);
 
         // the registry, with the console session only
         let devices = "/v1/system/registered-devices";

@@ -13,7 +13,11 @@
 //!   be64(`binding_floor`)), so the `MK` proof covers the floor too (SEAM-23 §3.4.2, OD-CON-29);
 //! - ECDSA P-256 SHA-256 over the `CertificationRequestInfo`.
 //!
-//! An issued certificate never copies the digest extension (a CA note; no CA code here).
+//! An issued certificate never copies the digest extension (the device-management CA in [`super::credential`] issues
+//! the management credential over the CSR's key alone).
+//!
+//! [`redeem_digest`] is SEAM-23 §3.4.4's proof-of-possession digest of the redeem, kept beside the request digest so
+//! the card and the console call one implementation.
 //!
 //! **Why a first-party DER encoder and reader here.** rcgen writes custom extensions through yasna's
 //! `ObjectIdentifier`, whose arcs are `u64`; the nv-stx root arc 2.25.214929816631461517084417385560174063206 is a
@@ -93,6 +97,25 @@ pub fn enroll_request_digest(nonce: &[u8; 32], binding_floor: u64) -> [u8; 32] {
     m.push(0);
     m.extend_from_slice(nonce);
     m.extend_from_slice(&binding_floor.to_be_bytes());
+    let d = digest(&SHA256, &m);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// The domain label of [`redeem_digest`] (SEAM-23 §3.4.4).
+pub const REDEEM_LABEL: &[u8] = b"nv-stx/con/redeem/v1";
+
+/// SEAM-23 §3.4.4's redeem digest: SHA-256(`"nv-stx/con/redeem/v1"` ‖ 0x00 ‖ `dz`(16) ‖ `request_nonce`(32) ‖
+/// be64(`poll_seq`)). The card signs it with `MK` (ECDSA P-256 SHA-256) and the console verifies the proof over its
+/// own recomputation; this is the one implementation both sides call.
+pub fn redeem_digest(dz: &[u8; 16], request_nonce: &[u8; 32], poll_seq: u64) -> [u8; 32] {
+    let mut m = Vec::with_capacity(REDEEM_LABEL.len().saturating_add(57));
+    m.extend_from_slice(REDEEM_LABEL);
+    m.push(0);
+    m.extend_from_slice(dz);
+    m.extend_from_slice(request_nonce);
+    m.extend_from_slice(&poll_seq.to_be_bytes());
     let d = digest(&SHA256, &m);
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_ref());

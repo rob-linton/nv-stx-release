@@ -7,7 +7,7 @@
 //! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
-//!   lookup, item, approve and the registry with this console's session.
+//!   lookup, item, approve, deny and the registry with this console's session.
 //! - Every other route needs the same session; a verified caller on an unknown route gets the concealed 404.
 //! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
 //!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
@@ -48,6 +48,7 @@ use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 
 pub(crate) mod dev;
 pub(crate) mod enroll;
+pub(crate) mod issuer;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -84,6 +85,8 @@ pub(crate) struct Console {
     /// This console's public name: `console_identity` (§3.4.2), a SAN of its `console.api` certificate, the host of
     /// the `console_url` cards dial (SEAM-23 §3.1).
     name: PublicName,
+    /// The device-management CA and the desired-state key (WP-D0-09 slice 3, PR 3a; [`issuer`]).
+    issuer: issuer::Issuer,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -110,6 +113,7 @@ impl Console {
         policy: PasswordPolicy,
         wall_origin_ms: u64,
         name: PublicName,
+        issuer: issuer::Issuer,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -129,6 +133,7 @@ impl Console {
             origin: Instant::now(),
             wall_origin_ms,
             name,
+            issuer,
         })
     }
 
@@ -521,6 +526,16 @@ async fn route<S: AsyncRead + Unpin>(
                 .unwrap_or_default();
             enroll::approve(dz, &body, &session, console).await
         }
+        // the §3.4.3 deny: the same console session as approve
+        ("POST", _)
+            if item
+                .is_some_and(|i| i.strip_suffix("/deny").is_some_and(|dz| !dz.contains('/'))) =>
+        {
+            let dz = item
+                .and_then(|i| i.strip_suffix("/deny"))
+                .unwrap_or_default();
+            enroll::deny(dz, &body, &session, console).await
+        }
         ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
@@ -680,6 +695,8 @@ const fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
         413 => "Content Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
