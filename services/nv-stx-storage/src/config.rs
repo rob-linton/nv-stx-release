@@ -672,13 +672,14 @@ fn parse_inner(
         }
         n => n,
     };
-    // D36 lane fan-out: refused outside 1..=8 at start, never clamped silently
-    #[cfg(feature = "bed-config-source")]
+    // S6.18: refused outside 0..=200 at start, never clamped silently
     let wait_spin_us = match v.wait_spin_us {
         None => 0,
         Some(n) if n <= nv_stx_runtime::wait_spin::MAX_WAIT_SPIN_US => n,
         Some(_) => return Err(field(WAIT_SPIN_KEY, "must be 0-200")),
     };
+    // D36 lane fan-out: refused outside 1..=8 at start, never clamped silently
+    #[cfg(feature = "bed-config-source")]
     let small_record_lanes = match v.metadata.bed_small_record_lanes {
         None => nv_stx_cp_014_xfs_store::store::DEFAULT_SMALL_RECORD_LANES,
         Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
