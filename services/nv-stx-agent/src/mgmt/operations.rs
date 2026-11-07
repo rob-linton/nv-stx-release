@@ -7,8 +7,9 @@
 //! - **Corruption.** A record that does not decode, or breaks the fold (S6-R13), is refused and logged; its operation
 //!   is not served (SEAM-17 INV-MGT-32: never "latest wins"). S6-R18: an undecodable record whose key 1 still names
 //!   the operation marks it corrupt (one `error!`): never reconciled or appended to, left out of the list, its GET a
-//!   500 to one who may see it (never an older rev), and its upload mints no new operation. A record that names no
-//!   operation stops reconciliation for this start.
+//!   500 to one who may see it (never an older rev), and its upload mints no new operation. S6-R18b: a record that names no
+//!   operation makes the store unreadable for the life of the process (one `error!`): every operations GET is a 500
+//!   to any session, and nothing is reconciled, appended or minted.
 //! - **Mint.** Only [`mint`]: one `OperationId::generate` from the agent's CSPRNG per operation, never derived from the
 //!   request, the upload ID or the Idempotency-Key (nv-stx ruling (a)).
 
@@ -42,7 +43,8 @@ pub(crate) struct OperationStore {
     /// Operations whose records broke the fold or did not decode (S6-R18): never served, reconciled or appended to;
     /// each with the initiator and target of its last decodable rev, when it had one.
     corrupt: BTreeMap<OperationId, Option<(PrincipalId, String)>>,
-    /// A `0x0040` record named no operation (S6-R18): nothing is reconciled on this start.
+    /// A `0x0040` record named no operation (S6-R18b): for the life of this process every operations GET is a 500,
+    /// and nothing is reconciled, appended or minted.
     unreadable: bool,
 }
 
@@ -61,10 +63,12 @@ impl OperationStore {
                 // S6-R18: key 1 still names the operation, which is corrupt from here on
                 Err(e) => match op::operation_id_of(&f.payload) {
                     Some(id) => s.mark_corrupt(id, &e.to_string()),
-                    None => {
+                    // S6-R18b: the whole store is unreadable for the life of this process, logged once
+                    None if !s.unreadable => {
                         s.unreadable = true;
-                        tracing::error!(f.seq = f.seq, error = %e, "operations: a 0x0040 record names no operation; nothing is reconciled on this start");
+                        tracing::error!(f.seq = f.seq, error = %e, "operations: a 0x0040 record names no operation; the operations store is unreadable: nothing is served, reconciled, appended or minted until restart");
                     }
+                    None => {}
                 },
             }
         }
@@ -116,7 +120,7 @@ impl OperationStore {
             .any(|l| l.as_ref().is_some_and(|(_, t)| t == target))
     }
 
-    /// Whether a `0x0040` record named no operation (S6-R18).
+    /// Whether a `0x0040` record named no operation (S6-R18b: the store is unreadable for the life of this process).
     pub(crate) fn unreadable(&self) -> bool {
         self.unreadable
     }

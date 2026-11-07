@@ -617,11 +617,14 @@ fn operations_list(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         Ok(a) => a,
         Err(a) => return a,
     };
-    let recs = host
+    // S6-R18b: an unreadable operations store is a 500 to any session
+    let Ok(recs) = host
         .packages
         .as_ref()
-        .map(|p| p.operations(v.principal_id, admin))
-        .unwrap_or_default();
+        .map_or(Ok(Vec::new()), |p| p.operations(v.principal_id, admin))
+    else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
     let Some(operations) = recs.iter().map(operation_view).collect::<Option<Vec<_>>>() else {
         return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
     };
@@ -632,6 +635,14 @@ fn operations_list(v: &VerifiedSession, host: &ClaimHost) -> Answer {
 /// concealed 404 (SEAM-17 INV-MGT-09; SEAM-20 INV-ERR-06).
 fn operations_get(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
     let concealed = || Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    // S6-R18b: an unreadable operations store is a 500 for every ID, to any session (it reveals no ID)
+    if host
+        .packages
+        .as_ref()
+        .is_some_and(|p| p.operations_unreadable())
+    {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    }
     let Some(id) = (match params {
         [("operation_id", t)] => OperationId::parse_text(t).ok(),
         _ => None,
