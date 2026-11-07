@@ -348,9 +348,11 @@ fn preserve_a_full_session_counts_and_tears_down() {
         );
     }
     assert!(
-        l["steps"].as_array().map_or(true, |s| !s
+        !l["steps"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|x| x["id"].as_str().unwrap_or("").ends_with(".full-output"))),
+            .any(|x| x["id"].as_str().unwrap_or("").ends_with(".full-output")),
         "{l}"
     );
     assert!(steps(&l, "stop").is_empty(), "{l}");
