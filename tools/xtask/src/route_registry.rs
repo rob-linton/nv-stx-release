@@ -922,7 +922,16 @@ mod tests {
         let out = generate(&crate::root()).unwrap();
         let doc: Value = serde_json::from_str(&out[1].1).unwrap();
         let ops = crate::coverage::operations(&doc);
-        assert_eq!(ops.len(), 18, "{ops:?}");
+        // one documented operation per committed row (the count comes from the registry, not a constant each new row
+        // would have to edit: train-20261107T153727Z refused #1201 on the old literal 18)
+        let registry: Value = serde_json::from_str(
+            &std::fs::read_to_string(crate::root().join("schemas/openapi/route-registry.v1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let rows = registry["routes"].as_array().unwrap();
+        assert!(rows.len() >= 19, "the registry lost rows: {}", rows.len());
+        assert_eq!(ops.len(), rows.len(), "{ops:?}");
         assert_eq!(
             doc["paths"]["/v1/operations"]["get"]["x-nv-stx-stage"], "M1",
             "a Reserved row keeps its stage"
