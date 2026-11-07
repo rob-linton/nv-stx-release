@@ -1015,6 +1015,62 @@ fn list_object_versions_a_non_owner_is_denied_and_the_owner_lists_null_versions(
     );
 }
 
+/// ListObjects v1 (`GET /<bucket>`, SEAM-07 §3.8 row 11) is authorized as ListObjectsV2 is: `s3:ListBucket` on the
+/// bucket target, the bucket's owner only (SEAM-14 §3.10, §3.11.1), and answered over the versions head scan.
+/// PRESERVE: the owner's bare `GET /own` is 200 with a v1 `ListBucketResult` naming the listed key and its owner.
+/// DENY: another principal of the namespace is 403 `AUZ_DENIED`; namespace B's key is refused; neither reaches
+/// ListObjects. A v1 query with a v2 parameter is 501 before any lookup.
+#[test]
+fn list_objects_v1_a_non_owner_is_denied_and_the_owner_lists_the_bucket() {
+    let lv =
+        |query, akid, secret| signed_query_at("GET", NAME, "/own", query, &[], akid, secret, 0);
+    let mut d = world();
+    d.list_entry = true;
+    let (a, d) = answers(
+        "p-list-v1",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, lv("", OTHER_KEY, OTHER_SECRET)),
+            (NAME, lv("", FOREIGN_KEY, SECRET)),
+            (NAME, lv("", OWNER_KEY, SECRET)),
+            (NAME, lv("start-after=a", OWNER_KEY, SECRET)),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner ListObjects");
+    assert_eq!(a[0].code, auz::AUZ_DENIED);
+    assert_ne!(a[1].response.status, 200, "the owner's key of namespace B");
+    let body = String::from_utf8(a[2].response.body.clone()).unwrap();
+    assert_eq!(
+        (a[2].response.status, a[2].stage, a[2].op),
+        (200, Stage::Served, Some(S3OperationId::ListObjects)),
+        "{body}"
+    );
+    let owner = PrincipalId::from_bytes(OWNER).unwrap().to_string();
+    assert!(
+        body.contains(
+            "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>own</Name>"
+        ) && body.contains(&format!("<Contents><Key>{}</Key>", double::LIST_ENTRY_KEY))
+            && body.contains(&format!(
+                "<Owner><ID>{owner}</ID></Owner><StorageClass>STANDARD</StorageClass></Contents>"
+            ))
+            && body.contains("<IsTruncated>false</IsTruncated>"),
+        "{body}"
+    );
+    assert_refused(
+        &a[3],
+        501,
+        "NotImplemented",
+        "a v2 parameter on a v1 listing",
+    );
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        1,
+        "only the owner's listing reaches ListObjects"
+    );
+}
+
 fn list_answer(
     keys: &[&str],
     prefixes: &[&str],
@@ -3922,8 +3978,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 26] = [
+    let cases: [Case; 27] = [
         (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
+        (O::ListObjects, "GET", "/own", "marker=a&max-keys=5", &[]),
         (O::ListObjectVersions, "GET", "/own", "versions", &[]),
         (
             O::CreateTenantPrincipal,
@@ -4019,6 +4076,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::delete::delete_objects_args(p).map(|_| ())
             } else if p.op() == O::ListMultipartUploads {
                 nv_stx_cp_021_s3::mpl_list::uploads_args(p).map(|_| ())
+            } else if p.op() == O::ListObjects {
+                // WP-D3-02: the versions head scan, never normalized: CP-021's v1 query checks
+                nv_stx_cp_021_s3::list_v1::list_v1_args(p).map(|_| ())
             } else if p.op() == O::ListObjectVersions {
                 // WP-D3-02 task 7: answered over the C2 head scan, never normalized: CP-021's versions query checks
                 nv_stx_cp_021_s3::versions::versions_args(p).map(|_| ())
