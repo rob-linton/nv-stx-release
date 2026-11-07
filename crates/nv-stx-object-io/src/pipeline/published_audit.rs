@@ -73,6 +73,7 @@ pub(crate) fn event(req: &PublishRequest<'_>, partition: u16, version_seq: u64) 
                 node_id: ctx.issuer().node.as_bytes().to_vec(),
                 service: SOURCE_SERVICE.into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {

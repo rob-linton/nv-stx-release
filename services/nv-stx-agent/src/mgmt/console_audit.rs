@@ -30,6 +30,9 @@ use crate::mgmt::listener::OsEntropy;
 
 /// `action` of the event: SEAM-17's MGT audit_code 10, `system.console_bindings.create`.
 pub(crate) const ACTION_CONSOLE_BINDINGS_CREATE: u32 = 10;
+/// `action` of `con.delegation.updated`: SEAM-17's MGT audit_code 18, `system.console_bindings.update_delegation`
+/// (nv-stx3's ruling of 8 November 2026, C1a; was 10 in C3).
+pub(crate) const ACTION_UPDATE_DELEGATION: u32 = 18;
 /// The target's `resource_kind`.
 const RESOURCE_KIND: &str = "console_binding";
 /// The actor's realm: the agent's local accounts.
@@ -92,6 +95,7 @@ pub(crate) fn event(
                 node_id: node.to_vec(),
                 service: SOURCE_SERVICE.into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {
@@ -225,6 +229,7 @@ fn system_event(
                 node_id: node.to_vec(),
                 service: SOURCE_SERVICE.into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {
@@ -306,7 +311,7 @@ pub(crate) fn removed_event(
     )
 }
 
-/// The `con.delegation.updated` event of `d`, unencoded (the system agent as the actor, action 10, the binding as the
+/// The `con.delegation.updated` event of `d`, unencoded (the system agent as the actor, action 18, the binding as the
 /// target, like the poller's records).
 pub(crate) fn delegation_updated_event(
     event_id: [u8; 16],
@@ -314,7 +319,7 @@ pub(crate) fn delegation_updated_event(
     occurred_unix_ns: i64,
     d: &DelegationUpdated,
 ) -> AuditEvent {
-    system_event(
+    let mut ev = system_event(
         event_id,
         node,
         occurred_unix_ns,
@@ -328,7 +333,9 @@ pub(crate) fn delegation_updated_event(
             approval_groups: d.approval.clone(),
             effective_groups: d.effective.clone(),
         }),
-    )
+    );
+    ev.action = ACTION_UPDATE_DELEGATION;
+    ev
 }
 
 /// The journal record of `d`, under a fresh event ID.

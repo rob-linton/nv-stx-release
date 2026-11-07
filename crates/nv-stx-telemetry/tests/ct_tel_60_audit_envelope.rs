@@ -156,6 +156,7 @@ impl Flat {
         self.b(&format!("{p}node_id"), &l.node_id);
         self.s(&format!("{p}service"), &l.service);
         self.u(&format!("{p}boot_epoch"), l.boot_epoch);
+        self.b(&format!("{p}console_id"), &l.console_id);
     }
 
     fn common(&mut self, p: &str, c: &proto::MgtCommon) {

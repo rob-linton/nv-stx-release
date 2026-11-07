@@ -497,8 +497,16 @@ fn scope_ok(s: Option<&TelemetryScope>, path: &'static str) -> Result<(), AuditC
     }
 }
 
-fn live_ok(l: &proto::LiveSource, path: &'static str) -> Result<(), AuditCodecError> {
-    if !id16(&l.node_id) || l.service.is_empty() || l.service.len() > 32 {
+/// A live source: its service, and exactly one producer identity, by the event's stream (owner ruling of 8 November
+/// 2026): a C1 event's producer is the console (`console_id`, no `node_id`), every other stream's a node (`node_id`,
+/// no `console_id`).
+fn live_ok(l: &proto::LiveSource, c1: bool, path: &'static str) -> Result<(), AuditCodecError> {
+    let producer = if c1 {
+        id16(&l.console_id) && l.node_id.is_empty()
+    } else {
+        id16(&l.node_id) && l.console_id.is_empty()
+    };
+    if !producer || l.service.is_empty() || l.service.len() > 32 {
         return Err(AuditCodecError::Invalid(path));
     }
     Ok(())
@@ -549,9 +557,10 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         proto::ClockState::try_from(clock.state).is_ok(),
         "clock.state",
     )?;
+    let c1 = stream.stream_kind == proto::StreamKind::C1 as i32;
     let source = ev.source.as_ref().ok_or(Missing("source"))?;
     match source.source.as_ref() {
-        Some(Source::Live(l)) => live_ok(l, "source")?,
+        Some(Source::Live(l)) => live_ok(l, c1, "source")?,
         Some(Source::Reconciled(r)) => {
             ensure(
                 matches!(
@@ -564,6 +573,7 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
             )?;
             live_ok(
                 r.importer.as_ref().ok_or(Missing("source.importer"))?,
+                c1,
                 "source.importer",
             )?;
         }
@@ -599,6 +609,15 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
         }
         Some(ActorForm::Anonymous(_)) => {}
         None => return Err(AuditCodecError::Invalid("actor")),
+    }
+    // §3.6: a registered kind is admitted only on a path of its stream classes (a kind this build does not know is
+    // kept, §5)
+    if let Some(row) = kinds::lookup(ev.kind_code) {
+        let kind = ev
+            .stream
+            .as_ref()
+            .and_then(|st| proto::StreamKind::try_from(st.stream_kind).ok());
+        ensure(kind.is_some_and(|k| row.admits(k)), "stream.stream_kind")?;
     }
     let target = ev.target.as_ref().ok_or(Missing("target"))?;
     scope_ok(target.scope.as_ref(), "target.scope")?;
@@ -1125,6 +1144,7 @@ mod tests {
                     node_id: vec![7; 16],
                     service: "agent".into(),
                     boot_epoch: 1,
+                    console_id: Vec::new(),
                 })),
             }),
             actor: Some(proto::Actor {
@@ -1224,6 +1244,12 @@ mod tests {
         assert!(encode(&ev).is_ok());
     }
 
+    fn set_stream(ev: &mut AuditEvent, kind: proto::StreamKind) {
+        if let Some(st) = ev.stream.as_mut() {
+            st.stream_kind = kind as i32;
+        }
+    }
+
     /// CT-TEL-60 DENY/PRESERVE: action 0 is accepted only for a pre-parse `s3.access.denied`, and a denial reason is
     /// a registered code name, never free text.
     #[test]
@@ -1235,6 +1261,8 @@ mod tests {
         };
         let mut ev = base();
         ev.kind_code = kinds::S3_ACCESS_DENIED;
+        // a namespace kind: admitted on S1 (the node spool), never J1 (§3.6 stream classes, C1a)
+        set_stream(&mut ev, proto::StreamKind::S1);
         ev.details = None;
         ev.actor = Some(proto::Actor {
             actor: Some(ActorForm::Anonymous(proto::AnonymousActor {})),
@@ -1265,6 +1293,8 @@ mod tests {
     fn ct_tel_60_encoder_action_zero_needs_the_row_flag() {
         let mut ev = base();
         ev.kind_code = kinds::S3_ACCESS_DENIED;
+        // a namespace kind: admitted on S1 (the node spool), never J1 (§3.6 stream classes, C1a)
+        set_stream(&mut ev, proto::StreamKind::S1);
         ev.details = None;
         ev.actor = Some(proto::Actor {
             actor: Some(ActorForm::Anonymous(proto::AnonymousActor {})),
@@ -1280,6 +1310,7 @@ mod tests {
         ev.kind_code = kinds::S3_ACCESS_ALLOWED;
         assert_eq!(encode(&ev), Err(AuditCodecError::Missing("action")));
         ev.kind_code = kinds::MGT_LOCAL_ONLY_REFUSED;
+        set_stream(&mut ev, proto::StreamKind::J1);
         ev.details = Some(AuditDetails {
             details: Some(Details::MgtLocalOnlyRefused(proto::MgtLocalOnlyRefused {
                 common: Some(proto::MgtCommon {

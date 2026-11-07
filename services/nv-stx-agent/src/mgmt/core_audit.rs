@@ -75,6 +75,7 @@ pub(crate) fn event(event_id: [u8; 16], node: [u8; 16], occurred_unix_ns: i64) -
                 node_id: node.to_vec(),
                 service: SOURCE_SERVICE.into(),
                 boot_epoch: 0,
+                console_id: Vec::new(),
             })),
         }),
         actor: Some(proto::Actor {

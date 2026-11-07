@@ -76,8 +76,9 @@ pub struct Kind {
     pub code: i64,
     /// `<domain>.<entity>.<action>`.
     pub name: String,
-    /// Stream class.
-    pub stream: String,
+    /// Stream class, or the set of classes the kind may be admitted on (SEAM-18 §3.6; owner ruling of 8 November
+    /// 2026: `mgt.session.*` on the node and the console).
+    pub stream: StreamSpec,
     /// Requirement class.
     pub requirement: String,
     /// `none` or `<file>#<Message>[ (owed)]`.
@@ -91,6 +92,27 @@ pub struct Kind {
     /// operation the producer can classify; a SigV4 or credential denial carries its operation code, SEAM-18 §3.5).
     #[serde(default)]
     pub action_zero: Option<String>,
+}
+
+/// A `stream` value: one class, or a non-empty set of classes without repeats.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum StreamSpec {
+    /// `stream = "node"`.
+    One(String),
+    /// `stream = ["node", "console"]`.
+    Set(Vec<String>),
+}
+
+impl StreamSpec {
+    /// The classes, in the order written.
+    #[must_use]
+    pub fn classes(&self) -> Vec<&str> {
+        match self {
+            Self::One(s) => vec![s.as_str()],
+            Self::Set(v) => v.iter().map(String::as_str).collect(),
+        }
+    }
 }
 
 /// One withdrawn kind.
@@ -206,11 +228,17 @@ pub fn validate(r: &Registry) -> Vec<String> {
         if !names.insert(k.name.clone()) {
             err(format!("duplicate name `{}`", k.name));
         }
-        if !STREAMS.iter().any(|(s, _)| *s == k.stream) {
-            err(format!(
-                "{what}: stream `{}` is not a §3.6 stream",
-                k.stream
-            ));
+        let classes = k.stream.classes();
+        if classes.is_empty() {
+            err(format!("{what}: the stream set is empty"));
+        }
+        for (i, c) in classes.iter().enumerate() {
+            if !STREAMS.iter().any(|(s, _)| s == c) {
+                err(format!("{what}: stream `{c}` is not a §3.6 stream"));
+            }
+            if classes[..i].contains(c) {
+                err(format!("{what}: stream `{c}` is repeated"));
+            }
         }
         if !REQUIREMENTS.iter().any(|(s, _)| *s == k.requirement) {
             err(format!(
@@ -345,11 +373,13 @@ pub fn render(r: &Registry, source_sha: &str) -> Result<String> {
         writeln!(b, "    KindRow {{")?;
         writeln!(b, "        code: {},", const_name(&k.name))?;
         writeln!(b, "        name: \"{}\",", k.name)?;
-        writeln!(
-            b,
-            "        stream: Stream::{},",
-            variant(&STREAMS, &k.stream)
-        )?;
+        let streams: Vec<String> = k
+            .stream
+            .classes()
+            .iter()
+            .map(|c| format!("Stream::{}", variant(&STREAMS, c)))
+            .collect();
+        writeln!(b, "        streams: &[{}],", streams.join(", "))?;
         writeln!(
             b,
             "        requirement: Requirement::{},",
@@ -451,7 +481,7 @@ mod tests {
         assert!(text.contains("pub const MGT_CLAIM_RENEWED: u32 = 0x0007_0002;"));
         assert!(text.contains("pub const TEL_AUDIT_RESERVE_TIER_CHANGED: u32 = 0x000C_0001;"));
         assert!(text.contains("(0x0007, &[\"mgt\", \"adm\"]),"));
-        assert!(text.contains("stream: Stream::Node,"));
+        assert!(text.contains("streams: &[Stream::Node],"));
         assert!(text.contains("requirement: Requirement::A1,"));
     }
 
@@ -557,6 +587,26 @@ mod tests {
         assert!(
             errs(&base.replacen("stream = \"node\"", "stream = \"global\"", 1))
                 .contains("is not a §3.6 stream")
+        );
+        // a set: every class closed, none repeated, never empty; a valid set renders in the order written
+        assert!(
+            errs(&base.replacen("stream = \"node\"", "stream = [\"node\", \"global\"]", 1))
+                .contains("is not a §3.6 stream")
+        );
+        assert!(
+            errs(&base.replacen("stream = \"node\"", "stream = [\"node\", \"node\"]", 1))
+                .contains("is repeated")
+        );
+        assert!(
+            errs(&base.replacen("stream = \"node\"", "stream = []", 1))
+                .contains("the stream set is empty")
+        );
+        let set = base.replacen("stream = \"node\"", "stream = [\"node\", \"console\"]", 1);
+        assert_eq!(errs(&set), "", "paired valid set");
+        assert!(
+            generate_from(&set).unwrap()[0]
+                .1
+                .contains("streams: &[Stream::Node, Stream::Console],")
         );
         assert!(
             errs(&base.replacen("requirement = \"A1\"", "requirement = \"A9\"", 1))

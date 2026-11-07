@@ -221,6 +221,9 @@ pub struct LiveSource {
     /// Process boot epoch.
     #[prost(uint64, tag = "3")]
     pub boot_epoch: u64,
+    /// 16-byte `ConsoleId`: the producer of a C1 event (then `node_id` is empty); empty on every other stream.
+    #[prost(bytes = "vec", tag = "4")]
+    pub console_id: Vec<u8>,
 }
 
 /// `OriginalSource`.
@@ -622,6 +625,8 @@ pub enum MgtOrigin {
     ConsoleChannel = 4,
     /// `recovery`.
     Recovery = 5,
+    /// `http_console`: the console's own `console.api` (C1).
+    HttpConsole = 6,
 }
 
 /// `MgtCommon` (SEAM-17 §3.23).
