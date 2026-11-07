@@ -1055,13 +1055,13 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
                 })
                 .flatten();
             // S6m-R8: the next page's cursor goes to stderr, so stdout stays the table or the body
-            if matches!(command, Command::SystemAuditList { .. }) && (200..300).contains(&status) {
-                if let Some(c) = serde_json::from_slice::<AuditListView>(&body)
+            if matches!(command, Command::SystemAuditList { .. })
+                && (200..300).contains(&status)
+                && let Some(c) = serde_json::from_slice::<AuditListView>(&body)
                     .ok()
                     .and_then(|v| v.next_cursor)
-                {
-                    let _ = writeln!(err, "next cursor: {c}");
-                }
+            {
+                let _ = writeln!(err, "next cursor: {c}");
             }
             match table {
                 Some(t) => {

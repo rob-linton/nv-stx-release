@@ -701,8 +701,8 @@ fn cli_calls_resolve_to_their_operations() {
         (
             "system audit list",
             get(Command::SystemAuditList {
-                page_size: Some("2".to_owned()),
-                cursor: Some("01ab".to_owned()),
+                page_size: None,
+                cursor: None,
             }),
         ),
         ("system health show", get(Command::SystemHealthShow)),
@@ -1137,11 +1137,6 @@ fn the_audit_verb_parses_and_renders_its_table() {
         ]
     );
     // the columns line up
-    let starts: std::collections::BTreeSet<usize> = t
-        .lines()
-        .map(|l| l.find("succeeded").map_or(0, |_| 0))
-        .collect();
-    assert_eq!(starts.len(), 1);
     let kind_col = t.lines().next().unwrap().find("KIND").unwrap();
     assert!(
         t.lines()
@@ -1168,7 +1163,13 @@ fn system_audit_list_runs_readiness_free_against_the_double() {
         page_size: Some("1".to_owned()),
         cursor: None,
     };
-    let (code, out, lines) = run_seq(
+    let cursor_lines = |err: &str| -> Vec<String> {
+        err.lines()
+            .filter(|l| l.contains("next cursor"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (code, out, lines, err) = run_seq_err(
         cmd(),
         Output::Table,
         vec![(200, AUDIT.to_owned())],
@@ -1179,12 +1180,16 @@ fn system_audit_list_runs_readiness_free_against_the_double() {
         lines,
         vec!["GET /v1/system/audit?page_size=1 HTTP/1.1".to_owned()]
     );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out, audit_table(AUDIT.as_bytes()).unwrap());
     assert_eq!(
-        String::from_utf8(out).unwrap(),
-        audit_table(AUDIT.as_bytes()).unwrap()
+        cursor_lines(&err),
+        vec!["next cursor: 0100000000000000".to_owned()],
+        "the cursor goes to stderr: {err}"
     );
+    assert!(!out.contains("0100000000000000"), "and not to stdout");
 
-    let (code, out, lines) = run_seq(
+    let (code, out, lines, err) = run_seq_err(
         cmd(),
         Output::Json,
         vec![(200, AUDIT.to_owned())],
@@ -1192,8 +1197,29 @@ fn system_audit_list_runs_readiness_free_against_the_double() {
     );
     assert_eq!((code, lines.len()), (0, 1));
     assert_eq!(out, AUDIT.as_bytes(), "json is the body unchanged");
+    assert_eq!(
+        cursor_lines(&err),
+        vec!["next cursor: 0100000000000000".to_owned()],
+        "{err}"
+    );
 
-    let (code, out, lines) = run_seq(
+    // the last page: a null next_cursor prints no cursor line
+    let last = AUDIT.replacen(
+        r#""next_cursor":"0100000000000000""#,
+        r#""next_cursor":null"#,
+        1,
+    );
+    assert_ne!(last, AUDIT);
+    for (output, tag) in [
+        (Output::Table, "audit-last"),
+        (Output::Json, "audit-last-j"),
+    ] {
+        let (code, _, lines, err) = run_seq_err(cmd(), output, vec![(200, last.clone())], tag);
+        assert_eq!((code, lines.len()), (0, 1));
+        assert!(cursor_lines(&err).is_empty(), "{err}");
+    }
+
+    let (code, out, lines, err) = run_seq_err(
         cmd(),
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
@@ -1201,6 +1227,7 @@ fn system_audit_list_runs_readiness_free_against_the_double() {
     );
     assert_eq!((code, lines.len()), (3, 1));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+    assert!(cursor_lines(&err).is_empty(), "{err}");
 }
 
 /// A resource policy view v1 body.
@@ -1386,6 +1413,17 @@ fn run_seq(
     answers: Vec<(u16, String)>,
     tag: &str,
 ) -> (u8, Vec<u8>, Vec<String>) {
+    let (code, out, lines, _) = run_seq_err(command, output, answers, tag);
+    (code, out, lines)
+}
+
+/// `run_seq`, also returning what the run wrote to stderr.
+fn run_seq_err(
+    command: Command,
+    output: Output,
+    answers: Vec<(u16, String)>,
+    tag: &str,
+) -> (u8, Vec<u8>, Vec<String>, String) {
     let d = tmp(tag);
     std::fs::create_dir_all(&d).unwrap();
     let (cfg, ca) = card(&d);
@@ -1409,7 +1447,7 @@ fn run_seq(
         lines.push(h.lines().next().unwrap_or_default().to_owned());
     }
     let _ = std::fs::remove_dir_all(d);
-    (code, out, lines)
+    (code, out, lines, String::from_utf8(err).unwrap())
 }
 
 /// `node show [<node_id>]` (S6-R8). ALLOW: without an ID the run sends `GET /v1/readiness`, then the node item under

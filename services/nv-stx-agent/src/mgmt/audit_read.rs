@@ -168,7 +168,7 @@ pub(crate) fn page(
     } else {
         None
     };
-    // SEAM-18 §3.10: a gap is reported, never a silently shorter result
+    // A gap is reported, never a silently shorter result (SEAM-18 §3.10).
     let first_wanted = q.after.map_or(1, |a| a.saturating_add(1));
     let truncated = retained_from.filter(|f| *f > first_wanted);
     (items, next, truncated)
