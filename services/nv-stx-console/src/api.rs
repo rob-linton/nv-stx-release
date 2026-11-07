@@ -81,6 +81,17 @@ pub(crate) struct Console {
     sessions: Sessions<MemSessionStore>,
     origin: Instant,
     wall_origin_ms: u64,
+    /// This console's public name: `console_identity` (§3.4.2), a SAN of its `console.api` certificate, the host of
+    /// the `console_url` cards dial (SEAM-23 §3.1).
+    name: PublicName,
+}
+
+/// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
+/// `https://<identity>:<port>` (an IPv6 address in brackets).
+#[derive(Debug, Clone)]
+pub(crate) struct PublicName {
+    pub(crate) identity: String,
+    pub(crate) origin: String,
 }
 
 impl std::fmt::Debug for Console {
@@ -98,6 +109,7 @@ impl Console {
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
         wall_origin_ms: u64,
+        name: PublicName,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -116,6 +128,7 @@ impl Console {
             store,
             origin: Instant::now(),
             wall_origin_ms,
+            name,
         })
     }
 

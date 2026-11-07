@@ -9,53 +9,53 @@
 //!   - an unapproved code's redeem is `CON_AUTHORIZATION_PENDING` and registers nothing;
 //!   - a wrong `device_code` is the concealed 404, a wrong proof `ID_KEY_POSSESSION_FAILED`, a reused `poll_seq`
 //!     `CON_REPLAY_REJECTED`;
-//!   - a create with a bad request signature or for another console is refused;
+//!   - a create whose CSR is not the request's MK proof (not DER, another node, another floor) or for another
+//!     console is refused;
 //!   - an approve with the wrong fingerprint or actions beyond the request is refused.
 
 use std::net::SocketAddr;
 
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_auth::local::PasswordPolicy;
-use nv_stx_identity::node::NodeFingerprint;
+use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr};
+use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
 use nv_stx_types::id::NodeId;
 
 use super::{PASSWORD, ask, client, code, login, node_token};
-use crate::api::enroll::{
-    CREATE_SCHEMA, P256_SPKI_PREFIX, POP_ALG, b64, redeem_digest, request_digest, unb64,
-};
+use crate::api::enroll::{CREATE_SCHEMA, POP_ALG, b64, redeem_digest, unb64};
 use crate::store::ConsoleStore;
 use crate::store::tests::scratch;
 use crate::{TLS_CERT_FILE, init, prepare};
 
-/// The card: its node, `MK` and request nonce.
+/// The card: its node, `MK` (in a role key store, as on the card) and request nonce.
 struct Card {
     node: NodeId,
-    key: EcdsaKeyPair,
+    keys: FileKeyStore,
     spki: Vec<u8>,
     nonce: [u8; 32],
 }
 
 impl Card {
     fn new() -> Self {
-        let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-        let key =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
-        let spki = [&P256_SPKI_PREFIX[..], key.public_key().as_ref()].concat();
+        let keys = FileKeyStore::create(scratch("card-mk").join("keys")).unwrap();
+        let spki = keys.generate(MK_KEY_NAME).unwrap();
         Self {
             node: NodeId::from_bytes([0x21; 16]).unwrap(),
-            key,
+            keys,
             spki,
             nonce: [7; 32],
         }
     }
 
     fn sign(&self, msg: &[u8]) -> String {
-        b64(
-            self.key.sign(&SystemRandom::new(), msg).unwrap().as_ref(),
-            false,
-        )
+        b64(&self.keys.sign(MK_KEY_NAME, msg).unwrap(), false)
+    }
+
+    /// The card's enrollment CSR (SEAM-13 §3.6 `csr` row) for `node` over the §3.4.2 digest of its nonce and `floor`.
+    fn csr(&self, node: &NodeId, floor: u64) -> String {
+        let der =
+            enrollment_csr(&self.keys, node, &enroll_request_digest(&self.nonce, floor)).unwrap();
+        b64(&der, false)
     }
 
     fn fingerprint(&self) -> String {
@@ -64,14 +64,15 @@ impl Card {
             .display()
     }
 
-    fn create(&self, console_identity: &str, sig: Option<String>) -> serde_json::Value {
-        self.create_at(console_identity, sig, 0)
+    /// A create with this card's CSR, or `csr` in its place.
+    fn create(&self, console_identity: &str, csr: Option<String>) -> serde_json::Value {
+        self.create_at(console_identity, csr, 0)
     }
 
     fn create_at(
         &self,
         console_identity: &str,
-        sig: Option<String>,
+        csr: Option<String>,
         floor: u64,
     ) -> serde_json::Value {
         serde_json::json!({
@@ -79,13 +80,15 @@ impl Card {
             "request_id": "rq-card-1",
             "node_id": self.node.to_text(),
             "key_epoch": 1,
-            "mk_spki_der_b64": b64(&self.spki, false),
+            "csr_der_b64": csr.unwrap_or_else(|| self.csr(&self.node, floor)),
             "request_nonce_b64": b64(&self.nonce, false),
             "binding_floor": floor,
             "fingerprint": self.fingerprint(),
             "expected_console_identity": console_identity,
             "requested_actions": ["dev", "observe"],
-            "request_sig_b64": sig.unwrap_or_else(|| self.sign(&request_digest(&self.nonce, floor))),
+            "device_hint": {"psid": "MT_0000000884", "model": "B3220"},
+            "agent": {"version": "0.1.0", "loaded_core_digest": format!("sha256:{}", "0".repeat(64)),
+                      "mode": "Development", "development_epoch": 2},
         })
     }
 
@@ -122,7 +125,9 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
     let d = scratch("enroll");
     let (console_id, _) =
         init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
-    let identity = format!("console.{}", console_id.to_text());
+    let _ = console_id;
+    // the console's identity is the host cards dial (`serve --name`, default localhost; §3.1)
+    let identity = "localhost".to_owned();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -131,7 +136,7 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
-        let (console, cfg) = prepare(&d, addr, PasswordPolicy::FLOOR).unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
         let server = tokio::spawn(crate::api::serve(
             listener,
             tokio_rustls::TlsAcceptor::from(cfg),
@@ -144,10 +149,17 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         let node = node_token();
         let auths = "/v1/system/device-authorizations";
 
-        // DENY: a create whose MK proof does not verify, or that names another console
-        let bad_sig = card.sign(b"not the request digest");
-        let (st, body) = ask(post(auths, None, &card.create(&identity, Some(bad_sig)))).await.unwrap();
-        assert_eq!(code(&body), "ID_KEY_POSSESSION_FAILED", "{st} {body}");
+        // DENY: a create whose CSR is not this request's MK proof (not a CSR, another node's SAN, a digest over
+        // another floor), or that names another console
+        let other_node = NodeId::from_bytes([0x22; 16]).unwrap();
+        for (tag, csr) in [
+            ("not-der", b64(b"not a certification request", false)),
+            ("other-node", card.csr(&other_node, 0)),
+            ("other-floor", card.csr(&card.node, 1)),
+        ] {
+            let (st, body) = ask(post(auths, None, &card.create(&identity, Some(csr)))).await.unwrap();
+            assert_eq!(code(&body), "ID_KEY_POSSESSION_FAILED", "{tag}: {st} {body}");
+        }
         let (st, body) = ask(post(auths, None, &card.create("console.other", None))).await.unwrap();
         assert_eq!(code(&body), "CON_WRONG_CONSOLE", "{st} {body}");
 
@@ -160,6 +172,10 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         let device_code = created["device_code"].as_str().unwrap().to_owned();
         assert_eq!(created["binding_generation"], 1);
         assert_eq!(created["console_identity"], identity.as_str());
+        // §3.4.2: verification_uri is absolute, on this console's origin
+        let uri = format!("https://localhost:{}/v1/system/device-authorizations", addr.port());
+        assert_eq!(created["verification_uri"], uri.as_str());
+        assert!(created["verification_uri_complete"].as_str().unwrap().starts_with(&format!("{uri}?user_code=")));
         assert_eq!(unb64(&device_code, true).map(|b| b.len()), Some(32));
         let redeem = format!("{auths}/{dz}/redeem");
         let approve = format!("{auths}/{dz}/approve");

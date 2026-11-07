@@ -372,6 +372,17 @@ fn digest_value(value: &[u8]) -> Option<&[u8]> {
     (v.is_empty() && d.len() == 32).then_some(d)
 }
 
+/// The SubjectPublicKeyInfo an enrollment CSR of this module's profile carries, unverified: a console's candidate `MK`
+/// key, which it then passes to [`verify_enrollment_csr`] as `expected_spki` (the signature must verify under it) and
+/// binds through the fingerprint it recomputes. `None` over [`MAX_CSR_DER`] or outside the profile.
+#[must_use]
+pub fn enrollment_csr_spki(der: &[u8]) -> Option<&[u8]> {
+    if der.len() > MAX_CSR_DER {
+        return None;
+    }
+    parse(der).map(|p| p.spki)
+}
+
 /// Verifies an enrollment CSR against the create it came with (G1 item 3; SEAM-13 §3.6 `csr` row, SEAM-23 §3.4.2):
 /// `der` must be this module's profile, signed by its own SubjectPublicKeyInfo, that SPKI must be `expected_spki`
 /// (`MK`'s), the subject empty, the SAN exactly `nvstx://mgmt/node/<node_id>`, and the digest extension

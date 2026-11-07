@@ -2,9 +2,13 @@
 //!
 //! ```text
 //! nv-stx-console init  --state-dir <dir> --admin <login>     # the password is the first line of stdin
-//! nv-stx-console serve --state-dir <dir> --listen <addr:port>
+//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]
 //! nv-stx-console --version
 //! ```
+//!
+//! `--name` is the host cards reach the console by (their `console_url` host, a DNS name or an IP address; default
+//! `localhost`): a SAN of the certificate, the `console_identity` and the origin of `verification_uri` (SEAM-23 §3.1,
+//! §3.4.2).
 //!
 //! - `init` (interim local bootstrap of the first console administrator): creates the state directory (0700), the
 //!   console's key store with its `console.api` TLS key, and the console store ([`store`]) with a new `ConsoleId`,
@@ -68,6 +72,7 @@ enum Command {
     Serve {
         state_dir: PathBuf,
         listen: SocketAddr,
+        name: Option<String>,
     },
     Version,
 }
@@ -100,10 +105,12 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         Some((c, rest)) if c == "serve" => {
             let f = flags(rest)?;
-            (f.len() == 2).then_some(())?;
+            let name = get(&f, "--name");
+            (f.len() == 2 + usize::from(name.is_some())).then_some(())?;
             Some(Command::Serve {
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
                 listen: get(&f, "--listen")?.parse().ok()?,
+                name,
             })
         }
         _ => None,
@@ -217,12 +224,46 @@ fn now_unix() -> (u64, u64) {
     )
 }
 
+/// `--name` as a certificate SAN and the console's public name (SEAM-23 §3.1): an IP address, or a DNS name of
+/// lowercase LDH labels (1-63 bytes each, at most 253 in all, no leading or trailing `-`). `None` otherwise.
+pub(crate) fn public_name(name: &str, port: u16) -> Option<(MgmtSan, api::PublicName)> {
+    let (san, host) = if let Ok(ip) = name.parse::<std::net::IpAddr>() {
+        let host = if ip.is_ipv6() {
+            format!("[{ip}]")
+        } else {
+            ip.to_string()
+        };
+        (MgmtSan::Ip(ip), host)
+    } else {
+        let label = |l: &str| {
+            (1..=63).contains(&l.len())
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+        };
+        if name.len() > 253 || !name.split('.').all(label) {
+            return None;
+        }
+        (MgmtSan::Dns(name.to_owned()), name.to_owned())
+    };
+    let identity = match &san {
+        MgmtSan::Ip(ip) => ip.to_string(),
+        MgmtSan::Dns(d) => d.clone(),
+    };
+    let origin = format!("https://{host}:{port}");
+    Some((san, api::PublicName { identity, origin }))
+}
+
 /// Everything `serve` needs before it binds: the console and the TLS configuration. Writes the certificate to pin.
 pub(crate) fn prepare(
     state_dir: &Path,
     listen: SocketAddr,
+    name: Option<&str>,
     policy: PasswordPolicy,
 ) -> Result<(Arc<api::Console>, Arc<rustls::ServerConfig>), Failure> {
+    let (name_san, public) = public_name(name.unwrap_or("localhost"), listen.port())
+        .ok_or_else(|| Failure(EX_USAGE, "--name is not a DNS name or an IP address".into()))?;
     let store = ConsoleStore::open(state_dir).map_err(|e| store_failure(&e))?;
     let keys: Arc<dyn ServiceKeyStore + Send + Sync> =
         Arc::new(FileKeyStore::open(state_dir.join(KEYS_DIR)).map_err(|e| key_failure(&e))?);
@@ -230,6 +271,9 @@ pub(crate) fn prepare(
     let mut sans = vec![MgmtSan::Dns("localhost".to_owned())];
     if !listen.ip().is_unspecified() {
         sans.push(MgmtSan::Ip(listen.ip()));
+    }
+    if !sans.contains(&name_san) {
+        sans.push(name_san);
     }
     let tls_err = |what: &str| Failure(EX_SOFTWARE, format!("console.api TLS: {what}"));
     let cert = issue_console_tls_cert(
@@ -256,7 +300,7 @@ pub(crate) fn prepare(
     .map_err(|_| tls_err("the tls.console configuration was refused"))?;
     // this server speaks HTTP/1.1 only (the tls.console row allows narrowing the ALPN list)
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let console = api::Console::new(store, policy, now_ms).ok_or_else(|| {
+    let console = api::Console::new(store, policy, now_ms, public).ok_or_else(|| {
         Failure(
             EX_SOFTWARE,
             "the CSPRNG or the login verifier failed".into(),
@@ -265,8 +309,8 @@ pub(crate) fn prepare(
     Ok((Arc::new(console), Arc::new(cfg)))
 }
 
-fn serve(state_dir: &Path, listen: SocketAddr) -> Result<(), Failure> {
-    let (console, cfg) = prepare(state_dir, listen, PasswordPolicy::DEFAULT)?;
+fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+    let (console, cfg) = prepare(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
     ))
@@ -314,7 +358,11 @@ fn main() -> ExitCode {
                 Err(e) => Err(Failure(EX_IOERR, format!("stdin: {}", e.kind()))),
             }
         }
-        Command::Serve { state_dir, listen } => serve(&state_dir, listen),
+        Command::Serve {
+            state_dir,
+            listen,
+            name,
+        } => serve(&state_dir, listen, name.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

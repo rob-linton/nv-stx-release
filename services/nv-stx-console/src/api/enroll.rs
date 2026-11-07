@@ -15,9 +15,9 @@
 //!   `RegisteredDevice` in one durable batch; a repeat within 10 minutes re-delivers the same body.
 //! - `GET /v1/system/registered-devices`, `…/{node_id}` (console session): the registry.
 //!
-//! Interim (slice 2; PR body): the create carries `mk_spki_der_b64` and `request_sig_b64` (an `MK` signature over the
-//! §3.4.2 digest) in place of the PKCS#10 `csr_der_b64` (a CSR parser is a dependency-policy change; it lands with the
-//! credential issuance); the redeem body carries no credential chain yet (no device-management CA). Not yet: deny,
+//! The create carries §3.4.2's PKCS#10 `csr_der_b64`, checked by `nv_stx_identity::cert::verify_enrollment_csr`
+//! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. Interim: the redeem
+//! body carries no credential chain yet (no device-management CA). Not yet: deny,
 //! cancel, `slow_down`, the per-source and lookup budgets, create idempotency by `request_id`, `If-Match` and
 //! `Idempotency-Key` on approve, `con.*` audit. Expiry reads the system clock (no SEAM-06 trusted time yet).
 
@@ -29,6 +29,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err, id};
+use nv_stx_identity::cert::{enrollment_csr_spki, verify_enrollment_csr};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
@@ -138,16 +139,6 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// §3.4.2's request digest: SHA-256(`"nv-stx/con/enroll-request/v1"` ‖ 0x00 ‖ nonce(32) ‖ be64(`binding_floor`)).
-pub(crate) fn request_digest(nonce: &[u8; 32], binding_floor: u64) -> [u8; 32] {
-    sha256(&[
-        b"nv-stx/con/enroll-request/v1",
-        &[0],
-        nonce,
-        &binding_floor.to_be_bytes(),
-    ])
-}
-
 /// §3.4.4's redeem digest: SHA-256(`"nv-stx/con/redeem/v1"` ‖ 0x00 ‖ dz(16) ‖ nonce(32) ‖ be64(`poll_seq`)).
 pub(crate) fn redeem_digest(dz: &[u8; 16], nonce: &[u8; 32], poll_seq: u64) -> [u8; 32] {
     sha256(&[
@@ -248,15 +239,54 @@ pub(crate) struct CreateRequest {
     pub(crate) request_id: String,
     pub(crate) node_id: String,
     pub(crate) key_epoch: u64,
-    pub(crate) mk_spki_der_b64: String,
+    pub(crate) csr_der_b64: String,
     pub(crate) request_nonce_b64: String,
     pub(crate) binding_floor: u64,
     pub(crate) fingerprint: String,
     pub(crate) expected_console_identity: String,
     pub(crate) requested_actions: Vec<String>,
-    pub(crate) request_sig_b64: String,
     #[serde(default)]
     pub(crate) claim_ref: Option<String>,
+    /// Display only, never an admission claim (§3.4.2); bounded here, not yet stored or shown.
+    #[serde(default)]
+    pub(crate) device_hint: Option<DeviceHint>,
+    /// Display only (§3.4.2); bounded here, not yet stored or shown.
+    #[serde(default)]
+    pub(crate) agent: Option<AgentHint>,
+}
+
+/// §3.4.2 `device_hint`: `{psid, model, serial?}`, each at most 64 bytes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceHint {
+    pub(crate) psid: String,
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) serial: Option<String>,
+}
+
+/// §3.4.2 `agent`: `{version, loaded_core_digest, mode, development_epoch}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentHint {
+    pub(crate) version: String,
+    pub(crate) loaded_core_digest: String,
+    pub(crate) mode: String,
+    pub(crate) development_epoch: u64,
+}
+
+/// The display hints' bound: §3.4.2's 64 bytes per `device_hint` field, applied to `agent`'s strings as well (a
+/// `sha256:` digest text is 71 bytes, so `loaded_core_digest` gets 128).
+fn hints_bounded(d: Option<&DeviceHint>, a: Option<&AgentHint>) -> bool {
+    let short = |s: &str| s.len() <= 64;
+    d.is_none_or(|d| short(&d.psid) && short(&d.model) && d.serial.as_deref().is_none_or(short))
+        && a.is_none_or(|a| {
+            // a development_epoch is a SEAM-02 NonZeroU64 generation: 1 on a card never in development mode
+            short(&a.version)
+                && a.loaded_core_digest.len() <= 128
+                && short(&a.mode)
+                && a.development_epoch != 0
+        })
 }
 
 #[derive(Debug, Serialize)]
@@ -369,7 +399,8 @@ fn device_view(d: &RegisteredDevice) -> DeviceView {
 
 impl Console {
     fn console_identity(&self) -> String {
-        format!("console.{}", self.store.identity().console_id.to_text())
+        // the SAN cards pin, the host of their console_url (§3.1)
+        self.name.identity.clone()
     }
 
     fn redeem_body(&self, d: &RegisteredDevice) -> RedeemResponse {
@@ -405,23 +436,28 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
     if req.schema != CREATE_SCHEMA {
         return Answer::Problem(con::CON_SCHEMA_UNSUPPORTED, None);
     }
-    let (Ok(node), Some(spki), Some(nonce), Some(sig)) = (
+    let (Ok(node), Some(csr), Some(nonce)) = (
         NodeId::parse_text(&req.node_id),
-        unb64(&req.mk_spki_der_b64, false),
+        unb64(&req.csr_der_b64, false),
         unb64(&req.request_nonce_b64, false).and_then(|n| <[u8; 32]>::try_from(n).ok()),
-        unb64(&req.request_sig_b64, false),
     ) else {
         return malformed();
     };
     if req.request_id.is_empty()
         || req.requested_actions.len() > MAX_ACTIONS
         || !req.requested_actions.iter().all(|a| valid_action(a))
+        || !hints_bounded(req.device_hint.as_ref(), req.agent.as_ref())
     {
         return malformed();
     }
     let _ = (req.key_epoch, &req.claim_ref);
-    // ID_KEY_POSSESSION_FAILED: the MK proof covers the nonce and the floor (§3.4.2)
-    if !verify(&spki, &request_digest(&nonce, req.binding_floor), &sig) {
+    // ID_KEY_POSSESSION_FAILED (§3.4.2; SEAM-13 §3.6 `csr` row): the PKCS#10 is signed by the key it carries, its SAN
+    // is this node, and its digest extension covers the nonce and the floor. That key is MK only through the
+    // fingerprint below, which the administrator compares out of band at approve.
+    let Some(spki) = enrollment_csr_spki(&csr).map(<[u8]>::to_vec) else {
+        return Answer::Problem(id::ID_KEY_POSSESSION_FAILED, None);
+    };
+    if verify_enrollment_csr(&csr, &node, &nonce, req.binding_floor, &spki).is_err() {
         return Answer::Problem(id::ID_KEY_POSSESSION_FAILED, None);
     }
     let Ok(fp) = NodeFingerprint::compute(node.as_bytes(), &spki) else {
@@ -518,7 +554,8 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         f.node_id = %node.to_text(),
         "console: device authorization created (pending)"
     );
-    let uri = DEVICE_AUTHORIZATIONS_PATH.to_owned();
+    // §3.4.2: an absolute URL on this console's origin
+    let uri = format!("{}{DEVICE_AUTHORIZATIONS_PATH}", console.name.origin);
     json(
         201,
         &CreateResponse {
