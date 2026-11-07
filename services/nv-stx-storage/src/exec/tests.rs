@@ -2308,6 +2308,72 @@ fn b3_an_unresolved_get_is_refused_when_its_guards_moved() {
     }
 }
 
+/// D37 item C (b) step 1 (SEAM-14 INV-AUZ-29): a PutObject is admitted only while its decision's guard pairs are
+/// current where this worker re-read them (nothing later in a PUT rereads them; SEAM-05 G2 at publication is owed).
+/// DENY: a moved pair (a revoked credential, a changed bucket or namespace policy) is refused as stale at step 6, and
+/// a failed re-read as dependency-unavailable (never stale), both before Accepted: no grant spent, nothing recorded.
+/// PRESERVE: current guards admit the PUT.
+#[test]
+fn a_put_is_refused_before_accepted_when_its_guards_moved_or_their_reread_failed() {
+    for (live, want) in [
+        (
+            Ok(false),
+            Some((RpcStatus::StaleGeneration, auz::AUZ_STALE_GENERATION)),
+        ),
+        (
+            Err(ReadFailed),
+            Some((
+                RpcStatus::AuthorityUnavailable,
+                auz::AUZ_DEPENDENCY_UNAVAILABLE,
+            )),
+        ),
+        (Ok(true), None),
+    ] {
+        let mut fx = Fx::from(Spec {
+            live: Some(live_with(|m| m.guards_live = Some(live))),
+            ..spec()
+        });
+        let g = reserve_write(&mut fx, A, 1);
+        let r = fx.admit(&put(A, "token-put-stage-a", GEN, Some(3), g), fx.at(1));
+        match want {
+            Some((status, code)) => {
+                deny(r, AdmitCheck::Capability, status, code);
+                assert_eq!(fx.s.dedupe_len(), 0, "{live:?}: nothing recorded");
+            }
+            None => {
+                let a = admitted(r);
+                assert!(matches!(a.target, AdmittedTarget::Put { .. }));
+            }
+        }
+    }
+}
+
+/// D37 item C (b) step 1: which `Dispatch` kinds this worker re-reads the carried guards for (serve.rs, the one
+/// selection `dispatch_traced` uses). PRESERVE: a PutObject and an unresolved GET are re-read. DENY of the widening: a
+/// resolved GET (its lb ResolveRead rechecked them), a DELETE and no target are not. `serve` exists in a
+/// bed-config-source build only.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_carried_guards_are_reread_for_a_put_and_an_unresolved_get_only() {
+    let kind = |env: &proto::Envelope| match env.body.as_ref() {
+        Some(proto::envelope::Body::Dispatch(d)) => d.target.as_ref().and_then(|t| t.kind.clone()),
+        _ => None,
+    };
+    let put = kind(&put(A, "token-put-stage-a", GEN, Some(3), 1));
+    assert!(matches!(put, Some(px::target_identity::Kind::Put(_))));
+    assert!(super::serve::rereads_carried_guards(put.as_ref()));
+    let unresolved = kind(&unresolved_get("token-get-a-unresolved", 1));
+    assert!(super::serve::rereads_carried_guards(unresolved.as_ref()));
+    let resolved = kind(&get_with(A, &lb_claim(A), v("token-get-a"), 1));
+    assert!(matches!(resolved, Some(px::target_identity::Kind::Read(_))));
+    assert!(!super::serve::rereads_carried_guards(resolved.as_ref()));
+    let delete = Some(px::target_identity::Kind::Delete(
+        px::DeleteTarget::default(),
+    ));
+    assert!(!super::serve::rereads_carried_guards(delete.as_ref()));
+    assert!(!super::serve::rereads_carried_guards(None));
+}
+
 /// B3: the If-Match comparison is the lb's (strong, byte-exact, quotes stripped from the stored ETag, weak never
 /// matches), and HeadConfirm's Content-Type bound is the read plan's. `serve` exists in a bed-config-source build only.
 #[cfg(feature = "bed-config-source")]
