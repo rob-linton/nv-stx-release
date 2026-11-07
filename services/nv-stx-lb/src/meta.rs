@@ -437,13 +437,17 @@ impl MetaClient {
                 "the LookupCredential request is outside its SEAM-03 shape",
             )
         })?;
+        // D37 item C: the C2 round trip, session queueing included, as the child span `meta.lookup_credential`
+        let timer = crate::bed_spans::Timer::start();
         let bytes = self
             .call(
                 h,
                 method::LOOKUP_CREDENTIAL,
                 proto::envelope::Body::LookupCredential(body),
             )
-            .await?;
+            .await;
+        timer.end("meta.lookup_credential", bytes.is_ok());
+        let bytes = bytes?;
         // SEAM-03 INV-MD-34: the answer's shape and its namespace (the endpoint's), else it is never used
         wire::decode_credential_answer(&bytes, endpoint_namespace).map_err(|e| {
             // SEAM-03 INV-MD-34: an answer for another namespace is a peer contract violation, never a binding answer;
@@ -480,13 +484,17 @@ impl MetaClient {
                 "the ReadPolicyState request is outside its SEAM-03 shape",
             )
         })?;
+        // D37 item C: as `meta.lookup_credential`, the child span `meta.read_policy_state`
+        let timer = crate::bed_spans::Timer::start();
         let bytes = self
             .call(
                 h,
                 method::READ_POLICY_STATE,
                 proto::envelope::Body::ReadPolicyState(body),
             )
-            .await?;
+            .await;
+        timer.end("meta.read_policy_state", bytes.is_ok());
+        let bytes = bytes?;
         wire::decode_policy_state_answer(&bytes, req).map_err(|_| {
             fail(
                 method::READ_POLICY_STATE,

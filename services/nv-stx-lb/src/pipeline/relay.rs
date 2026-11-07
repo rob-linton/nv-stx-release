@@ -915,7 +915,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
-        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage)?;
+        // D37 item C: the PUT's own steps are child spans (bed_spans): the capability, the body, the finish
+        let timer = crate::bed_spans::Timer::start();
+        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage);
+        timer.end("lb.capability", token.is_ok());
+        let token = token?;
         parts.capability = Zeroizing::new(token.into_token());
         // Rule (SEAM-08 §3.14 rule 14, bit 18): one decision feeds both the validator's digest and the dispatch's alg.
         // CRC-32C only on a session that negotiated bit 18 and for evidence the worker will accept (unsigned payload, no
@@ -946,13 +950,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await
             .map_err(exec_err)?;
         Self::send_continue(&r, body).await?;
-        let (md5, sha256, validated) = self
+        let timer = crate::bed_spans::Timer::start();
+        let pumped = self
             .pump(&r, body, validator, left, declared, Sink::Put(&mut put))
-            .await?;
-        let committed = put
-            .finish(peer, md5, sha256, validated)
-            .await
-            .map_err(exec_err)?;
+            .await;
+        timer.end("lb.body", pumped.is_ok());
+        let (md5, sha256, validated) = pumped?;
+        let timer = crate::bed_spans::Timer::start();
+        let committed = put.finish(peer, md5, sha256, validated).await;
+        timer.end("exec.finish", committed.is_ok());
+        let committed = committed.map_err(exec_err)?;
         Ok(Relayed::Response(self.adapter.render_success(
             SuccessOutcome::PutObject {
                 etag: &committed.etag,

@@ -628,13 +628,14 @@ impl<C: MonotonicClock> Pipeline<C> {
             header: &header,
         };
         let budget = deadline.remaining(Instant::now()).unwrap_or_default();
-        let verified =
-            match authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => return fail(e, Stage::Authn),
-            };
+        let timer = crate::bed_spans::Timer::start();
+        let authenticated =
+            authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget).await;
+        timer.end("lb.authn", authenticated.is_ok());
+        let verified = match authenticated {
+            Ok(v) => v,
+            Err(e) => return fail(e, Stage::Authn),
+        };
         let ev = &verified.evidence;
         // 6. Authorization
         // 6d. DeleteObjects: the body, then one decision and one key DELETE per key (the first decision gates the
@@ -849,6 +850,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
         let cache = authz::policy_cacheable(p.op()).then_some(&self.policy_cache);
         let mut from_cache = false;
+        let authz_timer = crate::bed_spans::Timer::start();
         let read = authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
         let decided = match read.await {
             Ok((answer, cached)) => {
@@ -872,6 +874,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             (d, _) => d,
         };
+        authz_timer.end("lb.authz", decided.is_ok());
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
@@ -1019,7 +1022,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // fetched again after the decision for the body validator, on the asynchronous front and pinned, never
                 // through the grant cache's synchronous path (a 500 once the entry has aged past 5 s since verify)
                 let body_key = if relay::takes_body(p.op()) {
-                    match authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await {
+                    let timer = crate::bed_spans::Timer::start();
+                    let grant = authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await;
+                    timer.end("lb.body_grant", grant.is_ok());
+                    match grant {
                         Ok(k) => Some(k),
                         Err(e) => return fail(e, Stage::Relay),
                     }

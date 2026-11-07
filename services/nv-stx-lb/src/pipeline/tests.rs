@@ -3454,6 +3454,87 @@ fn p5_3d_3b_the_lb_issues_a_capability_only_in_the_relay() {
     assert_eq!(in_relay, 2, "the relay names the issuer and its request");
 }
 
+/// D37 item C (child spans): a PutObject answered through the pipeline records its steps in its request's collector.
+/// PRESERVE: refused at authorization (a key restricted to `s3:GetObject`), it records `lb.authn` with CP-021's
+/// `lb.sigv4` inside, the C2 `meta.lookup_credential` of its grant and both `meta.read_policy_state` calls of its
+/// decision (one line, `calls` 2), and `lb.authz` as failed. DENY: no Dispatch step and no body is recorded for a request refused before them, and the
+/// next request's collector starts empty.
+#[test]
+fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
+    let put = signed_at(
+        "PUT",
+        NAME,
+        "/own/k",
+        &[("content-length", "0")],
+        GET_ONLY_KEY,
+        SECRET,
+        0,
+    );
+    let get = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, SECRET, 0);
+    let d = Arc::new(world());
+    let (c, storage) = case("p-spans");
+    let sc = script(&storage, &d);
+    let (got, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let p = pipeline(directory(NAME), true, client);
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        let mut got = Vec::new();
+        for head in [put, get] {
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            let answered = crate::bed_spans::collect_open(Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                mint(),
+                deadline,
+                false,
+                &mut conn,
+            )))
+            .await;
+            got.push(answered);
+        }
+        got
+    });
+    let (refused, put_steps) = got.first().unwrap();
+    assert_eq!(refused.code, auz::AUZ_DENIED);
+    let step = |op: &str| put_steps.iter().find(|c| c.op == op);
+    // an uncached decision is two ReadPolicyState calls (authz::read_policy_state: read #1 finds the bucket and the
+    // object's stripe, read #2 reads the decision keys), folded into one line with `calls` 2
+    for (op, calls) in [
+        ("lb.authn", 1),
+        ("lb.sigv4", 1),
+        ("meta.lookup_credential", 1),
+        ("meta.read_policy_state", 2),
+    ] {
+        let s = step(op).unwrap_or_else(|| panic!("{op} recorded: {put_steps:?}"));
+        assert_eq!((s.calls, s.failed), (calls, 0), "{op}");
+    }
+    let authz = step("lb.authz").unwrap();
+    assert_eq!(
+        (authz.calls, authz.failed),
+        (1, 1),
+        "the refusal is a failed step"
+    );
+    let authn = step("lb.authn").unwrap();
+    assert!(
+        step("lb.sigv4").unwrap().duration <= authn.duration,
+        "verify runs inside authentication"
+    );
+    for op in put_steps.iter().map(|c| c.op) {
+        assert!(
+            !op.starts_with("exec.") && op != "lb.body" && op != "lb.capability",
+            "nothing past the refusal: {put_steps:?}"
+        );
+    }
+    // the PUT's steps would make these 2
+    let (_, get_steps) = got.get(1).unwrap();
+    for op in ["lb.authn", "lb.authz"] {
+        assert_eq!(
+            get_steps.iter().find(|c| c.op == op).map(|c| c.calls),
+            Some(1),
+            "the next request's collector holds its own steps only: {get_steps:?}"
+        );
+    }
+}
+
 /// Fix round 3 (SEAM-14 owner review MED-3): SEAM-14 §3.8 binding check 6 at the lb. Every key here is the bucket
 /// owner's, so owner-only alone would allow each request; only the verified grant's restriction narrows it.
 /// - DENY: the key restricted to (`own`, `s3:GetObject`) on the owned bucket `own2` (another bucket), and on a
