@@ -23,6 +23,7 @@ use std::io;
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::pin::Pin;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
 use nix::libc;
@@ -89,15 +90,20 @@ impl Switch {
     }
 }
 
-/// The kernel's form of a TLS 1.3 suite rustls may negotiate on `tls.s3`.
-fn kernel_suite(s: CipherSuite) -> bool {
-    matches!(
-        s,
-        CipherSuite::TLS13_AES_128_GCM_SHA256
-            | CipherSuite::TLS13_AES_256_GCM_SHA384
-            | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-    )
+/// The kernel's form of a TLS 1.3 suite rustls may negotiate on `tls.s3`: its index in [`REFUSED`].
+fn kernel_suite(s: CipherSuite) -> Option<usize> {
+    match s {
+        CipherSuite::TLS13_AES_128_GCM_SHA256 => Some(0),
+        CipherSuite::TLS13_AES_256_GCM_SHA384 => Some(1),
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => Some(2),
+        _ => None,
+    }
 }
+
+/// The suites whose keys the kernel refused (`TLS_TX` or `TLS_RX` after the ULP was set, which resets that
+/// connection): each stays on rustls for the rest of the process, so a kernel that cannot set up one AEAD resets one
+/// connection of that suite, never every one (nv-stx4's review M1).
+static REFUSED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
 
 /// Hands `tls` to the kernel's TLS when `allowed` (the lb offers kTLS and its configuration allows secret extraction)
 /// and every precondition holds; otherwise returns it unchanged, on rustls. `Err` only when the keys were taken out of
@@ -109,6 +115,7 @@ pub(crate) fn switch(mut tls: Tls, allowed: bool) -> Result<(S3Stream, Switch), 
     if !allowed {
         return Ok((S3Stream::User(tls), Switch::NotOffered));
     }
+    let mut suite = None;
     let ready = tls.get_mut().map(|s| {
         let (replay, conn) = s.get_mut();
         if !replay.at_record_boundary() || conn.is_handshaking() || conn.wants_write() {
@@ -119,10 +126,16 @@ pub(crate) fn switch(mut tls: Tls, allowed: bool) -> Result<(S3Stream, Switch), 
             Ok(st) if st.plaintext_bytes_to_read() == 0 => {}
             _ => return Switch::Buffered,
         }
-        match conn.negotiated_cipher_suite() {
-            Some(s) if kernel_suite(s.suite()) => {}
-            _ => return Switch::Suite,
+        let Some(i) = conn
+            .negotiated_cipher_suite()
+            .and_then(|s| kernel_suite(s.suite()))
+        else {
+            return Switch::Suite;
+        };
+        if REFUSED[i].load(Ordering::Relaxed) {
+            return Switch::Unavailable;
         }
+        suite = Some(i);
         // a socket with the ULP and no keys yet still passes bytes through unchanged, so the connection can stay on
         // rustls if the ULP is refused
         match setsockopt(replay.get_ref(), TcpUlp::default(), b"tls") {
@@ -157,6 +170,12 @@ pub(crate) fn switch(mut tls: Tls, allowed: bool) -> Result<(S3Stream, Switch), 
             Switch::Kernel,
         )),
         Err(e) => {
+            if let Some(i) = suite
+                && !REFUSED[i].swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(listener = LB_S3_NAME, err = %e, suite = i,
+                    "lb.s3 kTLS: the kernel refused this suite's keys; its connections stay on rustls from now on");
+            }
             crate::serve::refuse(tcp);
             Err(e)
         }

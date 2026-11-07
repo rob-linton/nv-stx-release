@@ -119,7 +119,7 @@ async fn first_byte(tls: &mut S3Stream) -> std::io::Result<bool> {
     .await
 }
 
-/// `close_notify` (on kTLS a FIN without it, operator q44 R-C), then the drain, as #608 closes.
+/// `close_notify` (on kTLS too, as an alert record, operator q44 R-C), then the drain, as #608 closes.
 async fn close(tls: S3Stream, limits: Limits) {
     let mut tls = tls;
     let _ = tokio::time::timeout(limits.respond, tls.shutdown()).await;
