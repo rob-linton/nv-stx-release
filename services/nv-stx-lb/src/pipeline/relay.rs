@@ -833,12 +833,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 if !region.holds(0, p.content_length) {
                     return Err(code(dm::DM_RANGE_INVALID));
                 }
-                Some((reader, region, p.content_length))
+                Some((reader, region, p.content_length, p.content_md5))
             }
             _ => None,
         };
         let declared = match &direct_put {
-            Some((_, _, n)) => *n,
+            Some((_, _, n, _)) => *n,
             None => declared_len(r.p, r.ev)?,
         };
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
@@ -865,10 +865,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await
             .map_err(exec_err)?;
         let Some((validator, left)) = wire else {
-            let Some((reader, region, _)) = direct_put else {
+            let Some((reader, region, _, content_md5)) = direct_put else {
                 return Err(code(err::ERR_INTERNAL));
             };
-            // the owner's rule: a hex payload hash is checked over the bytes read, before the permit
+            // the owner's rule: a hex payload hash and a Content-MD5 are checked over the bytes read, before the permit
             let expected = match r.ev.payload {
                 PayloadMode::SignedSha256(h) => Some(h),
                 _ => None,
@@ -878,6 +878,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 &region,
                 declared,
                 expected,
+                content_md5,
                 Sink::Put(&mut put),
             )
             .await?;
@@ -918,16 +919,18 @@ impl<C: MonotonicClock> Pipeline<C> {
     /// region through `reader`, exactly `declared` bytes from offset 0 in reads of at most [`INLINE_WINDOW`] bytes,
     /// each into `sink` (the precheck bounded `declared` by the region). Returns the bytes' MD5 and SHA-256. A hex
     /// `x-amz-content-sha256` (`expected`) that differs from them is `S3_CONTENT_SHA256_MISMATCH`, decided before the
-    /// caller asks for a permit, so the object is never published. A failed or short read fails the request; the
+    /// caller asks for a permit, so the object is never published; so is a Content-MD5 (`expected_md5`) that differs,
+    /// `S3_CONTENT_MD5_MISMATCH` (`400 BadDigest`). A failed or short read fails the request; the
     /// provider's drop fence (SEAM-16 OD-EXT-39 (a)) covers a read dropped with the request.
     ///
     /// # Errors
-    /// The read's failure, the payload-hash mismatch, or the sink's error.
+    /// The read's failure, the payload-hash or Content-MD5 mismatch, or the sink's error.
     pub(super) async fn pull_direct(
         reader: &dyn nv_stx_transport::cuobject::DirectClientReader,
         region: &nv_stx_transport::cuobject::Descriptor,
         declared: u64,
         expected: Option<[u8; 32]>,
+        expected_md5: Option<[u8; 16]>,
         mut sink: Sink<'_>,
     ) -> Result<([u8; 16], [u8; 32]), S3Error> {
         let mut md5 = Md5::new();
@@ -957,6 +960,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             .map_err(|_| code(err::ERR_INTERNAL))?;
         if expected.is_some_and(|e| e != sha) {
             return Err(code(s3_codes::S3_CONTENT_SHA256_MISMATCH));
+        }
+        if expected_md5.is_some_and(|e| e != md5) {
+            return Err(code(s3_codes::S3_CONTENT_MD5_MISMATCH));
         }
         Ok((md5, sha))
     }

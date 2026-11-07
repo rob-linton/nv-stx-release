@@ -5720,23 +5720,32 @@ fn a_cuobject_put_body_is_read_in_windows_and_a_hex_payload_hash_must_match() {
         .as_ref()
         .try_into()
         .unwrap();
+    let md5: [u8; 16] = {
+        use md5::Digest as _;
+        md5::Md5::digest(&want).into()
+    };
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    for expected in [None, Some(sha)] {
+    for (expected, expected_md5) in [(None, None), (Some(sha), Some(md5))] {
         let rd = ReadRecorder(std::sync::Mutex::new(Vec::new()));
         let mut buf = Vec::new();
-        let (_, got_sha) = rt
+        let (got_md5, got_sha) = rt
             .block_on(Pipeline::<super::BoottimeClock>::pull_direct(
                 &rd,
                 &region,
                 declared,
                 expected,
+                expected_md5,
                 super::relay::Sink::Buf(&mut buf, usize::MAX),
             ))
             .unwrap();
         assert_eq!(buf, want, "exactly the declared bytes, in order");
-        assert_eq!(got_sha, sha);
+        assert_eq!(
+            (got_md5, got_sha),
+            (md5, sha),
+            "the ETag's MD5 is the bytes read"
+        );
         let reads = rd.0.lock().unwrap().clone();
         assert_eq!(reads.len(), 3);
         assert_eq!(
@@ -5746,20 +5755,32 @@ fn a_cuobject_put_body_is_read_in_windows_and_a_hex_payload_hash_must_match() {
         );
         assert_eq!(reads[2].1, 17);
     }
-    let rd = ReadRecorder(std::sync::Mutex::new(Vec::new()));
-    let mut buf = Vec::new();
-    let r = rt.block_on(Pipeline::<super::BoottimeClock>::pull_direct(
-        &rd,
-        &region,
-        declared,
-        Some([0u8; 32]),
-        super::relay::Sink::Buf(&mut buf, usize::MAX),
-    ));
-    assert_eq!(
-        r.err().map(|e| e.code_name()),
-        Some("S3_CONTENT_SHA256_MISMATCH"),
-        "a hex payload hash that does not match the bytes read"
-    );
+    for (expected, expected_md5, want_code, why) in [
+        (
+            Some([0u8; 32]),
+            None,
+            "S3_CONTENT_SHA256_MISMATCH",
+            "a hex payload hash that does not match the bytes read",
+        ),
+        (
+            None,
+            Some([0u8; 16]),
+            "S3_CONTENT_MD5_MISMATCH",
+            "a Content-MD5 that does not match the bytes read (BadDigest)",
+        ),
+    ] {
+        let rd = ReadRecorder(std::sync::Mutex::new(Vec::new()));
+        let mut buf = Vec::new();
+        let r = rt.block_on(Pipeline::<super::BoottimeClock>::pull_direct(
+            &rd,
+            &region,
+            declared,
+            expected,
+            expected_md5,
+            super::relay::Sink::Buf(&mut buf, usize::MAX),
+        ));
+        assert_eq!(r.err().map(|e| e.code_name()), Some(want_code), "{why}");
+    }
 }
 
 /// WP RDMA R1, development-only cuObject GET admission (SEAM-07 OD-S3-24/29; XO ruling, 7 November 2026), on the
