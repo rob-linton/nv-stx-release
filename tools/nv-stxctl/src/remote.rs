@@ -60,6 +60,7 @@ use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
+use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
@@ -78,6 +79,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node services [<node_id>]\n          \
      node ownership list [--node <node_id>]\n          \
      node topology show [--node <node_id>]\n          \
+     node resource-policy get [--node <node_id>]\n          \
      system health show\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
@@ -116,6 +118,11 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node ownership list", "system.nodes.resource_ownership.get"),
     ("node topology show", "discovery.readiness.get"),
     ("node topology show", "system.nodes.topology.get"),
+    ("node resource-policy get", "discovery.readiness.get"),
+    (
+        "node resource-policy get",
+        "system.nodes.resource_policy.get",
+    ),
     ("system health show", "discovery.system_health.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
@@ -187,6 +194,10 @@ pub(crate) enum Command {
     /// the ID from readiness. The table is key/value rows: NODE, INSTANCE-LABEL, PROFILE, the four tags, TAG-STATUS and
     /// SOURCE.
     NodeTopology(Option<String>),
+    /// `node resource-policy get [--node <node_id>]` (SEAM-19 §3.10): `GET /v1/system/nodes/{node_id}/resource-policy`;
+    /// `None` reads the ID from readiness. The table is key/value rows: NODE, SOURCE, REVISION, PRESET, STATE-BUDGET
+    /// and STAGING-BUDGET.
+    NodeResourcePolicy(Option<String>),
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
@@ -213,6 +224,7 @@ impl Command {
             Command::NodeServices(None) => Some(Command::NodeServices(Some(id))),
             Command::NodeOwnership(None) => Some(Command::NodeOwnership(Some(id))),
             Command::NodeTopology(None) => Some(Command::NodeTopology(Some(id))),
+            Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
             _ => None,
         }
     }
@@ -334,6 +346,32 @@ pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `node resource-policy get` table (SEAM-19 §3.10 view v1): key/value rows NODE, SOURCE, REVISION (`-` while
+/// null), PRESET, STATE-BUDGET and STAGING-BUDGET, the budgets as the exact byte integers the body carries, never a
+/// rounded unit. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
+/// printed instead.
+pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
+    let v: NodeResourcePolicyView = serde_json::from_slice(body).ok()?;
+    let rows = [
+        ("NODE", v.node_id),
+        ("SOURCE", v.source),
+        (
+            "REVISION",
+            v.policy_revision.unwrap_or_else(|| "-".to_owned()),
+        ),
+        ("PRESET", v.preset),
+        ("STATE-BUDGET", v.state_budget_bytes),
+        ("STAGING-BUDGET", v.staging_budget_bytes),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -365,6 +403,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeServices(Some(id)) => Some(services_path(id)),
         Command::NodeOwnership(Some(id)) => Some(resource_ownership_path(id)),
         Command::NodeTopology(Some(id)) => Some(topology_path(id)),
+        Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
@@ -374,6 +413,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeServices(None)
         | Command::NodeOwnership(None)
         | Command::NodeTopology(None)
+        | Command::NodeResourcePolicy(None)
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
@@ -529,6 +569,9 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["node", "topology", "show"], None) => {
             Command::NodeTopology(node_flag.map(node_id).transpose()?)
         }
+        (["node", "resource-policy", "get"], None) => {
+            Command::NodeResourcePolicy(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
         (["trust", "show"], None) => Command::TrustShow,
         (["operations", "list"], None) => Command::OperationsList,
@@ -548,7 +591,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
-                 `node topology show [--node <node_id>]`, \
+                 `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -559,11 +602,13 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
     if node_flag.is_some()
         && !matches!(
             command,
-            Command::NodeOwnership(_) | Command::NodeTopology(_)
+            Command::NodeOwnership(_) | Command::NodeTopology(_) | Command::NodeResourcePolicy(_)
         )
     {
         return Err(
-            "--node belongs to `node ownership list` and `node topology show` only".to_owned(),
+            "--node belongs to `node ownership list`, `node topology show` and \
+                    `node resource-policy get` only"
+                .to_owned(),
         );
     }
     let output = output_flag.map(output).transpose()?.unwrap_or_default();
@@ -828,7 +873,8 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
         | Command::NodeOwnership(None)
-        | Command::NodeTopology(None) => {
+        | Command::NodeTopology(None)
+        | Command::NodeResourcePolicy(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -886,6 +932,7 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
                 .then(|| match command {
                     Command::NodeOwnership(_) => ownership_table(&body),
                     Command::NodeTopology(_) => topology_table(&body),
+                    Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     _ => None,
                 })
                 .flatten();

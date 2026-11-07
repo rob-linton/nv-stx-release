@@ -497,6 +497,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.resource_ownership.get" => node_resource_ownership(&params, &session, host),
         // node.toml's label and tags (SEAM-11 §3.6), self only, for node.admin only
         "system.nodes.topology.get" => node_topology(&params, &session, host),
+        // node.toml's effective [resources] (SEAM-19 §3.10), self only, for node.admin only
+        "system.nodes.resource_policy.get" => node_resource_policy(&params, &session, host),
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
@@ -632,6 +634,36 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
         Ok(own) => json_200(&node::NodeServices::empty_host(own)),
         Err(a) => a,
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`, view v1): the preset
+/// and budgets this agent applies, self only at node.admin. The self-only check and node.admin run before the source is
+/// looked at, so a 503 never tells a restricted or foreign caller whether configuration is attached. No configuration
+/// attached is 503, never invented values (SEAM-17 INV-MGT-34); `policy_revision` is null, so there is no entity tag.
+fn node_resource_policy(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(resources) = host.resource_policy.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&resource_policy_view(own, resources))
+}
+
+/// The view v1 of node.toml's effective `[resources]`: the preset in its `<name>@<revision>` Display form and the
+/// budgets as the parser left them (non-zero, defaults applied); the source and member words are the mgmt-api's
+/// (`nv_stx_mgmt_api::resource_policy`).
+fn resource_policy_view(
+    node_id: String,
+    r: &nv_stx_config::bootstrap::Resources,
+) -> nv_stx_mgmt_api::resource_policy::NodeResourcePolicyView {
+    nv_stx_mgmt_api::resource_policy::NodeResourcePolicyView::from_node_config(
+        node_id,
+        r.preset.to_string(),
+        r.state_budget_bytes,
+        r.staging_budget_bytes,
+    )
 }
 
 /// `GET /v1/system/nodes/{node_id}/topology` (SEAM-17 §3.12; SEAM-11 §3.6 view v1): node.toml's label and placement

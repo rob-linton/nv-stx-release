@@ -689,6 +689,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node topology show",
             get(Command::NodeTopology(Some(ND.to_owned()))),
         ),
+        // node resource-policy get without --node reads readiness first, then the item
+        (
+            "node resource-policy get",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node resource-policy get",
+            get(Command::NodeResourcePolicy(Some(ND.to_owned()))),
+        ),
         ("system health show", get(Command::SystemHealthShow)),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
@@ -1046,6 +1055,127 @@ fn node_topology_show_runs_readiness_then_the_item() {
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
         "topo-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A resource policy view v1 body.
+const RPOL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","source":"node_config","policy_revision":null,"preset":"empty-core@2","state_budget_bytes":"16777216","staging_budget_bytes":"18446744073709551615"}"#;
+
+/// `node resource-policy get [--node <node_id>]` parses, `--node` belongs to it, a bad `--node` and an unknown verb
+/// are usage errors, and the table renders the view v1 with exact byte integers and `-` for the null revision; a body
+/// with an extra member still renders the same table (a response view tolerates unknown members).
+#[test]
+fn the_resource_policy_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "resource-policy", "get"]),
+        Ok(Command::NodeResourcePolicy(None))
+    );
+    assert_eq!(
+        parse(&["node", "resource-policy", "get", "--node", ND]),
+        Ok(Command::NodeResourcePolicy(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "resource-policy", "get", "--node", "x"][..],
+        &[
+            "node",
+            "resource-policy",
+            "get",
+            "--node",
+            "cb_00000000000000000000000001",
+        ],
+        &["node", "resource-policy", "get", "--node"],
+        &["node", "resource-policy", "get", ND],
+        &["node", "resource-policy"],
+        &["node", "resource-policy", "show"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node resource-policy get [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeResourcePolicy(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/resource-policy"))
+    );
+    assert_eq!(get_target(&Command::NodeResourcePolicy(None)), None);
+
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = resource_policy_table(RPOL.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("SOURCE", "node_config"),
+            row("REVISION", "-"),
+            row("PRESET", "empty-core@2"),
+            row("STATE-BUDGET", "16777216"),
+            row("STAGING-BUDGET", "18446744073709551615"),
+        ]
+    );
+    // the values line up in one column
+    let cols: std::collections::BTreeSet<usize> = t
+        .lines()
+        .zip(topo_rows(&t))
+        .map(|(l, (_, v))| l.find(&v).unwrap())
+        .collect();
+    assert_eq!(cols.len(), 1, "{t}");
+    // an extra member, at the top level, still renders the same table
+    let extra = RPOL.replacen(r#""source""#, r#""future_member":{"a":[1]},"source""#, 1);
+    assert_ne!(extra, RPOL);
+    assert_eq!(resource_policy_table(extra.as_bytes()), Some(t));
+    // a body that is not the view is not a table (the raw body prints)
+    assert_eq!(resource_policy_table(br#"{"x":1}"#), None);
+    assert_eq!(resource_policy_table(b"not json"), None);
+}
+
+/// `node resource-policy get` end to end against the serving double. ALLOW: without `--node` the run sends
+/// `GET /v1/readiness`, then the resource-policy item under the readiness answer's `node_id`, on the same session, and
+/// prints the key/value table, also for a body with an extra member; with `--node` and `--output json` it sends exactly
+/// the item and prints the body byte-equal. DENY: a 401 prints the raw problem (no table) and exits by it (3).
+#[test]
+fn node_resource_policy_get_runs_readiness_then_the_item() {
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/resource-policy HTTP/1.1");
+    let extra = RPOL.replacen(r#""preset""#, r#""x":1,"preset""#, 1);
+    for (body, name) in [(RPOL.to_owned(), "rpol-table"), (extra, "rpol-extra")] {
+        let (code, out, lines) = run_seq(
+            Command::NodeResourcePolicy(None),
+            Output::Table,
+            vec![(200, ready.clone()), (200, body)],
+            name,
+        );
+        assert_eq!(code, 0, "{name}");
+        assert_eq!(
+            lines,
+            vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            resource_policy_table(RPOL.as_bytes()).unwrap(),
+            "{name}"
+        );
+        assert!(out.contains("18446744073709551615"), "{out}");
+        assert!(!out.contains('{'), "a table, not the body: {out}");
+    }
+
+    let (code, out, lines) = run_seq(
+        Command::NodeResourcePolicy(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, RPOL.to_owned())],
+        "rpol-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, RPOL.as_bytes(), "json is the body unchanged");
+
+    // DENY: a refused item prints its problem as is, never a table
+    let (code, out, lines) = run_seq(
+        Command::NodeResourcePolicy(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "rpol-401",
     );
     assert_eq!((code, lines), (3, vec![item]));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());

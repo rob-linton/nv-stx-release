@@ -270,6 +270,28 @@
         "required": ["node_id", "registry_generation", "owners", "records"],
         "type": "object"
       },
+      "NodeResourcePolicy": {
+        "description": "GET /v1/system/nodes/{node_id}/resource-policy (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): nv-stx-mgmt-api `resource_policy::NodeResourcePolicyView`. The values the agent applies: node.toml's [resources] after the parser's defaults; preset is <name>@<revision>; the budgets are exact byte counts as decimal strings, never 0; source is node_config (journal is reserved); policy_revision is always null in v1 and there is no ETag. A response view: clients ignore members they do not know",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "policy_revision": { "type": "null" },
+          "preset": { "pattern": "^[a-z0-9-]+@[1-9][0-9]*$", "type": "string" },
+          "source": { "enum": ["node_config"], "type": "string" },
+          "staging_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": [
+          "node_id",
+          "authority_scope",
+          "source",
+          "policy_revision",
+          "preset",
+          "state_budget_bytes",
+          "staging_budget_bytes"
+        ],
+        "type": "object"
+      },
       "NodeRoles": {
         "additionalProperties": false,
         "description": "GET /v1/system/nodes/{node_id}/roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): nv-stx-mgmt-api `node::NodeRoles`, the same role list readiness and the node view report",
@@ -1395,6 +1417,42 @@
         "security": [{ "session": [] }],
         "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
         "x-nv-stx-action": "mgmt:system.nodes.resource_ownership.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/resource-policy": {
+      "get": {
+        "operationId": "system.nodes.resource_policy.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeResourcePolicy" } }
+            },
+            "description": "The node's effective resource policy"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The resource preset and budgets this node's agent applies (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): node.toml's [resources] after the parser's defaults, the preset as <name>@<revision> and the state and staging budgets in bytes as decimal strings, source node_config and policy_revision null. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented values. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.resource_policy.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

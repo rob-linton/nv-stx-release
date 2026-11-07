@@ -30,6 +30,9 @@ pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+/// The node's resource policy view (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`):
+/// `GET /v1/system/nodes/{node_id}/resource-policy`.
+pub mod resource_policy;
 /// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
 pub mod route;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.

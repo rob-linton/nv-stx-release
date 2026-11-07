@@ -322,6 +322,30 @@
       }
     },
     {
+      "operation": "system.nodes.resource_policy.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/resource-policy",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.resource_policy.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeResourcePolicy",
+      "openapi": {
+        "summary": "The resource preset and budgets this node's agent applies (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): node.toml's [resources] after the parser's defaults, the preset as <name>@<revision> and the state and staging budgets in bytes as decimal strings, source node_config and policy_revision null. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented values. No ETag",
+        "success": { "status": 200, "description": "The node's effective resource policy" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "discovery.system_health.get",
       "method": "GET",
       "path_template": "/v1/system/health",
