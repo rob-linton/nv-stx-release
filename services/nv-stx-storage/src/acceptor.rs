@@ -764,7 +764,10 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256)
         // §3.3: the worker collects a continued Complete part list (exec::serve `collect_parts`)
-        .with(Feature::EXEC_COMPLETE_CONTINUATION);
+        .with(Feature::EXEC_COMPLETE_CONTINUATION)
+        // bit 18: an unsigned PutObject's permit may carry CRC-32C, matched with the combine of the verified window
+        // CRCs (exec::put `PutExec::window`)
+        .with(Feature::PERMIT_CRC32C);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         supported = supported.with(Feature::META_POLICY_STATE);

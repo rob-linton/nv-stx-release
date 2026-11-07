@@ -275,6 +275,26 @@ fn deny_permit_mismatch_yields_no_verdict() {
     );
 }
 
+/// G12 for a CRC-32C permit (SEAM-08 bit 18). PRESERVE: the engine's own length and a permit CRC equal to the worker's
+/// received CRC (RFC 3720's check value of "123456789" stands in: G12 compares, it does not compute) yield a verdict
+/// whose digest is still the engine's own SHA-256. DENY: another CRC, or another length, yields none.
+#[test]
+fn g12_crc32c_matches_length_and_received_crc_and_keeps_the_engines_sha256() {
+    let st = MemStore::default();
+    let r = session_over(&st, b"abc", 2);
+    let v = r
+        .verdict_crc32c(commit(), [0x5A; 16], 3, 0xE306_9283, 0xE306_9283)
+        .unwrap();
+    assert_eq!(hex(v.digest()), SHA256_ABC);
+    assert_eq!((v.actual_len(), v.commit_id()), (3, commit()));
+    assert!(
+        r.verdict_crc32c(commit(), [0x5A; 16], 3, 0xE306_9283, 0xE306_9282)
+            .is_none()
+    );
+    assert!(r.verdict_crc32c(commit(), [0x5A; 16], 4, 7, 7).is_none());
+    assert!(r.verdict_crc32c(commit(), [0x5A; 16], 2, 7, 7).is_none());
+}
+
 /// DENY: a store scope of another namespace is refused before any write.
 #[test]
 fn deny_foreign_store_scope_writes_nothing() {

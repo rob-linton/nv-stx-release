@@ -365,6 +365,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             pins: pins(&side.decided, c.header.config_generation.get()),
             // SEAM-14 INV-AUZ-68: this side's accepted guard set, exactly as accepted
             policy_guards: side.decided.accepted.guard_bytes().to_vec(),
+            digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
         })
     }
 
@@ -561,16 +562,24 @@ impl<C: MonotonicClock> Pipeline<C> {
             sha.absorb(window);
             put.post(window).await.map_err(exec_err)?;
         }
-        let (sha256, hashed) = sha.finish();
+        let (digest, hashed) = sha.finish();
+        let Some(sha256) = digest.sha256() else {
+            return Err(S3Error::code(err::ERR_INTERNAL));
+        };
         if hashed != len {
             return Err(S3Error::code(err::ERR_INTERNAL));
         }
         let md5: [u8; 16] = <[u8; 16]>::try_from(md5.finalize().as_slice())
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         // SEAM-05 INV-IO-19: the permit carries the length and digest of exactly the bytes posted; storage matches its own
-        put.finish(peer, md5, sha256, VALIDATED_FRAMING_LENGTH)
-            .await
-            .map_err(exec_err)
+        put.finish(
+            peer,
+            md5,
+            nv_stx_s3::adapter::ReceivedDigest::sha256(sha256),
+            VALIDATED_FRAMING_LENGTH,
+        )
+        .await
+        .map_err(exec_err)
     }
 
     /// An UploadPartCopy's part, written through the UploadPart path (a `PartTarget` streamed as a PUT is, with a
@@ -654,15 +663,23 @@ impl<C: MonotonicClock> Pipeline<C> {
             sha.absorb(window);
             put.post(window).await.map_err(exec_err)?;
         }
-        let (sha256, hashed) = sha.finish();
+        let (digest, hashed) = sha.finish();
+        let Some(sha256) = digest.sha256() else {
+            return Err(S3Error::code(err::ERR_INTERNAL));
+        };
         if hashed != len {
             return Err(S3Error::code(err::ERR_INTERNAL));
         }
         let md5: [u8; 16] = <[u8; 16]>::try_from(md5.finalize().as_slice())
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         // SEAM-05 INV-IO-19: the permit carries the length and digest of exactly the bytes posted
-        put.finish_part(peer, md5, sha256, VALIDATED_FRAMING_LENGTH)
-            .await
-            .map_err(exec_err)
+        put.finish_part(
+            peer,
+            md5,
+            nv_stx_s3::adapter::ReceivedDigest::sha256(sha256),
+            VALIDATED_FRAMING_LENGTH,
+        )
+        .await
+        .map_err(exec_err)
     }
 }

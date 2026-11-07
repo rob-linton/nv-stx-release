@@ -338,7 +338,8 @@ fn drive_example(body: &[u8], piece: usize) -> Result<([u8; 32], u64), Refused> 
         }
     }
     if decoder.is_done() && chain.is_finished() {
-        Ok(hasher.finish())
+        let (stream, len) = hasher.finish();
+        Ok((stream.sha256().ok_or(Refused::Incomplete)?, len))
     } else {
         Err(Refused::Incomplete)
     }

@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 
 use crate::exec::{
     self, ExecError, ID_LEN, MAX_CHECKSUM_ALGORITHM, MAX_CHECKSUM_VALUE, MAX_CHECKSUMS, MD5_LEN,
-    PermitContext, SHA256_LEN, VALIDATED_KNOWN,
+    PermitContext, VALIDATED_KNOWN,
 };
 use crate::proto::exec as px;
 
@@ -245,12 +245,12 @@ pub fn permit_mac_input(p: &px::FinalValidationPermit) -> Result<Vec<u8>, ExecEr
     }
     let e = need(&p.exec, "exec")?;
     let d = need(&p.digest, "digest")?;
-    if d.alg != exec::DIGEST_SHA256 {
+    let Some(digest_len) = exec::digest_len(d.alg) else {
         return Err(ExecError::BadCode {
             field: "digest.alg",
             code: d.alg,
         });
-    }
+    };
     if p.checksums.len() > MAX_CHECKSUMS {
         return Err(ExecError::Length { field: "checksums" });
     }
@@ -276,8 +276,9 @@ pub fn permit_mac_input(p: &px::FinalValidationPermit) -> Result<Vec<u8>, ExecEr
         &nonzero(e.execution_generation, "exec.execution_generation")?.to_be_bytes(),
     );
     m.extend_from_slice(&p.actual_len.to_be_bytes());
+    // the algorithm is inside the MAC, so a permit cannot be relabelled from one digest form to the other (bit 18)
     m.extend_from_slice(&d.alg.to_be_bytes());
-    m.extend_from_slice(exact(&d.value, SHA256_LEN, "digest.value")?);
+    m.extend_from_slice(exact(&d.value, digest_len, "digest.value")?);
     m.extend_from_slice(exact(&p.content_md5, MD5_LEN, "content_md5")?);
     m.extend_from_slice(&p.validated.to_be_bytes());
     m.push(count);

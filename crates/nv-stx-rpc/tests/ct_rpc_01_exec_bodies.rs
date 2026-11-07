@@ -109,6 +109,7 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
         commit_id: &COMMIT,
         total_len: 5,
         issuer: &issuer,
+        digest_alg: ex::DIGEST_SHA256,
     };
     // The reference's session permit key (a fixed test vector, SEAM-08 0.6 §3.6 rule 14).
     let key = PermitKey::new(

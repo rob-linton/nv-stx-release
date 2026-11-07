@@ -134,7 +134,7 @@ pub enum PermitFailure {
     /// `verify_permit` refused it: its binding (including `actual_len` against the bytes this worker received), its
     /// algorithm, its key or its tag.
     Refused(ExecError),
-    /// `digest` is not this worker's own SHA-256 of the received bytes.
+    /// `digest` is not this worker's own SHA-256 of the received bytes (or, alg 2, its own CRC-32C of them).
     Digest,
 }
 
@@ -189,9 +189,19 @@ pub struct WorkerPut {
     manifest_staged: bool,
     verdict: Option<VerifiedPermit>,
     verdict_persisted: bool,
+    /// The dispatch's permit digest algorithm (`TransportPlan.digest_alg`); SHA-256 unless set.
+    digest_alg: u32,
 }
 
 impl WorkerPut {
+    /// The dispatch's `TransportPlan.digest_alg`, already checked by `validate_dispatch` (bit 18): the permit must
+    /// carry it, and an alg-2 permit is matched with the worker's own CRC-32C ([`WorkerPut::on_permit_with_crc32c`]).
+    #[must_use]
+    pub fn with_digest_alg(mut self, alg: u32) -> Self {
+        self.digest_alg = alg;
+        self
+    }
+
     /// After the worker sent `Accepted(exec, commit_id)` for this stream. `peer` is the session peer's verified HELLO
     /// `instance`, the only issuer a permit for this stream may name (§3.28).
     pub fn new(
@@ -215,6 +225,7 @@ impl WorkerPut {
             manifest_staged: false,
             verdict: None,
             verdict_persisted: false,
+            digest_alg: exec::DIGEST_SHA256,
         }
     }
 
@@ -291,6 +302,20 @@ impl WorkerPut {
         keys: &impl PermitKeys,
         now_ms: u64,
     ) -> PutStep {
+        self.on_permit_with_crc32c(p, own_digest, None, keys, now_ms)
+    }
+
+    /// [`WorkerPut::on_permit`] with the worker's own CRC-32C of the bytes it received (the combine of the window
+    /// CRC-32Cs it verified), which an alg-2 permit is matched with (bit 18). The SHA-256 stays the worker's own and
+    /// is the verdict's digest in both forms. `None` refuses an alg-2 permit as a digest mismatch.
+    pub fn on_permit_with_crc32c(
+        &mut self,
+        p: &px::FinalValidationPermit,
+        own_digest: &[u8; SHA256_LEN],
+        own_crc32c: Option<u32>,
+        keys: &impl PermitKeys,
+        now_ms: u64,
+    ) -> PutStep {
         if self.terminal() {
             return PutStep::Continue;
         }
@@ -309,6 +334,7 @@ impl WorkerPut {
             commit_id: &self.commit_id,
             total_len: self.received,
             issuer: &self.peer,
+            digest_alg: self.digest_alg,
         };
         // SEAM-08 INV-RPC-06: no publication without a permit verified under the session key and matched to the
         // worker's own length and digest
@@ -316,10 +342,14 @@ impl WorkerPut {
         if let Err(e) = permit::verify_permit(p, &cx, keys) {
             return self.abandon(AbandonReason::PermitMismatch(PermitFailure::Refused(e)));
         }
-        let digest_ok = p
-            .digest
-            .as_ref()
-            .is_some_and(|d| d.alg == exec::DIGEST_SHA256 && d.value.as_slice() == own_digest);
+        // verify_permit already held the alg to the dispatch's
+        let digest_ok = p.digest.as_ref().is_some_and(|d| match d.alg {
+            exec::DIGEST_SHA256 => d.value.as_slice() == own_digest,
+            exec::DIGEST_CRC32C => {
+                own_crc32c.is_some_and(|c| d.value.as_slice() == c.to_be_bytes().as_slice())
+            }
+            _ => false,
+        });
         if !digest_ok {
             return self.abandon(AbandonReason::PermitMismatch(PermitFailure::Digest));
         }

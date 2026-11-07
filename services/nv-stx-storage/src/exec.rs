@@ -426,6 +426,9 @@ pub(crate) struct Admitted {
     pub(crate) dedupe: DedupeKey,
     /// What the `Dispatch` names, by kind.
     pub(crate) target: AdmittedTarget,
+    /// The `Dispatch`'s `TransportPlan.digest_alg` (validate_dispatch held CRC-32C to a Put target with eligible
+    /// evidence, and validate_envelope to bit 18 negotiated): the permit's algorithm must be it.
+    pub(crate) digest_alg: u32,
 }
 
 /// The target an admitted `Dispatch` names, by kind (D9-3 plan §4).
@@ -1208,5 +1211,9 @@ pub(crate) fn admit(
         grant,
         dedupe,
         target,
+        digest_alg: d
+            .transport
+            .as_ref()
+            .map_or(nv_stx_rpc::exec::DIGEST_SHA256, |p| p.digest_alg),
     })))
 }

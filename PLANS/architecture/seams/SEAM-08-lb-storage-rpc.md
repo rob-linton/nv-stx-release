@@ -1795,6 +1795,7 @@ Feature registry (`schemas/rpc/features.toml`) [PROPOSED]:
 | 15 | `meta.policy-state` | schema M0; built with the SEAM-14 LB CP-018 evaluation | C2 `ReadPolicyState` (method 8) |
 | 16 | `meta.time-state` | schema M0; built with the SEAM-06 nv-stx-lb time evaluator | C2 `ReadTimeState` (method 9) |
 | 17 | `exec.complete-continuation` | DEV-0 | A CompleteMultipartUpload part list continued in `CompleteParts` EVENTs (§3.3) |
+| 18 | `permit.crc32c` | DEV-0 | Permit digest algorithm CRC-32C (alg 2) for an unsigned PutObject with no SHA-256 checksum (§3.14 rule 14) |
 | 64 | `conf.ext-context` | C1 (reserved) | Confidential extension context claims (CONF §1.3 L74) |
 | others | reserved | | Must be zero |
 
