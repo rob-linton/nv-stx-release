@@ -159,14 +159,39 @@ fn launch_failure(e: LaunchError) -> Failure {
     }
 }
 
+/// Creates the worker's scratch directory: a fresh, unguessable name under the temp directory, made by this call
+/// (never one that already exists, so another user cannot pre-create or symlink it) with mode 0700.
+fn make_scratch() -> Result<PathBuf, Failure> {
+    use std::hash::{BuildHasher, RandomState};
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    let mut last = None;
+    for attempt in 0u32..16 {
+        // RandomState's keys come from the system random source (once per thread, then stepped per new state)
+        let tag = RandomState::new().hash_one((std::process::id(), attempt));
+        let dir = base.join(format!("nvstx-plugin-dev-{tag:016x}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some((dir, e)),
+            Err(e) => return Err(Failure::io(&dir, &e)),
+        }
+    }
+    let (dir, e) = last.unwrap_or_else(|| {
+        (
+            base.clone(),
+            std::io::Error::other("no scratch directory attempt"),
+        )
+    });
+    Err(Failure::io(&dir, &e))
+}
+
 /// Runs `dev --invoke`: the report names the hook, the outcome, the worker's exit and the label. A `Continue` or a
 /// `Deny` is a successful run (exit 0): the gate answered. A gate that times out, errors or crashes is a failure.
 pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
     let hook = HookId::from_name(&a.hook)
         .ok_or_else(|| Failure::usage(format!("{:?} is not a catalogued hook", a.hook)))?;
     let exe = build_host(&a.dir)?;
-    let scratch = std::env::temp_dir().join(format!("nvstx-plugin-dev-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).map_err(|e| Failure::io(&scratch, &e))?;
+    let scratch = make_scratch()?;
     let run = (|| {
         let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
         let outcome = worker.invoke(hook, a.meta.clone(), &a.content_type, INVOKE_DEADLINE);
@@ -236,5 +261,23 @@ mod tests {
         );
         assert!(worker_executable(&[lib, done].join("\n")).is_err());
         assert!(worker_executable(&[bin, bin2].join("\n")).is_err());
+    }
+
+    #[test]
+    fn scratch_directories_are_fresh_private_and_distinct() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = make_scratch().unwrap();
+        let b = make_scratch().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (ma, mb) = (mode(&a), mode(&b));
+        std::fs::remove_dir(&a).unwrap();
+        std::fs::remove_dir(&b).unwrap();
+        assert_ne!(a, b);
+        assert_eq!((ma, mb), (0o700, 0o700));
+        assert!(
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("nvstx-plugin-dev-") && n.len() == 17 + 16)
+        );
     }
 }

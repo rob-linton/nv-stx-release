@@ -66,11 +66,22 @@ impl fmt::Display for LaunchError {
 
 impl std::error::Error for LaunchError {}
 
-/// One running local-development worker with its checked session.
+/// One running local-development worker with its checked session. Dropped without `finish` (an early return or a
+/// panic), it kills and reaps the worker, so no worker outlives its handle.
 pub struct LocalDevWorker {
     session: BrokerSession<UnixDatagram>,
     worker: SpawnedWorker,
     next_invocation: u64,
+    reaped: bool,
+}
+
+impl Drop for LocalDevWorker {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.worker.kill();
+            let _ = self.worker.wait();
+        }
+    }
 }
 
 /// The directories holding the shared objects mapped into this process (loader, libc, `libgcc_s`), the stand-in for
@@ -153,6 +164,7 @@ pub fn launch(exe: &Path, scratch: &Path) -> Result<LocalDevWorker, LaunchError>
             session,
             worker,
             next_invocation: 1,
+            reaped: false,
         }),
         Err(e) => {
             // SEAM-16 INV-EXT-18: a worker that fails HELLO is killed, never served
@@ -164,6 +176,11 @@ pub fn launch(exe: &Path, scratch: &Path) -> Result<LocalDevWorker, LaunchError>
 }
 
 impl LocalDevWorker {
+    /// The worker's pid (diagnostics only: signals and waits go through the pidfd).
+    pub fn pid(&self) -> i32 {
+        self.worker.pid()
+    }
+
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
     /// failure (timeout, hook error or crash), never a pass.
     pub fn invoke(
@@ -193,7 +210,7 @@ impl LocalDevWorker {
         self.session.goaway("local development run done");
         let worker = &self.worker;
         let (done, stop) = std::sync::mpsc::channel::<()>();
-        std::thread::scope(|s| {
+        let exit = std::thread::scope(|s| {
             // the pidfd is the only handle, so a late kill after the reap hits no other process
             s.spawn(move || {
                 if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(grace) {
@@ -203,7 +220,10 @@ impl LocalDevWorker {
             let exit = worker.wait();
             let _ = done.send(());
             exit
-        })
+        });
+        // a failed wait leaves `reaped` false, so Drop kills and retries the reap
+        self.reaped = exit.is_ok();
+        exit
     }
 }
 

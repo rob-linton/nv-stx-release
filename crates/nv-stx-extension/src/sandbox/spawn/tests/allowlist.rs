@@ -388,6 +388,34 @@ mod derived {
     }
 
     #[test]
+    fn a_local_dev_worker_dropped_without_finish_is_killed_and_reaped() {
+        // an early return or a panic between launch and finish leaves no worker behind: Drop kills and reaps it.
+        // Paired positive: the worker is alive (its /proc entry exists) before the drop
+        let scratch = std::env::temp_dir().join(format!("nvstx-localdrop-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let exe = example_path();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = scratch.clone();
+        thread::spawn(move || {
+            let w = crate::sandbox::local_dev::launch(&exe, &s2).unwrap();
+            let pid = w.pid();
+            let alive_before = std::path::Path::new(&format!("/proc/{pid}")).exists();
+            drop(w);
+            let gone_after = !std::path::Path::new(&format!("/proc/{pid}")).exists();
+            let _ = tx.send((alive_before, gone_after));
+        });
+        let (alive_before, gone_after) = rx
+            .recv_timeout(WATCHDOG)
+            .expect("the drop did not finish: a hang");
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert!(alive_before, "the worker was not running before the drop");
+        assert!(
+            gone_after,
+            "the worker survived (or was not reaped by) the drop"
+        );
+    }
+
+    #[test]
     fn allowlist_keeps_a_panic_a_panic() {
         // a plugin crash stays distinguishable from a sandbox violation: SIGABRT, as under the kill list alone
         let run = run_worker(worker_plan(Some(WORKER_ALLOW), "panic"), one_put);
