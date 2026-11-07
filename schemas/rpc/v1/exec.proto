@@ -47,6 +47,14 @@ message ReleaseCredits {
   uint64 grant_id = 1;                        // never 0
 }
 
+// EXEC method 5 (operator q44 R-E, feature bit 19 transport.local-relay): binds the lb-owned GET relay pool to the
+// session, sent once after Ready with the pool's memfd as the packet's one SCM_RIGHTS. Session-level: the envelope has
+// no scope. Response: OK with no body; any refusal leaves the session on inline windows (SEAM-09 TL-01 local).
+message BindRelayPool {
+  uint32 slots = 1;                           // 1..=1024
+  uint32 slot_size = 2;                       // exactly 262144
+}
+
 // EXEC method 3: DelegatedOperation (§3.10). Response: the stream events below, then a terminal ResponseEnvelope:
 // OK with Completed, or a failure status with its ErrorStatus.
 message Dispatch {

@@ -343,7 +343,8 @@ fn service_method_and_features() {
     e.service = 2; // META: not served by this slice
     refuse(&e, "MethodUnsupported", RpcStatus::MethodUnsupported);
     let mut e = put();
-    e.method = 5;
+    // 5 is BindRelayPool since operator q44 R-E; 6 is the first unknown EXEC method
+    e.method = 6;
     refuse(&e, "MethodUnsupported", RpcStatus::MethodUnsupported);
     let mut e = put();
     e.method = method::RECONCILE; // the body is a Dispatch
@@ -1579,7 +1580,7 @@ fn transport_plans() {
     #[rustfmt::skip]
     let deny: &[(&str, M, &str, RpcStatus)] = &[
         ("kind 0", |p| p.kind = 0, "BadCode", RpcStatus::ProtocolViolation),
-        ("kind unknown", |p| p.kind = 0x0A, "BadCode", RpcStatus::ProtocolViolation),
+        ("kind unknown", |p| p.kind = 0x0B, "BadCode", RpcStatus::ProtocolViolation),
         ("rdma: no silent substitute", |p| { p.kind = 0x02; p.protection = 0x02 }, "TransportUnsupported", RpcStatus::TransportUnavailable),
         ("tcp compat", |p| { p.kind = 0x05; p.protection = 0x05 }, "TransportUnsupported", RpcStatus::TransportUnavailable),
         ("protection 0", |p| p.protection = 0, "BadCode", RpcStatus::ProtocolViolation),
@@ -2340,4 +2341,146 @@ fn the_permit_digest_alg_is_the_dispatchs() {
     let mut unknown = crc;
     unknown.digest.as_mut().expect("digest").alg = 3;
     assert_eq!(name(&unknown, 3), Err("BadCode"));
+}
+
+// ---- operator q44 R-E: BindRelayPool (EXEC 5, bit 19) and LocalRelay events ----
+
+fn relay_negotiated() -> FeatureSet {
+    negotiated().with(Feature::TRANSPORT_LOCAL_RELAY)
+}
+
+fn bind(slots: u32, slot_size: u32) -> Envelope {
+    let mut e = envelope(
+        Body::BindRelayPool(BindRelayPool { slots, slot_size }),
+        method::BIND_RELAY_POOL,
+    );
+    e.required = Some(
+        FeatureSet::default()
+            .with(Feature::TRANSPORT_LOCAL_RELAY)
+            .into(),
+    );
+    e.scope = None;
+    e
+}
+
+#[test]
+fn a_bind_relay_pool_is_session_level_and_needs_bit_19() {
+    // ALLOW: a bind of 1..=1024 slots of 256 KiB, no scope, bit 19 required and negotiated
+    for slots in [1, 32, MAX_RELAY_SLOTS] {
+        let e = bind(slots, RELAY_SLOT_SIZE);
+        assert!(matches!(
+            validate_envelope(&e, relay_negotiated()),
+            Ok(ExecRequest::BindRelayPool(b)) if b.slots == slots
+        ));
+    }
+    // DENY: bit 19 not negotiated, or not required
+    assert_eq!(
+        validate_envelope(&bind(32, RELAY_SLOT_SIZE), negotiated())
+            .map(|_| ())
+            .map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    let mut e = bind(32, RELAY_SLOT_SIZE);
+    e.required = Some(negotiated().into());
+    assert_eq!(
+        validate_envelope(&e, relay_negotiated())
+            .map(|_| ())
+            .map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    // DENY: a namespace scope on a session-level bind
+    let mut e = bind(32, RELAY_SLOT_SIZE);
+    e.scope = Some(scope());
+    assert_eq!(
+        validate_envelope(&e, relay_negotiated())
+            .map(|_| ())
+            .map_err(ExecError::name),
+        Err("Unexpected")
+    );
+    // DENY: a slot count or size outside the bound
+    for (slots, size) in [
+        (0, RELAY_SLOT_SIZE),
+        (MAX_RELAY_SLOTS + 1, RELAY_SLOT_SIZE),
+        (32, 1 << 20),
+        (32, 0),
+    ] {
+        assert_eq!(
+            validate_envelope(&bind(slots, size), relay_negotiated())
+                .map(|_| ())
+                .map_err(ExecError::name),
+            Err("BadCode"),
+            "{slots} × {size}"
+        );
+    }
+    // DENY: a commit ID, or another body under method 5
+    let mut e = bind(32, RELAY_SLOT_SIZE);
+    if let Some(i) = e.ids.as_mut() {
+        i.commit_id = COMMIT.to_vec();
+    }
+    assert!(validate_envelope(&e, relay_negotiated()).is_err());
+    let mut e = bind(32, RELAY_SLOT_SIZE);
+    e.body = Some(Body::ReleaseCredits(ReleaseCredits { grant_id: 1 }));
+    assert_eq!(
+        validate_envelope(&e, relay_negotiated())
+            .map(|_| ())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
+#[test]
+fn a_local_relay_plan_is_a_get_of_one_slot_per_window() {
+    let mut p = plan(true);
+    p.kind = TRANSPORT_LOCAL_RELAY;
+    p.window_size = RELAY_SLOT_SIZE;
+    // ALLOW
+    assert_eq!(validate_plan(&p, TargetKind::Read), Ok(()));
+    // DENY: a relay PUT, or a window other than one slot
+    assert!(validate_plan(&p, TargetKind::Put).is_err());
+    p.window_size = 1 << 20;
+    assert!(validate_plan(&p, TargetKind::Read).is_err());
+    // an unknown kind past 0x0A is still refused
+    p.kind = 0x0B;
+    p.window_size = RELAY_SLOT_SIZE;
+    assert!(validate_plan(&p, TargetKind::Read).is_err());
+}
+
+#[test]
+fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
+    let grant = |refs: &[&[u8]]| StreamEvent {
+        event: Some(stream_event::Event::WindowGrant(WindowGrant {
+            grants: refs
+                .iter()
+                .enumerate()
+                .map(|(i, r)| WindowGrantEntry {
+                    window_seq: i as u32,
+                    remote_window: r.to_vec(),
+                })
+                .collect(),
+        })),
+    };
+    let posted = |len: u32, window: &[u8]| StreamEvent {
+        event: Some(stream_event::Event::WindowPosted(WindowPosted {
+            seq: 0,
+            logical_offset: 0,
+            len,
+            window: window.to_vec(),
+            crc32c: 0,
+        })),
+    };
+    // ALLOW
+    assert_eq!(validate_relay_event(&grant(&[&[1; 12], &[2; 12]])), Ok(()));
+    assert_eq!(
+        validate_relay_event(&posted(RELAY_SLOT_SIZE, &[1; 12])),
+        Ok(())
+    );
+    // DENY: a grant without a slot reference, or of another length; none at all
+    assert!(validate_relay_event(&grant(&[&[]])).is_err());
+    assert!(validate_relay_event(&grant(&[&[1; 13]])).is_err());
+    assert!(validate_relay_event(&grant(&[])).is_err());
+    // DENY: a post with inline bytes instead of a reference, over the slot, or empty
+    assert!(validate_relay_event(&posted(12, &[0; 12][..11])).is_err());
+    assert!(validate_relay_event(&posted(64, &[7; 64])).is_err());
+    assert!(validate_relay_event(&posted(RELAY_SLOT_SIZE + 1, &[1; 12])).is_err());
+    assert!(validate_relay_event(&posted(0, &[1; 12])).is_err());
 }

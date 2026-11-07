@@ -346,7 +346,7 @@ pub struct Envelope {
     /// The request body.
     #[prost(
         oneof = "envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -394,6 +394,9 @@ pub mod envelope {
         /// META 13 (pilot multipart listing): `nvstx.md.lb.v1.ListPartsRequest`, encoded.
         #[prost(bytes = "vec", tag = "26")]
         ListParts(Vec<u8>),
+        /// EXEC 5 (operator q44 R-E, feature bit 19).
+        #[prost(message, tag = "27")]
+        BindRelayPool(super::exec::BindRelayPool),
     }
 
     impl core::fmt::Debug for Body {
@@ -411,6 +414,7 @@ pub mod envelope {
                 Body::ListBuckets(b) => write!(f, "ListBuckets({} bytes)", b.len()),
                 Body::ListUploads(b) => write!(f, "ListUploads({} bytes)", b.len()),
                 Body::ListParts(b) => write!(f, "ListParts({} bytes)", b.len()),
+                Body::BindRelayPool(b) => f.debug_tuple("BindRelayPool").field(b).finish(),
             }
         }
     }

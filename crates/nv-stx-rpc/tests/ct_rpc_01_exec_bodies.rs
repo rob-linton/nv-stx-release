@@ -348,6 +348,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CreditGrant", "staging_bytes", 3),
     ("exec", "CreditGrant", "ttl_ms", 4),
     ("exec", "ReleaseCredits", "grant_id", 1),
+    ("exec", "BindRelayPool", "slots", 1),
+    ("exec", "BindRelayPool", "slot_size", 2),
     ("exec", "Dispatch", "op", 1),
     ("exec", "Dispatch", "context", 2),
     ("exec", "Dispatch", "capability", 3),

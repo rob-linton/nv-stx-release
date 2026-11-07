@@ -389,7 +389,8 @@ def cases():
         ("reconcile-fence", "envelope",
          envelope(19, b(1, COMMIT) + u(2, True), method=4, ids=request_ids(commit=COMMIT)), "ok"),
         ("broker-service", "envelope", envelope(18, dispatch(), service=5), "MethodUnsupported"),
-        ("unknown-method", "envelope", envelope(18, dispatch(), method=5), "MethodUnsupported"),
+        # 5 is BindRelayPool since operator q44 R-E (feature bit 19); 6 is the first unknown EXEC method
+        ("unknown-method", "envelope", envelope(18, dispatch(), method=6), "MethodUnsupported"),
         ("body-method-mismatch", "envelope", envelope(18, dispatch(), method=4), "BodyMismatch"),
         ("required-not-negotiated", "envelope", envelope(18, dispatch(), required=feature_set(FEATURES | 1 << 8)),
          "RequiredFeatureUnknown"),
