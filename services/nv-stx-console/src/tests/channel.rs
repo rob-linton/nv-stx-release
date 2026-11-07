@@ -1556,5 +1556,74 @@ fn channel_delegation_update_pending_replay_and_paired_denies() {
         let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close()).await.unwrap();
         assert_eq!(e.status.code, code_of(err::ERR_MALFORMED_MESSAGE));
         assert_eq!(state(&record()), (5, 4, names(&["observe"]), None));
+
+        // DENY: a HELLO at the stored revision + 1 with no pending change
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.delegation_revision = 5;
+        s.send(FrameType::Hello, &h.encode().unwrap());
+        let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_BINDING_STALE));
+
+        // a lost answer again: {observe, dev} pending at 5
+        let lose = |rev: u64| {
+            let ca = ca.clone();
+            let p = patch.clone();
+            let (addr, node, console_id) = (b.addr, a.node, b.console_id);
+            // the card at the stored revision 4
+            let mut h = hello(&a, console_id, 1, BINDING);
+            h.delegation_revision = 4;
+            async move {
+                let (_, s, _) = open(&ca, addr, &node, 1).await.unwrap();
+                let mut s = s.unwrap();
+                handshake(&mut s, &h).await;
+                let pending = tokio::spawn(p(rev, r#"{"delegated_actions":["observe","dev"]}"#));
+                let (_, _, u) = s.update_request().await;
+                assert_eq!(u.proposed_revision.get(), 5);
+                s.send(FrameType::GoAway, &GoAway { last_accepted_stream: 0, reason: 0, retry_after_ms: 0 }.encode().unwrap());
+                let (st, body) = pending.await.unwrap();
+                assert_eq!(st, 202, "{body}");
+            }
+        };
+        lose(5).await;
+        assert_eq!(state(&record()), (6, 4, names(&["observe"]), pend(&["observe", "dev"], 5)));
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+
+        // DENY (R-C3-2): the HELLO claims 5; before the replay's answer is stored a renewal against 5 is stale; the card
+        // refuses the replay (it holds another set at 5), so 5 is never adopted: SESSION_ERROR(CON_BINDING_STALE)
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.delegation_revision = 5;
+        let ack = handshake(&mut s, &h).await;
+        let (stream, req, _) = s.update_request().await;
+        assert_eq!((req.delegation_revision, stream), (5, 1));
+        let mut renew = renew_envelope(&a, 1, &renew_body(&a, &ack, 1, 1));
+        renew.delegation_revision = 5;
+        assert_refused(&s.call(2, &renew).await, 409, con::CON_BINDING_STALE);
+        s.refuse(stream, &req, 409, con::CON_BINDING_STALE);
+        let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_BINDING_STALE));
+        assert_eq!(state(&record()), (6, 4, names(&["observe"]), None));
+        assert_eq!(record().credential_generation, 1, "nothing renewed");
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+
+        // ALLOW (R-C3-2): the lost-answer window; the HELLO claims 5, the replay's answer is stored, then the renewal
+        // against 5 passes
+        lose(6).await;
+        assert_eq!(state(&record()), (7, 4, names(&["observe"]), pend(&["observe", "dev"], 5)));
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &h).await;
+        let (stream, req, _) = s.update_request().await;
+        s.answer(stream, &req, &[ActionGroup::Observe, ActionGroup::Dev], 5);
+        s.still_up().await;
+        assert_eq!(state(&record()), (7, 5, names(&["observe", "dev"]), None));
+        let mut renew = renew_envelope(&a, 1, &renew_body(&a, &ack, 1, 1));
+        renew.delegation_revision = 5;
+        let r = s.call(2, &renew).await;
+        assert_eq!(renewed(&r).credential_generation.get(), 2);
     });
 }

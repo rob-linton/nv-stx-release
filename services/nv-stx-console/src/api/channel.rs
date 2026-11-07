@@ -1051,8 +1051,14 @@ async fn run(
                             let Some(settled) = on_response(st, &o, &body, console) else {
                                 return session_error(send, err::ERR_MALFORMED_MESSAGE);
                             };
+                            let replayed = st.delegation_revision == o.pending.proposed;
                             if let Some(reply) = o.reply {
                                 let _ = reply.send(settled);
+                            }
+                            // the HELLO claimed the pending revision and the card refused the replay: the revision it
+                            // holds is not one this console stored, so it is never adopted
+                            if replayed && matches!(settled, Settled::Refused(_)) {
+                                return session_error(send, con::CON_BINDING_STALE);
                             }
                             // the card's outcome is unknown: the next HELLO settles it
                             if settled == Settled::Unknown {
@@ -1140,6 +1146,8 @@ fn send_update(
         binding_generation: bg,
         credential_generation: cg,
         delegation_revision: st.delegation_revision,
+        // §3.13's fixed group of the op, carried for check 6 only: the card exempts con.delegation.update from check 7
+        // by its name (R-C3-1), so this group never authorizes the change
         action_group: ActionGroup::Observe,
         op: ChannelOp::Named(DELEGATION_UPDATE_OP.to_owned()),
         // one key per proposed revision of this binding: the replay after a lost answer carries the same one
@@ -1259,7 +1267,8 @@ pub(crate) struct RenewSession {
     nonce: Option<[u8; 32]>,
     last_stream: u64,
     last_seq: u64,
-    /// The delegation revision the card holds: its HELLO's, then each applied update's (R-C3-9).
+    /// The delegation revision the card holds: its HELLO's (the stored one, or a pending change's proposed one the
+    /// replay settles), then each applied update's (R-C3-9). Renewal needs it equal to the stored one.
     delegation_revision: u64,
     /// The console's last stream ID (odd; 0 before its first REQUEST) and `seq`.
     console_stream: u64,
@@ -1402,7 +1411,9 @@ fn renew(
         let generations = req.binding_generation.get() == d.binding_generation
             && req.binding_generation.get() == st.binding_generation
             && req.credential_generation.get() == st.credential_generation
-            && req.delegation_revision == st.delegation_revision
+            && req.delegation_revision == d.delegation_revision
+            // R-C3-2: a session whose HELLO claimed a pending revision renews only once the replay's answer is stored
+            && st.delegation_revision == d.delegation_revision
             && body.binding_generation == req.binding_generation
             && body.credential_generation == req.credential_generation
             && body.key_epoch == st.key_epoch;
