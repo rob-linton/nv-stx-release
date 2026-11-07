@@ -470,6 +470,7 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_suffix(dev::OS_ACTIONS_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_build = dev::build_path(&head.target);
+    let dev_artifact = dev::artifact_path(&head.target);
     let item = authorization
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
@@ -507,6 +508,15 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
         ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
+        // the D/artifacts routes (SEAM-17 §3.18.5)
+        (method, _) if dev_artifact.is_some() => match (method, dev_artifact) {
+            ("POST", Some(dev::ArtifactPath::Collection(ds))) => {
+                dev::create_artifact(ds, &body, &session, console).await
+            }
+            ("GET", Some(dev::ArtifactPath::Collection(ds))) => dev::artifacts(ds, console),
+            ("GET", Some(dev::ArtifactPath::Item(ds, d))) => dev::artifact(ds, d, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // the D/builds routes (SEAM-17 §3.18.5)
         (method, _) if dev_build.is_some() => match (method, dev_build) {
             ("POST", Some(dev::BuildPath::Collection(ds))) => {

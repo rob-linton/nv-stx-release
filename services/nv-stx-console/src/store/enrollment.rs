@@ -6,7 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    REC_DEV_BUILD, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_OS_ACTION, REC_REGISTERED_DEVICE,
+    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_OS_ACTION,
+    REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -192,6 +193,35 @@ pub(crate) struct DevBuild {
     pub(crate) finished_unix_ms: Option<u64>,
 }
 
+/// One `D/artifacts` record (SEAM-17 §3.18.5; WP-D1-05 task 4's inspection fields), keyed by (`session`,
+/// `artifact_digest`): the package digest (SEAM-19 `ArtifactDigest`, hex), the source, target, ABI and symbol
+/// identities. A development artifact is never signed or provenance-checked here (SEAM-23 §3.20.1 "Unsigned
+/// artifacts": the card records `not_required_development` and `unverified`), so the record carries no trust claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevArtifact {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// The package (`.nvx`) SHA-256, lowercase hex.
+    pub(crate) artifact_digest: String,
+    /// The package name.
+    pub(crate) package: String,
+    /// The source tree's SHA-256, lowercase hex, when known.
+    pub(crate) source_digest: Option<String>,
+    /// The target triple.
+    pub(crate) target: String,
+    /// The ABI label.
+    pub(crate) abi: String,
+    /// The debug symbols' SHA-256 (the build-id `.debug` file), lowercase hex, when known.
+    pub(crate) symbol_digest: Option<String>,
+    /// The `D/builds` record that produced it, when one did.
+    pub(crate) build_seq: Option<u32>,
+    /// The administrator who recorded it, `pr_…`.
+    pub(crate) recorded_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) created_unix_ms: u64,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
@@ -200,6 +230,7 @@ pub(crate) enum Rec {
     Session(DevSession),
     OsAction(OsAction),
     Build(DevBuild),
+    Artifact(DevArtifact),
 }
 
 impl Rec {
@@ -210,6 +241,7 @@ impl Rec {
             Self::Session(x) => Some((REC_DEV_SESSION, serde_json::to_vec(x).ok()?)),
             Self::OsAction(x) => Some((REC_OS_ACTION, serde_json::to_vec(x).ok()?)),
             Self::Build(x) => Some((REC_DEV_BUILD, serde_json::to_vec(x).ok()?)),
+            Self::Artifact(x) => Some((REC_DEV_ARTIFACT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -222,6 +254,7 @@ impl Rec {
             REC_DEV_SESSION => serde_json::from_slice(payload).ok().map(Self::Session),
             REC_OS_ACTION => serde_json::from_slice(payload).ok().map(Self::OsAction),
             REC_DEV_BUILD => serde_json::from_slice(payload).ok().map(Self::Build),
+            REC_DEV_ARTIFACT => serde_json::from_slice(payload).ok().map(Self::Artifact),
             _ => None,
         }
     }
@@ -235,10 +268,11 @@ pub(crate) struct Enrollment {
     pub(crate) sessions: Vec<DevSession>,
     pub(crate) os_actions: Vec<OsAction>,
     pub(crate) builds: Vec<DevBuild>,
+    pub(crate) artifacts: Vec<DevArtifact>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions and builds by (`session`, `seq`)).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions and builds by (`session`, `seq`), artifacts by (`session`, `artifact_digest`)).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -282,6 +316,17 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.builds.push(x);
+                }
+            }
+            Rec::Artifact(x) => {
+                if let Some(slot) = self
+                    .artifacts
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.artifact_digest == x.artifact_digest)
+                {
+                    *slot = x;
+                } else {
+                    self.artifacts.push(x);
                 }
             }
         }

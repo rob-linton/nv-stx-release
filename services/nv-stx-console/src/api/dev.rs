@@ -17,6 +17,13 @@
 //!   records a `requested` build of one package and profile, durable before the 201; the off-card runner (WP-D1-05,
 //!   `cargo xtask dist`) moves it on. Cancel turns `requested` or `running` into `cancelled` (a repeat answers the
 //!   same record); a succeeded or failed build is `ERR_OPERATION_NOT_CANCELLABLE`.
+//! - `POST /dev/v1/sessions/{ds}/artifacts`, `GET …/artifacts`, `GET …/artifacts/{artifact_digest}` (console session):
+//!   `D/artifacts`, keyed by the package digest, with the source, target, ABI and symbol identities (WP-D1-05 task 4).
+//!   A record naming a `build_seq` fills that build's empty `artifact_digest` in the same batch (another digest there
+//!   is `ERR_REVISION_CONFLICT`); a repeated digest answers the first record (200, nothing written).
+//!
+//! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds` and recording an artifact
+//! needs `artifacts` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write needs a live session.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
 //! 404. Interim (PR body): no `start`/`stop`/`reset`/`reseed` yet: `start` pins each card's `development_epoch` from
@@ -35,8 +42,8 @@ use serde::{Deserialize, Serialize};
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, entropy};
 use crate::store::{
-    BuildProfile, BuildState, DevBuild, DevSession, DevSessionState, Enrollment, OsAction,
-    OsActionKind, ROLE_PDK, Rec,
+    BuildProfile, BuildState, DevArtifact, DevBuild, DevSession, DevSessionState, Enrollment,
+    OsAction, OsActionKind, ROLE_PDK, Rec,
 };
 
 /// The session collection.
@@ -59,6 +66,11 @@ const DEFAULT_TTL_S: u64 = 28_800;
 const TTL_S: std::ops::RangeInclusive<u64> = 60..=86_400;
 /// The OS-action collection under a session.
 pub(crate) const OS_ACTIONS_SUFFIX: &str = "/os-actions";
+/// The permitted-operation names of `D/builds` and `D/artifacts` (interim names, the SEAM-17 §3.18.5 family rows).
+const OP_BUILDS: &str = "builds";
+const OP_ARTIFACTS: &str = "artifacts";
+/// Artifacts per session.
+const MAX_ARTIFACTS: usize = 256;
 /// Builds per session.
 const MAX_BUILDS: usize = 256;
 /// OS actions per session.
@@ -128,6 +140,11 @@ fn live(x: &DevSession, now: u64) -> bool {
         x.state,
         DevSessionState::Stopped | DevSessionState::Invalidated
     ) && now < x.expires_unix_ms
+}
+
+/// Whether the session's `permitted_operations` lists `op`.
+fn permits(x: &DevSession, op: &str) -> bool {
+    x.permitted_operations.iter().any(|o| o == op)
 }
 
 /// `/dev/v1` exists only on a `pdk` console.
@@ -485,8 +502,11 @@ pub(crate) async fn create_build(
     );
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
-            if e.session(&ds).filter(|x| live(x, now)).is_none() {
+            let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            if !permits(x, OP_BUILDS) {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
             }
             let n = e.builds.iter().filter(|b| b.session == ds).count();
             if n >= MAX_BUILDS {
@@ -573,6 +593,9 @@ pub(crate) async fn cancel_build(
     let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
+            if e.session(&ds).filter(|x| live(x, now)).is_none() {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            }
             let Some(b) = e.builds.iter().find(|b| b.session == ds && b.seq == n) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
             };
@@ -605,6 +628,217 @@ pub(crate) async fn cancel_build(
             json(200, &v)
         }
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// A `D/artifacts` path under `/dev/v1/sessions/{ds}`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArtifactPath<'a> {
+    /// `…/artifacts`.
+    Collection(&'a str),
+    /// `…/artifacts/{artifact_digest}`.
+    Item(&'a str, &'a str),
+}
+
+/// Parses a `D/artifacts` target, or `None`.
+pub(crate) fn artifact_path(target: &str) -> Option<ArtifactPath<'_>> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (ds, rest) = rest.split_once("/artifacts")?;
+    if ds.is_empty() || ds.contains('/') {
+        return None;
+    }
+    match rest {
+        "" => Some(ArtifactPath::Collection(ds)),
+        r => r
+            .strip_prefix('/')
+            .filter(|d| valid_digest(d))
+            .map(|d| ArtifactPath::Item(ds, d)),
+    }
+}
+
+/// A SHA-256 in lowercase hex.
+fn valid_digest(d: &str) -> bool {
+    d.len() == 64
+        && d.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactRequest {
+    artifact_digest: String,
+    package: String,
+    #[serde(default)]
+    source_digest: Option<String>,
+    target: String,
+    abi: String,
+    #[serde(default)]
+    symbol_digest: Option<String>,
+    #[serde(default)]
+    build_seq: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct ArtifactView {
+    session_id: String,
+    artifact_digest: String,
+    package: String,
+    source_digest: Option<String>,
+    target: String,
+    abi: String,
+    symbol_digest: Option<String>,
+    build_seq: Option<u32>,
+    /// Always `not_required_development` (SEAM-23 §3.20.1).
+    signature_status: &'static str,
+    /// Always `unverified` (SEAM-23 §3.20.1).
+    provenance_status: &'static str,
+    created_at: Option<Rfc3339Millis>,
+}
+
+fn artifact_view(x: &DevArtifact) -> ArtifactView {
+    ArtifactView {
+        session_id: x.session.clone(),
+        artifact_digest: x.artifact_digest.clone(),
+        package: x.package.clone(),
+        source_digest: x.source_digest.clone(),
+        target: x.target.clone(),
+        abi: x.abi.clone(),
+        symbol_digest: x.symbol_digest.clone(),
+        build_seq: x.build_seq,
+        signature_status: "not_required_development",
+        provenance_status: "unverified",
+        created_at: Rfc3339Millis::from_unix_millis(x.created_unix_ms),
+    }
+}
+
+/// `POST /dev/v1/sessions/{ds}/artifacts`.
+pub(crate) async fn create_artifact(
+    ds: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Some(req) = parse::<ArtifactRequest>(body).filter(|r| {
+        valid_digest(&r.artifact_digest)
+            && valid_package(&r.package)
+            && r.source_digest.as_deref().is_none_or(valid_digest)
+            && r.symbol_digest.as_deref().is_none_or(valid_digest)
+            && valid_action(&r.target)
+            && valid_action(&r.abi)
+    }) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let (c, ds, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            if !permits(x, OP_ARTIFACTS) {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            // a repeated digest answers the first record
+            if let Some(a) = e
+                .artifacts
+                .iter()
+                .find(|a| a.session == ds && a.artifact_digest == req.artifact_digest)
+            {
+                return Ok((Vec::new(), (200, artifact_view(a))));
+            }
+            if e.artifacts.iter().filter(|a| a.session == ds).count() >= MAX_ARTIFACTS {
+                return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            let mut recs = Vec::with_capacity(2);
+            if let Some(n) = req.build_seq {
+                let Some(b) = e.builds.iter().find(|b| b.session == ds && b.seq == n) else {
+                    return Err(err::ERR_CONCEALED_NOT_FOUND);
+                };
+                match &b.artifact_digest {
+                    Some(d) if *d != req.artifact_digest => return Err(err::ERR_REVISION_CONFLICT),
+                    Some(_) => {}
+                    None => recs.push(Rec::Build(DevBuild {
+                        artifact_digest: Some(req.artifact_digest.clone()),
+                        ..b.clone()
+                    })),
+                }
+            }
+            let rec = DevArtifact {
+                session: ds.clone(),
+                artifact_digest: req.artifact_digest,
+                package: req.package,
+                source_digest: req.source_digest,
+                target: req.target,
+                abi: req.abi,
+                symbol_digest: req.symbol_digest,
+                build_seq: req.build_seq,
+                recorded_by: by,
+                created_unix_ms: now,
+            };
+            let answer = artifact_view(&rec);
+            recs.push(Rec::Artifact(rec));
+            Ok((recs, (201, answer)))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok((status, v))) => {
+            if status == 201 {
+                tracing::info!(
+                    f.dev_session_id = %v.session_id,
+                    f.artifact_digest = %v.artifact_digest,
+                    f.principal_id = %session.principal_id.to_text(),
+                    "console: development artifact recorded"
+                );
+            }
+            json(status, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/artifacts`.
+pub(crate) fn artifacts(ds: &str, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    match console.store.read(|e| {
+        e.session(ds).map(|_| {
+            e.artifacts
+                .iter()
+                .filter(|a| a.session == ds)
+                .map(artifact_view)
+                .collect::<Vec<_>>()
+        })
+    }) {
+        Ok(Some(items)) => json(200, &Items { items }),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/artifacts/{artifact_digest}`.
+pub(crate) fn artifact(ds: &str, digest: &str, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    match console.store.read(|e| {
+        e.artifacts
+            .iter()
+            .find(|a| a.session == ds && a.artifact_digest == digest)
+            .map(artifact_view)
+    }) {
+        Ok(Some(v)) => json(200, &v),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
 }
