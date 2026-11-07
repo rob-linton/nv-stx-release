@@ -1027,7 +1027,9 @@ impl SessionExec {
         };
         match route_put(args, io) {
             Ok(c) => {
-                tracing::info!("exec: PUT committed (pilot)");
+                // DEBUG, not INFO (XO GO, 7 November 2026): one line per PUT was 1.04 % of storage CPU at 64 KiB c32;
+                // a count reads `span.v1.jsonl`'s `"status":"OK"` Dispatch lines, `"op":"put"` or `"op":"upload_part"`
+                tracing::debug!("exec: PUT committed (pilot)");
                 ok_with(proto::response_envelope::Body::Completed(c))
             }
             Err(f) => {
