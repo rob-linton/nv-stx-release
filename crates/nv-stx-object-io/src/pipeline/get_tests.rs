@@ -1230,6 +1230,48 @@ async fn preserve_the_digest_thread_hashes_the_next_record_while_the_consumer_ho
     assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
 }
 
+/// The threads of this process whose name starts with `prefix` (Linux `/proc/self/task/*/comm`).
+fn threads_named(prefix: &str) -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter(|t| {
+                    std::fs::read_to_string(t.path().join("comm"))
+                        .is_ok_and(|c| c.trim_end().starts_with(prefix))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// PRESERVE + S6.10: whole GETs with a digest hash on the process's fixed pool, so GETs start no thread. After the first
+/// GET has started the pool, 20 more GETs (verified, whole and in order) leave the count of `get-sha256` threads
+/// unchanged and within the pool's bound; before S6.10 each GET spawned its own (b1: 7,606 `clone3` over 7,102 GETs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_digest_gets_hash_on_a_fixed_pool_and_start_no_thread() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 6);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(
+        s.hasher.is_some(),
+        "a whole GET with a digest uses the pool"
+    );
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    let pool = threads_named("get-sha256");
+    assert!((2..=32).contains(&pool), "the pool's threads: {pool}");
+    for _ in 0..20 {
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        assert_eq!(d.bytes, bytes);
+        assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    }
+    assert_eq!(threads_named("get-sha256"), pool, "no GET started a thread");
+}
+
 /// PRESERVE: `next` is cancel-safe with the digest thread. Every call is polled once and dropped if not ready (a zero
 /// timeout), so calls are dropped while they wait for the thread to hand a record back; the next call takes that record
 /// back. Each GET still reads back whole, in order and with its digest verified, never short and never with a record
