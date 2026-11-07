@@ -877,8 +877,8 @@ pub(crate) fn version_rows(
         binding_set_generation: 0,
         owner_principal: f.ctx.principal().principal.as_bytes().to_vec(),
         payload_sha256: f.payload_sha256.clone(),
-        // SEAM-03 INV-MD-34: fields 10 and 12 as the PUT carried them; encode_body applies R3 (the read plan's rule)
-        // again, so a version ResolveRead would refuse is never written
+        // SEAM-07 INV-S3-36: fields 10 and 12 as the PUT carried them (user metadata ≤ 2 KiB); encode_body applies the
+        // read plan's rule (SEAM-03 R3) again, so a version ResolveRead would refuse is never written
         content_type: f.metadata.content_type.clone(),
         user_metadata: f
             .metadata
