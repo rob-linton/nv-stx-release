@@ -617,6 +617,100 @@ fn a_restart_leaves_an_unsettled_operation_awaiting_reconciliation() {
     assert_eq!(op_ids(&h, &admin), vec![op]);
 }
 
+/// The journal's `0x0040` records whose key 1 names `id`, decodable or not.
+fn op_records_of(h: &Arc<ClaimHost>, id: &OperationId) -> usize {
+    use nv_stx_mgmt_api::operation as op;
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames()
+        .iter()
+        .filter(|f| {
+            f.record_type == op::RECORD_TYPE && op::operation_id_of(&f.payload) == Some(*id)
+        })
+        .count()
+}
+
+/// S1.6 S6-R18 amended (MED-1, XO 8 Nov: "a defined error state, never an older revision"). DENY: operation A has a
+/// valid running rev 1 and then an undecodable rev 2 (the same payload framed as payload_version 2, key 1 still A's
+/// ID); after a restart node.admin's GET of A is 500 `ERR_INTERNAL` whose body is not the rev 1 operation, A is absent
+/// from the list, its initiator (the store check) gets the error and another principal the concealed 404, and start
+/// journals no new `0x0040` record for A (no reconciliation of a corrupt operation). ALLOW: a valid running operation
+/// B in the same journal is still reconciled (rev 2 `awaiting_reconciliation`), listed and served (200).
+#[test]
+fn a_corrupt_operation_is_an_error_never_an_older_rev() {
+    let d = tmp("operations-corrupt");
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let epoch = nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap();
+    let mint = |b: u8| {
+        ops::mint(
+            &PackageUploadId::from_bytes([b; 16]).unwrap(),
+            initiator,
+            None,
+            epoch,
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    let (a, b) = (mint(0x21), mint(0x22));
+    {
+        let h = host(&d.0, card_facts());
+        let _ = tokens(&h);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        let (ty, version, payload) = ops::entry(&a).unwrap();
+        assert_eq!(version, 1);
+        journal
+            .append_batch(&[(ty, version, payload.clone())])
+            .unwrap();
+        journal.append_batch(&[ops::entry(&b).unwrap()]).unwrap();
+        // A's rev 2: undecodable (payload_version 2), but key 1 still names A
+        assert!(nv_stx_mgmt_api::operation::decode_operation_record(&payload, 2).is_err());
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    let (a_id, b_id) = (a.operation_id, b.operation_id);
+    // DENY: node.admin gets the defined error, never the rev 1 operation
+    let (s, body) = op_get(&h, Some(&admin), &a_id.to_text());
+    assert_eq!(s, 500, "{body}");
+    assert_eq!(detail(&body), "ERR_INTERNAL", "{body}");
+    let v = json(&body);
+    assert!(
+        v.get("state").is_none() && v.get("kind").is_none() && v.get("target").is_none(),
+        "{body}"
+    );
+    assert!(!body.contains("running"), "{body}");
+    // DENY: the list lacks A; start journalled nothing for A (rev 1 and the corrupt rev 2 only)
+    assert!(!op_ids(&h, &admin).contains(&a_id.to_text()));
+    assert_eq!(op_records_of(&h, &a_id), 2);
+    let p = h.packages.as_ref().unwrap();
+    assert!(
+        p.operations(initiator, true)
+            .iter()
+            .all(|r| r.operation_id != a_id)
+    );
+    // the initiator of A's last decodable rev gets the error; any other non-admin the concealed 404 (None)
+    assert!(matches!(
+        p.operation(initiator, false, &a_id),
+        Some(Err(()))
+    ));
+    let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
+    assert!(p.operation(other, false, &a_id).is_none());
+    assert!(matches!(p.operation(other, true, &a_id), Some(Err(()))));
+    // ALLOW: B is reconciled once (its session is gone), listed and served
+    assert_eq!(op_records_of(&h, &b_id), 2);
+    let (s, body) = op_get(&h, Some(&admin), &b_id.to_text());
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(json(&body)["state"], "awaiting_reconciliation", "{body}");
+    assert_eq!(op_ids(&h, &admin), vec![b_id.to_text()]);
+    drop(h);
+    // a second restart: still the error for A, still nothing appended for A or B
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(op_get(&h, Some(&admin), &a_id.to_text()).0, 500);
+    assert_eq!((op_records_of(&h, &a_id), op_records_of(&h, &b_id)), (2, 2));
+}
+
 #[test]
 fn uploads_need_an_unrestricted_node_admin() {
     let d = tmp("authz");

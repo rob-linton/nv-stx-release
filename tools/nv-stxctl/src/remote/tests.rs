@@ -672,6 +672,11 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::NodeServices(Some(ND.to_owned()))),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        ("operations list", get(Command::OperationsList)),
+        (
+            "operations show",
+            get(Command::OperationShow(OP.to_owned())),
+        ),
     ];
     let mut built: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (cmd, req) in &sent {
@@ -991,4 +996,76 @@ fn the_health_roles_and_services_verbs() {
     assert_eq!(code, 0);
     assert_eq!(lines, vec!["GET /v1/system/health HTTP/1.1".to_owned()]);
     assert_eq!(out, body.as_bytes());
+}
+
+const OP: &str = "op_00000000000000000000000001";
+
+/// `operations list` and `operations show <op_id>` (S6-R17). ALLOW: both verbs parse and send
+/// `GET /v1/operations` and `GET /v1/operations/<op_id>` on the session; `--output json` prints each body byte-equal,
+/// `table` adds the newline. DENY: an ID that is not canonical `op_…` text (another kind, a path, empty-ish, lower
+/// case) or an extra word is a usage error, which `main` exits by with 2 before any connection.
+#[test]
+fn the_operations_verbs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["operations", "list"]), Ok(Command::OperationsList));
+    assert_eq!(
+        parse(&["operations", "show", OP]),
+        Ok(Command::OperationShow(OP.to_owned()))
+    );
+    for bad in [
+        &["operations", "show", ND][..],
+        &["operations", "show", "../system/footprint"],
+        &["operations", "show", "op_"],
+        &["operations", "show", "op_00000000000000000000000001x"],
+        &["operations", "show"],
+        &["operations", "list", "x"],
+        &["operations", "show", OP, "x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(EXIT_USAGE, 2);
+    for verb in ["operations list", "operations show <op_id>"] {
+        assert!(USAGE.contains(verb), "{verb}");
+    }
+    assert_eq!(
+        get_target(&Command::OperationsList).as_deref(),
+        Some("/v1/operations")
+    );
+    assert_eq!(
+        get_target(&Command::OperationShow(OP.to_owned())).as_deref(),
+        Some(format!("/v1/operations/{OP}").as_str())
+    );
+
+    // bytes a re-encoding would change: spacing, an escaped slash and a long exact number
+    let body =
+        r#"{ "operations" :[{"operation_id":"x","p":"\/v1","n":18446744073709551615}]}"#.to_owned();
+    for (command, line, tag) in [
+        (
+            Command::OperationsList,
+            "GET /v1/operations HTTP/1.1".to_owned(),
+            "opslist",
+        ),
+        (
+            Command::OperationShow(OP.to_owned()),
+            format!("GET /v1/operations/{OP} HTTP/1.1"),
+            "opshow",
+        ),
+    ] {
+        let (code, out, lines) = run_seq(
+            command.clone(),
+            Output::Json,
+            vec![(200, body.clone())],
+            tag,
+        );
+        assert_eq!((code, lines), (0, vec![line.clone()]), "{command:?}");
+        assert_eq!(
+            out,
+            body.as_bytes(),
+            "{command:?}: json is the body unchanged"
+        );
+        let (code, out, _) = run_seq(command, Output::Table, vec![(200, body.clone())], tag);
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("{body}\n").into_bytes());
+    }
 }

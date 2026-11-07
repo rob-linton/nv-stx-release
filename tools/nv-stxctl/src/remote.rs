@@ -12,6 +12,8 @@
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
+//!   `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text;
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
@@ -55,7 +57,7 @@ use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::package::UploadClient;
-use nv_stx_types::id::{ConsoleBindingId, NodeId, PackageUploadId};
+use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -70,10 +72,14 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node roles [<node_id>]\n          \
      node services [<node_id>]\n          \
      system health show\n          \
+     operations list\n          \
+     operations show <op_id>\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      console bindings show <binding_id>";
+/// The operations collection (SEAM-17 §3.4; S6-R17).
+const OPERATIONS_PATH: &str = "/v1/operations";
 /// The longest `api get` path, query included (S6-R5).
 const MAX_API_PATH: usize = 2048;
 
@@ -97,6 +103,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node services", "discovery.readiness.get"),
     ("node services", "system.nodes.services.list"),
     ("system health show", "discovery.system_health.get"),
+    ("operations list", "operations.list"),
+    ("operations show", "operations.get"),
     ("plugins upload", "system.plugin_packages.uploads.create"),
     (
         "plugins upload",
@@ -158,6 +166,10 @@ pub(crate) enum Command {
     NodeServices(Option<String>),
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
+    /// `operations list` (S6-R17): `GET /v1/operations`.
+    OperationsList,
+    /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
+    OperationShow(String),
 }
 
 impl Command {
@@ -233,6 +245,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
+        Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
+        Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -296,6 +310,13 @@ fn node_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not a node ID (nd_…)"))
 }
 
+/// An operation ID argument (S6-R17): the canonical SEAM-02 `op_…` text only, so it can never reshape the path.
+fn op_id(s: &str) -> Result<String, String> {
+    OperationId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not an operation ID (op_…)"))
+}
+
 /// An upload ID argument: the canonical SEAM-02 `pu_…` text only.
 fn upload_id(s: &str) -> Result<String, String> {
     PackageUploadId::parse_text(s)
@@ -343,6 +364,8 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["node", "services"], None) => Command::NodeServices(None),
         (["node", "services", id], None) => Command::NodeServices(Some(node_id(id)?)),
         (["system", "health", "show"], None) => Command::SystemHealthShow,
+        (["operations", "list"], None) => Command::OperationsList,
+        (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
         (["plugins", "upload", file], resume) => Command::Upload {
             file: PathBuf::from(file),
             resume: resume.map(upload_id).transpose()?,
@@ -357,7 +380,8 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         _ => {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
-                 `node footprint`, `node show|roles|services [<node_id>]`, `system health show`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
+                 `node footprint`, `node show|roles|services [<node_id>]`, `system health show`, `operations list`, `operations show <op_id>`, \
+                 `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );

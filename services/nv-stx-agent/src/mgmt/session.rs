@@ -647,7 +647,9 @@ fn operations_get(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost
         .as_ref()
         .and_then(|p| p.operation(v.principal_id, admin, &id))
     {
-        Some(rec) => operation_view(&rec).map_or_else(
+        // S6-R18 (amended): a corrupt operation the caller may see is a 500, never an older rev
+        Some(Err(())) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        Some(Ok(rec)) => operation_view(&rec).map_or_else(
             || Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
             |o| json_200(&o),
         ),

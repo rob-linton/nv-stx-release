@@ -396,7 +396,16 @@ impl PackageHost {
             .collect();
         let now = self.wall_now_ms();
         let (mut batch, mut revs) = (Vec::new(), Vec::new());
-        for rec in store.newest() {
+        // S6-R18: a 0x0040 record whose operation could not be named stops every reconciliation on this start
+        let reconcile = if store.unreadable() {
+            tracing::error!(
+                "operations: an unreadable 0x0040 record names no operation; nothing is reconciled on this start"
+            );
+            Vec::new()
+        } else {
+            store.newest()
+        };
+        for rec in reconcile {
             if rec.state.is_terminal() {
                 continue;
             }
@@ -481,12 +490,18 @@ impl PackageHost {
         principal: PrincipalId,
         admin: bool,
         id: &OperationId,
-    ) -> Option<OperationRecord> {
-        self.lock()
+    ) -> Option<Result<OperationRecord, ()>> {
+        let inner = self.lock();
+        // S6-R18 (amended): a corrupt operation is a defined error to one who may see it, never an older rev
+        if let Some(by) = inner.ops.corrupt_initiator(id) {
+            return (admin || by == Some(principal)).then_some(Err(()));
+        }
+        inner
             .ops
             .get(id)
             .filter(|r| admin || r.initiated_by == principal)
             .cloned()
+            .map(Ok)
     }
 
     /// The ABI basis staging verifies against and its view names (nv-stx ruling R2; ADMIN §5.2 L196, L200): upload
@@ -1470,8 +1485,10 @@ impl PackageHost {
         // S6-R16: the first complete mints the session's one operation; a session a restart reopened keeps the one it
         // has (awaiting reconciliation), which runs again. Its record is in the 0x0031 completing batch, so the 202
         // that names it follows its fdatasync; a failed batch creates no operation.
+        // S6-R18: a session whose target links to a corrupt operation mints none; its complete answers without one
         let op = match self.op_next(store, u, OperationState::Running, None) {
-            Some(n) => n,
+            Some(n) => Some(n),
+            None if store.is_corrupt_target(&ops::upload_target(&u.upload_id)) => None,
             None => {
                 let Some(epoch) = now.map(|s| s.epoch) else {
                     return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
@@ -1485,16 +1502,18 @@ impl PackageHost {
                 ) else {
                     return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
                 };
-                rec
+                Some(rec)
             }
         };
         if let Err(code) =
-            self.persist_batch(u, ProgressState::Completing, &u.received, None, Some(&op))
+            self.persist_batch(u, ProgressState::Completing, &u.received, None, op.as_ref())
         {
             return Answer::Refused(Refusal::problem(code));
         }
-        u.operation = Some(op.operation_id);
-        store.apply(op);
+        if let Some(op) = op {
+            u.operation = Some(op.operation_id);
+            store.apply(op);
+        }
         u.state = UploadState::Completing;
         let answer = self.accepted(id, u);
         let (host, upload) = (Arc::clone(self), id.to_owned());

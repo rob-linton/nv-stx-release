@@ -1418,7 +1418,13 @@
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/UploadSession" } }
             },
-            "description": "Verification started; inspect the session for its outcome"
+            "description": "Verification started; inspect the session for its outcome",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`; absent when no operation was created",
+                "schema": { "type": "string" }
+              }
+            }
           },
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
@@ -1431,6 +1437,7 @@
         "security": [{ "session": [] }],
         "summary": "Verify the whole artifact (SEAM-19 §3.15) and stage it inert; nothing is installed (SEAM-17 §3.14.2, INV-MGT-15)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.complete",
+        "x-nv-stx-async": "upload_complete",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
