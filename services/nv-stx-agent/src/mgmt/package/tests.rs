@@ -1954,6 +1954,139 @@ fn chunks_are_bounded_checked_and_idempotent() {
     );
 }
 
+/// [`host`] whose packages store is opened as `open_for_node` opens it, with node.toml's `staging_budget_bytes` set to
+/// `configured` (it enforces [`effective_staging_budget`] of it).
+fn budget_host(d: &Path, configured: u64) -> Arc<ClaimHost> {
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let trust = d.join("trust");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
+    let packages = d.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let mut p = PackageHost::open_with_budget(
+        &packages,
+        trust.join("policy.json"),
+        card_facts(),
+        NOW_MS,
+        Arc::clone(&j),
+        NonZeroU64::new(configured).unwrap(),
+    )
+    .unwrap();
+    p.progress_stride = 1;
+    let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
+    Arc::new(h.with_packages(Some(Arc::new(p))))
+}
+
+/// Every journal frame (any record type).
+fn frame_count(h: &Arc<ClaimHost>) -> usize {
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames().len()
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// XO ruling on #1279 (a): node.toml's staging budget is enforced at upload create. DENY: with the budget lowered to
+/// 1 MiB, a reservation of 1 MiB + 1 is 413 `ERR_LIMIT_EXCEEDED`, and nothing is reserved, journalled or created on
+/// disk; a second session that would take the open sessions' reserved bytes past the budget is refused too, with
+/// nothing journalled. ALLOW: exactly 1 MiB is reserved (201), and on a fresh store under the same 1 MiB budget a
+/// signed artifact uploads, verifies and stages (the sink holds the same budget).
+#[test]
+fn an_upload_over_a_lowered_staging_budget_is_refused() {
+    let d = tmp("budget-deny");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let frames = frame_count(&h);
+    // DENY: one byte over the budget
+    let over = reservation("core", "0.3.0", SIGNED_DIGEST, (MIB + 1) as usize);
+    let (s, b) = reserve(&h, &admin, "ik_over_0123456789ab", &over);
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    assert_eq!(
+        upload_dirs(&d.0).len(),
+        0,
+        "a refused create reserves nothing"
+    );
+    // ALLOW: exactly the budget
+    let at = reservation("core", "0.3.0", SIGNED_DIGEST, MIB as usize);
+    let (s, b) = reserve(&h, &admin, "ik_at_0123456789abcd", &at);
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(upload_dirs(&d.0).len(), 1);
+    // DENY: the open sessions' reserved bytes together stay within the same budget
+    let frames = frame_count(&h);
+    let more = reservation("core", "0.3.1", SIGNED_DIGEST, 1);
+    let (s, b) = reserve(&h, &admin, "ik_more_0123456789ab", &more);
+    assert_eq!(detail(&b), "ERR_LIMIT_EXCEEDED", "{s} {b}");
+    assert_eq!(frame_count(&h), frames);
+    assert_eq!(upload_dirs(&d.0).len(), 1);
+
+    // ALLOW: a real artifact under the lowered budget uploads, verifies and stages
+    let d = tmp("budget-allow");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("valid-signed-fixture.nvx");
+    assert!((artifact.len() as u64) < MIB);
+    let v = upload(
+        &h,
+        &admin,
+        "ik_budget_0123456789",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+        &artifact,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+    // DENY: the same artifact over a budget one byte below its size is refused at create
+    let d = tmp("budget-tight");
+    let h = budget_host(&d.0, artifact.len() as u64 - 1);
+    let (_, admin) = tokens(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_tight_0123456789a",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+    );
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+}
+
+/// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
+/// [`effective_staging_budget`] gives, so a configured value above 2 GiB enforces 2 GiB. DENY: on a store configured with 4 GiB, a reservation of 2 GiB + 1 is 413; ALLOW: 2 GiB is reserved.
+#[test]
+fn the_reported_staging_budget_is_the_enforced_one() {
+    let two_gib = MAX_TOTAL_SIZE;
+    assert_eq!(two_gib, 2_147_483_648);
+    for (configured, want) in [
+        (MIB, MIB),
+        (two_gib - 1, two_gib - 1),
+        (two_gib, two_gib),
+        (two_gib + 1, two_gib),
+        (4 * 1024 * MIB, two_gib),
+        (u64::MAX, two_gib),
+    ] {
+        let d = tmp("budget-view");
+        let h = budget_host(&d.0, configured);
+        let enforced = h.packages.as_ref().unwrap().staging_budget.get();
+        assert_eq!(enforced, want, "{configured}");
+        assert_eq!(
+            effective_staging_budget(NonZeroU64::new(configured).unwrap()).get(),
+            want,
+            "{configured}"
+        );
+    }
+    // behaviourally: a 4 GiB node.toml value enforces 2 GiB at create
+    let d = tmp("budget-4g");
+    let h = budget_host(&d.0, 4 * 1024 * MIB);
+    let (_, admin) = tokens(&h);
+    let over = reservation("core", "0.3.0", SIGNED_DIGEST, (two_gib + 1) as usize);
+    let (s, b) = reserve(&h, &admin, "ik_4g_over_012345678", &over);
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(upload_dirs(&d.0).len(), 0);
+    let at = reservation("core", "0.3.0", SIGNED_DIGEST, two_gib as usize);
+    let (s, b) = reserve(&h, &admin, "ik_4g_at_0123456789a", &at);
+    assert_eq!(s, 201, "{b}");
+}
+
 #[test]
 fn the_staging_sink_bounds_what_an_unverified_manifest_declares() {
     // review H1: files reach the sink before the signature is checked, so the sink bounds them itself
@@ -2056,7 +2189,7 @@ fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'stati
         platform: facts,
         // step 6 against `facts`' own inventory, so a test can vary the node's ABIs (the installation basis)
         abi_basis: AbiBasis::InstalledHost,
-        staging_budget_bytes: STAGING_BUDGET,
+        staging_budget_bytes: MAX_TOTAL_SIZE,
         expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
         // a core artifact: step 8's extension checks (and so the ceilings) never run for it; node scope as in production
@@ -3230,7 +3363,7 @@ fn verify_worker_plugin(
         trust: Some(&trust),
         platform: &facts,
         abi_basis: basis,
-        staging_budget_bytes: STAGING_BUDGET,
+        staging_budget_bytes: MAX_TOTAL_SIZE,
         expected_digest: Some(WORKER_PLUGIN_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
         install_authority: nv_stx_package::InstallAuthority::Node,

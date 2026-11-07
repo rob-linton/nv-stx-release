@@ -114,11 +114,15 @@ const MAX_CHUNK_LEN: usize = 1024 * 1024;
 const MAX_CHUNKS_IN_FLIGHT: usize = 4;
 /// Sessions in any state (interim aggregate bound; a terminal one is dropped by `DELETE`).
 const MAX_SESSIONS: usize = 32;
-/// Reserved bytes of open and completing sessions together (interim staging budget).
-const RESERVED_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
-/// The unpacked bytes one verification may stage, enforced by [`DirSink`] as each file begins (review H1: the verifier
-/// streams files into the sink before the signature is checked, so this bound is the only one before step 10).
-const STAGING_BUDGET: u64 = MAX_TOTAL_SIZE;
+/// The node's effective package staging budget (SEAM-19 §3.10 `[resources]`, XO ruling on #1279): node.toml's
+/// `staging_budget_bytes` capped at [`MAX_TOTAL_SIZE`]. One value bounds a reservation's `total_size`, the reserved
+/// bytes of open and completing sessions together, and the unpacked bytes [`DirSink`] stages for one verification;
+/// the resource-policy view's `enforced` member is to report this same value (follow-up; the top level stays declared).
+#[must_use]
+pub(crate) fn effective_staging_budget(configured: NonZeroU64) -> NonZeroU64 {
+    // both operands are non-zero, so the fallback is never taken
+    NonZeroU64::new(configured.get().min(MAX_TOTAL_SIZE)).unwrap_or(configured)
+}
 /// The free space a staged file must leave on the packages filesystem (it also holds the journal and audit).
 const STAGING_FREE_FLOOR: u64 = 1024 * 1024 * 1024;
 /// The artifact's file inside its upload directory.
@@ -134,7 +138,8 @@ const VERIFIER_VERSION: &str = concat!("nv-stx-agent/", env!("CARGO_PKG_VERSION"
 /// The node's packages store (SEAM-19 §3.9): [`PRODUCTION_PACKAGES_DIR`] and [`PRODUCTION_TRUST_POLICY`], or on a bed
 /// (`bed_state`, the test-only state root) `<state>/packages` and `<state>/trust/policy.json`. The sessions are
 /// journalled in, and resumed from, the node's host `journal`. `None`, with a warning, when it cannot be opened: the
-/// agent still serves management, and the upload routes answer dependency_unavailable.
+/// agent still serves management, and the upload routes answer dependency_unavailable. `staging_budget` is node.toml's
+/// `[resources] staging_budget_bytes`; the store enforces [`effective_staging_budget`] of it.
 pub(crate) fn open_for_node(
     bed_state: Option<&Path>,
     platform: PlatformFacts,
@@ -142,6 +147,7 @@ pub(crate) fn open_for_node(
     journal: Arc<Mutex<dyn Journal>>,
     devmode: Option<Arc<crate::devmode::DevMode>>,
     share: &Path,
+    staging_budget: NonZeroU64,
 ) -> Option<Arc<PackageHost>> {
     let builtin = share.join(BUILTIN_TRUST_REL);
     let (dir, trust) = bed_state.map_or_else(
@@ -153,7 +159,14 @@ pub(crate) fn open_for_node(
         },
         |s| (s.join("packages"), s.join("trust").join("policy.json")),
     );
-    match PackageHost::open(&dir, trust, platform, wall_origin_ms, journal) {
+    match PackageHost::open_with_budget(
+        &dir,
+        trust,
+        platform,
+        wall_origin_ms,
+        journal,
+        effective_staging_budget(staging_budget),
+    ) {
         Ok(p) => Some(Arc::new(
             p.with_devmode(devmode).with_builtin_trust(builtin),
         )),
@@ -185,6 +198,12 @@ pub(crate) struct PackageHost {
     journal: Arc<Mutex<dyn Journal>>,
     /// [`PROGRESS_STRIDE`] (a test lowers it).
     progress_stride: u64,
+    /// The effective staging budget ([`effective_staging_budget`]; [`MAX_TOTAL_SIZE`] when opened without one): the
+    /// largest `total_size` a reservation may declare, the reserved bytes of open and completing sessions together,
+    /// and the unpacked bytes one verification may stage, enforced by [`DirSink`] as each file begins (review H1: the
+    /// verifier streams files into the sink before the signature is checked, so this bound is the only one before
+    /// step 10).
+    staging_budget: NonZeroU64,
     /// The node's development-mode state (S1.8 task 3): the verification policy's mode, and the stale-epoch check
     /// before a verified outcome is journalled. `None` verifies under the production policy.
     devmode: Option<Arc<crate::devmode::DevMode>>,
@@ -568,6 +587,7 @@ impl PackageHost {
     ///
     /// # Errors
     /// `root` is missing or not a directory, or a subdirectory cannot be created.
+    #[cfg(test)]
     pub(crate) fn open(
         root: &Path,
         trust_path: PathBuf,
@@ -575,6 +595,30 @@ impl PackageHost {
         wall_origin_ms: u64,
         journal: Arc<Mutex<dyn Journal>>,
     ) -> io::Result<Self> {
+        Self::open_with_budget(
+            root,
+            trust_path,
+            platform,
+            wall_origin_ms,
+            journal,
+            effective_staging_budget(NonZeroU64::MAX),
+        )
+    }
+
+    /// [`PackageHost::open`] enforcing `staging_budget` (already [`effective_staging_budget`]) from the start: the
+    /// sessions resumed from the journal are held to it too.
+    ///
+    /// # Errors
+    /// As [`PackageHost::open`].
+    pub(crate) fn open_with_budget(
+        root: &Path,
+        trust_path: PathBuf,
+        platform: PlatformFacts,
+        wall_origin_ms: u64,
+        journal: Arc<Mutex<dyn Journal>>,
+        staging_budget: NonZeroU64,
+    ) -> io::Result<Self> {
+        let staging_budget = effective_staging_budget(staging_budget);
         if !fs::symlink_metadata(root)?.is_dir() {
             return Err(io::Error::other(format!(
                 "{} is not a directory",
@@ -600,6 +644,7 @@ impl PackageHost {
             wall_origin_ms,
             journal,
             progress_stride: PROGRESS_STRIDE,
+            staging_budget,
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
             trust_updates: Mutex::new(Vec::new()),
@@ -1159,7 +1204,7 @@ impl PackageHost {
         }
     }
 
-    /// The sessions the journal proves resumable, within [`MAX_SESSIONS`] and [`RESERVED_BUDGET`]: open or completing
+    /// The sessions the journal proves resumable, within [`MAX_SESSIONS`] and the staging budget: open or completing
     /// ones ([`PackageHost::resumable`]) and verified ones whose artifact is served ([`PackageHost::restorable`]).
     fn resume(&self, staged: &HashMap<[u8; 32], StagedArtifactRecord>) -> Inner {
         let (records, bindings) = match self.journal.lock() {
@@ -1203,7 +1248,8 @@ impl PackageHost {
                 .sum();
             if inner.sessions.len() >= MAX_SESSIONS
                 || (u.state == UploadState::Open
-                    && reserved.saturating_add(u.reservation.total_size) > RESERVED_BUDGET)
+                    && reserved.saturating_add(u.reservation.total_size)
+                        > self.staging_budget.get())
                 || inner.keys.contains_key(&u.key)
             {
                 tracing::warn!(f.upload_id = %id, "package upload not resumed: past the session bounds");
@@ -1239,7 +1285,9 @@ impl PackageHost {
             return Err("the session has expired");
         };
         // SEAM-17 OD-MGT-05: a debug tool needs development mode, which this host does not serve
-        if rec.artifact_kind == ArtifactKind::DebugTool || rec.total_size.get() > MAX_TOTAL_SIZE {
+        if rec.artifact_kind == ArtifactKind::DebugTool
+            || rec.total_size.get() > self.staging_budget.get()
+        {
             return Err("the reservation is not admitted here");
         }
         let dir = self.dir_of(&rec.upload_id.to_text());
@@ -1673,7 +1721,8 @@ impl PackageHost {
         if r.total_size == 0 {
             return refuse(Refusal::field("total_size"));
         }
-        if r.total_size > MAX_TOTAL_SIZE {
+        // the effective staging budget (node.toml's, capped at MAX_TOTAL_SIZE) bounds one reservation
+        if r.total_size > self.staging_budget.get() {
             return refuse(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
         }
         let expires_in_s = r.expires_in_s.unwrap_or(DEFAULT_EXPIRES_IN_S);
@@ -1716,7 +1765,7 @@ impl PackageHost {
             .map(|u| u.reservation.total_size)
             .sum();
         if inner.sessions.len() >= MAX_SESSIONS
-            || reserved.saturating_add(r.total_size) > RESERVED_BUDGET
+            || reserved.saturating_add(r.total_size) > self.staging_budget.get()
         {
             return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
         }
@@ -2206,7 +2255,7 @@ impl PackageHost {
             .mode(0o750)
             .create(&tmp)
             .map_err(|_| internal("the staging directory could not be created"))?;
-        let mut sink = DirSink::new(tmp.clone(), STAGING_BUDGET, STAGING_FREE_FLOOR);
+        let mut sink = DirSink::new(tmp.clone(), self.staging_budget.get(), STAGING_FREE_FLOOR);
         // SEAM-19 INV-DEP-14: the mode comes only from the persisted node mode (Development { epoch } only in
         // Development), never from the request; journal_verified re-checks the epoch before the outcome is durable
         let mode = self
@@ -2219,7 +2268,7 @@ impl PackageHost {
             platform: &self.platform,
             // ruling R2: staging checks the platform release's host ABIs (a worker plugin stages on a core-only node)
             abi_basis: self.abi_basis(),
-            staging_budget_bytes: STAGING_BUDGET,
+            staging_budget_bytes: self.staging_budget.get(),
             expected_digest: Some(reservation.expected_digest),
             now_unix_s: Some(self.now_unix_s()),
             // node-scope staging: the uploader is the node's administrator (SEAM-17 §3.14.2)
