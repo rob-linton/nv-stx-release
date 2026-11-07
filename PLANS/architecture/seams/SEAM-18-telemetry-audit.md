@@ -415,6 +415,11 @@ pub enum AuditPosition {
 `Outbox.partition` is written as a `uint32` whose value fits `u16`. Only that encoding decodes (canonical bytes, the
 `AuditRef` row above), and the stream kind fixes which `AuditPosition` variant it carries.
 
+[PROPOSED] (#1103, lane nv-stx3) **Envelope.** action = MGT audit_code 10 (system.console_bindings.create).
+
+- claim_class is 3, target is console_binding, and request_id is empty (as in the other agent J1 events).
+- idempotency_digest (field 15) = SHA-256(principal 16 bytes || Idempotency-Key bytes), the (actor, key) form the code writes (open for the SEAM-18 owner to confirm).
+
 ### 3.6 Audit event-kind registry
 
 [PROPOSED] Names follow `<domain>.<entity>.<action>` with the seam code or component as domain (the form
@@ -512,6 +517,22 @@ are in §3.7 "Integrity alarms".
 | 0x000Dxxxx | `pf`, `topo` placement | `pf.pool.provisioned`, `top.placement.changed` (scoped), `pf.ownership.mismatch` (isolation alarm) | infrastructure / namespace | A1 | [ARCH] scoped placement changes (MVP §16 L1091); SEAM-04 isolation alarms |
 | 0x000Exxxx | `nvp` (platform ownership and integrations, SEAM-26) | `nvp.ownership.assigned`, `nvp.ownership.released`, `nvp.ownership.transferred`, `nvp.ownership.disputed`, `nvp.ownership.resolved` (dispute resolution), `nvp.delegation.granted`, `nvp.delegation.revoked`, `nvp.task.submitted`, `nvp.task.outcome_recorded` (completed, failed or operator-recorded), `nvp.proposal.approved`, `nvp.proposal.rejected`, `nvp.proposal.executed`, `nvp.baseline.declared` | node (host journal, path J1) for the node ownership registry; infrastructure (T2) for CP-023 cluster desired state, mirrored to the node | A1 | [ARCH] audited administrator changes (MVP §3 L270); kinds requested by SEAM-26 (§3.20, §7, §13) [PROPOSED] |
 | 0x000Fxxxx | `rpc` (lb-storage and storage-storage control, SEAM-08; 0.15) | `rpc.request.rejected` | infrastructure, node scope (S1) | A1 (mandatory, never dropped; nothing acknowledged, row 0x000F0001) | [ARCH] security-relevant events audited (MVP §16 L1095); SEAM-08 §7 [PROPOSED]. This range is the audit-kind domain 0x000F; SEAM-02's `TypedId` kind code 0x000F (`PrincipalId`) is another code space and unrelated |
+
+[PROPOSED] (#1103, lane nv-stx3) **Kind row.** `0x000B0001 con.binding.requested`, stream node, A1, details_schema `audit-event.v1.proto#ConBindingRequested`, owner_seam SEAM-23. The row is in `schemas/telemetry/audit-kinds.v1.toml` and the generated `nv_stx_telemetry::audit::kinds::CON_BINDING_REQUESTED`.
+
+[PROPOSED] (#1103, lane nv-stx3) **Details message `ConBindingRequested`** (oneof member 720897). Fields: 1 binding_id bytes16, 2 claim_id bytes16, 3 binding_generation uint64, 4 binding_floor uint64, 5 console_identity string, 6 requested_groups bytes, 7 channel_enabled bool.
+
+- Codec rules (`validate_details`):
+  - g >= 1 and floor + 1 == g;
+  - the identity is 1..=253 bytes;
+  - groups hold at most 8 codes, each in 1..=8 and strictly ascending.
+- The golden is `kind-con-binding-requested` in `audit-event.v1.vectors.txt`, from `tools/fixture-ref/telemetry/audit_ref.py`.
+
+[PROPOSED] (#1153, lane nv-stx3) **SEAM-18:** `con.binding.activated` 0x000B0002 and `con.binding.removed` 0x000B0003 with their details. `alg` is owed in the activated details (MED above).
+
+[PROPOSED] (#1156, lane nv-stx3) **SEAM-18** (`audit-event.v1.proto`, the member table): `ConBindingActivated` gains 13 `alg_credential` and 14 `alg_desired_state`, each 1-64 ASCII graphic bytes, holding the success body's `alg` names.
+
+[PROPOSED] (#1183, lane nv-stx3) **SEAM-18:** owed, a `con.binding.renewed` audit kind (follow-up).
 
 ### 3.7 Audit admission paths and ordering
 

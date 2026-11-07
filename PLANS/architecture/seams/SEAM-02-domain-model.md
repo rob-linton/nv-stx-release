@@ -322,6 +322,8 @@ Registry rules [PROPOSED] (OD-DM-20):
   reconciliation: TOP 0x0028-0x002B (`st`, `pw`, `dp`, `is`; SEAM-11 OD-TOP-24) and MD 0x002C `mx`
   (SEAM-03 OD-MD-11). Each owning document changes in the same commit series (§13).
 
+[PROPOSED] (#1103, lane nv-stx3) **SEAM-02 §3.2, ConsoleBindingId 0x001A.** In the "Issued by" column, add nv-stx-agent (card-side register). Since B5 it is in `[mint.kinds] "nv-stx-agent"`. The agent already drew 0x001B EnrollmentClaimId, so that is unchanged.
+
 ### 3.3 Names and validation rules
 
 [ARCH] Names are aliases; authority comes from immutable IDs (ADMIN §3 L98; MKT §9 L281). Bucket-name

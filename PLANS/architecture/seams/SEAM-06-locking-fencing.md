@@ -1008,6 +1008,8 @@ pub struct KeyRetentionClearance {
 | Expiry-block view age | 5 s | policy |
 | Break / reconcile reason | required | ≤ 1 KiB |
 
+[PROPOSED] (#1153, lane nv-stx3) See SEAM-13 §3.6: **SEAM-13 / SEAM-06:**
+
 ## 4 Invariants
 
 | ID | Invariant | Tag | Test |
