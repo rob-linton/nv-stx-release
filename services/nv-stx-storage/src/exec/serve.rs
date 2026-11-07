@@ -761,15 +761,10 @@ impl SessionExec {
             };
             for chunk in lease.view().chunks(WINDOW_BYTES) {
                 let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                let posted = px::WindowPosted {
-                    seq,
-                    logical_offset: offset,
-                    len,
-                    window: chunk.to_vec(),
-                    // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
-                    crc32c: nv_stx_format::crc32c::crc32c(chunk),
-                };
-                if !io.send_event(event(px::stream_event::Event::WindowPosted(posted))) {
+                // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
+                let crc32c = nv_stx_format::crc32c::crc32c(chunk);
+                // sent from the lease's bytes, with no copy (StreamIo::send_window)
+                if !io.send_window(seq, offset, chunk, crc32c) {
                     return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
                 }
                 seq = seq.wrapping_add(1);
