@@ -3452,6 +3452,9 @@ mod tests {
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3672,6 +3675,7 @@ mod tests {
                 meta: None,
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
+                owed: 0,
             };
             assert!(io.send_event(post(262_144, reference.clone())));
             assert!(io.send_event(post(5, b"bytes".to_vec())));

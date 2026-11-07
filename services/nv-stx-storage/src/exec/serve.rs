@@ -99,6 +99,25 @@ struct GetEgress {
     relay: bool,
 }
 
+/// How one GET's windows leave, once its served length is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Egress {
+    /// In the session's relay slots.
+    Relay,
+    /// Inline frames; `declined` when the plan was LocalRelay (the length is outside the band).
+    Inline { declined: bool },
+}
+
+/// (operator q44 R-E, the size band) A LocalRelay plan (`relay`) is relayed only for a served length in
+/// [`nv_stx_rpc::exec::RELAY_BAND`]; any other plan or length runs inline.
+fn relay_band(relay: bool, served: u64) -> Egress {
+    match (relay, nv_stx_rpc::exec::RELAY_BAND.contains(&served)) {
+        (true, true) => Egress::Relay,
+        (true, false) => Egress::Inline { declined: true },
+        (false, _) => Egress::Inline { declined: false },
+    }
+}
+
 /// (operator q44 R-E) One GET window over the session's relay pool: waits for the lb's grant of window `seq` (its
 /// `WindowGrant` entries arrive in window order, ahead of the windows they open), copies `chunk` into that slot, then
 /// posts `WindowPosted` naming the slot. Storage never writes a slot it was not granted for this window (SEAM-09
@@ -1082,6 +1101,13 @@ impl SessionExec {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
         let whole = meta.range.start() == 0 && meta.range.end_exclusive() == meta.logical_length;
+        // operator q44 R-E, the size band (XO ruling (ii), 8 November 2026): a LocalRelay GET is relayed only for a
+        // served length in RELAY_BAND, where the relay wins; any other length is served inline, announced in
+        // `Accepted.served_inline` before any window (INV-RPC-04)
+        let (relay, window, served_inline) = match relay_band(relay, meta.range.len()) {
+            Egress::Relay => (true, nv_stx_transport::local_ipc::relay::SLOT_SIZE, false),
+            Egress::Inline { declined } => (false, window, declined),
+        };
         let Some(token) = payload_token() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
@@ -1125,6 +1151,7 @@ impl SessionExec {
                 token,
                 ttl_ms: PAYLOAD_TTL_MS,
             }),
+            served_inline,
         };
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
@@ -2089,11 +2116,8 @@ impl SessionExec {
                         "exec: first LocalRelay GET (windows into the lb's relay slots)"
                     );
                 }
-                let window = if relay {
-                    nv_stx_transport::local_ipc::relay::SLOT_SIZE
-                } else {
-                    get_window(d.transport.as_ref(), io)
-                };
+                // the inline window; a relayed GET (in the size band, `get`) uses one slot per window instead
+                let window = get_window(d.transport.as_ref(), io);
                 self.get(
                     &admitted,
                     scope,
@@ -2521,6 +2545,31 @@ mod tests {
     }
 
     // ALLOW: storage writes each window into the slot granted for it and posts that slot's reference, in order
+    #[test]
+    fn a_relay_plan_is_relayed_only_inside_the_size_band() {
+        use nv_stx_rpc::exec::{RELAY_BAND_MAX, RELAY_BAND_MIN};
+        // in the band, both edges included: relayed
+        for n in [RELAY_BAND_MIN, RELAY_BAND_MIN + 1, RELAY_BAND_MAX] {
+            assert_eq!(relay_band(true, n), Egress::Relay, "{n}");
+        }
+        // outside it (an empty object, below, above): inline, announced as declined
+        for n in [0, RELAY_BAND_MIN - 1, RELAY_BAND_MAX + 1, u64::MAX] {
+            assert_eq!(
+                relay_band(true, n),
+                Egress::Inline { declined: true },
+                "{n}"
+            );
+        }
+        // an inline plan stays inline at any length, never announced
+        for n in [0, RELAY_BAND_MIN, RELAY_BAND_MAX + 1] {
+            assert_eq!(
+                relay_band(false, n),
+                Egress::Inline { declined: false },
+                "{n}"
+            );
+        }
+    }
+
     #[test]
     fn a_relay_window_goes_into_its_granted_slot_and_posts_the_reference() {
         use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool};

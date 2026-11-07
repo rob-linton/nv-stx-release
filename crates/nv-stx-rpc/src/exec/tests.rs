@@ -1711,6 +1711,7 @@ fn accepted(kind: TargetKind) -> Accepted {
             token: vec![0xBB; 32],
             ttl_ms: 10_000,
         }),
+        served_inline: false,
     }
 }
 
@@ -1735,6 +1736,7 @@ fn accepted_both_halves() {
         ("short token", |a| a.payload_bind.as_mut().expect("t").token = vec![1; 31], "Length"),
         ("ttl 0", |a| a.payload_bind.as_mut().expect("t").ttl_ms = 0, "BadCode"),
         ("ttl over 10 s", |a| a.payload_bind.as_mut().expect("t").ttl_ms = 10_001, "BadCode"),
+        ("served inline on put", |a| a.served_inline = true, "Unexpected"),
     ];
     for (what, m, name) in put_deny {
         let mut a = accepted(TargetKind::Put);
@@ -1759,6 +1761,10 @@ fn accepted_both_halves() {
     // (pilot, goal 1) the worker's GET engine confirms the generation and length with no ETag of its own yet
     let mut a = accepted(TargetKind::Read);
     a.head.as_mut().expect("h").etag.clear();
+    assert!(validate_accepted(&a, TargetKind::Read, &s).is_ok());
+    // operator q44 R-E, the size band: a GET outside RELAY_BAND is announced inline
+    let mut a = accepted(TargetKind::Read);
+    a.served_inline = true;
     assert!(validate_accepted(&a, TargetKind::Read, &s).is_ok());
 }
 

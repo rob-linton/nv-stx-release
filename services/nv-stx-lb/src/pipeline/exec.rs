@@ -1198,6 +1198,9 @@ impl ExecClient {
         // them this stream's from its grant to storage's terminal frame; with none free (or a fenced relay) it runs
         // inline
         let mut slots = self.relay_slots(h);
+        // whether this GET's windows come in the slots: the plan's choice, until storage's Accepted says it serves the
+        // GET inline (its length is outside the size band); the slots stay this stream's to storage's terminal frame
+        let mut relay = slots.is_some();
         let mut stream = Owned(
             self.dispatch(
                 h,
@@ -1234,9 +1237,7 @@ impl ExecClient {
             match frame {
                 Inbound::Event { body: mut b, .. } => {
                     // storage's own window layout: read in place, the window borrowed from the frame (no copy)
-                    if slots.is_none()
-                        && let Some((w, at)) = borrowed_window(&b)
-                    {
+                    if !relay && let Some((w, at)) = borrowed_window(&b) {
                         let e = px::StreamEvent {
                             event: Some(px::stream_event::Event::WindowPosted(w)),
                         };
@@ -1267,7 +1268,7 @@ impl ExecClient {
                             .map_err(client_gone)?;
                         continue;
                     }
-                    let e = if slots.is_some() {
+                    let e = if relay {
                         relay_event_of(&b)?
                     } else {
                         event_of(&b)?
@@ -1278,6 +1279,9 @@ impl ExecClient {
                     }
                     match e {
                         px::stream_event::Event::Accepted(a) => {
+                            // operator q44 R-E, the size band: storage serves this GET inline, announced before any
+                            // window (INV-RPC-04); only a relay plan may be declined
+                            relay = relay_after_accepted(relay, a.served_inline)?;
                             match op.on_accepted(&a) {
                                 Ok(Step::HeadersMayBeSent) => {
                                     // B3: the head comes from the worker's resolution, rendered before any window
@@ -1298,7 +1302,7 @@ impl ExecClient {
                             }
                         }
                         px::stream_event::Event::WindowPosted(w) => {
-                            let Some(s) = slots.as_mut() else {
+                            let (true, Some(s)) = (relay, slots.as_mut()) else {
                                 check_window(&w, self.peer.hop)?;
                                 op.on_window_posted(&w).map_err(|_| {
                                     internal("a GET window out of order or past the object")
@@ -2027,6 +2031,19 @@ fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
 }
 
 /// [`event_of`] on a relay GET (operator q44 R-E): a window names its slot (12 bytes), never carries bytes.
+/// (operator q44 R-E, the size band) Whether a GET's windows still come in its relay slots once storage's `Accepted`
+/// arrived: a relay plan stays relayed unless storage announces it serves the GET inline (`served_inline`, its length
+/// outside the band). An inline plan never has a relay to decline, so that announcement is refused.
+fn relay_after_accepted(relay: bool, served_inline: bool) -> Result<bool, ExecFail> {
+    match (relay, served_inline) {
+        (relay, false) => Ok(relay),
+        (true, true) => Ok(false),
+        (false, true) => Err(internal(
+            "storage declined a relay the GET's plan never asked for",
+        )),
+    }
+}
+
 fn relay_event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
         fail(
@@ -2542,6 +2559,18 @@ mod get_out_tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    /// Operator q44 R-E, the size band: storage's `Accepted.served_inline` turns a relay GET inline (the inline window
+    /// path from then on); without it a relay GET stays relayed and an inline one inline. DENY: an inline plan that
+    /// storage claims to decline is refused (no relay was offered, so the announcement is not storage's to make).
+    #[test]
+    fn served_inline_turns_a_relay_get_inline_and_is_refused_on_an_inline_plan() {
+        assert!(!relay_after_accepted(true, true).expect("declined"));
+        assert!(relay_after_accepted(true, false).expect("relayed"));
+        assert!(!relay_after_accepted(false, false).expect("inline"));
+        let e = relay_after_accepted(false, true).expect_err("no relay to decline");
+        assert_eq!(e.code, err::ERR_INTERNAL);
     }
 
     /// The borrowed decode against the oracle, prost's own: for every body storage's encoder (prost's) writes, the borrowed

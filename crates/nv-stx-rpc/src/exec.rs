@@ -197,6 +197,14 @@ pub const RELAY_SLOT_SIZE: u32 = 256 * 1024;
 pub const MAX_RELAY_SLOTS: u32 = 1024;
 /// A relay window reference's encoded length (`LocalSlotRef`: slot u32, owner_gen u64, little-endian).
 pub const RELAY_SLOT_REF_LEN: usize = 12;
+/// (operator q44 R-E, the size band; XO ruling (ii), 8 November 2026, bounds pre-ruled from the arm64 run #40) The
+/// served lengths, in bytes, a `LocalRelay` GET is relayed for. Outside the band the relay loses to the inline path, so
+/// the worker serves inline and says so in `Accepted.served_inline`.
+pub const RELAY_BAND: core::ops::RangeInclusive<u64> = RELAY_BAND_MIN..=RELAY_BAND_MAX;
+/// The band's smallest served length (#40).
+pub const RELAY_BAND_MIN: u64 = 256 * 1024;
+/// The band's largest served length (#40).
+pub const RELAY_BAND_MAX: u64 = 8 * 1024 * 1024;
 
 /// `ReserveCredits.op_class` codes (SEAM-08 0.5).
 pub const KNOWN_OP_CLASSES: core::ops::RangeInclusive<u32> = 1..=3;
@@ -1409,6 +1417,12 @@ pub fn validate_accepted(
             id(&a.commit_id, "commit_id")?;
             if a.head.is_some() {
                 return Err(ExecError::Unexpected { field: "head" });
+            }
+            // the relay band is a GET's (a PUT never has a LocalRelay plan)
+            if a.served_inline {
+                return Err(ExecError::Unexpected {
+                    field: "served_inline",
+                });
             }
         }
         TargetKind::Read => {

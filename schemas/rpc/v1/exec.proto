@@ -395,6 +395,10 @@ message Accepted {
   repeated WindowGrantEntry windows = 3;      // the first staging grant (PUT); empty for GET
   HeadConfirm head = 4;                       // present exactly for a Read target
   PayloadChannelToken payload_bind = 5;       // present on every Accepted of a local_ipc plan (SEAM-09 §3.13)
+  // operator q44 R-E, the size band (XO ruling (ii), 8 November 2026): on a LocalRelay GET, true when the worker serves
+  // this GET's windows inline instead (its served length is outside RELAY_BAND). Announced here, before any window, so
+  // the choice is never silent (INV-RPC-04). False on every other Accepted.
+  bool served_inline = 6;
 }
 
 // GET: the version the worker will serve; the LB sends HTTP headers only when it matches the resolved head (§3.13).

@@ -504,6 +504,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "Accepted", "windows", 3),
     ("exec", "Accepted", "head", 4),
     ("exec", "Accepted", "payload_bind", 5),
+    ("exec", "Accepted", "served_inline", 6),
     ("exec", "HeadConfirm", "internal_generation", 1),
     ("exec", "HeadConfirm", "length", 2),
     ("exec", "HeadConfirm", "representation", 3),

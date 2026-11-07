@@ -839,6 +839,10 @@ pub struct Accepted {
     /// The payload-channel token (local IPC).
     #[prost(message, optional, tag = "5")]
     pub payload_bind: Option<PayloadChannelToken>,
+    /// (operator q44 R-E, the size band) A `LocalRelay` GET the worker serves inline: its served length is outside
+    /// [`crate::exec::RELAY_BAND`].
+    #[prost(bool, tag = "6")]
+    pub served_inline: bool,
 }
 
 /// The GET head.
