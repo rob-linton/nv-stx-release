@@ -85,7 +85,7 @@ fn gate_answer(
 
 /// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed
 /// (WP-D1-07 task 7, both `gate_indeterminate`), and every other failure as unavailable. All of them refuse.
-fn gate_failure(e: ExtError) -> ErrorCode {
+pub(crate) fn gate_failure(e: ExtError) -> ErrorCode {
     match e {
         ExtError::ProviderMissing => ext::EXT_PROVIDER_MISSING,
         ExtError::HookTimeout => ext::EXT_HOOK_TIMEOUT,

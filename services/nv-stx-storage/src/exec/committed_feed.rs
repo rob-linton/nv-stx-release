@@ -26,7 +26,7 @@
 //! process (the first note of a namespace queues all its partitions, the resume after a restart); the cursor commit's
 //! PublicationMarker names the noting PUT's bucket, the key [`MARKER_KEY`] and a fresh generation.
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{Deadline, NvStxError, err};
@@ -46,6 +46,7 @@ use nv_stx_types::id::{
 };
 
 use super::entropy::OsEntropy;
+use super::spans::{self, ExecSpans};
 
 /// How often the feed thread looks for queued partitions.
 pub(crate) const FEED_TICK: Duration = Duration::from_millis(200);
@@ -85,8 +86,21 @@ pub(crate) enum Delivery {
 
 /// The feed's delivery port: one provider session of its own.
 pub(crate) trait Deliver: Send + Sync {
-    fn deliver(&self, ev: &CommittedEvent) -> Delivery;
+    /// Delivers `ev`; the outcome names what came of it, for the `ext.hook` span: [`ACK`], [`OBSERVER_ERROR`] (the
+    /// observer answered its own error; consumed), or the registered code of the failure that kept the event from it.
+    fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str);
+
+    /// The release digest of the package the port delivers to (the one its `HELLO` must pin), named on each delivery's
+    /// `ext.hook` span; `None` records no span.
+    fn package(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
+
+/// The outcome of a delivery the observer acknowledged.
+pub(crate) const ACK: &str = "ack";
+/// The outcome of a delivery the observer answered with its own error (`EXT_HOOK_ERROR` is not registered yet).
+pub(crate) const OBSERVER_ERROR: &str = "error";
 
 /// A namespace the feed has seen, with the latest kernel-minted context and bucket handed over for it.
 struct Space {
@@ -107,6 +121,8 @@ pub(crate) struct FeedRun {
 pub(crate) struct CommittedFeed {
     deliver: Box<dyn Deliver>,
     spaces: Mutex<HashMap<NsKey, Space>>,
+    /// The storage span spool, shared with the exec host: one `ext.hook` root line per delivery (WP-D1-07 task 6).
+    spans: Arc<ExecSpans>,
 }
 
 impl core::fmt::Debug for CommittedFeed {
@@ -116,11 +132,40 @@ impl core::fmt::Debug for CommittedFeed {
 }
 
 impl CommittedFeed {
-    pub(crate) fn new(deliver: Box<dyn Deliver>) -> Self {
+    pub(crate) fn new(deliver: Box<dyn Deliver>, spans: Arc<ExecSpans>) -> Self {
         Self {
             deliver,
             spaces: Mutex::new(HashMap::new()),
+            spans,
         }
+    }
+
+    /// Delivers `ev` and, when the port names its package, records the call as an `ext.hook` root line (WP-D1-07 task
+    /// 6; SEAM-18 §3.14): hook `object.committed`, mode `async`, the outcome, and the commit as its correlation. A
+    /// failed delivery is a `failed` span, and so is an observer's own error; each retry of an event is its own line.
+    fn deliver_one(&self, ev: &CommittedEvent) -> Delivery {
+        let Some(package) = self.deliver.package() else {
+            return self.deliver.deliver(ev).0;
+        };
+        let (start_ns, started) = (spans::now_unix_ns(), Instant::now());
+        let (delivery, outcome) = self.deliver.deliver(ev);
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(span) = spans::span_id() {
+            self.spans.record(&spans::hook_line(
+                span,
+                ev.operation_id,
+                start_ns,
+                took,
+                outcome == ACK,
+                &spans::HookSpan {
+                    hook: "object.committed",
+                    package,
+                    mode: "async",
+                    outcome,
+                },
+            ));
+        }
+        delivery
     }
 
     /// A fresh `object.committed` event ID for one publication (SEAM-02 0x0022, the storage kernel's); `None` when the
@@ -260,7 +305,7 @@ impl CommittedFeed {
         let mut stopped = false;
         for (order, ev) in &events {
             if let Some(ev) = ev {
-                match self.deliver.deliver(ev) {
+                match self.deliver_one(ev) {
                     Delivery::Delivered => run.delivered = run.delivered.saturating_add(1),
                     Delivery::Retry => {
                         stopped = true;
@@ -467,6 +512,8 @@ fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], NvStxError> {
 pub(crate) struct GateDeliver {
     gate: nv_stx_dev_gate::DevGate,
     hook: nv_stx_extension_api::hooks::HookId,
+    /// The release digest `cfg` pins, named on each delivery's `ext.hook` span.
+    package: [u8; 32],
 }
 
 #[cfg(feature = "dev-gate")]
@@ -477,15 +524,27 @@ impl GateDeliver {
     /// A deliverer with a session of its own to `cfg`'s socket; `None` if the catalogue lacks the hook.
     pub(crate) fn new(cfg: nv_stx_dev_gate::DevGateConfig) -> Option<Self> {
         Some(Self {
+            package: cfg.release_digest,
             gate: nv_stx_dev_gate::DevGate::new(cfg),
             hook: nv_stx_extension_api::hooks::HookId::from_name("object.committed")?,
         })
     }
 }
 
+/// The registered code name of a failed delivery, as `put.admit` refuses with it (`EXT_*`).
+#[cfg(feature = "dev-gate")]
+fn failure_name(e: nv_stx_extension_api::errors::ExtError) -> &'static str {
+    nv_stx_errors::registry::lookup(super::put_admit::gate_failure(e))
+        .map_or("ERR_INTERNAL", |c| c.name())
+}
+
 #[cfg(feature = "dev-gate")]
 impl Deliver for GateDeliver {
-    fn deliver(&self, ev: &CommittedEvent) -> Delivery {
+    fn package(&self) -> Option<[u8; 32]> {
+        Some(self.package)
+    }
+
+    fn deliver(&self, ev: &CommittedEvent) -> (Delivery, &'static str) {
         use nv_stx_extension_api::errors::ExtError;
         let md: Vec<(&[u8], &[u8])> = ev
             .user_metadata
@@ -505,15 +564,15 @@ impl Deliver for GateDeliver {
         {
             Ok(()) => {
                 tracing::debug!("object.committed feed: acknowledged");
-                Delivery::Delivered
+                (Delivery::Delivered, ACK)
             }
             Err(ExtError::HookError) => {
                 tracing::warn!("object.committed feed: the observer answered an error (consumed)");
-                Delivery::Delivered
+                (Delivery::Delivered, OBSERVER_ERROR)
             }
             Err(e) => {
                 tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");
-                Delivery::Retry
+                (Delivery::Retry, failure_name(e))
             }
         }
     }

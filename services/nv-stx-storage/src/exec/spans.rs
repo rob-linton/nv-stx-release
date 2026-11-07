@@ -289,6 +289,34 @@ pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> S
     )
 }
 
+/// One `ext.hook` root line (no newline) for a hook call made off any Dispatch (WP-D1-07 task 6, slice 2; SEAM-18
+/// §3.14): an `object.committed` delivery runs on the feed's own thread after its PUT was answered, so there is no
+/// request, trace or parent span to name. It carries its own random `span_id` and the dispatch's `correlation`, the
+/// publication's `CommitId` in hex (SEAM-20 `ReconcileRef::Operation`), never a key, bucket or metadata value.
+pub(crate) fn hook_line(
+    span_id: [u8; 8],
+    correlation: u128,
+    start_unix_ns: u64,
+    duration_ns: u64,
+    ok: bool,
+    h: &HookSpan,
+) -> String {
+    // every value is a catalogue name, a registered code name, a number or hex, so none needs JSON escaping
+    format!(
+        "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"span_id\":\"{}\",\"op\":\"{EXT_HOOK}\",\
+         \"start_unix_ns\":{start_unix_ns},\"duration_ns\":{duration_ns},\"calls\":1,\"failed\":{},\"status\":\"{}\",\
+         \"correlation\":\"{correlation:032x}\",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\
+         \"binding_generation\":null,\"mode\":\"{}\",\"outcome\":\"{}\"}}}}",
+        hex(&span_id),
+        u8::from(!ok),
+        if ok { "OK" } else { "FAILED" },
+        h.hook,
+        hex(&h.package),
+        h.mode,
+        h.outcome
+    )
+}
+
 /// The Dispatch's span line followed by its child lines (`children` only under a span ID), newline-separated with no
 /// trailing newline, for one [`ExecSpans::record`]: one lock and one write per Dispatch instead of one per line (x86
 /// attribution, 7 November 2026: the per-line writes were 1.7 % of storage CPU at 64 KiB PUT c32), and a Dispatch's

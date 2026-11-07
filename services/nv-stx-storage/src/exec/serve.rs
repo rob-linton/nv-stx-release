@@ -240,8 +240,9 @@ pub(crate) struct ExecHost {
     failpoints: Failpoints,
     /// WP-D0-11 (e) slice 2c-2: the T1 audit sealer the PUT arm queues committed partitions on.
     sealer: Arc<AuditSealer>,
-    /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
-    spans: super::spans::ExecSpans,
+    /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a); shared with
+    /// the `object.committed` feed, whose deliveries are `ext.hook` root lines (WP-D1-07 task 6).
+    spans: Arc<super::spans::ExecSpans>,
     /// PILOT (owner nv-stx's ruling (b); default OFF since B2, the operator's "faster than MinIO" directive): the
     /// namespaces whose whole-object GET also checks the `payload_sha256` (`namespace_profiles.get_whole_digest_on`);
     /// empty skips it in every namespace, and the per-record CRC-32C still verifies every byte.
@@ -313,7 +314,7 @@ impl ExecHost {
             reclaim: Arc::new(Reclaimer::from_env()),
             failpoints: Failpoints::from_env(),
             sealer,
-            spans: super::spans::ExecSpans::default(),
+            spans: Arc::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             warm,
@@ -331,7 +332,7 @@ impl ExecHost {
         mut self,
         deliver: Box<dyn super::committed_feed::Deliver>,
     ) -> Self {
-        let feed = Arc::new(CommittedFeed::new(deliver));
+        let feed = Arc::new(CommittedFeed::new(deliver, self.spans.clone()));
         spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
         self.committed = Some(feed);
         self
