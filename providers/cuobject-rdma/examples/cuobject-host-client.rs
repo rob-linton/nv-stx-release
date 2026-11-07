@@ -4,6 +4,10 @@
 //! (on stdin, or in the file `--control FILE` once it exists; sent after the card's writer reported its result) and checks the first `len` bytes against the
 //! pattern and the rest still 0xA5. Prints `verify ok` or `verify FAILED ...`; exit 0 only on ok.
 //!
+//! R3 (PUT by RDMA_READ): `--source-seed S --source-len N` fills the first N bytes with the pattern before the
+//! descriptor is printed, so the card's reader has a known source; the same `verify N S` then proves its reads left the
+//! region unchanged.
+//!
 //! `cuobject-host-client --device mlx5_0 --port 1 --gid-index 3 --size 16777216 [--control FILE]`
 //!
 //! A user-level tool (XO ruling (1), 7 November 2026): no sudo, run from a lane scratch directory, deleted after the
@@ -54,13 +58,20 @@ fn main() -> std::process::ExitCode {
         eprintln!("usage: cuobject-host-client --device D --port P --gid-index G --size N");
         return std::process::ExitCode::from(2);
     };
-    let region = match HostRegion::open(&device, port, gid_index, size, DEFAULT_DC_KEY, FILL) {
+    let mut region = match HostRegion::open(&device, port, gid_index, size, DEFAULT_DC_KEY, FILL) {
         Ok(r) => r,
         Err(e) => {
             println!("error open {e}");
             return std::process::ExitCode::from(1);
         }
     };
+    if let (Some(seed), Some(n)) = (
+        arg::<u64>(&args, "--source-seed"),
+        arg::<u64>(&args, "--source-len"),
+    ) {
+        region.fill(|i| if i < n { pattern(seed, i) } else { FILL });
+        println!("source filled bytes={} seed={seed}", n.min(u64::from(size)));
+    }
     println!("diag {}", region.diag());
     println!("descriptor {}", region.descriptor());
     let line = match arg::<String>(&args, "--control") {

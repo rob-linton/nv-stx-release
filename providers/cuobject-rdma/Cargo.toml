@@ -20,6 +20,9 @@ tracing          = { workspace = true }   # open and recovery diagnostics (never
 name = "cuobject-card-write"
 
 [[example]]
+name = "cuobject-card-read"
+
+[[example]]
 name = "cuobject-host-client"
 required-features = ["client"]
 

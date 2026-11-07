@@ -1397,6 +1397,19 @@ impl HostRegion {
         &self.descriptor
     }
 
+    /// Writes every byte of the region as `byte(offset)`: the source a PUT-by-RDMA_READ server reads (R3). Called before
+    /// the descriptor is handed out, so no server can be reading the region yet (`&mut self`: the only reference).
+    pub fn fill(&mut self, byte: impl Fn(u64) -> u8) {
+        let n = self.layout.size();
+        // SAFETY: ownership: our allocation, borrowed mutably through `&mut self`; bounds: exactly its size; aliasing:
+        // no server holds the descriptor yet and no other reference exists; lifetime: the borrow ends with this call.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(self.buf, n) };
+        for (i, b) in (0u64..).zip(bytes.iter_mut()) {
+            *b = byte(i);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
     /// A copy of the region's bytes, read after the server reported its writes complete.
     pub fn snapshot(&self) -> Vec<u8> {
         let n = self.layout.size();
