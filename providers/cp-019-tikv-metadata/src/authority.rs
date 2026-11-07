@@ -600,9 +600,17 @@ pub(crate) fn client_error_cause(e: &tikv_client::Error) -> (&'static str, &'sta
         E::Channel(_) => ("Channel", ""),
         E::Canceled(_) => ("Canceled", ""),
         E::UndeterminedError(_) => ("UndeterminedError", ""),
+        // F (vendor patch 0002): the plaintext dial gate's refusal keeps its reason as a fixed name (never the address)
+        E::InternalError { message } if message.starts_with(PLAINTEXT_REFUSAL) => {
+            ("InternalError", "plaintext-non-loopback")
+        }
         _ => ("Other", ""),
     }
 }
+
+/// The prefix of vendor patch 0002's refusal (`SecurityManager::default_channel`), a plaintext dial to a non-loopback
+/// address.
+const PLAINTEXT_REFUSAL: &str = "plaintext connection refused:";
 
 fn region_error_field(r: &tikv_client::ProtoRegionError) -> &'static str {
     let set: [(bool, &'static str); 22] = [
@@ -975,13 +983,20 @@ impl TikvAuthority {
     /// The client's failure class through [`map_client_error`] (`MD_QUORUM_UNAVAILABLE` for an unreachable PD).
     pub async fn connect(
         pd_endpoints: Vec<String>,
-        tls: &crate::client::MetaTls,
+        link: &crate::client::MetaLink,
         request_timeout: std::time::Duration,
         kv_connections: usize,
     ) -> Result<Self, MdError> {
-        // SEAM-03 INV-MD-01 OD-MD-02: the client is built only here, from the mTLS-only configuration
-        let cfg = crate::client::client_config(tls, request_timeout)
-            .with_kv_connections_per_store(kv_connections);
+        // SEAM-03 INV-MD-01 OD-MD-02: the client is built only here; mTLS, or plaintext only to a loopback PD/TiKV
+        // (operator ruling q40), refused before any dial otherwise
+        let Some(cfg) = crate::client::link_config(link, &pd_endpoints, request_timeout) else {
+            tracing::error!(
+                endpoints = pd_endpoints.len(),
+                "cp019: a plaintext meta-plane link is refused: every PD endpoint must be a loopback IP"
+            );
+            return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+        };
+        let cfg = cfg.with_kv_connections_per_store(kv_connections);
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
             .map(Self::new)

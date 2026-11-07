@@ -2,7 +2,9 @@
 //!
 //! CP-019 is the only crate that links the client and holds TiKV/PD credentials (INV-MD-01). Every connection is on
 //! the `meta` plane with mutual TLS (SEAM-13 `meta` leaves), so a configuration can only be built from a complete set
-//! of TLS paths: there is no plaintext constructor.
+//! of TLS paths. The one exception (operator ruling q40, 7 November 2026) is [`MetaLink::LoopbackPlaintext`]: no TLS
+//! when PD and every TiKV are on this host, reached only over loopback, which both [`link_config`] and the pinned
+//! client's dial gate (vendor patch 0002) enforce.
 //!
 //! The client's TLS goes through tonic 0.12, which builds a `rustls::ClientConfig` from the process-default crypto
 //! provider. Any binary that also links nv-stx's own rustls use (aws-lc-rs, for example nv-stx-storage with
@@ -59,6 +61,41 @@ pub struct MetaTls {
     pub ca: MetaCaBundle,
     pub cert: PathBuf,
     pub key: PathBuf,
+}
+
+/// How CP-019 reaches PD and TiKV (operator ruling q40, 7 November 2026): mutual TLS, which every network hop
+/// keeps, or plaintext only when PD and every TiKV run on this host and are reached over loopback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MetaLink {
+    /// Mutual TLS on the `meta` plane.
+    Mtls(MetaTls),
+    /// No TLS, loopback only: every PD endpoint must be a loopback IP ([`link_config`]), and the pinned client
+    /// refuses a plaintext dial to any non-loopback address, including a store address PD returns (vendor patch 0002).
+    LoopbackPlaintext,
+}
+
+/// Whether every endpoint in `pd_endpoints` (at least one) is a loopback IP address (`127.0.0.0/8`, `[::1]`).
+pub fn all_loopback(pd_endpoints: &[String]) -> bool {
+    !pd_endpoints.is_empty()
+        && pd_endpoints
+            .iter()
+            .all(|e| tikv_client::is_loopback_addr(e))
+}
+
+/// The client configuration for `link` with a per-request `timeout`; `None` for a loopback link whose
+/// `pd_endpoints` are not all loopback (a remote PD or TiKV is never reached without mTLS).
+pub fn link_config(
+    link: &MetaLink,
+    pd_endpoints: &[String],
+    timeout: Duration,
+) -> Option<tikv_client::Config> {
+    match link {
+        MetaLink::Mtls(tls) => Some(client_config(tls, timeout)),
+        // operator ruling q40: plaintext only to a TiKV on this host; the client's own dial gate backs this up
+        MetaLink::LoopbackPlaintext => {
+            all_loopback(pd_endpoints).then(|| tikv_client::Config::default().with_timeout(timeout))
+        }
+    }
 }
 
 /// The client configuration for one TiKV/PD deployment: mutual TLS from `tls` and a per-request `timeout`.
@@ -154,5 +191,44 @@ mod tests {
         let mut fewer = aws_lc_rs::default_provider();
         fewer.cipher_suites.truncate(1);
         assert!(!is_aws_lc(&fewer));
+    }
+
+    fn eps(v: &[&str]) -> Vec<String> {
+        v.iter().map(ToString::to_string).collect()
+    }
+
+    /// F DENY (operator ruling q40): a plaintext link builds no configuration when any PD endpoint is not a loopback
+    /// IP (a name, a private address, an empty list), so a remote PD/TiKV is never reached without mTLS.
+    #[test]
+    fn a_plaintext_link_to_a_remote_pd_builds_no_config() {
+        let t = Duration::from_secs(1);
+        for e in [
+            eps(&["10.0.0.5:2379"]),
+            eps(&["127.0.0.1:2379", "192.168.1.9:2379"]),
+            eps(&["localhost:2379"]),
+            eps(&["pd.example:2379"]),
+            eps(&[]),
+        ] {
+            assert!(
+                link_config(&MetaLink::LoopbackPlaintext, &e, t).is_none(),
+                "{e:?}"
+            );
+        }
+    }
+
+    /// F ALLOW: loopback PD endpoints take a plaintext configuration (no TLS paths); mTLS keeps its paths whatever the
+    /// endpoints.
+    #[test]
+    fn a_plaintext_link_to_a_loopback_pd_and_mtls_to_any_build_configs() {
+        let t = Duration::from_secs(1);
+        let plain = link_config(
+            &MetaLink::LoopbackPlaintext,
+            &eps(&["127.0.0.1:2379", "[::1]:2380"]),
+            t,
+        )
+        .expect("loopback plaintext");
+        assert!(plain.ca_path.is_none() && plain.cert_path.is_none() && plain.key_path.is_none());
+        let m = link_config(&MetaLink::Mtls(tls()), &eps(&["10.0.0.5:2379"]), t).expect("mtls");
+        assert!(m.ca_path.is_some() && m.cert_path.is_some() && m.key_path.is_some());
     }
 }
