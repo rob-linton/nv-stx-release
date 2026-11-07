@@ -52,6 +52,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{
@@ -469,6 +470,8 @@ struct Window {
     /// the whole record; for a range read it is exactly `req.range`.
     start: u64,
     len: u64,
+    /// Shared by every window of one GET: cleared once its session has handed out a failure or been dropped.
+    live: Arc<AtomicBool>,
 }
 
 /// A record read into a lease, not yet verified.
@@ -517,6 +520,12 @@ async fn fetch<S: EncodedStore>(
     pool: &HostPool,
     win: Window,
 ) -> Result<Fetched, GetError> {
+    // D36: a window of a GET that has already failed or gone takes no slot. The read stage skips one it takes after the
+    // end; this catches one taken just before it, whose grant comes only after the `block_in_place` hand-off. Its
+    // result is discarded at the emitter (R7), so the refusal never reaches a client
+    if !win.live.load(Ordering::Acquire) {
+        return Err(GetError::Backpressure);
+    }
     // SEAM-09 INV-TR-01: the lease's owner scope is this window's request, never another stream's
     let mut lease = pool
         .grant(&win.ctx, win.exec)
@@ -980,6 +989,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             },
             emitted: 0,
             ended: false,
+            live: Arc::new(AtomicBool::new(true)),
         };
         if plan.reads.is_empty() {
             // a zero-length object: no lease and no read; its recorded digest must be the empty input's
@@ -1009,6 +1019,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 expected: p.expected,
                 start: p.start,
                 len: p.len,
+                live: Arc::clone(&session.live),
             })
             .collect();
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
@@ -1396,6 +1407,15 @@ pub struct GetSession {
     check: PayloadCheck,
     emitted: u64,
     ended: bool,
+    /// Every window's [`Window::live`].
+    live: Arc<AtomicBool>,
+}
+
+impl Drop for GetSession {
+    fn drop(&mut self) {
+        // D36: no window still on its way takes a slot for a GET nobody reads
+        self.live.store(false, Ordering::Release);
+    }
 }
 
 /// The whole-object SHA-256 of one GET off the consumer's thread (XO ruling of 6 November 2026, option (c)): record k+1
@@ -1645,6 +1665,10 @@ impl GetSession {
     /// emitted byte is [`GetError::Terminated`] with the failure as its cause; before it, the failure itself.
     pub async fn next(&mut self) -> Option<Result<VerifiedLease, GetError>> {
         let item = self.next_item().await?;
+        if item.is_err() {
+            // D36: the stream has ended; a window still on its way takes no slot (`fetch`)
+            self.live.store(false, Ordering::Release);
+        }
         Some(item.map_err(|e| {
             if self.emitted > 0 {
                 GetError::Terminated { cause: Box::new(e) }

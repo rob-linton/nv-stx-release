@@ -477,6 +477,7 @@ where
     // Each stage passes a window's failure through untouched and runs its function only on a good window. The window's
     // ticket moves into the stage's future with it, so if the function panics (tokio then drops the future) the ticket
     // is dropped armed and the stream ends instead of waiting. The worker is then replaced per `cfg.respawn`.
+    let read_shared = Arc::clone(&shared);
     let read_stage = spawn_supervised_stage(
         Arc::clone(&meters.read),
         cfg.read_workers,
@@ -494,6 +495,17 @@ where
                 ..
             } = w;
             let ticket = ticket.taken_by(Stage::Read);
+            // a window of a stream that has already ended (an earlier window failed) or whose handle is gone is never
+            // read: `read` would take a buffer and do the store read only for the emitter to discard it (R7), so under
+            // pool pressure one refusal caused the next and a client that disconnected still cost its read-ahead. The
+            // window still goes on, so the emitter redeems its ticket; the failure it carries is discarded there
+            let dead = read_shared.lock().slots.get(slot as usize).is_none_or(|s| {
+                !s.in_use || s.generation != generation || s.ended || !s.handle_live
+            });
+            let v = match v {
+                Ok(_) if dead => Err((read_shared.lost)()),
+                v => v,
+            };
             let next = v.map(&read);
             async move {
                 let v = match next {
