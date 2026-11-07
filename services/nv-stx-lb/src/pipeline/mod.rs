@@ -66,6 +66,7 @@ pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
 mod list_buckets;
+mod md5x;
 mod mpl_list;
 mod multipart;
 mod relay;
