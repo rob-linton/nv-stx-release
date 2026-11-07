@@ -678,7 +678,7 @@ impl HostLease {
 
 impl Drop for LeaseCore {
     fn drop(&mut self) {
-        // SEAM-09 INV-TR-05 (q46, "Allow same-namespace"): a verified release from a SameNamespace pool keeps its bytes
+        // SEAM-09 INV-TR-05: (q46, "Allow same-namespace") a verified release from a SameNamespace pool keeps its bytes
         // for the next owner of the same tenant and namespace; the grant zeroes them for any other owner. Every other
         // release (any WipeOnRelease pool, a lease that never verified: a failed or short read, a cancel, an uncertain
         // state) zeroes every byte this owner could have written or inherited before the slot can be relabelled
