@@ -611,7 +611,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         }
     }
     // 24 = S6h's PUT /v1/system/trust (system.trust.update) beside the 23 before it
-    assert_eq!(ops.len(), 24, "the routes this host serves: {ops:?}");
+    assert_eq!(ops.len(), 25, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -1021,6 +1021,200 @@ fn the_node_view_is_self_only_and_needs_node_admin() {
     assert_eq!(
         v.platform_unavailable_reason.as_deref(),
         Some(PLATFORM_FACTS_UNAVAILABLE)
+    );
+}
+
+/// `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-17 §3.12, SEAM-26 §3.26 view v1, self only), as
+/// `nv-stxctl node ownership list` sends it. DENY: no session is 401; the claim's restricted session is 403
+/// `AUZ_DENIED` (the roles route's code) with no body; another node's ID and a malformed one are the concealed 404,
+/// body-equal to an unknown route's; a host with no registry is 503, never an empty list. ALLOW: node.admin on this
+/// node's own ID gets exactly the M0 baseline's view with `ETag: "<registry_generation>"`.
+#[test]
+fn the_node_resource_ownership_is_self_only_and_needs_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::ownership::resource_ownership_path;
+    use nv_stx_platform::ownership::{Registry, RegistryGuard, m0_baseline};
+    let (d, d2) = (tmp("ownership"), tmp("ownership-none"));
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(43).as_bytes()).unwrap(),
+    ));
+    let registry = Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
+    let h = Arc::new(
+        ClaimHost::open(j, node(43), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_ownership(Some(Arc::clone(&registry))),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(43).to_text();
+    let path = resource_ownership_path(&own);
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(&path, None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session on this node's own ID, the code the roles route gives
+    let (status, _, body) = ask(&h, ctl(&path, Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("clock-servo"), "no body: {body}");
+    // DENY: another node's ID and a malformed one are the concealed 404, for either session
+    for other in [node(44).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&token, &restricted] {
+            let target = resource_ownership_path(&other);
+            let (status, _, body) = ask(&h, ctl(&target, Some(t)).as_bytes());
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW: node.admin on its own ID gets the M0 baseline, exactly, with the generation as the entity tag
+    let (status, head, body) = ask(&h, ctl(&path, Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let generation = registry.snapshot().registry_generation;
+    assert_eq!(generation, 1);
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": own,
+            "registry_generation": "1",
+            "owners": [{"owner_id": "1", "name": "nv-stx"}, {"owner_id": "2", "name": "platform-os"}],
+            "records": [{
+                "kind": "clock-servo",
+                "resource": "system",
+                "generation": "1",
+                "state": "assigned",
+                "owner_id": "2",
+                "delegations": [{"delegate_id": "1", "rights": "observe", "active": true}]
+            }]
+        })
+    );
+
+    // DENY: a host with no registry answers 503, never an empty list
+    let bare = host(&d2.0, 45);
+    claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let bare_path = resource_ownership_path(&node(45).to_text());
+    let (status, _, body) = ask(&bare, ctl(&bare_path, Some(&t2)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("records"), "{body}");
+}
+
+/// The ownership view v1's wire words are pinned (a rename fails here), and the view orders records by the wire text,
+/// lists every owner a record or a delegation names by number, never 0, and names only the well-known owners.
+#[test]
+fn the_ownership_view_words_and_order_are_pinned() {
+    use nv_stx_mgmt_api::ownership::{RIGHTS_WORDS, STATE_WORDS};
+    use nv_stx_platform::ownership::{
+        DelegatedRights as R, Delegation, OwnerId, OwnershipState as S, PlatformResourceKind as K,
+        RegistrySnapshot, ResourceId, ResourceOwnershipRecord,
+    };
+    let states = [
+        S::Unassigned,
+        S::Assigned,
+        S::Disputed,
+        S::OwnerUnavailable,
+        S::Releasing,
+        S::Retired,
+    ]
+    .map(super::ownership_state_word);
+    assert_eq!(
+        states,
+        [
+            "unassigned",
+            "assigned",
+            "disputed",
+            "owner_unavailable",
+            "releasing",
+            "retired"
+        ]
+    );
+    assert_eq!(states, STATE_WORDS);
+    let rights = [R::Observe, R::Use, R::Own].map(super::delegated_rights_word);
+    assert_eq!(rights, ["observe", "use", "own"]);
+    assert_eq!(rights, RIGHTS_WORDS);
+
+    let rec = |kind, res: &str, state, owner, delegations| ResourceOwnershipRecord {
+        kind,
+        resource: ResourceId::new(res).unwrap(),
+        generation: 3,
+        state,
+        owner,
+        delegations,
+    };
+    let snap = RegistrySnapshot {
+        registry_generation: 18_446_744_073_709_551_615,
+        // deliberately out of wire order
+        records: vec![
+            rec(K::WritableDisk, "nvme1n1", S::Assigned, OwnerId(10), vec![]),
+            rec(
+                K::WritableDisk,
+                "nvme0n1",
+                S::Unassigned,
+                OwnerId::NONE,
+                vec![],
+            ),
+            rec(
+                K::StorageController,
+                "nvme0",
+                S::Assigned,
+                OwnerId(9),
+                vec![Delegation {
+                    delegate: OwnerId::NVSTX,
+                    rights: R::Use,
+                    active: false,
+                }],
+            ),
+        ],
+    };
+    let v = super::ownership_view("nd_x".to_owned(), &snap);
+    assert_eq!(v.registry_generation, "18446744073709551615");
+    let order: Vec<_> = v
+        .records
+        .iter()
+        .map(|r| (r.kind.as_str(), r.resource.as_str(), r.owner_id.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("storage-controller", "nvme0", "9"),
+            ("writable-disk", "nvme0n1", "0"),
+            ("writable-disk", "nvme1n1", "10")
+        ]
+    );
+    let owners: Vec<_> = v
+        .owners
+        .iter()
+        .map(|o| (o.owner_id.as_str(), o.name.as_deref()))
+        .collect();
+    // ascending by number (9 before 10), 0 never listed, unknown owners unnamed
+    assert_eq!(owners, [("1", Some("nv-stx")), ("9", None), ("10", None)]);
+    assert_eq!(
+        serde_json::to_value(&v.records[0].delegations).unwrap(),
+        serde_json::json!([{"delegate_id": "1", "rights": "use", "active": false}])
     );
 }
 

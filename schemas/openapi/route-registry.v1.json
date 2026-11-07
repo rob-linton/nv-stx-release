@@ -274,6 +274,30 @@
       }
     },
     {
+      "operation": "system.nodes.resource_ownership.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/resource-ownership",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.resource_ownership.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeResourceOwnership",
+      "openapi": {
+        "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
+        "success": { "status": 200, "description": "The node's resource-ownership records" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "discovery.system_health.get",
       "method": "GET",
       "path_template": "/v1/system/health",

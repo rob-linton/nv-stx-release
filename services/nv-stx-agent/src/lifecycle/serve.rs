@@ -464,7 +464,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .unwrap_or_else(|| PathBuf::from(preset::PRODUCTION_SHARE_DIR));
     #[cfg(not(feature = "bed-probe-root"))]
     let share = PathBuf::from(preset::PRODUCTION_SHARE_DIR);
+    // WP-D0-04 task 8: the ownership registry host with zero adapters, loaded with the M0 platform baseline (the
+    // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against; the
+    // claim host serves its snapshot at GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26)
+    let ownership = std::sync::Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
     let claim_host = claim_host
+        .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_packages(mgmt::package::open_for_node(
             bed_state,
             platform,
@@ -556,9 +561,6 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
     // unconfigured. STATUS= is display only (SEAM-19 L547)
     let readiness = NodeReadiness::empty_host(true, RunningState::EnabledEmpty);
-    // WP-D0-04 task 8: the ownership registry host with zero adapters, loaded with the M0 platform baseline (the
-    // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against
-    let ownership = RegistryGuard::new(Registry::with_records(m0_baseline()));
     let records = ownership.read(Registry::len);
     let status = format!(
         "{STATUS_STARTED}; {}; ownership: {records} record{} (0 adapters)",

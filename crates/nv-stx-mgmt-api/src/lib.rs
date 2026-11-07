@@ -24,6 +24,9 @@ pub mod meta;
 pub mod node;
 /// The `0x0040` OperationRecord host-journal payload codec, its fold and the wire `Operation` (SEAM-17 operations).
 pub mod operation;
+/// The node's platform resource-ownership view (SEAM-17 §3.12; SEAM-26 §3.26):
+/// `GET /v1/system/nodes/{node_id}/resource-ownership`.
+pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
