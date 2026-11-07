@@ -1673,6 +1673,8 @@ impl SessionExec {
                 } else {
                     None
                 },
+                // S6.11 A: the view adds the process's read hints (ExecReads owns them)
+                hints: None,
             });
             self.view_held(scope, bucket, object)
         } else {

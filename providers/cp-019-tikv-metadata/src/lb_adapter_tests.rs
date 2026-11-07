@@ -3455,5 +3455,67 @@ mod policy_state {
             let ok = facts(&m, &WithView(&stand, Some(stand_in(0x60))), NS_A, None).unwrap();
             assert!(ok.namespace.is_some());
         }
+
+        /// S6.11 A: read hints are keys only, remembered per object head key when the GET's prefetch drops, and handed
+        /// back only under the asking scope's own (tenant, namespace) header. ALLOW: namespace A gets its key back.
+        /// DENY: namespace B of the same tenant, asking with A's head-key bytes, gets none of A's keys; a read log past
+        /// HINT_MAX_KEYS forgets the object.
+        #[test]
+        fn s6_11_a_hints_stay_in_their_namespace_and_are_bounded() {
+            use crate::lb_adapter::Prefetch;
+            use crate::lb_adapter::exec_reads::{
+                GetHints, HINT_MAX_KEYS, hinted_keys, remember_reads,
+            };
+            use std::sync::Arc;
+            let m = seeded();
+            let hints = Arc::new(GetHints::default());
+            let head_a = nv_stx_metadata::authority::ObjectHeadKey {
+                bucket: bucket(0x40),
+                key: nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap(),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            let stripe = |s: (u8, u8), n| {
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: n,
+                }
+                .encode_in(&ns(s))
+                .unwrap()
+            };
+            let (ka, kb) = (stripe(NS_A, 1), stripe(NS_B, 1));
+
+            let mut snap = run((&m).snapshot()).unwrap();
+            let mut pf = Prefetch::new(&mut snap);
+            remember_reads(&mut pf, &hints, head_a.clone());
+            // a foreign key cannot be read under A's scope in the product; here it shows the header filter
+            for k in [ka.clone(), kb.clone()] {
+                run(pf.get(k)).unwrap();
+            }
+            drop(pf);
+            assert_eq!(hints.len(), 1);
+            assert_eq!(
+                hinted_keys(&hints, &ns(NS_A), &head_a).unwrap(),
+                vec![ka.clone()]
+            );
+            // B, asking with A's head-key bytes, never gets A's key; only a key under B's own header passes
+            assert_eq!(
+                hinted_keys(&hints, &ns(NS_B), &head_a).unwrap(),
+                vec![kb.clone()]
+            );
+
+            // past the bound: the object is forgotten, never remembered in part
+            let mut snap = run((&m).snapshot()).unwrap();
+            let mut pf = Prefetch::new(&mut snap);
+            remember_reads(&mut pf, &hints, head_a.clone());
+            for n in 0..=HINT_MAX_KEYS {
+                let mut k = ka.clone();
+                k.push(u8::try_from(n).unwrap());
+                run(pf.get(k)).unwrap();
+            }
+            drop(pf);
+            assert_eq!(hints.len(), 0);
+            assert!(hinted_keys(&hints, &ns(NS_A), &head_a).unwrap().is_empty());
+        }
     }
 }
