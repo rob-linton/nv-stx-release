@@ -2,7 +2,7 @@
 //! (SEAM-16 0.9 §3.4.1), derives the `extension` object and the core `privileges` field (§3.4.2) through the typed
 //! [`ExtensionManifest`], and runs every check the PDK can run before a build: the schema's shape, the V10
 //! projection and cross-field rules, and the V12 author-text and error-declaration rules (§3.6). It writes nothing.
-//! It never claims "verified": step 8 still refuses every plugin until V8, V9 and V11 exist.
+//! It never claims "verified": only the full `pack` self-verify (SEAM-19 steps 2-14, with V8-V12 at step 8) does.
 //!
 //! Fields §3.4.1 gives no author key for take a **provisional** default, listed in the output (plan P1-P6, sent to
 //! the SEAM-16 owner as questions on 2 November 2026); nothing is filled in silently.

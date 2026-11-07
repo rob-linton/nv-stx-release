@@ -27,6 +27,9 @@ status         = "active"
 since          = "0.7"
 source         = "(CPD §6 L253; ADMIN §1.3 L72); SEAM-16 §3.6 V8 (extension part) to V12, §6.1; SEAM-19 §3.15 step 8; SEAM-20 §3.6"
 
+# Retired (PR/plugin-pack-checks): every SEAM-16 extension check (V8 extension part, V9, V10 with its authority
+# half, V11, V12) is implemented in both verifiers, so step 8 never raises this interim refusal. Kept at ordinal 2 for
+# decoding and never reused (INV-ERR-03); nothing raises it.
 [[code]]
 name           = "EXT_CHECKS_NOT_IMPLEMENTED"
 ordinal        = 2
@@ -36,7 +39,7 @@ retry_allowed  = ["no"]
 effect         = "none"
 message_id     = "ext.checks_not_implemented"
 message        = "This verifier cannot admit plugin or provider artifacts yet: some extension checks are not implemented."
-status         = "active"
+status         = "retired"
 since          = "0.7"
 source         = "(MVP §4 L292; MVP §20 L1420); SEAM-16 §6.1 (0.7, interim), INV-EXT-08; SEAM-19 §3.15 step 8; SEAM-20 §3.6"
 

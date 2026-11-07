@@ -2,19 +2,19 @@
 //! (slice 1), the build (slice 2b), then one unsigned development `.nvx` in SEAM-16 §3.5's payload layout, written only
 //! after the development-mode self-verify passes (`main::write_package`).
 //!
-//! Until SEAM-16 V8, V9 and V11 exist, step 8 refuses every plugin with `EXT_CHECKS_NOT_IMPLEMENTED` (exit 9), so
-//! nothing is written: the fail-closed result the SEAM-16 owner asked for (no interim pass).
+//! The self-verify runs SEAM-19 steps 2-14 in development mode, with SEAM-16 V8-V12 at step 8 under node authority and
+//! the interim node ceilings (the capability registry and SEAM-16 §3.30's sandbox maxima, `Ceilings::interim_node`;
+//! `main::write_package`). A package any check refuses is never written.
 
 use crate::build::{BuildArgs, parse_build, run_build};
 use crate::failure::Failure;
 use nv_stx_package::ArtifactManifest;
 use nv_stx_package::assemble::{
-    AssembleError, CONFIGLESS_SCHEMA, DevPackOptions, DevPackage, DistInputs, dev_package_from_dist,
+    AssembleError, CONFIGLESS_SCHEMA, DevPackOptions, DevPackage, DistInputs,
+    configless_release_descriptor, dev_package_from_dist,
 };
 use nv_stx_package::digest::hex;
-use nv_stx_package::json::jcs;
 use nv_stx_package::manifest::FileMode;
-use nv_stx_package::sha256;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -109,26 +109,9 @@ pub(crate) fn parse_pack(args: &[String]) -> Result<(BuildArgs, Option<PackOpts>
 
 /// The packed configless `ReleaseDescriptor` (SEAM-17 §3.16.2 packed form, D1) and its 32-byte schema digest.
 pub(crate) fn descriptor(package: &str) -> Result<(Vec<u8>, [u8; 32]), Failure> {
-    let schema: Value = serde_json::from_slice(CONFIGLESS_SCHEMA)
-        .map_err(|e| Failure::internal(format!("configless schema: {e}")))?;
-    // D1: sorted by ConfigScope declaration order, duplicates refused; one scope here, so the order is trivially kept
-    let scopes = json!([{"scope": SCOPE, "schema": schema}]);
-    let canon = jcs(&scopes).map_err(|e| Failure::internal(format!("JCS: {e}")))?;
-    let digest = sha256(&canon);
     // Q5 packed form (SEAM-17 §3.16.2): never carries release_id or artifact_digest; the installer fills them
-    let d = json!({
-        "descriptor_version": "1",
-        "schema_version": "1",
-        "schema_digest": format!("sha256:{}", hex(&digest)),
-        "package_id": package,
-        "required_features": [],
-        "scopes": scopes,
-        "fields": [],
-        "callbacks": [],
-        "configless": true,
-    });
-    let bytes = jcs(&d).map_err(|e| Failure::internal(format!("JCS: {e}")))?;
-    Ok((bytes, digest))
+    configless_release_descriptor(package, SCOPE)
+        .map_err(|e| Failure::internal(format!("configless descriptor: {e}")))
 }
 
 fn schema_path() -> String {
@@ -192,7 +175,8 @@ pub(crate) fn assemble_plugin(
         AssembleError::Manifest(m) => Failure::internal(format!("manifest: {m}")),
         other => Failure::invalid(other.to_string()),
     })?;
-    let (desc, digest) = descriptor(d.artifact)?;
+    // §3.16.2 packed form: a present package_id must equal the manifest's name, which V9 checks
+    let (desc, digest) = descriptor(&core.manifest.name)?;
     let sbom_path = format!("sbom/{}.cdx.json", d.artifact);
     let mut m = serde_json::to_value(&core.manifest)
         .map_err(|e| Failure::internal(format!("manifest: {e}")))?;
@@ -298,7 +282,9 @@ mod tests {
     use super::*;
     use nv_stx_errors::ErrorKind;
     use nv_stx_package::extension::{check_class_consistency, check_error_declarations};
-    use nv_stx_package::{ArtifactWriter, DepCode, WriterFile, verify_slice};
+    use nv_stx_package::{
+        ArtifactWriter, Ceilings, DepCode, InstallAuthority, WriterFile, sha256, verify_slice,
+    };
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -392,12 +378,24 @@ mod tests {
         (out, w.artifact_digest(), w.manifest().clone())
     }
 
+    /// The self-verify's policy (main::write_package): development mode, node authority, the interim node ceilings.
     fn verify(
         bytes: &[u8],
         digest: nv_stx_package::ArtifactDigest,
         m: &ArtifactManifest,
-    ) -> DepCode {
+    ) -> Result<(), DepCode> {
+        verify_as(bytes, digest, m, InstallAuthority::Node)
+    }
+
+    fn verify_as(
+        bytes: &[u8],
+        digest: nv_stx_package::ArtifactDigest,
+        m: &ArtifactManifest,
+        install_authority: InstallAuthority,
+    ) -> Result<(), DepCode> {
         let pf = crate::declared_platform(m);
+        let mut ceilings = Ceilings::interim_node().unwrap();
+        ceilings.tenant = Some(ceilings.node.clone());
         let policy = nv_stx_package::VerificationPolicy {
             mode: nv_stx_package::AdmissionMode::Development {
                 epoch: std::num::NonZeroU64::MIN,
@@ -407,10 +405,12 @@ mod tests {
             staging_budget_bytes: u64::MAX,
             expected_digest: Some(digest),
             now_unix_s: None,
+            install_authority,
+            ceilings: Some(&ceilings),
         };
         match verify_slice(bytes, &policy) {
-            Ok(_) => panic!("step 8 refuses every plugin today"),
-            Err(e) => e.rejection().expect("a refusal, not a harness error").code,
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.rejection().expect("a refusal, not a harness error").code),
         }
     }
 
@@ -449,22 +449,24 @@ mod tests {
     }
 
     #[test]
-    fn self_verify_stops_only_at_step_8() {
+    fn self_verify_admits_the_package_and_refuses_each_defect() {
         let bin = elf();
         let c = checked("demo");
         let pkg = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c).unwrap();
         let (bytes, digest, m) = bytes_of(pkg);
-        // steps 1-7 and step 8's V10 and V12 pass; the only refusal is the missing V8/V9/V11 (B1)
+        // steps 2-14 pass, with every step-8 check (V8, V9, V10, V11, V12) under node authority
+        assert_eq!(verify(&bytes, digest, &m), Ok(()));
+        // a configless bucket plugin without privileged code is admissible under a tenant ceiling equal to the node's
         assert_eq!(
-            verify(&bytes, digest, &m),
-            DepCode::ExtensionChecksNotImplemented
+            verify_as(&bytes, digest, &m, InstallAuthority::Tenant),
+            Ok(())
         );
-        // falsification 1: a privileges value other than the projection is V10's refusal, not B1's
+        // falsification 1: a privileges value other than the projection is V10's refusal
         let mut bad = c.clone();
         bad["privileges"]["unsafe_exception"] = json!(true);
         let pkg = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &bad).unwrap();
         let (bytes, digest, m) = bytes_of(pkg);
-        assert_eq!(verify(&bytes, digest, &m), DepCode::ExtPackageRejected);
+        assert_eq!(verify(&bytes, digest, &m), Err(DepCode::ExtPackageRejected));
         // falsification 2: a file whose bytes differ from its files[] digest is refused at step 4
         let pkg = assemble("demo", &bin, &record("demo", &bin), EMPTY_INV, &c).unwrap();
         let (mut bytes, digest, m) = bytes_of(pkg);
@@ -473,7 +475,64 @@ mod tests {
             .position(|w| w == b"slice 3 test worker")
             .unwrap();
         bytes[at] ^= 0x20;
-        assert_eq!(verify(&bytes, digest, &m), DepCode::ArtifactDigestMismatch);
+        assert_eq!(
+            verify(&bytes, digest, &m),
+            Err(DepCode::ArtifactDigestMismatch)
+        );
+    }
+
+    /// The accepting case end to end through `pack`'s writer: the scaffolded `dev0-noop`, publisher `dev-local`,
+    /// assembled from its dist output, self-verified (`main::write_package`: steps 2-14, V8-V12 at step 8 under node
+    /// authority and the interim node ceilings) and written; the written bytes verify again.
+    #[test]
+    fn dev0_noop_packs_with_publisher_dev_local() {
+        let bin = elf();
+        let c = checked("dev0-noop");
+        let pkg = assemble("dev0-noop", &bin, &record("dev0-noop", &bin), EMPTY_INV, &c).unwrap();
+        assert_eq!(
+            pkg.manifest.publisher.id,
+            nv_stx_package::assemble::DEV_PUBLISHER
+        );
+        assert_eq!(pkg.manifest.publisher.id, "dev-local"); // the literal, independent of the constant
+        let manifest = pkg.manifest.clone();
+        let dir = std::env::temp_dir().join(format!("nvstx-dev0-noop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("dev0-noop.nvx");
+        let (path, summary) = crate::write_package(pkg, out.clone(), false)
+            .unwrap_or_else(|e| panic!("pack refused dev0-noop: {e}"));
+        assert_eq!(path, out);
+        assert_eq!(summary["publisher"], "dev-local");
+        assert_eq!(summary["name"], "dev0-noop");
+        assert_eq!(summary["signature_status"], "not_required_development");
+        let bytes = std::fs::read(&out).unwrap();
+        let digest: nv_stx_package::ArtifactDigest = summary["artifact_digest"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // the written bytes verify again under the self-verify's policy
+        let m = manifest; // declared_platform reads only target and abi, which the writer keeps
+        assert_eq!(verify(&bytes, digest, &m), Ok(()));
+        // DENY on the same bytes: without ceilings step 8 refuses (fail closed), with V11's subcode
+        let pf = crate::declared_platform(&m);
+        let none = nv_stx_package::VerificationPolicy {
+            mode: nv_stx_package::AdmissionMode::Development {
+                epoch: std::num::NonZeroU64::MIN,
+            },
+            trust: None,
+            platform: &pf,
+            staging_budget_bytes: u64::MAX,
+            expected_digest: Some(digest),
+            now_unix_s: None,
+            install_authority: InstallAuthority::Node,
+            ceilings: None,
+        };
+        let e = verify_slice(&bytes, &none).err().unwrap();
+        let r = e.rejection().unwrap();
+        assert_eq!(r.code, DepCode::ExtPackageRejected);
+        assert!(r.detail.starts_with("capability_ceiling: "), "{}", r.detail);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

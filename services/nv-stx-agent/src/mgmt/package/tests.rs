@@ -898,6 +898,9 @@ fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'stati
         staging_budget_bytes: STAGING_BUDGET,
         expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
+        // a core artifact: step 8's extension checks (and so the ceilings) never run for it; node scope as in production
+        install_authority: nv_stx_package::InstallAuthority::Node,
+        ceilings: None,
     };
     match verify_stream(
         artifact.as_slice(),
