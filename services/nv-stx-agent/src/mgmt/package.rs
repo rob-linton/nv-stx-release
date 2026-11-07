@@ -117,7 +117,7 @@ const MAX_SESSIONS: usize = 32;
 /// The node's effective package staging budget (SEAM-19 §3.10 `[resources]`, XO ruling on #1279): node.toml's
 /// `staging_budget_bytes` capped at [`MAX_TOTAL_SIZE`]. One value bounds a reservation's `total_size`, the reserved
 /// bytes of open and completing sessions together, and the unpacked bytes [`DirSink`] stages for one verification;
-/// the resource-policy view's `enforced` member is to report this same value (follow-up; the top level stays declared).
+/// the resource-policy view's `enforced` member reports this same value (the top level stays declared).
 #[must_use]
 pub(crate) fn effective_staging_budget(configured: NonZeroU64) -> NonZeroU64 {
     // both operands are non-zero, so the fallback is never taken

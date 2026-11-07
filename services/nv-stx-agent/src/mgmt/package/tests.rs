@@ -2077,8 +2077,9 @@ fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     assert_eq!(s, 201, "the sum may reach the budget exactly: {b}");
     assert_eq!(upload_dirs(&d.0).len(), 2);
     // DENY: one byte more over the full sum. The aggregate bound answers the registry status of ERR_LIMIT_EXCEEDED
-    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets; pinned as it stands, the status
-    // is open for a ruling (reported in the SBUD-2 lane report)
+    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets. SEAM-17 owner ruling (nv-stx3,
+    // 8 Nov 2026): the sum refusal renders ERR_LIMIT_EXCEEDED at its registry status, 400; the single-reservation
+    // refusal stays 413
     let frames = frame_count(&h);
     let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
@@ -2163,6 +2164,100 @@ fn the_staging_sink_bounds_what_an_unverified_manifest_declares() {
         io::ErrorKind::StorageFull
     );
     assert!(!d.0.join("big").exists());
+}
+
+/// XO order "enforce ... in DirSink, with a deny test", DirSink alone at a 1 KiB budget. ALLOW: files declaring 1024
+/// bytes together are staged whole. DENY: one more declared byte is refused with the budget error before its file is
+/// created, and a fresh sink refuses a single file declaring 1025 bytes the same way; neither file is left in place.
+#[test]
+fn the_staging_sink_refuses_one_byte_past_its_budget() {
+    let budget_error = |e: io::Error| (e.kind(), e.to_string());
+    let refused = (
+        io::ErrorKind::StorageFull,
+        "the staging budget is exhausted".to_owned(),
+    );
+    let d = tmp("sink-1k");
+    let mut s = DirSink::new(d.0.clone(), 1024, 0);
+    // ALLOW: 1000 + 24 = the budget
+    s.begin_file("bin/a", 1000).unwrap();
+    s.write(&[1u8; 1000]).unwrap();
+    s.end_file().unwrap();
+    s.begin_file("share/b", 24).unwrap();
+    s.write(&[2u8; 24]).unwrap();
+    s.end_file().unwrap();
+    assert_eq!(fs::read(d.0.join("bin/a")).unwrap().len(), 1000);
+    assert_eq!(fs::read(d.0.join("share/b")).unwrap().len(), 24);
+    // DENY: one byte past the budget
+    assert_eq!(
+        budget_error(s.begin_file("share/c", 1).unwrap_err()),
+        refused
+    );
+    assert!(!d.0.join("share/c").exists());
+    // DENY: one file of the budget plus one byte
+    let d = tmp("sink-1k-one");
+    let mut s = DirSink::new(d.0.clone(), 1024, 0);
+    assert_eq!(
+        budget_error(s.begin_file("bin/big", 1025).unwrap_err()),
+        refused
+    );
+    assert!(!d.0.join("bin/big").exists());
+}
+
+/// The declared unpacked sizes of `valid-signed-fixture.nvx`'s files (90 + 1520 + 61 + 46), what DirSink counts
+/// against the budget; its manifest `total_size_bytes` is the stored total, 1685 (step 2 holds it to that).
+const SIGNED_UNPACKED: u64 = 1717;
+
+/// [`PackageHost::verify_and_stage`] of the signed fixture, placed as an upload's artifact, under staging budget
+/// `budget`.
+fn stage_signed_under(d: &Path, budget: u64) -> Result<Staged, UploadFailure> {
+    let h = budget_host(d, budget);
+    let p = h.packages.as_ref().unwrap();
+    let id = "up_budget_stage";
+    let dir = p.dir_of(id);
+    fs::create_dir_all(&dir).unwrap();
+    let artifact = fixture("valid-signed-fixture.nvx");
+    fs::write(dir.join(ARTIFACT_FILE), &artifact).unwrap();
+    let r: UploadReservation =
+        serde_json::from_slice(&reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()))
+            .unwrap();
+    p.verify_and_stage(id, &r)
+}
+
+/// XO order "enforce ... in DirSink, with a deny test", through [`PackageHost::verify_and_stage`]: the sink the host
+/// builds holds the host's staging budget. DENY: under a budget one byte below the fixture's declared unpacked bytes,
+/// the verification is refused by DirSink's budget before the verifier evaluates the manifest (no step, so neither a
+/// signature code nor step 8's `DEP_PRESET_UNFIT`), and nothing is left under `staged/`, not even the `.tmp-` tree.
+/// CONTROL: under exactly those bytes the budget no longer refuses: a default build fails later, at the signature
+/// (the fixture key is not honoured), and a `bed-probe-root` build stages the artifact.
+#[test]
+fn verify_and_stage_refuses_unpacked_bytes_over_the_staging_budget() {
+    let d = tmp("budget-stage-deny");
+    match stage_signed_under(&d.0, SIGNED_UNPACKED - 1) {
+        Ok(_) => panic!("staged over the staging budget"),
+        Err(f) => {
+            assert_eq!(f.code, name(err::ERR_INTERNAL), "{}", f.detail);
+            assert!(
+                f.detail.contains("the staging budget is exhausted"),
+                "{}",
+                f.detail
+            );
+            assert!(f.step.is_none(), "{}", f.detail);
+        }
+    }
+    assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    // CONTROL: the same artifact under exactly its unpacked bytes gets past the budget
+    let d = tmp("budget-stage-allow");
+    match stage_signed_under(&d.0, SIGNED_UNPACKED) {
+        Ok(_) if cfg!(feature = "bed-probe-root") => {
+            assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+        }
+        Ok(_) => panic!("staged in a default build: only a bed build trusts the fixture key"),
+        Err(f) => {
+            assert!(!f.detail.contains("staging budget"), "{}", f.detail);
+            assert_eq!(f.code, "DEP_SIGNATURE_REQUIRED", "{}", f.detail);
+            assert!(staged(&d.0).is_empty());
+        }
+    }
 }
 
 #[test]
