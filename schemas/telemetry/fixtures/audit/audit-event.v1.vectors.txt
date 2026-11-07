@@ -1297,6 +1297,55 @@ details.con_binding_removed.claim_id=6e630000000000000000000000000011
 details.con_binding_removed.binding_generation=2
 details.con_binding_removed.cause=1
 
+== kind-mgt-trust-updated
+hex: 08011210a02c000000000000000000000000002c1888801c22180a14080212106e640000000000000000000000000001100428c19a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a240a140802
+hex: 12106e640000000000000000000000000001120c74727573745f706f6c696379500b5a020a00980103aa01020a00ba0173c280e0016e0a190801121373797374
+hex: 656d2e74727573742e75706461746518011005180622403031323334353637383961626364656630313233343536373839616263646566303132333435363738
+hex: 39616263646566303132333435363738396162636465662a0b7072652d72656c65617365
+kind=mgt.trust.updated
+reencode=identical
+schema_version=1
+event_id=a02c000000000000000000000000002c
+kind_code=458760
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456833
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=trust_policy
+action=11
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_trust_updated={}
+details.mgt_trust_updated.common={}
+details.mgt_trust_updated.common.origin=1
+details.mgt_trust_updated.common.operation_name=system.trust.update
+details.mgt_trust_updated.common.route_registry_version=1
+details.mgt_trust_updated.from_generation=5
+details.mgt_trust_updated.to_generation=6
+details.mgt_trust_updated.policy_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+details.mgt_trust_updated.policy_class=pre-release
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

@@ -471,6 +471,14 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+    elif name == "mgt_trust_updated":
+        common_ok(m.get("common"))
+        f, t = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(f >= 1, "details.from_generation")
+        need(t > f, "details.to_generation")
+        h = m.get("policy_sha256", "")
+        need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
+        need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -616,6 +624,8 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
 K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
+# S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
+K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
 SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
@@ -863,6 +873,17 @@ def goldens():
     ev["details"] = {"con_binding_removed": {
         "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "cause": 1}}
     g["kind-con-binding-removed"] = ev
+    # S1.6 S6-R25: a node.admin session replaces trust policy generation 5 with 6 (PUT /v1/system/trust, in the 0x8011
+    # batch): the node's trust policy as the target, no resource ID; details with the SHA-256 of the exact policy
+    # bytes as lowercase hex, never key bytes
+    ev = base(44, K_TRUST_UPDATED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_TRUST_UPDATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "trust_policy"})
+    ev["details"] = {"mgt_trust_updated": {
+        "common": common("system.trust.update", origin=1), "from_generation": 5, "to_generation": 6,
+        "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release"}}
+    g["kind-mgt-trust-updated"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

@@ -553,7 +553,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 720897, 720898, 720899, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 720897, 720898, 720899, 786433, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
