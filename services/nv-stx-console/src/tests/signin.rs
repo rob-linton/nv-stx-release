@@ -263,3 +263,105 @@ fn sign_in_is_audited_on_c1_once_with_ids_only() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// The XO's cap (#1254 review M1): an unauthenticated caller rotating through sources cannot grow the store without
+/// bound. DENY: N sources over the cap write at most `FOLD_KEYS + 1` refused sign-in records per kind per window (the
+/// rest fold into one overflow record, which carries their count into the next window); at the global ceiling nothing
+/// more is written, and the count survives a reopen. ALLOW: refused sign-ins still answer 401, and a legitimate
+/// sign-in still succeeds and writes `mgt.session.created`.
+#[test]
+fn rotating_sources_leave_the_store_bounded_and_a_sign_in_still_works() {
+    use std::sync::atomic::Ordering;
+
+    use crate::api::audit::{FOLD_KEYS, LoginRefusal};
+
+    let d = scratch("signin-cap");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+        let count = |kind: &str| {
+            held.store()
+                .read(c1_view)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.kind == kind)
+                .count()
+        };
+        let cap = FOLD_KEYS + 1;
+        // the refusal path the route takes, from `n` sources of block `b` (each a fresh /32)
+        let rotate = |b: u8, n: u16, r: LoginRefusal| {
+            for i in 0..n {
+                let [hi, lo] = i.to_be_bytes();
+                held.login_refused(r, &[4, 10, b, hi, lo]);
+            }
+        };
+
+        // DENY: 500 sources in one window: 32 records of their own and one overflow record, per kind
+        rotate(1, 500, LoginRefusal::Failed);
+        rotate(2, 100, LoginRefusal::Throttled);
+        assert_eq!(count("mgt.session.login_failed"), cap);
+        assert_eq!(count("mgt.session.login_throttled"), cap);
+        // the next window: at most another `cap`, the overflow record carrying the 467 folded refusals
+        held.skew_ms.store(61_000, Ordering::SeqCst);
+        rotate(3, 500, LoginRefusal::Failed);
+        assert_eq!(count("mgt.session.login_failed"), 2 * cap);
+        let failed: Vec<_> = held
+            .store()
+            .read(c1_view)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.kind == "mgt.session.login_failed")
+            .collect();
+        assert!(
+            failed.iter().any(|x| refused(x).2 == 500 - 33),
+            "the overflow count is carried: {:?}",
+            failed.iter().map(|x| refused(x).2).collect::<Vec<_>>()
+        );
+        // the global ceiling: at it, nothing more is written however many windows pass
+        let total = held.store().read(|e| e.refused_sign_ins).unwrap();
+        assert_eq!(total, 3 * cap as u64);
+        held.refusal_ceiling.store(total, Ordering::SeqCst);
+        for w in 2..5u64 {
+            held.skew_ms.store(w * 61_000, Ordering::SeqCst);
+            rotate(4 + w as u8, 200, LoginRefusal::Failed);
+            rotate(4 + w as u8, 200, LoginRefusal::Throttled);
+        }
+        assert_eq!(held.store().read(|e| e.refused_sign_ins).unwrap(), total);
+        assert_eq!(held.store().read(|e| e.c1.len()).unwrap() as u64, total);
+
+        // ALLOW: a refused sign-in still answers as before, and the administrator still signs in, recorded
+        let (st, body) = ask(&c, addr, login("root-admin", "not it")).await.unwrap();
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (401, "AUZ_LOGIN_FAILED"),
+            "{body}"
+        );
+        let (st, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        assert_eq!(count("mgt.session.created"), 1);
+        server.abort();
+        total
+    });
+    // the ceiling's measure is rebuilt from C1 at open
+    let reopened = crate::store::ConsoleStore::open(&d).unwrap();
+    assert_eq!(
+        reopened.read(|e| e.refused_sign_ins).unwrap(),
+        3 * (crate::api::audit::FOLD_KEYS as u64 + 1)
+    );
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&d);
+}
