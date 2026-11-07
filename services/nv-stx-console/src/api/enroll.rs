@@ -579,6 +579,25 @@ pub(crate) fn get(dz: &str, console: &Console) -> Answer {
     }
 }
 
+/// The SEAM-23 §3.4.3 "Registered, different `MK`" row: a node this console already registered under another `MK`
+/// re-enrols only by recovery (`recovery: true` with `console:devices.recover`, a greater `key_epoch`), which slice 2
+/// does not implement, so approve and redeem refuse it with `CON_OWNER_CONFLICT` and one approval never replaces a
+/// registered node's key.
+fn registered_under_another_mk(e: &Enrollment, a: &DeviceAuthorization) -> bool {
+    let other = e
+        .device(&a.node_id)
+        .is_some_and(|d| d.mk_spki_hex != a.mk_spki_hex);
+    if other {
+        tracing::warn!(
+            f.device_authorization_id = %a.id,
+            f.node_id = %a.node_id,
+            f.refusal = "recovery_required",
+            "console: a registered node's re-enrolment under another MK needs the recovery path"
+        );
+    }
+    other
+}
+
 /// `POST /v1/system/device-authorizations/{dz}/approve`.
 pub(crate) async fn approve(
     dz: &str,
@@ -620,6 +639,9 @@ pub(crate) async fn approve(
                 AuthState::Approved | AuthState::Cancelled => {
                     return Err(con::CON_OWNER_CONFLICT);
                 }
+            }
+            if registered_under_another_mk(e, a) {
+                return Err(con::CON_OWNER_CONFLICT);
             }
             if req.expected_fingerprint != a.fingerprint {
                 // §3.4.6: the third mismatch expires it; each mismatch is counted durably
@@ -732,8 +754,9 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                     Err(con::CON_AUTHORIZATION_EXPIRED),
                 )),
                 AuthState::Approved => {
-                    if e.device(&a.node_id)
-                        .is_some_and(|d| d.binding_generation >= a.binding_generation)
+                    if registered_under_another_mk(e, a)
+                        || e.device(&a.node_id)
+                            .is_some_and(|d| d.binding_generation >= a.binding_generation)
                     {
                         return Err(con::CON_OWNER_CONFLICT);
                     }

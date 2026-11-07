@@ -65,6 +65,15 @@ impl Card {
     }
 
     fn create(&self, console_identity: &str, sig: Option<String>) -> serde_json::Value {
+        self.create_at(console_identity, sig, 0)
+    }
+
+    fn create_at(
+        &self,
+        console_identity: &str,
+        sig: Option<String>,
+        floor: u64,
+    ) -> serde_json::Value {
         serde_json::json!({
             "schema": CREATE_SCHEMA,
             "request_id": "rq-card-1",
@@ -72,11 +81,11 @@ impl Card {
             "key_epoch": 1,
             "mk_spki_der_b64": b64(&self.spki, false),
             "request_nonce_b64": b64(&self.nonce, false),
-            "binding_floor": 0,
+            "binding_floor": floor,
             "fingerprint": self.fingerprint(),
             "expected_console_identity": console_identity,
             "requested_actions": ["dev", "observe"],
-            "request_sig_b64": sig.unwrap_or_else(|| self.sign(&request_digest(&self.nonce, 0))),
+            "request_sig_b64": sig.unwrap_or_else(|| self.sign(&request_digest(&self.nonce, floor))),
         })
     }
 
@@ -220,6 +229,26 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
             let (st, body) = ask(get(devices, a)).await.unwrap();
             assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
         }
+
+        // DENY (SEAM-23 §3.4.3, registered under a different MK): the same node under a new key, at the next
+        // generation, is created but never approved without the recovery path, and the registered key stays
+        let impostor = Card::new();
+        assert_eq!(impostor.node, card.node);
+        let (st, body) = ask(post(auths, None, &impostor.create_at(&identity, None, 1))).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let created = val(&body);
+        let dz2 = created["device_authorization_id"].as_str().unwrap().to_owned();
+        let code2 = created["device_code"].as_str().unwrap().to_owned();
+        let other = serde_json::json!({"expected_fingerprint": impostor.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let (st, body) = ask(post(&format!("{auths}/{dz2}/approve"), Some(&admin), &other)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (409, "CON_OWNER_CONFLICT"), "{body}");
+        let (_, body) = ask(post(&format!("{auths}/{dz2}/redeem"), None, &impostor.redeem(&dz2, &code2, 1)))
+            .await
+            .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_PENDING", "{body}");
+        let (st, body) = ask(get(&one, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["fingerprint"], card.fingerprint().as_str());
         server.abort();
     });
     // the registration is durable: the store replays it
