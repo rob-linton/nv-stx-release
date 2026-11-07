@@ -322,6 +322,37 @@ fn preserve_a_full_session_counts_and_tears_down() {
         assert_eq!(x["verdict"], "ok", "the netdev oracle agrees: {x}");
         assert!((x["oracle_ratio"].as_f64().unwrap() - 1.0).abs() < 0.01);
     }
+    // warp's whole output is kept (row 138: the 4000-byte tail could not name the failing call): every warp run's
+    // tail file has a `.full.txt` twin holding the head that the tail lost
+    let raw = b.p(&format!("outbox/{SESSION}/raw"));
+    let tails: Vec<_> = std::fs::read_dir(&raw)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        // a warp run's tail is warp-<tier>-<op>-<size>-c<conc>-<kind>.txt; warp-<verb>-help.txt is the staged --help
+        .filter(|n| {
+            n.starts_with("warp-")
+                && n.ends_with(".txt")
+                && !n.ends_with(".full.txt")
+                && !n.ends_with("-help.txt")
+        })
+        .collect();
+    assert!(!tails.is_empty(), "no warp run in {raw:?}");
+    for t in &tails {
+        let tail = std::fs::read_to_string(raw.join(t)).unwrap();
+        let full =
+            std::fs::read_to_string(raw.join(t.replace(".txt", ".full.txt"))).unwrap_or_default();
+        assert!(!tail.contains("STUB-DEBUG-HEAD"), "{t}: the tail is cut");
+        assert!(
+            full.starts_with("STUB-DEBUG-HEAD") && full.ends_with(&tail),
+            "{t}: full output not kept"
+        );
+    }
+    assert!(
+        l["steps"].as_array().map_or(true, |s| !s
+            .iter()
+            .any(|x| x["id"].as_str().unwrap_or("").ends_with(".full-output"))),
+        "{l}"
+    );
     assert!(steps(&l, "stop").is_empty(), "{l}");
     // every guarded run counted or ended by itself as planned
     for g in steps(&l, "guard") {
