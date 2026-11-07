@@ -396,6 +396,9 @@ async fn a_dropped_stream_is_cancelled_and_drains() {
         .await
         .unwrap();
     }
+    // let the four read workers take the four windows, so all of them are being read when the handle drops (a window
+    // the read stage takes only after the drop is never read: `deny_a_dead_streams_queued_window_is_never_read`)
+    tokio::time::sleep(Duration::from_millis(1)).await;
     drop(a);
     assert!(
         pos(&log, "pin1").is_none(),
@@ -407,7 +410,12 @@ async fn a_dropped_stream_is_cancelled_and_drains() {
     );
     tokio::time::sleep(Duration::from_millis(400)).await;
     let pin_at = pos(&log, "pin1").expect("released after the drain");
-    // a window the read stage takes after the drop is never read; every one taken before it drained first
+    for i in 0..4u64 {
+        assert!(
+            pos(&log, &format!("read1.{i}")).is_some(),
+            "window {i} was read"
+        );
+    }
     assert_read_windows_drained_before_pin(&log, 1, &[], pin_at);
     assert!(p.open(Pin(log.clone(), 2)).is_ok());
 }
@@ -433,7 +441,7 @@ async fn deny_a_dead_streams_queued_window_is_never_read() {
     let mut one = p.open(Pin(log.clone(), 1)).unwrap();
     let mut two = p.open(Pin(log.clone(), 2)).unwrap();
     let mut three = p.open(Pin(log.clone(), 3)).unwrap();
-    // queue order y0, x0, y1, x1, z0: one worker holds 1.0, the other fails 2.0 at once and then holds 1.1
+    // queue order 1.0, 2.0, 1.1, 2.1, 3.0: one worker holds 1.0, the other fails 2.0 at once and then holds 1.1
     one.submit(tw(1, 0, 100), false).await.unwrap();
     let bad = TW {
         bad: true,
