@@ -623,9 +623,9 @@ except ValueError as e:
     future = str(e)
 print(json.dumps({'preserve': go(['minio', 'nvstx'], False), 'minio_only': go(['minio'], False),
                   'deny': go(['minio', 'nvstx'], True),
-                  'fits_75': go(['minio', 'nvstx'], False, cap_min=75),
-                  'late_75': go(['minio', 'nvstx'], False, cap_min=75, cap_start=-1200.0),
-                  'short_60': go(['minio', 'nvstx'], False, cap_min=60), 'future': future}))"#;
+                  'fits_90': go(['minio', 'nvstx'], False, cap_min=90),
+                  'late_90': go(['minio', 'nvstx'], False, cap_min=90, cap_start=-1200.0),
+                  'short_75': go(['minio', 'nvstx'], False, cap_min=75), 'future': future}))"#;
     let r = py(&code.replace("D_PATH", &format!("{d:?}")));
     let m = 64 << 20;
     let p = &r["preserve"];
@@ -665,25 +665,27 @@ print(json.dumps({'preserve': go(['minio', 'nvstx'], False), 'minio_only': go(['
             .contains(&json!("cap watchdog")),
         "{r}"
     );
-    // Feasibility: §4's work (L 2 + GET 11.6 × 2 + PUT 19.3 = 44.5 min) above the 20 min closing reserve.
-    // PRESERVE: a 75 min cap counted from the driver's start leaves 55 min, so Step P runs.
-    assert_eq!(r["fits_75"]["calls"].as_array().unwrap().len(), 4, "{r}");
-    assert_eq!(r["fits_75"]["nodata"], Value::Null, "{r}");
-    // DENY: the same cap counted from a launch 20 min earlier (`cap_start_unix`) leaves 35 min, and a 60 min cap from
-    // the driver's start leaves 40: nothing timed runs, and the session is NoData with the figures.
-    for k in ["late_75", "short_60"] {
+    // Feasibility: §4's work (L 2 + (GET 11.6 + a GET re-run 11.6) × 2 + PUT 19.3 = 67.7 min) above the 20 min
+    // closing reserve. The re-run is budgeted since the Step P session of 7 Nov 2026, whose MinIO GET re-run left no
+    // time for the nv-stx PUT.
+    // PRESERVE: a 90 min cap counted from the driver's start leaves 70 min, so Step P runs.
+    assert_eq!(r["fits_90"]["calls"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["fits_90"]["nodata"], Value::Null, "{r}");
+    // DENY: the same cap counted from a launch 20 min earlier (`cap_start_unix`) leaves 50 min, and a 75 min cap from
+    // the driver's start leaves 55: nothing timed runs, and the session is NoData with the figures.
+    for k in ["late_90", "short_75"] {
         assert_eq!(r[k]["calls"], json!([]), "{k}: {r}");
         let why = r[k]["nodata"].as_str().unwrap_or_default();
         assert!(
-            why.starts_with("Step P does not fit the cap") && why.contains("44.5 min needed"),
+            why.starts_with("Step P does not fit the cap") && why.contains("67.7 min needed"),
             "{k}: {r}"
         );
     }
     assert!(
-        r["late_75"]["nodata"]
+        r["late_90"]["nodata"]
             .as_str()
             .unwrap()
-            .contains("35.0 min left"),
+            .contains("50.0 min left"),
         "{r}"
     );
     // A cap start in the future would lengthen the cap: refused.
