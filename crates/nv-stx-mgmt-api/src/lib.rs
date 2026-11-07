@@ -14,6 +14,8 @@ pub mod auth;
 pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
+/// Discovery bodies (SEAM-17 §3.11, §3.25): capabilities, readiness and the served OpenAPI document.
+pub mod discovery;
 pub mod footprint;
 pub mod generated;
 pub mod health;

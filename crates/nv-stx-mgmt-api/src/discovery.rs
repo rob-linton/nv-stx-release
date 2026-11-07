@@ -1,0 +1,393 @@
+//! Discovery bodies (SEAM-17 §3.11, §3.25): `GET /v1/capabilities`, `GET /v1/readiness` and `GET /v1/openapi.json`.
+//!
+//! The types are §3.11's, trimmed to the v1 body S1.6 S6-R4 rules: `Capabilities` has no `core`,
+//! `descriptor_versions`, `admitted_provider_types`, `verification_policy`, `development` or `limits` yet, and
+//! `FeatureStatus` carries `feature_id`, `state` and `stage` only. Readiness has no `features`, `admission`, `profile`
+//! or `journal` member yet. Each comes back as a seam change when its source exists.
+//!
+//! The feature list and the served OpenAPI document are computed here, purely, from two compiled inputs: the coverage
+//! manifest (`schemas/openapi/coverage-manifest.json`) and [`ROUTES`]. A feature is reported only when one of its
+//! operations is a registry row; it is `implemented-unqualified` when one of those rows is served (not `Reserved`),
+//! and `planned` when every one of them is `Reserved` (INV-MGT-34). The served document is the committed generated
+//! one without the operations whose row is `Reserved` or whose feature is `planned` (§3.25 "Served document").
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::meta::{AuthorityScopeWire, Rfc3339Millis};
+use crate::route::{ROUTES, RouteClass};
+
+/// `GET /v1/capabilities`.
+pub const CAPABILITIES_PATH: &str = "/v1/capabilities";
+/// `GET /v1/readiness`.
+pub const READINESS_PATH: &str = "/v1/readiness";
+/// `GET /v1/openapi.json`.
+pub const OPENAPI_PATH: &str = "/v1/openapi.json";
+
+/// The committed coverage manifest (SEAM-17 §3.26), compiled in.
+const COVERAGE_MANIFEST: &str = include_str!("../../../schemas/openapi/coverage-manifest.json");
+/// The committed generated OpenAPI document (SEAM-17 §3.25), compiled in.
+const OPENAPI_DOCUMENT: &str =
+    include_str!("../../../schemas/openapi/nv-stx-management.v1.openapi.json");
+
+/// A feature's state (§3.11 `FeatureState`), trimmed to the two states the v1 host derives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FeatureState {
+    /// Every registry row of the feature is `Reserved`: it answers `ERR_FEATURE_PLANNED`.
+    Planned,
+    /// A registry row of the feature is served, without qualification evidence.
+    ImplementedUnqualified,
+}
+
+/// One feature of `/v1/capabilities` (§3.11 `FeatureStatus`, trimmed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureStatus {
+    /// The coverage-manifest key, e.g. `API-B24`.
+    pub feature_id: String,
+    /// Its state on this host.
+    pub state: FeatureState,
+    /// The manifest stage that ships it, e.g. `M0`.
+    pub stage: String,
+}
+
+/// `GET /v1/capabilities` (§3.11 `Capabilities`, trimmed v1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Capabilities {
+    /// The authority that answered.
+    pub authority_scope: AuthorityScopeWire,
+    /// Its ID text (the node ID at node authority).
+    pub authority_id: String,
+    /// `["v1"]`.
+    pub api_versions: Vec<String>,
+    /// The compiled route registry's version (§3.2).
+    pub registry_version: u16,
+    /// The features with a registry row, in manifest order.
+    pub features: Vec<FeatureStatus>,
+}
+
+/// `management` of [`Readiness`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagementReadiness {
+    /// The management host is ready (it answered).
+    pub ready: bool,
+    /// The management listeners this host serves.
+    pub listeners: Vec<String>,
+}
+
+/// `data` of [`Readiness`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataReadiness {
+    /// Data service readiness.
+    pub ready: bool,
+    /// `unconfigured` on an empty host.
+    pub state: String,
+    /// Stable reason codes.
+    pub reasons: Vec<String>,
+}
+
+/// One role of [`Readiness`] (MVP §3 L236: readiness is kept per role).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleReadiness {
+    /// `lb`, `storage` or `kms`.
+    pub role: String,
+    /// The role is assigned to this card.
+    pub assigned: bool,
+    /// The role reported ready.
+    pub ready: bool,
+}
+
+/// `development` of [`Readiness`]: the read-only mode projection (§3.18.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentSummary {
+    /// The SEAM-19 §3.21 mode text, e.g. `production`.
+    pub mode: String,
+    /// The development epoch as a decimal string (starts at 1).
+    pub development_epoch: String,
+}
+
+/// `GET /v1/readiness` (§3.11 `Readiness`, trimmed v1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Readiness {
+    /// The authority that answered.
+    pub authority_scope: AuthorityScopeWire,
+    /// The node ID text.
+    pub node_id: String,
+    /// When the answer was computed.
+    pub as_of: Rfc3339Millis,
+    /// Management readiness.
+    pub management: ManagementReadiness,
+    /// Data-service readiness.
+    pub data: DataReadiness,
+    /// Per-role readiness.
+    pub roles: Vec<RoleReadiness>,
+    /// Installed plugin and provider count.
+    pub installed_count: u32,
+    /// The development-mode projection.
+    pub development: DevelopmentSummary,
+}
+
+impl Readiness {
+    /// The empty, zero-plugin host's answer (§3.11; ADMIN §1.1 L42): management ready, data not ready and
+    /// unconfigured, no role assigned, nothing installed.
+    #[must_use]
+    pub fn empty_host(
+        node_id: String,
+        as_of: Rfc3339Millis,
+        listeners: Vec<String>,
+        development: DevelopmentSummary,
+    ) -> Self {
+        Self {
+            authority_scope: AuthorityScopeWire::Node,
+            node_id,
+            as_of,
+            management: ManagementReadiness {
+                ready: true,
+                listeners,
+            },
+            data: DataReadiness {
+                ready: false,
+                state: "unconfigured".to_owned(),
+                reasons: vec!["no_storage_profile_installed".to_owned()],
+            },
+            roles: ["lb", "storage", "kms"]
+                .into_iter()
+                .map(|role| RoleReadiness {
+                    role: role.to_owned(),
+                    assigned: false,
+                    ready: false,
+                })
+                .collect(),
+            installed_count: 0,
+            development,
+        }
+    }
+}
+
+/// Why a compiled input does not parse (a build defect; the route answers `ERR_INTERNAL`, never an empty list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveryError;
+
+/// The features of `manifest` (a coverage-manifest JSON text) that have an operation in `routes`, with the state the
+/// rows give them (module doc).
+///
+/// # Errors
+/// [`DiscoveryError`] when the manifest is not JSON with a `features` array.
+pub fn features_of(
+    manifest: &str,
+    routes: &[crate::route::RouteSpec],
+) -> Result<Vec<FeatureStatus>, DiscoveryError> {
+    let m: Value = serde_json::from_str(manifest).map_err(|_| DiscoveryError)?;
+    let feats = m
+        .get("features")
+        .and_then(Value::as_array)
+        .ok_or(DiscoveryError)?;
+    let mut out = Vec::new();
+    for f in feats {
+        let id = f
+            .get("feature_id")
+            .and_then(Value::as_str)
+            .ok_or(DiscoveryError)?;
+        let ops: BTreeSet<&str> = f
+            .get("operations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let rows: Vec<_> = routes
+            .iter()
+            .filter(|r| ops.contains(r.operation.0))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let served = rows
+            .iter()
+            .any(|r| !matches!(r.class, RouteClass::Reserved { .. }));
+        out.push(FeatureStatus {
+            feature_id: id.to_owned(),
+            state: if served {
+                FeatureState::ImplementedUnqualified
+            } else {
+                FeatureState::Planned
+            },
+            stage: f
+                .get("stage")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// The compiled manifest's features against [`ROUTES`].
+///
+/// # Errors
+/// [`DiscoveryError`] when the compiled manifest does not parse.
+pub fn features() -> Result<Vec<FeatureStatus>, DiscoveryError> {
+    features_of(COVERAGE_MANIFEST, ROUTES)
+}
+
+/// `GET /v1/capabilities` at node authority for `node_id` (its SEAM-02 text).
+///
+/// # Errors
+/// [`DiscoveryError`] when the compiled manifest does not parse.
+pub fn node_capabilities(node_id: String) -> Result<Capabilities, DiscoveryError> {
+    Ok(Capabilities {
+        authority_scope: AuthorityScopeWire::Node,
+        authority_id: node_id,
+        api_versions: vec!["v1".to_owned()],
+        registry_version: crate::route::REGISTRY_VERSION,
+        features: features()?,
+    })
+}
+
+/// `document` (an OpenAPI JSON text) without the operations whose `x-nv-stx-route-class` is `Reserved`, that carry
+/// an `x-nv-stx-stage`, or whose `x-nv-stx-feature` is in `planned`; a path left with no operation is dropped.
+///
+/// # Errors
+/// [`DiscoveryError`] when the document is not JSON with a `paths` object.
+pub fn served_document_of(
+    document: &str,
+    planned: &BTreeSet<String>,
+) -> Result<Value, DiscoveryError> {
+    const METHODS: [&str; 7] = ["get", "put", "post", "delete", "patch", "head", "options"];
+    let mut doc: Value = serde_json::from_str(document).map_err(|_| DiscoveryError)?;
+    let paths = doc
+        .get_mut("paths")
+        .and_then(Value::as_object_mut)
+        .ok_or(DiscoveryError)?;
+    for item in paths.values_mut() {
+        let Some(item) = item.as_object_mut() else {
+            return Err(DiscoveryError);
+        };
+        item.retain(|k, op| {
+            if !METHODS.contains(&k.as_str()) {
+                return true;
+            }
+            let reserved = op.get("x-nv-stx-route-class").and_then(Value::as_str)
+                == Some("Reserved")
+                || op.get("x-nv-stx-stage").is_some();
+            let feature_planned = op
+                .get("x-nv-stx-feature")
+                .and_then(Value::as_str)
+                .is_some_and(|f| planned.contains(f));
+            !(reserved || feature_planned)
+        });
+    }
+    paths.retain(|_, item| {
+        item.as_object()
+            .is_some_and(|o| o.keys().any(|k| METHODS.contains(&k.as_str())))
+    });
+    Ok(doc)
+}
+
+/// `GET /v1/openapi.json`: the committed document filtered to this host's non-planned operations.
+///
+/// # Errors
+/// [`DiscoveryError`] when a compiled input does not parse.
+pub fn served_document() -> Result<Value, DiscoveryError> {
+    let planned = features()?
+        .into_iter()
+        .filter(|f| f.state == FeatureState::Planned)
+        .map(|f| f.feature_id)
+        .collect();
+    served_document_of(OPENAPI_DOCUMENT, &planned)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // test module; SEAM-01 §3.11
+    use super::*;
+
+    #[test]
+    fn features_follow_the_rows() {
+        let f = features().unwrap();
+        let state = |id: &str| f.iter().find(|x| x.feature_id == id).map(|x| x.state);
+        assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
+        assert_eq!(state("API-B28"), Some(FeatureState::Planned));
+        // a manifest feature with no registry row is not reported
+        assert_eq!(state("API-B01"), None);
+        // every reported feature has a row, and every row's feature is reported
+        for r in ROUTES {
+            assert!(f.iter().any(|x| x.feature_id == r.feature), "{}", r.feature);
+        }
+        let m = r#"{"features":[{"feature_id":"F","stage":"M1","operations":["operations.list"]},
+            {"feature_id":"G","stage":"M0","operations":["operations.list","me.get"]}]}"#;
+        assert_eq!(
+            features_of(m, ROUTES).unwrap(),
+            vec![
+                FeatureStatus {
+                    feature_id: "F".to_owned(),
+                    state: FeatureState::Planned,
+                    stage: "M1".to_owned()
+                },
+                FeatureStatus {
+                    feature_id: "G".to_owned(),
+                    state: FeatureState::ImplementedUnqualified,
+                    stage: "M0".to_owned()
+                },
+            ]
+        );
+        assert_eq!(features_of("[]", ROUTES), Err(DiscoveryError));
+    }
+
+    #[test]
+    fn the_served_document_has_every_served_row_and_no_reserved_one() {
+        let doc = served_document().unwrap();
+        for r in ROUTES {
+            let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
+            if matches!(r.class, RouteClass::Reserved { .. }) {
+                assert!(op.is_null(), "{} is Reserved", r.operation.0);
+            } else {
+                assert_eq!(op["operationId"], r.operation.0);
+            }
+        }
+        // a path whose only operation is Reserved is dropped, not left empty
+        assert!(doc["paths"].get("/v1/operations").is_none());
+        assert_eq!(doc["openapi"], "3.1.0");
+    }
+
+    #[test]
+    fn a_planned_feature_is_filtered_by_feature_too() {
+        let d = r#"{"paths":{"/a":{"get":{"x-nv-stx-feature":"P"},"post":{"x-nv-stx-feature":"Q"}},
+            "/b":{"parameters":[],"get":{"x-nv-stx-feature":"P"}}}}"#;
+        let planned = BTreeSet::from(["P".to_owned()]);
+        let v = served_document_of(d, &planned).unwrap();
+        assert!(v["paths"]["/a"].get("get").is_none());
+        assert!(v["paths"]["/a"].get("post").is_some());
+        assert!(v["paths"].get("/b").is_none(), "only parameters left");
+    }
+
+    #[test]
+    fn the_empty_host_readiness_body() {
+        let r = Readiness::empty_host(
+            "nd_x".to_owned(),
+            Rfc3339Millis::from_unix_millis(0).unwrap(),
+            vec!["agent.mgmt".to_owned()],
+            DevelopmentSummary {
+                mode: "production".to_owned(),
+                development_epoch: "1".to_owned(),
+            },
+        );
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["authority_scope"], "node");
+        assert_eq!(v["management"]["ready"], true);
+        assert_eq!(v["data"]["ready"], false);
+        assert_eq!(v["data"]["state"], "unconfigured");
+        assert_eq!(v["roles"].as_array().unwrap().len(), 3);
+        assert_eq!(v["as_of"], "1970-01-01T00:00:00.000Z");
+        assert_eq!(serde_json::from_value::<Readiness>(v).unwrap(), r);
+    }
+}

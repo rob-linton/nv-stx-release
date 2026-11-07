@@ -39,11 +39,15 @@ use nv_stx_auth::local::{
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, VerifiedSession};
 use nv_stx_errors::{ErrorCode, auz, err};
-use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginRequest, ME_PATH, MeView, SESSIONS_PATH};
+use std::sync::LazyLock;
+
+use nv_stx_mgmt_api::auth::{LoginRequest, MeView, SESSIONS_PATH};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
-use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
-use nv_stx_mgmt_api::health::{HEALTH_PATH, HealthStatus, HealthView};
+use nv_stx_mgmt_api::discovery;
+use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
+use nv_stx_mgmt_api::meta::AuthorityScopeWire;
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
+use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_types::id::{CredentialId, RealmId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -414,20 +418,103 @@ async fn route<S: AsyncRead + Unpin>(
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
     };
-    match (rq.method.as_str(), rq.target.as_str()) {
-        ("GET", ME_PATH) => me(&session, host),
-        // SEAM-17 OD-MGT-27: option (b), any session valid for this listener gets the verdict; no component detail
-        ("GET", HEALTH_PATH) => health(),
-        // EX-D0-11: node inventory, for node.admin only
-        ("GET", FOOTPRINT_PATH) => footprint(&session, host).await,
-        ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host).await,
-        // WP-D0-09 slice 3b (OQ-7): the flat binding view, for node.admin only
-        ("GET", t) if t.starts_with(console::CONSOLE_BINDINGS_ITEM_PREFIX) => {
-            console::view_route(t, &session, host)
-        }
-        // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
-        _ => Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+    // SEAM-17 INV-MGT-05: only a compiled registry row is served; (method, target) is matched segment by segment
+    // SEAM-20 INV-ERR-06: no row is the concealed not_found, for a verified caller only
+    let concealed = || Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    // the path without its query, so a query string never ends up inside a bound parameter (never percent-decoded)
+    let path = rq
+        .target
+        .split_once('?')
+        .map_or(rq.target.as_str(), |(p, _)| p);
+    let Some((row, _)) = route::resolve(&rq.method, path) else {
+        return concealed();
+    };
+    // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404
+    if matches!(row.class, RouteClass::Reserved { .. }) {
+        return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
     }
+    match row.operation.0 {
+        "me.get" => me(&session, host),
+        // SEAM-17 OD-MGT-27: option (b), any session valid for this listener gets the verdict; no component detail
+        "discovery.health.get" => health(),
+        // SEAM-17 OD-MGT-27: option (b), every discovery route needs a session (checked above)
+        "discovery.capabilities.get" => capabilities(host),
+        "discovery.readiness.get" => readiness(host),
+        "discovery.openapi.get" => openapi(),
+        // EX-D0-11: node inventory, for node.admin only
+        "system.footprint.get" => footprint(&session, host).await,
+        "auth.sessions.delete_current" => logout(&session, host).await,
+        // WP-D0-09 slice 3b (OQ-7): the flat binding view, for node.admin only
+        "system.console_bindings.get" => console::view_route(path, &session, host),
+        // the rows served before this point (login, uploads, console registration) and the LocalOnly rows, which
+        // exist only on agent.mgmt.local (SEAM-17 §3.1), are not routes of this listener
+        _ => concealed(),
+    }
+}
+
+/// The compiled discovery features, computed once from the coverage manifest and `ROUTES` (`None`: a build defect).
+static FEATURES: LazyLock<Option<Vec<discovery::FeatureStatus>>> =
+    LazyLock::new(|| discovery::features().ok());
+
+/// The served OpenAPI document, built once (`None`: a build defect).
+static OPENAPI: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
+    discovery::served_document()
+        .ok()
+        .and_then(|v| serde_json::to_vec(&v).ok())
+});
+
+/// `GET /v1/capabilities` (SEAM-17 §3.11, S6-R4): node authority, this node, the compiled features. Not permission to
+/// invoke anything (ADMIN §3 L95).
+fn capabilities(host: &ClaimHost) -> Answer {
+    let internal = || Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    // never an empty feature list for a manifest that did not parse (SEAM-20 INV-ERR-09)
+    let Some(features) = FEATURES.as_ref() else {
+        return internal();
+    };
+    let body = discovery::Capabilities {
+        authority_scope: AuthorityScopeWire::Node,
+        authority_id: host.node.to_text(),
+        api_versions: vec!["v1".to_owned()],
+        registry_version: nv_stx_mgmt_api::REGISTRY_VERSION,
+        features: features.clone(),
+    };
+    serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
+}
+
+/// `GET /v1/readiness` (SEAM-17 §3.11, S6-R4): the zero-plugin host is management-ready and data-not-ready
+/// (INV-MGT-02). Mode and epoch come from the development state machine, and read `production`/`1` without one.
+fn readiness(host: &ClaimHost) -> Answer {
+    let internal = || Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    let development = host.devmode.as_ref().map_or_else(
+        || discovery::DevelopmentSummary {
+            mode: "production".to_owned(),
+            development_epoch: "1".to_owned(),
+        },
+        |d| {
+            let s = d.state();
+            discovery::DevelopmentSummary {
+                mode: s.mode.as_str().to_owned(),
+                development_epoch: s.epoch.get().to_string(),
+            }
+        },
+    );
+    let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
+    if host.devmode.is_some() {
+        listeners.push("agent.admin.local".to_owned());
+    }
+    let Ok(as_of) = host.wall(host.now_ms()) else {
+        return internal();
+    };
+    let body = discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development);
+    serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
+}
+
+/// `GET /v1/openapi.json` (SEAM-17 §3.25): the committed document without the planned operations.
+fn openapi() -> Answer {
+    OPENAPI.as_ref().map_or_else(
+        || Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        |b| Answer::Json(200, b.clone()),
+    )
 }
 
 /// The code a session refusal renders: a dependency failure is 503, everything else the 401 of its own code.
