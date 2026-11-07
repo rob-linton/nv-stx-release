@@ -410,6 +410,13 @@ const POOL_BUF: usize = HEADER_LEN + 64 * 1024 + 1;
 /// buffer of exactly its length, as before: allocating it is cheap, and a queued one never holds a 64 KiB buffer.
 const POOL_MIN: usize = 4 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// What the last [`RecvPool::give`] on this thread kept, exactly as it was before `clear` (a copy), so a test reads
+    /// what the real hand-over left (removing the wipe from `give` fails it).
+    pub(crate) static GIVEN: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl RecvPool {
     fn new() -> RecvPool {
         RecvPool {
@@ -433,12 +440,19 @@ impl RecvPool {
         }
     }
 
-    /// Takes back a buffer whose frame has had its wipe (the caller's duty, SEAM-08 INV-RPC-19); one under
-    /// [`POOL_MIN`], or one over [`POOL_MAX`], is freed.
+    /// Takes back a buffer; one under [`POOL_MIN`], or one over [`POOL_MAX`], is freed. A session's exec streams carry
+    /// requests of every principal and namespace (the `ExecPool`), so a buffer is zeroed over its whole length before
+    /// it is kept, whatever its frame was: a payload frame (`WindowPosted`, which its `Body` does not wipe) included.
+    /// The next frame's reader sees only what its own packet wrote anyway (the reader receives into the spare capacity
+    /// of an empty buffer, and this crate reads no byte past a `Vec`'s length); this wipe is the cross-owner clear.
     pub(crate) fn give(&self, mut v: Vec<u8>) {
         if v.capacity() < POOL_MIN {
             return;
         }
+        // SEAM-09 INV-TR-05: a buffer that held one stream's bytes is cleared before any other stream can be handed it
+        v.as_mut_slice().zeroize();
+        #[cfg(test)]
+        GIVEN.with(|g| *g.borrow_mut() = Some(v.clone()));
         v.clear();
         if let Ok(mut f) = self.free.lock()
             && f.len() < POOL_MAX
