@@ -1169,3 +1169,141 @@ fn channel_renew_previous_window_ends_at_old_not_after_and_protocol_violations_c
         );
     });
 }
+
+/// WP-D1-01 T5c (SEAM-23 §3.6.2, §3.7.3): an administrator's credential revoke and device removal, end to end.
+///
+/// - DENY (each leaves the device registered and its session up): no credential or a node's token is 401; a session
+///   under `must_change` is 403 `AUZ_DENIED`; an unknown device is the concealed 404; a revoke without `{reason}` or a
+///   DELETE with a body is `ERR_MALFORMED_MESSAGE`.
+/// - ALLOW: revoke answers `revoked`; the live session gets `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` and closes; a new
+///   channel is 409 `CON_CREDENTIAL_REVOKED`; a repeat writes nothing. Remove answers `removed` with the same session
+///   and channel effects; revoking a removed device leaves it removed. One `con.binding.revoked` and one
+///   `con.binding.removed` audit record, naming the node and the administrator.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() {
+    rt().block_on(async {
+        let b = bed("chan-revoke").await;
+        // long enough that a session idles through the HTTP calls between its frames
+        b.console.channels.set_heartbeat_ms(2_000);
+        let a = Card::new(&b.console, 0x61, 1);
+        let r = Card::new(&b.console, 0x62, 1);
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let cr = h2_client(&b.server_cert, r.certified(r.chain.clone()));
+        let (_, sa, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut sa = sa.unwrap();
+        handshake(&mut sa, &hello(&a, b.console_id, 1, BINDING)).await;
+        let (_, sr, _) = open(&cr, b.addr, &r.node, 1).await.unwrap();
+        let mut sr = sr.unwrap();
+        handshake(&mut sr, &hello(&r, b.console_id, 1, BINDING)).await;
+        let http = |req: String| ask(&b.http, b.addr, req);
+        let call = |method: &str, path: &str, token: Option<&str>, body: &str| {
+            let auth = token.map_or_else(String::new, |t| format!("authorization: Bearer {t}\r\n"));
+            format!(
+                "{method} {path} HTTP/1.1\r\nhost: localhost\r\n{auth}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let devices = "/v1/system/registered-devices";
+        let revoke_a = format!("{devices}/{}/credentials/revoke", a.node.to_text());
+        let remove_r = format!("{devices}/{}", r.node.to_text());
+        let reason = r#"{"reason":"card retired"}"#;
+        let token = b.token.as_str();
+        let node = super::node_token();
+        let (_, me) = http(format!("GET /v1/me HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"))
+            .await
+            .unwrap();
+        let admin_id = nv_stx_types::id::PrincipalId::parse_text(
+            serde_json::from_str::<serde_json::Value>(&me).unwrap()["principal_id"].as_str().unwrap(),
+        )
+        .unwrap();
+
+        // DENY: no credential or a node's token, on both routes
+        for t in [None, Some(node.as_str())] {
+            let (st, body) = http(call("POST", &revoke_a, t, reason)).await.unwrap();
+            assert_eq!((st, detail_code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+            let (st, body) = http(call("DELETE", &remove_r, t, "")).await.unwrap();
+            assert_eq!((st, detail_code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        // DENY: a session under must_change
+        b.console.store().set_must_change(admin_id, true).unwrap();
+        let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (403, "AUZ_DENIED"), "{body}");
+        let (st, body) = http(call("DELETE", &remove_r, Some(token), "")).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (403, "AUZ_DENIED"), "{body}");
+        b.console.store().set_must_change(admin_id, false).unwrap();
+        // DENY: malformed bodies and an unknown device
+        let (_, body) = http(call("POST", &revoke_a, Some(token), "{}")).await.unwrap();
+        assert_eq!(detail_code(&body), "ERR_MALFORMED_MESSAGE", "{body}");
+        let (_, body) = http(call("DELETE", &remove_r, Some(token), reason)).await.unwrap();
+        assert_eq!(detail_code(&body), "ERR_MALFORMED_MESSAGE", "{body}");
+        let unknown = NodeId::from_bytes([0x63; 16]).unwrap().to_text();
+        let (st, _) = http(call("POST", &format!("{devices}/{unknown}/credentials/revoke"), Some(token), reason))
+            .await
+            .unwrap();
+        assert_eq!(st, 404);
+        let (st, _) = http(call("DELETE", &format!("{devices}/{unknown}"), Some(token), "")).await.unwrap();
+        assert_eq!(st, 404);
+        // ... and both devices are still registered with their sessions up
+        for (card, s) in [(&a, &mut sa), (&r, &mut sr)] {
+            let (item, _) = views(&b.http, b.addr, token, &card.node).await;
+            assert_eq!(item["state"], "registered", "{item}");
+            s.send(FrameType::Ping, b"still-up");
+            let (fh, _) = s.next_non_ping().await.expect("PONG");
+            assert_eq!(fh.frame_type, FrameType::Pong);
+        }
+
+        // DENY (review HIGH-1): a stream admitted before the revoke whose HELLO comes after it never becomes a session
+        let q = Card::new(&b.console, 0x64, 1);
+        let cq = h2_client(&b.server_cert, q.certified(q.chain.clone()));
+        let (st, sq, _) = open(&cq, b.addr, &q.node, 1).await.unwrap();
+        assert_eq!(st, 200);
+        let mut sq = sq.unwrap();
+        let revoke_q = format!("{devices}/{}/credentials/revoke", q.node.to_text());
+        let (st, body) = http(call("POST", &revoke_q, Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        sq.send(FrameType::Hello, &hello(&q, b.console_id, 1, BINDING).encode().unwrap());
+        let e = tokio::time::timeout(Duration::from_secs(3), sq.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (item, _) = views(&b.http, b.addr, token, &q.node).await;
+        assert_eq!(item["channel"]["state"], "disconnected", "{item}");
+
+        // ALLOW: revoke A; its session is ended with CON_CREDENTIAL_REVOKED and its channel refused from then on
+        let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "revoked");
+        let e = tokio::time::timeout(Duration::from_secs(3), sa.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (st, _, body) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (409, "CON_CREDENTIAL_REVOKED"));
+        let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "a repeat revoke: {body}");
+
+        // ALLOW: remove R; the same session and channel effects; a revoke afterwards leaves it removed
+        let (st, body) = http(call("DELETE", &remove_r, Some(token), "")).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "removed");
+        let e = tokio::time::timeout(Duration::from_secs(3), sr.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (st, _, body) = open(&cr, b.addr, &r.node, 1).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (409, "CON_CREDENTIAL_REVOKED"));
+        let (st, body) = http(call("POST", &format!("{remove_r}/credentials/revoke"), Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "removed");
+        let (st, _) = http(call("DELETE", &remove_r, Some(token), "")).await.unwrap();
+        assert_eq!(st, 200, "a repeat remove");
+
+        // the audit: exactly one record per change, naming the node and the administrator
+        let audit = b.console.store().read(|e| e.audit.clone()).unwrap();
+        let of = |kind: &str| audit.iter().filter(|x| x.kind == kind).cloned().collect::<Vec<_>>();
+        let (revoked, removed) = (of("con.binding.revoked"), of("con.binding.removed"));
+        assert_eq!(revoked.len(), 2, "A and Q: {audit:?}");
+        assert_eq!(removed.len(), 1, "{audit:?}");
+        assert_eq!(revoked[0].node_id.as_deref(), Some(q.node.to_text().as_str()));
+        assert_eq!(revoked[1].node_id.as_deref(), Some(a.node.to_text().as_str()));
+        assert_eq!(removed[0].node_id.as_deref(), Some(r.node.to_text().as_str()));
+        for x in revoked.iter().chain(&removed) {
+            assert_eq!(x.principal.as_deref(), Some(admin_id.to_text().as_str()));
+        }
+    });
+}

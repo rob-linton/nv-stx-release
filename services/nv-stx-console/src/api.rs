@@ -522,6 +522,12 @@ async fn route<S: AsyncRead + Unpin>(
         .strip_prefix(grants::ENROLLMENT_GRANTS_PATH)
         .and_then(|r| r.strip_prefix('/'));
     let grant_item = grant_rest.filter(|g| !g.is_empty() && !g.contains('/'));
+    let device_revoke = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix("/credentials/revoke"))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
     let registry_query = head
         .target
         .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
@@ -583,6 +589,27 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(None, console),
         ("GET", _) if registry_query.is_some() => enroll::devices(registry_query, console),
+        // §3.7.3 removal and §3.6.2 revocation (console:devices.admin)
+        ("DELETE", _) if device.is_some() => {
+            enroll::end_management(
+                device.unwrap_or_default(),
+                enroll::EndManagement::Remove,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("POST", _) if device_revoke.is_some() => {
+            enroll::end_management(
+                device_revoke.unwrap_or_default(),
+                enroll::EndManagement::Revoke,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
         // §11 PATCH of labels and groups (console:devices.admin), If-Match required
         ("PATCH", _) if device.is_some() => {
             enroll::patch_device(

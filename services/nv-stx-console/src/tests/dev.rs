@@ -70,6 +70,7 @@ pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         labels: std::collections::BTreeMap::new(),
         groups: Vec::new(),
         revision: 0,
+        revoked_credential_floor: 0,
     }
 }
 

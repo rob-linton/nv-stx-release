@@ -49,10 +49,10 @@ use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::channel::{ChannelView, Channels};
-use super::{Answer, Console, entropy, grants};
+use super::{Answer, Console, channel, entropy, grants};
 use crate::store::{
-    AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, Rec, RegisteredDevice,
-    TxnError, role_name,
+    AuditRecord, AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, Rec,
+    RegisteredDevice, TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -1111,6 +1111,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         labels: previous.map(|p| p.labels.clone()).unwrap_or_default(),
                         groups: previous.map(|p| p.groups.clone()).unwrap_or_default(),
                         revision: previous.map_or(0, |p| p.revision().saturating_add(1)),
+                        revoked_credential_floor: 0,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1293,6 +1294,101 @@ pub(crate) async fn patch_device(
                 f.revision = d.revision,
                 "console: registered device labels or groups changed"
             );
+            json(200, &device_view(&d, &console.channels))
+        }
+        Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// Which administrator action ends a device's management (§3.6.2, §3.7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndManagement {
+    /// `POST …/{device_id}/credentials/revoke`: every issued generation revoked, state `revoked`.
+    Revoke,
+    /// `DELETE …/{device_id}`: revoked if not already, then a `removed` tombstone (node, `MK`, generations and floor
+    /// kept; the card's data is never touched).
+    Remove,
+}
+
+/// The revoke and remove routes (§3.6.2, §3.7.3; `console:devices.admin`). The session must be unrestricted and not
+/// under `must_change`. Revoke takes `{reason}` (at most 256 bytes, not stored); remove takes no body. The record, its
+/// floor (the highest credential generation issued) and one `con.binding.revoked` / `con.binding.removed` audit
+/// record are one durable batch; then a live session of the device gets `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` and
+/// closes, and the channel refuses it from then on. A repeat (revoking a revoked or removed device, removing a removed
+/// one) answers the view and writes nothing. Answers the device's view.
+pub(crate) async fn end_management(
+    node_id: &str,
+    action: EndManagement,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if let Err(code) = grants::admit(session, console) {
+        return Answer::Problem(code, None);
+    }
+    let body_ok = match action {
+        EndManagement::Revoke => parse::<DenyRequest>(body).is_some_and(|r| r.reason.len() <= 256),
+        EndManagement::Remove => body.is_empty(),
+    };
+    if !body_ok {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let (c, node_id, by, now) = (
+        Arc::clone(console),
+        node_id.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(d) = e.device(&node_id) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            let (state, kind) = match action {
+                EndManagement::Revoke => (channel::REVOKED, "con.binding.revoked"),
+                EndManagement::Remove => (channel::REMOVED, "con.binding.removed"),
+            };
+            let repeat = d.state == state
+                || (action == EndManagement::Revoke && d.state == channel::REMOVED);
+            if repeat {
+                return Ok((Vec::new(), (d.clone(), false)));
+            }
+            let next = RegisteredDevice {
+                state: state.to_owned(),
+                revoked_credential_floor: d.revoked_credential_floor.max(d.credential_generation),
+                // nothing earlier stays admissible
+                previous_credential_generation: None,
+                previous_leaf_sha256_hex: None,
+                overlap_until_unix_ms: None,
+                ..d.clone()
+            };
+            let audit = Rec::Audit(AuditRecord {
+                kind: kind.to_owned(),
+                at_unix_ms: now,
+                principal: Some(by.clone()),
+                grant: None,
+                device_authorization: None,
+                node_id: Some(next.node_id.clone()),
+                outcome: format!("credential_generation<={}", next.revoked_credential_floor),
+            });
+            Ok((vec![Rec::Device(next.clone()), audit], (next, true)))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok((d, written))) => {
+            // after the batch is durable: the live session, if any, is ended (a repeat ends one opened since, too)
+            console.channels.revoke(&d.node_id);
+            if written {
+                tracing::info!(
+                    f.node_id = %d.node_id,
+                    f.principal_id = %session.principal_id.to_text(),
+                    f.state = %d.state,
+                    f.revoked_credential_floor = d.revoked_credential_floor,
+                    "console: device management ended"
+                );
+            }
             json(200, &device_view(&d, &console.channels))
         }
         Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
