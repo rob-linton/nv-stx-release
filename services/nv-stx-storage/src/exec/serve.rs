@@ -1803,8 +1803,8 @@ impl SessionExec {
                             .host
                             .rt
                             .block_on(self.host.reads.guards_current(h, &scope, set));
-                        // part of the view's read, in its snapshot (no span class of its own)
-                        t.end("cp019.view", r.is_ok());
+                        // in the view's snapshot, its own span class (D37 item C (b) step 2: the cost split from the view)
+                        t.end("cp019.guards", r.is_ok());
                         r
                     }
                     // an undecodable carried set has no digest either, so step 6 refuses it as stale
@@ -1818,7 +1818,11 @@ impl SessionExec {
             PilotView::new(v, carried_guard_digest(&d.policy_guards)).with_live_guards(live_guards)
         });
         let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
-        let admitted = match admit(&mut self.session, authority, env, d, kind, received_at) {
+        // D37 item C (b) step 2: admission (SEAM-14 §3.15 steps 1-7) timed on its own, for the PUT split
+        let t = super::spans::Timer::start();
+        let admission = admit(&mut self.session, authority, env, d, kind, received_at);
+        t.end("exec.admit", admission.is_ok());
+        let admitted = match admission {
             Ok(Admission::New(a)) => *a,
             // PILOT: a duplicate does not attach to the running execution yet
             Ok(Admission::Duplicate(_)) => {

@@ -1728,6 +1728,19 @@ AUZ_POLICY_CHANGED, fail closed). On AUZ_POLICY_CHANGED, or on any refusal decid
 the slot and runs authz once more, uncached; only that fresh decision may refuse. No other operation reads the cache.
 INV-AUZ-29.
 
+[PROPOSED] (1.0, D37 item C (b) step 2) PutObject also reads the cache. That is sound because storage step 6 rereads the
+PUT `Dispatch`'s carried guard pairs and compares its policy generation, in the snapshot it admits the `Dispatch` from
+(§3.15 "Holder step 6, in order" items 2-4; nv-stx-storage since #1159). A moved pair or generation is
+`AUZ_STALE_GENERATION` (`STALE_GENERATION`), before `Accepted`, so no body byte has been read and no `100 Continue` sent.
+- On that refusal of a PUT decided from a cached answer, the lb drops the bucket's slots and runs authz once more,
+  uncached. A cache miss still takes §3.12's hinted #2.
+- The lb relays the PUT again only if that fresh decision allows, and only once. A second stale refusal is the answer.
+- A stale refusal after `Accepted` (the publication re-run) is never re-decided.
+- Freshness never rests on the lb's cache, so the same holds for two lbs and across an lb restart: storage checks every
+  PUT's guards against TiKV.
+- A revoke landing after step 6, mid-body, is caught only by G2 at publication (SEAM-05; CP-019's `PolicyGuards`
+  guard is owed), as before this cache.
+
 #### 3.11.2 Swapping providers (0.14)
 
 [PROPOSED] (INV-AUZ-63, CT-AUZ-65).
