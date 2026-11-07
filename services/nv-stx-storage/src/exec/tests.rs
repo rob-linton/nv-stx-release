@@ -2350,7 +2350,9 @@ fn a_put_is_refused_before_accepted_when_its_guards_moved_or_their_reread_failed
 
 /// D37 item C (b) step 1: which `Dispatch` kinds this worker re-reads the carried guards for (serve.rs, the one
 /// selection `dispatch_traced` uses). PRESERVE: a PutObject and an unresolved GET are re-read. DENY of the widening: a
-/// resolved GET (its lb ResolveRead rechecked them), a DELETE and no target are not.
+/// resolved GET (its lb ResolveRead rechecked them), a DELETE and no target are not. `serve` exists in a
+/// bed-config-source build only.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn the_carried_guards_are_reread_for_a_put_and_an_unresolved_get_only() {
     let kind = |env: &proto::Envelope| match env.body.as_ref() {
