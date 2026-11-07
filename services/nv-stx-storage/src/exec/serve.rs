@@ -253,6 +253,10 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
     /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
     gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+    /// WP-D1-07 task 5 slice 1 (bed `dev-gate` builds only): delivers `object.committed` after each acknowledged
+    /// PutObject ([`ExecHost::with_committed`]); `None` delivers nothing.
+    #[cfg(feature = "dev-gate")]
+    committed: Option<Arc<super::put_admit::Committer>>,
 }
 
 impl ExecHost {
@@ -311,7 +315,17 @@ impl ExecHost {
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             warm,
             gate: super::put_admit::zero_plugin_gate(),
+            #[cfg(feature = "dev-gate")]
+            committed: None,
         }
+    }
+
+    /// WP-D1-07 task 5 slice 1 (bed `dev-gate` builds only): `gate` also receives `object.committed` after each
+    /// acknowledged PutObject, on its own thread (SEAM-16 INV-EXT-24).
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_committed(mut self, gate: Arc<nv_stx_dev_gate::DevGate>) -> Self {
+        self.committed = super::put_admit::Committer::start(gate).map(Arc::new);
+        self
     }
 
     /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host.
@@ -1890,6 +1904,15 @@ impl SessionExec {
                 {
                     tracing::info!(code = %c, "exec: PUT refused by put.admit");
                     return code(status, c);
+                }
+                // WP-D1-07 task 5 slice 1: the event is copied before the PUT runs (only when a peer is configured)
+                // and queued only after its response is built, so nothing it returns can alter that response
+                #[cfg(feature = "dev-gate")]
+                if let Some(c) = self.host.committed.clone() {
+                    let ev = super::put_admit::CommittedEvent::of(&admitted.ctx, t);
+                    let resp = self.put(admitted, scope, io);
+                    c.after(&resp, ev);
+                    return resp;
                 }
                 self.put(admitted, scope, io)
             }

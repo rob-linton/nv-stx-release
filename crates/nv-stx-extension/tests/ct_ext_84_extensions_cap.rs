@@ -430,7 +430,9 @@ fn same_as_prost_result(name: &str, b: &[u8]) {
                 m.outcome.clone().map(|o| o.result),
                 v.outcome.map(|o| o.result),
             ) {
-                (None, None) | (Some(None), Some(None)) => {}
+                (None, None)
+                | (Some(None), Some(None))
+                | (Some(Some(R::Ack(_))), Some(Some(recv::ResultView::Ack))) => {}
                 (Some(Some(R::Decision(d))), Some(Some(recv::ResultView::Decision(x)))) => {
                     assert_eq!((d.kind, d.reason.as_str()), (x.kind, x.reason), "{name}");
                 }

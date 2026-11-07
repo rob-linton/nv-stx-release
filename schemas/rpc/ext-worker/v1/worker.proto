@@ -70,9 +70,22 @@ message MetadataInput {
   string content_type = 2;
 }
 
+// What an `object.committed` observer sees of a committed PutObject (WP-D1-07 task 5 slice 1): the object's
+// identity in its bucket, its length and its request metadata, after publication. No body handle (a `source.read`
+// handle arrives with the job runtime, DEV-2), no version reference yet (the outbox consumer, slice 2). The answer is
+// `Ack` or a `WorkerError`; neither alters the acknowledged PUT (INV-EXT-24).
+message CommittedInput {
+  string bucket = 1;
+  string key = 2;
+  uint64 size = 3;
+  string content_type = 4;
+  map<string, string> user_metadata = 5;
+}
+
 message HookInput {
   oneof input {
     MetadataInput metadata = 1;
+    CommittedInput committed = 2;
   }
 }
 

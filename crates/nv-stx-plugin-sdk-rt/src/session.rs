@@ -15,7 +15,7 @@ use crate::frame::{
     encode_header,
 };
 use crate::proto::{self, has_unknown_critical};
-use crate::{HookEntry, RPC_VERSION};
+use crate::{Handler, HookEntry, RPC_VERSION};
 
 /// A message-oriented, connected socket: one frame per message.
 pub trait Transport {
@@ -193,17 +193,28 @@ impl<T: Transport> WorkerSession<'_, T> {
         self.last_stream = h.stream_id;
         let inv = self.decode::<proto::Invoke>(body)?;
         let code = inv.context.as_ref().map(|c| c.hook).unwrap_or(0);
-        let metadata = match inv.input.and_then(|i| i.input) {
-            Some(proto::hook_input::Input::Metadata(m)) => m,
-            None => return Err(self.violation("INVOKE without a metadata input")),
+        let Some(input) = inv.input.and_then(|i| i.input) else {
+            return Err(self.violation("INVOKE without an input"));
         };
-        let outcome = match hooks.iter().find(|e| u32::from(e.code) == code) {
-            Some(entry) => proto::hook_result::Result::Decision((entry.handler)(&metadata)),
-            // A hook this worker did not register: a typed error, which the broker never treats as success.
-            None => proto::hook_result::Result::Error(proto::WorkerError {
+        let refuse = |detail: &str| {
+            proto::hook_result::Result::Error(proto::WorkerError {
                 code: String::new(),
-                detail: "no handler registered for this hook".to_owned(),
-            }),
+                detail: detail.to_owned(),
+            })
+        };
+        let entry = hooks.iter().find(|e| u32::from(e.code) == code);
+        let outcome = match (entry.map(|e| e.handler), &input) {
+            (Some(Handler::Gate(f)), proto::hook_input::Input::Metadata(m)) => {
+                proto::hook_result::Result::Decision(f(m))
+            }
+            (Some(Handler::Event(f)), proto::hook_input::Input::Committed(c)) => match f(c) {
+                Ok(()) => proto::hook_result::Result::Ack(proto::Ack {}),
+                Err(e) => proto::hook_result::Result::Error(e),
+            },
+            // A hook this worker did not register, or an input of the other kind: a typed error, which the broker
+            // never treats as success.
+            (None, _) => refuse("no handler registered for this hook"),
+            (Some(_), _) => refuse("the input does not fit this hook's handler"),
         };
         let result = proto::InvokeResult {
             outcome: Some(proto::HookResult {

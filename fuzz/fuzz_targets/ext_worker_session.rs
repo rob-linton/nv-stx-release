@@ -213,6 +213,7 @@ fn o5_body(t: FrameType, body: &[u8]) {
         FrameType::InvokeResult => o5::<bp::InvokeResult, _>("INVOKE_RESULT", body, recv::read_invoke_result, |m, v| {
             let outcome = match (m.outcome.as_ref().map(|o| o.result.as_ref()), v.outcome.map(|o| o.result)) {
                 (None, None) | (Some(None), Some(None)) => true,
+                (Some(Some(hook_result::Result::Ack(_))), Some(Some(ResultView::Ack))) => true,
                 (Some(Some(hook_result::Result::Decision(d))), Some(Some(ResultView::Decision(x)))) => {
                     (d.kind, d.reason.as_str()) == (x.kind, x.reason)
                 }

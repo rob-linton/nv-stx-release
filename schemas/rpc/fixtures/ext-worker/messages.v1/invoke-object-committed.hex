@@ -1,0 +1,17 @@
+# INVOKE body: object.committed (0x0008) of bucket "b1", key "k/1", 65536 bytes, text/csv, dataset-id=ds-42
+# message: Invoke
+# expect: ok
+0A 0C                    # field 1 context, length 12
+0A 04 DE AD BE EF        #   field 1 invocation_id (4 bytes)
+10 08                    #   field 2 hook 0x0008 object.committed
+18 07                    #   field 3 binding_set_generation 7
+20 32                    #   field 4 deadline_ms 50
+12 2E                    # field 2 input (HookInput), length 46
+12 2C                    #   field 2 committed (CommittedInput), length 44
+0A 02 62 31              #     field 1 bucket "b1"
+12 03 6B 2F 31           #     field 2 key "k/1"
+18 80 80 04              #     field 3 size 65536 (varint)
+22 08 74 65 78 74 2F 63 73 76  # field 4 content_type "text/csv"
+2A 13                    #     field 5 user_metadata map entry, length 19
+0A 0A 64 61 74 61 73 65 74 2D 69 64  # key "dataset-id"
+12 05 64 73 2D 34 32     #       value "ds-42"

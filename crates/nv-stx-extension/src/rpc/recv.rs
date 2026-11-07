@@ -98,6 +98,8 @@ pub struct WorkerErrorView<'a> {
 pub enum ResultView<'a> {
     /// Tag 1.
     Decision(DecisionView<'a>),
+    /// Tag 5, an observer's `Ack` (it has no fields; unknown ones inside it are skipped, as prost does).
+    Ack,
     /// Tag 15.
     Error(WorkerErrorView<'a>),
 }
@@ -219,7 +221,7 @@ pub fn read_session_error(body: &[u8]) -> R<SessionErrorView<'_>> {
     Ok(v)
 }
 
-/// One `HookResult` field: the oneof `result` (tags 1 and 15).
+/// One `HookResult` field: the oneof `result` (tags 1, 5 and 15).
 fn hook_result_field<'a>(
     hr: &mut HookResultView<'a>,
     c: &mut Cur<'a>,
@@ -246,6 +248,10 @@ fn hook_result_field<'a>(
                 _ => c.skip(wt, tag, ctx),
             })?;
             hr.result = Some(ResultView::Decision(d));
+        }
+        5 => {
+            c.message(wt, ctx, |c, tag, wt, ctx| c.skip(wt, tag, ctx))?;
+            hr.result = Some(ResultView::Ack);
         }
         15 => {
             let mut e = match hr.result {

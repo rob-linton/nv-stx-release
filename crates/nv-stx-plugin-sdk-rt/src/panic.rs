@@ -48,9 +48,12 @@ mod tests {
         let entry = HookEntry {
             hook: "put.admit",
             code: 1,
-            handler,
+            handler: crate::Handler::Gate(handler),
         };
-        assert_eq!((entry.handler)(&MetadataInput::default()).kind, 1);
+        let crate::Handler::Gate(f) = entry.handler else {
+            panic!("a gate entry")
+        };
+        assert_eq!(f(&MetadataInput::default()).kind, 1);
     }
 
     fn run_child(mode: &str) -> std::process::ExitStatus {

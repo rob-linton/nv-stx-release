@@ -55,3 +55,158 @@ pub(crate) fn run(
         Err(_) => Err((RpcStatus::Failed, ext::EXT_PROVIDER_UNAVAILABLE)),
     }
 }
+
+/// How long one `object.committed` delivery may take.
+#[cfg(feature = "dev-gate")]
+pub(crate) const COMMITTED_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Events waiting for the delivery thread; a full queue drops the event (at-least-once is the outbox consumer's,
+/// WP-D1-07 task 5 slice 2).
+#[cfg(feature = "dev-gate")]
+const COMMITTED_QUEUE: usize = 64;
+
+/// One `object.committed` event of a PutObject, copied from its target before the PUT runs (WP-D1-07 task 5 slice 1,
+/// bed `dev-gate` builds only).
+#[cfg(feature = "dev-gate")]
+#[derive(Debug)]
+pub(crate) struct CommittedEvent {
+    operation_id: u128,
+    bucket: Vec<u8>,
+    key: Vec<u8>,
+    size: u64,
+    content_type: Vec<u8>,
+    user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+#[cfg(feature = "dev-gate")]
+impl CommittedEvent {
+    /// The event of the PutObject `t` under `ctx`, keyed by the request's own operation ID.
+    pub(crate) fn of(ctx: &RequestContext, t: &px::PutTarget) -> CommittedEvent {
+        CommittedEvent {
+            operation_id: u128::from_be_bytes(*ctx.request_id().as_bytes()),
+            bucket: t.bucket.clone(),
+            key: t.key.clone(),
+            // Put0 (SEAM-08 §3.28): a PUT without declared_len was refused before it got here
+            size: t.declared_len.unwrap_or(0),
+            content_type: t.content_type.clone(),
+            user_metadata: t
+                .user_metadata
+                .iter()
+                .map(|e| (e.name.clone(), e.value.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// The `object.committed` deliverer: one thread per storage, fed by a bounded queue, sending each event to the
+/// development gate's `dev --serve` after its PUT is acknowledged. SEAM-16 INV-EXT-24: the PUT's response is built
+/// before the event is queued, and nothing the delivery returns reaches it; a failure is only logged.
+#[cfg(feature = "dev-gate")]
+#[derive(Debug)]
+pub(crate) struct Committer {
+    tx: std::sync::mpsc::SyncSender<CommittedEvent>,
+}
+
+#[cfg(feature = "dev-gate")]
+impl Committer {
+    /// Starts the delivery thread over `gate`; `None` (logged) when the thread cannot start, so no event is queued.
+    pub(crate) fn start(gate: Arc<nv_stx_dev_gate::DevGate>) -> Option<Committer> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CommittedEvent>(COMMITTED_QUEUE);
+        let spawned = std::thread::Builder::new()
+            .name("ext-committed".to_owned())
+            .spawn(move || {
+                let Some(hook) = HookId::from_name("object.committed") else {
+                    return;
+                };
+                while let Ok(ev) = rx.recv() {
+                    deliver(&gate, hook, &ev);
+                }
+            });
+        match spawned {
+            Ok(_) => Some(Committer { tx }),
+            Err(e) => {
+                tracing::warn!(error = %e, "exec: the object.committed thread did not start; no event is delivered");
+                None
+            }
+        }
+    }
+
+    /// Queues `ev` when `resp` is the PUT's success; a full queue drops the event (logged), never waits.
+    pub(crate) fn after(&self, resp: &nv_stx_rpc::proto::ResponseEnvelope, ev: CommittedEvent) {
+        let completed = matches!(
+            resp.body,
+            Some(nv_stx_rpc::proto::response_envelope::Body::Completed(_))
+        );
+        if resp.status != RpcStatus::Ok.to_wire() || !completed {
+            return;
+        }
+        if let Err(e) = self.tx.try_send(ev) {
+            tracing::warn!(reason = %e, "exec: object.committed event dropped (the PUT stands)");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dev-gate"))]
+mod committed_tests {
+    use super::*;
+    use nv_stx_rpc::proto::{ResponseEnvelope, response_envelope::Body};
+
+    fn ev(key: &[u8]) -> CommittedEvent {
+        CommittedEvent {
+            operation_id: 1,
+            bucket: b"b1".to_vec(),
+            key: key.to_vec(),
+            size: 5,
+            content_type: Vec::new(),
+            user_metadata: Vec::new(),
+        }
+    }
+
+    fn resp(status: RpcStatus, completed: bool) -> ResponseEnvelope {
+        ResponseEnvelope {
+            status: status.to_wire(),
+            error: None,
+            required: None,
+            body: completed.then(|| Body::Completed(px::Completed::default())),
+        }
+    }
+
+    #[test]
+    fn only_an_acknowledged_put_queues_its_event_and_a_full_queue_never_waits() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let c = Committer { tx };
+        // DENY: a refused PUT, or an OK without its Completed body, queues nothing
+        c.after(&resp(RpcStatus::Failed, true), ev(b"refused"));
+        c.after(&resp(RpcStatus::Ok, false), ev(b"no-body"));
+        assert!(rx.try_recv().is_err());
+        // ALLOW: the acknowledged PUT's event is queued
+        c.after(&resp(RpcStatus::Ok, true), ev(b"k1"));
+        // a full queue drops the next event at once, never blocks the PUT's thread
+        c.after(&resp(RpcStatus::Ok, true), ev(b"k2"));
+        assert_eq!(rx.try_recv().map(|e| e.key), Ok(b"k1".to_vec()));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(feature = "dev-gate")]
+fn deliver(gate: &nv_stx_dev_gate::DevGate, hook: HookId, ev: &CommittedEvent) {
+    let md: Vec<(&[u8], &[u8])> = ev
+        .user_metadata
+        .iter()
+        .map(|(n, v)| (n.as_slice(), v.as_slice()))
+        .collect();
+    let view = nv_stx_extension_api::provider_channel::dev_gate::CommittedView {
+        bucket: &ev.bucket,
+        key: &ev.key,
+        size: ev.size,
+        content_type: &ev.content_type,
+        user_metadata: &md,
+    };
+    match gate.committed(ev.operation_id, hook, view, COMMITTED_DEADLINE) {
+        Ok(()) => tracing::debug!("exec: object.committed acknowledged"),
+        Err(e) => tracing::warn!(
+            error = ?e,
+            "exec: object.committed delivery failed (the PUT stands, SEAM-16 INV-EXT-24)"
+        ),
+    }
+}

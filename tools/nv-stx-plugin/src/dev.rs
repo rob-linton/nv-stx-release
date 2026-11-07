@@ -37,13 +37,20 @@ pub(crate) struct DevArgs {
     pub(crate) worker: Option<PathBuf>,
     pub(crate) meta: BTreeMap<String, String>,
     pub(crate) content_type: String,
+    /// `--invoke object.committed` only: the committed object's bucket, key and length.
+    pub(crate) object: Option<(String, String, u64)>,
 }
 
-/// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... [--content-type <type>]`, or
+/// The observer hook `--bucket`, `--key` and `--size` describe.
+const COMMITTED: &str = "object.committed";
+
+/// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... [--content-type <type>]
+/// [--bucket <b> --key <k> --size <n>]` (the last three with `object.committed` only), or
 /// `dev --serve <socket> [--dir <project> | --worker <exe>]`.
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
     let mut worker = None;
+    let (mut bucket, mut key, mut size) = (None, None, None);
     let mut meta = BTreeMap::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -74,6 +81,25 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
                     return Err("--worker given twice".into());
                 }
             }
+            "--bucket" => {
+                if bucket.replace(value()?.clone()).is_some() {
+                    return Err("--bucket given twice".into());
+                }
+            }
+            "--key" => {
+                if key.replace(value()?.clone()).is_some() {
+                    return Err("--key given twice".into());
+                }
+            }
+            "--size" => {
+                let v = value()?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--size {v:?} is not a byte count"))?;
+                if size.replace(n).is_some() {
+                    return Err("--size given twice".into());
+                }
+            }
             "--meta" => {
                 let v = value()?;
                 let (k, val) = v
@@ -101,6 +127,21 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     if dir.is_some() && worker.is_some() {
         return Err("--dir and --worker are exclusive".into());
     }
+    // the committed object is an observer's input; a gate sees request metadata only (INV-EXT-32)
+    let object = match (hook.as_deref() == Some(COMMITTED), bucket, key, size) {
+        (true, Some(b), Some(k), Some(n)) => Some((b, k, n)),
+        (true, ..) => {
+            return Err(format!(
+                "--invoke {COMMITTED} needs --bucket, --key and --size"
+            ));
+        }
+        (false, None, None, None) => None,
+        (false, ..) => {
+            return Err(format!(
+                "--bucket, --key and --size go with --invoke {COMMITTED} only"
+            ));
+        }
+    };
     Ok(DevArgs {
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
         hook,
@@ -108,6 +149,7 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
         worker,
         meta,
         content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
+        object,
     })
 }
 
@@ -316,14 +358,31 @@ fn run_invoke(a: &DevArgs, name: &str) -> Result<Value, Failure> {
     let scratch = make_scratch()?;
     let run = (|| {
         let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
-        let outcome = worker.invoke(hook, a.meta.clone(), &a.content_type, INVOKE_DEADLINE);
+        let outcome = match &a.object {
+            // an observer: its Ack is the answer (an author error, timeout or crash fails the run)
+            Some((bucket, key, size)) => {
+                let input = local_dev::CommittedInput {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    size: *size,
+                    content_type: a.content_type.clone(),
+                    user_metadata: a.meta.clone(),
+                };
+                worker
+                    .notify(hook, input, INVOKE_DEADLINE)
+                    .map(|()| json!({ "outcome": "ack", "reason": null }))
+            }
+            None => worker
+                .invoke(hook, a.meta.clone(), &a.content_type, INVOKE_DEADLINE)
+                .map(|o| outcome_json(&o)),
+        };
         let exit = worker.finish(EXIT_GRACE);
         let outcome = outcome.map_err(|e| gate_failure(name, e))?;
         let exit = exit.map_err(|e| Failure::internal(format!("waiting for the worker: {e}")))?;
         Ok::<_, Failure>(json!({
             "label": LOCAL_DEV_LABEL,
             "hook": name,
-            "result": outcome_json(&outcome),
+            "result": outcome,
             "worker": exe.display().to_string(),
             "worker_exit": format!("{exit:?}"),
         }))
@@ -366,7 +425,43 @@ mod tests {
         assert_eq!(a.meta.get("dataset-id").map(String::as_str), Some("ds-1"));
         assert_eq!(a.meta.get("note").map(String::as_str), Some("a=b"));
         assert_eq!(a.content_type, "application/octet-stream");
+        assert_eq!(a.object, None);
+        let c = parse_dev(&v(&[
+            "--invoke",
+            "object.committed",
+            "--bucket",
+            "b1",
+            "--key",
+            "k/1",
+            "--size",
+            "65536",
+            "--meta",
+            "dataset-id=ds-7",
+        ]))
+        .unwrap();
+        assert_eq!(c.object, Some(("b1".into(), "k/1".into(), 65536)));
         for bad in [
+            &[
+                "--invoke",
+                "object.committed",
+                "--bucket",
+                "b",
+                "--key",
+                "k",
+            ][..],
+            &["--invoke", "put.admit", "--bucket", "b"][..],
+            &[
+                "--invoke",
+                "object.committed",
+                "--bucket",
+                "b",
+                "--key",
+                "k",
+                "--size",
+                "-1",
+            ][..],
+            &["--invoke", "object.committed", "--size", "1", "--size", "2"][..],
+            &["--serve", "/s", "--key", "k"][..],
             &["--dir", "p"][..],
             &["--invoke"][..],
             &["--invoke", "put.admit", "--meta", "novalue"][..],

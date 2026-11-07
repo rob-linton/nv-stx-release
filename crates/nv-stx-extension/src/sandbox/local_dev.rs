@@ -28,6 +28,8 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
+/// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
+pub use crate::rpc::proto::CommittedInput;
 pub use nv_stx_extension_api::errors::ExtError;
 pub use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 
@@ -213,6 +215,25 @@ impl LocalDevWorker {
         self.session.invoke(hook, context, input, deadline)
     }
 
+    /// Delivers one `object.committed` event within `deadline`. `Ok` is the worker's `Ack`; an `Err` (a typed
+    /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24).
+    pub fn notify(
+        &mut self,
+        hook: HookId,
+        input: proto::CommittedInput,
+        deadline: Duration,
+    ) -> Result<(), ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+        };
+        self.session.notify(hook, context, input, deadline)
+    }
+
     /// Ends the session (`GOAWAY`) and waits for the worker; a worker still running after `grace` is killed.
     pub fn finish(mut self, grace: Duration) -> io::Result<WorkerExit> {
         self.session.goaway("local development run done");
@@ -274,6 +295,9 @@ pub fn serve_dev_gate(
     let me = serve_uid();
     nv_stx_provider_sdk::nvpv::serve(stream, &hello, Some(me), |_family, method, body| {
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
+        if hook.name() == "object.committed" {
+            return serve_committed(worker, hook, body);
+        }
         let req = dev_gate::decode_request(body).map_err(|_| UNAVAILABLE)?;
         let content_type = String::from_utf8(req.content_type).map_err(|_| UNAVAILABLE)?;
         let mut metadata = BTreeMap::new();
@@ -287,6 +311,39 @@ pub fn serve_dev_gate(
             .map_err(|_| UNAVAILABLE)?;
         dev_gate::encode_reply(&outcome).map_err(|_| UNAVAILABLE)
     })
+}
+
+/// One served `object.committed` event (family minor 1): the worker's `Ack` is `COMMITTED_ACK`; its typed author
+/// error is `COMMITTED_ERROR` with the error's detail as the reason. A body that does not decode, text that is not
+/// UTF-8, a timeout or a dead worker answers no event: `EXT_PROVIDER_UNAVAILABLE`.
+#[cfg(feature = "local-launch")]
+fn serve_committed(
+    worker: &mut LocalDevWorker,
+    hook: HookId,
+    body: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    const UNAVAILABLE: &str = "EXT_PROVIDER_UNAVAILABLE";
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| UNAVAILABLE);
+    let req = dev_gate::decode_committed(body).map_err(|_| UNAVAILABLE)?;
+    let mut user_metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let input = proto::CommittedInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        size: req.size,
+        content_type: utf8(req.content_type)?,
+        user_metadata,
+    };
+    match worker.notify(hook, input, SERVE_INVOKE_DEADLINE) {
+        Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),
+        Err(ExtError::HookError) => Ok(dev_gate::encode_committed_reply(Err(
+            "the observer answered an error",
+        ))),
+        Err(_) => Err(UNAVAILABLE),
+    }
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

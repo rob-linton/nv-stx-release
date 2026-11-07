@@ -132,11 +132,31 @@ pub struct MetadataInput {
     pub content_type: String,
 }
 
+/// What an `object.committed` observer sees of a committed PutObject.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommittedInput {
+    /// Bucket name.
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    /// Object key.
+    #[prost(string, tag = "2")]
+    pub key: String,
+    /// Object length in bytes.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    /// Content type.
+    #[prost(string, tag = "4")]
+    pub content_type: String,
+    /// User metadata.
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub user_metadata: BTreeMap<String, String>,
+}
+
 /// Hook input.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookInput {
     /// The input.
-    #[prost(oneof = "hook_input::Input", tags = "1")]
+    #[prost(oneof = "hook_input::Input", tags = "1, 2")]
     pub input: Option<hook_input::Input>,
 }
 
@@ -148,6 +168,9 @@ pub mod hook_input {
         /// Metadata gates.
         #[prost(message, tag = "1")]
         Metadata(super::MetadataInput),
+        /// `object.committed` observers.
+        #[prost(message, tag = "2")]
+        Committed(super::CommittedInput),
     }
 }
 
@@ -208,11 +231,15 @@ pub struct WorkerError {
     pub detail: String,
 }
 
+/// An observer handled the event; never a decision, a grant or a receipt.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct Ack {}
+
 /// Hook result.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookResult {
     /// The result.
-    #[prost(oneof = "hook_result::Result", tags = "1, 15")]
+    #[prost(oneof = "hook_result::Result", tags = "1, 5, 15")]
     pub result: Option<hook_result::Result>,
 }
 
@@ -224,6 +251,9 @@ pub mod hook_result {
         /// A metadata gate decision.
         #[prost(message, tag = "1")]
         Decision(super::Decision),
+        /// An observer's acknowledgement.
+        #[prost(message, tag = "5")]
+        Ack(super::Ack),
         /// A typed author error.
         #[prost(message, tag = "15")]
         Error(super::WorkerError),

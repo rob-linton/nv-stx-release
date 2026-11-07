@@ -209,10 +209,37 @@ impl<T: Transport> BrokerSession<T> {
     pub fn invoke(
         &mut self,
         hook: HookId,
-        mut context: proto::InvocationContext,
+        context: proto::InvocationContext,
         input: proto::MetadataInput,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
+        let input = proto::hook_input::Input::Metadata(input);
+        self.exchange(hook, context, input, deadline, gate_outcome)
+    }
+
+    /// Delivers one `object.committed` event with `deadline` (WP-D1-07 task 5). `Ok` is the worker's `Ack`; a typed
+    /// author error, a decision or an empty result is `EXT_HOOK_ERROR`, and a timeout or crash fails as for a gate.
+    /// SEAM-16 INV-EXT-24: the caller delivers after the PUT is acknowledged, so no outcome here can alter it.
+    pub fn notify(
+        &mut self,
+        hook: HookId,
+        context: proto::InvocationContext,
+        input: proto::CommittedInput,
+        deadline: Duration,
+    ) -> Result<(), ExtError> {
+        let input = proto::hook_input::Input::Committed(input);
+        self.exchange(hook, context, input, deadline, event_outcome)
+    }
+
+    /// One `INVOKE` on a new odd stream and its `INVOKE_RESULT`, mapped by `map`.
+    fn exchange<O>(
+        &mut self,
+        hook: HookId,
+        mut context: proto::InvocationContext,
+        input: proto::hook_input::Input,
+        deadline: Duration,
+        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+    ) -> Result<O, ExtError> {
         if self.closed {
             return Err(ExtError::WorkerCrashed);
         }
@@ -222,9 +249,7 @@ impl<T: Transport> BrokerSession<T> {
         context.deadline_ms = u32::try_from(deadline.as_millis()).unwrap_or(u32::MAX);
         let inv = proto::Invoke {
             context: Some(context),
-            input: Some(proto::HookInput {
-                input: Some(proto::hook_input::Input::Metadata(input)),
-            }),
+            input: Some(proto::HookInput { input: Some(input) }),
             extensions: Default::default(),
         };
         if self
@@ -255,7 +280,7 @@ impl<T: Transport> BrokerSession<T> {
             };
             match h.frame_type {
                 FrameType::InvokeResult if h.stream_id == stream => {
-                    return self.outcome(n);
+                    return self.outcome(n, map);
                 }
                 FrameType::Pong | FrameType::Ping => {
                     // An unsolicited PONG (this session sends no PING yet) is harmless but must be well formed; a PING
@@ -306,11 +331,15 @@ impl<T: Transport> BrokerSession<T> {
         self.closed = true;
     }
 
-    fn outcome(&mut self, n: usize) -> Result<GateOutcome, ExtError> {
+    fn outcome<O>(
+        &mut self,
+        n: usize,
+        map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
+    ) -> Result<O, ExtError> {
         let read = read_checked(recv::read_invoke_result(self.body(n)), |r| {
             r.unknown_critical
         })
-        .map(|r| gate_outcome(&r));
+        .map(|r| map(&r));
         match read {
             Ok(outcome) => outcome,
             Err(why) => {
@@ -500,10 +529,24 @@ fn gate_outcome(r: &recv::InvokeResultView<'_>) -> Result<GateOutcome, ExtError>
                 Kind::Indeterminate | Kind::Unspecified => GateOutcome::Indeterminate { reason },
             })
         }
+        // SEAM-16 INV-EXT-18: an observer's Ack answers no gate; it is never a pass
+        Some(recv::ResultView::Ack) => Ok(GateOutcome::Indeterminate {
+            reason: BoundedReason::new("an Ack is no gate decision"),
+        }),
         Some(recv::ResultView::Error(_)) => Err(ExtError::HookError),
         None => Ok(GateOutcome::Indeterminate {
             reason: BoundedReason::new("empty hook result"),
         }),
+    }
+}
+
+/// The answer to an `object.committed` event: only an `Ack` is success.
+fn event_outcome(r: &recv::InvokeResultView<'_>) -> Result<(), ExtError> {
+    match r.outcome.and_then(|o| o.result) {
+        Some(recv::ResultView::Ack) => Ok(()),
+        Some(recv::ResultView::Decision(_) | recv::ResultView::Error(_)) | None => {
+            Err(ExtError::HookError)
+        }
     }
 }
 

@@ -15,9 +15,13 @@ package nvstx.ext.worker.v1;
 message HookResult {
   oneof result {
     Decision decision = 1;   // metadata gates
+    Ack ack = 5;             // observers and notifications (object.committed, WP-D1-07 task 5)
     WorkerError error = 15;  // typed author error
   }
 }
+
+// An observer handled the event. Carries nothing: it is never a decision, a grant or a receipt.
+message Ack {}
 
 // A metadata gate's decision (SEAM-16 §3.9 "Permitted result"; GateOutcome §3.9).
 message Decision {

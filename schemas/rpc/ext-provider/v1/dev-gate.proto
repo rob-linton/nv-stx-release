@@ -28,3 +28,20 @@ message GateReply {
   uint32 outcome = 1;
   string reason = 2;                          // deny reason or restriction, at most 256 bytes
 }
+
+// Minor 1 (WP-D1-07 task 5 slice 1): method 0x0008 object.committed, sent after the PUT is acknowledged, so no
+// answer alters it (INV-EXT-24). DISPATCH body:
+message CommittedRequest {
+  bytes bucket = 1;
+  bytes key = 2;
+  uint64 size = 3;                            // the object's length in bytes
+  bytes content_type = 4;                     // empty = none sent
+  repeated MetadataEntry user_metadata = 5;   // ascending by name
+}
+
+// DISPATCH_RESULT body of object.committed. outcome: 1 ack, 2 author error (with reason); any other value is a
+// broken provider.
+message CommittedReply {
+  uint32 outcome = 1;
+  string reason = 2;                          // at most 256 bytes
+}
