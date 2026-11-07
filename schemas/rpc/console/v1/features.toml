@@ -1,0 +1,64 @@
+x-nv-stx-seam = "SEAM-23"
+x-nv-stx-seam-version = "1.0"
+
+# SEAM-23 §3.10.3 feature bits of nvcc/1 (HELLO keys 2-3, HELLO_ACK key 2). The set is a 128-bit `bstr .size 16`.
+# Bits are append-only and never reused; bits 9-63 are reserved for the baseline and 64-127 for the confidential
+# layer (C0-C8). A required bit the receiver does not know is rejected, never stripped (INV-CON-41; MVP §4 L333): the
+# card answers SESSION_ERROR(ERR_UNKNOWN_REQUIRED_CAPABILITY) and closes. A feature for a later stage reports
+# unsupported and is never accepted as a no-op. `nv-stx-console-proto::hello::feature` mirrors this file
+# (`ct_con_41_features_toml_matches_the_constants`), and tools/fixture-ref/con_channel_ref.py --check holds it to the
+# seam table.
+
+[[feature]]
+bit = 0
+name = "channel.core"
+first_stage = "M0"
+meaning = "v1 framing and envelopes"
+
+[[feature]]
+bit = 1
+name = "channel.data"
+first_stage = "M0"
+meaning = "DATA frames and windows"
+
+[[feature]]
+bit = 2
+name = "channel.events"
+first_stage = "M0"
+meaning = "EVENT frames"
+
+[[feature]]
+bit = 3
+name = "channel.card-requests"
+first_stage = "M0"
+meaning = "card-originated con.* operations"
+
+[[feature]]
+bit = 4
+name = "channel.dev"
+first_stage = "DEV-1"
+meaning = "dev.* operations (SEAM-17)"
+
+[[feature]]
+bit = 5
+name = "channel.desired-state-receipt"
+first_stage = "M1"
+meaning = "§3.15.3 desired-state receipts"
+
+[[feature]]
+bit = 6
+name = "channel.transfer"
+first_stage = "M1"
+meaning = "§3.7.2 owner transfer"
+
+[[feature]]
+bit = 7
+name = "transport.pull"
+first_stage = "M1"
+meaning = "§3.8 alternate transport (if OD-CON-02 adopts it)"
+
+[[feature]]
+bit = 8
+name = "transport.direct"
+first_stage = "M3"
+meaning = "§3.8 direct transport (optional)"
