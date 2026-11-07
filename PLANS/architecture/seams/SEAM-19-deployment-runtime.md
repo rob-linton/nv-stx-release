@@ -1061,12 +1061,10 @@ servo_owner = "platform"         # nv-stx never runs a clock servo; must match S
 [PROPOSED] The `node.toml` default becomes `preset = "empty-core@2"` (XO ruling (a), 7 November 2026). empty-core@2 is
 empty-core@1's values bound to the fsp01 platform BOM r3 (card.part_number in the DMI product_sku form,
 900-9D3B6-00CV-AA0). empty-core@1 stays unchanged, bound to r2, and is still shipped (§5: a preset revision is
-immutable). The empty-core@2 preset file has shipped since #1008, but until lane nv-stx3's default flip (#1023)
-merges, main's compiled default (`nv-stx-config` bootstrap, revision 1) and the packaged
-`packaging/core/share/node.toml.example` still resolve `empty-core@1`, so a node.toml that names no preset gets
-empty-core@1 today. The example above therefore still shows `empty-core@1`: CT-DEP-33 parses it as the independent
-source of the format and the defaults, so it changes to `empty-core@2` in the same change as the compiled default
-(#1023).
+immutable). The empty-core@2 preset file has shipped since #1008; since #1023 (9c78d80f8) main's compiled default
+(`nv-stx-config` bootstrap) and the packaged `packaging/core/share/node.toml.example` resolve `empty-core@2`, so a
+node.toml that names no preset gets empty-core@2, and a node.toml that names `empty-core@1` still resolves it. The
+example above shows `empty-core@2`: CT-DEP-33 parses it as the independent source of the format and the defaults.
 
 Layering (lowest to highest precedence) [PROPOSED]:
 
