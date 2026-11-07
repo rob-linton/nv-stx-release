@@ -24,6 +24,13 @@
 //!   `expires_at + grace` is written Fenced in a later transaction of its own and excluded only from the next
 //!   advancement on (§3.14 step 4). Any uncertainty (no coordinator lease, an unreadable record, a failed TSO or commit)
 //!   pauses advancement.
+//! - **Sweep** (§3.14 state diagram "Fenced --> [*]"). Every cycle, after the advancement, and also when the advancement
+//!   paused on [`MAX_LEASES`], the coordinator deletes up to [`SWEEP_BATCH`] Fenced lease rows whose expiry is more than
+//!   `grace + min_mvcc_history` old, in one transaction that guards its epoch. Every broker restart or fence leaves one
+//!   Fenced row; without the sweep they reach [`MAX_LEASES`] and advancement pauses for good. A Fenced row is already
+//!   excluded from every advancement, so deleting it never lowers protection; the retention lets a returning holder read
+//!   its own Fenced state, and after it a holder whose registered row is gone still fails `MD_LEASE_FENCED`
+//!   ([`BrokerLease::renew`]). Active, Expired, Released and unreadable rows are never deleted here.
 //! - **ts(t)** (OD-MD-16): a TiKV timestamp is PD's physical milliseconds `<< 18` plus a logical counter, so
 //!   `ts(now - h)` is `((now_tso >> 18) - h_ms) << 18`, taken from a fresh TSO, never from a host clock.
 //!
@@ -50,6 +57,26 @@ use crate::authority::map_client_error;
 const LOGICAL_BITS: u32 = 18;
 /// At most this many leases per deployment (§3.14 defaults); more fails the advancement closed.
 pub const MAX_LEASES: u32 = 65_536;
+/// Fenced lease rows one sweep deletes at most: with the coordinator-lease rewrite that guards the epoch, one
+/// transaction stays within 256 mutations (SEAM-03 INV-MD-08).
+pub const SWEEP_BATCH: usize = 255;
+/// The pause reason when the lease range holds more than [`MAX_LEASES`] rows; the sweep still runs after it.
+const TOO_MANY_LEASES: &str = "more leases than the deployment bound";
+
+/// The keys of the Fenced lease rows a sweep at `t_ms` deletes, in scan order, at most [`SWEEP_BATCH`]: state Fenced
+/// and `t_ms > expires_at_tso_ms + keep_ms`. A row that does not decode is kept (advancement already pauses on it).
+fn sweepable(rows: &[(Vec<u8>, Vec<u8>)], t_ms: u64, keep_ms: u64) -> Vec<Vec<u8>> {
+    rows.iter()
+        .filter(|(k, v)| {
+            dg::decode_lease(k, v).is_ok_and(|(l, _)| {
+                matches!(l.lease_state(), Ok(LeaseState::Fenced))
+                    && t_ms > l.expires_at_tso_ms.saturating_add(keep_ms)
+            })
+        })
+        .take(SWEEP_BATCH)
+        .map(|(k, _)| k.clone())
+        .collect()
+}
 
 /// PD physical milliseconds of a TiKV timestamp.
 #[must_use]
@@ -528,6 +555,8 @@ pub enum Tick {
         safe_point: u64,
         fenced: usize,
         gc: Option<GcCallOutcome>,
+        /// Fenced lease rows this cycle's sweep deleted.
+        swept: usize,
     },
     /// Advancement paused: the reason, never a guess.
     Paused(&'static str),
@@ -687,6 +716,10 @@ impl GcCoordinator {
             Ok(x) => x,
             Err(why) => {
                 let _ = txn.rollback().await;
+                if why == TOO_MANY_LEASES {
+                    // the one pause the sweep itself can end: Fenced rows filling the lease range
+                    self.sweep_logged(client, epoch).await;
+                }
                 return Err(why);
             }
         };
@@ -735,12 +768,85 @@ impl GcCoordinator {
                 "cp-019: MVCC safe point advanced"
             );
         }
+        let swept = self.sweep_logged(client, epoch).await;
         Ok(Tick::Advanced {
             epoch,
             safe_point: sp,
             fenced,
             gc,
+            swept,
         })
+    }
+
+    /// [`Self::sweep`], with a failure logged and counted as 0 (the next cycle sweeps again).
+    async fn sweep_logged(&self, client: &TransactionClient, epoch: u64) -> usize {
+        match self.sweep(client, epoch).await {
+            Ok(n) => {
+                if n > 0 {
+                    tracing::info!(
+                        deleted = n,
+                        "cp-019: Fenced MVCC lease rows past their retention deleted"
+                    );
+                }
+                n
+            }
+            Err(why) => {
+                tracing::warn!(
+                    why,
+                    "cp-019: the Fenced-lease sweep did not commit; next cycle retries"
+                );
+                0
+            }
+        }
+    }
+
+    /// §3.14 "Fenced --> [*]": deletes up to [`SWEEP_BATCH`] Fenced lease rows past `grace + min_mvcc_history` from
+    /// their expiry ([`sweepable`]), in a transaction of its own that guards the coordinator epoch (a lost epoch never
+    /// deletes). A Fenced row is already excluded from every advancement, so this never lowers protection.
+    async fn sweep(&self, client: &TransactionClient, epoch: u64) -> Result<usize, &'static str> {
+        let mut txn = client
+            .begin_with_options(optimistic())
+            .await
+            .map_err(|_| "no TSO")?;
+        let r = async {
+            let t_ms = physical_ms(txn.start_timestamp().version());
+            self.guard_epoch(&mut txn, epoch, t_ms).await?;
+            let (lo, hi) = dg::lease_range().map_err(|_| "key")?;
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = txn
+                .scan(Key::from(lo)..Key::from(hi), MAX_LEASES + 1)
+                .await
+                .map_err(|_| "lease scan failed")?
+                .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                .collect();
+            let keep = GcConfig::ms(self.cfg.grace)
+                .saturating_add(GcConfig::ms(self.cfg.min_mvcc_history));
+            let doomed = sweepable(&rows, t_ms, keep);
+            for k in &doomed {
+                txn.delete(k.clone())
+                    .await
+                    .map_err(|_| "lease delete failed")?;
+            }
+            Ok::<usize, &'static str>(doomed.len())
+        }
+        .await;
+        match r {
+            Ok(0) => {
+                // nothing to delete: do not rewrite the coordinator lease for nothing
+                let _ = txn.rollback().await;
+                Ok(0)
+            }
+            Ok(n) => {
+                if txn.commit().await.is_err() {
+                    let _ = txn.rollback().await;
+                    return Err("sweep commit failed");
+                }
+                Ok(n)
+            }
+            Err(why) => {
+                let _ = txn.rollback().await;
+                Err(why)
+            }
+        }
     }
 
     /// Rewrites the coordinator lease unchanged but for its revision, after checking this instance holds `epoch` at
@@ -787,7 +893,7 @@ impl GcCoordinator {
             .map_err(|_| "lease scan failed")?
             .collect();
         if rows.len() > MAX_LEASES as usize {
-            return Err("more leases than the deployment bound");
+            return Err(TOO_MANY_LEASES);
         }
         let grace = GcConfig::ms(self.cfg.grace);
         let mut min_protected = u64::MAX;

@@ -2732,13 +2732,20 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
     tokio::time::sleep(Duration::from_millis(9_500)).await;
     let other = BrokerLease::new(cfg).map_err(code)?;
     let c2 = GcCoordinator::new(other.instance(), cfg);
-    let e2 = match auth.gc_tick(&c2).await {
-        Tick::Advanced { epoch, fenced, .. } => {
+    let (e2, swept_at_takeover) = match auth.gc_tick(&c2).await {
+        Tick::Advanced {
+            epoch,
+            fenced,
+            swept,
+            ..
+        } => {
             // DENY (expiry): the first broker's lease was past expiry + grace, so this advancement fenced it
             if fenced != 1 {
                 return Err(format!("{fenced} leases fenced, want the lapsed one"));
             }
-            epoch
+            // this tick runs about at the fenced row's retention edge (expiry + grace + history), so its sweep may
+            // already take it
+            (epoch, swept)
         }
         t => return Err(format!("takeover tick: {t:?}")),
     };
@@ -2779,7 +2786,34 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
     if lease.lease_id() == fenced_id || lease.instance().generation != 2 {
         return Err("re-registration reused the fenced lease or generation".into());
     }
-    auth.read_snapshot(a, None).await.map(|_| ()).map_err(code)
+    auth.read_snapshot(a, None)
+        .await
+        .map(|_| ())
+        .map_err(code)?;
+    // ALLOW (sweep, §3.14 "Fenced --> [*]"): once grace + history passed the fenced row's expiry, the coordinator's
+    // next cycle deletes it; DENY: the re-registered (Active) row stays
+    let lease_row = |id: [u8; 16]| async move {
+        let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+        let mut s = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        let k = dg::lease_key(&id).map_err(|e| format!("{e:?}"))?;
+        s.get(k).await.map_err(|e| e.to_string())
+    };
+    tokio::time::sleep(history + Duration::from_secs(3)).await;
+    match auth.gc_tick(&c2).await {
+        Tick::Advanced { swept, .. } if swept + swept_at_takeover == 1 => {}
+        t => {
+            return Err(format!(
+                "sweep tick: {t:?} ({swept_at_takeover} swept at the takeover), want the one fenced row"
+            ));
+        }
+    }
+    if lease_row(fenced_id).await?.is_some() {
+        return Err("the fenced lease row survived the sweep".into());
+    }
+    if lease_row(lease.lease_id()).await?.is_none() {
+        return Err("the sweep deleted the re-registered lease row".into());
+    }
+    Ok(())
 }
 
 /// Why a scenario of this build's run plan was not built (empty in a `test-doubles` build).
