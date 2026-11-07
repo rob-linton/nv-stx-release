@@ -218,6 +218,16 @@ fn sign_in_is_audited_on_c1_once_with_ids_only() {
             all.iter().enumerate().all(|(i, a)| a.index == i as u64 + 1),
             "{all:?}"
         );
+        // one fresh, non-zero AuditEventId per record (the one mint site, api::audit::draw_event_id)
+        let mut ids: Vec<Vec<u8>> = all.iter().map(|a| a.event.event_id.clone()).collect();
+        assert!(
+            ids.iter()
+                .all(|i| i.len() == 16 && i.iter().any(|b| *b != 0)),
+            "{ids:?}"
+        );
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), all.len(), "an event ID was minted twice");
         let events = held
             .store()
             .read(|e| {
