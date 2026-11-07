@@ -63,7 +63,7 @@ use nv_stx_console_proto::binding::{
     ConsoleRole, ConsumedClaim, Established, IssuedFacts, PAYLOAD_VERSION, PendingTarget, TrustRef,
 };
 use nv_stx_errors::{ErrorCode, con, dm, err, mgt};
-use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr};
+use nv_stx_identity::cert::{CREDENTIAL_SIG_ALG, enroll_request_digest, enrollment_csr};
 use nv_stx_identity::floors::FloorStore;
 use nv_stx_identity::keystore::Zeroizing;
 use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
@@ -916,6 +916,8 @@ impl ConsoleHost {
             credential_not_after: r.not_after,
             leaf_sha256: r.leaf_sha256,
             key_epoch,
+            alg_credential: CREDENTIAL_SIG_ALG.to_owned(),
+            alg_desired_state: r.alg_desired_state,
         };
         let active = ConsoleBinding {
             state: BindingState::Active,
@@ -924,7 +926,7 @@ impl ConsoleHost {
                 console_id,
                 credential_generation: r.credential_generation,
                 key_epoch,
-                // key 9 stores the CA DER only: the console re-issues it per serve; identify it by SPKI, never DER/issuer/serial
+                // key 9 is [leaf, CA] DER; the console re-issues the CA per serve: identify it by SPKI, never DER/issuer/serial
                 credential_chain: r.chain,
                 credential_not_after: r.not_after,
                 delegated_actions: r.delegated,

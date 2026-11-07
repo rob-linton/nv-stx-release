@@ -384,6 +384,9 @@ message ConBindingActivated {
   uint64 credential_not_after = 10;             // >= 1, Unix seconds, the leaf's notAfter (0x8021 key 10)
   bytes leaf_sha256 = 11;                       // 32 B, SHA-256 of the credential leaf's DER
   uint64 key_epoch = 12;                        // >= 1, the MK KeyEpoch at activation (0x8021 key 8)
+  string alg_credential = 13;                   // 1-64 ASCII graphic, the success body's alg.credential_sig
+                                                // (INV-CON-48: the actual algorithm is recorded)
+  string alg_desired_state = 14;                // 1-64 ASCII graphic, the success body's alg.desired_state_sig
 }
 
 // con.binding.removed: the card ended a pending binding whose console_pairing claim failed, in one batch with the

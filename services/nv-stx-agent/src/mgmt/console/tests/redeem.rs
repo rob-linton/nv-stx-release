@@ -161,6 +161,11 @@ fn a_checked_200_activates_the_pending_binding_in_one_batch() {
     assert_eq!(det.delegated_groups, vec![1, 2]);
     assert_eq!((det.console_role, det.role_changed), (1, false));
     assert_eq!(det.key_epoch, KEY_EPOCH);
+    // SEAM-23 INV-CON-48: the actual algorithms of the credential and the desired-state key are recorded
+    assert_eq!(
+        (det.alg_credential.as_str(), det.alg_desired_state.as_str()),
+        ("ecdsa-p256-sha256", "ecdsa-p256-sha256")
+    );
 
     // the double's view of the redeems
     let r = c.double.redeems();
@@ -337,6 +342,12 @@ fn check_redeemed_refuses_each_broken_200_with_its_code() {
         vec![ActionGroup::Observe, ActionGroup::Packages]
     );
     assert_eq!((ok.console_role, ok.chain.len()), (ConsoleRole::Pdk, 2));
+    // SEAM-23 INV-CON-48: the body's desired-state algorithm is carried as delivered, never assumed
+    assert_eq!(ok.alg_desired_state, "ecdsa-p256-sha256");
+    assert_eq!(
+        check(Tweak::DesiredAlgOther).unwrap().alg_desired_state,
+        "ed25519"
+    );
     assert_eq!(
         check(Tweak::RoleProduction).unwrap().console_role,
         ConsoleRole::Production

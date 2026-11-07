@@ -413,6 +413,61 @@ fn the_plugins_upload_grammar() {
     }
 }
 
+const CB: &str = "cb_00000000000000000000000001";
+
+/// `console bindings show <binding_id>` (S1.9 slice 3). ALLOW: the canonical `cb_…` ID becomes exactly
+/// `GET /v1/system/console-bindings/<id>` with the session's bearer, and the 200 body goes to stdout (exit 0). DENY:
+/// a missing ID, another kind's ID, a path-shaping argument, an extra word and `--resume` are usage errors, with no
+/// connection.
+#[test]
+fn console_bindings_show_gets_the_binding_view() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["console", "bindings", "show", CB]),
+        Ok(Command::BindingShow(CB.to_owned()))
+    );
+    for bad in [
+        &["console", "bindings", "show"][..],
+        &["console", "bindings", "show", PU],
+        &["console", "bindings", "show", "../uploads"],
+        &["console", "bindings", "show", "cb_x"],
+        &["console", "bindings", "show", CB, "extra"],
+        &["console", "bindings", "show", CB, "--resume", PU],
+        &["console", "bindings", "list"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("cbshow");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let (port, head) = serve_pass(cfg);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = Command::BindingShow(CB.to_owned());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        run(&r, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let head = head.recv().unwrap();
+    assert!(
+        head.starts_with(&format!(
+            "GET /v1/system/console-bindings/{CB} HTTP/1.1\r\n"
+        )),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_secretvalue\r\n"),
+        "{head}"
+    );
+    assert!(String::from_utf8_lossy(&out).contains(r#""status":"pass""#));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/formats/fixtures/artifact")
 }

@@ -503,6 +503,9 @@ def validate_member(name, m):
         need(m.get("credential_not_after", 0) >= 1, "details.credential_not_after")
         need(len(m.get("leaf_sha256", b"")) == 32, "details.leaf_sha256")
         need(m.get("key_epoch", 0) >= 1, "details.key_epoch")
+        for f in ("alg_credential", "alg_desired_state"):  # SEAM-23 INV-CON-48: the actual algorithms
+            a = m.get(f, "")
+            need(1 <= len(a.encode()) <= 64 and all(0x21 <= c <= 0x7e for c in a.encode()), "details." + f)
     elif name == "con_binding_removed":
         need(id16(m.get("binding_id", b"")), "details.binding_id")
         need(id16(m.get("claim_id", b"")), "details.claim_id")
@@ -849,7 +852,8 @@ def goldens():
         "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "console_id": CON_CONSOLE,
         "credential_generation": 1, "delegation_revision": 1, "delegated_groups": bytes([1, 2, 3]),
         "console_role": 1, "role_changed": False, "credential_not_after": 1_762_604_800,
-        "leaf_sha256": bytes(range(32)), "key_epoch": 3}}
+        "leaf_sha256": bytes(range(32)), "key_epoch": 3,
+        "alg_credential": "ecdsa-p256-sha256", "alg_desired_state": "ecdsa-p256-sha256"}}
     g["kind-con-binding-activated"] = ev
     # ... or removes it with the claim's cause (1 = denied)
     ev = base(43, K_CON_REMOVED)

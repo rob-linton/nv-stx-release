@@ -428,6 +428,8 @@ impl Flat {
                     f.u(&format!("{p}credential_not_after"), x.credential_not_after);
                     f.b(&format!("{p}leaf_sha256"), &x.leaf_sha256);
                     f.u(&format!("{p}key_epoch"), x.key_epoch);
+                    f.s(&format!("{p}alg_credential"), &x.alg_credential);
+                    f.s(&format!("{p}alg_desired_state"), &x.alg_desired_state);
                 }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
