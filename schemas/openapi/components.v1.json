@@ -350,6 +350,56 @@
           }
         }
       },
+      "NodeResourceOwnership": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.26 view v1): nv-stx-mgmt-api `ownership::NodeOwnershipView`. Every u64 is a decimal string; records are sorted by kind then resource as byte strings; owners are every id a record's owner or a delegation's delegate names, ascending by number, never 0; the 200's ETag is the quoted registry_generation",
+        "required": ["node_id", "registry_generation", "owners", "records"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "registry_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "owners": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["owner_id", "name"],
+              "properties": {
+                "owner_id": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "name": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "resource", "generation", "state", "owner_id", "delegations"],
+              "properties": {
+                "kind": { "type": "string" },
+                "resource": { "type": "string", "minLength": 1, "maxLength": 128 },
+                "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "state": { "type": "string", "enum": ["unassigned", "assigned", "disputed", "owner_unavailable", "releasing", "retired"] },
+                "owner_id": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "delegations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["delegate_id", "rights", "active"],
+                    "properties": {
+                      "delegate_id": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                      "rights": { "type": "string", "enum": ["observe", "use", "own"] },
+                      "active": { "type": "boolean" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "SystemHealth": {
         "type": "object",
         "additionalProperties": false,

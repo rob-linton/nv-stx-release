@@ -210,6 +210,66 @@
         "required": ["principal_id", "login", "audience", "roles", "session"],
         "type": "object"
       },
+      "NodeResourceOwnership": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.26 view v1): nv-stx-mgmt-api `ownership::NodeOwnershipView`. Every u64 is a decimal string; records are sorted by kind then resource as byte strings; owners are every id a record's owner or a delegation's delegate names, ascending by number, never 0; the 200's ETag is the quoted registry_generation",
+        "properties": {
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "owners": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": ["string", "null"] },
+                "owner_id": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["owner_id", "name"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "records": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "delegations": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "active": { "type": "boolean" },
+                      "delegate_id": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                      "rights": { "enum": ["observe", "use", "own"], "type": "string" }
+                    },
+                    "required": ["delegate_id", "rights", "active"],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "kind": { "type": "string" },
+                "owner_id": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "resource": { "maxLength": 128, "minLength": 1, "type": "string" },
+                "state": {
+                  "enum": [
+                    "unassigned",
+                    "assigned",
+                    "disputed",
+                    "owner_unavailable",
+                    "releasing",
+                    "retired"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": ["kind", "resource", "generation", "state", "owner_id", "delegations"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "registry_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+        },
+        "required": ["node_id", "registry_generation", "owners", "records"],
+        "type": "object"
+      },
       "NodeRoles": {
         "additionalProperties": false,
         "description": "GET /v1/system/nodes/{node_id}/roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): nv-stx-mgmt-api `node::NodeRoles`, the same role list readiness and the node view report",
@@ -1254,6 +1314,42 @@
         "security": [{ "session": [] }],
         "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/resource-ownership": {
+      "get": {
+        "operationId": "system.nodes.resource_ownership.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeResourceOwnership" } }
+            },
+            "description": "The node's resource-ownership records"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
+        "x-nv-stx-action": "mgmt:system.nodes.resource_ownership.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

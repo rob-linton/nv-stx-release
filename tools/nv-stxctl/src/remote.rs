@@ -58,6 +58,7 @@ use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH, SYSTEM_HEALT
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
+use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
@@ -74,6 +75,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
      node services [<node_id>]\n          \
+     node ownership list [--node <node_id>]\n          \
      system health show\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
@@ -108,6 +110,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node roles", "system.nodes.roles.list"),
     ("node services", "discovery.readiness.get"),
     ("node services", "system.nodes.services.list"),
+    ("node ownership list", "discovery.readiness.get"),
+    ("node ownership list", "system.nodes.resource_ownership.get"),
     ("system health show", "discovery.system_health.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
@@ -172,6 +176,9 @@ pub(crate) enum Command {
     /// `node services [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/services`; `None` reads the ID from
     /// readiness.
     NodeServices(Option<String>),
+    /// `node ownership list [--node <node_id>]` (SEAM-26 §3.26): `GET /v1/system/nodes/{node_id}/resource-ownership`;
+    /// `None` reads the ID from readiness. The table has KIND, RESOURCE, STATE, OWNER, GEN and DELEGATIONS.
+    NodeOwnership(Option<String>),
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
@@ -196,6 +203,7 @@ impl Command {
             Command::NodeShow(None) => Some(Command::NodeShow(Some(id))),
             Command::NodeRoles(None) => Some(Command::NodeRoles(Some(id))),
             Command::NodeServices(None) => Some(Command::NodeServices(Some(id))),
+            Command::NodeOwnership(None) => Some(Command::NodeOwnership(Some(id))),
             _ => None,
         }
     }
@@ -232,6 +240,61 @@ pub(crate) fn print_body(r: &Remote, body: &[u8], out: &mut impl Write) {
     }
 }
 
+/// The `node ownership list` table (SEAM-26 §3.26 view v1): KIND, RESOURCE, STATE, OWNER (its name, else its id),
+/// GEN (the record generation) and DELEGATIONS (`<delegate>:<rights>`, `(inactive)` appended to an inactive one, `-`
+/// for none); `None` when the body is not the view, and the raw body is printed instead.
+pub(crate) fn ownership_table(body: &[u8]) -> Option<String> {
+    let v: NodeOwnershipView = serde_json::from_slice(body).ok()?;
+    let name = |id: &str| {
+        v.owners
+            .iter()
+            .find(|o| o.owner_id == id)
+            .and_then(|o| o.name.clone())
+            .unwrap_or_else(|| id.to_owned())
+    };
+    let mut rows =
+        vec![["KIND", "RESOURCE", "STATE", "OWNER", "GEN", "DELEGATIONS"].map(str::to_owned)];
+    for r in &v.records {
+        let d: Vec<String> = r
+            .delegations
+            .iter()
+            .map(|d| {
+                let inactive = if d.active { "" } else { "(inactive)" };
+                format!("{}:{}{inactive}", name(&d.delegate_id), d.rights)
+            })
+            .collect();
+        rows.push([
+            r.kind.clone(),
+            r.resource.clone(),
+            r.state.clone(),
+            name(&r.owner_id),
+            r.generation.clone(),
+            if d.is_empty() {
+                "-".to_owned()
+            } else {
+                d.join(",")
+            },
+        ]);
+    }
+    let mut widths = [0_usize; 6];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -261,6 +324,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
+        Command::NodeOwnership(Some(id)) => Some(resource_ownership_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
@@ -268,6 +332,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
+        | Command::NodeOwnership(None)
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
@@ -352,6 +417,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
     let (mut file, mut if_match, mut key) = (None, None, None);
+    let mut node_flag = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -364,6 +430,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             "--file" => &mut file,
             "--if-match" => &mut if_match,
             "--idempotency-key" => &mut key,
+            "--node" => &mut node_flag,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -415,6 +482,9 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["node", "roles", id], None) => Command::NodeRoles(Some(node_id(id)?)),
         (["node", "services"], None) => Command::NodeServices(None),
         (["node", "services", id], None) => Command::NodeServices(Some(node_id(id)?)),
+        (["node", "ownership", "list"], None) => {
+            Command::NodeOwnership(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
         (["trust", "show"], None) => Command::TrustShow,
         (["operations", "list"], None) => Command::OperationsList,
@@ -433,13 +503,17 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         _ => {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
-                 `node footprint`, `node show|roles|services [<node_id>]`, `system health show`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
+                 `system health show`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
     };
+    if node_flag.is_some() && !matches!(command, Command::NodeOwnership(_)) {
+        return Err("--node belongs to `node ownership list` only".to_owned());
+    }
     let output = output_flag.map(output).transpose()?.unwrap_or_default();
     let endpoint = endpoint.ok_or("--endpoint is required")?;
     let (host, port) = parse_endpoint(endpoint)
@@ -698,7 +772,10 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
     };
     // S6-R8, S6-R12: a node verb without an ID takes this node's ID from /v1/readiness first, on the same session
     let command = match &r.command {
-        Command::NodeShow(None) | Command::NodeRoles(None) | Command::NodeServices(None) => {
+        Command::NodeShow(None)
+        | Command::NodeRoles(None)
+        | Command::NodeServices(None)
+        | Command::NodeOwnership(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -752,7 +829,17 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
     match exchange(r, pin, &[req.as_bytes(), &payload]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
-            print_body(r, &body, out);
+            let table = (r.output == Output::Table
+                && (200..300).contains(&status)
+                && matches!(command, Command::NodeOwnership(_)))
+            .then(|| ownership_table(&body))
+            .flatten();
+            match table {
+                Some(t) => {
+                    let _ = out.write_all(t.as_bytes());
+                }
+                None => print_body(r, &body, out),
+            }
             if (200..300).contains(&status) {
                 0
             } else {

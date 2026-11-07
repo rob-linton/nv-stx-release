@@ -494,6 +494,7 @@ async fn route<S: AsyncRead + Unpin>(
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
         "system.nodes.roles.list" => node_roles(&params, &session, host),
         "system.nodes.services.list" => node_services(&params, &session, host),
+        "system.nodes.resource_ownership.get" => node_resource_ownership(&params, &session, host),
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
@@ -628,6 +629,109 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
     match own_node_admin(params, v, host) {
         Ok(own) => json_200(&node::NodeServices::empty_host(own)),
         Err(a) => a,
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-17 §3.12, §3.20; SEAM-26 §3.26 view v1): the node's
+/// platform resource-ownership registry, self only at node.admin, with `ETag: "<registry_generation>"`. No registry
+/// attached is 503, never an empty list (SEAM-17 INV-MGT-34).
+fn node_resource_ownership(
+    params: &[(&str, &str)],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(registry) = host.ownership.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    // one read lock: the records and the generation (the entity tag) agree
+    let body = ownership_view(own, &registry.snapshot());
+    let tag = format!("\"{}\"", body.registry_generation);
+    serde_json::to_vec(&body).map_or_else(
+        |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        |b| Answer::Tagged(200, b, tag),
+    )
+}
+
+/// The record state's wire word (SEAM-26 §3.5; `nv_stx_mgmt_api::ownership::STATE_WORDS`).
+const fn ownership_state_word(s: nv_stx_platform::ownership::OwnershipState) -> &'static str {
+    use nv_stx_platform::ownership::OwnershipState as S;
+    match s {
+        S::Unassigned => "unassigned",
+        S::Assigned => "assigned",
+        S::Disputed => "disputed",
+        S::OwnerUnavailable => "owner_unavailable",
+        S::Releasing => "releasing",
+        S::Retired => "retired",
+    }
+}
+
+/// The delegated rights' wire word: one closed word (`nv_stx_mgmt_api::ownership::RIGHTS_WORDS`).
+const fn delegated_rights_word(r: nv_stx_platform::ownership::DelegatedRights) -> &'static str {
+    use nv_stx_platform::ownership::DelegatedRights as R;
+    match r {
+        R::Observe => "observe",
+        R::Use => "use",
+        R::Own => "own",
+    }
+}
+
+/// The view v1 of a registry snapshot: u64s as decimal strings, the records in the snapshot's (kind name, resource)
+/// byte order, and every owner a record's owner or a delegation's delegate names, ascending by number, without 0.
+fn ownership_view(
+    node_id: String,
+    snap: &nv_stx_platform::ownership::RegistrySnapshot,
+) -> nv_stx_mgmt_api::ownership::NodeOwnershipView {
+    use nv_stx_mgmt_api::ownership::{
+        DelegationView, NodeOwnershipView, OwnerView, OwnershipRecordView, owner_name,
+    };
+    use nv_stx_platform::ownership::OwnerId;
+    let mut owners = std::collections::BTreeSet::new();
+    let mut records: Vec<OwnershipRecordView> = snap
+        .records
+        .iter()
+        .map(|r| {
+            owners.insert(r.owner.0);
+            OwnershipRecordView {
+                kind: r.kind.name().to_owned(),
+                resource: r.resource.as_str().to_owned(),
+                generation: r.generation.to_string(),
+                state: ownership_state_word(r.state).to_owned(),
+                owner_id: r.owner.0.to_string(),
+                delegations: r
+                    .delegations
+                    .iter()
+                    .map(|d| {
+                        owners.insert(d.delegate.0);
+                        DelegationView {
+                            delegate_id: d.delegate.0.to_string(),
+                            rights: delegated_rights_word(d.rights).to_owned(),
+                            active: d.active,
+                        }
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    // the order is the wire text's, whatever order the snapshot came in
+    records.sort_by(|a, b| {
+        (a.kind.as_bytes(), a.resource.as_bytes()).cmp(&(b.kind.as_bytes(), b.resource.as_bytes()))
+    });
+    owners.remove(&OwnerId::NONE.0);
+    NodeOwnershipView {
+        node_id,
+        registry_generation: snap.registry_generation.to_string(),
+        owners: owners
+            .into_iter()
+            .map(|id| OwnerView {
+                owner_id: id.to_string(),
+                name: owner_name(id).map(str::to_owned),
+            })
+            .collect(),
+        records,
     }
 }
 

@@ -100,6 +100,9 @@ pub(crate) struct ClaimHost {
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
+    /// §3.26); `None` until attached, and the route answers 503, never an empty list.
+    pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -212,6 +215,7 @@ impl ClaimHost {
                 product_login: None,
                 packages: None,
                 footprint: None,
+                ownership: None,
                 devmode: None,
                 console: None,
                 origin: Instant::now(),
@@ -266,6 +270,15 @@ impl ClaimHost {
         footprint: Option<Arc<crate::footprint::FootprintHost>>,
     ) -> Self {
         self.footprint = footprint;
+        self
+    }
+
+    /// The host with its platform resource-ownership registry (SEAM-26 §3.26; the guard the helper is checked against).
+    pub(crate) fn with_ownership(
+        mut self,
+        ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
+    ) -> Self {
+        self.ownership = ownership;
         self
     }
 

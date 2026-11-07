@@ -170,6 +170,16 @@ pub enum NvpError {
     InvalidResource,
 }
 
+/// A consistent copy of the registry ([`Registry::snapshot`], [`RegistryGuard::snapshot`]): the records and the
+/// registry generation, taken under one read lock so they agree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistrySnapshot {
+    /// The registry generation the records belong to.
+    pub registry_generation: u64,
+    /// Every record, sorted by (kind name, resource) as byte strings.
+    pub records: Vec<ResourceOwnershipRecord>,
+}
+
 /// The registry: one record per (kind, resource), and a generation that moves with every change.
 #[derive(Debug, Default)]
 pub struct Registry {
@@ -201,6 +211,21 @@ impl Registry {
     /// Whether the registry holds no record.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// A read-only copy of every record and the registry generation they belong to (the management view, SEAM-26
+    /// §3.26). The records are sorted by the kind's wire name ([`PlatformResourceKind::name`]) as a byte string, then
+    /// by the resource as a byte string: the order comes from the wire text, never from the enum's declaration order.
+    pub fn snapshot(&self) -> RegistrySnapshot {
+        let mut records: Vec<ResourceOwnershipRecord> = self.records.values().cloned().collect();
+        records.sort_by(|a, b| {
+            (a.kind.name().as_bytes(), a.resource.as_str().as_bytes())
+                .cmp(&(b.kind.name().as_bytes(), b.resource.as_str().as_bytes()))
+        });
+        RegistrySnapshot {
+            registry_generation: self.generation,
+            records,
+        }
     }
 
     /// The record of `(kind, resource)`.
@@ -341,6 +366,11 @@ impl RegistryGuard {
     /// Runs `f` with the registry for a read.
     pub fn read<T>(&self, f: impl FnOnce(&Registry) -> T) -> T {
         f(&self.registry.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// [`Registry::snapshot`] under one read lock: the records and the generation agree (the management view).
+    pub fn snapshot(&self) -> RegistrySnapshot {
+        self.read(Registry::snapshot)
     }
 }
 
@@ -612,6 +642,54 @@ mod tests {
         })
         .unwrap();
         assert_eq!(g.revalidate(&p), Err(NvpError::Stale));
+    }
+
+    /// The kind names are wire text (the management view's `kind`, SEAM-26 §3.26): a rename fails here.
+    #[test]
+    fn the_kind_names_are_pinned() {
+        assert_eq!(PlatformResourceKind::WritableDisk.name(), "writable-disk");
+        assert_eq!(
+            PlatformResourceKind::StorageController.name(),
+            "storage-controller"
+        );
+        assert_eq!(PlatformResourceKind::ClockServo.name(), "clock-servo");
+    }
+
+    /// The snapshot: records sorted by (kind name, resource) as byte strings, not by the enum's order, with the
+    /// generation they belong to; a change moves both together.
+    #[test]
+    fn the_snapshot_is_sorted_by_wire_text_and_carries_its_generation() {
+        let g = guard();
+        let s = g.snapshot();
+        assert_eq!(s.records, m0_baseline());
+        assert_eq!(s.registry_generation, g.registry_generation());
+        // enum order is WritableDisk < StorageController < ClockServo; the wire order is the reverse
+        for (kind, res) in [
+            (PlatformResourceKind::WritableDisk, "nvme1n1"),
+            (PlatformResourceKind::WritableDisk, "nvme0n1"),
+            (PlatformResourceKind::StorageController, "nvme0"),
+        ] {
+            g.update(|r| r.assign(kind, &id(res), OwnerId::NVSTX).map(|_| ()))
+                .unwrap();
+        }
+        let s = g.snapshot();
+        let got: Vec<_> = s
+            .records
+            .iter()
+            .map(|r| (r.kind.name(), r.resource.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("clock-servo", "system"),
+                ("storage-controller", "nvme0"),
+                ("writable-disk", "nvme0n1"),
+                ("writable-disk", "nvme1n1"),
+            ]
+        );
+        assert_eq!(s.registry_generation, g.registry_generation());
+        assert_eq!(s.registry_generation, 4);
+        assert_eq!(s, g.read(Registry::snapshot));
     }
 
     #[test]

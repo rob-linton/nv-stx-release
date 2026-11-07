@@ -671,6 +671,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node services",
             get(Command::NodeServices(Some(ND.to_owned()))),
         ),
+        // node ownership list without --node reads readiness first, then the item
+        (
+            "node ownership list",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node ownership list",
+            get(Command::NodeOwnership(Some(ND.to_owned()))),
+        ),
         ("system health show", get(Command::SystemHealthShow)),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
@@ -834,6 +843,61 @@ fn the_trust_update_verb() {
     assert_eq!(run(&r, &mut out, &mut err), 2);
     assert!(out.is_empty());
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// `node ownership list [--node <node_id>]` parses, `--node` belongs to it only, and the table renders the view v1.
+#[test]
+fn the_ownership_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "ownership", "list"]),
+        Ok(Command::NodeOwnership(None))
+    );
+    assert_eq!(
+        parse(&["node", "ownership", "list", "--node", ND]),
+        Ok(Command::NodeOwnership(Some(ND.to_owned())))
+    );
+    assert!(parse(&["node", "ownership", "list", "--node", "x"]).is_err());
+    assert!(parse(&["node", "roles", "--node", ND]).is_err());
+    assert!(parse(&["node", "ownership"]).is_err());
+    assert_eq!(
+        get_target(&Command::NodeOwnership(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/resource-ownership"))
+    );
+
+    let body = br#"{"node_id":"nd_x","registry_generation":"1","owners":[{"owner_id":"1","name":"nv-stx"},{"owner_id":"2","name":"platform-os"},{"owner_id":"7","name":null}],"records":[{"kind":"clock-servo","resource":"system","generation":"1","state":"assigned","owner_id":"2","delegations":[{"delegate_id":"1","rights":"observe","active":true},{"delegate_id":"7","rights":"use","active":false}]},{"kind":"writable-disk","resource":"nvme0n1","generation":"4","state":"unassigned","owner_id":"0","delegations":[]}]}"#;
+    let t = ownership_table(body).unwrap();
+    let lines: Vec<&str> = t.lines().collect();
+    let words: Vec<Vec<&str>> = lines
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            vec!["KIND", "RESOURCE", "STATE", "OWNER", "GEN", "DELEGATIONS"],
+            vec![
+                "clock-servo",
+                "system",
+                "assigned",
+                "platform-os",
+                "1",
+                "nv-stx:observe,7:use(inactive)"
+            ],
+            vec!["writable-disk", "nvme0n1", "unassigned", "0", "4", "-"],
+        ]
+    );
+    // the columns line up under their headings
+    for (heading, cell) in [
+        ("RESOURCE", "system"),
+        ("OWNER", "platform-os"),
+        ("DELEGATIONS", "nv-stx:"),
+    ] {
+        assert_eq!(lines[0].find(heading), lines[1].find(cell), "{t}");
+    }
+    // a body that is not the view is not a table (the raw body prints)
+    assert_eq!(ownership_table(br#"{"x":1}"#), None);
 }
 
 const ND: &str = "nd_00000000000000000000000001";
