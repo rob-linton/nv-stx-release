@@ -8,6 +8,7 @@
     "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
+    "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
     "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
   },
   "routes": [
@@ -519,22 +520,47 @@
       "method": "GET",
       "path_template": "/v1/operations",
       "authorities": ["node"],
-      "class": { "kind": "reserved", "stage": "M1" },
+      "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:operations.list" },
       "body": { "kind": "none" },
       "idempotency": "not_applicable",
       "revision": "none",
       "async_kind": null,
-      "feature": "API-B28",
+      "feature": "API-B24",
       "channel_delegable": false,
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
       "audit_code": null,
+      "response_schema": "OperationList",
       "openapi": {
-        "summary": "The caller's long-running operations (SEAM-17 §3.4). Reserved until M1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "summary": "The caller's long-running operations (SEAM-17 §3.4; S1.6 S6-R15), newest first, at most 100, no cursor in v1. Needs a session: node.admin sees every operation, any other session only those it initiated",
         "success": { "status": 200, "description": "Operations" },
-        "problems": [401, 501, 503]
+        "problems": [401, 500, 503]
+      }
+    },
+    {
+      "operation": "operations.get",
+      "method": "GET",
+      "path_template": "/v1/operations/{operation_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:operations.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "Operation",
+      "openapi": {
+        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
+        "success": { "status": 200, "description": "The operation" },
+        "problems": [401, 404, 500, 503]
       }
     }
   ]

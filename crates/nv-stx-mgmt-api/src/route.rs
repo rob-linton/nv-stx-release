@@ -296,8 +296,11 @@ mod tests {
         let (r, ps) = resolve("GET", "/v1/system/console-bindings/cb_x").unwrap();
         assert_eq!(r.operation.0, "system.console_bindings.get");
         assert_eq!(ps, vec![("binding_id", "cb_x")]);
-        let (r, _) = resolve("GET", "/v1/operations").unwrap();
+        let (r, _) = resolve("GET", "/v1/system/upgrades").unwrap();
         assert_eq!(r.class, RouteClass::Reserved { stage: "M1" });
+        let (r, ps) = resolve("GET", "/v1/operations/op_x").unwrap();
+        assert_eq!(r.operation.0, "operations.get");
+        assert_eq!(ps, vec![("operation_id", "op_x")]);
         assert!(resolve("GET", "/v1/nothing").is_none());
         assert!(
             resolve("PATCH", "/v1/me").is_none(),

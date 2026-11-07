@@ -322,6 +322,81 @@
         ],
         "type": "object"
       },
+      "Operation": {
+        "additionalProperties": false,
+        "description": "A long-running operation (SEAM-17 §3.4; S1.6 S6-R14 trimmed v1): nv-stx-mgmt-api `operation::Operation`, the wire view of the folded 0x0040 OperationRecord. `initiated_by` is shown only to node.admin or the initiator",
+        "properties": {
+          "accepted_at": { "format": "date-time", "type": "string" },
+          "cancellable": { "type": "boolean" },
+          "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+          "error": {
+            "additionalProperties": false,
+            "properties": { "detail_code": { "type": "string" } },
+            "required": ["detail_code"],
+            "type": "object"
+          },
+          "finished_at": { "format": "date-time", "type": "string" },
+          "id": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "initiated_by": { "type": "string" },
+          "kind": { "enum": ["upload_complete"], "type": "string" },
+          "origin": {
+            "enum": ["http_node", "http_cluster", "local_socket", "console_channel", "recovery"],
+            "type": "string"
+          },
+          "result_links": {
+            "items": {
+              "additionalProperties": false,
+              "properties": { "href": { "type": "string" }, "rel": { "type": "string" } },
+              "required": ["rel", "href"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "cancelling",
+              "awaiting_reconciliation",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "additionalProperties": false,
+            "properties": { "href": { "maxLength": 512, "type": "string" } },
+            "required": ["href"],
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "target",
+          "origin",
+          "cancellable",
+          "development_epoch",
+          "accepted_at",
+          "result_links"
+        ],
+        "type": "object"
+      },
+      "OperationList": {
+        "additionalProperties": false,
+        "description": "GET /v1/operations (SEAM-17 §3.4; S1.6 S6-R15): the operations the caller may see, newest first, at most 100; no cursor in v1",
+        "properties": {
+          "operations": {
+            "items": { "$ref": "#/components/schemas/Operation" },
+            "maxItems": 100,
+            "type": "array"
+          }
+        },
+        "required": ["operations"],
+        "type": "object"
+      },
       "PrincipalRef": {
         "additionalProperties": false,
         "properties": { "login": { "type": "string" }, "principal_id": { "type": "string" } },
@@ -482,7 +557,7 @@
       },
       "SystemHealth": {
         "additionalProperties": false,
-        "description": "GET /v1/system/health at node authority (SEAM-17 §3.11; S1.6 S6-R10 trimmed v1): nv-stx-mgmt-api `discovery::SystemHealth`. `status` is pass when every service component passes; an unassigned role or an unassociated cluster is no failure on an empty host (INV-MGT-02). No secret, path or address",
+        "description": "GET /v1/system/health at node authority (SEAM-17 §3.11; S1.6 S6-R10 trimmed v1): nv-stx-mgmt-api `discovery::SystemHealth`. `status` is the worst over the service components and the assigned roles (XO ruling 8 Nov): an assigned role that is not ready makes it fail; an unassigned role or an unassociated cluster is no failure on an empty host (INV-MGT-02). No secret, path or address",
         "properties": {
           "as_of": { "format": "date-time", "type": "string" },
           "authority_scope": { "enum": ["node"], "type": "string" },
@@ -573,6 +648,11 @@
           "expires_at": { "format": "date-time", "type": "string" },
           "failure": { "$ref": "#/components/schemas/UploadFailure" },
           "max_chunk_bytes": { "minimum": 1, "type": "integer" },
+          "operation_id": {
+            "description": "The upload_complete operation (S1.6 S6-R16), once the session has been completed: GET /v1/operations/{operation_id}",
+            "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$",
+            "type": "string"
+          },
           "received": {
             "description": "Merged, digest-checked ranges, ascending",
             "items": { "$ref": "#/components/schemas/ByteRange" },
@@ -834,23 +914,62 @@
       "get": {
         "operationId": "operations.list",
         "responses": {
-          "200": { "description": "Operations" },
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/OperationList" } }
+            },
+            "description": "Operations"
+          },
           "401": { "$ref": "#/components/responses/Problem" },
-          "501": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "The caller's long-running operations (SEAM-17 §3.4). Reserved until M1: answers ERR_FEATURE_PLANNED (INV-MGT-34)",
+        "summary": "The caller's long-running operations (SEAM-17 §3.4; S1.6 S6-R15), newest first, at most 100, no cursor in v1. Needs a session: node.admin sees every operation, any other session only those it initiated",
         "x-nv-stx-action": "mgmt:operations.list",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
-        "x-nv-stx-feature": "API-B28",
+        "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
-        "x-nv-stx-route-class": "Reserved",
-        "x-nv-stx-stage": "M1"
+        "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/operations/{operation_id}": {
+      "get": {
+        "operationId": "operations.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/Operation" } }
+            },
+            "description": "The operation"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One long-running operation (SEAM-17 §3.4; S1.6 S6-R15). Needs a session: node.admin sees every operation, any other session only those it initiated; another's, an unknown or a malformed ID is the concealed 404",
+        "x-nv-stx-action": "mgmt:operations.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "operation_id",
+          "required": true,
+          "schema": { "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/readiness": {
       "get": {

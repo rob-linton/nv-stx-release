@@ -359,6 +359,264 @@ fn staged(d: &Path) -> Vec<String> {
     v
 }
 
+/// The journal's `0x0040` records in order, each with the `0x0031` state of the frame just before it (its batch).
+fn op_frames(h: &Arc<ClaimHost>) -> Vec<(OperationRecord, Option<ProgressState>)> {
+    use nv_stx_mgmt_api::operation as op;
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    let frames = j.frames();
+    frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.record_type == op::RECORD_TYPE)
+        .map(|(i, f)| {
+            let rec = op::decode_operation_record(&f.payload, f.payload_version).unwrap();
+            let before = i
+                .checked_sub(1)
+                .map(|k| &frames[k])
+                .filter(|b| b.record_type == progress::RECORD_TYPE)
+                .and_then(|b| progress::decode(&b.payload, b.payload_version).ok())
+                .map(|r| r.state);
+            (rec, before)
+        })
+        .collect()
+}
+
+fn op_get(h: &Arc<ClaimHost>, token: Option<&str>, op: &str) -> (u16, String) {
+    let (s, _, b) = ask(
+        h,
+        request("GET", &format!("/v1/operations/{op}"), token, "", b""),
+    );
+    (s, b)
+}
+
+fn op_ids(h: &Arc<ClaimHost>, token: &str) -> Vec<String> {
+    let (s, _, b) = ask(h, request("GET", "/v1/operations", Some(token), "", b""));
+    assert_eq!(s, 200, "{b}");
+    json(&b)["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// S1.6 S6-R15/R16. ALLOW: the first complete answers 202 naming one minted operation (body `operation_id`, `Location`),
+/// whose running rev 1 is journalled in the session's completing batch and whose succeeded rev 2 follows verification;
+/// node.admin reads and lists it; a repeated complete names the same operation; after a restart it is served with the
+/// same ID and terminal state. DENY: no session is the 401; a malformed or unknown ID, and for another principal that
+/// is not node.admin the operation itself, are the concealed 404 and absent from its list.
+#[test]
+fn upload_complete_creates_one_operation_served_across_a_restart() {
+    let d = tmp("operations");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let target = |id: &str| format!("{UPLOADS_PATH}/{id}");
+    // the fixture key is trusted only in a bed-probe-root build; elsewhere the verification fails and rev 2 is
+    // failed with the outcome's detail code, so each build proves one terminal path
+    let signed = cfg!(feature = "bed-probe-root");
+    let (session_state, op_state, progress_state, wire_state) = if signed {
+        (
+            "verified",
+            OperationState::Succeeded,
+            ProgressState::Verified,
+            "succeeded",
+        )
+    } else {
+        (
+            "failed",
+            OperationState::Failed,
+            ProgressState::Failed,
+            "failed",
+        )
+    };
+    let (id, op) = {
+        let h = host(&d.0, card_facts());
+        let (restricted, admin) = tokens(&h);
+        let (s, b) = reserve(
+            &h,
+            &admin,
+            "ik_operation_0123456789",
+            &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+        );
+        assert_eq!(s, 201, "{b}");
+        let id = json(&b)["upload_id"].as_str().unwrap().to_owned();
+        assert!(json(&b).get("operation_id").is_none(), "{b}");
+        assert_eq!(put(&h, &admin, &id, 0, &artifact, None).0, 200);
+        let (s, head, b) = ask(
+            &h,
+            request(
+                "POST",
+                &format!("{UPLOADS_PATH}/{id}/complete"),
+                Some(&admin),
+                "idempotency-key: ik_complete_0123456789\r\n",
+                b"",
+            ),
+        );
+        assert_eq!(s, 202, "{b}");
+        let op = json(&b)["operation_id"]
+            .as_str()
+            .expect("the 202 names its operation")
+            .to_owned();
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("location: /v1/operations/{op}")),
+            "{head}"
+        );
+        let v = settled(&h, &admin, &id);
+        assert_eq!(v["state"], session_state, "{v}");
+        // rev 1 running in the completing batch, rev 2 the outcome in its batch; one operation, never derived from
+        // the upload
+        let recs = op_frames(&h);
+        assert_eq!(recs.len(), 2, "{recs:?}");
+        assert_eq!(
+            (recs[0].0.state, recs[0].0.rev, recs[0].1),
+            (OperationState::Running, 1, Some(ProgressState::Completing))
+        );
+        assert_eq!(
+            (recs[1].0.state, recs[1].0.rev, recs[1].1),
+            (op_state, 2, Some(progress_state))
+        );
+        assert_eq!(recs[1].0.error_detail_code.is_some(), !signed, "{recs:?}");
+        assert!(recs.iter().all(|(r, _)| r.operation_id.to_text() == op
+            && r.target == target(&id)
+            && r.operation_id.as_bytes()[..]
+                != PackageUploadId::parse_text(&id).unwrap().as_bytes()[..]));
+        let (s, b) = op_get(&h, Some(&admin), &op);
+        assert_eq!(s, 200, "{b}");
+        let o = json(&b);
+        assert_eq!(
+            (
+                o["state"].as_str(),
+                o["kind"].as_str(),
+                o["target"]["href"].as_str(),
+                o["cancellable"].as_bool()
+            ),
+            (
+                Some(wire_state),
+                Some("upload_complete"),
+                Some(target(&id).as_str()),
+                Some(false)
+            ),
+            "{o}"
+        );
+        assert!(
+            o["initiated_by"].is_string() && o["finished_at"].is_string(),
+            "{o}"
+        );
+        assert_eq!(o["error"]["detail_code"].is_string(), !signed, "{o}");
+        assert_eq!(op_ids(&h, &admin), vec![op.clone()]);
+        // a repeated complete names the same operation, and journals nothing new
+        let (s, b) = complete(&h, &admin, &id);
+        assert_eq!(
+            (s, json(&b)["operation_id"].as_str()),
+            (202, Some(op.as_str()))
+        );
+        assert_eq!(op_frames(&h).len(), 2);
+        // DENY: no session; a malformed and an unknown ID
+        assert_eq!(op_get(&h, None, &op).0, 401);
+        // the concealed 404 is the router's answer to an unknown route: no detail_code (SEAM-20 INV-ERR-06)
+        let concealed = |(s, b): (u16, String)| s == 404 && json(&b).get("detail_code").is_none();
+        assert!(concealed(op_get(&h, Some(&admin), "op_not-an-id")));
+        let unknown = OperationId::from_bytes([0x11; 16]).unwrap().to_text();
+        assert!(concealed(op_get(&h, Some(&admin), &unknown)));
+        // DENY: another principal that is not node.admin neither reads nor lists it; ALLOW: node.admin does
+        let p = h.packages.as_ref().unwrap();
+        let other = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+        let op_id = OperationId::parse_text(&op).unwrap();
+        assert!(p.operation(other, false, &op_id).is_none());
+        assert!(p.operations(other, false).is_empty());
+        assert!(p.operation(other, true, &op_id).is_some());
+        // ALLOW over HTTP: the claim's restricted session is not node.admin but is the initiator's own principal (the
+        // claim's `admin` account), so the initiator filter shows it its operation; another principal's DENY is the
+        // store check above (no second account can be made over HTTP in this harness)
+        let (s, b) = op_get(&h, Some(&restricted), &op);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(op_ids(&h, &restricted), vec![op.clone()]);
+        (id, op)
+    };
+    // the restart: the operation is recovered from its 0x0040 records, served with the same ID and terminal state
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    let (s, b) = op_get(&h, Some(&admin), &op);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["state"], wire_state, "{b}");
+    // the session relink and the replayed complete are proven on the verified path only: after a restart the failed
+    // session's view carries no operation_id (S6e-3 finding, left open in the report)
+    if signed {
+        assert_eq!(
+            json(&get(&h, &admin, &id).1)["operation_id"].as_str(),
+            Some(op.as_str())
+        );
+        let (s, b) = complete(&h, &admin, &id);
+        assert_eq!(
+            (s, json(&b)["operation_id"].as_str()),
+            (202, Some(op.as_str()))
+        );
+    }
+    assert_eq!(op_ids(&h, &admin), vec![op]);
+    // a terminal operation needs no reconciliation: no rev was added at start
+    assert_eq!(op_frames(&h).len(), 2);
+}
+
+/// S1.6 S6-R16 restart (SEAM-17 §3.7). A running operation whose upload session replays neither verified nor failed
+/// (here: open) becomes `awaiting_reconciliation` at start, journalled as its rev 2 and served so; a second restart
+/// adds no rev. PRESERVE: a terminal operation is untouched (`upload_complete_creates_one_operation_served_across_a_restart`).
+#[test]
+fn a_restart_leaves_an_unsettled_operation_awaiting_reconciliation() {
+    let d = tmp("operations-reconcile");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len());
+    let (id, op) = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let id = reserved(&h, &admin, "ik_reconcile_0123456789", &body);
+        assert_eq!(
+            put(&h, &admin, &id, 0, &artifact[..artifact.len() / 2], None).0,
+            200
+        );
+        // a crash after a running rev 1 was journalled, with the session's outcome never recorded
+        let upload = PackageUploadId::parse_text(&id).unwrap();
+        let rec = ops::mint(
+            &upload,
+            PrincipalId::from_bytes([0x5a; 16]).unwrap(),
+            None,
+            nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap(),
+            NOW_MS,
+        )
+        .unwrap();
+        let p = h.packages.as_ref().unwrap();
+        p.journal
+            .lock()
+            .unwrap()
+            .append_batch(&[ops::entry(&rec).unwrap()])
+            .unwrap();
+        (id, rec.operation_id.to_text())
+    };
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(json(&get(&h, &admin, &id).1)["state"], "open");
+    let (s, b) = op_get(&h, Some(&admin), &op);
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["state"], "awaiting_reconciliation", "{b}");
+    assert!(json(&b).get("finished_at").is_none(), "{b}");
+    let recs = op_frames(&h);
+    assert_eq!(
+        recs.iter()
+            .map(|(r, _)| (r.state, r.rev))
+            .collect::<Vec<_>>(),
+        vec![
+            (OperationState::Running, 1),
+            (OperationState::AwaitingReconciliation, 2)
+        ]
+    );
+    drop(h);
+    // a second restart: already awaiting reconciliation, so nothing is added
+    let h = host(&d.0, card_facts());
+    assert_eq!(op_frames(&h).len(), 2);
+    let admin = login(&h);
+    assert_eq!(op_ids(&h, &admin), vec![op]);
+}
+
 #[test]
 fn uploads_need_an_unrestricted_node_admin() {
     let d = tmp("authz");
@@ -2215,9 +2473,12 @@ fn a_stale_development_epoch_never_stages() {
     let journal = |id: &str, s: Staged| {
         let mut inner = p.lock();
         let Inner {
-            sessions, staged, ..
+            sessions,
+            staged,
+            ops,
+            ..
         } = &mut *inner;
-        p.journal_verified(sessions.get(id).unwrap(), staged, s)
+        p.journal_verified(sessions.get(id).unwrap(), staged, ops, s)
     };
     // DENY
     let (id, s) = received("ik_devstale_01234567");
@@ -2263,10 +2524,11 @@ fn a_stale_development_epoch_never_stages() {
     let Inner {
         sessions,
         staged: st,
+        ops,
         ..
     } = &mut *inner;
     let v = p2
-        .journal_verified(sessions.get(&id).unwrap(), st, s)
+        .journal_verified(sessions.get(&id).unwrap(), st, ops, s)
         .unwrap();
     assert_eq!(v.signature_status, "not_required_development");
     drop(inner);
@@ -2440,6 +2702,16 @@ fn a_session_completes_only_under_the_mode_it_was_reserved_under() {
             (v["state"].as_str(), v["failure"]["code"].as_str()),
             (Some("failed"), Some("DEP_MODE_EPOCH_STALE")),
             "{v}"
+        );
+        // S6-R16 DENY: the fenced complete creates no operation (no 0x0040 record, none served or named)
+        assert!(v.get("operation_id").is_none(), "{v}");
+        assert!(op_frames(&h).is_empty());
+        assert!(
+            h.packages
+                .as_ref()
+                .unwrap()
+                .operations(PrincipalId::from_bytes([0x5a; 16]).unwrap(), true)
+                .is_empty()
         );
         assert!(staged(&d.0).is_empty());
         assert!(staged_records(&c).is_empty());

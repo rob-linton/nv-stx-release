@@ -47,9 +47,10 @@ use nv_stx_mgmt_api::discovery;
 use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
 use nv_stx_mgmt_api::meta::AuthorityScopeWire;
 use nv_stx_mgmt_api::node;
+use nv_stx_mgmt_api::operation::{Operation, OperationList, OperationRecord};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_mgmt_api::route::{self, RouteClass};
-use nv_stx_types::id::{CredentialId, RealmId};
+use nv_stx_types::id::{CredentialId, OperationId, RealmId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::console;
@@ -203,6 +204,8 @@ pub(crate) enum Answer {
     Json(u16, Vec<u8>),
     /// A replayed answer (SEAM-20 §3.17): the first response's status and body, with `Idempotent-Replayed: true`.
     Replayed(u16, Vec<u8>),
+    /// A JSON answer with a `Location` header (S6-R16: the complete's 202 names its operation).
+    Located(u16, Vec<u8>, String),
     NoContent,
     Refused(Refusal),
     /// `AUZ_RATE_LIMITED` with its `Retry-After`.
@@ -244,6 +247,13 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             reason(status),
             "application/json",
             "idempotent-replayed: true\r\n",
+            &body,
+        )),
+        Answer::Located(status, body, location) => Some(response_with(
+            status,
+            reason(status),
+            "application/json",
+            &format!("location: {location}\r\n"),
             &body,
         )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
@@ -451,6 +461,9 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.services.list" => node_services(&params, &session, host),
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
+        // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
+        "operations.list" => operations_list(&session, host),
+        "operations.get" => operations_get(&params, &session, host),
         "auth.sessions.delete_current" => logout(&session, host).await,
         // WP-D0-09 slice 3b (OQ-7): the flat binding view, for node.admin only
         "system.console_bindings.get" => console::view_route(path, &session, host),
@@ -580,6 +593,65 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
     match own_node_admin(params, v, host) {
         Ok(own) => json_200(&node::NodeServices::empty_host(own)),
         Err(a) => a,
+    }
+}
+
+/// Whether `v` is node.admin (S6-R15): `Ok(false)` for any other session, the refusal when the store cannot say.
+fn is_node_admin(v: &VerifiedSession, host: &ClaimHost) -> Result<bool, Answer> {
+    match host.require_node_admin(v) {
+        Ok(()) => Ok(true),
+        Err(Refusal::Problem { code, .. }) if code == auz::AUZ_DENIED => Ok(false),
+        Err(r) => Err(Answer::Refused(r)),
+    }
+}
+
+/// The wire view of `rec` for a caller who may see it: `initiated_by` is shown to node.admin or the initiator, which
+/// every caller who may see it is (S6-R14).
+fn operation_view(rec: &OperationRecord) -> Option<Operation> {
+    Operation::from_record(rec, true).ok()
+}
+
+/// `GET /v1/operations` (S1.6 S6-R15): newest first, at most 100, no cursor in v1.
+fn operations_list(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let admin = match is_node_admin(v, host) {
+        Ok(a) => a,
+        Err(a) => return a,
+    };
+    let recs = host
+        .packages
+        .as_ref()
+        .map(|p| p.operations(v.principal_id, admin))
+        .unwrap_or_default();
+    let Some(operations) = recs.iter().map(operation_view).collect::<Option<Vec<_>>>() else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
+    json_200(&OperationList { operations })
+}
+
+/// `GET /v1/operations/{operation_id}` (S1.6 S6-R15): another principal's, an unknown or a malformed ID is the
+/// concealed 404 (SEAM-17 INV-MGT-09; SEAM-20 INV-ERR-06).
+fn operations_get(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let concealed = || Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    let Some(id) = (match params {
+        [("operation_id", t)] => OperationId::parse_text(t).ok(),
+        _ => None,
+    }) else {
+        return concealed();
+    };
+    let admin = match is_node_admin(v, host) {
+        Ok(a) => a,
+        Err(a) => return a,
+    };
+    match host
+        .packages
+        .as_ref()
+        .and_then(|p| p.operation(v.principal_id, admin, &id))
+    {
+        Some(rec) => operation_view(&rec).map_or_else(
+            || Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+            |o| json_200(&o),
+        ),
+        None => concealed(),
     }
 }
 

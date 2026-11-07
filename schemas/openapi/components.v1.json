@@ -190,6 +190,53 @@
           }
         }
       },
+      "Operation": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A long-running operation (SEAM-17 §3.4; S1.6 S6-R14 trimmed v1): nv-stx-mgmt-api `operation::Operation`, the wire view of the folded 0x0040 OperationRecord. `initiated_by` is shown only to node.admin or the initiator",
+        "required": ["id", "kind", "state", "target", "origin", "cancellable", "development_epoch", "accepted_at", "result_links"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
+          "kind": { "type": "string", "enum": ["upload_complete"] },
+          "state": { "type": "string", "enum": ["queued", "running", "cancelling", "awaiting_reconciliation", "succeeded", "failed", "cancelled"] },
+          "target": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["href"],
+            "properties": { "href": { "type": "string", "maxLength": 512 } }
+          },
+          "initiated_by": { "type": "string" },
+          "origin": { "type": "string", "enum": ["http_node", "http_cluster", "local_socket", "console_channel", "recovery"] },
+          "cancellable": { "type": "boolean" },
+          "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+          "accepted_at": { "type": "string", "format": "date-time" },
+          "finished_at": { "type": "string", "format": "date-time" },
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["detail_code"],
+            "properties": { "detail_code": { "type": "string" } }
+          },
+          "result_links": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["rel", "href"],
+              "properties": { "rel": { "type": "string" }, "href": { "type": "string" } }
+            }
+          }
+        }
+      },
+      "OperationList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/operations (SEAM-17 §3.4; S1.6 S6-R15): the operations the caller may see, newest first, at most 100; no cursor in v1",
+        "required": ["operations"],
+        "properties": {
+          "operations": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/Operation" } }
+        }
+      },
       "NodeRoles": {
         "type": "object",
         "additionalProperties": false,
@@ -237,7 +284,7 @@
       "SystemHealth": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/health at node authority (SEAM-17 §3.11; S1.6 S6-R10 trimmed v1): nv-stx-mgmt-api `discovery::SystemHealth`. `status` is pass when every service component passes; an unassigned role or an unassociated cluster is no failure on an empty host (INV-MGT-02). No secret, path or address",
+        "description": "GET /v1/system/health at node authority (SEAM-17 §3.11; S1.6 S6-R10 trimmed v1): nv-stx-mgmt-api `discovery::SystemHealth`. `status` is the worst over the service components and the assigned roles (XO ruling 8 Nov): an assigned role that is not ready makes it fail; an unassigned role or an unassociated cluster is no failure on an empty host (INV-MGT-02). No secret, path or address",
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
         "properties": {
           "authority_scope": { "type": "string", "enum": ["node"] },
@@ -469,7 +516,8 @@
           "max_chunk_bytes": { "type": "integer", "minimum": 1 },
           "expires_at": { "type": "string", "format": "date-time" },
           "verification": { "$ref": "#/components/schemas/VerificationResult" },
-          "failure": { "$ref": "#/components/schemas/UploadFailure" }
+          "failure": { "$ref": "#/components/schemas/UploadFailure" },
+          "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$", "description": "The upload_complete operation (S1.6 S6-R16), once the session has been completed: GET /v1/operations/{operation_id}" }
         }
       }
     },

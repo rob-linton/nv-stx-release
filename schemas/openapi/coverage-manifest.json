@@ -253,8 +253,8 @@
       "interface_class": "public-management",
       "stage": "M0",
       "state": "implemented-unqualified",
-      "operations": ["local.node.claim", "discovery.health.get", "system.footprint.get", "discovery.capabilities.get", "discovery.readiness.get", "discovery.openapi.get", "discovery.system_health.get"],
-      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once", "ct_mgt_77_the_refusals_answer_before_the_handler_and_never_burn_the_claim", "ct_mgt_77_the_connection_cap_keeps_a_slot_for_uid_0", "ct_mgt_70_health_needs_a_session_and_answers_pass", "pinned_tls_then_401_and_foreign_pin_or_h2_refused", "the_token_file_is_0600_and_becomes_the_bearer", "footprint_needs_node_admin_and_serves_the_report", "discovery_routes_need_a_session_and_answer", "capabilities_reports_the_compiled_features", "readiness_is_the_empty_host_with_the_development_mode", "openapi_json_serves_only_the_non_planned_operations", "the_discovery_verbs_and_api_get", "cli_calls_resolve_to_their_operations", "system_health_needs_a_session_and_passes_on_an_empty_host", "the_system_health_body", "the_health_roles_and_services_verbs"],
+      "operations": ["local.node.claim", "discovery.health.get", "system.footprint.get", "discovery.capabilities.get", "discovery.readiness.get", "discovery.openapi.get", "discovery.system_health.get", "operations.list", "operations.get"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once", "ct_mgt_77_the_refusals_answer_before_the_handler_and_never_burn_the_claim", "ct_mgt_77_the_connection_cap_keeps_a_slot_for_uid_0", "ct_mgt_70_health_needs_a_session_and_answers_pass", "pinned_tls_then_401_and_foreign_pin_or_h2_refused", "the_token_file_is_0600_and_becomes_the_bearer", "footprint_needs_node_admin_and_serves_the_report", "discovery_routes_need_a_session_and_answer", "capabilities_reports_the_compiled_features", "readiness_is_the_empty_host_with_the_development_mode", "openapi_json_serves_only_the_non_planned_operations", "the_discovery_verbs_and_api_get", "cli_calls_resolve_to_their_operations", "system_health_needs_a_session_and_passes_on_an_empty_host", "the_system_health_body", "upload_complete_creates_one_operation_served_across_a_restart", "a_session_completes_only_under_the_mode_it_was_reserved_under", "the_health_roles_and_services_verbs"],
       "owner": {
         "seam": "SEAM-17",
         "provider": null
@@ -299,10 +299,10 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "planned",
-      "operations": ["system.upgrades.list", "operations.list"],
+      "operations": ["system.upgrades.list"],
       "tests": ["ct_mgt_35_every_documented_operation_is_routed", "a_reserved_row_answers_planned_only_to_a_session"],
       "requirement_refs": ["COV API-B28"],
-      "notes": "GET /v1/system/upgrades (system.upgrades.list) and GET /v1/operations (operations.list) are Reserved route-registry rows, stage M1 (SEAM-17 §3.2): since S1.6 S6b they answer 501 ERR_FEATURE_PLANNED to a session (INV-MGT-34; without one, the 401), appear in /v1/capabilities as planned and are left out of the served /v1/openapi.json (§3.25)."
+      "notes": "GET /v1/system/upgrades (system.upgrades.list) is a Reserved route-registry row, stage M1 (SEAM-17 §3.2); GET /v1/operations (operations.list) left this feature for API-B24 in S1.6 S6e-2, when it became Builtin. Since S1.6 S6b the Reserved row answers 501 ERR_FEATURE_PLANNED to a session (INV-MGT-34; without one, the 401), appear in /v1/capabilities as planned and are left out of the served /v1/openapi.json (§3.25)."
     },
     {
       "feature_id": "API-B29",

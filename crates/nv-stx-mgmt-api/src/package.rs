@@ -120,6 +120,9 @@ pub struct UploadSession {
     pub verification: Option<VerificationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<UploadFailure>,
+    /// The `upload_complete` operation (S1.6 S6-R16), once the session has been completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<nv_stx_types::id::OperationId>,
 }
 
 /// The requests an upload client sends (S1.7 PR-3; one definition for `nv-stxctl plugins upload` and the agent's router

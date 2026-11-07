@@ -626,6 +626,14 @@ pub struct Operation {
     pub result_links: Vec<Link>,
 }
 
+/// `GET /v1/operations` (S6-R15): newest first, at most 100, no cursor in v1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationList {
+    /// The operations the caller may see.
+    pub operations: Vec<Operation>,
+}
+
 impl Operation {
     /// The wire view of a folded record. `show_initiator` is the caller's right to see `initiated_by`
     /// (`node.admin` or the initiator, S6-R14); without it the field is absent.

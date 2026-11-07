@@ -212,7 +212,7 @@ impl SystemHealth {
     /// The health of a node with these `services` and `roles` (S6-R10): an installed service is a component that
     /// passes when `running`; a role is a component, `not_assigned` unless assigned, then `pass` when ready. A service
     /// not installed and an unassigned role are no failure on an empty host (INV-MGT-02): the overall status is `pass`
-    /// when every service component passes. The cluster dependency is `not_associated` (no CP-023 association in DEV-0).
+    /// when every service component and every assigned role passes (XO ruling 8 Nov). The cluster dependency is `not_associated` (no CP-023 association in DEV-0).
     #[must_use]
     pub fn of(
         node_id: String,
@@ -239,10 +239,11 @@ impl SystemHealth {
                 "not_assigned".to_owned()
             },
         }));
+        // XO ruling 8 Nov: the worst over the service components and the ASSIGNED roles; not_assigned is ignored
         let status = pass_fail(
             components
                 .iter()
-                .filter(|c| c.kind == "service")
+                .filter(|c| c.status != "not_assigned")
                 .all(|c| c.status == "pass"),
         );
         Self {
@@ -422,8 +423,8 @@ mod tests {
         for r in ROUTES {
             assert!(f.iter().any(|x| x.feature_id == r.feature), "{}", r.feature);
         }
-        let m = r#"{"features":[{"feature_id":"F","stage":"M1","operations":["operations.list"]},
-            {"feature_id":"G","stage":"M0","operations":["operations.list","me.get"]}]}"#;
+        let m = r#"{"features":[{"feature_id":"F","stage":"M1","operations":["system.upgrades.list"]},
+            {"feature_id":"G","stage":"M0","operations":["system.upgrades.list","me.get"]}]}"#;
         assert_eq!(
             features_of(m, ROUTES).unwrap(),
             vec![
@@ -454,7 +455,11 @@ mod tests {
             }
         }
         // a path whose only operation is Reserved is dropped, not left empty
-        assert!(doc["paths"].get("/v1/operations").is_none());
+        assert!(doc["paths"].get("/v1/system/upgrades").is_none());
+        assert_eq!(
+            doc["paths"]["/v1/operations"]["get"]["operationId"],
+            "operations.list"
+        );
         assert_eq!(doc["openapi"], "3.1.0");
     }
 
@@ -527,12 +532,22 @@ mod tests {
             &crate::node::empty_host_services(),
             &roles,
         );
+        // DENY (XO ruling 8 Nov): an assigned role that is not ready makes the overall status fail
         assert_eq!(
             (
                 unready.status.as_str(),
                 unready.components[1].status.as_str()
             ),
-            ("pass", "fail")
+            ("fail", "fail")
         );
+        // ALLOW: an assigned ready role, and the unassigned ones, leave it pass
+        roles[0].ready = true;
+        let ready = SystemHealth::of(
+            "nd_x".to_owned(),
+            t(),
+            &crate::node::empty_host_services(),
+            &roles,
+        );
+        assert_eq!(ready.status, "pass");
     }
 }
