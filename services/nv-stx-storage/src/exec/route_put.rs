@@ -3,8 +3,7 @@
 //! 1. `Accepted`, carrying [`CREDITS`] window grants (`window_seq` 0..[`CREDITS`]);
 //! 2. per inline `WindowPosted`: its CRC-32C and length checked here, queued for the PUT's ingest thread, then at once
 //!    `WindowReleased { seq }` (the private copy, not durability) and `WindowGrant { seq + CREDITS }`; the ingest
-//!    thread writes the windows through [`PutExec::window`] in order (D9-4h, [`ingest_body`]). A body the initial
-//!    grants cover ([`INLINE_BODY_MAX`]) is written in-line instead, each window before its release;
+//!    thread writes the windows through [`PutExec::window`] in order (D9-4h, [`ingest_body`]);
 //! 3. `StreamEnd`, then the lb's `FinalValidationPermit`, re-run over a fresh view of the PUT's scope
 //!    ([`PutExec::permit_over_reads`]) and published to the metadata store through [`MdPublisher`].
 //!
@@ -450,20 +449,15 @@ where
         put.session_lost();
         return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
     }
-    // D9-4h: a larger body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes
-    // back only after every window before it is written durably. A body the initial grant covers is written in-line
-    // by the loop below, on this thread ([`inline_body`]); its `exec.body` span ends at the first other event
-    let body = super::spans::Timer::start();
-    let (mut next, mut body_bytes, mut inline_body_span) = if inline_body(put.declared_len()) {
-        (None, 0u64, Some(body))
-    } else {
-        let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
-        body.end("exec.body", ingested.is_ok());
-        let (first, bytes) = ingested?;
-        (Some(first), bytes, None)
-    };
+    // D9-4h: the body's windows go through the ingest thread; the first other event (normally `StreamEnd`) comes back
+    // only after every window before it is written durably
+    let t = super::spans::Timer::start();
+    let ingested = ingest_body(put, a.session, a.rt, io, &a.meters.stage);
+    t.end("exec.body", ingested.is_ok());
+    let (first, body_bytes) = ingested?;
     // D36: from every window durable (the first other event in hand) to the lb's permit received
-    let mut permit_wait = inline_body_span.is_none().then(super::spans::Timer::start);
+    let mut permit_wait = Some(super::spans::Timer::start());
+    let mut next = Some(first);
     loop {
         let ev = match next.take() {
             Some(ev) => ev,
@@ -475,18 +469,10 @@ where
                 ev
             }
         };
-        // an in-line body ends at its first other event: every window before it is written
-        if !matches!(ev.event, Some(Event::WindowPosted(_)))
-            && let Some(t) = inline_body_span.take()
-        {
-            t.end("exec.body", true);
-            permit_wait = Some(super::spans::Timer::start());
-        }
         match ev.event {
             Some(Event::WindowPosted(w)) => {
-                // a small body's window, written before its release (so `StreamEnd` finds it written); or a window
-                // after the body's end, which `PutExec::window` refuses as out of order. A byte past the declared
-                // length is refused by the engine's cutter, whatever the window count
+                // a window after the body's end: `PutExec::window` refuses it as out of order (the in-line path of
+                // before D9-4h, kept for that refusal)
                 if !window_ok(&w) {
                     put.session_lost();
                     return Err(failure(
@@ -494,14 +480,11 @@ where
                         dm::DM_MALFORMED_ENCODING,
                     ));
                 }
-                let at = Instant::now();
                 let t = super::spans::Timer::start();
-                let wrote = a.rt.block_on(put.window(a.session, &w, &w.window, at));
+                let wrote =
+                    a.rt.block_on(put.window(a.session, &w, &w.window, Instant::now()));
                 t.end("cp014.write", wrote.is_ok());
                 wrote?;
-                let n = u64::try_from(w.window.len()).unwrap_or(u64::MAX);
-                a.meters.stage.record(n, at.elapsed());
-                body_bytes = body_bytes.saturating_add(n);
                 if !release_and_regrant(io, w.seq) {
                     put.session_lost();
                     return Err(failure(RpcStatus::Cancelled, err::ERR_CANCELLED));
@@ -551,35 +534,6 @@ where
 /// stalling the stream; a full queue holds the window's release back, so the lb waits (bounded memory, never a whole
 /// object).
 const INGEST_DEPTH: usize = 72;
-
-/// The largest declared body written in-line, on the session's thread: the bytes the `Accepted`'s [`CREDITS`] grants
-/// cover (4 × [`MAX_WINDOW`], 240 KiB). Such a body never waits on a re-grant, so D9-4h's ingest thread (which keeps
-/// the lb's stream moving while a record syncs) saves it nothing, and its spawn, queue hand-offs and join cost one OS
-/// thread and about six context switches per PUT (x86 attribution, 7 November 2026: 3,689 ingest threads in 5 s of
-/// 64 KiB PUTs at c32).
-pub(crate) const INLINE_BODY_MAX: u64 = CREDITS as u64 * MAX_WINDOW as u64;
-
-/// Whether a PUT of `declared_len` bytes is written in-line rather than through the ingest thread. The declaration
-/// picks the path only; the bytes that arrive are bounded on either path by the engine's cutter, which refuses a byte
-/// past `declared_len`.
-pub(crate) fn inline_body(declared_len: u64) -> bool {
-    #[cfg(test)]
-    let max = INLINE_MAX
-        .with(std::cell::Cell::get)
-        .unwrap_or(INLINE_BODY_MAX);
-    #[cfg(not(test))]
-    let max = INLINE_BODY_MAX;
-    declared_len <= max
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The ingest threads this thread started (tests: which path a PUT took).
-    pub(crate) static INGEST_THREADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Tests only: replaces [`INLINE_BODY_MAX`] on this thread, so a fixture body (whose tokens cover 1024 bytes) can
-    /// take the ingest thread.
-    pub(crate) static INLINE_MAX: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
 
 /// The pilot's inline window: its own length bound and checksum, before a byte reaches the engine.
 fn window_ok(w: &px::WindowPosted) -> bool {
@@ -654,8 +608,6 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         let Ok(worker) = worker else {
             return (BodyStop::NoThread, Some(Ok(0)));
         };
-        #[cfg(test)]
-        INGEST_THREADS.with(|n| n.set(n.get().saturating_add(1)));
         let stop = loop {
             let Ok(ev) = io.recv_event() else {
                 break BodyStop::Lost;

@@ -584,11 +584,6 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
     }
 
-    /// The body length the Dispatch declared (SEAM-08 §3.28 Put0); the engine refuses a byte past it.
-    pub(crate) fn declared_len(&self) -> u64 {
-        self.req.len
-    }
-
     /// The stream's commit.
     pub(crate) fn commit_id(&self) -> CommitId {
         self.commit_id
