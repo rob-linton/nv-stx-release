@@ -51,6 +51,13 @@ impl ConnOutcome {
                 outcome = "no_sni",
                 "lb.s3 handshake completed without SNI; closed with no response"
             ),
+            // a close the client did not ask for (T1-37 r5: client-side `transport` refusals with a silent lb log)
+            ConnOutcome::Closed { requests, why } if abnormal(why) => tracing::warn!(
+                listener = LB_S3_NAME,
+                outcome = why,
+                requests,
+                "lb.s3 connection closed by the lb or the transport"
+            ),
             ConnOutcome::Closed { requests, why } => tracing::debug!(
                 listener = LB_S3_NAME,
                 outcome = why,
@@ -59,6 +66,21 @@ impl ConnOutcome {
             ),
         }
     }
+}
+
+/// A close that neither the client nor the keep-alive rules chose: the transport failed, a write or the head timed
+/// out, a stream aborted, or the lb could not go on. `client_closed`, `idle_timeout`, `request_cap` and
+/// `not_keep_alive` are ordinary ends; `head_held_bytes` is a refusal by design (SEAM-07 §3.3).
+fn abnormal(why: &str) -> bool {
+    matches!(
+        why,
+        "transport"
+            | "write_failed"
+            | "head_timeout"
+            | "stream_aborted"
+            | "head_phase_lost"
+            | "request_id_unavailable"
+    )
 }
 
 /// The client address as CP-021 takes it.
@@ -265,6 +287,14 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
                 })
                 .await;
                 if !matches!(sent, Ok(Ok(()))) {
+                    tracing::warn!(
+                        listener = LB_S3_NAME,
+                        req = %request_id,
+                        status = answer.response.status,
+                        timed_out = sent.is_err(),
+                        io.kind = ?sent.ok().and_then(Result::err).map(|e| e.kind()),
+                        "lb.s3 response write failed"
+                    );
                     return ConnOutcome::Closed {
                         requests: answered,
                         why: "write_failed",
@@ -299,6 +329,12 @@ fn refused_head(tls: Tls, answered: usize, e: &std::io::Error) -> ConnOutcome {
             why: "head_held_bytes",
         };
     }
+    tracing::warn!(
+        listener = LB_S3_NAME,
+        requests = answered,
+        io.kind = ?e.kind(),
+        "lb.s3 head read failed (the transport)"
+    );
     ConnOutcome::Closed {
         requests: answered,
         why: "transport",

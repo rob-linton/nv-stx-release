@@ -391,6 +391,24 @@ impl<C: MonotonicClock> Pipeline<C> {
             Box::pin(self.answer_counted(conn, head, request_id, deadline, last, &mut counted))
                 .await;
         answer.keep_alive = answer.keep_alive && counted.complete();
+        // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.
+        // A body left unread (the client still sending when the lb answers and closes) or a 5xx is logged with how far
+        // the body got, so the next run shows which (SEAM-18 fields; never the peer, the SNI or a request byte)
+        let unread = counted.expected().is_some_and(|n| counted.consumed() < n);
+        if unread || answer.response.status >= 500 {
+            tracing::warn!(
+                listener = crate::serve::LB_S3_NAME,
+                req = %request_id,
+                op = ?answer.op,
+                stage = answer.stage.name(),
+                status = answer.response.status,
+                err.code = answer.code.name(),
+                body_declared = counted.expected(),
+                body_read = counted.consumed(),
+                keep_alive = answer.keep_alive,
+                "lb.s3 request answered with its body unread or a server error"
+            );
+        }
         answer
     }
 
