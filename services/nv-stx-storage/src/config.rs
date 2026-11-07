@@ -64,6 +64,71 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     namespace_profiles: NamespaceProfiles,
+    /// WP-D1-07 slice 2: the development gate ([`DevGateValues`]). Only a `dev-gate` build accepts it; every other
+    /// build refuses it as an unknown key (exit 78).
+    #[cfg(feature = "dev-gate")]
+    #[serde(default)]
+    dev_gate: Option<DevGateValues>,
+}
+
+/// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
+/// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
+/// failing peer refuses the PUT (SEAM-16 INV-EXT-18).
+#[cfg(feature = "dev-gate")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevGateValues {
+    /// The socket `dev --serve` printed; absolute.
+    socket: String,
+    /// The release digest `dev --serve` printed: 64 lower-case hex digits.
+    release_digest: String,
+    /// The account `dev --serve` runs as.
+    provider_uid: u32,
+}
+
+/// The key path of the development gate's table.
+#[cfg(feature = "dev-gate")]
+pub(crate) const DEV_GATE_KEY: &str = "dev_gate";
+
+/// The validated `[dev_gate]` table.
+#[cfg(feature = "dev-gate")]
+fn dev_gate(
+    v: Option<&DevGateValues>,
+) -> Result<Option<nv_stx_dev_gate::DevGateConfig>, StorageConfigError> {
+    let Some(v) = v else { return Ok(None) };
+    let socket = PathBuf::from(&v.socket);
+    if !socket.is_absolute() {
+        return Err(field(DEV_GATE_KEY, "socket must be an absolute path"));
+    }
+    let hex = v.release_digest.as_bytes();
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut release_digest = [0u8; 32];
+    if hex.len() != 64 {
+        return Err(field(
+            DEV_GATE_KEY,
+            "release_digest must be 64 lower-case hex digits",
+        ));
+    }
+    for (i, out) in release_digest.iter_mut().enumerate() {
+        match (nibble(hex[2 * i]), nibble(hex[2 * i + 1])) {
+            (Some(h), Some(l)) => *out = (h << 4) | l,
+            _ => {
+                return Err(field(
+                    DEV_GATE_KEY,
+                    "release_digest must be 64 lower-case hex digits",
+                ));
+            }
+        }
+    }
+    Ok(Some(nv_stx_dev_gate::DevGateConfig {
+        socket,
+        release_digest,
+        provider_uid: v.provider_uid,
+    }))
 }
 
 /// The key path of the per-namespace whole-object GET digest switch.
@@ -240,6 +305,9 @@ pub(crate) struct StorageConfig {
     /// B4: the inline threshold in bytes ([`INLINE_MAX_KEY`]); `None` keeps the engine default.
     #[cfg(feature = "bed-config-source")]
     pub(crate) inline_max: Option<u64>,
+    /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -600,6 +668,8 @@ fn parse_inner(
         get_whole_digest_on,
         #[cfg(feature = "bed-config-source")]
         inline_max,
+        #[cfg(feature = "dev-gate")]
+        dev_gate: dev_gate(v.dev_gate.as_ref())?,
         generation: eff.generation,
     })
 }

@@ -15,8 +15,11 @@
 //! (SEAM-02 INV-DM-32). The trait methods only delegate.
 
 use nv_stx_extension_api::authority::ProcessingAuthority;
-use nv_stx_extension_api::dispatch::HookDispatcher;
+use std::time::Duration;
+
+use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
 use nv_stx_extension_api::errors::ExtError;
+use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
 use nv_stx_types::context::RequestContext;
 
@@ -39,9 +42,25 @@ pub fn zero_plugin_check_pipeline<B>(plan: &PlanRef<B>) -> Result<(), ExtError> 
     }
 }
 
+/// A metadata gate under the zero-plugin host: no binding exists, so no gate runs and nothing vetoes.
+pub fn zero_plugin_metadata_gate(_hook: HookId) -> GateOutcome {
+    // SEAM-16 INV-EXT-79: valid only while no binding can exist on this node
+    GateOutcome::Continue
+}
+
 impl HookDispatcher for ZeroPluginHost {
     fn plan(&self, _ctx: &RequestContext, op: PlanOperation) -> Result<PlanRef, ExtError> {
         Ok(zero_plugin_plan(op))
+    }
+
+    fn metadata_gate(
+        &self,
+        _ctx: &RequestContext,
+        hook: HookId,
+        _input: MetadataView<'_>,
+        _deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        Ok(zero_plugin_metadata_gate(hook))
     }
 }
 
@@ -76,6 +95,20 @@ mod tests {
                 "{op:?}: the zero-plugin host plans no hook"
             );
             assert!(plan.steps().is_empty(), "{op:?}");
+        }
+    }
+
+    #[test]
+    fn ct_ext_85_zero_plugin_runs_no_metadata_gate() {
+        // no binding can exist, so put.admit vetoes nothing (INV-EXT-79); a binding-capable host replaces this one
+        for name in ["put.admit", "get.admit", "head.admit"] {
+            if let Some(h) = HookId::from_name(name) {
+                assert_eq!(
+                    zero_plugin_metadata_gate(h),
+                    GateOutcome::Continue,
+                    "{name}"
+                );
+            }
         }
     }
 

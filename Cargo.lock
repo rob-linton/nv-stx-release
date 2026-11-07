@@ -2339,6 +2339,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-dev-gate"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-errors",
+ "nv-stx-extension-api",
+ "nv-stx-provider-sdk",
+ "nv-stx-types",
+ "rustix",
+]
+
+[[package]]
 name = "nv-stx-encoded-store"
 version = "0.1.0"
 dependencies = [
@@ -2369,6 +2380,7 @@ dependencies = [
  "nv-stx-plugin-sdk",
  "nv-stx-plugin-sdk-rt",
  "nv-stx-provider-abi",
+ "nv-stx-provider-sdk",
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
@@ -2698,6 +2710,7 @@ dependencies = [
  "anyhow",
  "nv-stx-build",
  "nv-stx-config",
+ "nv-stx-dev-gate",
  "nv-stx-errors",
  "nv-stx-extension",
  "nv-stx-extension-api",
@@ -2818,6 +2831,7 @@ dependencies = [
  "nv-stx-cp-017-gc",
  "nv-stx-cp-018-authz",
  "nv-stx-cp-019-tikv-metadata",
+ "nv-stx-dev-gate",
  "nv-stx-encoded-store",
  "nv-stx-errors",
  "nv-stx-extension",

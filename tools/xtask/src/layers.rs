@@ -499,6 +499,7 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_cabi_prototype_absent(ws, layers));
     // 4d'. the local-development launch is compiled only for nv-stx-plugin (SEAM-16 §3.21; SEAM-01 §3.6, 1.0)
     f.extend(check_local_launch_confined(ws));
+    f.extend(check_dev_gate_confined(ws));
     // 4e. the attestation boundary: edges, features, identifiers and literals (INV-WS-62, CT-WS-63; SEAM-16 CT-EXT-92)
     f.extend(check_attestation_boundary(ws, layers));
     // 5. mint features, dev-only sealed features and kernel features
@@ -1726,6 +1727,72 @@ fn check_local_launch_confined(ws: &Workspace) -> Findings {
                     "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
                      {LOCAL_LAUNCH_HOLDER} may",
                     p.name
+                ));
+            }
+        }
+    }
+    f
+}
+
+/// The bed-only development gate provider (WP-D1-07 slice 2; SEAM-16 §3.19.5 `nv-stx.dev-gate.v1`).
+const DEV_GATE_PROVIDER: &str = "nv-stx-dev-gate";
+/// The one package that may link it, and the bed feature every feature that links it must also enable.
+const DEV_GATE_HOLDER: &str = "nv-stx-storage";
+const DEV_GATE_BED_FEATURE: &str = "bed-config-source";
+
+/// Whether a feature closure activates the development gate dependency.
+fn enables_dev_gate(closure: &BTreeSet<String>) -> bool {
+    closure.iter().any(|e| {
+        e == DEV_GATE_PROVIDER
+            || e.strip_prefix("dep:") == Some(DEV_GATE_PROVIDER)
+            || e.split_once('/')
+                .is_some_and(|(d, _)| d.trim_end_matches('?') == DEV_GATE_PROVIDER)
+    })
+}
+
+/// WP-D1-07 slice 2: the development gate answers put.admit from `nv-stx-plugin dev --serve`, a worker under the
+/// local-development launch (local development, never isolation evidence), so it never reaches a release graph.
+/// Only nv-stx-storage may name `nv-stx-dev-gate` on a normal or build edge, and only `optional`; neither its `default`
+/// nor its `generic` set (the sets `xtask dist` builds) enables it; and every storage feature that enables it also
+/// enables `bed-config-source`, the bed build. A dev-dependency edge (a test) is allowed: it never enters a release
+/// graph.
+fn check_dev_gate_confined(ws: &Workspace) -> Findings {
+    let mut f = Findings::default();
+    for p in ws.pkgs.values() {
+        for d in p
+            .deps
+            .iter()
+            .filter(|d| d.name == DEV_GATE_PROVIDER && d.kind != DepKind::Dev)
+        {
+            if p.name != DEV_GATE_HOLDER {
+                f.err(format!(
+                    "WP-D1-07: {} links {DEV_GATE_PROVIDER}; only {DEV_GATE_HOLDER}'s bed feature dev-gate may (local \
+                     development, never isolation evidence)",
+                    p.name
+                ));
+            } else if !d.optional {
+                f.err(format!(
+                    "WP-D1-07: {DEV_GATE_HOLDER} links {DEV_GATE_PROVIDER} unconditionally; it is an optional \
+                     dependency behind the bed feature dev-gate only"
+                ));
+            }
+        }
+    }
+    if let Some(p) = ws.pkgs.get(DEV_GATE_HOLDER) {
+        for root in ["default", "generic"] {
+            if p.features.contains_key(root) && enables_dev_gate(&feature_closure(p, root)) {
+                f.err(format!(
+                    "WP-D1-07: {DEV_GATE_HOLDER}'s `{root}` feature set enables {DEV_GATE_PROVIDER}; the development \
+                     gate stays out of every release graph"
+                ));
+            }
+        }
+        for feat in p.features.keys() {
+            let closure = feature_closure(p, feat);
+            if enables_dev_gate(&closure) && !closure.contains(DEV_GATE_BED_FEATURE) {
+                f.err(format!(
+                    "WP-D1-07: {DEV_GATE_HOLDER} feature `{feat}` enables {DEV_GATE_PROVIDER} without \
+                     {DEV_GATE_BED_FEATURE}; the development gate is bed only"
                 ));
             }
         }
@@ -6601,6 +6668,74 @@ mod tests {
         ]);
         let f = check_local_launch_confined(&real);
         assert!(f.ok(), "{f:?}");
+    }
+
+    /// WP-D1-07 slice 2: the development gate is linked only by storage's bed feature `dev-gate`, never by `default`,
+    /// `generic` or another package, and never without `bed-config-source`.
+    #[test]
+    fn the_dev_gate_stays_out_of_every_release_graph() {
+        let storage = || {
+            service_from_manifest(
+                "nv-stx-storage",
+                include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+            )
+        };
+        // PRESERVE: the real storage manifest (and the plugin tool's dev edge) pass, and storage does declare the gate
+        let real = storage();
+        assert!(
+            real.features
+                .get("dev-gate")
+                .is_some_and(|v| v.iter().any(|x| x == "dep:nv-stx-dev-gate")),
+            "the feature moved"
+        );
+        let mut tool = test_pkg("nv-stx-plugin", meta(None), &["nv-stx-dev-gate"]);
+        tool.deps[0].kind = DepKind::Dev;
+        let f = check_dev_gate_confined(&ws(vec![real, tool]));
+        assert!(f.ok(), "{f:?}");
+        // DENY: default or generic reaching it, directly or through dev-gate
+        for root in ["default", "generic"] {
+            for via in ["dev-gate", "dep:nv-stx-dev-gate", "nv-stx-dev-gate?/x"] {
+                let mut p = storage();
+                p.features.get_mut(root).unwrap().push(via.into());
+                let f = check_dev_gate_confined(&ws(vec![p]));
+                assert!(
+                    f.has(&format!("nv-stx-storage's `{root}` feature set enables")),
+                    "{root} via {via}: {f:?}"
+                );
+            }
+        }
+        // DENY: a storage feature that links it without the bed feature
+        let mut p = storage();
+        p.features
+            .insert("sneaky".into(), vec!["dep:nv-stx-dev-gate".into()]);
+        let f = check_dev_gate_confined(&ws(vec![p]));
+        assert!(
+            f.has("feature `sneaky` enables nv-stx-dev-gate without bed-config-source"),
+            "{f:?}"
+        );
+        // DENY: storage linking it unconditionally
+        let mut p = storage();
+        for d in p.deps.iter_mut().filter(|d| d.name == DEV_GATE_PROVIDER) {
+            d.optional = false;
+        }
+        let f = check_dev_gate_confined(&ws(vec![p]));
+        assert!(f.has("links nv-stx-dev-gate unconditionally"), "{f:?}");
+        // DENY: any other package's normal or build edge
+        for (from, kind) in [
+            ("nv-stx-lb", DepKind::Normal),
+            ("nv-stx-agent", DepKind::Normal),
+            ("nv-stx-plugin", DepKind::Normal),
+            ("nv-stx-kms", DepKind::Build),
+        ] {
+            let mut p = test_pkg(from, meta(None), &["nv-stx-dev-gate"]);
+            p.deps[0].kind = kind;
+            p.deps[0].optional = true;
+            let f = check_dev_gate_confined(&ws(vec![p]));
+            assert!(
+                f.has(&format!("WP-D1-07: {from} links nv-stx-dev-gate")),
+                "{from}: {f:?}"
+            );
+        }
     }
 
     #[test]

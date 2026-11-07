@@ -3489,3 +3489,190 @@ fn allow_2_a_burst_at_twice_the_c32_rate_never_exhausts_the_default_table() {
     // the burst's last admission is still a replay inside its window
     assert_eq!(table.check(&dkey(10_199), &d, now), DedupeCheck::Duplicate);
 }
+
+/// WP-D1-07 slice 2: put.admit on a PutObject (`exec::put_admit`), the zero-plugin default and every refusal.
+#[cfg(feature = "bed-config-source")]
+mod put_admit_gate {
+    use super::*;
+    use crate::exec::put_admit::{run, zero_plugin_gate};
+    use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+    use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+
+    fn put_ctx() -> Arc<RequestContext> {
+        let parts = RequestParts {
+            request_id: tid(REQUEST),
+            target_scope: ns(A),
+            operation: OperationCode(21),
+            access: AccessClass::Write,
+            bucket: Some(OwnedBucket {
+                scope: BucketScope {
+                    ns: ns(A),
+                    bucket: tid(BUCKET),
+                },
+                context: bucket_ctx(BUCKET),
+            }),
+            object: Some(ObjectTarget::Unresolved {
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                selector: PublicVersionSelector::Current,
+            }),
+            authorized_range: None,
+            writer: None,
+            placement: None,
+            deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+        };
+        mint_request_context(&lb_authority(A), &lb_service(), parts).unwrap()
+    }
+
+    fn target(with_dataset: bool) -> px::PutTarget {
+        px::PutTarget {
+            content_type: b"text/csv".to_vec(),
+            user_metadata: if with_dataset {
+                vec![px::UserMetadataEntry {
+                    name: b"dataset-id".to_vec(),
+                    value: b"ds-1".to_vec(),
+                }]
+            } else {
+                vec![]
+            },
+            ..px::PutTarget::default()
+        }
+    }
+
+    /// A gate that answers every call with one result, and records what it saw.
+    struct Fixed(
+        Result<GateOutcome, ExtError>,
+        Mutex<Vec<(u16, Vec<u8>, usize)>>,
+    );
+
+    impl HookDispatcher for Fixed {
+        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+            Ok(PlanRef::Empty)
+        }
+        fn metadata_gate(
+            &self,
+            _: &RequestContext,
+            hook: HookId,
+            input: MetadataView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            self.1.lock().unwrap().push((
+                hook.code(),
+                input.content_type.to_vec(),
+                input.user_metadata.len(),
+            ));
+            self.0.clone()
+        }
+    }
+
+    fn fixed(r: Result<GateOutcome, ExtError>) -> Fixed {
+        Fixed(r, Mutex::new(Vec::new()))
+    }
+
+    #[test]
+    fn the_default_gate_is_the_zero_plugin_host_and_lets_every_put_through() {
+        // PRESERVE: a default build (no binding can exist) vetoes nothing, with or without metadata
+        let ctx = put_ctx();
+        let g = zero_plugin_gate();
+        assert_eq!(run(&*g, &ctx, &target(false)), Ok(()));
+        assert_eq!(run(&*g, &ctx, &target(true)), Ok(()));
+    }
+
+    #[test]
+    fn put_admit_sees_the_put_s_metadata_and_its_veto_refuses_the_put() {
+        let ctx = put_ctx();
+        // ALLOW: Continue lets the PUT on, and the gate saw put.admit with fields 5 and 6
+        let allow = fixed(Ok(GateOutcome::Continue));
+        assert_eq!(run(&allow, &ctx, &target(true)), Ok(()));
+        let seen = allow.1.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![(
+                HookId::from_name("put.admit").unwrap().code(),
+                b"text/csv".to_vec(),
+                1
+            )]
+        );
+        // DENY: a veto is EXT_HOOK_DENIED (gate_rejected, S3 AccessDenied 403), never a pass
+        let deny = fixed(Ok(GateOutcome::Deny {
+            reason: BoundedReason::new("dataset-id metadata is required"),
+        }));
+        assert_eq!(
+            run(&deny, &ctx, &target(false)),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+        );
+        // DENY: an outcome a PUT cannot apply is refused too
+        let restrict = fixed(Ok(GateOutcome::Restrict {
+            restriction: BoundedReason::new("narrow"),
+        }));
+        assert_eq!(
+            run(&restrict, &ctx, &target(true)),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+        );
+    }
+
+    #[test]
+    fn a_missing_or_failed_gate_provider_refuses_the_put() {
+        // SEAM-16 INV-EXT-39: never a fallback to no gate
+        let ctx = put_ctx();
+        assert_eq!(
+            run(&fixed(Err(ExtError::ProviderMissing)), &ctx, &target(true)),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+        );
+        assert_eq!(
+            run(
+                &fixed(Err(ExtError::ProviderUnavailable)),
+                &ctx,
+                &target(true)
+            ),
+            Err((
+                RpcStatus::Failed,
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+            ))
+        );
+        assert_eq!(
+            nv_stx_errors::map::s3::to_s3(
+                &NvStxError::builder(nv_stx_errors::ext::EXT_HOOK_DENIED).build(),
+                nv_stx_errors::map::s3::S3Resource::Object
+            )
+            .http,
+            403
+        );
+    }
+
+    /// The XO's deny test: storage built with `dev-gate` and configured for a `dev --serve` peer that is not there
+    /// refuses the PUT; never allows.
+    #[cfg(feature = "dev-gate")]
+    #[test]
+    fn a_dev_gate_build_with_no_dev_serve_peer_refuses_the_put() {
+        let dir =
+            std::env::temp_dir().join(format!("nvstx-storage-devgate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let cfg = |socket: std::path::PathBuf| nv_stx_dev_gate::DevGateConfig {
+            socket,
+            release_digest: [0x5A; 32],
+            provider_uid: 0,
+        };
+        let ctx = put_ctx();
+        // no socket at all: nobody ran dev --serve
+        let absent = nv_stx_dev_gate::DevGate::new(cfg(dir.join("absent.sock")));
+        assert_eq!(
+            run(&absent, &ctx, &target(true)),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+        );
+        // a socket file whose listener is gone (dev --serve exited): connection refused
+        let stale = dir.join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let gone = nv_stx_dev_gate::DevGate::new(cfg(stale));
+        assert_eq!(
+            run(&gone, &ctx, &target(true)),
+            Err((
+                RpcStatus::Failed,
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+            ))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

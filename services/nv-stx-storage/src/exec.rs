@@ -87,6 +87,8 @@ pub(crate) mod spans;
 pub(crate) mod put;
 // WP-D0-13 task 6 (basic CP-017): the bed's reclaimer, fed by the PUT and DELETE arms after their commits
 #[cfg(feature = "bed-config-source")]
+pub(crate) mod put_admit;
+#[cfg(feature = "bed-config-source")]
 pub(crate) mod reclaim;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod route_put;

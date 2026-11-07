@@ -89,3 +89,18 @@ message        = "The broker refused an outbound connector request before sendin
 status         = "active"
 since          = "1.0"
 source         = "(CPD §3 L97; MKT §14 L673); SEAM-16 §3.24, OD-EXT-22; SEAM-20 §3.6"
+
+# WP-D1-07 slice 2 (XO GO, 7 November 2026): raised by nv-stx-storage when a put.admit metadata gate answers Deny;
+# nothing is staged or accepted. The gate's reason is logged bounded and never rendered to the client.
+[[code]]
+name           = "EXT_HOOK_DENIED"
+ordinal        = 6
+kind           = "gate_rejected"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "ext.hook_denied"
+message        = "A required gate denied the request."
+status         = "active"
+since          = "1.0"
+source         = "(MVP §20 L1511); SEAM-16 §6.1, INV-EXT-18, INV-EXT-22; SEAM-20 §3.6"

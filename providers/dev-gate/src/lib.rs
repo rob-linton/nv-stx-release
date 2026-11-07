@@ -1,0 +1,142 @@
+//! `nv-stx-dev-gate`: the development gate provider (WP-D1-07 slice 2; bed only).
+//!
+//! A [`HookDispatcher`] whose `metadata_gate` sends each gate, as one `nvpv/1` `DISPATCH` of the family
+//! `nv-stx.dev-gate.v1`, to the socket `nv-stx-plugin dev --serve` listens on; that tool runs the author's worker under
+//! the local development launch ("local development, never isolation evidence") and answers with the worker's
+//! outcome. nv-stx-storage links this crate only under its bed feature `dev-gate`, which check-layers keeps out of the
+//! default, generic and every release graph; a default storage build keeps the zero-plugin host.
+//!
+//! Fail closed (SEAM-16 INV-EXT-18, INV-EXT-39): an absent socket is `ProviderMissing`; a refused connection, a
+//! `HELLO` that does not pin the configured release digest or account, a timeout, a broken session, a provider
+//! status or a reply this release does not know is `ProviderUnavailable`. None of them ever lets a PUT through, and a
+//! failed session is dropped and never reused (INV-EXT-80); the next gate connects again.
+//!
+//! One gate at a time: the session is held under a mutex, which serialises a bed's PUTs through the one author
+//! worker. Development throughput only; nothing here is a performance or isolation figure.
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use nv_stx_errors::ReconcileRef;
+use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+use nv_stx_extension_api::errors::ExtError;
+use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+use nv_stx_extension_api::provider_channel::dev_gate;
+use nv_stx_extension_api::provider_channel::host::{
+    ChannelError, DispatchIds, FamilyRef, HostSession, ProviderExpectation, Timeouts,
+};
+use nv_stx_types::context::RequestContext;
+
+/// Where the gate is served and what its `HELLO` must pin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevGateConfig {
+    /// The socket `nv-stx-plugin dev --serve` listens on.
+    pub socket: PathBuf,
+    /// The release digest `dev --serve` printed: the SHA-256 of the worker executable it runs.
+    pub release_digest: [u8; 32],
+    /// The account `dev --serve` runs as (`SO_PEERCRED`).
+    pub provider_uid: u32,
+}
+
+/// The development gate: put.admit (and any other metadata hook) answered by `nv-stx-plugin dev --serve`.
+#[derive(Debug)]
+pub struct DevGate {
+    socket: PathBuf,
+    expect: ProviderExpectation,
+    session: Mutex<Option<HostSession>>,
+}
+
+impl DevGate {
+    /// A gate for `cfg`. Nothing is connected until the first gate.
+    pub fn new(cfg: DevGateConfig) -> DevGate {
+        DevGate {
+            socket: cfg.socket,
+            expect: ProviderExpectation {
+                admitted_digest: cfg.release_digest,
+                families: vec![FamilyRef {
+                    id: dev_gate::FAMILY.to_owned(),
+                    major: dev_gate::MAJOR,
+                }],
+                peer_uid: Some(cfg.provider_uid),
+            },
+            session: Mutex::new(None),
+        }
+    }
+}
+
+/// The gate failure a channel error is: an absent socket is a missing provider, everything else unavailable.
+fn gate_error(e: &ChannelError) -> ExtError {
+    match e {
+        ChannelError::Missing(_) => ExtError::ProviderMissing,
+        _ => ExtError::ProviderUnavailable,
+    }
+}
+
+impl HookDispatcher for DevGate {
+    fn plan(&self, _ctx: &RequestContext, _op: PlanOperation) -> Result<PlanRef, ExtError> {
+        // the development gate is a metadata gate the caller runs before Accepted, not a pipeline step: no step, no
+        // receipt, so G5 sees the empty plan
+        Ok(PlanRef::Empty)
+    }
+
+    fn metadata_gate(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        // Rule (SEAM-16 0.23 §3.19.5): the correlation is the request's own identity, never a made-up one
+        self.gate(
+            u128::from_be_bytes(*ctx.request_id().as_bytes()),
+            hook,
+            input,
+            deadline,
+        )
+    }
+}
+
+impl DevGate {
+    /// The gate itself, keyed by the request's operation ID (its `RequestId`; [`HookDispatcher::metadata_gate`]
+    /// passes it). Public for a caller with no kernel-minted `RequestContext`: a test or a bed tool.
+    pub fn gate(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        input: MetadataView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let ids = DispatchIds::new(ReconcileRef::Operation { operation_id }, [0; 32])
+            .map_err(|e| gate_error(&e))?;
+        let body = dev_gate::encode_request(input);
+        let mut held = self
+            .session
+            .lock()
+            .map_err(|_| ExtError::ProviderUnavailable)?;
+        if held.is_none() {
+            let s = HostSession::connect(&self.socket, &self.expect, Timeouts::default())
+                .map_err(|e| gate_error(&e))?;
+            *held = Some(s);
+        }
+        let Some(session) = held.as_mut() else {
+            return Err(ExtError::ProviderUnavailable);
+        };
+        // the provider offers exactly one family, so the negotiated family is index 0
+        match session.dispatch(0, hook.code(), &body, deadline, &ids) {
+            Ok(reply) if reply.status_code().is_none() => dev_gate::decode_reply(&reply.body),
+            // SEAM-16 INV-EXT-18: a provider status (its worker failed, timed out or died) is a gate failure
+            Ok(_) => Err(ExtError::ProviderUnavailable),
+            Err(e) => {
+                // SEAM-16 INV-EXT-80: a failed or timed-out session is never reused
+                *held = None;
+                Err(gate_error(&e))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

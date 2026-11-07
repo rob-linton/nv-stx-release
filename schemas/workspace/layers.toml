@@ -28,7 +28,8 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-cp-018-authz", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-cp-021-s3",
        "nv-stx-cp-022-kms-adapters", "nv-stx-cp-023-admin", "nv-stx-authn-reference", "nv-stx-fabric-transport",
        "nv-stx-cuobject-rdma",   # cuObject direct-client RDMA over dlopened verbs, no CP number (XO ruling (b), 7 Nov 2026)
-       "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
+       "nv-stx-attest-tpm", "nv-stx-attest-bf3",   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
+       "nv-stx-dev-gate"]   # the bed-only development gate, storage's `dev-gate` feature only (check-layers, WP-D1-07)
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
@@ -190,7 +191,8 @@ allowed-literals = [
                    "nv-stx-format",             # D9-4 pilot: the exec server reads the pool's ALLOC.desc (decode only)
                    "nv-stx-cp-014-xfs-store", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-013-placement",
                    "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc", "nv-stx-cp-018-authz",
-                   "nv-stx-fabric-transport"]   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
+                   "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
+                   "nv-stx-dev-gate"]           # only under the bed feature dev-gate, never a release graph (check-layers)
 "nv-stx-kms"    = ["nv-stx-runtime", "nv-stx-kms-core", "nv-stx-kms-proto", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
                    "nv-stx-errors", "nv-stx-cp-022-kms-adapters"]

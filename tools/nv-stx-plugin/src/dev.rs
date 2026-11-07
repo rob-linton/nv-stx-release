@@ -26,18 +26,20 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// The characters of cargo's stderr shown after a failed build.
 const TAIL_CHARS: usize = 1200;
 
-/// Parsed `dev` arguments.
+/// Parsed `dev` arguments: exactly one of `hook` (`--invoke`) and `serve` (`--serve`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DevArgs {
     pub(crate) dir: PathBuf,
-    pub(crate) hook: String,
+    pub(crate) hook: Option<String>,
+    pub(crate) serve: Option<PathBuf>,
     pub(crate) meta: BTreeMap<String, String>,
     pub(crate) content_type: String,
 }
 
-/// `dev --invoke <hook> [--dir <project>] [--meta <key>=<value>]... [--content-type <type>]`.
+/// `dev --invoke <hook> [--dir <project>] [--meta <key>=<value>]... [--content-type <type>]`, or
+/// `dev --serve <socket> [--dir <project>]`.
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
-    let (mut dir, mut hook, mut content_type) = (None, None, None);
+    let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
     let mut meta = BTreeMap::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -58,6 +60,11 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
                     return Err("--content-type given twice".into());
                 }
             }
+            "--serve" => {
+                if serve.replace(PathBuf::from(value()?)).is_some() {
+                    return Err("--serve given twice".into());
+                }
+            }
             "--meta" => {
                 let v = value()?;
                 let (k, val) = v
@@ -73,9 +80,19 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             other => return Err(format!("unknown dev argument {other:?}")),
         }
     }
+    match (&hook, &serve) {
+        (None, None) => return Err("dev needs --invoke <hook> or --serve <socket>".into()),
+        (Some(_), Some(_)) => return Err("--invoke and --serve are exclusive".into()),
+        // the host sends each gate's metadata; a served worker takes none from the command line
+        (None, Some(_)) if !meta.is_empty() || content_type.is_some() => {
+            return Err("--meta and --content-type go with --invoke only".into());
+        }
+        _ => {}
+    }
     Ok(DevArgs {
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
-        hook: hook.ok_or("dev needs --invoke <hook>")?,
+        hook,
+        serve,
         meta,
         content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
     })
@@ -185,22 +202,88 @@ fn make_scratch() -> Result<PathBuf, Failure> {
     Err(Failure::io(&dir, &e))
 }
 
+/// Runs `dev --invoke` or `dev --serve`.
+pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
+    match (&a.hook, &a.serve) {
+        (Some(h), _) => run_invoke(a, h),
+        (None, Some(sock)) => run_serve(&a.dir, sock),
+        (None, None) => Err(Failure::usage(
+            "dev needs --invoke <hook> or --serve <socket>",
+        )),
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// `dev --serve <socket>`: builds the project, starts its worker under the local-development plan, binds `socket`
+/// (a path that must not exist yet; mode 0600) and answers each `nvpv/1` session of `nv-stx.dev-gate.v1` from a bed's
+/// nv-stx-storage built with `dev-gate` (SEAM-16 §3.19.5). Once listening it prints one JSON line with the `label`, the
+/// `socket`, the worker's `release_digest` and the `provider_uid`, the values storage's `[dev_gate]` table takes. It
+/// serves until killed; the worker dies with it (parent death). Local development, never isolation evidence.
+#[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
+fn run_serve(dir: &Path, sock: &Path) -> Result<Value, Failure> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    let exe = build_host(dir)?;
+    let scratch = make_scratch()?;
+    let served = (|| {
+        let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
+        // bind refuses a path that exists, so an old socket or another file is never replaced
+        let listener = UnixListener::bind(sock).map_err(|e| Failure::io(sock, &e))?;
+        std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| Failure::io(sock, &e))?;
+        let ready = json!({
+            "label": LOCAL_DEV_LABEL,
+            "socket": sock.display().to_string(),
+            "release_digest": hex(&worker.digest()),
+            "provider_uid": local_dev::serve_uid(),
+            "worker": exe.display().to_string(),
+        });
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{ready}").map_err(|e| Failure::internal(format!("stdout: {e}")))?;
+        out.flush()
+            .map_err(|e| Failure::internal(format!("stdout: {e}")))?;
+        drop(out);
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("nv-stx-plugin dev --serve: accept failed: {e}");
+                    continue;
+                }
+            };
+            // one host session at a time, on the one worker
+            match local_dev::serve_dev_gate(&mut stream, &mut worker) {
+                Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
+                Err(e) => eprintln!("nv-stx-plugin dev --serve: session failed: {e:?}"),
+            }
+        }
+        Err::<Value, _>(Failure::internal("the listener stopped"))
+    })();
+    let _ = std::fs::remove_file(sock);
+    let _ = std::fs::remove_dir_all(&scratch);
+    served
+}
+
 /// Runs `dev --invoke`: the report names the hook, the outcome, the worker's exit and the label. A `Continue` or a
 /// `Deny` is a successful run (exit 0): the gate answered. A gate that times out, errors or crashes is a failure.
-pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
-    let hook = HookId::from_name(&a.hook)
-        .ok_or_else(|| Failure::usage(format!("{:?} is not a catalogued hook", a.hook)))?;
+fn run_invoke(a: &DevArgs, name: &str) -> Result<Value, Failure> {
+    let hook = HookId::from_name(name)
+        .ok_or_else(|| Failure::usage(format!("{name:?} is not a catalogued hook")))?;
     let exe = build_host(&a.dir)?;
     let scratch = make_scratch()?;
     let run = (|| {
         let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
         let outcome = worker.invoke(hook, a.meta.clone(), &a.content_type, INVOKE_DEADLINE);
         let exit = worker.finish(EXIT_GRACE);
-        let outcome = outcome.map_err(|e| gate_failure(&a.hook, e))?;
+        let outcome = outcome.map_err(|e| gate_failure(name, e))?;
         let exit = exit.map_err(|e| Failure::internal(format!("waiting for the worker: {e}")))?;
         Ok::<_, Failure>(json!({
             "label": LOCAL_DEV_LABEL,
-            "hook": a.hook,
+            "hook": name,
             "result": outcome_json(&outcome),
             "worker": exe.display().to_string(),
             "worker_exit": format!("{exit:?}"),
@@ -231,7 +314,13 @@ mod tests {
             "p",
         ]))
         .unwrap();
-        assert_eq!(a.hook, "put.admit");
+        assert_eq!(a.hook.as_deref(), Some("put.admit"));
+        assert_eq!(a.serve, None);
+        let s = parse_dev(&v(&["--serve", "/run/g.sock", "--dir", "p"])).unwrap();
+        assert_eq!(
+            (s.hook, s.serve),
+            (None, Some(PathBuf::from("/run/g.sock")))
+        );
         assert_eq!(a.dir, PathBuf::from("p"));
         assert_eq!(a.meta.get("dataset-id").map(String::as_str), Some("ds-1"));
         assert_eq!(a.meta.get("note").map(String::as_str), Some("a=b"));
@@ -244,6 +333,11 @@ mod tests {
             &["--invoke", "put.admit", "--meta", "k=1", "--meta", "k=2"][..],
             &["--invoke", "put.admit", "--invoke", "head.admit"][..],
             &["--invoke", "put.admit", "--bogus"][..],
+            &["--serve"][..],
+            &["--invoke", "put.admit", "--serve", "/s"][..],
+            &["--serve", "/s", "--serve", "/t"][..],
+            &["--serve", "/s", "--meta", "k=v"][..],
+            &["--serve", "/s", "--content-type", "text/csv"][..],
         ] {
             assert!(parse_dev(&v(bad)).is_err(), "{bad:?}");
         }

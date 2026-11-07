@@ -250,6 +250,9 @@ pub(crate) struct ExecHost {
     /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight; `None` when the bed
     /// turned it off (`NVSTX_BED_WARM_WORKER=0`).
     warm: Option<super::warm::WarmWorker>,
+    /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
+    /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
+    gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
 }
 
 impl ExecHost {
@@ -307,7 +310,22 @@ impl ExecHost {
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             warm,
+            gate: super::put_admit::zero_plugin_gate(),
         }
+    }
+
+    /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_gate(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+    ) -> Self {
+        tracing::warn!(
+            "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
+             isolation evidence)"
+        );
+        self.gate = gate;
+        self
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -1853,7 +1871,13 @@ impl SessionExec {
                 let window = get_window(d.transport.as_ref(), io);
                 self.get(&admitted, scope, t, held, window, &served, io)
             }
-            (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
+            (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
+                // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted
+                if let Err((status, c)) = super::put_admit::run(&*self.host.gate, &admitted.ctx, t)
+                {
+                    tracing::info!(code = %c, "exec: PUT refused by put.admit");
+                    return code(status, c);
+                }
                 self.put(admitted, scope, io)
             }
             (Some(px::target_identity::Kind::Delete(t)), AdmittedTarget::Delete { generation }) => {

@@ -244,12 +244,23 @@ mod bed_config_source_feature_is_bed_only {
                 own.1
             );
         }
-        // DENY: no other entry (default and generic included) names it
+        // DENY: no other entry (default and generic included) names it, except `dev-gate` (WP-D1-07 slice 2), itself a
+        // bed feature built on it; and no other entry names `dev-gate` either, so neither reaches a release set
         for (k, v) in &f {
-            if k != "bed-config-source" {
+            if k != "bed-config-source" && k != "dev-gate" {
                 assert!(!v.contains("bed-config-source"), "{k} = {v}");
+                assert!(!v.contains("\"dev-gate\""), "{k} = {v}");
             }
         }
+        let dev_gate = f
+            .iter()
+            .find(|(k, _)| k == "dev-gate")
+            .unwrap_or_else(|| panic!("harness: no dev-gate entry: {f:?}"));
+        assert!(
+            dev_gate.1.contains("\"bed-config-source\""),
+            "dev-gate is bed only: {}",
+            dev_gate.1
+        );
         // PRESERVE pair: the parser does see the entries that exist, with their members
         let generic = f
             .iter()

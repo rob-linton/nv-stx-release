@@ -1,0 +1,57 @@
+//! `put.admit` on a PutObject, after admission and before `Accepted` (WP-D1-07 slice 2; SEAM-16 §3.9, §3.20.2).
+//!
+//! The gate is the process's `HookDispatcher`: the zero-plugin host in every build (no binding can exist, so nothing
+//! vetoes, INV-EXT-79), and on a bed built with the `dev-gate` feature and a `[dev_gate]` table, the development gate
+//! provider, which asks `nv-stx-plugin dev --serve` over `nvpv/1`. It sees the PUT's `Content-Type` and
+//! `x-amz-meta-*` (SEAM-08 PutTarget fields 5 and 6) and nothing else: no body (INV-EXT-32). Storage enforces it
+//! (INV-EXT-22): a veto, a missing or failed provider, or an outcome this PUT cannot apply refuses the PUT before any
+//! byte is staged, and none of them is ever a pass (INV-EXT-18).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nv_stx_errors::{ErrorCode, ext};
+use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+use nv_stx_extension_api::errors::ExtError;
+use nv_stx_extension_api::hooks::{GateOutcome, HookId};
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_rpc::status::RpcStatus;
+use nv_stx_types::context::RequestContext;
+
+/// How long one `put.admit` may take before the gate fails (closed).
+pub(crate) const PUT_ADMIT_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The gate every build starts with: the zero-plugin host (INV-EXT-79).
+pub(crate) fn zero_plugin_gate() -> Arc<dyn HookDispatcher> {
+    Arc::new(nv_stx_extension::zero_plugin::ZeroPluginHost)
+}
+
+/// Runs `put.admit` for the PutObject `t` under `ctx`; `Err` is the refusal's status and registered code.
+pub(crate) fn run(
+    gate: &dyn HookDispatcher,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    let Some(hook) = HookId::from_name("put.admit") else {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    };
+    // no allocation for a PUT without x-amz-meta-* (the common case)
+    let md: Vec<(&[u8], &[u8])> = t
+        .user_metadata
+        .iter()
+        .map(|e| (e.name.as_slice(), e.value.as_slice()))
+        .collect();
+    let view = MetadataView {
+        content_type: &t.content_type,
+        user_metadata: &md,
+    };
+    match gate.metadata_gate(ctx, hook, view, PUT_ADMIT_DEADLINE) {
+        Ok(GateOutcome::Continue) => Ok(()),
+        // SEAM-16 INV-EXT-18: a veto refuses; so does an outcome a PUT cannot apply yet (a restriction or a required
+        // profile has no enforcement point here), never a pass
+        Ok(_) => Err((RpcStatus::Failed, ext::EXT_HOOK_DENIED)),
+        // SEAM-16 INV-EXT-39: a missing or failed provider is an explicit error, never a fallback to no gate
+        Err(ExtError::ProviderMissing) => Err((RpcStatus::Failed, ext::EXT_PROVIDER_MISSING)),
+        Err(_) => Err((RpcStatus::Failed, ext::EXT_PROVIDER_UNAVAILABLE)),
+    }
+}
