@@ -850,12 +850,12 @@ internal stage that must exercise the operation on the card / public contract st
 | 23 | DeleteObject | `DELETE /{b}/{k}` | C | DEV-0 / M1 | Delete marker or version delete, Object Lock checks (LK) |
 | 24 | DeleteObjects | `POST /{b}?delete` | C | DEV-1 / M1 | §3.14 |
 | 25 | CopyObject | `PUT /{b}/{k}` + `x-amz-copy-source` | C | DEV-1 / M1 | §3.16 |
-| 26 | GetObjectTagging | `GET /{b}/{k}?tagging` | M | DEV-3 / M1 | [ARCH] tags (MVP §7 L513) |
+| 26 | GetObjectTagging | `GET /{b}/{k}?tagging` | M | DEV-3 / M1 | [ARCH] tags (MVP §7 L513). [PROPOSED] (#1050) Served (S4.6, pilot): the current version only, with an empty `TagSet` until tags are stored. It is decided as `s3:GetObjectTagging`. A PUT or COPY that would store tags (`x-amz-tagging`, a `REPLACE` tagging directive) is refused 501, and PutObjectTagging is not served |
 | 27 | PutObjectTagging | `PUT /{b}/{k}?tagging` | C | DEV-3 / M1 | `mutation.admit` applies [ARCH] (MKT §6 L210) |
 | 28 | DeleteObjectTagging | `DELETE /{b}/{k}?tagging` | C | DEV-3 / M1 | |
 | 30 | CreateMultipartUpload | `POST /{b}/{k}?uploads` | C | DEV-0 / M1 | Pins processing profile [ARCH] (MKT §6 L237) |
 | 31 | UploadPart | `PUT /{b}/{k}?partNumber&uploadId` | D | DEV-0 / M1 | Per-part independent routing [ARCH] (MVP §12 L916) |
-| 32 | UploadPartCopy | `PUT ...?partNumber&uploadId` + `x-amz-copy-source` | C | DEV-1 / M1 | Same namespace only [ARCH] (MVP §6 L450) |
+| 32 | UploadPartCopy | `PUT ...?partNumber&uploadId` + `x-amz-copy-source` | C | DEV-1 / M1 | Same namespace only [ARCH] (MVP §6 L450). [PROPOSED] (#1063) Served (S4.6, pilot): the source range (or the whole source with no range) is read and written as the part. Both sides are decided separately (`s3:GetObject` on the source, the upload's `s3:PutObject` on the destination) under the pilot `COPY_LIMIT` (256 MiB). The only source condition served is `x-amz-copy-source-if-match`, checked against the pinned source; every other `x-amz-copy-source-*` condition is 501. A bad `x-amz-copy-source-range` is ordinal 42 (§3.23) |
 | 33 | CompleteMultipartUpload | `POST /{b}/{k}?uploadId` | C | DEV-0 / M1 | Validates ordered whole candidate [ARCH] (MVP §9 L599) |
 | 34 | AbortMultipartUpload | `DELETE /{b}/{k}?uploadId` | C | DEV-0 / M1 | |
 | 35 | ListParts | `GET /{b}/{k}?uploadId` | M | DEV-1 / M1 | `max-parts` ≤ 1,000 [PROPOSED] |
@@ -1469,6 +1469,7 @@ S3 wire requirements on that token [PROPOSED unless tagged]:
 | Works without any bucket job binding; CP-003 neither redefines it nor claims AWS Batch Operations | [ARCH] (MVP §7 L522; CPD §3 L111) |
 | `Content-MD5` or an `x-amz-checksum-*` header is required on the request body | [PROPOSED] (AWS rule) |
 | Duplicate entries in one request are processed once and reported once | [PROPOSED] |
+| Each entry runs under its own budget: the request's remaining budget at batch start (never the batch's remainder), so a 1,000-key batch completes | [PROPOSED] (#1102) |
 
 ### 3.15 Multipart upload
 
@@ -1626,6 +1627,7 @@ This seam's rules [PROPOSED]:
 | Invalid body: abandon staging, never publish, even if windows reached a worker | [ARCH] (MVP §12 L952) |
 | Fewer bytes than declared -> `400 IncompleteBody`; more -> `400 InvalidRequest` (framing) | [PROPOSED] |
 | `x-amz-decoded-content-length` must equal the sum of decoded chunk sizes | [PROPOSED] |
+| (#1115) For `UNSIGNED-PAYLOAD` and `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with no SHA-256 checksum, on a session that negotiated SEAM-08 bit 18 (`permit.crc32c`), CP-021's validator takes a running CRC-32C of the decoded bytes in place of their SHA-256, and the permit carries digest alg 2. Storage refuses alg 2 unless the forwarded evidence is eligible, matches it against the combine of the window CRC-32Cs it verified, and still records its own SHA-256 as `payload_sha256`. PutObject only; UploadPart keeps SHA-256. A wrong CRC32C trailer under this validator stays `S3_CHECKSUM_MISMATCH` (400 BadDigest) | [PROPOSED] (operator q44 R-F, 7 November 2026; #1115) |
 | Local IPC and remote RDMA preserve identical authorization, checksum, framing, permit and publication rules; local handoff is not durability | [ARCH] (MVP §12 L938) |
 | GET responses are streamed from namespace-private relay windows; an in-flight read never switches version | [ARCH] (MVP §9 L611; §6 L494) |
 | After response bytes have started, never restart or splice another version; recover verified chunks of the same version or terminate | [ARCH] (MVP §12 L971) |
@@ -1763,6 +1765,7 @@ SEAM-21's `PreAuthBudgets` in `nv-stx-admission` while this seam keeps the value
 | 39 | `S3_PART_TOO_SMALL` | `limit_exceeded` | `EntityTooSmall` | A non-final part under 5 MiB at completion (§3.15) (pilot multipart) |
 | 40 | `S3_LOCATION_CONSTRAINT_INVALID` | `invalid_argument` | `InvalidLocationConstraint` | A CreateBucket `CreateBucketConfiguration` whose `LocationConstraint` is present and differs from the endpoint's `signing_region` (§3.8 row 2, OD-S3-06) (0.8) |
 | 41 | `S3_POLICY_MALFORMED` | `invalid_argument` | `MalformedPolicy` | A PutBucketPolicy document outside the SEAM-14 §3.13 `nv-stx-bucket-policy/1` grammar, or empty or over its 20 KiB bound (WP-D0-17 PR-2) |
+| 42 | `S3_COPY_SOURCE_RANGE_INVALID` | `invalid_argument` | `InvalidArgument` (400) | An UploadPartCopy `x-amz-copy-source-range` that is malformed, repeated, or outside the source object, as on AWS (#1066) |
 
 Ordinals 37-39 are raised where the fact is known: 37 by CP-021's completion-document parser, 38 and 39 by the storage
 completion that reads the parts. An unknown or foreign upload ID is the concealed not-found, rendered `NoSuchUpload`
