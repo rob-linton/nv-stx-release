@@ -142,12 +142,17 @@ fn binding_expect(b: &ConsoleBinding) -> String {
 }
 
 fn claim_expect(c: &ConsoleClaim) -> String {
+    let (sealed, sek) = c.sealed.as_ref().map_or_else(
+        || ("-".to_owned(), "-".to_owned()),
+        |s| (hex(&s.sealed), s.seal_key_epoch.to_string()),
+    );
     format!(
-        "k={};id={};b={};rq={};rev={}",
+        "k={};id={};b={};rq={};st={};rev={};sealed={sealed};sek={sek}",
         c.kind.code(),
         hex(c.claim_id.as_bytes()),
         hex(c.binding_id.as_bytes()),
         hex(c.request_id.as_bytes()),
+        c.state.code(),
         c.rev
     )
 }
@@ -238,7 +243,8 @@ fn ct_con_44_claim_vectors_decode_and_reencode_byte_identically() {
         );
         n += 1;
     }
-    assert_eq!(n, 4);
+    // four pending claims and the two authorized ones of ruling R-S1
+    assert_eq!(n, 6);
 }
 
 /// DENY: each refused frame is refused with the reference's class, never decoded.

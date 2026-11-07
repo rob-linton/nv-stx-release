@@ -80,13 +80,26 @@ transfer-pending = any
 
 ; ---- Part 3: the 0x8023 body of kinds 1, 2 and 3 (SEAM-17 §3.13.1's enrollment-claim-v1 envelope,
 ; schemas/records/mgmt/host-journal-mgt.v1.cddl: {1: kind, 2: body}). Unknown keys are refused; the IDs are never
-; all-zero; the envelope kind must be 1, 2 or 3. There is no expiry and no sealed sub-map (device_code, request_nonce,
-; dz) until payload_version 2, which lands with the console contact and its sealing scheme.
+; all-zero; the envelope kind must be 1, 2 or 3. There is no expiry. Slice 2a (nv-stx3's rulings R-S1 and R-S2 of
+; 7 November 2026) adds state 2 authorized and keys 6 and 7 at this same payload_version 1 (no card held a claim frame
+; before it); keys 6 and 7 are present exactly in state 2.
 console-claim-v1 = {
   1 => bstr .size 16,   ; claim_id: EnrollmentClaimId 0x001B raw bytes
   2 => bstr .size 16,   ; binding_id: ConsoleBindingId 0x001A of the 0x8021 written in the same batch
   3 => bstr .size 16,   ; request_id: RequestId 0x0016, the device-authorization create's idempotency handle (§3.4.2), drawn once with the claim
-  4 => 1,               ; state: 1 pending (more states come with payload_version 2)
+  4 => 1 / 2,           ; state: 1 pending (journalled with the pending binding), 2 authorized (the console's 201 checked and sealed)
   5 => uint .ge 1,      ; rev
+  ? 6 => bstr .size 117, ; sealed: nonce(12) || AES-256-GCM(plaintext 89 B) || tag(16); R-S1 below
+  ? 7 => uint .ge 1,    ; seal_key_epoch: the MK KeyEpoch at seal
+}
+; R-S1 sealing (the agent's; this codec carries the bytes only):
+;   K   = ServiceKeyStore::derive_secret("mk", "nv-stx/con/claim-seal-key/v1") (HKDF-SHA256, salt nv-stx/keystore-derive/v1)
+;   AAD = "nv-stx/con/claim-seal/v1" || 0x00 || be16(0x8023) || u8(claim kind) || node_id(16) || claim_id(16) ||
+;         binding_id(16) || request_id(16) || be64(seal_key_epoch)      ; 100 bytes
+;   plaintext = claim-seal-plaintext, a fresh 96-bit CSPRNG nonce per seal; any rewrite re-seals
+claim-seal-plaintext = {
+  1 => bstr .size 16,   ; dz: DeviceAuthorizationId raw bytes
+  2 => bstr .size 32,   ; request_nonce
+  3 => bstr .size 32,   ; device_code, decoded from its base64url text (exactly 32 bytes)
 }
 console-claim-kind = 1 / 2 / 3  ; 1 console_pairing, 2 transfer, 3 reauthorization

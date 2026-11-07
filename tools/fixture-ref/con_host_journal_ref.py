@@ -20,7 +20,9 @@ own stdlib hand-encoder (RFC 8949 §4.2.1, the same rules as dcbor_ref.py), neve
   - 16-byte IDs (keys 1, 5, a clamp's id and subject) are never all-zero.
 - record_type 0x8023 EnrollmentClaim with a console body (SEAM-17 §3.13.1 envelope {1: kind, 2: body}; nv-stx3's
   ruling R1): kind 1, 2 or 3 (any other kind is UnknownKind), body console-claim-v1 {1 claim_id, 2 binding_id,
-  3 request_id (bstr 16 each, never all-zero), 4 state (= 1), 5 rev (uint >= 1)}.
+  3 request_id (bstr 16 each, never all-zero), 4 state (1 pending or 2 authorized), 5 rev (uint >= 1), ? 6 sealed
+  (bstr of exactly 117 bytes), ? 7 seal_key_epoch (uint >= 1)}; keys 6 and 7 are present exactly in state 2
+  (rulings R-S1 and R-S2, slice 2a).
 
 In both, unknown keys (UnknownKey) and unknown payload_versions are refused.
 
@@ -40,7 +42,7 @@ Lines (record is 8021 or 8023):
         <clamps> = the entries <id>/<subject>/<bound>/<clamp> in key order, ","-joined when at most 4, else
                    <count>:<first entry>..<last entry>
         url and ident are verbatim up to 64 bytes, else #<byte length>
-  8023: k=<n>;id=<hex>;b=<hex>;rq=<hex>;rev=<n>
+  8023: k=<n>;id=<hex>;b=<hex>;rq=<hex>;st=<n>;rev=<n>;sealed=<hex>|-;sek=<n>|-
 <bytes> is lowercase hex.
 
 Run: python3 -I tools/fixture-ref/con_host_journal_ref.py [--print | --check]
@@ -310,7 +312,18 @@ def claim(body_value, kind=1):
 
 
 def claim_expect(kind, b) -> str:
-    return ";".join([f"k={kind}", f"id={b[1].hex()}", f"b={b[2].hex()}", f"rq={b[3].hex()}", f"rev={b[5]}"])
+    return ";".join([f"k={kind}", f"id={b[1].hex()}", f"b={b[2].hex()}", f"rq={b[3].hex()}", f"st={b[4]}",
+                     f"rev={b[5]}", f"sealed={b[6].hex() if 6 in b else '-'}", f"sek={b[7] if 7 in b else '-'}"])
+
+
+# Rulings R-S1 and R-S2 (7 November 2026): state 2 `authorized` carries key 6 `sealed` (exactly 117 bytes: nonce 12,
+# the 89-byte plaintext encrypted, tag 16; opaque to this codec) and key 7 `seal_key_epoch` (uint >= 1); keys 6 and 7
+# are present exactly in state 2.
+SEALED = bytes((0x5E + i) & 0xFF for i in range(117))
+
+
+def authorized(upd=None):
+    return body({4: 2, 5: 2, 6: SEALED, 7: 1, **(upd or {})})
 
 
 CLAIM_ACCEPT = [
@@ -318,6 +331,8 @@ CLAIM_ACCEPT = [
     ("transfer", 2, body({2: BINDING2})),
     ("reauthorization", 3, body({5: 7})),
     ("largest-rev", 1, body({5: U64_MAX})),
+    ("authorized", 1, authorized()),
+    ("authorized-largest-epoch", 1, authorized({7: U64_MAX})),
 ]
 
 CLAIM_REFUSE = [
@@ -327,10 +342,18 @@ CLAIM_REFUSE = [
     ("kind-6", "UnknownKind", claim(body(), kind=6)),
     ("envelope-unknown-key-3", "UnknownKey", {**claim(body()), 3: 0}),
     ("envelope-unknown-key-0", "UnknownKey", {**claim(body()), 0: 0}),
-    ("body-unknown-key-6", "UnknownKey", claim({**body(), 6: b"sealed device code"})),
+    ("body-unknown-key-8", "UnknownKey", claim({**authorized(), 8: b"sealed device code"})),
     ("body-unknown-key-0", "UnknownKey", claim({**body(), 0: 0})),
     ("state-2", "Rule", claim(body({4: 2}))),
     ("state-0", "Rule", claim(body({4: 0}))),
+    ("state-3", "Rule", claim(authorized({4: 3}))),
+    ("pending-with-sealed", "Rule", claim(body({6: SEALED, 7: 1}))),
+    ("authorized-without-epoch", "Rule", claim(authorized({7: None}))),
+    ("authorized-without-sealed", "Rule", claim(authorized({6: None}))),
+    ("sealed-116-bytes", "Rule", claim(authorized({6: SEALED[:116]}))),
+    ("sealed-118-bytes", "Rule", claim(authorized({6: SEALED + b"\x00"}))),
+    ("sealed-as-text", "Rule", claim(authorized({6: "sealed"}))),
+    ("seal-epoch-0", "Rule", claim(authorized({7: 0}))),
     ("rev-0", "Rule", claim(body({5: 0}))),
     ("claim-id-all-zero", "Rule", claim(body({1: bytes(16)}))),
     ("binding-id-all-zero", "Rule", claim(body({2: bytes(16)}))),

@@ -147,9 +147,10 @@
       "ExpectedTrust": {
         "type": "object",
         "additionalProperties": false,
-        "description": "What the card pins when it first meets the console (SEAM-23 §3.5.1 key 4); an absent ca_sha256 is the provisioned trust",
+        "description": "What the card pins when it first meets the console (SEAM-23 §3.5.1 key 4). ca_sha256 is required: the provisioned trust (trust-ref 0) is refused for now (G2, 422 MGT_FIELD_INVALID naming expected_trust)",
+        "required": ["ca_sha256"],
         "properties": {
-          "ca_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the console CA file"},
+          "ca_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the anchor certificate's DER; the console must present that certificate in its chain"},
           "spki_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the console's SubjectPublicKeyInfo"}
         }
       },
@@ -167,12 +168,21 @@
       "RegisterConsoleAccepted": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["binding_id", "claim_id", "binding_generation", "state"],
+        "required": ["binding_id", "claim_id", "binding_generation", "state", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "console_id", "console_identity", "console_role", "fingerprint"],
+        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
         "properties": {
           "binding_id": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"},
           "claim_id": {"type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$"},
           "binding_generation": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "The reservation g, a decimal string"},
-          "state": {"type": "string", "enum": ["pending"]}
+          "state": {"type": "string", "enum": ["pending"], "description": "The binding's state, pending until redeem"},
+          "user_code": {"type": "string", "pattern": "^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$"},
+          "verification_uri": {"type": "string", "format": "uri", "description": "Absolute https, on the console URL's origin (checked by the card)"},
+          "verification_uri_complete": {"type": "string", "format": "uri", "description": "Absolute https, on the console URL's origin (checked by the card)"},
+          "expires_in": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds, from the console's 201"},
+          "console_id": {"type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$"},
+          "console_identity": {"type": "string", "maxLength": 253, "description": "Equal to the binding's console identity (checked by the card)"},
+          "console_role": {"type": "string", "enum": ["production", "pdk"]},
+          "fingerprint": {"type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare"}
         }
       },
       "ByteRange": {
@@ -322,7 +332,7 @@
     "/v1/system/console-bindings": {
       "post": {
         "operationId": "system.console_bindings.create",
-        "summary": "Register with a console (SEAM-17 §3.17.2, SEAM-23 §3.4.1): journal a pending binding and its console_pairing claim in one batch; no console contact yet. Needs an unrestricted node.admin session",
+        "summary": "Register with a console (SEAM-17 §3.17.2, SEAM-23 §3.4.1): journal a pending binding and its console_pairing claim in one batch, send the device-authorization create to the pinned console synchronously, check its 201, seal its secrets into the claim (second batch) and answer the display fields. Needs an unrestricted node.admin session",
         "x-nv-stx-authority": "node",
         "x-nv-stx-listener": "agent.mgmt",
         "security": [{"session": []}],
@@ -335,7 +345,7 @@
         },
         "responses": {
           "202": {
-            "description": "Reserved (or the replay of the same key and body, with Idempotent-Replayed: true)",
+            "description": "Reserved and authorized by the console (or the replay of the same key and body, with Idempotent-Replayed: true)",
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterConsoleAccepted"}}}
           },
           "400": {"$ref": "#/components/responses/Problem"},
@@ -343,7 +353,9 @@
           "403": {"$ref": "#/components/responses/Problem"},
           "409": {"$ref": "#/components/responses/Problem"},
           "413": {"$ref": "#/components/responses/Problem"},
+          "421": {"$ref": "#/components/responses/Problem"},
           "422": {"$ref": "#/components/responses/Problem"},
+          "429": {"$ref": "#/components/responses/Problem"},
           "500": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         }

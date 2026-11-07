@@ -1,11 +1,12 @@
 //! The card's console-binding journal payloads (SEAM-23 §3.5.1, `schemas/records/con/host-journal-con.v1.cddl`),
 //! `payload_version` 1: the one encoder and decoder of record `0x8021` `ConsoleBinding` and of the console claims'
 //! `0x8023` body `console-claim-v1` (kinds 1 `console_pairing`, 2 `transfer`, 3 `reauthorization`; nv-stx3's ruling R1
-//! of 7 November 2026). The agent calls these and never decodes CBOR itself.
+//! of 7 November 2026). The agent calls these and never decodes CBOR itself. Slice 2a (rulings R-S1 and R-S2) adds
+//! claim state 2 `authorized` with body keys 6 `sealed` and 7 `seal_key_epoch`, still at payload version 1.
 //!
 //! Each payload is one `nvstx-dcbor-v1` item (SEAM-02 §3.16b, through `nv-stx-dcbor`) with integer keys, decoded
-//! strictly: a non-canonical encoding, an unknown key and an unknown `payload_version` are refused, never skipped. Every
-//! ID is checked through its SEAM-02 constructor, so an all-zero one is refused (INV-DM-24). Each encoder refuses a
+//! strictly: a non-canonical encoding, an unknown key and an unknown `payload_version` are refused, never skipped.
+//! Every ID is checked through its SEAM-02 constructor, so an all-zero one is refused (INV-DM-24). Each encoder refuses a
 //! value its decoder would refuse, and `decode(encode(x)) == x`. The golden vectors come from the independent reference
 //! `tools/fixture-ref/con_host_journal_ref.py`, written from the CDDL, never from this codec.
 //!
@@ -293,10 +294,51 @@ impl ConsoleClaimKind {
     }
 }
 
-/// A `0x8023` console claim, payload version 1 (ruling R1): `{1: kind, 2: console-claim-v1}`. The only state in
-/// version 1 is 1 `pending`; there is no expiry and no sealed sub-map (`device_code`, `request_nonce`, `dz`) until
-/// payload version 2.
+/// `console-claim-v1` key 4 (rulings R1 and R-S2 of 7 November 2026).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimState {
+    /// 1: journalled with the pending binding; the console has not answered yet.
+    Pending,
+    /// 2: the console's `201` was checked and its secrets are sealed in keys 6 and 7.
+    Authorized,
+}
+
+impl ClaimState {
+    /// The state's code.
+    pub const fn code(self) -> u64 {
+        match self {
+            ClaimState::Pending => 1,
+            ClaimState::Authorized => 2,
+        }
+    }
+
+    fn from_code(c: u64) -> Option<Self> {
+        Some(match c {
+            1 => ClaimState::Pending,
+            2 => ClaimState::Authorized,
+            _ => return None,
+        })
+    }
+}
+
+/// The length of key 6 `sealed`: a 12-byte nonce, the 89-byte `nvstx-dcbor-v1` plaintext `{1: dz bstr16, 2:
+/// request_nonce bstr32, 3: device_code bstr32}` encrypted with AES-256-GCM, and its 16-byte tag (ruling R-S1).
+pub const SEALED_LEN: usize = 117;
+
+/// Keys 6 and 7 of an `authorized` claim (ruling R-S1): the sealed secrets of the console's `201` and the `MK` key
+/// epoch they were sealed under. This crate only carries the bytes; the agent seals and opens them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedSecrets {
+    /// Key 6: nonce(12) ‖ ciphertext ‖ tag(16), exactly [`SEALED_LEN`] bytes.
+    pub sealed: Vec<u8>,
+    /// Key 7 (≥ 1).
+    pub seal_key_epoch: u64,
+}
+
+/// A `0x8023` console claim, payload version 1 (rulings R1 and R-S2): `{1: kind, 2: console-claim-v1}`. State 1
+/// `pending` carries no secret; state 2 `authorized` carries keys 6 and 7 ([`SealedSecrets`]), present exactly then.
+/// There is no expiry.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsoleClaim {
     /// Envelope key 1.
     pub kind: ConsoleClaimKind,
@@ -306,8 +348,12 @@ pub struct ConsoleClaim {
     pub binding_id: ConsoleBindingId,
     /// Body key 3: the device-authorization create's idempotency handle (§3.4.2), drawn once with the claim.
     pub request_id: RequestId,
+    /// Body key 4.
+    pub state: ClaimState,
     /// Body key 5 (≥ 1).
     pub rev: u64,
+    /// Body keys 6 and 7: `Some` exactly when `state` is [`ClaimState::Authorized`].
+    pub sealed: Option<SealedSecrets>,
 }
 
 /// Why a payload is refused. No variant carries payload bytes.
@@ -402,8 +448,8 @@ const C_BINDING_ID: u64 = 2;
 const C_REQUEST_ID: u64 = 3;
 const C_STATE: u64 = 4;
 const C_REV: u64 = 5;
-/// `console-claim-v1` key 4: the only state in payload version 1.
-const CLAIM_PENDING: u64 = 1;
+const C_SEALED: u64 = 6;
+const C_SEAL_EPOCH: u64 = 7;
 
 /// The payload version is checked before any byte is read; then one strict dcbor decode.
 fn decode_item(bytes: &[u8], payload_version: u16) -> Res<DValue> {
@@ -896,13 +942,15 @@ fn decode_established(e: &[(DValue, DValue)]) -> Res<Established> {
 /// Encodes a `0x8023` console claim: the envelope `{1: kind, 2: console-claim-v1}` (SEAM-17 §3.13.1) with its body.
 ///
 /// # Errors
-/// [`CodecError::Rule`] for `rev` 0; [`CodecError::Malformed`] past the payload bound.
+/// [`CodecError::Rule`] for `rev` 0, keys 6 and 7 present in another state than `authorized` or absent from it, a
+/// key 6 that is not [`SEALED_LEN`] bytes or a key 7 of 0; [`CodecError::Malformed`] past the payload bound.
 pub fn encode_console_claim(c: &ConsoleClaim) -> Res<Vec<u8>> {
     if c.rev == 0 {
         return Err(CodecError::Rule("console-claim-v1 key 5 rev is 0"));
     }
+    check_sealed(c.state, c.sealed.as_ref())?;
     let u = |n: u64| DValue::Uint(n);
-    let body = DValue::Map(vec![
+    let mut body = vec![
         (u(C_CLAIM_ID), DValue::Bytes(c.claim_id.as_bytes().to_vec())),
         (
             u(C_BINDING_ID),
@@ -912,10 +960,39 @@ pub fn encode_console_claim(c: &ConsoleClaim) -> Res<Vec<u8>> {
             u(C_REQUEST_ID),
             DValue::Bytes(c.request_id.as_bytes().to_vec()),
         ),
-        (u(C_STATE), u(CLAIM_PENDING)),
+        (u(C_STATE), u(c.state.code())),
         (u(C_REV), u(c.rev)),
-    ]);
-    finish(vec![(u(E_KIND), u(c.kind.code())), (u(E_BODY), body)])
+    ];
+    if let Some(s) = &c.sealed {
+        body.push((u(C_SEALED), DValue::Bytes(s.sealed.clone())));
+        body.push((u(C_SEAL_EPOCH), u(s.seal_key_epoch)));
+    }
+    finish(vec![
+        (u(E_KIND), u(c.kind.code())),
+        (u(E_BODY), DValue::Map(body)),
+    ])
+}
+
+/// R-S1: keys 6 and 7 are present exactly in state 2, key 6 is [`SEALED_LEN`] bytes and key 7 is ≥ 1.
+fn check_sealed(state: ClaimState, sealed: Option<&SealedSecrets>) -> Res<()> {
+    match (state, sealed) {
+        (ClaimState::Pending, None) => Ok(()),
+        (ClaimState::Pending, Some(_)) => Err(CodecError::Rule(
+            "console-claim-v1 keys 6 and 7 are present in state 1 (pending)",
+        )),
+        (ClaimState::Authorized, None) => Err(CodecError::Rule(
+            "console-claim-v1 keys 6 and 7 are missing in state 2 (authorized)",
+        )),
+        (ClaimState::Authorized, Some(s)) => {
+            if s.sealed.len() != SEALED_LEN {
+                return Err(CodecError::Rule("key 6 sealed is not 117 bytes"));
+            }
+            if s.seal_key_epoch == 0 {
+                return Err(CodecError::Rule("key 7 seal_key_epoch is 0"));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Decodes a `0x8023` payload that holds a console claim.
@@ -925,8 +1002,8 @@ pub fn encode_console_claim(c: &ConsoleClaim) -> Res<Vec<u8>> {
 /// `nvstx-dcbor-v1`; [`CodecError::UnknownKey`] for a key outside the envelope's or the body's table;
 /// [`CodecError::UnknownKind`] for a kind other than 1, 2 or 3 (kinds 4 and 5 are SEAM-17's bodies); otherwise
 /// [`CodecError::Rule`].
-pub fn decode_console_claim(bytes: &[u8], payload_version: u16) -> Res<ConsoleClaim> {
-    let value = decode_item(bytes, payload_version)?;
+pub fn decode_console_claim(payload: &[u8], payload_version: u16) -> Res<ConsoleClaim> {
+    let value = decode_item(payload, payload_version)?;
     let env = map_entries(&value, E_BODY, "the 0x8023 payload is not a map")?;
     let kind = uint(
         need(env, E_KIND, "the claim kind is missing")?,
@@ -935,19 +1012,31 @@ pub fn decode_console_claim(bytes: &[u8], payload_version: u16) -> Res<ConsoleCl
     let kind = ConsoleClaimKind::from_code(kind).ok_or(CodecError::UnknownKind)?;
     let body = map_entries(
         need(env, E_BODY, "the claim body is missing")?,
-        C_REV,
+        C_SEAL_EPOCH,
         "console-claim-v1 is not a map",
     )?;
     let id = |k: u64, what: &'static str| need(body, k, what).and_then(|v| id16(v, what));
-    if uint(
+    let state = ClaimState::from_code(uint(
         need(body, C_STATE, "console-claim-v1 key 4 state is missing")?,
         "key 4 is not a uint",
-    )? != CLAIM_PENDING
-    {
-        return Err(CodecError::Rule(
-            "console-claim-v1 key 4 state is not 1 (pending)",
-        ));
-    }
+    )?)
+    .ok_or(CodecError::Rule(
+        "console-claim-v1 key 4 state is not 1 (pending) or 2 (authorized)",
+    ))?;
+    let sealed = match (field(body, C_SEALED), field(body, C_SEAL_EPOCH)) {
+        (None, None) => None,
+        (Some(s), Some(e)) => Some(SealedSecrets {
+            sealed: bytes(s, "key 6 sealed is not a bstr")?.to_vec(),
+            seal_key_epoch: uint(e, "key 7 seal_key_epoch is not a uint")?,
+        }),
+        _ => {
+            return Err(CodecError::Rule(
+                "console-claim-v1 keys 6 and 7 are not both present or both absent",
+            ));
+        }
+    };
+    // SEAM-23 INV-CON-05: keys 6 and 7 exactly in state 2, with their sizes (ruling R-S1)
+    check_sealed(state, sealed.as_ref())?;
     let bad = |what: &'static str| move |_: nv_stx_types::DomainError| CodecError::Rule(what);
     Ok(ConsoleClaim {
         kind,
@@ -966,10 +1055,12 @@ pub fn decode_console_claim(bytes: &[u8], payload_version: u16) -> Res<ConsoleCl
             "key 3 request_id is not a 16-byte ID",
         )?)
         .map_err(bad("key 3 request_id is not a 16-byte ID"))?,
+        state,
         rev: positive(
             need(body, C_REV, "key 5 rev is missing")?,
             "key 5 rev is not a uint >= 1",
         )?,
+        sealed,
     })
 }
 

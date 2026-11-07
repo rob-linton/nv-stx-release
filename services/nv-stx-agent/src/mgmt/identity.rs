@@ -41,7 +41,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 
 use crate::bootstrap_store::Journal;
-use crate::identity_floors::JournalFloorStore;
+use crate::identity_floors::{JournalFloorStore, Keys};
 use crate::journal::store::{PersistError, Store};
 use crate::mgmt::core_audit::{self, CoreAuditError};
 
@@ -72,6 +72,9 @@ pub(crate) struct NodeIdentity {
     /// The identity floors over that journal (the one handle: its latch is the node's), for the development-mode
     /// state machine's transitions.
     pub(crate) floors: JournalFloorStore,
+    /// The role key store (`MK` and the `MTK`s): the console contact's CSR signer and claim-seal key source (SEAM-23
+    /// §3.4.2, ruling R-S1). Private keys never leave it (SEAM-13 INV-ID-14).
+    pub(crate) keys: Keys,
 }
 
 impl fmt::Debug for NodeIdentity {
@@ -278,7 +281,8 @@ pub(crate) fn start(
         .get(1)
         .cloned()
         .ok_or(IdentityError::Tls(TlsConfigError::ChainShape))?;
-    let certified = mgmt_certified_key(chain, keys, &mtk_name).map_err(IdentityError::Tls)?;
+    let certified =
+        mgmt_certified_key(chain, keys.clone(), &mtk_name).map_err(IdentityError::Tls)?;
     let ca_file = root.join(MGMT_CA_FILE);
     write_public(&ca_file, pem_certificate(&mk_cert).as_bytes()).map_err(IdentityError::CaFile)?;
     Ok(NodeIdentity {
@@ -289,6 +293,7 @@ pub(crate) fn start(
         first_enable,
         journal,
         floors: floor_store,
+        keys,
     })
 }
 

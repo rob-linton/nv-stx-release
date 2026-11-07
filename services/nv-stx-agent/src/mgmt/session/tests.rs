@@ -527,8 +527,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     )
     .unwrap();
     // and the console-binding store its registrations (0x8021, 0x8023)
-    let console =
-        super::super::console::ConsoleHost::open(Arc::clone(&j), 1_762_400_000_000).unwrap();
+    let console = super::super::console::ConsoleHost::open(
+        Arc::clone(&j),
+        super::super::console_double::mk_store(&d.0.join("keys")),
+        Arc::new(super::super::console_double::FixedEpoch(1)),
+        1_762_400_000_000,
+    )
+    .unwrap();
     let h = Arc::new(
         ClaimHost::open(j, node(11), 1_762_400_000_000)
             .unwrap()
