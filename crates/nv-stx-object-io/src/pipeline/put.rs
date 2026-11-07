@@ -438,8 +438,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         staging_lease: StagingLeaseId,
     ) -> Result<Self, NvStxError> {
         let mut s = Self::begin_with(ctx, store, scope, req, limits, staging_lease, &GATHER)?;
-        // SEAM-04 INV-PF-05 INV-PF-16: only a raw body is inline. `begin_with` refuses every selected transform
-        // today; this keeps an encrypted or compressed body out of TiKV as plaintext once transforms are served
+        // SEAM-04 INV-PF-05: only a raw body is inline (also INV-PF-16). `begin_with` refuses every selected
+        // transform today; this keeps an encrypted or compressed body out of TiKV as plaintext once transforms are served
         let raw = ctx.bucket().is_some_and(|b| {
             matches!(b.deduplication, Selection::None)
                 && matches!(b.compression, Selection::None)
