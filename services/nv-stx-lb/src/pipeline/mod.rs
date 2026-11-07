@@ -461,8 +461,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                     "lb.s3 request answered with its body unread or a server error"
                 );
             };
-            // SEAM-18: a refusal before SigV4 verified is anyone's to raise at request rate, so its line is
-            // rate-limited with a suppressed count; a verified request's is not
+            // a refusal before SigV4 verified is anyone's to raise at request rate, so its line is rate-limited
+            // with a suppressed count (SEAM-18 log rules, warn_gate); a verified request's is not
             if answer.stage.authenticated() {
                 emit();
             } else {
