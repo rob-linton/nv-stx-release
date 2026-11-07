@@ -226,6 +226,20 @@ fn tier_3_needs_35_minutes_before_the_closing_reserve_at_run_time() {
     );
 }
 
+/// Addendum 12 (A12.1): a bed session names its pair, `instances` {storage, client}, so a substitute pair's figures
+/// never show under §1's types. PRESERVE: two EC2 type names. DENY: no `instances`, a missing role, an empty or
+/// malformed name.
+#[test]
+fn the_bed_precheck_needs_the_sessions_pair() {
+    let r = py(
+        "import t1_bed; ok = t1_bed.instances_ok; print(json.dumps([\
+         ok({'storage': 'i4i.32xlarge', 'client': 'c6in.32xlarge'}), ok(None), ok({'storage': 'i4i.32xlarge'}), \
+         ok({'storage': '', 'client': 'c6in.32xlarge'}), ok({'storage': 'i4i 32xlarge', 'client': 'c6in.32xlarge'}), \
+         ok({'storage': 'i4i.32xlarge', 'client': 7})]))",
+    );
+    assert_eq!(r, json!([true, false, false, false, false, false]));
+}
+
 /// The XO recorded D1, D11 and D12 (nv-stx3) as T1-37 bed preconditions, with the warp pin, the nv-stx launcher and
 /// its release build record, the SSH key and the SSM credential. DENY: a bed precheck missing them exits 3 and names
 /// each. PRESERVE: with fakes that provide D1, D11 and D12, those three pass, and rehearsal mode proceeds either way.
@@ -254,6 +268,7 @@ fn bed_preconditions_fail_closed_and_name_what_is_missing() {
         "D11",
         "D12",
         "warp",
+        "instances",
         "stages-be-kit",
         "nvstx-launcher",
         "A3.1",
