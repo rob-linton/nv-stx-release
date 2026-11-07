@@ -3580,30 +3580,84 @@ fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
     }
 }
 
+/// `n` object keys of bucket `own` (namespace `A`), each in its own namespace policy stripe, so none is decided from
+/// another's cached read #2 answer (authz::PolicyCache is per stripe): each PUT of them takes a fresh read.
+fn keys_in_distinct_stripes(n: usize) -> Vec<String> {
+    let own = nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, b"own")).unwrap();
+    let mut stripes = Vec::new();
+    let mut keys = Vec::new();
+    for i in 0..10_000 {
+        let k = if i == 0 {
+            "k".to_owned()
+        } else {
+            format!("k{i}")
+        };
+        let s = authz::stripe_of(&own, k.as_bytes());
+        if !stripes.contains(&s) {
+            stripes.push(s);
+            keys.push(k);
+            if keys.len() == n {
+                return keys;
+            }
+        }
+    }
+    panic!("harness: {n} distinct stripes");
+}
+
+/// `keys` with the `NsPolicy` stripe of object `from` replaced by object `to`'s (bucket `own`): read #2's keys for
+/// another object of the same bucket.
+fn with_stripe_of(
+    keys: &[nv_stx_types::PolicyGuardKey],
+    from: &str,
+    to: &str,
+) -> Vec<nv_stx_types::PolicyGuardKey> {
+    use nv_stx_types::PolicyGuardKey as K;
+    let own = nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, b"own")).unwrap();
+    let (f, t) = (
+        authz::stripe_of(&own, from.as_bytes()),
+        authz::stripe_of(&own, to.as_bytes()),
+    );
+    keys.iter()
+        .map(|k| match k {
+            K::NsPolicy { stripe } if *stripe == f => K::NsPolicy { stripe: t },
+            other => other.clone(),
+        })
+        .collect()
+}
+
 /// D37 item C (authz::BucketHints): a PutObject whose bucket ID is known reads the policy state once, and that one
-/// read decides as read #2 would.
-/// - PRESERVE: the owner's second PUT is authorized on one read of exactly read #2's keys (3 reads for 2 PUTs).
+/// read decides as read #2 would. Each PUT names a key in a stripe no earlier PUT read, so none is decided from the
+/// PutObject decision cache (D37 item C (b) step 2; its own tests below): the hinted read is what decides.
+/// - PRESERVE: the owner's second PUT is authorized on one read of exactly read #2's keys, at its own object's stripe
+///   (3 reads for 2 PUTs).
 /// - DENY: the bucket's owner changes before the second PUT; that PUT's one read sees it and is refused (403), never
 ///   allowed on the first PUT's facts.
 /// - PRESERVE: the third PUT, the owner restored, is authorized on one read again (4 reads for 3 PUTs).
 #[test]
 fn a_put_with_a_known_bucket_reads_the_policy_state_once_and_sees_a_change_on_the_next_put() {
-    let put = || signed("PUT", "/own/k", &[("content-length", "0")]);
+    let keys = keys_in_distinct_stripes(3);
+    let put = |i: usize| {
+        signed(
+            "PUT",
+            &format!("/own/{}", keys[i]),
+            &[("content-length", "0")],
+        )
+    };
     let (a, d) = answers(
         "p-hint-allow",
         world(),
         directory(NAME),
         true,
-        vec![(NAME, put()), (NAME, put())],
+        vec![(NAME, put(0)), (NAME, put(1))],
     );
     assert_authorized(&a[0], "the first PUT (reads #1 and #2)");
     assert_authorized(&a[1], "the second PUT, on one read");
     assert_eq!(d.calls(double::READ_POLICY_STATE), 3, "2 + 1");
-    let keys = d.policy_keys.lock().unwrap().clone();
+    let read = d.policy_keys.lock().unwrap().clone();
     assert_eq!(
-        keys.get(2),
-        keys.get(1),
-        "the one read asks exactly read #2's keys"
+        read.get(2).cloned(),
+        read.get(1).map(|k| with_stripe_of(k, &keys[0], &keys[1])),
+        "the one read asks exactly read #2's keys, at its own object's stripe"
     );
 
     let mut changed = world();
@@ -3614,7 +3668,7 @@ fn a_put_with_a_known_bucket_reads_the_policy_state_once_and_sees_a_change_on_th
         changed,
         directory(NAME),
         true,
-        vec![(NAME, put()), (NAME, put()), (NAME, put())],
+        vec![(NAME, put(0)), (NAME, put(1)), (NAME, put(2))],
     );
     assert_authorized(&a[0], "the first PUT");
     assert_refused(
@@ -3636,10 +3690,19 @@ fn a_put_with_a_known_bucket_reads_the_policy_state_once_and_sees_a_change_on_th
 /// its name before the second PUT: the hinted read answers another bucket, so the hint is dropped and the PUT takes
 /// one full attempt, decided on the new bucket's keys (PRESERVE, 2 + 1 + 2 reads). The bucket is gone before the
 /// second PUT: the hinted read answers none, and the full attempt's read #1 answers the concealed 404 (DENY, 2 + 1 +
-/// 1 reads, never a fifth).
+/// 1 reads, never a fifth). Each PUT names a key in its own stripe, so no PutObject decision is cached for it.
 #[test]
 fn a_put_whose_bucket_hint_no_longer_holds_takes_one_full_attempt() {
-    let put = || signed("PUT", "/own/k", &[("content-length", "0")]);
+    let keys = keys_in_distinct_stripes(2);
+    let mut n = 0;
+    let mut put = || {
+        n += 1;
+        signed(
+            "PUT",
+            &format!("/own/{}", keys[(n - 1) % 2]),
+            &[("content-length", "0")],
+        )
+    };
     let new = [0x77; 16];
     let mut replaced = world();
     replaced.tweaks = (2..5).map(|i| (i, double::Tweak::BucketId(new))).collect();
@@ -3686,6 +3749,378 @@ fn a_put_whose_bucket_hint_no_longer_holds_takes_one_full_attempt() {
         "DENY: the bucket is gone"
     );
     assert_eq!(d.calls(double::READ_POLICY_STATE), 4, "2 + 1 + 1");
+}
+
+/// What a scripted storage saw of one PutObject `Dispatch`: the `ReadPolicyState` calls the double had answered when it
+/// arrived, and the carried guard set's bytes.
+#[derive(Clone, Debug)]
+struct PutSeen {
+    reads: usize,
+    guards: Vec<u8>,
+}
+
+/// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
+/// `exec/serve.rs` `dispatch_traced`, #1159): `ReserveCredits` gets SEAM-08's golden `response-credit-grant`, and the
+/// `n`th PutObject `Dispatch` gets the `n`th of `refusals` (status, code) as its RESPONSE before `Accepted`; past the end
+/// of `refusals`, `ERR_UNSUPPORTED`. A refusal other than step 6's stands for "storage admitted the decision and ended
+/// the request" (this harness cannot stream `Accepted`, so a served PUT is the bed bench's evidence). Each Dispatch is
+/// recorded in `seen`. META requests go to the double.
+fn put_script(
+    s: &StorageId,
+    d: &Arc<Double>,
+    refusals: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
+    seen: Arc<std::sync::Mutex<Vec<PutSeen>>>,
+) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            let refuse = |status: nv_stx_rpc::status::RpcStatus, code: ErrorCode| {
+                proto::ResponseEnvelope {
+                    status: status.to_wire(),
+                    error: Some(NvStxError::builder(code).build().to_status().into()),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec()
+            };
+            match &e.body {
+                Some(proto::envelope::Body::ReserveCredits(_)) => {
+                    crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                }
+                Some(proto::envelope::Body::Dispatch(x))
+                    if matches!(
+                        x.target.as_ref().and_then(|t| t.kind.as_ref()),
+                        Some(px::target_identity::Kind::Put(_))
+                    ) =>
+                {
+                    let mut seen = seen.lock().unwrap();
+                    let n = seen.len();
+                    seen.push(PutSeen {
+                        reads: d.calls(double::READ_POLICY_STATE),
+                        guards: x.policy_guards.clone(),
+                    });
+                    let (status, code) = refusals
+                        .get(n)
+                        .copied()
+                        .unwrap_or((nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED));
+                    refuse(status, code)
+                }
+                _ => refuse(nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED),
+            }
+        },
+    ));
+    sc
+}
+
+/// Storage step 6's refusal of a moved guard pair or policy generation (#1159).
+const STALE: (nv_stx_rpc::status::RpcStatus, ErrorCode) = (
+    nv_stx_rpc::status::RpcStatus::StaleGeneration,
+    auz::AUZ_STALE_GENERATION,
+);
+/// A refusal that ends a PutObject storage admitted (the harness cannot stream `Accepted`).
+const ENDED: (nv_stx_rpc::status::RpcStatus, ErrorCode) =
+    (nv_stx_rpc::status::RpcStatus::Failed, err::ERR_UNSUPPORTED);
+
+/// Runs `lbs` pipelines over one storage session with an EXEC pool and the scripted storage (`put_script`): each
+/// `(lb, head)` request is answered by pipeline `lb`, in order. A pipeline is fresh (an empty cache: a restarted or
+/// second lb) unless it has answered before. Returns the answers, every PutObject `Dispatch` storage saw and what the
+/// connections had written (a `100 Continue` would show there).
+fn put_through_storage(
+    tag: &str,
+    d: Double,
+    refusals: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
+    lbs: usize,
+    reqs: Vec<(usize, Vec<u8>)>,
+) -> (Vec<Answer>, Vec<PutSeen>, Vec<u8>, Arc<Double>) {
+    let d = Arc::new(d);
+    let seen: Arc<std::sync::Mutex<Vec<PutSeen>>> = Arc::default();
+    let (c, storage) = case(tag);
+    let sc = put_script(&storage, &d, refusals, Arc::clone(&seen));
+    let ((a, written), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let pool = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(
+                client.clone(),
+                peer,
+            )]);
+            assert!(pool.is_some(), "harness: an EXEC pool");
+            let ps: Vec<Pipeline> = (0..lbs)
+                .map(|_| {
+                    let mut p = pipeline(directory(NAME), true, client.clone());
+                    p.exec = pool.clone();
+                    p
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut written = Vec::new();
+            for (lb, head) in reqs {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(ps[lb].answer(
+                        &facts(NAME),
+                        &head,
+                        mint(),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+                written.extend_from_slice(conn.into_inner().1.as_slice());
+            }
+            (out, written)
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    let seen = seen.lock().unwrap().clone();
+    (a, seen, written, d)
+}
+
+/// A PutObject with `Expect: 100-continue` and a 5-byte body (never read: every answer here comes before `Accepted`).
+fn expect_put(key: &str) -> Vec<u8> {
+    signed(
+        "PUT",
+        &format!("/own/{key}"),
+        &[("content-length", "5"), ("expect", "100-continue")],
+    )
+}
+
+/// D37 item C (b) step 2, ALLOW: a PutObject decision is cached (authz::PolicyCache, PutObject since storage step 6
+/// rereads its carried guards, #1159). An unchanged policy authorizes the owner's second PUT of the same key on 0
+/// `ReadPolicyState` calls (2 + 0); a third, after the 2 s bound, would read again (not waited for here).
+#[test]
+fn an_unchanged_policy_authorizes_the_next_put_on_no_policy_read() {
+    let put = || signed("PUT", "/own/k", &[("content-length", "0")]);
+    let (a, d) = answers(
+        "p-putcache-allow",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT (reads #1 and #2)");
+    assert_authorized(&a[1], "the second PUT, from the cache");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        2,
+        "PRESERVE: 2 + 0, the second PUT read nothing"
+    );
+}
+
+/// D37 item C (b) step 2, DENY: a change is refused on the very next PUT, whatever an lb holds. lb A's first PUT is
+/// decided on reads #1 and #2 and dispatched (storage admits it). The bucket then changes owner (the double answers
+/// every later read with another owner, and storage step 6 finds the decision's `BucketPolicy` pair moved).
+/// - lb A's next PUT is decided from its cache (0 reads) and dispatched; storage refuses it stale before `Accepted`;
+///   lb A decides it once more on a fresh read and refuses it 403 `AUZ_DENIED`, never dispatching it again.
+/// - lb B, a second lb that never cached the bucket, reads fresh and refuses its PUT 403 with no Dispatch.
+/// - lb C, a restarted lb (empty cache), likewise.
+/// - Nothing is written on any connection: no `100 Continue`, so no body is ever sent.
+#[test]
+fn a_changed_policy_is_refused_on_the_next_put_across_a_cached_lb_a_second_lb_and_a_restart() {
+    let mut d = world();
+    d.tweaks = (2..12).map(|i| (i, double::Tweak::Owner(OTHER))).collect();
+    let (a, seen, written, d) = put_through_storage(
+        "p-putcache-owner",
+        d,
+        vec![ENDED, STALE],
+        3,
+        vec![
+            (0, expect_put("k")),
+            (0, expect_put("k")),
+            (1, expect_put("k")),
+            (2, expect_put("k")),
+        ],
+    );
+    assert_eq!(
+        a[0].code,
+        err::ERR_UNSUPPORTED,
+        "PRESERVE: lb A's first PUT was dispatched"
+    );
+    assert_eq!(seen.len(), 2, "two Dispatches only: {seen:?}");
+    assert_eq!(seen[0].reads, 2, "the first PUT: reads #1 and #2");
+    assert_eq!(
+        seen[1].reads, 2,
+        "the second PUT was dispatched on no read (the cache)"
+    );
+    assert_eq!(
+        seen[0].guards, seen[1].guards,
+        "the cached decision carries the first decision's guards"
+    );
+    for (i, what) in [
+        (1, "lb A (cached, redecided)"),
+        (2, "lb B (second lb)"),
+        (3, "lb C (restarted)"),
+    ] {
+        assert_refused(&a[i], 403, "AccessDenied", what);
+        assert_eq!(a[i].code, auz::AUZ_DENIED, "{what}");
+    }
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        2 + 2 + 2 + 2,
+        "the redecide and each fresh lb read both reads"
+    );
+    assert!(
+        written.is_empty(),
+        "no 100 Continue: {:?}",
+        String::from_utf8_lossy(&written)
+    );
+}
+
+/// D37 item C (b) step 2, DENY: a revoked credential (its `Credential(c)` guard moved past the evidence's generation)
+/// is refused on the next PUT that lb A decides from its cache: storage refuses it stale, and the fresh decision
+/// refuses it exactly as an lb with no cache refuses the same PUT (lb B, the paired control): the same status and
+/// code, never a second Dispatch.
+#[test]
+fn a_revoked_credential_is_refused_on_the_next_cached_put_as_an_uncached_lb_refuses_it() {
+    let mut d = world();
+    d.tweaks = (2..12)
+        .map(|i| (i, double::Tweak::CredentialGeneration(9)))
+        .collect();
+    let (a, seen, written, _) = put_through_storage(
+        "p-putcache-revoked",
+        d,
+        vec![ENDED, STALE],
+        2,
+        vec![
+            (0, expect_put("k")),
+            (0, expect_put("k")),
+            (1, expect_put("k")),
+        ],
+    );
+    assert_eq!(
+        a[0].code,
+        err::ERR_UNSUPPORTED,
+        "PRESERVE: the first PUT was dispatched"
+    );
+    assert_eq!(
+        seen.len(),
+        2,
+        "the revoked PUT is dispatched once (from the cache), never again"
+    );
+    assert!(
+        a[1].response.status >= 400 && a[1].code != err::ERR_UNSUPPORTED,
+        "DENY: refused, not dispatched again: {} {:?}",
+        a[1].response.status,
+        a[1].code.name()
+    );
+    assert_eq!(
+        (a[1].response.status, a[1].code),
+        (a[2].response.status, a[2].code),
+        "the cached lb refuses as the uncached lb does"
+    );
+    assert!(written.is_empty(), "no 100 Continue");
+}
+
+/// D37 item C (b) step 2, bounded and fail-closed re-decision:
+/// - ALLOW: storage refuses a cached PUT stale but the fresh decision still allows: the PUT is dispatched again (one
+///   re-decision) and the request ends as storage ends it, never with the stale refusal (3 Dispatches).
+/// - DENY (bounded): stale again after the re-decision is the answer (`AUZ_STALE_GENERATION`), with no third attempt
+///   (3 Dispatches, not 4).
+/// - PRESERVE: an uncached PUT storage refuses stale is not re-decided (its decision was fresh): 1 Dispatch.
+#[test]
+fn a_stale_cached_put_is_redecided_once() {
+    let (a, seen, written, _) = put_through_storage(
+        "p-putcache-redo",
+        world(),
+        vec![ENDED, STALE, ENDED],
+        1,
+        vec![(0, expect_put("k")), (0, expect_put("k"))],
+    );
+    assert_eq!(seen.len(), 3, "first, cached, redecided: {seen:?}");
+    assert_eq!(seen[1].reads, 2, "the cached Dispatch read nothing");
+    assert_eq!(
+        seen[2].reads, 4,
+        "the redecided Dispatch read #1 and #2 afresh"
+    );
+    assert_eq!(
+        a[1].code,
+        err::ERR_UNSUPPORTED,
+        "ALLOW: ended by storage, never stale"
+    );
+    assert!(written.is_empty(), "no 100 Continue");
+
+    let (a, seen, _, _) = put_through_storage(
+        "p-putcache-twice",
+        world(),
+        vec![ENDED, STALE, STALE],
+        1,
+        vec![(0, expect_put("k")), (0, expect_put("k"))],
+    );
+    assert_eq!(seen.len(), 3, "one re-decision only");
+    assert_eq!(
+        a[1].code,
+        auz::AUZ_STALE_GENERATION,
+        "DENY: the second stale answer stands"
+    );
+
+    let (a, seen, _, _) = put_through_storage(
+        "p-putcache-fresh",
+        world(),
+        vec![STALE],
+        1,
+        vec![(0, expect_put("k"))],
+    );
+    assert_eq!(seen.len(), 1, "a fresh decision is not decided again");
+    assert_eq!(a[0].code, auz::AUZ_STALE_GENERATION);
+}
+
+/// #1151 review MED-3: CP-019 refuses a hinted read #2 naming a guard key it has no record of (`MD_GUARD_KEY_UNKNOWN`:
+/// the hinted bucket's `BucketPolicy` key, the bucket replaced or gone). The hint is dropped and the PUT takes one full
+/// attempt (PRESERVE: authorized on 2 + 1 + 2 reads). When the full attempt's read is refused the same way, the PUT is
+/// denied 403 as the lb's own decision, never allowed on the hint (DENY: 2 + 1 + 1 + 1, the one §6 refresh).
+#[test]
+fn a_put_whose_hinted_read_names_an_unknown_guard_takes_one_full_attempt() {
+    let keys = keys_in_distinct_stripes(2);
+    let put = |i: usize| {
+        signed(
+            "PUT",
+            &format!("/own/{}", keys[i]),
+            &[("content-length", "0")],
+        )
+    };
+    let mut refused = world();
+    refused.tweaks = vec![(
+        2,
+        double::Tweak::Refuse(nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN),
+    )];
+    let (a, d) = answers(
+        "p-hint-unknown",
+        refused,
+        directory(NAME),
+        true,
+        vec![(NAME, put(0)), (NAME, put(1))],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_authorized(&a[1], "the PUT whose hinted read was refused");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 5, "2 + 1 + 2");
+
+    let mut always = world();
+    always.tweaks = (2..8)
+        .map(|i| {
+            (
+                i,
+                double::Tweak::Refuse(nv_stx_errors::md::MD_GUARD_KEY_UNKNOWN),
+            )
+        })
+        .collect();
+    let (a, _) = answers(
+        "p-hint-unknown-deny",
+        always,
+        directory(NAME),
+        true,
+        vec![(NAME, put(0)), (NAME, put(1))],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_refused(&a[1], 403, "AccessDenied", "every later read refused");
+    assert_eq!(a[1].code, auz::AUZ_DENIED);
 }
 
 /// Fix round 3 (SEAM-14 owner review MED-3): SEAM-14 §3.8 binding check 6 at the lb. Every key here is the bucket

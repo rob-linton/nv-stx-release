@@ -368,10 +368,12 @@ pub(crate) async fn read_policy_state_hinted(
     }
 }
 
-/// How long a read #2 answer may decide later GetObject and HeadObject requests. Freshness never rests on this bound:
-/// such a request's ResolveRead carries the decision's policy generation and accepted guards, CP-019 rereads them in
-/// the snapshot it resolves from, and a moved one is `AUZ_POLICY_CHANGED` (SEAM-03 §3.16 item (f)), which evicts the
-/// entry ([`PolicyCache::evict`]). The bound only ages out answers no request disproves.
+/// How long a read #2 answer may decide later GetObject, HeadObject and PutObject requests. Freshness never rests on
+/// this bound. A GET's or HEAD's ResolveRead carries the decision's policy generation and accepted guards, CP-019
+/// rereads them in the snapshot it resolves from, and a moved one is `AUZ_POLICY_CHANGED` (SEAM-03 §3.16 item (f)).
+/// A PUT's `Dispatch` carries the same, and storage step 6 rereads every pair in the snapshot it admits the PUT from
+/// (SEAM-14 §3.15 holder step 6 item 2; #1159), refusing a moved one `AUZ_STALE_GENERATION` before `Accepted`. Either
+/// refusal evicts the entry ([`PolicyCache::evict`]). The bound only ages out answers no request disproves.
 pub(crate) const POLICY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most (endpoint, credential, bucket) slots the cache holds; a full cache is emptied before the next insert.
 const POLICY_CACHE_SLOTS: usize = 1_024;
@@ -387,10 +389,12 @@ struct Slot {
     by_stripe: Vec<(u16, PolicyStateAnswer)>,
 }
 
-/// The lb's cache of read #2 answers for GetObject and HeadObject (D37: two of a small GET's three C2 calls, and the
-/// storage META sessions' load). Only those two operations use it, because only their ResolveRead rechecks the
-/// decision's generation and guards fail-closed in the same request (see [`POLICY_CACHE_TTL`]); every other operation
-/// reads the policy state each time. The decision itself (evaluator, restriction, acceptance) still runs per request.
+/// The lb's cache of read #2 answers for GetObject, HeadObject and (D37 item C (b) step 2) PutObject (D37: two of a
+/// small GET's three C2 calls, a PUT's one, and the storage META sessions' load). Only those operations use it,
+/// because only for them is the decision's generation and every guard rechecked fail-closed in the same request:
+/// a GET's or HEAD's by its ResolveRead, a PUT's by storage step 6 before `Accepted` (see [`POLICY_CACHE_TTL`]).
+/// Every other operation reads the policy state each time. The decision itself (evaluator, restriction, acceptance)
+/// still runs per request.
 #[derive(Default)]
 pub(crate) struct PolicyCache {
     slots: std::sync::Mutex<std::collections::HashMap<SlotKey, Slot>>,
@@ -488,11 +492,11 @@ impl PolicyCache {
     }
 }
 
-/// Steps 1-5, through `cache` when one is given and the request names a key (a GetObject or HeadObject,
-/// [`policy_cacheable`]): its answer when it holds one younger than [`POLICY_CACHE_TTL`], else
-/// [`read_policy_state`], whose answer it keeps. Without a cache, [`read_policy_state_hinted`] when `hints` is given
-/// (a PutObject), else [`read_policy_state`] alone. The flag is whether the
-/// answer came from the cache (the caller re-decides once, uncached, when the request's ResolveRead finds it moved).
+/// Steps 1-5, through `cache` when one is given and the request names a key (a GetObject, HeadObject or PutObject,
+/// [`policy_cacheable`]): its answer when it holds one younger than [`POLICY_CACHE_TTL`], else a fresh read, whose
+/// answer it keeps. A fresh read is [`read_policy_state_hinted`] when `hints` is given (a PutObject), else
+/// [`read_policy_state`]. The flag is whether the answer came from the cache (the caller re-decides once, uncached,
+/// when the request's ResolveRead or storage step 6 finds it moved).
 ///
 /// # Errors
 /// As [`read_policy_state`].
@@ -505,26 +509,31 @@ pub(crate) async fn read_policy_state_via(
     bucket: &[u8],
     key: Option<&[u8]>,
 ) -> Result<(PolicyStateAnswer, bool), ErrorCode> {
+    let fresh = async || match hints {
+        Some(h) => read_policy_state_hinted(h, meta, header, ev, bucket, key).await,
+        None => read_policy_state(meta, header, ev, bucket, key).await,
+    };
     let (Some(cache), Some(k)) = (cache, key) else {
-        let answer = match hints {
-            Some(h) => read_policy_state_hinted(h, meta, header, ev, bucket, key).await?,
-            None => read_policy_state(meta, header, ev, bucket, key).await?,
-        };
-        return Ok((answer, false));
+        return Ok((fresh().await?, false));
     };
     let now = std::time::Instant::now();
     let slot = slot_key(ev, bucket);
     if let Some(answer) = cache.get(&slot, k, now) {
         return Ok((answer, true));
     }
-    let answer = read_policy_state(meta, header, ev, bucket, key).await?;
+    let answer = fresh().await?;
     cache.put(slot, k, &answer, now);
     Ok((answer, false))
 }
 
-/// Whether `op` may be decided from a cached read #2 answer: an operation whose ResolveRead rechecks the decision.
+/// Whether `op` may be decided from a cached read #2 answer: an operation whose decision is rechecked fail-closed in
+/// the same request, a GET's or HEAD's by its ResolveRead, a PUT's by storage step 6 before `Accepted`.
 pub(crate) fn policy_cacheable(op: S3OperationId) -> bool {
-    matches!(op, S3OperationId::GetObject | S3OperationId::HeadObject)
+    // SEAM-14 INV-AUZ-29: a PutObject only since storage step 6 rereads its carried guard pairs (#1159)
+    matches!(
+        op,
+        S3OperationId::GetObject | S3OperationId::HeadObject | S3OperationId::PutObject
+    )
 }
 
 /// The code a failed policy read is answered with. `MD_GUARD_KEY_UNKNOWN` is not client-facing (SEAM-03 §6): after its

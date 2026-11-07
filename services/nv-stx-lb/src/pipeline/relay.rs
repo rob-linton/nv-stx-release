@@ -123,6 +123,10 @@ pub(crate) struct Relay<'r, 'p> {
     pub(crate) key: Option<&'r dyn SigningKeyProvider>,
     /// The connection ends after this response: a head the relay writes itself says `Connection: close`.
     pub(crate) close: bool,
+    /// D37 item C (b) step 2: set when storage refused the PutObject before `Accepted` (step 6), so no body byte was
+    /// read and no `100 Continue` sent and the request may be decided again ([`super::Pipeline::redecide`]). `None`:
+    /// the caller never decides again (a redecided relay, a COPY, a DeleteObjects entry).
+    pub(crate) before_accepted: Option<&'r std::sync::atomic::AtomicBool>,
 }
 
 /// What a relay produced.
@@ -995,7 +999,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Some((validator, body_left(&r)?))
             }
         };
-        let mut put = exec
+        let begun = exec
             .begin_put(
                 &eh,
                 parts,
@@ -1004,8 +1008,22 @@ impl<C: MonotonicClock> Pipeline<C> {
                 declared,
                 *generation.as_bytes(),
             )
-            .await
-            .map_err(exec_err)?;
+            .await;
+        let mut put = match begun {
+            Ok(put) => put,
+            Err(e) => {
+                // SEAM-14 INV-AUZ-29: storage step 6 found a guard pair or the policy generation moved (#1159): the
+                // cached answers for this bucket go, and the caller may decide once more (nothing was read or sent)
+                if e.code == auz::AUZ_STALE_GENERATION {
+                    self.policy_cache
+                        .evict(&r.ev.credential, &r.decided.bucket.bucket);
+                    if let Some(flag) = r.before_accepted {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                return Err(exec_err(e));
+            }
+        };
         let Some((validator, left)) = wire else {
             let Some((reader, region, _, content_md5)) = direct_put else {
                 return Err(code(err::ERR_INTERNAL));
