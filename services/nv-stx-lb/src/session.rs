@@ -321,6 +321,43 @@ impl SessionError {
     }
 }
 
+/// One packet the lb sends. Every frame's packet is wiped once sent (SEAM-08 INV-RPC-19), except the EVENT of a PUT
+/// window ([`streams::EventBody::payload`], lane nv-stx's ruling): object bytes in a plain allocation, freed once sent,
+/// never pooled or reused.
+enum Outgoing {
+    Wiped(Zeroizing<Vec<u8>>),
+    Plain(Vec<u8>),
+}
+
+impl Outgoing {
+    /// `header` then `body` in one packet, of the class `payload` names.
+    fn frame(header: &FrameHeader, body: &[u8], payload: bool) -> Outgoing {
+        let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
+        // the exact capacity: the extends never reallocate, so no unwiped copy of a secret frame is left behind
+        packet.extend_from_slice(&header.encode());
+        packet.extend_from_slice(body);
+        if payload {
+            // a plain allocation from here on: the payload class is not wiped
+            Outgoing::Plain(core::mem::take(&mut *packet))
+        } else {
+            Outgoing::Wiped(packet)
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Outgoing::Wiped(p) => p.as_slice(),
+            Outgoing::Plain(p) => p.as_slice(),
+        }
+    }
+}
+
+impl From<Zeroizing<Vec<u8>>> for Outgoing {
+    fn from(packet: Zeroizing<Vec<u8>>) -> Outgoing {
+        Outgoing::Wiped(packet)
+    }
+}
+
 /// What the reader thread passes to the session.
 enum Rx {
     /// One packet, exactly as received (wiped when dropped).
@@ -479,8 +516,9 @@ impl Sock {
     /// A full socket is retried one [`SEND_TIMEOUT`] slice at a time, and the send fails only after
     /// [`send_idle`](Self::send_idle) with no packet from storage: a storage that stalls (a record sync) and then
     /// drains keeps its session, and one that stops altogether is still found out.
-    async fn send(&self, packet: Zeroizing<Vec<u8>>) -> Result<(), SeqpacketError> {
-        if self.sock.try_send(&packet)? {
+    async fn send(&self, packet: impl Into<Outgoing>) -> Result<(), SeqpacketError> {
+        let packet = packet.into();
+        if self.sock.try_send(packet.as_slice())? {
             return Ok(());
         }
         let packet = Arc::new(packet);
@@ -488,7 +526,7 @@ impl Sock {
         let mut idle_since = Instant::now();
         loop {
             let (s, p) = (Arc::clone(&self.sock), Arc::clone(&packet));
-            let sent = tokio::task::spawn_blocking(move || s.send(&p))
+            let sent = tokio::task::spawn_blocking(move || s.send(p.as_slice()))
                 .await
                 .unwrap_or_else(|_| {
                     Err(SeqpacketError::Io(std::io::Error::other(
@@ -987,9 +1025,20 @@ impl Conn {
     }
 
     async fn send_frame(&self, header: &FrameHeader, body: &[u8]) -> Result<(), SessionError> {
-        let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
-        packet.extend_from_slice(&header.encode());
-        packet.extend_from_slice(body);
+        self.send_packet(Outgoing::frame(header, body, false)).await
+    }
+
+    /// An EVENT of the lb's: the packet takes its body's class (a PUT window's is plain, every other wiped).
+    async fn send_event_frame(
+        &self,
+        header: &FrameHeader,
+        body: &streams::EventBody,
+    ) -> Result<(), SessionError> {
+        self.send_packet(Outgoing::frame(header, body.as_slice(), body.is_payload()))
+            .await
+    }
+
+    async fn send_packet(&self, packet: Outgoing) -> Result<(), SessionError> {
         self.sock
             .send(packet)
             .await

@@ -1606,3 +1606,69 @@ fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload()
     assert_eq!(left(), secret, "a pooled payload frame keeps its bytes");
     assert_eq!(pool.free.lock().expect("pool").len(), 1);
 }
+
+#[test]
+fn an_event_body_is_wiped_unless_the_put_window_post_built_it_as_payload() {
+    // SEAM-08 INV-RPC-19: lane nv-stx's ruling on the lb PUT relay cut; the class is picked by type, never from the
+    // bytes. DENY: an envelope carrying an Authorization value, handed over as `Zeroizing` and converted by `From`/`Into`
+    // (the GET call sites' path), is the secret class, and so is its packet. PRESERVE: a PUT window's `WindowPosted` built
+    // by `EventBody::payload` is the payload class, and its packet is a plain allocation. A clone (the `NoCredit` resend
+    // handle) shares the one allocation: nothing is copied, so a secret body is wiped once, when its last handle drops
+    let header = |len: usize| {
+        FrameHeader::new(
+            FrameType::Event,
+            0,
+            1,
+            u32::try_from(len).expect("len"),
+            DecodeLimits::PRE_HELLO,
+        )
+        .expect("header")
+    };
+    let envelope = b"authorization: AWS4-HMAC-SHA256 Credential=NXEXAMPLE/20261107".to_vec();
+    let secret: streams::EventBody = Zeroizing::new(envelope.clone()).into();
+    assert!(!secret.is_payload(), "From<Zeroizing> is always secret");
+    let resend = secret.clone();
+    assert_eq!(
+        resend.as_slice().as_ptr(),
+        secret.as_slice().as_ptr(),
+        "a clone shares the secret allocation, never copies it"
+    );
+    let packet = Outgoing::frame(
+        &header(envelope.len()),
+        secret.as_slice(),
+        secret.is_payload(),
+    );
+    assert!(
+        matches!(packet, Outgoing::Wiped(_)),
+        "a secret body's packet is wiped"
+    );
+    assert_eq!(&packet.as_slice()[HEADER_LEN..], envelope.as_slice());
+
+    use nv_stx_rpc::proto::exec as px;
+    let window = px::StreamEvent {
+        event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+            seq: 3,
+            logical_offset: 0,
+            len: 4,
+            window: vec![1, 2, 3, 4],
+            crc32c: 0,
+        })),
+    }
+    .encode_to_vec();
+    let payload = streams::EventBody::payload(window.clone());
+    assert!(payload.is_payload());
+    assert_eq!(
+        payload.clone().as_slice().as_ptr(),
+        payload.as_slice().as_ptr()
+    );
+    let packet = Outgoing::frame(
+        &header(window.len()),
+        payload.as_slice(),
+        payload.is_payload(),
+    );
+    assert!(
+        matches!(packet, Outgoing::Plain(_)),
+        "a PUT window's packet is plain"
+    );
+    assert_eq!(&packet.as_slice()[HEADER_LEN..], window.as_slice());
+}

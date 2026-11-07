@@ -40,7 +40,9 @@ use zeroize::Zeroizing;
 
 use super::multipart::CompletePlan;
 use crate::meta::MetaHeader;
-use crate::session::streams::{Client, EventError, EventSent, Inbound, OpenError, Stream};
+use crate::session::streams::{
+    Client, EventBody, EventError, EventSent, Inbound, OpenError, Stream,
+};
 use crate::session::{ExecPeer, Hop};
 
 /// The most payload bytes one inline PUT window carries: the 64 KiB §3.3 frame bound less the `StreamEvent` framing
@@ -1456,7 +1458,7 @@ pub(crate) struct PutStream {
     ended: bool,
     /// The last window posted, queued on the session task and not yet confirmed (at most one), with its event for a
     /// resend when it went out without a credit.
-    in_flight: Option<(EventSent, Zeroizing<Vec<u8>>)>,
+    in_flight: Option<(EventSent, EventBody)>,
     /// Pilot multipart: set for an UploadPart, whose permit is a `PermitPart`.
     part: Option<PartPermit>,
     /// The session's exec slot; each window queued and each frame received is a step of it.
@@ -1584,8 +1586,10 @@ impl PutStream {
             window: bytes.to_vec(),
             crc32c: Crc32c.crc32c(bytes),
         }));
-        // queued, not awaited: the relay validates the next window while the session task sends this one
-        let body = Zeroizing::new(ev.encode_to_vec());
+        // queued, not awaited: the relay validates the next window while the session task sends this one. Object bytes:
+        // the payload class (lane nv-stx's ruling; SEAM-08 INV-RPC-19 keeps every other event wiped), one plain
+        // allocation shared by the queued frame and the resend handle, freed when both drop, never pooled
+        let body = EventBody::payload(ev.encode_to_vec());
         let sent = self
             .stream
             .queue_event(body.clone(), false)
@@ -1967,10 +1971,11 @@ async fn send(
 /// [`send`] of an event already encoded.
 async fn send_body(
     stream: &Stream,
-    body: Zeroizing<Vec<u8>>,
+    body: impl Into<EventBody>,
     end: bool,
     until: tokio::time::Instant,
 ) -> Result<(), ExecFail> {
+    let body = body.into();
     loop {
         match stream.send_event(body.clone(), end).await {
             Ok(()) => return Ok(()),
