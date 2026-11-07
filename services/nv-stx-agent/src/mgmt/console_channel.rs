@@ -63,7 +63,7 @@ use nv_stx_console_proto::session::{
     GoAway, PING_BODY_LEN, SessionError, StatusFields,
 };
 use nv_stx_errors::{ErrorCode, con, err, registry};
-use nv_stx_identity::cert::{MGMT_CREDENTIAL_TTL_S, renew_digest, renew_operation_key};
+use nv_stx_identity::cert::{renew_digest, renew_operation_key};
 use nv_stx_identity::node::MK_KEY_NAME;
 use nv_stx_identity::tls::console::{
     CONSOLE_CHANNEL_ALPN, ConsolePin, console_channel_client_config,
@@ -125,12 +125,18 @@ const MAX_RENEW_WAIT_S: u64 = 86_400;
 /// than the profile's lifetime) can then never renew again at once in a loop (C2c review HIGH-2).
 const MIN_RENEW_INTERVAL_PM: u64 = FRACTION_PM.0;
 
-/// RN-7: the renewal point of a leaf whose `notAfter` is `not_after` (Unix s): notBefore + lifetime × f, f in
-/// thousandths. The lifetime is the credential profile's (`MGMT_CREDENTIAL_TTL_S`; the leaf is valid from issue to
-/// issue + that), so notBefore is `not_after` − lifetime.
-pub(crate) fn scheduled_renewal_s(not_after: u64, fraction_pm: u64) -> u64 {
-    let not_before = not_after.saturating_sub(MGMT_CREDENTIAL_TTL_S);
-    not_before.saturating_add(MGMT_CREDENTIAL_TTL_S.saturating_mul(fraction_pm) / 1000)
+/// RN-7: the renewal point of a leaf valid over `[not_before, not_after]` (Unix s, read from the leaf itself by
+/// `mgmt_credential_validity`): notBefore + lifetime × f, f in thousandths.
+pub(crate) fn scheduled_renewal_s(not_before: u64, not_after: u64, fraction_pm: u64) -> u64 {
+    not_before.saturating_add(lifetime_share_s(not_before, not_after, fraction_pm))
+}
+
+/// `share_pm` thousandths of the lifetime of a leaf valid over `[not_before, not_after]`.
+fn lifetime_share_s(not_before: u64, not_after: u64, share_pm: u64) -> u64 {
+    not_after
+        .saturating_sub(not_before)
+        .saturating_mul(share_pm)
+        / 1000
 }
 
 /// RN-7: after a failure at `now_s`, the in-session retry point: 10 % of the remaining lifetime later.
@@ -187,7 +193,11 @@ impl Renewal {
     /// When to renew `t`'s credential (Unix s) at `now_s`: after a failure in this session its retry point; at once
     /// under the test override or after a failure in an earlier session; else the RN-7 schedule.
     pub(crate) fn due_s(&self, t: &ChannelTarget, now_s: u64, failed_here: bool) -> u64 {
-        let scheduled = scheduled_renewal_s(t.credential_not_after, self.fraction_pm);
+        let scheduled = scheduled_renewal_s(
+            t.credential_not_before,
+            t.credential_not_after,
+            self.fraction_pm,
+        );
         let forced = self
             .renew_below
             .is_some_and(|n| t.credential_generation < n);
@@ -200,9 +210,11 @@ impl Renewal {
         };
         // C2c review HIGH-2: never sooner than the minimum interval after this task's last install
         match self.installed_at_s {
-            Some(at) => due.max(at.saturating_add(
-                MGMT_CREDENTIAL_TTL_S.saturating_mul(MIN_RENEW_INTERVAL_PM) / 1000,
-            )),
+            Some(at) => due.max(at.saturating_add(lifetime_share_s(
+                t.credential_not_before,
+                t.credential_not_after,
+                MIN_RENEW_INTERVAL_PM,
+            ))),
             None => due,
         }
     }
@@ -390,6 +402,8 @@ pub(crate) struct ChannelTarget {
     pub(crate) g: NonZeroU64,
     /// Key 7.
     pub(crate) credential_generation: NonZeroU64,
+    /// The leaf's own `notBefore`, Unix seconds (RN-7's schedule; read from key 9's leaf, not stored).
+    pub(crate) credential_not_before: u64,
     /// Key 10: the leaf's `notAfter`, Unix seconds (RN-7's schedule).
     pub(crate) credential_not_after: u64,
     /// Key 13.
@@ -1012,6 +1026,9 @@ mod tests {
 
     use super::*;
 
+    /// The test leaf's own lifetime: 3 days, not the profile's 7, so the schedule must come from the leaf.
+    const LIFE: u64 = 3 * 86_400;
+
     fn target() -> ChannelTarget {
         ChannelTarget {
             binding_id: ConsoleBindingId::from_bytes([0x41; 16]).unwrap(),
@@ -1025,6 +1042,7 @@ mod tests {
             },
             g: NonZeroU64::new(4).unwrap(),
             credential_generation: NonZeroU64::MIN,
+            credential_not_before: 1_800_000_000 - LIFE,
             credential_not_after: 1_800_000_000,
             delegation_revision: 1,
             key_epoch: 3,
@@ -1039,19 +1057,10 @@ mod tests {
     #[test]
     fn renewal_is_due_at_the_drawn_fraction_and_retries_per_rn7() {
         let t = target();
-        let nb = t.credential_not_after - MGMT_CREDENTIAL_TTL_S;
-        assert_eq!(
-            scheduled_renewal_s(t.credential_not_after, 500),
-            nb + MGMT_CREDENTIAL_TTL_S / 2
-        );
-        assert_eq!(
-            scheduled_renewal_s(t.credential_not_after, 400),
-            nb + MGMT_CREDENTIAL_TTL_S * 4 / 10
-        );
-        assert_eq!(
-            scheduled_renewal_s(t.credential_not_after, 600),
-            nb + MGMT_CREDENTIAL_TTL_S * 6 / 10
-        );
+        let (nb, na) = (t.credential_not_before, t.credential_not_after);
+        assert_eq!(scheduled_renewal_s(nb, na, 500), nb + LIFE / 2);
+        assert_eq!(scheduled_renewal_s(nb, na, 400), nb + LIFE * 4 / 10);
+        assert_eq!(scheduled_renewal_s(nb, na, 600), nb + LIFE * 6 / 10);
         assert_eq!(retry_after_failure_s(1_000, 900), 910);
         assert_eq!(retry_after_failure_s(1_000, 2_000), 2_000);
 
@@ -1071,7 +1080,7 @@ mod tests {
         ] {
             let mut r = Renewal::new(Arc::clone(&rs), timing);
             assert!((FRACTION_PM.0..=FRACTION_PM.1).contains(&r.fraction_pm));
-            let sched = scheduled_renewal_s(t.credential_not_after, r.fraction_pm);
+            let sched = scheduled_renewal_s(nb, na, r.fraction_pm);
             let now = nb + 10;
             let forced = timing.renew_below.is_some();
             assert_eq!(r.due_s(&t, now, false), if forced { now } else { sched });
@@ -1091,11 +1100,12 @@ mod tests {
         // after that install not again before the minimum interval
         let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
         let mut late = t.clone();
-        late.credential_not_after = 1_000;
-        let now = 10 * MGMT_CREDENTIAL_TTL_S;
+        late.credential_not_before = 1_000;
+        late.credential_not_after = 1_000 + LIFE;
+        let now = 10 * LIFE;
         assert!(r.renew_now(&late, now, false));
         r.installed_at_s = Some(now);
-        let floor = now + MGMT_CREDENTIAL_TTL_S * MIN_RENEW_INTERVAL_PM / 1000;
+        let floor = now + LIFE * MIN_RENEW_INTERVAL_PM / 1000;
         assert_eq!(r.due_s(&late, now, false), floor);
         assert!(!r.renew_now(&late, now + 1, false));
         assert!(r.renew_now(&late, floor, false));
@@ -1106,11 +1116,9 @@ mod tests {
         // C2c review HIGH-1: a renewal point beyond the 24 h wait cap is not due when the capped wait ends
         let r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
         assert!(!r.renew_now(&t, nb + MAX_RENEW_WAIT_S, false));
-        assert!(r.renew_now(
-            &t,
-            scheduled_renewal_s(t.credential_not_after, r.fraction_pm),
-            false
-        ));
+        assert!(r.renew_now(&t, scheduled_renewal_s(nb, na, r.fraction_pm), false));
+        // the profile's lifetime is not used: a 7-day schedule point would be later than the 3-day leaf's
+        assert!(r.renew_now(&t, nb + LIFE * 6 / 10, false));
         let _ = std::fs::remove_dir_all(&d);
     }
 

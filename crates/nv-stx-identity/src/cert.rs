@@ -70,7 +70,7 @@ pub mod credential;
 pub use credential::{
     CREDENTIAL_SIG_ALG, CredentialRefusal, CredentialRequest, MGMT_CREDENTIAL_TTL_S,
     MgmtCredential, MgmtCredentialFacts, check_mgmt_credential, issue_device_mgmt_ca,
-    issue_mgmt_credential, mgmt_credential_uri,
+    issue_mgmt_credential, mgmt_credential_uri, mgmt_credential_validity,
 };
 
 /// Certificate-signature algorithms a service chain may use: ECDSA P-256 and P-384 on aws-lc-rs only, as the KMS
