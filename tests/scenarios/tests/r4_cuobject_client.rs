@@ -269,6 +269,7 @@ fn cfg(mode: Mode, objects: u64, limit: Option<u64>, concurrency: usize) -> Conf
         window: Duration::from_secs(1),
         content: Content::Random,
         populate_readback: true,
+        range_tail: None,
     }
 }
 

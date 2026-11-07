@@ -105,10 +105,58 @@ fn x_pow_8n(mut n: u64) -> u32 {
     p
 }
 
+/// The smallest and largest power-of-two shift with a byte table: `check_block_size`'s range (SEAM-04 §3.22).
+const SHIFT_MIN_LOG2: u32 = 12;
+const SHIFT_MAX_LOG2: u32 = 20;
+
+/// For each power-of-two length `2^k` in `2^SHIFT_MIN_LOG2 ..= 2^SHIFT_MAX_LOG2`, the four byte tables of the
+/// multiplication by `x^(8·2^k)`: `t[j][v] = mul_mod_p(x^(8·2^k), v << 8j)`. `mul_mod_p` is linear in its second
+/// argument, so the product of any `c` is the XOR of its four bytes' entries: four lookups instead of 32 shift-and-xor
+/// steps (S6.9: the GET's per-window CRC from the block table, and a record's whole-table check, per block). Built
+/// once on first use, in place: no heap.
+static SHIFT_TABLES: [std::sync::OnceLock<[[u32; 256]; 4]>; SHIFT_COUNT] =
+    [const { std::sync::OnceLock::new() }; SHIFT_COUNT];
+const SHIFT_COUNT: usize = (SHIFT_MAX_LOG2 - SHIFT_MIN_LOG2 + 1) as usize;
+
+/// The byte tables of the shift by `n` bytes, when `n` is a power of two with a table.
+fn shift_tables(n: u64) -> Option<&'static [[u32; 256]; 4]> {
+    if !n.is_power_of_two() {
+        return None;
+    }
+    let k = n.trailing_zeros();
+    let slot = SHIFT_TABLES.get(usize::try_from(k.checked_sub(SHIFT_MIN_LOG2)?).ok()?)?;
+    Some(slot.get_or_init(|| {
+        let s = x_pow_8n(n);
+        let mut t = [[0u32; 256]; 4];
+        for (bits, row) in [0u32, 8, 16, 24].into_iter().zip(t.iter_mut()) {
+            for (v, e) in (0u32..).zip(row.iter_mut()) {
+                *e = mul_mod_p(s, v.checked_shl(bits).unwrap_or(0));
+            }
+        }
+        t
+    }))
+}
+
+/// `c · x^(8·n) mod P(x)` with the byte tables of `t`.
+fn shift_with(t: &[[u32; 256]; 4], c: u32) -> u32 {
+    let b = c.to_le_bytes();
+    t.iter().zip(b).fold(0, |acc, (row, v)| {
+        acc ^ row.get(usize::from(v)).copied().unwrap_or(0)
+    })
+}
+
+/// `c · x^(8·n) mod P(x)`: the CRC `c` shifted past `n` bytes, by table for a power-of-two `n` in the table range.
+fn shift(c: u32, n: u64) -> u32 {
+    match shift_tables(n) {
+        Some(t) => shift_with(t, c),
+        None => mul_mod_p(x_pow_8n(n), c),
+    }
+}
+
 /// `crc32c(a ‖ b)` from `crc32c(a)`, `crc32c(b)` and `b`'s length, without the bytes. CRC-32C's init equals its xorout,
 /// so the combination is `crc1 · x^(8·len2) ⊕ crc2`.
 pub fn crc32c_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
-    mul_mod_p(x_pow_8n(len2), crc1) ^ crc2
+    shift(crc1, len2) ^ crc2
 }
 
 /// The CRC-32C of a `total_len`-byte payload from its block table: `crcs` are the CRCs of its `block_size` blocks in
@@ -128,12 +176,55 @@ pub fn crc32c_of_blocks(crcs: &[u32], block_size: u64, total_len: u64) -> Option
         return Some(0);
     };
     let last_len = total_len.checked_sub(block_size.checked_mul(n.checked_sub(1)?)?)?;
-    let shift = x_pow_8n(block_size);
     let mut acc = 0u32;
-    for c in full {
-        acc = mul_mod_p(shift, acc) ^ c;
+    if let Some(t) = shift_tables(block_size) {
+        for c in full {
+            acc = shift_with(t, acc) ^ c;
+        }
+    } else {
+        let s = x_pow_8n(block_size);
+        for c in full {
+            acc = mul_mod_p(s, acc) ^ c;
+        }
     }
-    Some(mul_mod_p(x_pow_8n(last_len), acc) ^ last)
+    Some(shift(acc, last_len) ^ last)
+}
+
+#[cfg(test)]
+mod shift_tests {
+    /// S6.9: the byte-table shift equals the bitwise one for every table length (4 KiB ..= 1 MiB), on 0, 1, every
+    /// single bit and pseudo-random CRCs; lengths outside the tables (not a power of two, or out of range) take the
+    /// bitwise path; and the combine over a 1 MiB block agrees with crc-fast's own combine.
+    #[test]
+    fn the_table_shift_equals_the_bitwise_shift() {
+        let mut cs = vec![0u32, 1, u32::MAX];
+        cs.extend((0..32).map(|b| 1u32 << b));
+        cs.extend((1u32..64).map(|i| i.wrapping_mul(2_654_435_761)));
+        for k in super::SHIFT_MIN_LOG2..=super::SHIFT_MAX_LOG2 {
+            let n = 1u64 << k;
+            assert!(super::shift_tables(n).is_some(), "table for 2^{k}");
+            for &c in &cs {
+                assert_eq!(
+                    super::shift(c, n),
+                    super::mul_mod_p(super::x_pow_8n(n), c),
+                    "2^{k}, {c:#x}"
+                );
+            }
+        }
+        for n in [0u64, 1, 4095, 4097, 2048, 1 << 21, 61_440] {
+            assert!(super::shift_tables(n).is_none(), "no table for {n}");
+        }
+        let a: Vec<u8> = (0u32..12_345).map(|i| (i % 251) as u8).collect();
+        let b: Vec<u8> = (0u32..1 << 20).map(|i| (i % 241) as u8).collect();
+        let want = crc_fast::checksum_combine(
+            crc_fast::CrcAlgorithm::Crc32Iscsi,
+            u64::from(super::crc32c(&a)),
+            u64::from(super::crc32c(&b)),
+            1 << 20,
+        );
+        let got = super::crc32c_combine(super::crc32c(&a), super::crc32c(&b), 1 << 20);
+        assert_eq!(u64::from(got), want);
+    }
 }
 
 #[cfg(test)]

@@ -130,15 +130,24 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                     .await?;
                     continue;
                 };
+                // a suffix range (`bytes=-N`, the driver's `--range-tail`) is served as a 206 of the last N bytes
+                let tail = http1::header(&req.headers, "range")
+                    .and_then(|v| v.strip_prefix("bytes=-"))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .map(|n| n.min(s.size));
+                let (status, from) = match tail {
+                    Some(n) => ("206 Partial Content", s.size - n),
+                    None => ("200 OK", 0),
+                };
                 respond(
                     &mut c,
-                    "200 OK",
-                    vec![("content-length".into(), s.size.to_string())],
+                    status,
+                    vec![("content-length".into(), (s.size - from).to_string())],
                 )
                 .await?;
-                let flip_at = (s.faults.flip_get == Some(n)).then_some(s.size / 2);
+                let flip_at = (s.faults.flip_get == Some(n)).then_some(from + (s.size - from) / 2);
                 let mut buf = vec![0u8; 1 << 20];
-                let mut off = 0u64;
+                let mut off = from;
                 while off < s.size {
                     let k = (s.size - off).min(buf.len() as u64) as usize;
                     gen_data::fill_as(s.content, seed, i, off, &mut buf[..k]);
@@ -150,7 +159,9 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                     c.write_all(&buf[..k]).await?;
                     off += k as u64;
                 }
-                s.stats.bytes_out.fetch_add(s.size, Ordering::Relaxed);
+                s.stats
+                    .bytes_out
+                    .fetch_add(s.size - from, Ordering::Relaxed);
             }
             _ => {
                 respond(
