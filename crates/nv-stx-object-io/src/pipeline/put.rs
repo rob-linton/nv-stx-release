@@ -99,6 +99,7 @@ use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::desc::MediaClass;
 use nv_stx_format::record::{RecordKind, TLV_CRITICAL, TLV_IN_AAD, TLV_PROFILE_CONTEXT, Tlv};
 use nv_stx_format::segment::LaneClass;
+use nv_stx_metadata::value::INLINE_PAYLOAD_MAX;
 use nv_stx_types::context::{EncryptionSummary, RequestContext};
 use nv_stx_types::id::{CommitId, RecordId, SecurityDomainId, StagingLeaseId};
 use nv_stx_types::profile::{Selection, TrustClass};
@@ -195,6 +196,42 @@ pub struct PutReady {
     logical_length: u64,
     sha256: [u8; 32],
     receipts: Vec<DurabilityReceipt>,
+    inline: Option<InlineBody>,
+}
+
+/// B4: a small object's whole body, carried inline in its ObjectVersion instead of written as a record. Built only by
+/// [`PutSession::finish`] of a session begun with [`PutSession::begin_object`], so its bytes are exactly the bytes
+/// the engine received and its `sha256` the engine's own digest of them (INV-IO-19); publication refuses one whose
+/// digest is not the verdict's.
+pub struct InlineBody {
+    bytes: Vec<u8>,
+    sha256: [u8; 32],
+}
+
+impl core::fmt::Debug for InlineBody {
+    // never the bytes
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InlineBody")
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InlineBody {
+    /// The object's bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    /// The engine's SHA-256 of them.
+    pub fn sha256(&self) -> &[u8; 32] {
+        &self.sha256
+    }
+}
+
+/// B4: whether a PUT of `len` bytes planned as `records` records carries its body inline: a whole object of
+/// 1..=[`INLINE_PAYLOAD_MAX`] bytes in one record (MinIO keeps up to 128 KiB inside `xl.meta`).
+fn inline_eligible(len: u64, records: usize) -> bool {
+    records == 1 && len >= 1 && usize::try_from(len).is_ok_and(|n| n <= INLINE_PAYLOAD_MAX)
 }
 
 /// SEAM-05 §3.12 `PermitVerdict`: the values the worker matched against the permit (INV-IO-19, INV-IO-20). Built only
@@ -250,6 +287,10 @@ impl PutReady {
     /// The records' durability receipts, in object order.
     pub fn receipts(&self) -> &[DurabilityReceipt] {
         &self.receipts
+    }
+    /// B4: the body when it is carried inline (then there are no receipts).
+    pub fn inline(&self) -> Option<&InlineBody> {
+        self.inline.as_ref()
     }
 
     /// Guard G12 (SEAM-05 §3.12; SEAM-08 §3.6 rule 14): the permit's `actual_len` and `received_digest` must equal the
@@ -319,6 +360,8 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// (SEAM-04 0.14 stream lanes) `Some(staging_lease)` for a PUT of more records than one page holds: its records go
     /// to segments of their own, which storage reclaims whole if the PUT is abandoned before publication.
     stream: Option<StagingLeaseId>,
+    /// B4: `Some` for an inline body ([`PutSession::begin_object`]): the bytes received so far; no record is written.
+    inline: Option<Vec<u8>>,
     failed: bool,
 }
 
@@ -380,6 +423,41 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Self::begin_with(ctx, store, scope, req, limits, staging_lease, &GATHER)
     }
 
+    /// [`Self::begin`] for a whole-object PUT (never a multipart part): a body of 1..=[`INLINE_PAYLOAD_MAX`] bytes in
+    /// one record is carried inline (B4), buffered here and published inside its ObjectVersion, with no record write;
+    /// any other body is written as `begin` writes it.
+    ///
+    /// # Errors
+    /// As [`Self::begin`].
+    pub fn begin_object(
+        ctx: &RequestContext,
+        store: &'s St,
+        scope: StoreScope,
+        req: &PutRequest,
+        limits: &EngineLimits,
+        staging_lease: StagingLeaseId,
+    ) -> Result<Self, NvStxError> {
+        let mut s = Self::begin_with(ctx, store, scope, req, limits, staging_lease, &GATHER)?;
+        // SEAM-04 INV-PF-05: only a raw body is inline (also INV-PF-16). `begin_with` refuses every selected
+        // transform today; this keeps an encrypted or compressed body out of TiKV as plaintext once transforms are served
+        let raw = ctx.bucket().is_some_and(|b| {
+            matches!(b.deduplication, Selection::None)
+                && matches!(b.compression, Selection::None)
+                && matches!(b.encryption.mode, EncryptionSummary::None)
+        });
+        if raw
+            && s.stream.is_none()
+            && req.len <= limits.inline_max
+            && inline_eligible(req.len, s.planned)
+        {
+            // SEAM-05 INV-IO-40: the buffer is bounded by INLINE_PAYLOAD_MAX, never the object's declared size alone
+            s.inline = Some(Vec::with_capacity(
+                usize::try_from(req.len).map_err(|_| refuse(err::ERR_INTERNAL))?,
+            ));
+        }
+        Ok(s)
+    }
+
     /// [`Self::begin`] against `budget` (tests give a budget of their own).
     pub(crate) fn begin_with(
         ctx: &RequestContext,
@@ -427,6 +505,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             profile_context: profile_context(ctx)?,
             security_domain: bucket.encryption.security_domain,
             staging_lease,
+            inline: None,
             failed: false,
         })
     }
@@ -457,13 +536,21 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         }
         self.sha.update(window);
         let mut done: Vec<Vec<u8>> = Vec::new();
+        let inline = self.inline.is_some();
         let fed = self.cutter.feed(window, |_, r| {
-            done.push(r.to_vec());
+            if !inline {
+                done.push(r.to_vec());
+            }
             Ok(())
         });
         if let Err(e) = fed {
             self.failed = true;
             return Err(e);
+        }
+        if let Some(buf) = self.inline.as_mut() {
+            // the cutter accepted the window, so the body is still within its declared (inline-sized) length
+            buf.extend_from_slice(window);
+            return Ok(());
         }
         for payload in done {
             self.pending.push(payload);
@@ -532,17 +619,34 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return Err(refuse(err::ERR_INTERNAL));
         }
         let logical_length = self.cutter.finish()?;
+        let d = self.sha.finish();
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(d.as_ref());
+        if let Some(bytes) = self.inline {
+            // SEAM-05 INV-IO-01: an inline body is durable only with its version (the publication's commit); it
+            // carries exactly the bytes received and no record
+            if !self.receipts.is_empty()
+                || !self.pending.is_empty()
+                || u64::try_from(bytes.len()).ok() != Some(logical_length)
+            {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+            return Ok(PutReady {
+                logical_length,
+                sha256,
+                receipts: Vec::new(),
+                inline: Some(InlineBody { bytes, sha256 }),
+            });
+        }
         // SEAM-05 INV-IO-01: no verdict while any planned record lacks its receipt
         if !self.pending.is_empty() || self.receipts.len() != self.planned {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        let d = self.sha.finish();
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(d.as_ref());
         Ok(PutReady {
             logical_length,
             sha256,
             receipts: self.receipts,
+            inline: None,
         })
     }
 }

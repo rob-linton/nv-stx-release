@@ -21,6 +21,7 @@ fn put(b: u8, len: u64) -> PutRequest {
 const L: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
+    inline_max: 0,
 };
 
 fn code(r: Result<PutPlan, NvStxError>) -> ErrorCode {
@@ -90,6 +91,7 @@ fn deny_an_object_above_the_inline_bound() {
     let narrow = EngineLimits {
         record_size: 4096,
         max_inline_records: 15,
+        inline_max: 0,
     };
     assert_eq!(
         code(plan_put(Some(&b), &put(3, 4096 * 15 + 1), &narrow)),
@@ -117,6 +119,7 @@ fn deny_an_object_above_the_inline_bound() {
     let huge = EngineLimits {
         record_size: u64::MAX,
         max_inline_records: 16,
+        inline_max: 0,
     };
     assert_eq!(
         code(plan_put(Some(&b), &put(3, 5), &huge)),
@@ -132,14 +135,17 @@ fn deny_invalid_limits() {
         EngineLimits {
             record_size: 0,
             max_inline_records: 16,
+            inline_max: 0,
         },
         EngineLimits {
             record_size: 4096,
             max_inline_records: 0,
+            inline_max: 0,
         },
         EngineLimits {
             record_size: 4096,
             max_inline_records: 17,
+            inline_max: 0,
         },
     ] {
         assert_eq!(code(plan_put(Some(&b), &put(3, 1), &l)), err::ERR_INTERNAL);

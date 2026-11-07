@@ -8,7 +8,8 @@
 //! nv-stx's key format (`0xFE`, never `key_format 0x01`), so no record family, scope or decoder can see it, and it is
 //! deleted by the probe itself.
 //!
-//! Usage: `bed-meta-probe --pd <host:port> --ca <pem> --cert <pem> --key <pem> [--timeout-ms N]`. One JSON line on
+//! Usage: `bed-meta-probe --pd <host:port> --ca <pem> --cert <pem> --key <pem> [--timeout-ms N]
+//! [--meta-link mtls|loopback-plaintext]` (F: plaintext only to a loopback `--pd`). One JSON line on
 //! stdout. Exit 0: served (`{"probe":"ok","ms":…}`); 3: refused, named (`{"probe":"refused","why":…}`); 2: usage.
 #![forbid(unsafe_code)]
 
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::client::{
-    MetaCaBundle, MetaTls, client_config, install_crypto_provider,
+    MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
 };
 
 /// The probe key's prefix: outside SEAM-03 §3.4's `key_format 0x01`, so it is never an nv-stx record.
@@ -27,7 +28,8 @@ const PREFIX: &[u8] = b"\xfenvstx-bed-meta-probe/";
 
 struct Args {
     pd: String,
-    tls: MetaTls,
+    /// `--meta-link` (F): mutual TLS from `--ca`/`--cert`/`--key`, or plaintext to a loopback PD/TiKV.
+    link: MetaLink,
     timeout: Duration,
 }
 
@@ -50,24 +52,25 @@ fn args() -> Result<Args, String> {
             .filter(|n| (1..=600_000).contains(n))
             .ok_or("--timeout-ms must be 1..=600000")?,
     };
+    let tls = MetaTls {
+        ca: MetaCaBundle::from_meta_plane_pem(PathBuf::from(ca)),
+        cert: PathBuf::from(cert),
+        key: PathBuf::from(key),
+    };
     Ok(Args {
+        link: MetaLink::named(get("--meta-link").as_deref(), tls)?,
         pd,
-        tls: MetaTls {
-            ca: MetaCaBundle::from_meta_plane_pem(PathBuf::from(ca)),
-            cert: PathBuf::from(cert),
-            key: PathBuf::from(key),
-        },
         timeout: Duration::from_millis(ms),
     })
 }
 
 async fn probe(a: &Args, key: Vec<u8>, value: Vec<u8>) -> Result<(), String> {
-    let client = tikv_client::TransactionClient::new_with_config(
-        vec![a.pd.clone()],
-        client_config(&a.tls, a.timeout),
-    )
-    .await
-    .map_err(|e| format!("cannot reach the store through PD: {e}"))?;
+    let pd = vec![a.pd.clone()];
+    let cfg = link_config(&a.link, &pd, a.timeout)
+        .ok_or("--meta-link loopback-plaintext needs a loopback --pd")?;
+    let client = tikv_client::TransactionClient::new_with_config(pd, cfg)
+        .await
+        .map_err(|e| format!("cannot reach the store through PD: {e}"))?;
     let mut w = client
         .begin_optimistic()
         .await

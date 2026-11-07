@@ -245,6 +245,8 @@ pub(crate) struct ExecHost {
     /// namespaces whose whole-object GET also checks the `payload_sha256` (`namespace_profiles.get_whole_digest_on`);
     /// empty skips it in every namespace, and the per-record CRC-32C still verifies every byte.
     whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    /// The engine limits every PUT runs under; B4's inline threshold comes from `namespace_profiles.inline_max_bytes`.
+    limits: nv_stx_object_io::pipeline::engine::EngineLimits,
 }
 
 impl ExecHost {
@@ -298,7 +300,21 @@ impl ExecHost {
             sealer,
             spans: super::spans::ExecSpans::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
+            limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
         }
+    }
+
+    /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
+    /// refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`.
+    pub(crate) fn with_inline_max(mut self, inline_max: Option<u64>) -> Self {
+        if let Some(n) = inline_max {
+            tracing::warn!(
+                inline_max = n,
+                "exec: the B4 inline threshold is set (PILOT profile switch)"
+            );
+            self.limits.inline_max = n;
+        }
+        self
     }
 
     /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.
@@ -950,6 +966,7 @@ impl SessionExec {
             keys: &self.host.keys,
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
+            limits: self.host.limits,
         };
         match route_put(args, io) {
             Ok(c) => {

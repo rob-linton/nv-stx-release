@@ -86,7 +86,16 @@ struct NamespaceProfiles {
     /// every byte before it is sent.
     #[serde(default)]
     get_whole_digest_on: Vec<String>,
+    /// B4 (PILOT, XO 7 November 2026): the largest whole PUT stored inline in its version, in bytes, for every
+    /// namespace ([`INLINE_MAX_KEY`]); 0 never inlines, at most SEAM-03's `INLINE_PAYLOAD_MAX`. Absent: the engine
+    /// default (`EngineLimits::DEFAULT.inline_max`).
+    #[serde(default)]
+    inline_max_bytes: Option<u64>,
 }
+
+/// The key path of the B4 inline threshold.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
 #[cfg(feature = "bed-file-identity")]
@@ -114,6 +123,10 @@ pub(crate) const DEFAULT_TIKV_CONNECTIONS: usize = 4;
 /// S6.12: the most connections per store a configuration may ask for.
 const MAX_TIKV_CONNECTIONS: u32 = 16;
 
+/// F (operator ruling q40, 7 Nov 2026): the key path of the storage-to-TiKV link mode: `mtls` (the default) or
+/// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
+pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -122,6 +135,9 @@ struct Metadata {
     /// ([`TIKV_CONNECTIONS_KEY`]; absent is [`DEFAULT_TIKV_CONNECTIONS`]).
     #[serde(default)]
     tikv_connections_per_store: Option<u32>,
+    /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
+    #[serde(default)]
+    tikv_link: Option<String>,
     /// Q8: the path of CP-019's `nv-stx.bed-metadata-source.v1` file ([`BED_SOURCE_KEY`]). Accepted only in a
     /// `bed-config-source` build; every other build refuses it as an unknown key (SEAM-19 INV-DEP-41, exit 78). Absent
     /// in a bed build: no META host is built, as in a product build.
@@ -199,6 +215,10 @@ pub(crate) struct StorageConfig {
     /// to TiKV, today only the bed build's META host (`meta_host`).
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) tikv_connections_per_store: usize,
+    /// F: CP-019 reaches PD/TiKV without TLS ([`TIKV_LINK_KEY`] = `loopback-plaintext`); true only when every
+    /// `pd_endpoints` entry is a loopback IP. Mutual TLS otherwise.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) tikv_loopback_plaintext: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// The bed's identity files.
@@ -217,6 +237,9 @@ pub(crate) struct StorageConfig {
     /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
     pub(crate) get_whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    /// B4: the inline threshold in bytes ([`INLINE_MAX_KEY`]); `None` keeps the engine default.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) inline_max: Option<u64>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -452,6 +475,18 @@ fn parse_inner(
         }
         Some(_) => return Err(field(TIKV_CONNECTIONS_KEY, "must be 1-16")),
     };
+    // F (operator ruling q40): no TLS only to a PD/TiKV on this host; a remote endpoint keeps mutual TLS
+    let tikv_loopback_plaintext = match v.metadata.tikv_link.as_deref() {
+        None | Some("mtls") => false,
+        Some("loopback-plaintext") if pd_endpoints.iter().all(|a| a.ip().is_loopback()) => true,
+        Some("loopback-plaintext") => {
+            return Err(field(
+                TIKV_LINK_KEY,
+                "loopback-plaintext needs every metadata.pd_endpoints entry on loopback (127.0.0.0/8 or ::1)",
+            ));
+        }
+        Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -539,10 +574,19 @@ fn parse_inner(
             })
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
     };
+    // B4: never above SEAM-03's bound on an inline payload (a larger value is refused at the write, never truncated)
+    #[cfg(feature = "bed-config-source")]
+    let inline_max = match v.namespace_profiles.inline_max_bytes {
+        Some(n) if n > nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64 => {
+            return Err(field(INLINE_MAX_KEY, "at most 131072 (128 KiB)"));
+        }
+        n => n,
+    };
     Ok(StorageConfig {
         pools,
         pd_endpoints,
         tikv_connections_per_store,
+        tikv_loopback_plaintext,
         runtime_dir,
         #[cfg(feature = "bed-file-identity")]
         identity,
@@ -554,6 +598,8 @@ fn parse_inner(
         bed_plain_pools: v.metadata.bed_plain_pools,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
+        #[cfg(feature = "bed-config-source")]
+        inline_max,
         generation: eff.generation,
     })
 }

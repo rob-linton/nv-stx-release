@@ -1,0 +1,43 @@
+nv-stx patch 0003 (D37 lock batch, lane nv-stx5, 7 Nov 2026): a pessimistic lock request that asks for no value
+(put, delete, batch_mutate, lock_keys) skips keys this transaction already holds locked, as TiKV's Go client does.
+Upstream locks them again: one more for_update_ts TSO and one more lock round trip per mutation batch. The earlier
+lock stays held to commit or rollback, and the prewrite carries the transaction's latest for_update_ts.
+Apply from the tree root with `patch -p1`.
+
+diff --git a/src/transaction/buffer.rs b/src/transaction/buffer.rs
+index 87c992699..b44a0693b 100644
+--- a/src/transaction/buffer.rs
++++ b/src/transaction/buffer.rs
+@@ -211,6 +211,11 @@ impl Buffer {
+         }
+     }
+ 
++    /// Whether this transaction holds a lock on `key` that no write has replaced yet (nv-stx patch 0003).
++    pub fn is_locked(&self, key: &Key) -> bool {
++        matches!(self.entry_map.get(key), Some(BufferEntry::Locked(_)))
++    }
++
+     /// Unlock the given key if locked.
+     pub fn unlock(&mut self, key: &Key) {
+         if let Some(value) = self.entry_map.get_mut(key) {
+diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
+index 7f57146a7..c8ad46e59 100644
+--- a/src/transaction/transaction.rs
++++ b/src/transaction/transaction.rs
+@@ -866,7 +866,15 @@ impl<PdC: PdClient> Transaction<PdC> {
+             "`pessimistic_lock` is only valid to use with pessimistic transactions"
+         );
+ 
+-        let keys: Vec<_> = keys.into_iter().collect();
++        let mut keys: Vec<_> = keys.into_iter().collect();
++        // nv-stx patch 0003: a key this transaction already holds locked is not locked again when no value is asked
++        // for (`put`, `delete`, `batch_mutate`, `lock_keys` after a locking read), as TiKV's Go client skips keys
++        // already locked in its transaction. The lock taken earlier stays held until commit or rollback, and the
++        // prewrite carries the transaction's latest for_update_ts, so a second lock request only costs a timestamp
++        // and a round trip.
++        if !need_value {
++            keys.retain(|k| !self.buffer.is_locked(&k.clone().key()));
++        }
+         if keys.is_empty() {
+             return Ok(vec![]);
+         }

@@ -866,7 +866,15 @@ impl<PdC: PdClient> Transaction<PdC> {
             "`pessimistic_lock` is only valid to use with pessimistic transactions"
         );
 
-        let keys: Vec<_> = keys.into_iter().collect();
+        let mut keys: Vec<_> = keys.into_iter().collect();
+        // nv-stx patch 0003: a key this transaction already holds locked is not locked again when no value is asked
+        // for (`put`, `delete`, `batch_mutate`, `lock_keys` after a locking read), as TiKV's Go client skips keys
+        // already locked in its transaction. The lock taken earlier stays held until commit or rollback, and the
+        // prewrite carries the transaction's latest for_update_ts, so a second lock request only costs a timestamp
+        // and a round trip.
+        if !need_value {
+            keys.retain(|k| !self.buffer.is_locked(&k.clone().key()));
+        }
         if keys.is_empty() {
             return Ok(vec![]);
         }

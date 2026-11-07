@@ -257,6 +257,8 @@ struct Obj {
     /// The `0x81` release row's state code; `None`: no row.
     release_state: Option<i32>,
     records: Vec<RecordDirectoryEntry>,
+    /// B4: the version carries these bytes inline (then `page` is `None`).
+    inline: Option<Vec<u8>>,
 }
 
 fn object(owner: NamespaceScope) -> Obj {
@@ -277,6 +279,7 @@ fn object(owner: NamespaceScope) -> Obj {
             directory(RECORD_1, &[0x5A, 0x5B], 2_048, ProtectionState::Protected),
             directory(RECORD_2, &[0x5A], 2_048, ProtectionState::Protected),
         ],
+        inline: None,
     }
 }
 
@@ -346,6 +349,7 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 }),
                 head_revision: 1,
                 last_commit_id: vec![0x99; 16],
+                payload_inline: o.inline.is_some(),
                 ..Default::default()
             },
         );
@@ -397,6 +401,12 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 policy_generation: 4,
                 placement_generation: 9,
                 owner_principal: vec![6; 16],
+                payload_sha256: o
+                    .inline
+                    .as_deref()
+                    .map(|b| sha(b).to_vec())
+                    .unwrap_or_default(),
+                inline_payload: o.inline.clone().unwrap_or_default(),
                 ..Default::default()
             },
         );
@@ -655,6 +665,41 @@ fn preserve_a_multi_page_manifest_resolves_with_page_0_hints_only_and_seals_its_
     let rp = read_plan::decode(&ad.sealer().open(&&fx, &p.plan.0, &e).unwrap()).unwrap();
     assert_eq!(*rp.generation(), gen_(0x77));
     assert_eq!((rp.page_count(), rp.next_page()), (3, 1));
+}
+
+/// B4 PRESERVE: an inline version (ObjectVersion field 22, no manifest) resolves with its head fields, one whole-object
+/// summary with no candidates and confidence 0, and a token sealing one page; no ManifestPage or directory row is read.
+#[test]
+fn preserve_an_inline_version_resolves_with_one_summary_and_no_candidates() {
+    let fx = fixture();
+    let mut o = object(a());
+    o.page = None;
+    o.page_stored = false;
+    o.records = Vec::new();
+    o.inline = Some(vec![0x5C; 4_000]);
+    let ad = adapter(&fx, store_with(&[o]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(p.kind, VersionKind::Object);
+    assert_eq!(p.generation, gen_(0x77));
+    assert_eq!(p.logical_length, 4_000);
+    assert_eq!(p.etag, b"\"e1\"".to_vec());
+    assert_eq!(p.pages.len(), 1);
+    let pg = &p.pages[0];
+    assert_eq!((pg.page, pg.logical_start, pg.logical_len), (0, 0, 4_000));
+    assert!(pg.candidates.is_empty());
+    assert_eq!(pg.layout, LayoutTag::new(vec![LAYOUT_V1]).unwrap());
+    assert_eq!(p.confidence, 0);
+    let e = Expect {
+        kind: nv_stx_types::token::TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(fx.cluster()),
+        scope: a(),
+        bucket: Some(bucket()),
+        scope_generation: 7,
+        now_ms: now(),
+    };
+    let rp = read_plan::decode(&ad.sealer().open(&&fx, &p.plan.0, &e).unwrap()).unwrap();
+    assert_eq!(*rp.generation(), gen_(0x77));
+    assert_eq!(rp.page_count(), 1);
 }
 
 #[test]

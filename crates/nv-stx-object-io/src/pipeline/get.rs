@@ -753,6 +753,8 @@ pub struct GetEngine<M> {
     window_bytes: u64,
     readahead: usize,
     path: ReadPath<InternalGenerationId, Window, VerifiedLease, GetError>,
+    /// The GET's host pool, for an inline version's one lease (B4); the read path's stages hold clones of it.
+    pool: HostPool,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -829,6 +831,14 @@ struct Plan {
     /// A whole-object GET of a version with a recorded digest whose profile turned the check off.
     digest_skipped: bool,
     reads: Vec<PlannedRead>,
+    /// B4: the version's inline bytes (the whole object), read in the plan's snapshot; `reads` is then empty.
+    inline: Option<InlineRead>,
+}
+
+/// B4: an inline version's bytes and whether the plan already checked them against `payload_sha256`.
+struct InlineRead {
+    bytes: Vec<u8>,
+    verified: bool,
 }
 
 impl<M: SnapshotSource> GetEngine<M> {
@@ -838,6 +848,7 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// driver this panics here, at the start).
     pub fn start<S: EncodedStore>(meta: M, store: Arc<S>, pool: HostPool, cfg: ReadConfig) -> Self {
         let slot_bytes = pool.config().slot_bytes;
+        let inline_pool = pool.clone();
         let path = start_read_path(
             cfg,
             verified_bytes,
@@ -862,6 +873,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             window_bytes: read_window_bytes(slot_bytes),
             readahead: cfg.readahead.max(1),
             path,
+            pool: inline_pool,
         }
     }
 
@@ -990,7 +1002,19 @@ impl<M: SnapshotSource> GetEngine<M> {
             emitted: 0,
             ended: false,
             live: Arc::new(AtomicBool::new(true)),
+            inline: None,
         };
+        if let Some(read) = plan.inline {
+            session.inline = Some(self.inline_lease(&ctx, exec, &plan.meta, &read.bytes)?);
+            session.check = if read.verified {
+                PayloadCheck::DigestVerified
+            } else if plan.digest_skipped {
+                PayloadCheck::DigestSkipped
+            } else {
+                PayloadCheck::RecordCrcs
+            };
+            return Ok(session);
+        }
         if plan.reads.is_empty() {
             // a zero-length object: no lease and no read; its recorded digest must be the empty input's
             if let Some(want) = plan.digest {
@@ -1036,6 +1060,55 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.check = PayloadCheck::DigestPending;
         }
         Ok(session)
+    }
+
+    /// B4: one lease of this GET's own request holding an inline version's served range. The whole payload is copied
+    /// into the slot and passes the sealed record verifier against the CRC-32C of the bytes the snapshot decoded
+    /// (SEAM-09 INV-TR-45: only verified bytes leave), then is narrowed to the range, as a record read is.
+    fn inline_lease(
+        &self,
+        ctx: &RequestContext,
+        exec: ExecutionGeneration,
+        meta: &GetMeta,
+        bytes: &[u8],
+    ) -> Result<VerifiedLease, GetError> {
+        let security_domain = *ctx
+            .bucket()
+            .ok_or(GetError::Internal)?
+            .encryption
+            .security_domain
+            .as_bytes();
+        // SEAM-09 INV-TR-01: the lease's owner scope is this GET's request
+        let mut lease = self
+            .pool
+            .grant(ctx, exec)
+            .map_err(|_| GetError::Backpressure)?;
+        lease
+            .write(bytes)
+            .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
+        let stored_length = u64::try_from(bytes.len()).map_err(|_| GetError::Internal)?;
+        let facts = RecordFacts {
+            record_id: *meta.generation.as_bytes(),
+            security_domain,
+            stored_length,
+            repr: RecordRepr::NONE,
+        };
+        let check = RecordCheck {
+            directory: facts,
+            payload_crc32c: nv_stx_format::crc32c::crc32c(bytes),
+            range: CheckRange::Whole,
+        };
+        // SEAM-05 INV-IO-12: the slot's bytes go on only as the verifier's output
+        let verified = lease.into_verified(&facts, &check).map_err(|(_l, e)| {
+            reported(
+                GetError::Integrity(Integrity::Record(e)),
+                &meta.generation,
+                None,
+            )
+        })?;
+        verified
+            .narrow(meta.range.start(), meta.range.len())
+            .map_err(|(_lease, _)| GetError::Internal)
     }
 
     /// The plan of SEAM-05 R1 and R5, all from one snapshot: resolve, release check, root page, directory entries.
@@ -1102,6 +1175,52 @@ impl<M: SnapshotSource> GetEngine<M> {
         let whole = range.start() == 0 && range.end_exclusive() == length;
         // every integrity failure below is reported once, with this generation (never bytes)
         let bad = |k: Integrity| reported(GetError::Integrity(k), &generation, None);
+        let mut view = view;
+        // B3: the headers come from the same version record, in the same snapshot, as the bytes (SEAM-05 INV-IO-28)
+        let head = GetHead {
+            etag: view.etag.clone().ok_or(GetError::Internal)?,
+            content_type: view.content_type.clone().unwrap_or_default(),
+            // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
+            last_modified_ms: view
+                .committed_at_ns
+                .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+                .unwrap_or(0),
+            versioned: view.public_version == PublicVersionKind::Versioned,
+        };
+        if let Some(bytes) = view.inline_payload.take() {
+            // B4: the version carries the whole object, read in this snapshot with its metadata (SEAM-05
+            // INV-IO-28: one generation, no file opened). The value's §3.5 CRC-32C covered these bytes at decode; a
+            // whole GET also checks them against the recorded payload_sha256 before any byte leaves (INV-IO-12)
+            if u64::try_from(bytes.len()).ok() != Some(length) {
+                return Err(bad(Integrity::ManifestMismatch));
+            }
+            let want = view
+                .payload_sha256
+                .ok_or_else(|| bad(Integrity::PayloadDigest))?;
+            let verified = match whole_digest {
+                WholeDigest::Verify if whole => {
+                    if sha256(&bytes) != want {
+                        return Err(bad(Integrity::PayloadDigest));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            drop(snap);
+            return Ok(Plan {
+                meta: GetMeta {
+                    generation,
+                    version_seq: view.version_seq,
+                    logical_length: length,
+                    range,
+                },
+                head,
+                digest: None,
+                digest_skipped: whole && whole_digest == WholeDigest::Skip,
+                reads: Vec::new(),
+                inline: Some(InlineRead { bytes, verified }),
+            });
+        }
         let root = view
             .manifest_root
             .as_ref()
@@ -1182,17 +1301,6 @@ impl<M: SnapshotSource> GetEngine<M> {
             }
         }
         drop(snap);
-        // B3: the headers come from the same version record, in the same snapshot, as the bytes (SEAM-05 INV-IO-28)
-        let head = GetHead {
-            etag: view.etag.clone().ok_or(GetError::Internal)?,
-            content_type: view.content_type.clone().unwrap_or_default(),
-            // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
-            last_modified_ms: view
-                .committed_at_ns
-                .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
-                .unwrap_or(0),
-            versioned: view.public_version == PublicVersionKind::Versioned,
-        };
         Ok(Plan {
             meta: GetMeta {
                 generation,
@@ -1211,6 +1319,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 && whole_digest == WholeDigest::Skip
                 && view.payload_sha256.is_some(),
             reads,
+            inline: None,
         })
     }
 
@@ -1409,6 +1518,8 @@ pub struct GetSession {
     ended: bool,
     /// Every window's [`Window::live`].
     live: Arc<AtomicBool>,
+    /// B4: an inline version's one verified lease, handed out first and alone.
+    inline: Option<VerifiedLease>,
 }
 
 impl Drop for GetSession {
@@ -1800,6 +1911,11 @@ impl GetSession {
     async fn next_item(&mut self) -> Option<Result<VerifiedLease, GetError>> {
         if self.ended {
             return None;
+        }
+        if let Some(v) = self.inline.take() {
+            self.ended = true;
+            self.emitted = self.emitted.saturating_add(v.buf().len());
+            return Some(Ok(v));
         }
         if self.hasher.is_some() {
             return self.next_hashed().await;

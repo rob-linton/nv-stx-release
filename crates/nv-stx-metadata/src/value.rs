@@ -11,6 +11,27 @@ pub const VALUE_MAGIC: [u8; 2] = *b"MD";
 pub const VALUE_HEADER_VERSION: u8 = 1;
 /// Maximum value size including the header (§3.5 rules), subject to M0 qualification against TiKV limits.
 pub const MAX_VALUE_LEN: usize = 64 * 1024;
+/// B4 (MinIO parity, operator directive of 7 November 2026): the largest object whose bytes an ObjectVersion `0x11`
+/// carries inline (field 22), so a small GET reads its metadata and its data in one snapshot with no file open.
+pub const INLINE_PAYLOAD_MAX: usize = 128 * 1024;
+/// Namespace-domain family ObjectVersion, the one family whose value may exceed [`MAX_VALUE_LEN`] (by an inline
+/// payload).
+pub const FAMILY_OBJECT_VERSION: u8 = 0x11;
+/// The largest ObjectVersion value: the store-wide bound plus an inline payload.
+pub const MAX_VERSION_VALUE_LEN: usize = MAX_VALUE_LEN + INLINE_PAYLOAD_MAX;
+/// The largest value of any family (batch reads size their answers by it).
+pub const MAX_STORED_VALUE_LEN: usize = MAX_VERSION_VALUE_LEN;
+
+/// The value bound of the family `key` names: [`MAX_VERSION_VALUE_LEN`] for a namespace (or restore-staging)
+/// ObjectVersion, [`MAX_VALUE_LEN`] for every other family.
+pub fn max_value_len(key: &KeyHeader) -> usize {
+    match (key.domain, key.family) {
+        (DomainClass::Namespace | DomainClass::NamespaceStaging, FAMILY_OBJECT_VERSION) => {
+            MAX_VERSION_VALUE_LEN
+        }
+        _ => MAX_VALUE_LEN,
+    }
+}
 /// Namespace-domain family ManifestPage, the only family that may set the external-body flag (§3.5 flags bit 2).
 pub const FAMILY_MANIFEST_PAGE: u8 = 0x20;
 /// Highest catalogued seam number usable as a `schema_id` high byte (SEAM-26 = 0x1A); 0x00 is never valid.
@@ -177,8 +198,10 @@ pub fn encode_value(
     v.extend_from_slice(body);
     let crc = crc32c(&v);
     v.extend_from_slice(&crc.to_be_bytes());
-    if v.len() > MAX_VALUE_LEN {
-        return Err(MdCodecError::BoundExceeded("value above 64 KiB"));
+    if v.len() > max_value_len(key) {
+        return Err(MdCodecError::BoundExceeded(
+            "value above its family's bound",
+        ));
     }
     Ok(v)
 }
@@ -217,8 +240,11 @@ pub fn decode_value(
     bytes: &[u8],
     known_caps: &[u16],
 ) -> Result<Value, MdCodecError> {
-    if bytes.len() > MAX_VALUE_LEN {
-        return Err(MdCodecError::BoundExceeded("value above 64 KiB"));
+    // SEAM-03 INV-MD-08: every value is bounded; only an ObjectVersion's inline payload lifts its family's bound
+    if bytes.len() > max_value_len(key) {
+        return Err(MdCodecError::BoundExceeded(
+            "value above its family's bound",
+        ));
     }
     // SEAM-03 OD-MD-17: the CRC is verified before any field is trusted
     let crc_at = bytes
@@ -445,5 +471,36 @@ mod tests {
         );
         assert!(decode_value(&k, &v, &[0x0042]).is_ok());
         assert!(encode_value(&k, &header(), &vec![0u8; MAX_VALUE_LEN]).is_err());
+    }
+
+    /// B4: only a namespace ObjectVersion `0x11` value may exceed 64 KiB, by at most the 128 KiB inline payload;
+    /// every other family keeps the 64 KiB bound on write and on read.
+    #[test]
+    fn only_an_object_version_carries_an_inline_payload_past_64_kib() {
+        let vk = read_header(
+            KeyBuf::namespace(&T, &N, FAMILY_OBJECT_VERSION)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap()
+        .0;
+        let mut vh = header();
+        vh.family = FAMILY_OBJECT_VERSION;
+        vh.schema_id = 0x0302;
+        // PRESERVE: a 64 KiB + 4 KiB version value encodes and decodes
+        let big = encode_value(&vk, &vh, &vec![7u8; MAX_VALUE_LEN + 4096]).unwrap();
+        assert!(big.len() > MAX_VALUE_LEN && big.len() <= MAX_VERSION_VALUE_LEN);
+        assert!(decode_value(&vk, &big, &[]).is_ok());
+        // DENY: past its own bound
+        assert!(encode_value(&vk, &vh, &vec![7u8; MAX_VERSION_VALUE_LEN]).is_err());
+        // DENY: the same bytes under another family (ObjectHead) are refused on write and on read
+        let hk = ns_key();
+        assert!(encode_value(&hk, &header(), &vec![7u8; MAX_VALUE_LEN + 4096]).is_err());
+        assert!(matches!(
+            decode_value(&hk, &big, &[]),
+            Err(MdCodecError::BoundExceeded(_))
+        ));
+        assert_eq!(max_value_len(&hk), MAX_VALUE_LEN);
+        assert_eq!(max_value_len(&vk), MAX_VERSION_VALUE_LEN);
     }
 }

@@ -45,7 +45,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
     seed_credential,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
-    MetaCaBundle, MetaTls, client_config, install_crypto_provider,
+    MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
 };
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_types::NamespaceScope;
@@ -73,12 +73,14 @@ pub(crate) const FLAGS: &[&str] = &[
     "--read-audit",
     "--emit-bed-source",
     "--trust-domain",
+    "--meta-link",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-credential --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
 --endpoint-id <ep_…> --endpoint-generation <n> --lb-node <nd_…> --secret-file <0600 file> \
 --seal-key-file <0600 file> --seal-key-id <u32> --token-root-key-file <0600 file> \
---read-audit <not-required|required> --emit-bed-source <new path> [--trust-domain <dev-…>]";
+--read-audit <not-required|required> --emit-bed-source <new path> [--trust-domain <dev-…>] \
+[--meta-link mtls|loopback-plaintext]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -107,6 +109,9 @@ pub(crate) struct Args {
     pub(crate) read_audit: &'static str,
     pub(crate) emit: PathBuf,
     pub(crate) trust_domain: Option<String>,
+    /// F: `--meta-link` (`mtls` when absent): how the write reaches PD/TiKV. The `--ca`/`--cert` trust-domain gate
+    /// runs either way.
+    pub(crate) meta_link: Option<String>,
 }
 
 /// Parses the command line (without the program name).
@@ -172,6 +177,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             .iter()
             .find(|(k, _)| *k == "--trust-domain")
             .map(|(_, v)| v.clone()),
+        meta_link: match seen.iter().find(|(k, _)| *k == "--meta-link") {
+            None => None,
+            Some((_, v)) if v == "mtls" || v == "loopback-plaintext" => Some(v.clone()),
+            Some(_) => return Err("--meta-link must be mtls or loopback-plaintext".into()),
+        },
     })
 }
 
@@ -266,13 +276,14 @@ impl CredentialWriter for TikvWriter {
             .enable_all()
             .build()
             .map_err(|_| "no async runtime")?;
+        let link = MetaLink::named(a.meta_link.as_deref(), tls)?;
+        let pd = vec![a.pd.clone()];
+        let cfg = link_config(&link, &pd, Duration::from_secs(10))
+            .ok_or("--meta-link loopback-plaintext needs a loopback --pd")?;
         rt.block_on(async {
             let write = async {
-                let client = tikv_client::TransactionClient::new_with_config(
-                    vec![a.pd.clone()],
-                    client_config(&tls, Duration::from_secs(10)),
-                )
-                .await
+                let client = tikv_client::TransactionClient::new_with_config(pd, cfg)
+                    .await
                 .map_err(|_| "the metadata store cannot be reached".to_string())?;
                 // the namespace's stripes are written (a new namespace) or kept (an existing one) in the same
                 // transaction; either way the credential is stored
