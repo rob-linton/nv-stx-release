@@ -122,6 +122,57 @@ pub fn redeem_digest(dz: &[u8; 16], request_nonce: &[u8; 32], poll_seq: u64) -> 
     out
 }
 
+/// The domain label of [`renew_digest`] (SEAM-23 §3.6.1).
+pub const RENEW_LABEL: &[u8] = b"nv-stx/con/renew/v1";
+
+/// SEAM-23 §3.6.1's renewal proof digest (owner ruling RN-3): SHA-256(`"nv-stx/con/renew/v1"` ‖ 0x00 ‖ `node_id`(16) ‖
+/// `session_id`(16) ‖ `renew_nonce`(32) ‖ be64(`credential_generation`)). The card signs it with `MK` (ECDSA P-256
+/// SHA-256, DER) as the renew body's `pop_sig`; the console verifies over its own recomputation from its record and the
+/// session. This is the one implementation both sides call.
+pub fn renew_digest(
+    node_id: &[u8; 16],
+    session_id: &[u8; 16],
+    renew_nonce: &[u8; 32],
+    credential_generation: u64,
+) -> [u8; 32] {
+    let mut m = Vec::with_capacity(RENEW_LABEL.len().saturating_add(73));
+    m.extend_from_slice(RENEW_LABEL);
+    m.push(0);
+    m.extend_from_slice(node_id);
+    m.extend_from_slice(session_id);
+    m.extend_from_slice(renew_nonce);
+    m.extend_from_slice(&credential_generation.to_be_bytes());
+    let d = digest(&SHA256, &m);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+/// SEAM-23 owner ruling RN-2: the `operation_key` of a renewal, `"con-renew-"` plus the lowercase hex of
+/// SHA-256(`binding_id`(16) ‖ be64(`credential_generation`)) truncated to 32 hex digits. A retry of the same renewal
+/// computes the same key. It lives here, beside [`renew_digest`], because SHA-256 comes from aws-lc-rs and the codec
+/// crate `nv-stx-console-proto` holds no crypto (SEAM-01 §3.14); that crate checks the shape
+/// (`envelope::is_renew_operation_key`).
+pub fn renew_operation_key(
+    binding_id: &nv_stx_types::id::ConsoleBindingId,
+    credential_generation: u64,
+) -> String {
+    let mut m = Vec::with_capacity(24);
+    m.extend_from_slice(binding_id.as_bytes());
+    m.extend_from_slice(&credential_generation.to_be_bytes());
+    let d = digest(&SHA256, &m);
+    let mut out = String::from("con-renew-");
+    // char::from_digit writes lowercase hex; every nibble is < 16, so none is dropped
+    out.extend(
+        d.as_ref()
+            .iter()
+            .take(16)
+            .flat_map(|b| [b >> 4, b & 0x0f])
+            .filter_map(|n| char::from_digit(u32::from(n), 16)),
+    );
+    out
+}
+
 /// One DER TLV with a definite length (short form, or one or two length bytes).
 fn tlv(tag: u8, content: &[u8]) -> Result<Vec<u8>, CertError> {
     let len = content.len();

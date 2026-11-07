@@ -6,7 +6,9 @@
 //! `nvcc/1` protocol code with no transport: [`frame`] (the §3.9 header, frame types, flags and the stateless stream
 //! rule), [`cbor`] (the §3.9.3 body rules) and [`hello`] (the §3.10.1 `HELLO` and §3.10.2 `HELLO_ACK` bodies, the
 //! §3.10.3 feature set and the §3.14.6 limits). S1.9 C1b-1 adds [`session`] (the `GOAWAY` and `SESSION_ERROR`
-//! bodies) and makes nested maps ignore unlisted unknown keys (owner ruling R-C1).
+//! bodies) and makes nested maps ignore unlisted unknown keys (owner ruling R-C1). S1.9 C2a adds [`envelope`] (the
+//! §3.11 `channel-request` / `channel-response` envelopes and the §3.6.1 credential-renewal bodies; owner rulings
+//! RN-1..RN-3).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -18,6 +20,7 @@
 pub mod action_groups;
 pub mod binding;
 pub mod cbor;
+pub mod envelope;
 pub mod frame;
 pub mod hello;
 pub mod session;

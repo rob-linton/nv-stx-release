@@ -63,7 +63,10 @@ Lines:
 
 --check also holds schemas/rpc/console/v1/frame-types.toml and features.toml to this file's tables.
 
-Run: python3 -I tools/fixture-ref/con_channel_ref.py [--print | --check]
+The §3.11 envelope and §3.6.1 renew vectors (S1.9 C2a) go to two sibling files, channel-envelope-con-v1.txt here and
+crates/nv-stx-identity/tests/vectors/con-renew-v1.txt; their rules are in the comment block above render_envelope.
+
+Run: python3 -I tools/fixture-ref/con_channel_ref.py [--print | --print-envelope | --print-renew | --check]
 """
 
 import hashlib
@@ -613,6 +616,352 @@ def refusal(msg: str, label: str, cls: str, base: dict, m) -> str:
     return f"refuse-patch {msg} {label} {cls} minimal {','.join(parts)}"
 
 
+# ---- §3.11 envelopes and the §3.6.1 renew bodies (S1.9 C2a; owner rulings RN-1..RN-3, 7 November 2026)
+#
+# channel-request (§3.11.1) keys: 1 request_id (16-byte ID, never all-zero); 2 seq >= 1; 3 target (ID);
+# 4 binding_generation >= 1; 5 credential_generation >= 1; 6 delegation_revision; 7 action_group 1..8 (§3.5.3);
+# 8 op = {1 method, 2 path, ? 3 query} | {4 name}; ? 9 operation_key; ? 10 expected_revision; 11 headers;
+# 12 ttl_ms 1 000..900 000; 16 body. Keys 13, 14, 15 are refused when present (Rule) and when key 0 lists them
+# (UnknownCriticalKey): RN-1. channel-response (§3.11.2): 1 request_id; 2 http_status 100..599; ? 3 error; 4 headers;
+# ? 5 operation_id (ID); 6 body.
+# This file's rules where the seam text gives none (the seam owes these rows):
+# - method codes 1 GET, 2 HEAD, 3 POST, 4 PUT, 5 PATCH, 6 DELETE;
+# - path: <= 2048 bytes, starts with "/v1/", bytes 0x21..0x7e, no "?" or "#", no "." or ".." segment; query: 1..2048
+#   bytes 0x21..0x7e, no "#"; name: 1..64 bytes of [a-z0-9._-]; a map holding key 4 and any of 1..3 is refused;
+# - operation_key: 16..128 bytes of [A-Za-z0-9._~-] (SEAM-20 §3.16); expected_revision: non-empty, bytes 0x20..0x7e or
+#   tab;
+# - headers: required, an array of at most 8 [name tstr, value tstr] pairs, names on the direction's allowlist
+#   (request: content-type, accept, if-none-match, nv-stx-chunk-sha256; response: etag, location,
+#   idempotent-replayed, retry-after, content-type), lowercase, each at most once; values bytes 0x20..0x7e or tab;
+# - body: required; {1: bstr <= 65 536}, where h'' is "no body"; a map holding key 2 or 3 (the streamed form) is refused
+#   (RN-1); the whole envelope is at most 64 KiB (R-C2; the size boundary is built by ct_con_45, not a line here);
+# - error (SEAM-20 ErrorStatus, proto field numbers): {1 code u32 != 0, 2 kind u32, 3 retry u32, 4 effect u32,
+#   ? 5 guard tstr 1..64 visible ASCII, ? 6 retry_after_ms u32 >= 1, ? 7 {1 kind 1..9, 2 id bstr 8 | 16,
+#   ? 3 part u32 >= 1, ? 4 digest bstr 32, ? 5 attempt u32 >= 1}}; keys above 7 are ignored; only with http_status >= 400.
+# Renew request (RN-3): {1 binding_generation >= 1, 2 credential_generation >= 1, 3 key_epoch, 4 renew_nonce bstr 32,
+# 5 pop_sig bstr 1..72}. Renew response: {1 credential_generation >= 1, 2 [+ bstr non-empty], 3 credential_not_after}.
+# RN-2: operation_key = "con-renew-" + hex(SHA-256(binding_id(16) || be64(credential_generation)))[:32].
+# RN-3: renew digest = SHA-256("nv-stx/con/renew/v1" || 0x00 || node_id(16) || session_id(16) || renew_nonce(32) ||
+# be64(credential_generation)).
+#
+# Lines (envelope file):
+#   accept request|response|renew-req|renew-resp <label> <expect> <hex>   decodes to <expect>, re-encodes identically
+#   ignore <msg> <label> <canonical hex> <hex>                              decodes; re-encodes to <canonical hex>
+#   refuse <msg> <label> <class> <hex>                                      refused with <class>
+# Lines (renew file): renew-digest <node> <session> <nonce> <generation> <digest>; renew-okey <binding> <generation> <key>
+
+ENVELOPE_OUT = os.path.join(ROOT, "crates", "nv-stx-console-proto", "tests", "vectors", "channel-envelope-con-v1.txt")
+RENEW_OUT = os.path.join(ROOT, "crates", "nv-stx-identity", "tests", "vectors", "con-renew-v1.txt")
+
+REQ_ID = id16(0x16)
+TARGET = NODE
+OPID = id16(0x17)
+SIG = bytes([0x30, 0x44]) + hashlib.sha256(b"pop r").digest() + hashlib.sha256(b"pop s").digest()[:34]
+CERT1 = bytes([0x30, 0x82, 0x01, 0x00]) + hashlib.sha256(b"leaf").digest()
+CERT2 = bytes([0x30, 0x82, 0x01, 0x00]) + hashlib.sha256(b"device-management CA").digest()
+STATUS = {1: 0x0017000A, 2: 3, 3: 1, 4: 0}
+RECON = {1: 1, 2: id16(0x2C), 3: 2, 4: hashlib.sha256(b"artifact").digest(), 5: 3}
+
+
+def renew_okey(binding: bytes, gen: int) -> str:
+    return "con-renew-" + hashlib.sha256(binding + struct.pack(">Q", gen)).hexdigest()[:32]
+
+
+def renew_digest(node: bytes, session: bytes, nonce: bytes, gen: int) -> bytes:
+    return hashlib.sha256(b"nv-stx/con/renew/v1\x00" + node + session + nonce + struct.pack(">Q", gen)).digest()
+
+
+def renew_req(over=None) -> dict:
+    return apply({1: 3, 2: 2, 3: 0, 4: NONCE, 5: SIG}, over)
+
+
+def renew_resp(over=None) -> dict:
+    return apply({1: 3, 2: [CERT1, CERT2], 3: 1790000000}, over)
+
+
+def request(over=None) -> dict:
+    return apply({1: REQ_ID, 2: 1, 3: TARGET, 4: 1, 5: 1, 6: 0, 7: 1, 8: {1: 1, 2: "/v1/system/info"}, 11: [],
+                  12: 30000, 16: {1: b""}}, over)
+
+
+def response(over=None) -> dict:
+    return apply({1: REQ_ID, 2: 200, 4: [], 6: {1: b""}}, over)
+
+
+RENEW_ENVELOPE = request({2: 1, 4: 3, 5: 2, 6: 5, 7: 1, 8: {4: "con.credential.renew"}, 9: renew_okey(BINDING, 2),
+                          16: {1: enc(renew_req())}})
+
+FULL_REQUEST = request({
+    2: 7, 4: 4, 5: 9, 6: 12, 7: 2, 8: {1: 3, 2: "/v1/packages", 3: "a=b&c=d"}, 9: KEY1, 10: '"rev-1"',
+    11: [["content-type", "application/json"], ["accept", "application/json"], ["if-none-match", "*"],
+         ["nv-stx-chunk-sha256", "ab" * 32]],
+    12: 900000, 16: {1: b'{"a":1}'}})
+
+
+def hx(b: bytes) -> str:
+    return b.hex() if b else "-"
+
+
+def opt(v) -> str:
+    return "-" if v is None else str(v)
+
+
+def op_expect(o: dict) -> str:
+    if 4 in o:
+        return f"name:{o[4]}"
+    return f"{o[1]}:{o[2]}" + (f"?{o[3]}" if 3 in o else "")
+
+
+def headers_expect(h) -> str:
+    return ",".join(f"{n}={v}" for n, v in h) or "-"
+
+
+def request_expect(m: dict) -> str:
+    return ";".join([
+        f"rid={m[1].hex()}", f"seq={m[2]}", f"target={m[3].hex()}", f"bg={m[4]}", f"cg={m[5]}", f"dr={m[6]}",
+        f"group={m[7]}", f"op={op_expect(m[8])}", f"okey={opt(m.get(9))}", f"rev={opt(m.get(10))}",
+        f"headers={headers_expect(m[11])}", f"ttl={m[12]}", f"body={hx(m[16][1])}", f"crit={crit(m)}"])
+
+
+def status_expect(s) -> str:
+    if s is None:
+        return "-"
+    r = s.get(7)
+    rec = "-" if r is None else f"{r[1]}/{r[2].hex()}/{r.get(3, 0)}/{hx(r.get(4, b''))}/{r.get(5, 0)}"
+    return f"{s[1]}/{s[2]}/{s[3]}/{s[4]}/{s.get(5) or '-'}/{s.get(6, 0)}/{rec}"
+
+
+def response_expect(m: dict) -> str:
+    return ";".join([
+        f"rid={m[1].hex()}", f"status={m[2]}", f"error={status_expect(m.get(3))}", f"headers={headers_expect(m[4])}",
+        f"opid={hx(m.get(5, b''))}", f"body={hx(m[6][1])}", f"crit={crit(m)}"])
+
+
+def renew_req_expect(m: dict) -> str:
+    return f"bg={m[1]};cg={m[2]};ke={m[3]};nonce={m[4].hex()};sig={m[5].hex()};crit={crit(m)}"
+
+
+def renew_resp_expect(m: dict) -> str:
+    return f"cg={m[1]};chain={','.join(c.hex() for c in m[2])};na={m[3]};crit={crit(m)}"
+
+
+def req_op(o: dict) -> dict:
+    return request({8: o})
+
+
+REQUEST_ACCEPT = [
+    ("minimal", request()),
+    ("full", FULL_REQUEST),
+    ("renew", RENEW_ENVELOPE),
+    ("critical-known-keys", request({0: [1, 16]})),
+    ("largest-values", request({2: U64_MAX, 4: U64_MAX, 5: U64_MAX, 6: U64_MAX})),
+    ("ttl-min", request({12: 1000})),
+    ("ttl-max", request({12: 900000})),
+    ("method-head", req_op({1: 2, 2: "/v1/system/info"})),
+    ("method-put", req_op({1: 4, 2: "/v1/x"})),
+    ("method-patch", req_op({1: 5, 2: "/v1/x"})),
+    ("method-delete", req_op({1: 6, 2: "/v1/packages/p1"})),
+    # the path and query 2048/2049-byte boundaries are built by ct_con_45 from nv-stx-dcbor values, like the size cap
+    ("name-64-bytes", req_op({4: "dev." + "a" * 60})),
+    ("group-transfer", request({7: 8})),
+    ("okey-16-bytes", request({9: "a" * 16})),
+    ("okey-128-bytes", request({9: "A-._~" + "z" * 123})),
+    ("headers-subset", request({11: [["accept", "a"]] + [["content-type", "b"]] + [["if-none-match", "c"]]})),
+    ("binary-body", request({16: {1: bytes(range(0, 256, 17))}})),
+]
+
+REQUEST_IGNORE = [
+    ("unknown-key-17", request(), request({17: 1})),
+    ("unknown-key-unlisted-with-critical", request({0: [8]}), request({0: [8], 99: [b"x"]})),
+    ("op-unknown-key-5", request(), request({8: {1: 1, 2: "/v1/system/info", 5: "x"}})),
+    ("body-unknown-key-4", request(), request({16: {1: b"", 4: 1}})),
+]
+
+REQUEST_REFUSE = [
+    ("critical-unknown-17", "UnknownCriticalKey", request({0: [17], 17: 1})),
+    ("critical-lists-13", "UnknownCriticalKey", request({0: [13], 13: {1: REQ_ID, 2: "x"}})),
+    ("critical-lists-14-absent", "UnknownCriticalKey", request({0: [14]})),
+    ("critical-lists-15", "UnknownCriticalKey", request({0: [15], 15: {1: b"t"}})),
+    ("key-13-present", "Rule", request({13: {1: REQ_ID, 2: "ops"}})),
+    ("key-14-present", "Rule", request({14: {1: 1}})),
+    ("key-15-present", "Rule", request({15: {1: b"t"}})),
+    ("body-streamed", "Rule", request({16: {2: 10}})),
+    ("body-streamed-with-sha256", "Rule", request({16: {2: 10, 3: CORE}})),
+    ("body-inline-and-streamed", "Rule", request({16: {1: b"x", 2: 1}})),
+    ("body-no-key-1", "Rule", request({16: {}})),
+    ("body-text", "Rule", request({16: {1: "x"}})),
+    ("body-key-0", "UnknownKey", request({16: {0: 1, 1: b""}})),
+    ("op-path-local", "Rule", req_op({1: 1, 2: "/local/v1/x"})),
+    ("op-path-v2", "Rule", req_op({1: 1, 2: "/v2/x"})),
+    ("op-path-v1-bare", "Rule", req_op({1: 1, 2: "/v1"})),
+    ("op-path-dot-dot", "Rule", req_op({1: 1, 2: "/v1/../local/v1/x"})),
+    ("op-path-dot", "Rule", req_op({1: 1, 2: "/v1/./x"})),
+    ("op-path-question-mark", "Rule", req_op({1: 1, 2: "/v1/x?y=1"})),
+    ("op-path-space", "Rule", req_op({1: 1, 2: "/v1/a b"})),
+    ("op-query-empty", "Rule", req_op({1: 1, 2: "/v1/x", 3: ""})),
+    ("op-name-65-bytes", "Rule", req_op({4: "dev." + "a" * 61})),
+    ("op-name-empty", "Rule", req_op({4: ""})),
+    ("op-name-uppercase", "Rule", req_op({4: "con.Credential.renew"})),
+    ("op-mixed-forms", "Rule", req_op({1: 1, 2: "/v1/x", 4: "con.credential.renew"})),
+    ("op-method-0", "Rule", req_op({1: 0, 2: "/v1/x"})),
+    ("op-method-7", "Rule", req_op({1: 7, 2: "/v1/x"})),
+    ("op-no-path", "Rule", req_op({1: 1})),
+    ("op-key-0", "UnknownKey", req_op({0: 1, 1: 1, 2: "/v1/x"})),
+    ("ttl-999", "Rule", request({12: 999})),
+    ("ttl-900001", "Rule", request({12: 900001})),
+    ("ttl-0", "Rule", request({12: 0})),
+    ("headers-9", "Rule", request({11: [["accept", "a"]] * 9})),
+    ("header-not-allowlisted", "Rule", request({11: [["authorization", "Bearer x"]]})),
+    ("header-response-only", "Rule", request({11: [["etag", '"e"']]})),
+    ("header-uppercase", "Rule", request({11: [["Content-Type", "a"]]})),
+    ("header-twice", "Rule", request({11: [["accept", "a"], ["accept", "b"]]})),
+    ("header-value-crlf", "Rule", request({11: [["accept", "a\r\nx-evil: 1"]]})),
+    ("header-not-a-pair", "Rule", request({11: [["accept"]]})),
+    ("headers-not-array", "Rule", request({11: {1: "accept"}})),
+    ("okey-15-bytes", "Rule", request({9: "a" * 15})),
+    ("okey-129-bytes", "Rule", request({9: "a" * 129})),
+    ("okey-slash", "Rule", request({9: "op-key/000000001"})),
+    ("revision-empty", "Rule", request({10: ""})),
+    ("revision-newline", "Rule", request({10: "a\nb"})),
+    ("seq-0", "Rule", request({2: 0})),
+    ("binding-generation-0", "Rule", request({4: 0})),
+    ("credential-generation-0", "Rule", request({5: 0})),
+    ("request-id-all-zero", "Rule", request({1: bytes(16)})),
+    ("target-all-zero", "Rule", request({3: bytes(16)})),
+    ("target-15-bytes", "Rule", request({3: TARGET[:15]})),
+    ("group-0", "Rule", request({7: 0})),
+    ("group-9", "Rule", request({7: 9})),
+    ("text-key", "Rule", request({"seq": 1})),
+    ("not-a-map", "Rule", [REQ_ID]),
+] + [(f"missing-key-{k}", "Rule", request({k: None})) for k in (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 16)]
+
+RESPONSE_ACCEPT = [
+    ("minimal", response()),
+    ("full-error", response({
+        2: 409, 3: apply(STATUS, {5: "g1", 6: 1500, 7: RECON}),
+        4: [["etag", '"e1"'], ["location", "/v1/packages/p1"], ["idempotent-replayed", "true"], ["retry-after", "2"],
+            ["content-type", "application/problem+json"]],
+        5: OPID, 6: {1: b'{"type":"about:blank"}'}})),
+    ("renew-ok", response({6: {1: enc(renew_resp())}})),
+    ("error-minimal", response({2: 403, 3: STATUS})),
+    ("reconcile-8-byte-id", response({2: 409, 3: apply(STATUS, {7: {1: 4, 2: bytes(range(1, 9))}})})),
+    ("status-100", response({2: 100})),
+    ("status-599", response({2: 599})),
+    ("critical-known-keys", response({0: [2, 6]})),
+]
+
+RESPONSE_IGNORE = [
+    ("unknown-key-7", response(), response({7: 1})),
+    ("error-field-8", response({2: 500, 3: STATUS}), response({2: 500, 3: apply(STATUS, {8: [1]})})),
+    ("reconcile-unknown-key-6", response({2: 409, 3: apply(STATUS, {7: RECON})}),
+     response({2: 409, 3: apply(STATUS, {7: apply(RECON, {6: 1})})})),
+]
+
+RESPONSE_REFUSE = [
+    ("critical-unknown-7", "UnknownCriticalKey", response({0: [7], 7: 1})),
+    ("status-99", "Rule", response({2: 99})),
+    ("status-600", "Rule", response({2: 600})),
+    ("status-over-u16", "Rule", response({2: 70000})),
+    ("error-with-200", "Rule", response({3: STATUS})),
+    ("error-code-0", "Rule", response({2: 500, 3: apply(STATUS, {1: 0})})),
+    ("error-code-over-u32", "Rule", response({2: 500, 3: apply(STATUS, {1: U32_MAX + 1})})),
+    ("error-no-kind", "Rule", response({2: 500, 3: apply(STATUS, {2: None})})),
+    ("error-guard-empty", "Rule", response({2: 500, 3: apply(STATUS, {5: ""})})),
+    ("error-guard-65-bytes", "Rule", response({2: 500, 3: apply(STATUS, {5: "g" * 65})})),
+    ("error-retry-after-0", "Rule", response({2: 503, 3: apply(STATUS, {6: 0})})),
+    ("error-key-0", "UnknownKey", response({2: 500, 3: apply(STATUS, {0: 1})})),
+    ("reconcile-kind-0", "Rule", response({2: 409, 3: apply(STATUS, {7: apply(RECON, {1: 0})})})),
+    ("reconcile-kind-10", "Rule", response({2: 409, 3: apply(STATUS, {7: apply(RECON, {1: 10})})})),
+    ("reconcile-id-15-bytes", "Rule", response({2: 409, 3: apply(STATUS, {7: apply(RECON, {2: bytes(range(1, 16))})})})),
+    ("reconcile-digest-31-bytes", "Rule", response({2: 409, 3: apply(STATUS, {7: apply(RECON, {4: CORE[:31]})})})),
+    ("reconcile-part-0", "Rule", response({2: 409, 3: apply(STATUS, {7: apply(RECON, {3: 0})})})),
+    ("header-request-only", "Rule", response({4: [["accept", "a"]]})),
+    ("headers-9", "Rule", response({4: [["etag", "a"]] * 9})),
+    ("operation-id-all-zero", "Rule", response({5: bytes(16)})),
+    ("body-streamed", "Rule", response({6: {2: 10}})),
+    ("not-a-map", "Rule", [REQ_ID]),
+] + [(f"missing-key-{k}", "Rule", response({k: None})) for k in (1, 2, 4, 6)]
+
+RENEW_REQ_ACCEPT = [
+    ("minimal", renew_req()),
+    ("largest-values", renew_req({1: U64_MAX, 2: U64_MAX, 3: U64_MAX})),
+    ("pop-sig-72-bytes", renew_req({5: bytes(range(72))})),
+    ("pop-sig-1-byte", renew_req({5: b"\x30"})),
+    ("critical-known-keys", renew_req({0: [4, 5]})),
+]
+RENEW_REQ_IGNORE = [("unknown-key-6", renew_req(), renew_req({6: "x"}))]
+RENEW_REQ_REFUSE = [
+    ("critical-unknown-6", "UnknownCriticalKey", renew_req({0: [6], 6: 1})),
+    ("nonce-31-bytes", "Rule", renew_req({4: NONCE[:31]})),
+    ("nonce-33-bytes", "Rule", renew_req({4: NONCE + b"\x00"})),
+    ("nonce-text", "Rule", renew_req({4: "nonce"})),
+    ("binding-generation-0", "Rule", renew_req({1: 0})),
+    ("credential-generation-0", "Rule", renew_req({2: 0})),
+    ("pop-sig-empty", "Rule", renew_req({5: b""})),
+    ("pop-sig-73-bytes", "Rule", renew_req({5: bytes(73)})),
+    ("pop-sig-text", "Rule", renew_req({5: "sig"})),
+    ("key-epoch-negative", "Rule", renew_req({3: -1})),
+] + [(f"missing-key-{k}", "Rule", renew_req({k: None})) for k in range(1, 6)]
+
+RENEW_RESP_ACCEPT = [
+    ("minimal", renew_resp()),
+    ("leaf-only", renew_resp({2: [CERT1]})),
+    ("largest-values", renew_resp({1: U64_MAX, 3: U64_MAX})),
+]
+RENEW_RESP_IGNORE = [("unknown-key-4", renew_resp(), renew_resp({4: 1}))]
+RENEW_RESP_REFUSE = [
+    ("critical-unknown-4", "UnknownCriticalKey", renew_resp({0: [4], 4: 1})),
+    ("chain-empty", "Rule", renew_resp({2: []})),
+    ("chain-entry-text", "Rule", renew_resp({2: ["cert"]})),
+    ("chain-entry-empty", "Rule", renew_resp({2: [CERT1, b""]})),
+    ("chain-not-array", "Rule", renew_resp({2: CERT1})),
+    ("credential-generation-0", "Rule", renew_resp({1: 0})),
+] + [(f"missing-key-{k}", "Rule", renew_resp({k: None})) for k in range(1, 4)]
+
+ENVELOPE_SETS = [
+    ("request", request, request_expect, REQUEST_ACCEPT, REQUEST_IGNORE, REQUEST_REFUSE),
+    ("response", response, response_expect, RESPONSE_ACCEPT, RESPONSE_IGNORE, RESPONSE_REFUSE),
+    ("renew-req", renew_req, renew_req_expect, RENEW_REQ_ACCEPT, RENEW_REQ_IGNORE, RENEW_REQ_REFUSE),
+    ("renew-resp", renew_resp, renew_resp_expect, RENEW_RESP_ACCEPT, RENEW_RESP_IGNORE, RENEW_RESP_REFUSE),
+]
+
+
+def render_envelope() -> str:
+    lines = ["# SEAM-23 §3.11 channel-request / channel-response envelopes and the §3.6.1 renew bodies (owner rulings "
+             "RN-1..RN-3): generated by tools/fixture-ref/con_channel_ref.py --print-envelope"]
+    for msg, base_fn, expect, acc, ign, ref in ENVELOPE_SETS:
+        for label, m in acc:
+            lines.append(f"accept {msg} {label} {expect(m)} {enc(m).hex()}")
+        for label, canonical, m in ign:
+            lines.append(f"ignore {msg} {label} {enc(canonical).hex()} {enc(m).hex()}")
+        for label, cls, m in ref:
+            lines.append(f"refuse {msg} {label} {cls} {enc(m).hex()}")
+        good = enc(base_fn())
+        trailing = good + bytes(1)
+        lines.append(f"refuse {msg} trailing-byte Malformed {trailing.hex()}")
+        lines.append(f"refuse {msg} keys-out-of-order Malformed {swapped_first_two(base_fn()).hex()}")
+        lines.append(f"refuse {msg} duplicate-key Malformed {duplicate_first(base_fn()).hex()}")
+    keys = [tuple(ln.split(" ")[:3]) for ln in lines[1:]]
+    assert len(set(keys)) == len(keys), "duplicate envelope vector label"
+    return "\n".join(lines) + "\n"
+
+
+def render_renew() -> str:
+    lines = ["# SEAM-23 §3.6.1 renew digest (RN-3) and renew operation_key (RN-2): generated by "
+             "tools/fixture-ref/con_channel_ref.py --print-renew with hashlib"]
+    for node, session, nonce, gen in [
+        (NODE, SESSION, NONCE, 1),
+        (NODE, SESSION, NONCE, 2),
+        (id16(0xD7), LAST_SESSION, bytes(range(32)), U64_MAX),
+        (bytes(range(1, 17)), bytes(range(17, 33)), hashlib.sha256(b"other nonce").digest(), 0x0102030405060708),
+    ]:
+        lines.append(f"renew-digest {node.hex()} {session.hex()} {nonce.hex()} {gen} "
+                     f"{renew_digest(node, session, nonce, gen).hex()}")
+    for binding, gen in [(BINDING, 1), (BINDING, 2), (bytes(range(1, 17)), U64_MAX)]:
+        lines.append(f"renew-okey {binding.hex()} {gen} {renew_okey(binding, gen)}")
+    return "\n".join(lines) + "\n"
+
+
 def render() -> str:
     lines = ["# SEAM-23 §3.9 nvcc/1 frame header, stream placement, §3.10.3 feature sets and the §3.10.1 HELLO / "
              "§3.10.2 HELLO_ACK bodies: generated by tools/fixture-ref/con_channel_ref.py"]
@@ -672,12 +1021,23 @@ def check_tomls() -> list:
 
 def main() -> int:
     text = render()
+    outputs = [(OUT, text, "con channel vectors"), (ENVELOPE_OUT, render_envelope(), "con envelope vectors"),
+               (RENEW_OUT, render_renew(), "con renew vectors")]
+    if "--print-envelope" in sys.argv:
+        sys.stdout.write(outputs[1][1])
+        return 0
+    if "--print-renew" in sys.argv:
+        sys.stdout.write(outputs[2][1])
+        return 0
     if "--print" in sys.argv:
         sys.stdout.write(text)
         return 0
     if "--check" in sys.argv:
-        ok = os.path.exists(OUT) and open(OUT).read() == text
-        print("con channel vectors up to date" if ok else f"con channel vectors differ from {OUT}")
+        ok = True
+        for path, want, what in outputs:
+            same = os.path.exists(path) and open(path).read() == want
+            ok = ok and same
+            print(f"{what} up to date" if same else f"{what} differ from {path}")
         problems = check_tomls()
         for p in problems:
             print(p)

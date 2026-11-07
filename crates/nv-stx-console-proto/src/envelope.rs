@@ -1,0 +1,1055 @@
+//! The `nvcc/1` request and response envelopes (SEAM-23 §3.11.1 `channel-request`, §3.11.2 `channel-response`) and
+//! the credential-renewal bodies a card-originated `con.credential.renew` request carries (§3.6.1).
+//!
+//! Every body follows the §3.9.3 rules in [`crate::cbor`]: deterministic CBOR, integer keys, key `0` the
+//! critical-keys array, unlisted unknown keys ignored, nested maps under owner ruling R-C1. The 64 KiB structured-body
+//! cap of R-C2 ([`crate::cbor::MAX_BODY_CBOR`]) applies to the whole envelope, inline body included.
+//!
+//! Scope (SEAM-23 owner ruling RN-1, 7 November 2026): request keys 1-12 and 16, response keys 1-6. The inline body
+//! form only (`{1: bstr ≤ 65 536}`); the streamed form (`{2, 3}`) and request keys 13 `on_behalf_of`, 14 `dev` and 15
+//! `trace` are refused when present (and when key 0 lists them), fail closed, until the slice that uses them.
+//!
+//! Choices of this crate the seam text owes a row for:
+//! - Request key 8 `op.method` codes: 1 GET, 2 HEAD, 3 POST, 4 PUT, 5 PATCH, 6 DELETE ([`HttpMethod`]).
+//! - `BodyDescriptor::Empty` is `{1: h''}`: key 16 (request) and key 6 (response) carry no `?` in the tables, so they
+//!   are required, and an empty inline body is the one encoding of "no body".
+//! - Request key 11 and response key 4 (`headers`) are required too; no headers is `[]`. A name appears at most once,
+//!   and a value is header-safe text (visible ASCII, space and tab; no CR or LF).
+//! - The path is visible ASCII with no `?`, `#` or `.`/`..` segment; a query is non-empty visible ASCII with no `#`;
+//!   a name is 1-64 bytes of `[a-z0-9._-]`; `expected_revision` is non-empty header-safe text.
+//! - `operation_key` follows SEAM-20 §3.16's `Idempotency-Key` format: 16-128 bytes of `[A-Za-z0-9._~-]`.
+//! - Response key 3 `error` carries SEAM-20 `ErrorStatus` (`nv_stx_errors::map::rpc::ErrorStatus`) as a CBOR map
+//!   keyed by its proto field numbers, fields 1-7 only: `{1: code ≠ 0, 2: kind, 3: retry, 4: effect, ? 5: guard tstr
+//!   1-64, ? 6: retry_after_ms ≥ 1, ? 7: {1: reconcile kind 1-9, 2: id bstr 8 | 16, ? 3: part ≥ 1, ? 4: digest bstr
+//!   32, ? 5: attempt ≥ 1}}` (u32 each). An absent optional is omitted, never zero or empty, so one status has one
+//!   encoding. Fields 8-12 (params, partial, origin, message ID, vendor) never cross the channel: the encoder refuses
+//!   a status carrying them and the decoder ignores those keys (R-C1). A status rides only with `http_status` ≥ 400.
+//! - `pop_sig` is 1-72 bytes (the longest DER ECDSA P-256 signature); the chain holds at least one non-empty bstr.
+
+use std::num::NonZeroU64;
+
+use nv_stx_dcbor::DValue;
+use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
+use nv_stx_types::id::{NodeId, OperationId, RequestId};
+
+use crate::action_groups::ActionGroup;
+use crate::cbor::{
+    BodyError, Res, array, body, bytes, decode_value, encode_body, field, fixed, id16, need,
+    nested_map, text, u, uint,
+};
+use crate::hello::{MAX_IDEMPOTENCY_KEY, MIN_IDEMPOTENCY_KEY};
+
+/// `channel-request`'s highest key.
+const REQUEST_LAST: u64 = 16;
+/// `channel-response`'s highest key.
+const RESPONSE_LAST: u64 = 6;
+/// The renew request body's highest key.
+const RENEW_REQUEST_LAST: u64 = 5;
+/// The renew response body's highest key.
+const RENEW_RESPONSE_LAST: u64 = 3;
+
+/// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 14 `dev`, 15 `trace`.
+pub const UNBUILT_REQUEST_KEYS: [u64; 3] = [13, 14, 15];
+/// The longest route path, in bytes (key 8).
+pub const MAX_PATH: usize = 2048;
+/// The longest query, in bytes (key 8).
+pub const MAX_QUERY: usize = 2048;
+/// The longest named operation, in bytes (key 8).
+pub const MAX_OP_NAME: usize = 64;
+/// Node routes the HTTP form may name start with this (key 8, `/v1/…` only).
+pub const ROUTE_PREFIX: &str = "/v1/";
+/// The most headers an envelope carries (request key 11, response key 4).
+pub const MAX_HEADERS: usize = 8;
+/// The shortest `ttl_ms` (key 12).
+pub const MIN_TTL_MS: u64 = 1_000;
+/// The longest `ttl_ms` (key 12).
+pub const MAX_TTL_MS: u64 = 900_000;
+/// The largest inline body, in bytes (key 16 `{1: bstr ≤ 65 536}`); the whole envelope is capped at 64 KiB as well.
+pub const MAX_INLINE_BODY: usize = 65_536;
+/// The longest `pop_sig` (DER ECDSA P-256), in bytes.
+pub const MAX_POP_SIG: usize = 72;
+/// The longest `ErrorStatus` guard (SEAM-20 `MAX_GUARD`).
+pub const MAX_GUARD: usize = nv_stx_errors::map::rpc::MAX_GUARD;
+
+/// The card-originated credential renewal (§3.6.1, §3.13).
+pub const RENEW_OP: &str = "con.credential.renew";
+/// RN-2: the `ttl_ms` of a renew request.
+pub const RENEW_TTL_MS: u64 = 30_000;
+/// RN-2: the renew `operation_key` is this prefix and 32 lowercase hex digits (`nv_stx_identity::cert::
+/// renew_operation_key` computes it; this codec crate holds no crypto, SEAM-01 §3.14).
+pub const RENEW_OPERATION_KEY_PREFIX: &str = "con-renew-";
+/// RN-2: the hex digits after [`RENEW_OPERATION_KEY_PREFIX`].
+pub const RENEW_OPERATION_KEY_HEX: usize = 32;
+
+/// Whether `k` has the RN-2 renew `operation_key` shape: [`RENEW_OPERATION_KEY_PREFIX`] and
+/// [`RENEW_OPERATION_KEY_HEX`] lowercase hex digits.
+pub fn is_renew_operation_key(k: &str) -> bool {
+    k.strip_prefix(RENEW_OPERATION_KEY_PREFIX).is_some_and(|h| {
+        h.len() == RENEW_OPERATION_KEY_HEX
+            && h.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+/// Request key 8 `op.method` (this crate's code table; the seam owes the row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HttpMethod {
+    /// 1
+    Get,
+    /// 2
+    Head,
+    /// 3
+    Post,
+    /// 4
+    Put,
+    /// 5
+    Patch,
+    /// 6
+    Delete,
+}
+
+impl HttpMethod {
+    /// Every method, in code order.
+    pub const ALL: [HttpMethod; 6] = [
+        HttpMethod::Get,
+        HttpMethod::Head,
+        HttpMethod::Post,
+        HttpMethod::Put,
+        HttpMethod::Patch,
+        HttpMethod::Delete,
+    ];
+
+    /// The wire code.
+    pub const fn code(self) -> u64 {
+        match self {
+            HttpMethod::Get => 1,
+            HttpMethod::Head => 2,
+            HttpMethod::Post => 3,
+            HttpMethod::Put => 4,
+            HttpMethod::Patch => 5,
+            HttpMethod::Delete => 6,
+        }
+    }
+
+    /// The method of a wire code, or `None`.
+    pub fn from_code(c: u64) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.code() == c)
+    }
+
+    /// The HTTP token.
+    pub const fn name(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Head => "HEAD",
+            HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
+            HttpMethod::Patch => "PATCH",
+            HttpMethod::Delete => "DELETE",
+        }
+    }
+}
+
+/// Request key 8: a node route (`/v1/…`) or a named `dev.*` / `con.*` operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelOp {
+    /// `{1: method, 2: path, ? 3: query}`.
+    Http {
+        /// The method.
+        method: HttpMethod,
+        /// Starts with [`ROUTE_PREFIX`]; at most [`MAX_PATH`] bytes.
+        path: String,
+        /// At most [`MAX_QUERY`] bytes, never empty.
+        query: Option<String>,
+    },
+    /// `{4: name}`, at most [`MAX_OP_NAME`] bytes.
+    Named(String),
+}
+
+/// A header name on one direction's allowlist.
+pub trait AllowedHeader: Copy + Eq + Sized + 'static {
+    /// The allowlist, in table order.
+    const ALL: &'static [Self];
+    /// The lowercase wire name.
+    fn name(self) -> &'static str;
+}
+
+/// Request key 11's allowlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestHeader {
+    /// `content-type`
+    ContentType,
+    /// `accept`
+    Accept,
+    /// `if-none-match`
+    IfNoneMatch,
+    /// `nv-stx-chunk-sha256`
+    ChunkSha256,
+}
+
+impl AllowedHeader for RequestHeader {
+    const ALL: &'static [Self] = &[
+        RequestHeader::ContentType,
+        RequestHeader::Accept,
+        RequestHeader::IfNoneMatch,
+        RequestHeader::ChunkSha256,
+    ];
+    fn name(self) -> &'static str {
+        match self {
+            RequestHeader::ContentType => "content-type",
+            RequestHeader::Accept => "accept",
+            RequestHeader::IfNoneMatch => "if-none-match",
+            RequestHeader::ChunkSha256 => "nv-stx-chunk-sha256",
+        }
+    }
+}
+
+/// Response key 4's allowlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResponseHeader {
+    /// `etag`
+    Etag,
+    /// `location`
+    Location,
+    /// `idempotent-replayed`
+    IdempotentReplayed,
+    /// `retry-after`
+    RetryAfter,
+    /// `content-type`
+    ContentType,
+}
+
+impl AllowedHeader for ResponseHeader {
+    const ALL: &'static [Self] = &[
+        ResponseHeader::Etag,
+        ResponseHeader::Location,
+        ResponseHeader::IdempotentReplayed,
+        ResponseHeader::RetryAfter,
+        ResponseHeader::ContentType,
+    ];
+    fn name(self) -> &'static str {
+        match self {
+            ResponseHeader::Etag => "etag",
+            ResponseHeader::Location => "location",
+            ResponseHeader::IdempotentReplayed => "idempotent-replayed",
+            ResponseHeader::RetryAfter => "retry-after",
+            ResponseHeader::ContentType => "content-type",
+        }
+    }
+}
+
+/// Request key 16 / response key 6.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyDescriptor {
+    /// No body: `{1: h''}`.
+    Empty,
+    /// 1..=[`MAX_INLINE_BODY`] bytes carried unchanged (the node route's JSON, or a `con.*` CBOR body).
+    Inline(Vec<u8>),
+}
+
+impl BodyDescriptor {
+    /// The body bytes (empty for [`BodyDescriptor::Empty`]).
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            BodyDescriptor::Empty => &[],
+            BodyDescriptor::Inline(b) => b,
+        }
+    }
+}
+
+/// The `channel-request` envelope (§3.11.1 keys 1-12 and 16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelRequest {
+    /// Key 1.
+    pub request_id: RequestId,
+    /// Key 2: per session and side, from 1.
+    pub seq: NonZeroU64,
+    /// Key 3: the card the request is for (for a card-originated request, the sending card, RN-2).
+    pub target: NodeId,
+    /// Key 4.
+    pub binding_generation: NonZeroU64,
+    /// Key 5.
+    pub credential_generation: NonZeroU64,
+    /// Key 6.
+    pub delegation_revision: u64,
+    /// Key 7.
+    pub action_group: ActionGroup,
+    /// Key 8.
+    pub op: ChannelOp,
+    /// Key 9: SEAM-20 §3.16 format.
+    pub operation_key: Option<String>,
+    /// Key 10: becomes `If-Match`.
+    pub expected_revision: Option<String>,
+    /// Key 11: at most [`MAX_HEADERS`], each name once.
+    pub headers: Vec<(RequestHeader, String)>,
+    /// Key 12: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`].
+    pub ttl_ms: u64,
+    /// Key 16.
+    pub body: BodyDescriptor,
+    /// Key 0: strictly ascending, known built keys only; empty = absent.
+    pub critical_keys: Vec<u64>,
+}
+
+/// The `channel-response` envelope (§3.11.2 keys 1-6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelResponse {
+    /// Key 1: echo of the request's.
+    pub request_id: RequestId,
+    /// Key 2: 100..=599.
+    pub http_status: u16,
+    /// Key 3: only with `http_status` ≥ 400; fields 1-7 (module docs).
+    pub error: Option<ErrorStatus>,
+    /// Key 4.
+    pub headers: Vec<(ResponseHeader, String)>,
+    /// Key 5.
+    pub operation_id: Option<OperationId>,
+    /// Key 6.
+    pub body: BodyDescriptor,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+/// The `con.credential.renew` request body (RN-3): `{1: binding_generation, 2: credential_generation, 3: key_epoch,
+/// 4: renew_nonce bstr .size 32, 5: pop_sig bstr}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewRequest {
+    /// Key 1.
+    pub binding_generation: NonZeroU64,
+    /// Key 2: the generation being renewed.
+    pub credential_generation: NonZeroU64,
+    /// Key 3.
+    pub key_epoch: u64,
+    /// Key 4: the current `HELLO_ACK` nonce.
+    pub renew_nonce: [u8; 32],
+    /// Key 5: DER ECDSA P-256 over `nv_stx_identity::cert::renew_digest`, 1..=[`MAX_POP_SIG`] bytes.
+    pub pop_sig: Vec<u8>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+/// The `con.credential.renew` 200 body (RN-3): `{1: credential_generation, 2: [+ bstr DER, leaf first],
+/// 3: credential_not_after uint (Unix s)}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewResponse {
+    /// Key 1: the new generation.
+    pub credential_generation: NonZeroU64,
+    /// Key 2: at least one non-empty DER certificate, leaf first.
+    pub credential_chain: Vec<Vec<u8>>,
+    /// Key 3.
+    pub credential_not_after: u64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+// ---- field rules
+
+fn nonzero(v: &DValue, what: &'static str) -> Res<NonZeroU64> {
+    NonZeroU64::new(uint(v, what)?).ok_or(BodyError::Rule(what))
+}
+
+fn u32_of(v: &DValue, what: &'static str) -> Res<u32> {
+    u32::try_from(uint(v, what)?).map_err(|_| BodyError::Rule(what))
+}
+
+fn visible(s: &str) -> bool {
+    s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn header_safe(s: &str) -> bool {
+    s.bytes().all(|b| (0x20..=0x7e).contains(&b) || b == b'\t')
+}
+
+fn check_path(p: &str) -> Res<()> {
+    if p.len() > MAX_PATH {
+        return Err(BodyError::Rule("op path is over 2048 bytes"));
+    }
+    if !p.starts_with(ROUTE_PREFIX) {
+        return Err(BodyError::Rule("op path does not start with /v1/"));
+    }
+    if !visible(p) || p.contains(['?', '#']) {
+        return Err(BodyError::Rule("op path holds a byte it may not hold"));
+    }
+    if p.split('/').any(|s| s == "." || s == "..") {
+        return Err(BodyError::Rule("op path has a dot segment"));
+    }
+    Ok(())
+}
+
+fn check_query(q: &str) -> Res<()> {
+    if q.is_empty() || q.len() > MAX_QUERY || !visible(q) || q.contains('#') {
+        return Err(BodyError::Rule(
+            "op query is empty, over 2048 bytes or not visible ASCII",
+        ));
+    }
+    Ok(())
+}
+
+fn check_name(n: &str) -> Res<()> {
+    let ok = !n.is_empty()
+        && n.len() <= MAX_OP_NAME
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(BodyError::Rule("op name is not 1-64 bytes of [a-z0-9._-]"))
+    }
+}
+
+fn check_op(op: &ChannelOp) -> Res<()> {
+    match op {
+        ChannelOp::Http { path, query, .. } => {
+            check_path(path)?;
+            if let Some(q) = query {
+                check_query(q)?;
+            }
+            Ok(())
+        }
+        ChannelOp::Named(n) => check_name(n),
+    }
+}
+
+fn check_operation_key(k: &str) -> Res<()> {
+    let ok = (MIN_IDEMPOTENCY_KEY..=MAX_IDEMPOTENCY_KEY).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(BodyError::Rule(
+            "key 9 operation_key is not 16-128 bytes of [A-Za-z0-9._~-]",
+        ))
+    }
+}
+
+fn check_revision(r: &str) -> Res<()> {
+    if r.is_empty() || !header_safe(r) {
+        return Err(BodyError::Rule(
+            "key 10 expected_revision is empty or not header-safe",
+        ));
+    }
+    Ok(())
+}
+
+fn check_ttl(t: u64) -> Res<()> {
+    if (MIN_TTL_MS..=MAX_TTL_MS).contains(&t) {
+        Ok(())
+    } else {
+        Err(BodyError::Rule("key 12 ttl_ms is not 1000-900000"))
+    }
+}
+
+fn check_headers<H: AllowedHeader>(h: &[(H, String)]) -> Res<()> {
+    if h.len() > MAX_HEADERS {
+        return Err(BodyError::Rule("more than 8 headers"));
+    }
+    for (i, (name, value)) in h.iter().enumerate() {
+        if h.iter().take(i).any(|(n, _)| n == name) {
+            return Err(BodyError::Rule("a header name appears twice"));
+        }
+        if !header_safe(value) {
+            return Err(BodyError::Rule("a header value is not header-safe"));
+        }
+    }
+    Ok(())
+}
+
+fn check_body(b: &BodyDescriptor) -> Res<()> {
+    match b {
+        BodyDescriptor::Empty => Ok(()),
+        BodyDescriptor::Inline(v) if v.is_empty() => Err(BodyError::Rule(
+            "an empty inline body is BodyDescriptor::Empty",
+        )),
+        BodyDescriptor::Inline(v) if v.len() > MAX_INLINE_BODY => {
+            Err(BodyError::Rule("the inline body is over 65536 bytes"))
+        }
+        BodyDescriptor::Inline(_) => Ok(()),
+    }
+}
+
+// SEAM-23 INV-CON-41: a listed key this slice does not build is not understood, so key 0 naming it refuses.
+fn check_request_critical(critical: &[u64]) -> Res<()> {
+    match critical.iter().find(|k| UNBUILT_REQUEST_KEYS.contains(k)) {
+        Some(k) => Err(BodyError::UnknownCriticalKey(*k)),
+        None => Ok(()),
+    }
+}
+
+// ---- nested codecs
+
+fn op_value(op: &ChannelOp) -> DValue {
+    match op {
+        ChannelOp::Http {
+            method,
+            path,
+            query,
+        } => {
+            let mut m = vec![(u(1), u(method.code())), (u(2), DValue::text(path))];
+            if let Some(q) = query {
+                m.push((u(3), DValue::text(q)));
+            }
+            DValue::Map(m)
+        }
+        ChannelOp::Named(n) => DValue::Map(vec![(u(4), DValue::text(n))]),
+    }
+}
+
+fn decode_op(v: &DValue) -> Res<ChannelOp> {
+    let e = nested_map(v, "key 8 op is not a map")?;
+    let http = [1, 2, 3].iter().any(|k| field(e, *k).is_some());
+    let op = match (field(e, 4), http) {
+        (Some(_), true) => return Err(BodyError::Rule("key 8 op mixes the HTTP and named forms")),
+        (Some(n), false) => ChannelOp::Named(text(n, "op name is not text")?.to_owned()),
+        (None, _) => {
+            let code = uint(need(e, 1, "op has no method")?, "op method is not a uint")?;
+            let method = HttpMethod::from_code(code)
+                .ok_or(BodyError::Rule("op method is not a known code"))?;
+            let path = text(need(e, 2, "op has no path")?, "op path is not text")?.to_owned();
+            let query = field(e, 3)
+                .map(|q| text(q, "op query is not text").map(str::to_owned))
+                .transpose()?;
+            ChannelOp::Http {
+                method,
+                path,
+                query,
+            }
+        }
+    };
+    check_op(&op)?;
+    Ok(op)
+}
+
+fn headers_value<H: AllowedHeader>(h: &[(H, String)]) -> DValue {
+    DValue::Array(
+        h.iter()
+            .map(|(n, v)| DValue::Array(vec![DValue::text(n.name()), DValue::text(v)]))
+            .collect(),
+    )
+}
+
+fn decode_headers<H: AllowedHeader>(v: &DValue) -> Res<Vec<(H, String)>> {
+    let items = array(v, "headers is not an array")?;
+    if items.len() > MAX_HEADERS {
+        return Err(BodyError::Rule("more than 8 headers"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let [name, value] = array(item, "a header is not an array")? else {
+            return Err(BodyError::Rule("a header is not a [name, value] pair"));
+        };
+        let name = text(name, "a header name is not text")?;
+        let h = H::ALL
+            .iter()
+            .copied()
+            .find(|h| h.name() == name)
+            .ok_or(BodyError::Rule("a header name is not on the allowlist"))?;
+        out.push((h, text(value, "a header value is not text")?.to_owned()));
+    }
+    check_headers(&out)?;
+    Ok(out)
+}
+
+fn body_value(b: &BodyDescriptor) -> DValue {
+    DValue::Map(vec![(u(1), bytes(b.bytes()))])
+}
+
+fn decode_body_descriptor(v: &DValue) -> Res<BodyDescriptor> {
+    let e = nested_map(v, "body is not a map")?;
+    // SEAM-23 INV-CON-41: owner ruling RN-1, the streamed form is listed but not built; refused, never read as empty
+    if field(e, 2).is_some() || field(e, 3).is_some() {
+        return Err(BodyError::Rule("the streamed body form is not built"));
+    }
+    let DValue::Bytes(b) = need(e, 1, "body has no inline key 1")? else {
+        return Err(BodyError::Rule("the inline body is not a bstr"));
+    };
+    let d = if b.is_empty() {
+        BodyDescriptor::Empty
+    } else {
+        BodyDescriptor::Inline(b.clone())
+    };
+    check_body(&d)?;
+    Ok(d)
+}
+
+fn check_status(s: &ErrorStatus) -> Res<()> {
+    if !(s.params.is_empty()
+        && s.partial.is_none()
+        && s.origin.is_empty()
+        && s.message_id.is_empty()
+        && s.vendor.is_empty())
+    {
+        return Err(BodyError::Rule(
+            "error-status fields 8-12 do not cross the channel",
+        ));
+    }
+    if s.code == 0 {
+        return Err(BodyError::Rule("error-status code is 0"));
+    }
+    if s.guard.len() > MAX_GUARD || !visible(&s.guard) {
+        return Err(BodyError::Rule(
+            "error-status guard is over 64 bytes or not visible ASCII",
+        ));
+    }
+    if let Some(r) = &s.reconcile {
+        if !(1..=9).contains(&r.kind) {
+            return Err(BodyError::Rule("error-status reconcile kind is not 1-9"));
+        }
+        if r.id.len() != 8 && r.id.len() != 16 {
+            return Err(BodyError::Rule(
+                "error-status reconcile id is not 8 or 16 bytes",
+            ));
+        }
+        if !r.digest.is_empty() && r.digest.len() != 32 {
+            return Err(BodyError::Rule(
+                "error-status reconcile digest is not 32 bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn status_value(s: &ErrorStatus) -> DValue {
+    let mut m = vec![
+        (u(1), u(u64::from(s.code))),
+        (u(2), u(u64::from(s.kind))),
+        (u(3), u(u64::from(s.retry))),
+        (u(4), u(u64::from(s.effect))),
+    ];
+    if !s.guard.is_empty() {
+        m.push((u(5), DValue::text(&s.guard)));
+    }
+    if s.retry_after_ms != 0 {
+        m.push((u(6), u(u64::from(s.retry_after_ms))));
+    }
+    if let Some(r) = &s.reconcile {
+        let mut rm = vec![(u(1), u(u64::from(r.kind))), (u(2), bytes(&r.id))];
+        if r.part != 0 {
+            rm.push((u(3), u(u64::from(r.part))));
+        }
+        if !r.digest.is_empty() {
+            rm.push((u(4), bytes(&r.digest)));
+        }
+        if r.attempt != 0 {
+            rm.push((u(5), u(u64::from(r.attempt))));
+        }
+        m.push((u(7), DValue::Map(rm)));
+    }
+    DValue::Map(m)
+}
+
+/// An optional u32 that is never 0 when present (absent is omitted).
+fn opt_u32(e: &[(DValue, DValue)], k: u64, what: &'static str) -> Res<u32> {
+    match field(e, k) {
+        None => Ok(0),
+        Some(v) => match u32_of(v, what)? {
+            0 => Err(BodyError::Rule(what)),
+            n => Ok(n),
+        },
+    }
+}
+
+fn decode_status(v: &DValue) -> Res<ErrorStatus> {
+    let e = nested_map(v, "key 3 error is not a map")?;
+    let req = |k: u64, what: &'static str| -> Res<u32> { u32_of(need(e, k, what)?, what) };
+    let guard = match field(e, 5) {
+        None => String::new(),
+        Some(g) => {
+            let g = text(g, "error-status guard is not text")?;
+            if g.is_empty() {
+                return Err(BodyError::Rule("error-status guard is present but empty"));
+            }
+            g.to_owned()
+        }
+    };
+    let reconcile = match field(e, 7) {
+        None => None,
+        Some(r) => {
+            let r = nested_map(r, "error-status reconcile is not a map")?;
+            let id = match need(r, 2, "error-status reconcile has no id")? {
+                DValue::Bytes(b) => b.clone(),
+                _ => return Err(BodyError::Rule("error-status reconcile id is not a bstr")),
+            };
+            let digest = match field(r, 4) {
+                None => Vec::new(),
+                Some(d) => {
+                    fixed::<32>(d, "error-status reconcile digest is not 32 bytes")?.to_vec()
+                }
+            };
+            Some(WireReconcile {
+                kind: u32_of(
+                    need(r, 1, "error-status reconcile has no kind")?,
+                    "error-status reconcile kind is not a u32",
+                )?,
+                id,
+                part: opt_u32(r, 3, "error-status reconcile part is not a u32 >= 1")?,
+                digest,
+                attempt: opt_u32(r, 5, "error-status reconcile attempt is not a u32 >= 1")?,
+            })
+        }
+    };
+    let s = ErrorStatus {
+        code: req(1, "error-status code is not a u32")?,
+        kind: req(2, "error-status kind is not a u32")?,
+        retry: req(3, "error-status retry is not a u32")?,
+        effect: req(4, "error-status effect is not a u32")?,
+        guard,
+        retry_after_ms: opt_u32(e, 6, "error-status retry_after_ms is not a u32 >= 1")?,
+        reconcile,
+        ..ErrorStatus::default()
+    };
+    check_status(&s)?;
+    Ok(s)
+}
+
+// ---- ChannelRequest
+
+impl ChannelRequest {
+    fn check(&self) -> Res<()> {
+        check_request_critical(&self.critical_keys)?;
+        check_op(&self.op)?;
+        if let Some(k) = &self.operation_key {
+            check_operation_key(k)?;
+        }
+        if let Some(r) = &self.expected_revision {
+            check_revision(r)?;
+        }
+        check_headers(&self.headers)?;
+        check_ttl(self.ttl_ms)?;
+        check_body(&self.body)
+    }
+
+    /// Encode the envelope.
+    ///
+    /// # Errors
+    /// `Rule` for a field outside its §3.11.1 bound, `UnknownCriticalKey` for a critical list naming an unknown or
+    /// unbuilt key, `Malformed` (`TooLarge`) for an envelope over 64 KiB: the encoder never writes what the decoder
+    /// refuses.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let mut f = vec![
+            (u(1), bytes(self.request_id.as_bytes())),
+            (u(2), u(self.seq.get())),
+            (u(3), bytes(self.target.as_bytes())),
+            (u(4), u(self.binding_generation.get())),
+            (u(5), u(self.credential_generation.get())),
+            (u(6), u(self.delegation_revision)),
+            (u(7), u(u64::from(self.action_group.code()))),
+            (u(8), op_value(&self.op)),
+            (u(11), headers_value(&self.headers)),
+            (u(12), u(self.ttl_ms)),
+            (u(16), body_value(&self.body)),
+        ];
+        if let Some(k) = &self.operation_key {
+            f.push((u(9), DValue::text(k)));
+        }
+        if let Some(r) = &self.expected_revision {
+            f.push((u(10), DValue::text(r)));
+        }
+        encode_body(f, &self.critical_keys, REQUEST_LAST)
+    }
+
+    /// Decode a `channel-request` envelope.
+    ///
+    /// # Errors
+    /// `Malformed` (not one `nvstx-dcbor-v1` item, or over 64 KiB), `UnknownCriticalKey`, `UnknownKey` (key 0 or a
+    /// non-uint key in a nested map), `Rule` (a missing key, a wrong type, a bound, keys 13/14/15 present, the
+    /// streamed body form).
+    pub fn decode(bytes_in: &[u8]) -> Result<ChannelRequest, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, REQUEST_LAST, "the channel-request is not a map")?;
+        check_request_critical(&b.critical)?;
+        // SEAM-23 INV-CON-41: owner ruling RN-1, keys 13 on_behalf_of, 14 dev and 15 trace are refused until built
+        // (fail closed)
+        if UNBUILT_REQUEST_KEYS.iter().any(|k| b.get(*k).is_some()) {
+            return Err(BodyError::Rule("keys 13, 14 and 15 are not built"));
+        }
+        const RID: &str = "key 1 request_id is not a 16-byte ID";
+        let request_id =
+            RequestId::from_bytes(id16(b.need(1, "key 1 request_id is missing")?, RID)?)
+                .map_err(|_| BodyError::Rule(RID))?;
+        const TGT: &str = "key 3 target is not a 16-byte ID";
+        let target = NodeId::from_bytes(id16(b.need(3, "key 3 target is missing")?, TGT)?)
+            .map_err(|_| BodyError::Rule(TGT))?;
+        let group = uint(
+            b.need(7, "key 7 action_group is missing")?,
+            "key 7 is not a uint",
+        )?;
+        let r = ChannelRequest {
+            request_id,
+            seq: nonzero(
+                b.need(2, "key 2 seq is missing")?,
+                "key 2 seq is not a uint >= 1",
+            )?,
+            target,
+            binding_generation: nonzero(
+                b.need(4, "key 4 binding_generation is missing")?,
+                "key 4 binding_generation is not a uint >= 1",
+            )?,
+            credential_generation: nonzero(
+                b.need(5, "key 5 credential_generation is missing")?,
+                "key 5 credential_generation is not a uint >= 1",
+            )?,
+            delegation_revision: uint(
+                b.need(6, "key 6 delegation_revision is missing")?,
+                "key 6 is not a uint",
+            )?,
+            action_group: ActionGroup::from_code(group)
+                .ok_or(BodyError::Rule("key 7 is not an action group code"))?,
+            op: decode_op(b.need(8, "key 8 op is missing")?)?,
+            operation_key: b
+                .get(9)
+                .map(|k| text(k, "key 9 is not text").map(str::to_owned))
+                .transpose()?,
+            expected_revision: b
+                .get(10)
+                .map(|k| text(k, "key 10 is not text").map(str::to_owned))
+                .transpose()?,
+            headers: decode_headers(b.need(11, "key 11 headers is missing")?)?,
+            ttl_ms: uint(
+                b.need(12, "key 12 ttl_ms is missing")?,
+                "key 12 is not a uint",
+            )?,
+            body: decode_body_descriptor(b.need(16, "key 16 body is missing")?)?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- ChannelResponse
+
+impl ChannelResponse {
+    fn check(&self) -> Res<()> {
+        if !(100..=599).contains(&self.http_status) {
+            return Err(BodyError::Rule("key 2 http_status is not 100-599"));
+        }
+        if let Some(s) = &self.error {
+            if self.http_status < 400 {
+                return Err(BodyError::Rule(
+                    "key 3 error rides with an http_status below 400",
+                ));
+            }
+            check_status(s)?;
+        }
+        check_headers(&self.headers)?;
+        check_body(&self.body)
+    }
+
+    /// Encode the envelope.
+    ///
+    /// # Errors
+    /// As [`ChannelRequest::encode`], for the §3.11.2 bounds.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        let mut f = vec![
+            (u(1), bytes(self.request_id.as_bytes())),
+            (u(2), u(u64::from(self.http_status))),
+            (u(4), headers_value(&self.headers)),
+            (u(6), body_value(&self.body)),
+        ];
+        if let Some(s) = &self.error {
+            f.push((u(3), status_value(s)));
+        }
+        if let Some(o) = &self.operation_id {
+            f.push((u(5), bytes(o.as_bytes())));
+        }
+        encode_body(f, &self.critical_keys, RESPONSE_LAST)
+    }
+
+    /// Decode a `channel-response` envelope.
+    ///
+    /// # Errors
+    /// As [`ChannelRequest::decode`].
+    pub fn decode(bytes_in: &[u8]) -> Result<ChannelResponse, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, RESPONSE_LAST, "the channel-response is not a map")?;
+        const RID: &str = "key 1 request_id is not a 16-byte ID";
+        let request_id =
+            RequestId::from_bytes(id16(b.need(1, "key 1 request_id is missing")?, RID)?)
+                .map_err(|_| BodyError::Rule(RID))?;
+        let status = uint(
+            b.need(2, "key 2 http_status is missing")?,
+            "key 2 is not a uint",
+        )?;
+        const OP: &str = "key 5 operation_id is not a 16-byte ID";
+        let operation_id = b
+            .get(5)
+            .map(|o| OperationId::from_bytes(id16(o, OP)?).map_err(|_| BodyError::Rule(OP)))
+            .transpose()?;
+        let r = ChannelResponse {
+            request_id,
+            http_status: u16::try_from(status)
+                .map_err(|_| BodyError::Rule("key 2 http_status is not 100-599"))?,
+            error: b.get(3).map(decode_status).transpose()?,
+            headers: decode_headers(b.need(4, "key 4 headers is missing")?)?,
+            operation_id,
+            body: decode_body_descriptor(b.need(6, "key 6 body is missing")?)?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+// ---- renew bodies (RN-3)
+
+impl RenewRequest {
+    fn check(&self) -> Res<()> {
+        if self.pop_sig.is_empty() || self.pop_sig.len() > MAX_POP_SIG {
+            return Err(BodyError::Rule("key 5 pop_sig is not 1-72 bytes"));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for a `pop_sig` outside 1..=72 bytes; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        encode_body(
+            vec![
+                (u(1), u(self.binding_generation.get())),
+                (u(2), u(self.credential_generation.get())),
+                (u(3), u(self.key_epoch)),
+                (u(4), bytes(&self.renew_nonce)),
+                (u(5), bytes(&self.pop_sig)),
+            ],
+            &self.critical_keys,
+            RENEW_REQUEST_LAST,
+        )
+    }
+
+    /// Decode a renew request body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a generation of 0, a nonce not 32 bytes, a
+    /// `pop_sig` outside 1..=72 bytes).
+    pub fn decode(bytes_in: &[u8]) -> Result<RenewRequest, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, RENEW_REQUEST_LAST, "the renew request is not a map")?;
+        let DValue::Bytes(pop_sig) = b.need(5, "key 5 pop_sig is missing")? else {
+            return Err(BodyError::Rule("key 5 pop_sig is not a bstr"));
+        };
+        let r = RenewRequest {
+            binding_generation: nonzero(
+                b.need(1, "key 1 binding_generation is missing")?,
+                "key 1 binding_generation is not a uint >= 1",
+            )?,
+            credential_generation: nonzero(
+                b.need(2, "key 2 credential_generation is missing")?,
+                "key 2 credential_generation is not a uint >= 1",
+            )?,
+            key_epoch: uint(
+                b.need(3, "key 3 key_epoch is missing")?,
+                "key 3 is not a uint",
+            )?,
+            renew_nonce: fixed::<32>(
+                b.need(4, "key 4 renew_nonce is missing")?,
+                "key 4 renew_nonce is not a 32-byte bstr",
+            )?,
+            pop_sig: pop_sig.clone(),
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+impl RenewResponse {
+    fn check(&self) -> Res<()> {
+        if self.credential_chain.is_empty() {
+            return Err(BodyError::Rule("key 2 credential_chain is empty"));
+        }
+        if self.credential_chain.iter().any(Vec::is_empty) {
+            return Err(BodyError::Rule("key 2 holds an empty certificate"));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for an empty chain or an empty certificate; `UnknownCriticalKey`; `Malformed` over 64 KiB.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        encode_body(
+            vec![
+                (u(1), u(self.credential_generation.get())),
+                (
+                    u(2),
+                    DValue::Array(self.credential_chain.iter().map(|c| bytes(c)).collect()),
+                ),
+                (u(3), u(self.credential_not_after)),
+            ],
+            &self.critical_keys,
+            RENEW_RESPONSE_LAST,
+        )
+    }
+
+    /// Decode a renew response body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a generation of 0, an empty chain, a chain entry
+    /// that is not a non-empty bstr).
+    pub fn decode(bytes_in: &[u8]) -> Result<RenewResponse, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, RENEW_RESPONSE_LAST, "the renew response is not a map")?;
+        let chain = array(
+            b.need(2, "key 2 credential_chain is missing")?,
+            "key 2 is not an array",
+        )?
+        .iter()
+        .map(|c| match c {
+            DValue::Bytes(x) => Ok(x.clone()),
+            _ => Err(BodyError::Rule("a key 2 entry is not a bstr")),
+        })
+        .collect::<Res<Vec<_>>>()?;
+        let r = RenewResponse {
+            credential_generation: nonzero(
+                b.need(1, "key 1 credential_generation is missing")?,
+                "key 1 credential_generation is not a uint >= 1",
+            )?,
+            credential_chain: chain,
+            credential_not_after: uint(
+                b.need(3, "key 3 credential_not_after is missing")?,
+                "key 3 is not a uint",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn renew_operation_key_shape() {
+        assert!(is_renew_operation_key(
+            "con-renew-0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!is_renew_operation_key(
+            "con-renew-0123456789ABCDEF0123456789abcdef"
+        ));
+        assert!(!is_renew_operation_key(
+            "con-renew-0123456789abcdef0123456789abcde"
+        ));
+        assert!(!is_renew_operation_key(
+            "con-renaw-0123456789abcdef0123456789abcdef"
+        ));
+    }
+
+    #[test]
+    fn http_method_codes_round_trip() {
+        for m in HttpMethod::ALL {
+            assert_eq!(HttpMethod::from_code(m.code()), Some(m));
+        }
+        assert_eq!(HttpMethod::from_code(0), None);
+        assert_eq!(HttpMethod::from_code(7), None);
+    }
+}
