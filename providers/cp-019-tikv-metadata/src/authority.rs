@@ -1720,14 +1720,23 @@ impl GuardedTxn for TikvTxn<'_> {
 
     async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: every key is built under this transaction's scope by its typed builder
-        let mut fresh = Vec::with_capacity(2 * keys.len());
-        for k in keys {
+        let mut fresh = Vec::with_capacity(2 * keys.len() + self.absent.len());
+        for (i, k) in keys.iter().enumerate() {
             let key = k.encode(&self.scope)?;
             // D37 cut 3, S6 B1 (q40 B): a leased key's lease row joins the same request, right after its key, so the
             // commit that writes the key revokes from a row it already holds (read under this lock, as the commit's
             // own locking read would) and takes no lock request of its own
             let row = crate::read_lease::lease_key(&key);
-            for k in core::iter::once(key).chain(row) {
+            // D37 cut 4: the keys `Guard::NoWriterLock` has required absent so far join the same request, right after
+            // the caller's first key (a publication's head stays the primary lock and first in the lock order, and its
+            // outbox head stays last). `apply` still refuses a present one from the value read here (SEAM-03
+            // INV-MD-16), and a guard declared after this call is locked at commit, as before
+            let guarded = if i == 0 {
+                self.absent.clone()
+            } else {
+                Vec::new()
+            };
+            for k in core::iter::once(key).chain(row).chain(guarded) {
                 if !self.locked.contains_key(&k) && !fresh.contains(&k) {
                     fresh.push(k);
                 }

@@ -41,15 +41,19 @@
 //!   (every guard read again) commits under a fresh CommitId (DENY); two with distinct CommitIds both commit (ALLOW).
 //! - S21 (D37 cut 3, the abandon race): reconcile's abandon against a staged publication of the same CommitId; whichever
 //!   commits first wins and the other is `MD_CONFLICT` (an abandoned candidate never resolves).
+//! - S22 (D37 cut 4, the writer-lock guard locked ahead): two guarded writers of one object that both expected it
+//!   absent race and exactly one commits (the other `MD_CONFLICT`); a writer-lock record still refuses a guarded
+//!   publication (`ERR_FEATURE_DISABLED`, DENY) and, removed, the publication commits (ALLOW). S17 also counts the
+//!   guarded publication's timestamps: 2, one lock request.
 
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, ManifestPageKey, MdError, MetadataAuthority, MetadataScope,
+    CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MdError, MetadataAuthority, MetadataScope,
     ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record,
-    RecordDirectoryKey, RecordKey, TestScopeParts, TxnOptions, Versioned,
+    RecordDirectoryKey, RecordKey, TestScopeParts, TxnOptions, Versioned, WriterLockKey,
 };
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::records::publication::{
@@ -808,6 +812,9 @@ enum Locks {
     /// Both in one `lock_ahead` request, head first, then the same two `get_for_update` calls (the kernel's
     /// publication since the lock batch); they are answered from the batch.
     Ahead,
+    /// [`Locks::Ahead`] after a `Guard::NoWriterLock` on the object, the kernel's publication order (`fenced_bucket`
+    /// declares the guard before `lock_ahead`): [`publish_guarded`].
+    Guarded,
 }
 
 /// [`publish`] with the head and version locked as `locks` says. The version must be absent and the head at the
@@ -821,6 +828,9 @@ async fn publish_locked(
     commit: &[u8; 16],
     locks: Locks,
 ) -> Result<CommitOutcome, MdError> {
+    if matches!(locks, Locks::Guarded) {
+        return publish_guarded(auth, s, bucket, k, g, commit, None).await;
+    }
     if matches!(locks, Locks::Head) {
         let t = stage(auth, s, bucket, k, g, commit).await?;
         return t.commit(Some(marker(commit, bucket, k, g))).await;
@@ -853,6 +863,112 @@ async fn publish_locked(
         return Err(e);
     }
     t.commit(Some(marker(commit, bucket, k, g))).await
+}
+
+/// The kernel's publication order (D37 cut 4): `Guard::NoWriterLock` on the object, then one `lock_ahead` of the head
+/// and version, the head read from the batch, the version written expected absent and the head at the next revision
+/// (`expected` = the head revision this writer read; `None` uses the one it reads now), committed with the marker.
+async fn publish_guarded(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+    expected: Option<Option<u64>>,
+) -> Result<CommitOutcome, MdError> {
+    let mut t = auth.begin(s, TxnOptions::publication(s.deadline())).await?;
+    let ok = || key(k).map_err(|_| md_malformed());
+    let staged = async {
+        t.guard(Guard::NoWriterLock { bucket, key: ok()? }).await?;
+        let hk = ObjectHeadKey { bucket, key: ok()? };
+        let vk = ObjectVersionKey {
+            bucket,
+            key: ok()?,
+            generation: *g,
+        };
+        t.lock_ahead(&[&hk, &vk]).await?;
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let base = expected.unwrap_or(cur.as_ref().map(|h| h.revision));
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        t.put_if_revision(&vk, &version(g, seq, commit), None)?;
+        t.put_if_revision(&hk, &head(g, seq, base.map_or(1, |r| r + 1), commit), base)
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    t.commit(Some(marker(commit, bucket, k, g))).await
+}
+
+/// S22 (D37 cut 4, the writer-lock guard locked ahead). DENY: two publications of one object that both expected it
+/// absent, each declaring `Guard::NoWriterLock` before its `lock_ahead` (the kernel's order), race: exactly one
+/// commits, the other is `MD_CONFLICT` (it waited on the winner's locks and read its head), and the object resolves to
+/// the winner. DENY: a writer-lock record at the object's lock key refuses a guarded publication with
+/// `ERR_FEATURE_DISABLED` (the absence check still runs, on the value `lock_ahead` read) and nothing resolves. ALLOW:
+/// with the record removed, the same publication commits.
+async fn s22_writer_lock_ahead(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    let (ga, gb) = (generation(0x31)?, generation(0x32)?);
+    let (ca, cb) = (run_bytes(0x3F)?, run_bytes(0x41)?);
+    let mut got = join_all(vec![
+        publish_guarded(auth, s, bucket, "s22-race", &ga, &ca, Some(None)),
+        publish_guarded(auth, s, bucket, "s22-race", &gb, &cb, Some(None)),
+    ])
+    .await
+    .into_iter();
+    let (wg, lr) = match (got.next(), got.next()) {
+        (Some(Ok(_)), Some(r)) => (ga, r),
+        (Some(r), Some(Ok(_))) => (gb, r),
+        (a, b) => {
+            return Err(format!(
+                "neither writer committed: {:?} {:?}",
+                a.map(|r| r.map_err(|e| e.code())),
+                b.map(|r| r.map_err(|e| e.code()))
+            ));
+        }
+    };
+    conflicted(lr, "the second writer of one object")?;
+    same(
+        resolve(auth, s, bucket, "s22-race").await?,
+        &wg,
+        "race winner resolve",
+    )?;
+    // DENY: a writer-lock record at the object's lock key (planted raw: no product path writes one yet)
+    let lk = WriterLockKey {
+        bucket,
+        key: key("s22-locked")?,
+    }
+    .encode(s)
+    .map_err(|e| format!("lock key: {:?}", e.code()))?;
+    raw_write(raw, lk.clone(), Some(vec![0x4D, 0x44])).await?;
+    let (gl, cl) = (generation(0x42)?, run_bytes(0x44)?);
+    match publish_guarded(auth, s, bucket, "s22-locked", &gl, &cl, None).await {
+        Err(e) if e.code() == err::ERR_FEATURE_DISABLED => {}
+        other => {
+            return Err(format!(
+                "a writer-lock record did not refuse the publication: {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    unresolved(auth, s, bucket, "s22-locked").await?;
+    // ALLOW: the record removed, the same publication commits
+    raw_write(raw, lk, None).await?;
+    step_ok(
+        publish_guarded(auth, s, bucket, "s22-locked", &gl, &cl, None).await,
+        "the publication after the record is removed",
+    )?;
+    same(
+        resolve(auth, s, bucket, "s22-locked").await?,
+        &gl,
+        "s22-locked resolve",
+    )
 }
 
 /// A publication of `g` at `k` with commit `commit`, staged and not committed, in the kernel's write shapes: the head
@@ -970,6 +1086,23 @@ async fn s17_one_phase_commit(
     // unlocked insert, so commit locks nothing (was 3)
     for (k, g) in publish_tso_min(auth, s, bucket, probe, "s17", 0x71, 2.0, Locks::Ahead).await? {
         same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
+    }
+    // D37 cut 4: the kernel's publication also declares Guard::NoWriterLock before lock_ahead; its key joins the one
+    // lock request, so the guarded publication also takes 2 (begin and exactly one lock request; was 3, the guard's
+    // key locked at commit)
+    for (k, g) in publish_tso_min(
+        auth,
+        s,
+        bucket,
+        probe,
+        "s17-guarded",
+        0x38,
+        2.0,
+        Locks::Guarded,
+    )
+    .await?
+    {
+        same(resolve(auth, s, bucket, &k).await?, &g, "guarded resolve")?;
     }
     // abort after staging: nothing resolves
     let ga = generation(0x7F)?;
@@ -1739,6 +1872,10 @@ pub(crate) async fn run(
     ));
     out.push(("s20_insert_race", s20_insert_race(auth, &a, bucket).await));
     out.push(("s21_abandon_race", s21_abandon_race(auth, &a, bucket).await));
+    out.push((
+        "s22_writer_lock_ahead",
+        s22_writer_lock_ahead(auth, raw, &a, bucket).await,
+    ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
         out.push((
