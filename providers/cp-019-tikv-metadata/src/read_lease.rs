@@ -397,6 +397,56 @@ struct Queue {
     early: HashMap<Vec<u8>, Instant>,
 }
 
+/// Where GETs and populates went (diagnostics: the keeper logs them while they move).
+#[derive(Clone, Copy)]
+pub(crate) enum Stat {
+    Hit,
+    MissAbsent,
+    MissLapsed,
+    Skipped,
+    LogDropped,
+    Want,
+    WantUnleasable,
+    WantFull,
+    Confirm,
+    ConfirmEarly,
+    PendingExpired,
+    Cached,
+    RefusedValues,
+    RefusedRow,
+    RefusedHolders,
+    RefusedInsert,
+    Failed,
+    CommitFailed,
+}
+
+const STAT_NAMES: [&str; 18] = [
+    "hit",
+    "miss_absent",
+    "miss_lapsed",
+    "skipped",
+    "log_dropped",
+    "want",
+    "want_unleasable",
+    "want_full",
+    "confirm",
+    "confirm_early",
+    "pending_expired",
+    "cached",
+    "refused_values",
+    "refused_row",
+    "refused_holders",
+    "refused_insert",
+    "failed",
+    "commit_failed",
+];
+
+#[derive(Debug, Default)]
+struct Stats {
+    n: [std::sync::atomic::AtomicU64; 18],
+    last: Mutex<Option<Instant>>,
+}
+
 /// One storage process's read leases and cached entries.
 #[derive(Debug)]
 pub struct ReadLeases {
@@ -404,6 +454,7 @@ pub struct ReadLeases {
     ttl: Duration,
     cache: Mutex<Cache>,
     queue: Mutex<Queue>,
+    stats: Stats,
 }
 
 /// The cache key of a GET: the object head key (its namespace header first, so an entry is only ever found under the
@@ -454,7 +505,42 @@ impl ReadLeases {
             ttl,
             cache: Mutex::new(Cache::default()),
             queue: Mutex::new(Queue::default()),
+            stats: Stats::default(),
         }
+    }
+
+    pub(crate) fn note(&self, s: Stat) {
+        self.stats.n[s as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Every 5 s while they move: the counters since the last line (and resets them).
+    fn log_stats(&self) {
+        let now = Instant::now();
+        let Ok(mut last) = self.stats.last.lock() else {
+            return;
+        };
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(now);
+        let v: Vec<u64> = self
+            .stats
+            .n
+            .iter()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        if v.iter().all(|n| *n == 0) {
+            return;
+        }
+        let entries = self.cache.lock().map(|c| c.entries.len()).unwrap_or(0);
+        let pending = self.queue.lock().map(|q| q.pending.len()).unwrap_or(0);
+        let counts: String = STAT_NAMES
+            .iter()
+            .zip(&v)
+            .filter(|(_, n)| **n != 0)
+            .map(|(k, n)| format!("{k}={n} "))
+            .collect();
+        tracing::warn!(entries, pending, counts = %counts.trim_end(), "cp-019: read-lease counters (5 s)");
     }
 
     pub(crate) fn node(&self) -> [u8; 16] {
@@ -469,11 +555,16 @@ impl ReadLeases {
     pub fn lookup(&self, entry_key: &[u8]) -> Option<Arc<LeasedValues>> {
         let now = Instant::now();
         let mut c = self.cache.lock().ok()?;
-        let e = c.entries.get_mut(entry_key)?;
+        let Some(e) = c.entries.get_mut(entry_key) else {
+            self.note(Stat::MissAbsent);
+            return None;
+        };
         if !Self::live(e, now) {
+            self.note(Stat::MissLapsed);
             return None;
         }
         e.hit = true;
+        self.note(Stat::Hit);
         Some(Arc::clone(&e.values))
     }
 
@@ -488,8 +579,10 @@ impl ReadLeases {
     /// M2: a refused or failed GET never leaves a partial entry). Every key must be leasable.
     pub fn want(&self, entry_key: Vec<u8>, reads: Vec<LoggedRead>) {
         if reads.is_empty() || reads.iter().any(|(k, _)| lease_key(k).is_none()) {
+            self.note(Stat::WantUnleasable);
             return;
         }
+        self.note(Stat::Want);
         let Ok(epoch) = self.cache.lock().map(|c| c.epoch) else {
             return;
         };
@@ -505,6 +598,8 @@ impl ReadLeases {
                 confirmed,
                 at: Instant::now(),
             });
+        } else if q.pending.len() >= PENDING_MAX {
+            self.note(Stat::WantFull);
         }
     }
 
@@ -515,8 +610,10 @@ impl ReadLeases {
         };
         if let Some(p) = q.pending.iter_mut().find(|p| p.entry == entry_key) {
             p.confirmed = true;
+            self.note(Stat::Confirm);
         } else if q.early.len() < PENDING_MAX {
             q.early.insert(entry_key, Instant::now());
+            self.note(Stat::ConfirmEarly);
         }
     }
 
@@ -692,10 +789,14 @@ impl ReadLeases {
         let (ready, wait): (Vec<Pending>, Vec<Pending>) = core::mem::take(&mut q.pending)
             .into_iter()
             .partition(|p| p.confirmed);
+        let n = wait.len();
         q.pending = wait
             .into_iter()
             .filter(|p| now.duration_since(p.at) < CONFIRM_WINDOW)
             .collect();
+        for _ in q.pending.len()..n {
+            self.note(Stat::PendingExpired);
+        }
         ready
     }
 
@@ -830,16 +931,21 @@ impl TikvAuthority {
                 continue;
             }
             match self.populate(leases, p).await {
-                Ok(true) => cached += 1,
+                Ok(true) => {
+                    cached += 1;
+                    leases.note(Stat::Cached);
+                }
                 Ok(false) => refused += 1,
                 Err(e) => {
                     failed += 1;
+                    leases.note(Stat::Failed);
                     tracing::debug!(code = %e.code(), "cp-019: a read-lease populate failed (nothing cached)");
                 }
             }
         }
         let deferred = rest.len();
         leases.defer(rest);
+        leases.log_stats();
         let took = start.elapsed();
         if took >= LEASE_TTL / 4 {
             tracing::warn!(
@@ -891,6 +997,7 @@ impl TikvAuthority {
     async fn populate(&self, leases: &ReadLeases, p: Pending) -> Result<bool, MdError> {
         let rows: Vec<Vec<u8>> = p.reads.iter().filter_map(|(k, _)| lease_key(k)).collect();
         if rows.len() != p.reads.len() {
+            leases.note(Stat::RefusedRow);
             return Ok(false);
         }
         let mine = leases.tokens(&rows);
@@ -915,6 +1022,7 @@ impl TikvAuthority {
         };
         // pilot review M2: cache only what the GET itself read (the object may have changed since)
         if p.reads.iter().any(|(k, v)| got.get(k) != v.as_ref()) {
+            leases.note(Stat::RefusedValues);
             let _ = txn.rollback().await;
             return Ok(false);
         }
@@ -925,6 +1033,7 @@ impl TikvAuthority {
                 None => Vec::new(),
                 Some(Some(h)) => h,
                 Some(None) => {
+                    leases.note(Stat::RefusedRow);
                     let _ = txn.rollback().await;
                     return Ok(false);
                 }
@@ -937,6 +1046,7 @@ impl TikvAuthority {
                 continue;
             }
             if holders.len() >= MAX_HOLDERS {
+                leases.note(Stat::RefusedHolders);
                 let _ = txn.rollback().await;
                 return Ok(false);
             }
@@ -963,11 +1073,16 @@ impl TikvAuthority {
         // a write committed to any of these records after `ts` wrote its row too: a fresh token's put then conflicts,
         // and a read-only row's token is revoked by it (and the writer waits)
         if let Err(e) = txn.commit().await {
+            leases.note(Stat::CommitFailed);
             leases.requeue_dead(fresh);
             return Err(map_client_error(&e, None));
         }
         let map = p.reads.into_iter().collect();
-        Ok(leases.insert(p.entry, LeasedValues { ts, map }, held, &fresh, t0, p.epoch))
+        let ok = leases.insert(p.entry, LeasedValues { ts, map }, held, &fresh, t0, p.epoch);
+        if !ok {
+            leases.note(Stat::RefusedInsert);
+        }
+        Ok(ok)
     }
 
     /// Renews the used entries near expiry; returns how many were due and how many `(row, token)` pairs were lost.

@@ -223,8 +223,10 @@ pub(crate) fn remember_reads<S: PolicySnapshot>(
     raw.record_reads(
         HINT_MAX_KEYS,
         Box::new(move |reads| {
-            if let (Some((l, k)), Some(reads)) = (lease, reads.as_ref()) {
-                l.want(k, reads.clone());
+            match (lease, reads.as_ref()) {
+                (Some((l, k)), Some(reads)) => l.want(k, reads.clone()),
+                (Some((l, _)), None) => l.note(crate::read_lease::Stat::LogDropped),
+                _ => {}
             }
             hints.put(
                 head_key,
@@ -351,6 +353,12 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
     let has_ns = stand_ins.namespace_authority(scope).is_some();
     // S6 B1 (q40 B): a GET of the current version whose object, guard set and range were read before is answered from
     // the live entry: the same read path over the values its populate read at one timestamp, no TSO, no TiKV read
+    if let Some(o) = &object
+        && let Some(l) = o.leases
+        && !(has_ns && bucket.is_some() && o.generation.is_none() && o.guards.is_some())
+    {
+        l.note(crate::read_lease::Stat::Skipped);
+    }
     let lease = match (has_ns, bucket, object) {
         (true, Some(b), Some(o)) if o.generation.is_none() && o.guards.is_some() => {
             o.leases.map(|l| {
