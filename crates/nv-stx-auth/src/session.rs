@@ -1,11 +1,19 @@
 //! Node-scope sessions (SEAM-14 §3.7; WP-D0-05 slice S3c): issue, verify at use, refresh with rotation and reuse
 //! detection, revoke, and the §3.7 bounds.
 //!
-//! Scope: the sessions a node's built-in host issues, audience `NodeMgmt(<this node>)` and `Recovery(<this node>)`.
-//! Their lifetimes run on the host's monotonic clock and are bound to the host `boot_id`, so node login works on a
-//! card whose wall clock is wrong after a reboot (SEAM-14 §3.7 time rules, OD-AUZ-05 default): a session of another
-//! boot is refused, since no trusted time is established on the card. Cluster and console sessions need SEAM-06
-//! `TrustedClock` and are not issued here: a `Sessions` refuses their audiences.
+//! Scope: the sessions of one [`SessionOwner`].
+//! - A node's built-in host ([`Sessions::new`]): audience `NodeMgmt(<this node>)` and `Recovery(<this node>)`. Their
+//!   lifetimes run on the host's monotonic clock and are bound to the host `boot_id`, so node login works on a card
+//!   whose wall clock is wrong after a reboot (SEAM-14 §3.7 time rules, OD-AUZ-05 default): a session of another boot
+//!   is refused, since no trusted time is established on the card.
+//! - A console ([`Sessions::for_console`], WP-D0-10 slice 1): audience `ConsoleMgmt(<this console>)` only, never
+//!   restricted. Interim: §3.7 states no console lifetimes or time rule, so a console's sessions use the node table
+//!   ([`NodeLifetimes`]) on the console process's monotonic clock, and its `boot_id` is the serving process's own, so
+//!   a console restart ends every session (fail closed; no trusted time is read).
+//!
+//! Each owner issues and verifies only its own audiences: a node refuses `ConsoleMgmt` and a console refuses
+//! `NodeMgmt` and `Recovery`, at issue and at every use (SEAM-23's node/console authority split). Cluster sessions need
+//! SEAM-06 `TrustedClock` and are not issued here.
 //!
 //! Tokens are opaque (crate::token, OD-AUZ-14 default (b), open). Every operation runs as one critical section over
 //! the store, and every write is a compare-and-set on the record's `rev`, so a write never resurrects a record that a
@@ -16,7 +24,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, GroupId, NodeId, PrincipalId, ProviderInstanceId, RealmId};
+use nv_stx_types::id::{
+    ConsoleId, CredentialId, GroupId, NodeId, PrincipalId, ProviderInstanceId, RealmId,
+};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::AuthError;
@@ -510,10 +520,38 @@ pub struct Refreshed {
 /// (that would deadlock).
 pub type StandingFn<'a> = &'a dyn Fn(PrincipalId) -> Result<Option<PrincipalStanding>, StoreError>;
 
-/// A node's sessions (SEAM-14 §3.7), bound to the host's node and boot.
+/// The authority whose sessions a [`Sessions`] issues and verifies (SEAM-14 §3.7 `authority`). Fixed at construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOwner {
+    /// A node's built-in host: `NodeMgmt(node)` and `Recovery(node)`.
+    Node(NodeId),
+    /// A console: `ConsoleMgmt(console)` only.
+    Console(ConsoleId),
+}
+
+impl SessionOwner {
+    /// The `authority` of every session this owner issues.
+    pub const fn authority(self) -> AuthorityScope {
+        match self {
+            SessionOwner::Node(n) => AuthorityScope::Node(n),
+            SessionOwner::Console(c) => AuthorityScope::Console(c),
+        }
+    }
+
+    /// Whether `endpoint` is an audience this owner issues and verifies.
+    pub fn serves(self, endpoint: &Audience) -> bool {
+        match (self, endpoint) {
+            (SessionOwner::Node(n), Audience::NodeMgmt(a) | Audience::Recovery(a)) => *a == n,
+            (SessionOwner::Console(c), Audience::ConsoleMgmt(a)) => *a == c,
+            _ => false,
+        }
+    }
+}
+
+/// One owner's sessions (SEAM-14 §3.7), bound to the owner and its boot.
 pub struct Sessions<S: SessionStore> {
     store: Mutex<S>,
-    node: NodeId,
+    owner: SessionOwner,
     boot_id: [u8; 16],
     lifetimes: NodeLifetimes,
 }
@@ -521,7 +559,7 @@ pub struct Sessions<S: SessionStore> {
 impl<S: SessionStore> fmt::Debug for Sessions<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sessions")
-            .field("node", &self.node)
+            .field("owner", &self.owner)
             .field("lifetimes", &self.lifetimes)
             .finish_non_exhaustive()
     }
@@ -536,10 +574,31 @@ impl<S: SessionStore> Sessions<S> {
     pub fn new(store: S, node: NodeId, boot_id: [u8; 16], lifetimes: NodeLifetimes) -> Self {
         Self {
             store: Mutex::new(store),
-            node,
+            owner: SessionOwner::Node(node),
             boot_id,
             lifetimes,
         }
+    }
+
+    /// Sessions of console `console` (WP-D0-10 slice 1): `ConsoleMgmt(console)` only. `boot_id` identifies the serving
+    /// process (see the module note), and `lifetimes` are the interim node values.
+    pub fn for_console(
+        store: S,
+        console: ConsoleId,
+        boot_id: [u8; 16],
+        lifetimes: NodeLifetimes,
+    ) -> Self {
+        Self {
+            store: Mutex::new(store),
+            owner: SessionOwner::Console(console),
+            boot_id,
+            lifetimes,
+        }
+    }
+
+    /// Whose sessions these are.
+    pub const fn owner(&self) -> SessionOwner {
+        self.owner
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, S>, AuthError> {
@@ -549,7 +608,8 @@ impl<S: SessionStore> Sessions<S> {
             .map_err(|_| AuthError::DependencyUnavailable)
     }
 
-    /// Issues a session for `principal` with audience `audience`, which must be this node's `NodeMgmt` or `Recovery`.
+    /// Issues a session for `principal` with audience `audience`, which must be this node's `NodeMgmt` or `Recovery`
+    /// (a node's sessions), or this console's `ConsoleMgmt` (a console's).
     /// `session_id` is minted by the caller (this crate mints no IDs) and must be new.
     ///
     /// # Errors
@@ -581,10 +641,10 @@ impl<S: SessionStore> Sessions<S> {
     }
 
     /// [`Sessions::issue`] with a §3.7 `restriction`. `HostMaintenance` is only for a `NodeMgmt` session (the claim
-    /// consume's, SEAM-14 §3.19); asking it of a recovery session is refused.
+    /// consume's, SEAM-14 §3.19); asking it of a recovery or console session is refused.
     ///
     /// # Errors
-    /// As [`Sessions::issue`], and [`AuthError::InvalidInput`] for a restricted recovery session.
+    /// As [`Sessions::issue`], and [`AuthError::InvalidInput`] for a restricted recovery or console session.
     #[allow(clippy::too_many_arguments)] // the §3.7 record's inputs plus the restriction
     pub fn issue_restricted(
         &self,
@@ -599,9 +659,19 @@ impl<S: SessionStore> Sessions<S> {
     ) -> Result<IssuedSession, AuthError> {
         // SEAM-14 INV-AUZ-13 OD-AUZ-05: a node issues only its own node-maintenance and recovery sessions, timed on its
         // monotonic clock; never a cluster or console session
-        let recovery = match audience {
-            Audience::NodeMgmt(n) if n == self.node => false,
-            Audience::Recovery(n) if n == self.node && restriction == Restriction::None => true,
+        // SEAM-14 INV-AUZ-49: a console issues only its own ConsoleMgmt sessions, never a node or recovery one
+        let recovery = match (self.owner, audience) {
+            (SessionOwner::Node(own), Audience::NodeMgmt(n)) if n == own => false,
+            (SessionOwner::Node(own), Audience::Recovery(n))
+                if n == own && restriction == Restriction::None =>
+            {
+                true
+            }
+            (SessionOwner::Console(own), Audience::ConsoleMgmt(c))
+                if c == own && restriction == Restriction::None =>
+            {
+                false
+            }
             _ => return Err(AuthError::InvalidInput),
         };
         // SEAM-14 INV-AUZ-42 OD-AUZ-14: opaque tokens, only their SHA-256 is stored. Drawn before any eviction, so a
@@ -680,7 +750,7 @@ impl<S: SessionStore> Sessions<S> {
         let rec = SessionRecord {
             session_id,
             principal_id,
-            authority: AuthorityScope::Node(self.node),
+            authority: self.owner.authority(),
             audience,
             realm,
             provider: None,
@@ -728,8 +798,9 @@ impl<S: SessionStore> Sessions<S> {
         current: StandingFn<'_>,
     ) -> Result<(), AuthError> {
         // SEAM-14 INV-AUZ-49: the token's audience is this endpoint's; checked before any state, so a token presented
-        // at the wrong endpoint learns nothing about its session
-        if rec.audience != *endpoint {
+        // at the wrong endpoint learns nothing about its session. The endpoint must also be one this owner serves, so a
+        // record of another owner in a shared store never verifies here (the node and console authorities stay apart)
+        if rec.audience != *endpoint || !self.owner.serves(endpoint) {
             return Err(AuthError::TokenInvalid);
         }
         // SEAM-14 INV-AUZ-13 OD-AUZ-05: monotonic deadlines of another boot mean nothing, and the card has no
