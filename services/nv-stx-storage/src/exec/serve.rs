@@ -768,12 +768,14 @@ impl SessionExec {
     }
 
     /// [`SessionExec::view`] for a GET: the view and the snapshot it read at, which the GET's resolve reads at too.
-    /// S6.11: `object` (the GET's object records and carried guards) is fetched in the view's batch rounds.
+    /// S6.11: `object` (the GET's object records and carried guards) is fetched in the view's batch rounds. D36: so is
+    /// `put`, a PutObject's carried guard set.
     fn view_held(
         &self,
         scope: NamespaceScope,
         bucket: Option<BucketId>,
         object: Option<ObjectPrime<'_>>,
+        put: Option<&PolicyGuardSet>,
     ) -> (
         Option<super::bed_authority::ExecView>,
         Option<crate::meta_host::HeldView>,
@@ -786,6 +788,7 @@ impl SessionExec {
             scope,
             bucket,
             object,
+            put,
         ));
         t.end("cp019.view", v.is_ok());
         match v {
@@ -1780,10 +1783,12 @@ impl SessionExec {
                 leases: None,
                 shape: &shape,
             });
-            self.view_held(scope, bucket, object)
+            self.view_held(scope, bucket, object, None)
         } else if let Some(px::target_identity::Kind::Put(_)) = target {
-            // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below
-            self.view_held(scope, bucket, None)
+            // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below. D36: its
+            // carried pairs come in the view's batch round, so the re-read costs no round trip of its own (a cache only:
+            // an undecodable set primes nothing and is refused stale below, as before)
+            self.view_held(scope, bucket, None, carried.as_ref().ok())
         } else {
             (self.view(scope, bucket), None)
         };

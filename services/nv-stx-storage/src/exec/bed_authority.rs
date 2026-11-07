@@ -17,7 +17,8 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, ObjectPrime, lease_entry_key, read_exec_facts, read_exec_facts_held,
+    ExecFacts, GetHints, GuardPrime, ObjectPrime, lease_entry_key, read_exec_facts,
+    read_exec_facts_held,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -41,6 +42,9 @@ pub(crate) struct ExecReads<S, G> {
     stand_ins: G,
     /// S6.11 A: which keys earlier GETs of each object read (keys only, bounded; CP-019 `GetHints`).
     hints: Arc<GetHints>,
+    /// D36: which `0x08` key each credential's `0x45` index named at its last PutObject (keys only, bounded; its own
+    /// budget, so object hints never evict it).
+    put_hints: Arc<GetHints>,
 }
 
 impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
@@ -49,6 +53,7 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             store,
             stand_ins,
             hints: Arc::new(GetHints::default()),
+            put_hints: Arc::new(GetHints::default()),
         }
     }
 
@@ -90,7 +95,8 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
     /// [`ExecReads::view`] for a GET, also returning the snapshot it read at, which the GET engine's resolve then reads
     /// at (`GetEngine::get_held`): one TSO for both. `None` when nothing was read (a namespace the peer is not
     /// authorized for). S6.11: `object` is what the GET reads next (its records and carried guards), fetched in the
-    /// view's batch rounds.
+    /// view's batch rounds. D36: `put` is a PutObject's carried guard set, fetched in the view's rounds the same way, so
+    /// the step-6 re-read ([`ExecReads::guards_current`]) reads it from the cache.
     ///
     /// # Errors
     /// As [`ExecReads::view`].
@@ -101,6 +107,7 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         scope: NamespaceScope,
         bucket: Option<BucketId>,
         object: Option<ObjectPrime<'_>>,
+        put: Option<&nv_stx_types::guard::PolicyGuardSet>,
     ) -> Result<(ExecView, Option<crate::meta_host::HeldView>), ReadFailed> {
         // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read (nor primed)
         if !peer.authorizes(&scope.namespace) {
@@ -112,12 +119,17 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
             leases: self.store.authority().read_leases(),
             ..o
         });
+        let put = put.map(|guards| GuardPrime {
+            guards,
+            hints: Some(&self.put_hints),
+        });
         let (facts, held) = read_exec_facts_held(
             self.store.authority(),
             &self.stand_ins,
             &scope,
             bucket,
             object,
+            put,
         )
         .await
         .map_err(|e| read_failed(&e, &scope))?;

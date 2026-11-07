@@ -3310,6 +3310,109 @@ mod policy_state {
             assert!(!check(NS_B, vec![ns0(4), photos(7)]), "A's guards under B");
         }
 
+        /// D36 (the XO's lever): a PutObject's view primes its carried guard pairs, so the step-6 re-read
+        /// (`guards_current_in`, B3) makes no round trip of its own. Booking #29's probe timed that re-read's two rounds
+        /// at 1.01 ms each.
+        /// - A credential's first PUT: the view and the guards' first keys in round 1, its `0x08` (named by the `0x45`
+        ///   read in round 1) in round 2; the re-read then reads everything from the cache (2 trips, was 3).
+        /// - The next PUT: the `0x08` key its index named last time joins round 1 (1 trip).
+        /// - PRESERVE: current pairs are current. DENY: a moved pair is still "not current", with no further round
+        ///   trip (the cache changes which round carries a value, never what is checked).
+        /// - DENY (isolation): a hint is a key under its own namespace's header: namespace B's PUT of the same
+        ///   credential ID never reads A's `0x08` key.
+        #[test]
+        fn d36_a_puts_carried_guards_come_in_its_views_rounds() {
+            use crate::lb_adapter::Prefetch;
+            use crate::lb_adapter::exec_reads::{
+                GetHints, GuardPrime, guards_current_in, prime_put_view,
+            };
+            use nv_stx_metadata::authority::S3CredentialKey;
+            use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+            let m = seeded();
+            let cred = PolicyGuardKey::Credential {
+                credential: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            };
+            let set = |c: u64| {
+                PolicyGuardSet::new(vec![
+                    (
+                        PolicyGuardKey::NsPolicy { stripe: 0 },
+                        NonZeroU64::new(4).unwrap(),
+                    ),
+                    (
+                        PolicyGuardKey::BucketPolicy {
+                            bucket: bucket(PHOTOS),
+                        },
+                        NonZeroU64::new(7).unwrap(),
+                    ),
+                    (cred.clone(), NonZeroU64::new(c).unwrap()),
+                ])
+                .unwrap()
+            };
+            let a08 = S3CredentialKey {
+                access_key_id: AKID.as_bytes().to_vec(),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap();
+            let view = |s: (u8, u8)| {
+                vec![
+                    BucketRecordKey {
+                        bucket: bucket(PHOTOS),
+                    }
+                    .encode_in(&ns(s))
+                    .unwrap(),
+                ]
+            };
+            let hints = std::sync::Arc::new(GetHints::default());
+            let trips = || m.trips.load(Ordering::SeqCst);
+            // one PUT's view then its re-read, in one snapshot; the re-read's answer
+            let put = |s: (u8, u8), c: u64| {
+                let mut pf = Prefetch::new(run((&m).snapshot()).unwrap());
+                let g = set(c);
+                run(prime_put_view(
+                    &mut pf,
+                    &ns(s),
+                    view(s),
+                    GuardPrime {
+                        guards: &g,
+                        hints: Some(&hints),
+                    },
+                ))
+                .unwrap();
+                let primed = trips();
+                let current = run(guards_current_in(
+                    &mut pf,
+                    &&Stand { tenant: true },
+                    &ns(s),
+                    &g,
+                ));
+                assert_eq!(trips(), primed, "the re-read made no round trip");
+                current
+            };
+
+            assert!(put(NS_A, 3).unwrap(), "PRESERVE: current pairs");
+            assert_eq!(
+                trips(),
+                2,
+                "a credential's first PUT: two rounds (was three)"
+            );
+            assert!(put(NS_A, 3).unwrap(), "PRESERVE: the next PUT");
+            assert_eq!(trips(), 3, "the next PUT: one round, its 0x08 key hinted");
+            assert!(!put(NS_A, 9).unwrap(), "DENY: a moved credential pair");
+            assert_eq!(
+                trips(),
+                4,
+                "one round, and the moved pair still read and refused"
+            );
+
+            let read_a08 = m.reads_of(&a08);
+            let b = put(NS_B, 3);
+            assert!(
+                !matches!(b, Ok(true)),
+                "DENY: A's credential is not B's: {b:?}"
+            );
+            assert_eq!(m.reads_of(&a08), read_a08, "B never reads A's 0x08 key");
+        }
+
         // PRESERVE: the namespace view at stripe 0's generation and the Active bucket's context, in one snapshot
         #[test]
         fn an_owned_active_bucket_and_its_namespace_are_answered() {

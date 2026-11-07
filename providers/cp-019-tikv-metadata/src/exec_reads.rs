@@ -32,7 +32,7 @@ use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
     BucketRecordKey, MdError, MetadataScope, NamespaceKey, ObjectHeadKey, PolicyStripeKey,
-    StripeScope,
+    S3CredentialByIdKey, StripeScope,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
@@ -113,6 +113,18 @@ pub struct ObjectPrime<'a> {
     /// S6 B1: what besides the object decides which keys the GET reads (the carried guard set and the range, as the
     /// lb sent them); part of the entry's key, so an entry only answers a GET that reads exactly its keys.
     pub shape: &'a [u8],
+}
+
+/// D36 (the XO's lever, 7 November 2026): what a PutObject's view primes, so the step-6 re-read of its carried guard
+/// pairs ([`HeldSnapshot::guards_current`]) costs no round trip of its own. Only a cache, as [`ObjectPrime`]: every value
+/// is still read and checked by `guards_current` after admission, in this one snapshot (SEAM-14 INV-AUZ-29).
+#[derive(Clone, Copy, Debug)]
+pub struct GuardPrime<'a> {
+    /// The guard pairs the `Dispatch` carries, re-read after admission.
+    pub guards: &'a PolicyGuardSet,
+    /// The process's memory of which `0x08` key each credential's `0x45` index named last (keys only, never values), so
+    /// that key joins the first round too.
+    pub hints: Option<&'a Arc<GetHints>>,
 }
 
 /// S6.11 A: at most this many distinct keys are remembered for one object (a single-record object's GET reads about
@@ -344,6 +356,7 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
     object: Option<ObjectPrime<'_>>,
+    put: Option<GuardPrime<'_>>,
 ) -> Result<(ExecFacts, HeldSnapshot), MdError> {
     // before the TSO, so the hold bound is never later than the snapshot's real age allows
     let opened = Instant::now();
@@ -380,9 +393,9 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
     let mut raw = Prefetch::new(raw);
     let bucket_key = bucket.map(|id| BucketRecordKey { bucket: id }.encode_in(scope));
     let bucket_key: Vec<Vec<u8>> = bucket_key.into_iter().filter_map(Result::ok).collect();
-    match (has_ns, bucket, object) {
+    match (has_ns, bucket, object, put) {
         // S6.11: the view's records, the guards and the object's records in two batch rounds, not one read each
-        (true, Some(b), Some(o)) => {
+        (true, Some(b), Some(o), _) => {
             let guard_keys: Vec<PolicyGuardKey> = o
                 .guards
                 .map(|g| g.pairs().map(|(k, _)| k.clone()).collect())
@@ -402,10 +415,69 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
                 remember_reads(&mut raw, h, head_key, lease);
             }
         }
+        // D36: a PutObject's view and its carried guards in one batch round (two on a credential's first PUT)
+        (true, _, None, Some(p)) => prime_put_view(&mut raw, scope, bucket_key, p).await?,
         _ => prime_view(&mut raw, scope, bucket_key, has_ns).await?,
     }
     let facts = facts_in(&mut raw, stand_ins, scope, bucket).await?;
     Ok((facts, HeldSnapshot { raw, ts, opened }))
+}
+
+/// D36 (the XO's lever, 7 November 2026): a PutObject's view records (the BucketRecord and NsPolicy stripe 0) and the
+/// keys `guards_current` reads for its carried pairs, in the view's batch rounds. The probe of booking #29 timed the
+/// re-read's own two rounds at 1.01 ms each (p50, x86 bed), the whole of its 2.02 ms.
+/// - Round 1: the view's keys, every pair's first key (`guard_first_keys`) and, per `Credential(c)`, the `0x08` key its
+///   `0x45` index named last time (`hints`).
+/// - Round 2, only when a credential's `0x08` key was not in round 1 (its first PUT in this process, a moved index, a
+///   forgotten hint): that key, named by the `0x45` value read in round 1 (`guard_second_keys`).
+///
+/// A cache only: `guards_current` reads and checks every value afterwards, in this snapshot. A hint names a key, never a
+/// value, and only a key under `scope`'s own header is used ([`hinted_keys`]); a wrong one costs an unused key in round 1
+/// and the round 2 it would have made anyway.
+pub(crate) async fn prime_put_view<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    mut first: Vec<Vec<u8>>,
+    p: GuardPrime<'_>,
+) -> Result<(), MdError> {
+    let keys: Vec<PolicyGuardKey> = p.guards.pairs().map(|(k, _)| k.clone()).collect();
+    let indexes: Vec<(PolicyGuardKey, Vec<u8>)> = keys
+        .iter()
+        .filter_map(|k| match k {
+            PolicyGuardKey::Credential { credential } => S3CredentialByIdKey {
+                credential: *credential,
+            }
+            .encode_in(scope)
+            .ok()
+            .map(|i| (k.clone(), i)),
+            _ => None,
+        })
+        .collect();
+    first.push(
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        }
+        .encode_in(scope)?,
+    );
+    first.extend(guard_first_keys(scope, &keys));
+    if let Some(h) = p.hints {
+        for (_, index) in &indexes {
+            first.extend(hinted_keys(h, scope, index)?);
+        }
+    }
+    snap.prime(first, MIXED_VALUE_MAX).await?;
+    // from the cache: the 0x45 rows were read in round 1; a hinted 0x08 key already cached makes round 2 empty
+    let mut second = Vec::new();
+    for (k, index) in &indexes {
+        let named = guard_second_keys(snap, scope, core::slice::from_ref(k)).await;
+        if let Some(h) = p.hints {
+            // keys only; an index that names nothing (absent, malformed) forgets its hint
+            h.put(index.clone(), Some(named.clone()));
+        }
+        second.extend(named);
+    }
+    snap.prime(second, MIXED_VALUE_MAX).await
 }
 
 /// S6.11: the view's records (the BucketRecord, and NsPolicy stripe 0 when the scope has a stand-in) in one batch round.

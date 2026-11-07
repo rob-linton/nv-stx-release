@@ -1725,8 +1725,8 @@ ReadPolicyState answer. TTL 2 s; at most 1,024 slots, keyed on endpoint id and g
 generation, and bucket name; one answer per policy stripe. This is sound because their ResolveRead rechecks the
 decision's policy generation and every guard pair in the snapshot it resolves from (SEAM-03 §3.16 item (f),
 AUZ_POLICY_CHANGED, fail closed). On AUZ_POLICY_CHANGED, or on any refusal decided from a cached answer, the lb drops
-the slot and runs authz once more, uncached; only that fresh decision may refuse. No other operation reads the cache.
-INV-AUZ-29.
+the slot and runs authz once more, uncached; only that fresh decision may refuse. No operation other than those named
+here reads the cache. INV-AUZ-29.
 
 [PROPOSED] (1.0, D37 item C (b) step 2) PutObject also reads the cache. That is sound because storage step 6 rereads the
 PUT `Dispatch`'s carried guard pairs and compares its policy generation, in the snapshot it admits the `Dispatch` from
@@ -1734,6 +1734,9 @@ PUT `Dispatch`'s carried guard pairs and compares its policy generation, in the 
 `AUZ_STALE_GENERATION` (`STALE_GENERATION`), before `Accepted`, so no body byte has been read and no `100 Continue` sent.
 - On that refusal of a PUT decided from a cached answer, the lb drops the bucket's slots and runs authz once more,
   uncached. A cache miss still takes §3.12's hinted #2.
+- (1.0, D36) Storage admission's refusal of the cached decision's view, a moved namespace epoch or profile
+  (`STALE_GENERATION` with SEAM-08's interim `DM_STALE_GENERATION`), also comes before `Accepted` and is handled the same
+  way: the decision is old, not wrong, and the fresh one reads the current view.
 - The lb relays the PUT again only if that fresh decision allows, and only once. A second stale refusal is the answer.
 - A stale refusal after `Accepted` (the publication re-run) is never re-decided.
 - Freshness never rests on the lb's cache, so the same holds for two lbs and across an lb restart: storage checks every
