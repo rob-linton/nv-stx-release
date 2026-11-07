@@ -50,7 +50,7 @@ use zeroize::Zeroizing;
 
 use super::authn::GrantFacts;
 use super::authz::{self, Decided};
-use super::exec::{DispatchParts, ExecClient, GetOut, INLINE_WINDOW};
+use super::exec::{DispatchParts, ExecClient, GetOut, INLINE_WINDOW, PutMetadata};
 use super::relay::{
     Relay, VALIDATED_FRAMING_LENGTH, domain, envelope_scope, evidence, exec_err, issue_object, pins,
 };
@@ -553,6 +553,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 key_bytes.to_vec(),
                 len,
                 *generation.as_bytes(),
+                // a copy's metadata (the source's under COPY, the request's under REPLACE) arrives with nv-stx8's
+                // store half; until then a copy carries none, as before
+                PutMetadata::default(),
             )
             .await
             .map_err(exec_err)?;

@@ -58,7 +58,7 @@ use zeroize::Zeroizing;
 use super::Pipeline;
 use super::authz::Decided;
 use super::exec::{
-    BODY_IDLE, DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW, PutStream,
+    BODY_IDLE, DispatchParts, ExecClient, ExecFail, GetOut, INLINE_WINDOW, PutMetadata, PutStream,
 };
 use crate::meta::MetaHeader;
 use crate::serve::respond::Entropy;
@@ -999,6 +999,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Some((validator, body_left(&r)?))
             }
         };
+        // the client's Content-Type and x-amz-meta-*, as CP-021 parsed and bounded them (PutTarget fields 5 and 6)
+        let metadata = match &normalized.args {
+            OperationArgs::PutObject(p) => PutMetadata::from_args(p),
+            _ => PutMetadata::default(),
+        };
         let begun = exec
             .begin_put(
                 &eh,
@@ -1007,6 +1012,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 key_bytes.to_vec(),
                 declared,
                 *generation.as_bytes(),
+                metadata,
             )
             .await;
         let mut put = match begun {
