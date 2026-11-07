@@ -333,7 +333,12 @@ pub(crate) async fn build(
     let endpoints = cfg.pd_endpoints.iter().map(ToString::to_string).collect();
     let store = match tokio::time::timeout(
         PD_CONNECT_TIMEOUT,
-        TikvAuthority::connect(endpoints, &tls, TIKV_REQUEST_TIMEOUT),
+        TikvAuthority::connect(
+            endpoints,
+            &tls,
+            TIKV_REQUEST_TIMEOUT,
+            cfg.tikv_connections_per_store,
+        ),
     )
     .await
     {
