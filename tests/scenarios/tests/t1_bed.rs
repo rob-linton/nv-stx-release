@@ -596,7 +596,7 @@ class T:
     def run(self, h, argv, timeout=0, env=None): return 0, '', ''
     def put(self, *a): pass
     def get(self, *a): pass
-def go(arms, cap_in_get, cap_min=90, cap_start=None):
+def go(arms, cap_in_get, cap_min=100, cap_start=None):
     cfg = {'hosts': {'storage': {'alias': 'l'}, 'client': {'alias': 'l'}}, 'outbox': os.path.join(d, 'ob'),
            'run_dir': d, 'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': arms,
            'step_p': True, 'cap_min': cap_min}
@@ -623,9 +623,9 @@ except ValueError as e:
     future = str(e)
 print(json.dumps({'preserve': go(['minio', 'nvstx'], False), 'minio_only': go(['minio'], False),
                   'deny': go(['minio', 'nvstx'], True),
-                  'fits_90': go(['minio', 'nvstx'], False, cap_min=90),
-                  'late_90': go(['minio', 'nvstx'], False, cap_min=90, cap_start=-1200.0),
-                  'short_75': go(['minio', 'nvstx'], False, cap_min=75), 'future': future}))"#;
+                  'fits_100': go(['minio', 'nvstx'], False, cap_min=100),
+                  'late_100': go(['minio', 'nvstx'], False, cap_min=100, cap_start=-1200.0),
+                  'short_90': go(['minio', 'nvstx'], False, cap_min=90), 'future': future}))"#;
     let r = py(&code.replace("D_PATH", &format!("{d:?}")));
     let m = 64 << 20;
     let p = &r["preserve"];
@@ -665,27 +665,27 @@ print(json.dumps({'preserve': go(['minio', 'nvstx'], False), 'minio_only': go(['
             .contains(&json!("cap watchdog")),
         "{r}"
     );
-    // Feasibility: §4's work (L 2 + (GET 11.6 + a GET re-run 11.6) × 2 + PUT 19.3 = 67.7 min) above the 20 min
-    // closing reserve. The re-run is budgeted since the Step P session of 7 Nov 2026, whose MinIO GET re-run left no
-    // time for the nv-stx PUT.
-    // PRESERVE: a 90 min cap counted from the driver's start leaves 70 min, so Step P runs.
-    assert_eq!(r["fits_90"]["calls"].as_array().unwrap().len(), 4, "{r}");
-    assert_eq!(r["fits_90"]["nodata"], Value::Null, "{r}");
-    // DENY: the same cap counted from a launch 20 min earlier (`cap_start_unix`) leaves 50 min, and a 75 min cap from
-    // the driver's start leaves 55: nothing timed runs, and the session is NoData with the figures.
-    for k in ["late_90", "short_75"] {
+    // Feasibility: §4's work (L 2 + (an arm's own steps 4.7 + GET 11.6 + a GET re-run 11.6) × 2 + PUT 19.3 = 77.1 min)
+    // above the 20 min closing reserve. The re-run and the per-arm steps are budgeted since the Step P session of
+    // 7 Nov 2026, whose MinIO GET re-run left no time for the nv-stx PUT.
+    // PRESERVE: a 100 min cap counted from the driver's start leaves 80 min, so Step P runs.
+    assert_eq!(r["fits_100"]["calls"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["fits_100"]["nodata"], Value::Null, "{r}");
+    // DENY: the same cap counted from a launch 20 min earlier (`cap_start_unix`) leaves 60 min, and a 90 min cap from
+    // the driver's start leaves 70: nothing timed runs, and the session is NoData with the figures.
+    for k in ["late_100", "short_90"] {
         assert_eq!(r[k]["calls"], json!([]), "{k}: {r}");
         let why = r[k]["nodata"].as_str().unwrap_or_default();
         assert!(
-            why.starts_with("Step P does not fit the cap") && why.contains("67.7 min needed"),
+            why.starts_with("Step P does not fit the cap") && why.contains("77.1 min needed"),
             "{k}: {r}"
         );
     }
     assert!(
-        r["late_90"]["nodata"]
+        r["late_100"]["nodata"]
             .as_str()
             .unwrap()
-            .contains("50.0 min left"),
+            .contains("60.0 min left"),
         "{r}"
     );
     // A cap start in the future would lengthen the cap: refused.
