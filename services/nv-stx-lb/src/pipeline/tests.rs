@@ -5374,6 +5374,38 @@ fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints
         assert_eq!(a.stage, Stage::Parse, "{what}");
         assert!(d.seen.lock().unwrap().is_empty(), "{what}: no META call");
     }
+    // `x-amz-copy-source-if-match` (aws-cli sends the source's ETag on every part): PRESERVE the source's own ETag is
+    // authorized; DENY another is 412 against the version pinned, before any transfer
+    let with_if_match = |etag: &str| {
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own/dst",
+            "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/own/src"),
+                ("x-amz-copy-source-range", "bytes=0-4"),
+                ("x-amz-copy-source-if-match", etag),
+            ],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let (a, _) = one(
+        "p-part-copy-if",
+        world().serving_plan(),
+        with_if_match(double::PLAN_ETAG),
+    );
+    assert_authorized(&a, "the source's own ETag");
+    let (a, _) = one(
+        "p-part-copy-if-412",
+        world().serving_plan(),
+        with_if_match("\"0123456789abcdef0123456789abcdee\""),
+    );
+    assert_refused(&a, 412, "PreconditionFailed", "another ETag");
+    assert_eq!(a.code, nv_stx_errors::io::IO_PRECONDITION_FAILED);
 }
 
 /// CopyObject's source counts only when signed (XO, #818; SEAM-07 INV-S3-02). DENY: a validly signed copy whose

@@ -588,7 +588,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         // S4.6: UploadPartCopy's part, source form, range form and refused headers, before any lookup
         let part_copy = if p.op() == S3OperationId::UploadPartCopy {
             match nv_stx_cp_021_s3::adapter::upload_part_copy_args(&p) {
-                Ok(pc) => Some(pc),
+                // boxed: it is held across every await of the request future, which clippy bounds
+                Ok(pc) => Some(Box::new(pc)),
                 Err(e) => return fail(e, Stage::Parse),
             }
         } else {
@@ -786,7 +787,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         // 6b'. UploadPartCopy (S4.6): the same two decisions (source read, the upload's write), then a ranged GET and
         // an UploadPart of its own
-        if let Some(pc) = part_copy.as_ref() {
+        if let Some(pc) = part_copy.as_deref() {
             let c = copy::Copy {
                 p: &p,
                 endpoint: &ep.binding,

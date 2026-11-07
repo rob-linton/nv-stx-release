@@ -654,6 +654,9 @@ pub struct PartCopy {
     /// `x-amz-copy-source-range`, as the inclusive `(first, last)` bytes; `None`: the whole source. Checked against the
     /// source's length only once the lb has resolved it.
     pub range: Option<(u64, u64)>,
+    /// `x-amz-copy-source-if-match`: the source's ETag the client read (aws-cli sends it on every part, so the parts
+    /// come from one version); the lb compares it with the resolved source's, `412` on a mismatch.
+    pub if_match: Option<IfMatch>,
     /// The part number, 1-10,000.
     pub part_number: u16,
     /// The upload.
@@ -663,9 +666,10 @@ pub struct PartCopy {
 /// UploadPartCopy's checks (S4.6, pilot), the lb op gate's oracle for it (it is never normalized). Before any lookup: a
 /// valid destination, its `uploadId` and `partNumber`, no request body, no header this version cannot honour, a copy
 /// source of the one form §3.16 admits and, if present, a signed `x-amz-copy-source-range` of the form `bytes=a-b`
-/// with `a ≤ b`. Refused `501` (`S3_HEADER_UNSUPPORTED`), never ignored (SEAM-07 INV-S3-22): every other
-/// `x-amz-copy-source-*` (conditions, customer keys), `x-amz-meta-*`, `Content-MD5`, a metadata or tagging directive, a
-/// storage class, and every header a PUT refuses.
+/// with `a ≤ b`, and a signed `x-amz-copy-source-if-match` (parsed as `If-Match`; the lb compares it with the source).
+/// Refused `501` (`S3_HEADER_UNSUPPORTED`), never ignored (SEAM-07 INV-S3-22): every other `x-amz-copy-source-*`
+/// (the other conditions, customer keys), `x-amz-meta-*`, `Content-MD5`, a metadata or tagging directive, a storage
+/// class, and every header a PUT refuses.
 ///
 /// # Errors
 /// As [`copy_object_args`], plus [`upload_id`]'s and `S3_URI_INVALID` for a part number outside 1-10,000;
@@ -713,19 +717,25 @@ pub fn upload_part_copy_args(req: &ParsedRequest<'_>) -> Result<PartCopy, S3Erro
         }
         Err(()) => return Err(fail(dm::DM_RANGE_INVALID)),
     };
+    let if_match = if_match_header(req, b"x-amz-copy-source-if-match")?;
+    if if_match.is_some() && !auth.is_signed(b"x-amz-copy-source-if-match") {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
     Ok(PartCopy {
         source,
         range,
+        if_match,
         part_number,
         upload,
     })
 }
 
-/// The copy headers an UploadPartCopy does not serve: every `x-amz-copy-source-*` but the range, the metadata a part
-/// cannot carry, the directives, and a storage class (a part has none of its own).
+/// The copy headers an UploadPartCopy does not serve: every `x-amz-copy-source-*` but the range and `if-match`, the
+/// metadata a part cannot carry, the directives, and a storage class (a part has none of its own).
 fn part_copy_header_unsupported(name: &[u8]) -> bool {
     (starts_with_ci(name, b"x-amz-copy-source-")
-        && !name.eq_ignore_ascii_case(b"x-amz-copy-source-range"))
+        && !name.eq_ignore_ascii_case(b"x-amz-copy-source-range")
+        && !name.eq_ignore_ascii_case(b"x-amz-copy-source-if-match"))
         || starts_with_ci(name, b"x-amz-meta-")
         || name.eq_ignore_ascii_case(b"content-md5")
         || name.eq_ignore_ascii_case(b"x-amz-metadata-directive")
@@ -981,8 +991,14 @@ fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
 /// `W/"x"`) or, leniently, bare. Absent: `None`. Anything else, an empty list or a repeated header included, is a 501:
 /// a precondition that cannot be read is never dropped, so the request is never served unconditionally.
 fn if_match(req: &ParsedRequest<'_>) -> Result<Option<IfMatch>, S3Error> {
+    if_match_header(req, b"if-match")
+}
+
+/// [`if_match`] of header `name` (`If-Match`, or an UploadPartCopy's `x-amz-copy-source-if-match`, which S3 compares
+/// with the source's ETag the same way).
+fn if_match_header(req: &ParsedRequest<'_>, name: &[u8]) -> Result<Option<IfMatch>, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
-    let v = match single(req.headers(), b"if-match") {
+    let v = match single(req.headers(), name) {
         Ok(None) => return Ok(None),
         Ok(Some(v)) => v,
         Err(()) => return Err(unsupported()),

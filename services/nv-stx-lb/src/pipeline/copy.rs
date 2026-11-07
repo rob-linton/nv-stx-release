@@ -227,6 +227,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await
             .map_err(at(Stage::Relay))?;
         let total = plan.logical_length;
+        // per SEAM-07 §3.11, the source condition is checked against the version pinned, before any transfer
+        if pc.if_match.as_ref().is_some_and(|m| !m.matches(&plan.etag)) {
+            return Err((S3Error::code(io::IO_PRECONDITION_FAILED), Stage::Relay));
+        }
         // per SEAM-07 §3.11, the range resolves against the pinned version's length, unsatisfiable before any transfer
         let (first, end) = match pc.range {
             None => (0, total),
