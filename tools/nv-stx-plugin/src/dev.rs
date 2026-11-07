@@ -298,7 +298,9 @@ fn hex(b: &[u8]) -> String {
 /// (a path that must not exist yet; mode 0600) and answers each `nvpv/1` session of `nv-stx.dev-gate.v1` from a bed's
 /// nv-stx-storage built with `dev-gate` (SEAM-16 §3.19.5). Once listening it prints one JSON line with the `label`, the
 /// `socket`, the worker's `release_digest` and the `provider_uid`, the values storage's `[dev_gate]` table takes. It
-/// serves until killed; the worker dies with it (parent death). Local development, never isolation evidence.
+/// serves until killed. Each session runs on its own thread and its own worker, which dies with the session (parent
+/// death), so storage's `put.admit` session and its `object.committed` session never wait on each other. Local
+/// development, never isolation evidence.
 #[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
 fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
     use std::io::Write;
@@ -310,7 +312,11 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
     let exe = worker_exe(a)?;
     let scratch = make_scratch()?;
     let served = (|| {
-        let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
+        // a first launch proves the worker starts and gives the ready line its digest; each session then runs on a
+        // worker of its own (below), so this one is stopped once the digest is read
+        let worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
+        let digest = worker.digest();
+        drop(worker);
         // bind refuses a path that exists, so an old socket or another file is never replaced, and only a socket this
         // call bound is removed when it stops
         let listener = UnixListener::bind(sock).map_err(|e| Failure::io(sock, &e))?;
@@ -320,7 +326,7 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
         let ready = json!({
             "label": LOCAL_DEV_LABEL,
             "socket": sock.display().to_string(),
-            "release_digest": hex(&worker.digest()),
+            "release_digest": hex(&digest),
             "provider_uid": local_dev::serve_uid(),
             "worker": exe.display().to_string(),
         });
@@ -330,23 +336,49 @@ fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
             .map_err(|e| Failure::internal(format!("stdout: {e}")))?;
         drop(out);
         for stream in listener.incoming() {
-            let mut stream = match stream {
+            let stream = match stream {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("nv-stx-plugin dev --serve: accept failed: {e}");
                     continue;
                 }
             };
-            // one host session at a time, on the one worker
-            match local_dev::serve_dev_gate(&mut stream, &mut worker) {
-                Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
-                Err(e) => eprintln!("nv-stx-plugin dev --serve: session failed: {e:?}"),
+            // WP-D1-07 task 5 slice 2 (the XO's condition): every host session runs on its own thread and worker, so
+            // a slow or wedged object.committed observer holds only its own session, never put.admit's
+            let exe = exe.clone();
+            let spawned = std::thread::Builder::new()
+                .name("dev-serve-session".to_owned())
+                .spawn(move || serve_session(&exe, stream));
+            if let Err(e) = spawned {
+                eprintln!("nv-stx-plugin dev --serve: session thread failed: {e}");
             }
         }
         Err::<Value, _>(Failure::internal("the listener stopped"))
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     served
+}
+
+/// One host session of `dev --serve`, on a worker launched for it (its scratch directory its own, removed after). The
+/// worker is launched from this thread, so it dies with the session; a launch that fails closes the stream unanswered,
+/// and the host's gate fails closed (SEAM-16 INV-EXT-18).
+#[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
+fn serve_session(exe: &Path, mut stream: std::os::unix::net::UnixStream) {
+    let scratch = match make_scratch() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("nv-stx-plugin dev --serve: session scratch failed: {e:?}");
+            return;
+        }
+    };
+    match local_dev::launch(exe, &scratch) {
+        Ok(mut worker) => match local_dev::serve_dev_gate(&mut stream, &mut worker) {
+            Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
+            Err(e) => eprintln!("nv-stx-plugin dev --serve: session failed: {e:?}"),
+        },
+        Err(e) => eprintln!("nv-stx-plugin dev --serve: session worker failed to launch: {e:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
 }
 
 /// Runs `dev --invoke`: the report names the hook, the outcome, the worker's exit and the label. A `Continue` or a

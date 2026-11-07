@@ -50,7 +50,8 @@ use super::*;
 const P: u16 = 5;
 const BUCKET: u8 = 0x14;
 
-fn block_on<F: Future>(f: F) -> F::Output {
+// the double and its context builder are shared with the object.committed feed's run tests (`committed_feed/tests.rs`)
+pub(crate) fn block_on<F: Future>(f: F) -> F::Output {
     let mut f = pin!(f);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
@@ -60,7 +61,7 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+pub(crate) fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
     b[15] = n;
     TypedId::from_bytes(b).unwrap()
@@ -74,7 +75,7 @@ fn ns() -> NamespaceScope {
 }
 
 /// A kernel-minted PUT context (the `windows` tests' builder), whose scope the sealer's maintenance scope copies.
-fn ctx() -> Arc<RequestContext> {
+pub(crate) fn ctx() -> Arc<RequestContext> {
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
         role: ServiceRole::Storage,
@@ -147,7 +148,7 @@ fn ctx() -> Arc<RequestContext> {
     mint_request_context(&authority, &service, parts).unwrap()
 }
 
-fn bucket() -> BucketId {
+pub(crate) fn bucket() -> BucketId {
     tid(BUCKET)
 }
 
@@ -181,9 +182,9 @@ type Outbox = BTreeMap<(u16, u64), (OutboxEventKey, OutboxEvent)>;
 
 /// key bytes -> (revision, body); the outbox by `(partition, order)`; transaction counters.
 #[derive(Default)]
-struct Mem {
-    rows: Mutex<Rows>,
-    outbox: Mutex<Outbox>,
+pub(crate) struct Mem {
+    pub(crate) rows: Mutex<Rows>,
+    pub(crate) outbox: Mutex<Outbox>,
     begins: AtomicUsize,
     commits: AtomicUsize,
     rollbacks: AtomicUsize,
@@ -195,14 +196,14 @@ impl Mem {
         let (k, e) = event(p, order);
         self.outbox.lock().unwrap().insert((p, order), (k, e));
     }
-    fn counts(&self) -> (usize, usize, usize) {
+    pub(crate) fn counts(&self) -> (usize, usize, usize) {
         (
             self.begins.swap(0, Ordering::SeqCst),
             self.commits.swap(0, Ordering::SeqCst),
             self.rollbacks.swap(0, Ordering::SeqCst),
         )
     }
-    fn get<R: Record>(&self, s: &MetadataScope, k: &R::Key) -> Option<R> {
+    pub(crate) fn get<R: Record>(&self, s: &MetadataScope, k: &R::Key) -> Option<R> {
         let key = k.encode(s).unwrap();
         self.rows
             .lock()
@@ -213,7 +214,7 @@ impl Mem {
 }
 
 /// The double never opens a read snapshot (the sealer reads only in its transaction).
-struct NoSnap(MetadataScope);
+pub(crate) struct NoSnap(MetadataScope);
 
 impl ReadSnapshot for NoSnap {
     fn scope(&self) -> &MetadataScope {
@@ -230,7 +231,7 @@ impl ReadSnapshot for NoSnap {
     }
 }
 
-struct MemTxn<'a> {
+pub(crate) struct MemTxn<'a> {
     mem: &'a Mem,
     scope: MetadataScope,
     reads: Vec<(Vec<u8>, Option<u64>)>,
@@ -410,7 +411,7 @@ impl GuardedTxn for MemTxn<'_> {
     }
 }
 
-fn scope(c: &RequestContext) -> MetadataScope {
+pub(crate) fn scope(c: &RequestContext) -> MetadataScope {
     MetadataScope::for_maintenance(c, Deadline::after(Instant::now(), STEP_DEADLINE))
 }
 

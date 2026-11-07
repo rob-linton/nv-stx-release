@@ -50,6 +50,7 @@ use nv_stx_types::id::{CommitId, IdEntropy};
 
 use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
+use super::committed_feed::CommittedFeed;
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::put::{Publish, PutAnswer, PutExec, PutRefused, Reconciled};
@@ -162,12 +163,15 @@ fn failure(status: RpcStatus, code: ErrorCode) -> PutFailure {
 /// commit transaction, and a crash before the handoff leaves that version's records `Protected`, the named residual).
 /// With [`Failpoints`], a key armed at a W6 failpoint leaves its commit undetermined (bed evidence only). With an
 /// [`AuditSealer`], a committed publication queues the outbox partition of its T1 event for sealing (WP-D0-11 (e)
-/// slice 2c-2; nothing is added to the commit).
+/// slice 2c-2; nothing is added to the commit). With a [`CommittedFeed`] (WP-D1-07 task 5 slice 2), the publication
+/// also writes its `object.committed` outbox event (one more key in the same emit), and its partition is queued for
+/// delivery after the commit.
 pub(crate) struct MdPublisher<'a, Md>(
     pub(crate) &'a Md,
     pub(crate) Option<(&'a Reclaimer, [u8; 16])>,
     pub(crate) Option<&'a Failpoints>,
     pub(crate) Option<&'a AuditSealer>,
+    pub(crate) Option<&'a CommittedFeed>,
 );
 
 impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
@@ -176,13 +180,37 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         if let Some(p @ W6::BeforeCommit) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
+        // WP-D1-07 task 5 slice 2: with a feed, the version's object.committed event commits with it (its ID drawn
+        // here, before the transaction; no ID refuses the PUT rather than publish it without its event)
+        let with_event;
+        let req = match self.4 {
+            Some(feed) => {
+                let Some(id) = feed.event_id() else {
+                    return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+                };
+                with_event = PublishRequest {
+                    committed_event_id: Some(id),
+                    ..req.clone()
+                };
+                &with_event
+            }
+            None => req,
+        };
         let t = super::spans::Timer::start();
         let out = publication::publish(self.0, req).await;
         t.end("cp019.publish", out.is_ok());
         if let (Some(sealer), Err(e)) = (self.3, &out) {
             sealer.publish_failed(req.ctx, req.put.bucket, e);
         }
+        if let (Some(feed), Err(e)) = (self.4, &out) {
+            feed.publish_failed(req.ctx, req.put.bucket, e);
+        }
         let out = out?;
+        if let (Some(feed), Some(at)) = (self.4, out.audit) {
+            // the event is in the audit event's partition; queued before the W6 failpoint, as a lost reply still
+            // committed it
+            feed.committed(req.ctx, req.put.bucket, at.partition);
+        }
         if let Some(p @ W6::AfterCommitBeforeReply) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
@@ -224,6 +252,9 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
                     // slice 2c-2: the lost answer named no outbox position, so every partition is queued
                     if let Some(sealer) = self.3 {
                         sealer.committed_somewhere(ctx, put.bucket);
+                    }
+                    if let Some(feed) = self.4 {
+                        feed.committed_somewhere(ctx, put.bucket);
                     }
                     // WP-D0-13 task 6: a lost answer loses no handoff (it committed with the overwrite); the namespace
                     // is noted so CP-017's consumer reads it

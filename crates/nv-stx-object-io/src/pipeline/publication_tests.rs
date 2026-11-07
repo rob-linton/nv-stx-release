@@ -734,6 +734,7 @@ impl Case {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
         }
     }
 }
@@ -798,6 +799,62 @@ pub(crate) fn handoffs(
         }
     }
     out
+}
+
+/// WP-D1-07 task 5 slice 2: every `object.committed` event in the outbox, as (partition, commit order, payload), read
+/// back through SEAM-03's outbox codec and the payload's own decoder; other classes are skipped.
+fn committed_events(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Vec<(u16, u64, crate::pipeline::committed_event::Committed)> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope(ctx), p, 0).unwrap();
+        for (k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            if ev.r#type == "nvstx.object.committed.v1" {
+                let order = u64::from_be_bytes(k[k.len() - 24..k.len() - 16].try_into().unwrap());
+                out.push((
+                    p,
+                    order,
+                    crate::pipeline::committed_event::Committed::decode(&ev.data).unwrap(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// WP-D1-07 task 5 slice 2 (SEAM-05 §3.28, W6): a publication that names an `object.committed` event ID writes the event
+/// in its own transaction, in the audit event's partition at the next commit order, decoding to this version; one
+/// that names none (every node without a consumer) writes none.
+#[test]
+fn object_committed_commits_with_the_version_only_when_named() {
+    let ctx = context();
+    let c = Case::new(0x11, 0x61, &[4096, 100]);
+    let none = Mem::default();
+    run(&none, &ctx, &c).unwrap();
+    assert!(committed_events(&none, &ctx).is_empty());
+
+    let md = Mem::default();
+    let mut req = c.req(&ctx);
+    req.committed_event_id = Some(nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap());
+    let out = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    let at = out.audit.unwrap();
+    let want = crate::pipeline::committed_event::Committed {
+        bucket: c.put.bucket,
+        key: c.put.key.clone(),
+        generation: c.put.generation,
+        commit_id: c.commit,
+        version_seq: out.version_seq,
+        length: 4196,
+    };
+    assert_eq!(
+        committed_events(&md, &ctx),
+        vec![(at.partition, at.commit_order + 1, want)]
+    );
 }
 
 /// Resolves the current version of [`KEY`] as the X5-c3 GET does: one read snapshot, `ReadSnapshot::resolve`.

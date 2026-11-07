@@ -69,6 +69,9 @@ use nv_stx_types::{Cbe, DomainError};
 pub(crate) mod audit_sealer;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod bed_authority;
+// WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod committed_feed;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool

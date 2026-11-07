@@ -518,6 +518,7 @@ fn publish_req<'a>(
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        committed_event_id: None,
     }
 }
 
@@ -1222,6 +1223,7 @@ async fn preserve_complete_then_get_round_trip() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
         };
         commit_part(
             &md,
@@ -1445,6 +1447,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
         },
     )
     .await
@@ -1606,6 +1609,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        committed_event_id: None,
     };
     let page = |md: &Mem, c: &ChunkIds| {
         read::<ManifestPageBody>(
@@ -1717,6 +1721,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
         },
     ))
     .unwrap();
@@ -1779,6 +1784,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
     )
@@ -1820,6 +1826,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
         },
     )
     .await
@@ -1929,6 +1936,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
             ..publish_req(&ctx, &put, &ready, &v)
         },
     ))
@@ -1949,6 +1957,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
             ..publish_req(&ctx, &small, &r, &v)
         },
     ))
@@ -2050,6 +2059,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        committed_event_id: None,
     };
     let state = |md: &Mem, i: usize| {
         read::<RecordDirectoryEntry>(

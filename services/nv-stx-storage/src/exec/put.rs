@@ -1065,6 +1065,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 outbox_event_id,
                 handoff_event_id,
                 staged_event_id: None,
+                // a part is not a version: no object.committed
+                committed_event_id: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1105,6 +1107,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             outbox_event_id,
             handoff_event_id,
             staged_event_id,
+            // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
+            committed_event_id: None,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
