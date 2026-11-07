@@ -427,7 +427,7 @@ message ConBindingRemoved {
 // con.desired_state.updated: an administrator replaced a registered card's desired state (SEAM-23 §3.15.2; nv-stx3's
 // ruling, 8 November 2026): which revision replaced which, without a join to the console's record.
 message ConDesiredStateUpdated {
-  uint64 from_revision = 1;                     // the revision replaced; 0 (absent) on the first PUT
+  uint64 from_revision = 1;                     // the revision replaced; 0 = absent (first PUT); a revision is never 0
   uint64 to_revision = 2;                       // >= 1, > from_revision
 }
 

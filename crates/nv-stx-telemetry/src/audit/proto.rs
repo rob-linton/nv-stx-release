@@ -870,7 +870,7 @@ pub struct ConBindingActivated {
 /// `ConDesiredStateUpdated` (SEAM-23 §3.15.2): the revision replaced and the new one.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ConDesiredStateUpdated {
-    /// The revision replaced: 0 (absent) on the first PUT, else at least 1.
+    /// The revision replaced: 0 = absent (first PUT); a revision is never 0 (SEAM-18 §3.5 presence).
     #[prost(uint64, tag = "1")]
     pub from_revision: u64,
     /// At least 1 and greater than `from_revision`.
