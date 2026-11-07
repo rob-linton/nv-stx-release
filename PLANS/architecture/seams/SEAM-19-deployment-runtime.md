@@ -1057,10 +1057,13 @@ dedicated_card = false           # operator declaration required before `develop
 servo_owner = "platform"         # nv-stx never runs a clock servo; must match SEAM-26 clock/system owner (§3.25)
 ```
 
-[PROPOSED] The `node.toml` default is `preset = "empty-core@2"` (XO ruling (a), 7 November 2026). empty-core@2 is
+[PROPOSED] The `node.toml` default becomes `preset = "empty-core@2"` (XO ruling (a), 7 November 2026). empty-core@2 is
 empty-core@1's values bound to the fsp01 platform BOM r3 (card.part_number in the DMI product_sku form,
 900-9D3B6-00CV-AA0). empty-core@1 stays unchanged, bound to r2, and is still shipped (§5: a preset revision is
-immutable).
+immutable). The empty-core@2 preset file has shipped since #1008, but until lane nv-stx3's default flip (#1023)
+merges, main's compiled default (`nv-stx-config` bootstrap, revision 1) and the packaged
+`packaging/core/share/node.toml.example` still resolve `empty-core@1`, so a node.toml that names no preset gets
+empty-core@1 today.
 
 Layering (lowest to highest precedence) [PROPOSED]:
 
