@@ -7,8 +7,9 @@
 //! PROCESS: pilot (operator decision, 6 November 2026; plan-10x-pilot-speed A1): with no flag, `ci` runs
 //! [`PILOT_STEPS`] only: the builds, the tests, check-secrets, and the dependency guards that enforce the standing
 //! aws-lc-rs-only ruling (check-deps, cargo deny), plus check-seams (XO, 7 November 2026: #933 put an INV-WS-30 tag on
-//! main that no train step saw). The schema, layering, unsafe, codegen, coverage and evidence checks are no longer
-//! merge gates; `--all` or `--only <step>` still runs them.
+//! main that no train step saw), and `evidence validate` (XO, 8 November 2026: 331 CT-WS-40 errors reached main
+//! because no train step ran it; #1299). The schema, layering, unsafe, codegen, coverage and benchmark-definition
+//! checks are no longer merge gates; `--all` or `--only <step>` still runs them.
 
 use crate::deps::FUZZ_DENY;
 use crate::evidence::manifests_counted;
@@ -213,7 +214,8 @@ pub const STEPS: &[&str] = &[
 /// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
 /// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
 /// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
-/// evaluator in any build; XO GO, 6 November 2026). In [`STEPS`] order.
+/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026). In
+/// [`STEPS`] order.
 pub const PILOT_STEPS: &[&str] = &[
     "fmt",
     "clippy",
@@ -226,6 +228,7 @@ pub const PILOT_STEPS: &[&str] = &[
     "check-allow-all",
     "cargo deny fetch (advisory database)",
     "check-deps",
+    "evidence validate",
     "check-secrets",
     "cargo deny",
     "cargo deny (advisory canary)",
@@ -242,6 +245,7 @@ pub const PREFLIGHT_STEPS: &[&str] = &[
     "fmt",
     "check-seams",
     "check-allow-all",
+    "evidence validate",
     "check-secrets",
     "cargo deny",
     "cargo deny (plugins)",
@@ -1153,7 +1157,7 @@ mod tests {
         let mut got = pf.clone();
         got.sort_unstable();
         assert_eq!(got, want);
-        assert_eq!(pf.len(), 7, "the pilot's seven static steps");
+        assert_eq!(pf.len(), 8, "the pilot's eight static steps");
         assert!(pf.iter().all(|n| PILOT_STEPS.contains(n)), "{pf:?}");
         for c in COMPILE_STEPS {
             assert!(!pf.contains(c), "{c} compiles and is not a static step");
@@ -1264,7 +1268,8 @@ mod tests {
     }
 
     /// PROCESS: pilot: no flag runs exactly the builds, the tests, check-secrets, check-allow-all and the dependency
-    /// guards, in `STEPS` order, and none of the seam, schema, layering, unsafe, codegen, coverage or evidence checks;
+    /// guards, check-seams and evidence validate, in `STEPS` order, and none of the schema, layering, unsafe, codegen,
+    /// coverage or benchmark-definition checks;
     /// `--all` is every step; `--only` and `--preflight` keep their meaning; `--all` with either is refused.
     #[test]
     fn pilot_default_is_builds_tests_secrets_and_dependency_guards() {
@@ -1290,13 +1295,18 @@ mod tests {
             PREFLIGHT_STEPS.contains(&"check-seams"),
             "check-seams is in the static pre-flight set"
         );
+        // XO, 8 November 2026: evidence validate gates every train and the member pre-flight; 331 CT-WS-40 errors
+        // reached main because no train step ran it
+        assert!(
+            got.contains(&"evidence validate") && PREFLIGHT_STEPS.contains(&"evidence validate"),
+            "evidence validate is a pilot merge gate and a static pre-flight step"
+        );
         for gone in [
             "check-layers",
             "check-unsafe",
             "check-schemas",
             "codegen --check",
             "coverage-check",
-            "evidence validate",
             "evidence validate (benchmarks)",
             "verification manifest",
         ] {
