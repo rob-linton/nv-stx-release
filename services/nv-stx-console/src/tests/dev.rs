@@ -556,7 +556,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             (session_id, 2, BootstrapVerification::NotRequiredDevelopment)
         ]
     );
-    // SEAM-23 §3.20: no refused credential reached the journal (an oracle independent of the handler: the file's bytes)
+    // no refused credential reached the journal (SEAM-23 §3.20) (an oracle independent of the handler: the file's bytes)
     let journal = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
     for canary in [SSH_KEY_CANARY, SSH_PASSWORD_CANARY] {
         assert!(

@@ -1163,8 +1163,8 @@ pub(crate) async fn create_core_bootstrap(
     if !pdk(console) {
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
-    // SEAM-23 §3.20: a body with any field besides the record's (a key, a password, a token) is refused here, before
-    // the store is touched
+    // the bootstrap record stores no SSH credential (SEAM-23 §3.20): a body with any field besides the record's (a
+    // key, a password, a token) is refused here, before the store is touched
     let Some(req) = parse::<CoreBootstrapRequest>(body).filter(CoreBootstrapRequest::valid) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
