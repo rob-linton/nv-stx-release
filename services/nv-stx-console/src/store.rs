@@ -72,6 +72,17 @@ pub(crate) const REC_DEV_BUNDLE: u16 = 0xC009;
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
 pub(crate) const ROLE_PDK: u8 = 1;
+
+/// The `console_role` wire name of role byte `role` (SEAM-23: `production` | `pdk`). Only [`ROLE_PDK`] is `pdk`: any
+/// other byte reads as `production`, the role that never serves `/dev/v1`, so an unknown role is never presented as a
+/// development console. [`decode_identity`] admits only a PDK console today.
+pub(crate) fn role_name(role: u8) -> &'static str {
+    if role == ROLE_PDK {
+        "pdk"
+    } else {
+        "production"
+    }
+}
 /// The one role a console administrator holds in slice 1.
 pub(crate) const CONSOLE_ADMIN_ROLE: &str = "console.admin";
 

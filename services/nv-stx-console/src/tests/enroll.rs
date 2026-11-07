@@ -558,3 +558,145 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// One card's device authorization on a test console, polled by its redeem.
+struct Poller<'a> {
+    c: &'a tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    card: &'a Card,
+    /// `/v1/system/device-authorizations/{dz}`.
+    path: String,
+    dz: String,
+    device_code: String,
+}
+
+impl<'a> Poller<'a> {
+    /// `card`'s create, checked 201, with the stored console role (`pdk`, follow-up (c)).
+    async fn create(
+        c: &'a tokio_rustls::TlsConnector,
+        addr: SocketAddr,
+        card: &'a Card,
+        identity: &str,
+    ) -> Self {
+        let req = post(DEVICE_AUTHORIZATIONS, None, &card.create(identity, None));
+        let (st, body) = ask(c, addr, req).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v = val(&body);
+        assert_eq!(v["console_role"], "pdk", "the stored role: {body}");
+        let field = |k: &str| v[k].as_str().unwrap().to_owned();
+        let dz = field("device_authorization_id");
+        Self {
+            c,
+            addr,
+            card,
+            path: format!("{DEVICE_AUTHORIZATIONS}/{dz}"),
+            device_code: field("device_code"),
+            dz,
+        }
+    }
+
+    async fn send(&self, body: &serde_json::Value) -> (u16, String) {
+        let req = post(&format!("{}/redeem", self.path), None, body);
+        let (st, body) = ask(self.c, self.addr, req).await.unwrap();
+        (st, code(&body))
+    }
+
+    /// A redeem at `seq` with a valid proof: the status and the `detail_code`.
+    async fn poll(&self, seq: u64) -> (u16, String) {
+        self.send(&self.card.redeem(&self.dz, &self.device_code, seq))
+            .await
+    }
+
+    /// A redeem at `seq` whose proof signs something else: the `detail_code`.
+    async fn forged(&self, seq: u64) -> String {
+        let mut body = self.card.redeem(&self.dz, &self.device_code, seq);
+        body["pop"]["sig_b64"] = serde_json::json!(self.card.sign(b"forged"));
+        self.send(&body).await.1
+    }
+
+    /// The authorization's `state` as the administrator `admin` reads it.
+    async fn state(&self, admin: &str) -> String {
+        let (_, body) = ask(self.c, self.addr, get(&self.path, Some(admin)))
+            .await
+            .unwrap();
+        val(&body)["state"].as_str().unwrap_or_default().to_owned()
+    }
+}
+
+const DEVICE_AUTHORIZATIONS: &str = "/v1/system/device-authorizations";
+
+/// The console follow-ups (a) and (b) of nv-stx3's card tests (SEAM-23 §3.4.4, §3.4.6), and the redeem's
+/// `console_role` (c):
+/// - ALLOW: the first pending poll, and one after the 5 s interval, are `CON_AUTHORIZATION_PENDING`.
+/// - DENY: a pending poll inside the interval is 400 `CON_AUTHORIZATION_SLOW_DOWN`; a wrong proof inside it is refused
+///   and spends no slow_down; the third slow_down expires the authorization (410, and its state reads `expired`).
+/// - DENY: a denied authorization keeps the poll_seq of a denied poll, so its replay is `CON_REPLAY_REJECTED`, while
+///   a fresh poll_seq is still 403 `CON_AUTHORIZATION_DENIED`.
+#[test]
+fn a_poll_inside_the_interval_is_slow_down_three_expire_it_and_a_denied_poll_is_not_replayable() {
+    let d = scratch("slow-down");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = "localhost".to_owned();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (card, other) = (Card::new(), Card::new());
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+        let (_, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let p = Poller::create(&c, addr, &card, &identity).await;
+        let pending = (400, "CON_AUTHORIZATION_PENDING".to_owned());
+        let slow_down = (400, "CON_AUTHORIZATION_SLOW_DOWN".to_owned());
+        let expired = (410, "CON_AUTHORIZATION_EXPIRED".to_owned());
+
+        // ALLOW: the first poll is pending, and so is one after the 5 s interval
+        assert_eq!(p.poll(1).await, pending);
+        tokio::time::sleep(std::time::Duration::from_millis(5_200)).await;
+        assert_eq!(p.poll(2).await, pending);
+
+        // DENY: inside the interval it is slow_down; a wrong proof is refused before it and spends none
+        assert_eq!(p.poll(3).await, slow_down);
+        for seq in [4, 5, 6] {
+            assert_eq!(p.forged(seq).await, "ID_KEY_POSSESSION_FAILED");
+        }
+        assert_eq!(p.poll(4).await, slow_down);
+        assert_eq!(p.state(&admin).await, "pending");
+        // the third slow_down expires it
+        assert_eq!(p.poll(5).await, expired);
+        assert_eq!(p.state(&admin).await, "expired");
+        assert_eq!(p.poll(6).await, expired);
+
+        // DENY: a denied poll's poll_seq is kept, so replaying it is a replay, never a second denied answer
+        let q = Poller::create(&c, addr, &other, &identity).await;
+        let reason = serde_json::json!({"reason": "not one of ours"});
+        let deny = post(&format!("{}/deny", q.path), Some(&admin), &reason);
+        assert_eq!(ask(&c, addr, deny).await.unwrap().0, 200);
+        let denied = (403, "CON_AUTHORIZATION_DENIED".to_owned());
+        assert_eq!(q.poll(1).await, denied);
+        assert_eq!(q.poll(1).await.1, "CON_REPLAY_REJECTED");
+        assert_eq!(q.poll(2).await, denied);
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn only_the_pdk_role_byte_is_presented_as_pdk() {
+    use crate::store::{ROLE_PDK, role_name};
+    assert_eq!(role_name(ROLE_PDK), "pdk");
+    // DENY: the production byte and any unknown byte never read as a development console
+    for b in [0u8, 2, 0xFF] {
+        assert_eq!(role_name(b), "production", "{b}");
+    }
+}
