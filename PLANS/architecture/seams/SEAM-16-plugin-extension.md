@@ -2447,7 +2447,9 @@ machine:
   spawn nonce) and completes `HELLO` under the §3.12.1 peer check; a failed `HELLO` kills the worker.
 - Its one caller is `nv-stx-plugin dev --invoke <hook>` (SEAM-01 §3.6), which builds the project for the host and
   calls one metadata gate. Nothing is installed, bound, admitted or sent to a card, and no result of it is host,
-  integration, isolation or card evidence (INV-EXT-68). No service calls `launch`.
+  integration, isolation or card evidence (INV-EXT-68).
+- Both are compiled only under the `nv-stx-extension` feature `local-launch`, which only nv-stx-plugin enables;
+  check-layers refuses it on every other package, so no service can build a local-development plan (INV-EXT-01).
 
 ### 3.22 Configuration descriptors (PCFG): carriage, admission and callbacks
 

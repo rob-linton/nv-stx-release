@@ -497,6 +497,8 @@ pub fn check(ws: &Workspace, layers: &Layers) -> Findings {
     f.extend(check_core_plugin_boundary(ws, layers));
     // 4d. the provisional C ABI loader stays out of every artifact while OD-WS-04 is open (SEAM-16 CT-EXT-95)
     f.extend(check_cabi_prototype_absent(ws, layers));
+    // 4d'. the local-development launch is compiled only for nv-stx-plugin (SEAM-16 §3.21; SEAM-01 §3.6, 1.0)
+    f.extend(check_local_launch_confined(ws));
     // 4e. the attestation boundary: edges, features, identifiers and literals (INV-WS-62, CT-WS-63; SEAM-16 CT-EXT-92)
     f.extend(check_attestation_boundary(ws, layers));
     // 5. mint features, dev-only sealed features and kernel features
@@ -1672,6 +1674,57 @@ fn check_cabi_prototype_absent(ws: &Workspace, layers: &Layers) -> Findings {
                 f.err(format!(
                     "SEAM-16 CT-EXT-95: {} feature `{feat}` enables nv-stx-extension/{CABI_PROTOTYPE}; the \
                      provisional C ABI loader is test tooling while OD-WS-04 / OD-EXT-03 are open",
+                    p.name
+                ));
+            }
+        }
+    }
+    f
+}
+
+/// The feature of `nv-stx-extension` that compiles the local-development launch (SEAM-16 §3.21, SEAM-01 1.0).
+const LOCAL_LAUNCH: &str = "local-launch";
+/// The one package that may enable it (`dev --invoke`).
+const LOCAL_LAUNCH_HOLDER: &str = "nv-stx-plugin";
+
+/// SEAM-16 §3.21 "Local development launch" (SEAM-01 §3.6, 1.0): `SpawnPlan::local_dev` runs a worker with no
+/// namespace, mount, uid map or cgroup, so it is compiled only into nv-stx-plugin. No package but nv-stx-plugin
+/// enables `nv-stx-extension/local-launch`, on a normal or build edge or through a feature forward (`<dep>/…` or
+/// `<dep>?/…`, any dependency key), and no other feature of `nv-stx-extension` chains to it (the services enable
+/// `gate` and `full`). A dev-dependency edge is allowed: it never enters a release graph.
+fn check_local_launch_confined(ws: &Workspace) -> Findings {
+    let mut f = Findings::default();
+    let forwards = |v: &str| {
+        v.strip_suffix(LOCAL_LAUNCH)
+            .is_some_and(|head| head.ends_with('/'))
+    };
+    if let Some(ext) = ws.pkgs.get("nv-stx-extension") {
+        for (feat, vals) in ext.features.iter().filter(|(k, _)| *k != LOCAL_LAUNCH) {
+            if vals.iter().any(|v| v == LOCAL_LAUNCH) {
+                f.err(format!(
+                    "SEAM-16 §3.21: nv-stx-extension feature `{feat}` enables {LOCAL_LAUNCH}; the local-development \
+                     launch stays a feature of its own that only {LOCAL_LAUNCH_HOLDER} enables"
+                ));
+            }
+        }
+    }
+    for p in ws.pkgs.values().filter(|p| p.name != LOCAL_LAUNCH_HOLDER) {
+        if p.deps.iter().any(|d| {
+            d.name == "nv-stx-extension"
+                && d.kind != DepKind::Dev
+                && d.features.iter().any(|x| x == LOCAL_LAUNCH)
+        }) {
+            f.err(format!(
+                "SEAM-16 §3.21: {} enables nv-stx-extension/{LOCAL_LAUNCH}; only {LOCAL_LAUNCH_HOLDER} may (local \
+                 development, never isolation evidence)",
+                p.name
+            ));
+        }
+        for (feat, vals) in &p.features {
+            if vals.iter().any(|v| forwards(v)) {
+                f.err(format!(
+                    "SEAM-16 §3.21: {} feature `{feat}` enables nv-stx-extension/{LOCAL_LAUNCH}; only \
+                     {LOCAL_LAUNCH_HOLDER} may",
                     p.name
                 ));
             }
@@ -6460,6 +6513,94 @@ mod tests {
             let bad = ws(vec![test_pkg(from, json!({}), &[to])]);
             assert!(!only_edges(&bad, &l).ok(), "{from} -> {to}");
         }
+    }
+
+    /// SEAM-16 §3.21 "Local development launch": only nv-stx-plugin compiles it (feature `local-launch`); a service,
+    /// a forward, a renamed key or nv-stx-extension's own `full` chaining to it is refused; the real manifests pass.
+    #[test]
+    fn local_launch_is_compiled_only_for_the_plugin_tool() {
+        // PRESERVE: nv-stx-plugin's edge, and a dev-dependency edge elsewhere
+        let ok = ws(vec![test_pkg(
+            "nv-stx-plugin",
+            json!({}),
+            &["nv-stx-extension/local-launch"],
+        )]);
+        assert!(check_local_launch_confined(&ok).ok());
+        let mut dev = test_pkg(
+            "nv-stx-storage",
+            meta(None),
+            &["nv-stx-extension/full,local-launch"],
+        );
+        dev.deps[0].kind = DepKind::Dev;
+        assert!(check_local_launch_confined(&ws(vec![dev])).ok());
+        // DENY: a service's normal edge, a tool's, and a build edge
+        for (from, kind) in [
+            ("nv-stx-storage", DepKind::Normal),
+            ("nv-stx-lb", DepKind::Normal),
+            ("nv-stxctl", DepKind::Normal),
+            ("nv-stx-storage", DepKind::Build),
+        ] {
+            let mut p = test_pkg(from, meta(None), &["nv-stx-extension/local-launch"]);
+            p.deps[0].kind = kind;
+            let f = check_local_launch_confined(&ws(vec![p]));
+            assert!(
+                f.has(&format!(
+                    "SEAM-16 §3.21: {from} enables nv-stx-extension/local-launch"
+                )),
+                "{from}: {f:?}"
+            );
+        }
+        // DENY: a feature forward, plain, weak and through a renamed key
+        for fwd in [
+            "nv-stx-extension/local-launch",
+            "nv-stx-extension?/local-launch",
+            "ext?/local-launch",
+        ] {
+            let mut p = test_pkg("nv-stx-lb", meta(None), &["nv-stx-extension/gate"]);
+            p.features.insert("default".into(), vec![fwd.into()]);
+            let f = check_local_launch_confined(&ws(vec![p]));
+            assert!(
+                f.has("SEAM-16 §3.21: nv-stx-lb feature `default` enables"),
+                "{fwd}: {f:?}"
+            );
+        }
+        // DENY: nv-stx-extension's own `full` chaining to it
+        let mut ext = service_from_manifest(
+            "nv-stx-extension",
+            include_str!("../../../crates/nv-stx-extension/Cargo.toml"),
+        );
+        assert!(
+            ext.features.contains_key("local-launch"),
+            "the feature moved"
+        );
+        ext.features
+            .insert("full".into(), vec!["gate".into(), "local-launch".into()]);
+        let f = check_local_launch_confined(&ws(vec![ext]));
+        assert!(
+            f.has("nv-stx-extension feature `full` enables local-launch"),
+            "{f:?}"
+        );
+        // PRESERVE: the real manifests of the extension, lb, storage and the plugin tool pass
+        let real = ws(vec![
+            service_from_manifest(
+                "nv-stx-extension",
+                include_str!("../../../crates/nv-stx-extension/Cargo.toml"),
+            ),
+            service_from_manifest(
+                "nv-stx-lb",
+                include_str!("../../../services/nv-stx-lb/Cargo.toml"),
+            ),
+            service_from_manifest(
+                "nv-stx-storage",
+                include_str!("../../../services/nv-stx-storage/Cargo.toml"),
+            ),
+            service_from_manifest(
+                "nv-stx-plugin",
+                include_str!("../../../tools/nv-stx-plugin/Cargo.toml"),
+            ),
+        ]);
+        let f = check_local_launch_confined(&real);
+        assert!(f.ok(), "{f:?}");
     }
 
     #[test]

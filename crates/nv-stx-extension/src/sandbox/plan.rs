@@ -205,7 +205,9 @@ impl SpawnPlan {
     /// local development, never isolation evidence: the plan of a validated policy reduced to the controls the
     /// spawner implements (`IMPLEMENTED`), with no namespace flag. Seccomp, Landlock and the rlimits are the
     /// production ones of `policy`; there is no namespace, private mount, uid map or cgroup (SEAM-16 §3.21 "Local
-    /// development launch"). A run under it is never isolation, conformance or card evidence.
+    /// development launch"). A run under it is never isolation, conformance or card evidence. Compiled only with the
+    /// feature `local-launch`, which only nv-stx-plugin enables (check-layers).
+    #[cfg(any(test, feature = "local-launch"))]
     pub fn local_dev(
         policy: &SandboxPolicy,
         paths: &WorkerPaths,
