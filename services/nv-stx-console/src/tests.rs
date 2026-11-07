@@ -121,7 +121,7 @@ fn console_api_issues_console_sessions_and_refuses_a_node_token() {
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (console, cfg) = prepare(&d, addr, PasswordPolicy::FLOOR).unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
         let server = tokio::spawn(crate::api::serve(
             listener,
             tokio_rustls::TlsAcceptor::from(cfg),
@@ -215,10 +215,64 @@ fn argv_is_exactly_one_of_the_three_forms() {
         ],
         &["serve", "--state-dir", "/s", "--listen", "not-an-address"],
         &["serve", "--state-dir", "/s", "--state-dir", "/t"],
+        &[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--port",
+            "2",
+        ],
         &["--version", "x"],
         &[],
     ] {
         assert_eq!(parse(&a(bad)), None, "{bad:?}");
+    }
+    assert_eq!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--name",
+            "c.lab"
+        ])),
+        Some(Command::Serve {
+            state_dir: "/s".into(),
+            listen: "127.0.0.1:1".parse().unwrap(),
+            name: Some("c.lab".into()),
+        })
+    );
+}
+
+/// SEAM-23 §3.1: `--name` is the console's identity (the cards' `console_url` host) and the origin of its
+/// `verification_uri`; only a DNS name or an IP address is accepted.
+#[test]
+fn the_public_name_is_the_url_host_and_origin_or_refused() {
+    for (name, identity, origin) in [
+        ("console.lab", "console.lab", "https://console.lab:9443"),
+        (
+            "192.168.100.1",
+            "192.168.100.1",
+            "https://192.168.100.1:9443",
+        ),
+        ("fd00::1", "fd00::1", "https://[fd00::1]:9443"),
+    ] {
+        let (_, p) = crate::public_name(name, 9443).unwrap();
+        assert_eq!((p.identity.as_str(), p.origin.as_str()), (identity, origin));
+    }
+    for bad in [
+        "",
+        "Console.lab",
+        "-x.lab",
+        "a..b",
+        "x/y",
+        "a b",
+        &"a".repeat(64),
+    ] {
+        assert!(crate::public_name(bad, 9443).is_none(), "{bad:?}");
     }
 }
 
