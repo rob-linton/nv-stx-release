@@ -1464,7 +1464,15 @@ impl SessionExec {
                 .block_on(complete_upload(host.meta.authority(), &req))
         });
         match done {
-            Some(done) => complete_answer(done),
+            Some(done) => {
+                // WP-D0-13 task 6: a Complete over an existing object committed its gc.handoff; the namespace is noted
+                // so CP-017's consumer reads it, as after a DELETE or an Abort
+                if done.is_ok() {
+                    let cap = *a.capability.header().capability_id.as_bytes();
+                    self.host.reclaim.note(&a.ctx, cap);
+                }
+                complete_answer(done)
+            }
             None => code(RpcStatus::Internal, err::ERR_INTERNAL),
         }
     }
