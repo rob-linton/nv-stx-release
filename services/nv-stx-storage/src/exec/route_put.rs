@@ -179,6 +179,9 @@ impl<Md: MetadataAuthority> Publish for MdPublisher<'_, Md> {
         let t = super::spans::Timer::start();
         let out = publication::publish(self.0, req).await;
         t.end("cp019.publish", out.is_ok());
+        if let (Some(sealer), Err(e)) = (self.3, &out) {
+            sealer.publish_failed(req.ctx, req.put.bucket, e);
+        }
         let out = out?;
         if let Some(p @ W6::AfterCommitBeforeReply) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
