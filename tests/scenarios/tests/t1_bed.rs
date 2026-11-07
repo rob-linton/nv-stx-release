@@ -51,10 +51,11 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
-/// The A2.4 schedule against the pre-registration's own figures, with A6.4's 32 min stage slot (it replaced A2.4's
-/// 15 in the PR implementing A6.1). Every total below is worked by hand from the estimates: preflight 20, stages 32,
-/// Tier 1 46, profile 4, Tier 2 46 (26 at 5 windows), Tier 3 22, Tier 4 20, probes 4, closing 20 = 214; A2.4's Tier 3
-/// needs >= 35 min before the closing reserve when it would start (148 min in).
+/// The A2.4 schedule against the pre-registration's own figures, with A6.4's 32 min stage slot and Addendum 11: Tier 4
+/// is never cut and runs straight after Tier 1, and Tiers 2 and 3 each carry the 5 min L wait after a pool delete.
+/// Every total below is worked by hand from the estimates: preflight 20, stages 32, Tier 1 46, profile 4, Tier 4 20,
+/// Tier 2 51 (31 at 5 windows), Tier 3 27, probes 4, closing 20 = 224; A2.4's Tier 3 needs >= 35 min before the
+/// closing reserve when it would start (173 min in, so a cap of at least 228).
 #[test]
 fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
     let p = |cap: f64| {
@@ -62,13 +63,8 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
             "from t1_bed import plan; print(json.dumps(plan({cap})))"
         ))
     };
-    assert_eq!(p(220.0)["total_min"], 214, "everything, Tier 4 included");
-    assert_eq!(p(220.0)["cuts"], json!([]));
-    // 203: 214 does not fit; Tier 4 cut first leaves 194, and Tier 3 still has 203 - 148 - 20 = 35 min
-    let a = p(203.0);
-    assert_eq!(a["total_min"], 194, "Tier 4 cut first");
-    assert_eq!(a["cuts"], json!(["tier4"]));
-    // the cut order as the cap shrinks: Tier 4, the profile window, Tier 3, Tier 2 to 5 windows, then Tier 2
+    assert_eq!(p(230.0)["total_min"], 224, "everything");
+    assert_eq!(p(230.0)["cuts"], json!([]));
     let cuts = |cap: f64| {
         p(cap)["cuts"]
             .as_array()
@@ -77,51 +73,47 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
             .map(|c| c.as_str().unwrap().split(' ').next().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    // A6.4 at the real 180 min cap: Tier 1, Tier 2 at 10 windows and the profile window stay; Tier 4 (A3.9's first
-    // cut) and Tier 3 (its 35 min rule: 180 - 148 - 20 = 12) go. 20 + 32 + 46 + 4 + 46 + 4 + 20 = 172
+    // 220: Tier 3's own 35 min rule (220 - 173 - 20 = 27) drops it and the rest fits: 224 - 27 = 197
+    assert_eq!(p(220.0)["total_min"], 197);
+    assert_eq!(cuts(220.0), ["tier3"]);
+    // the real 180 min cap: the profile window goes first (193), Tier 3 is already out, Tier 2 at 5 windows fits
+    // (173); then every cut that a later one freed comes back, the most important first: the profile window
+    // (20 + 32 + 46 + 4 + 20 + 31 + 4 + 20 = 177). Tier 4 runs; Tier 3 stays out by its rule (180 - 153 - 20 = 7)
     let at180 = p(180.0);
-    assert_eq!(at180["total_min"], 172, "{at180}");
+    assert_eq!(at180["total_min"], 177, "{at180}");
     let names: Vec<&str> = at180["steps"]
         .as_array()
         .unwrap()
         .iter()
         .map(|s| s["step"].as_str().unwrap())
         .collect();
-    assert!(
-        names.contains(&"profile") && !names.contains(&"tier4") && !names.contains(&"tier3"),
-        "{names:?}"
-    );
-    assert_eq!(cuts(180.0), ["tier4", "tier3"]);
-    // 170: Tier 4 cut leaves 172, so the profile window goes too (168); neither comes back
-    assert_eq!(cuts(170.0), ["tier4", "profile", "tier3"]);
-    // a cut step comes back, the most important first, whenever a later cut freed its time: at 150 Tier 2 at 5
-    // windows (148) frees Tier 3's explicit cut, which its own 35 min rule then drops again
-    assert_eq!(cuts(150.0), ["tier4", "profile", "tier2-5w", "tier3"]);
-    assert_eq!(cuts(125.0), ["tier4", "profile", "tier2", "tier3"]);
-    let steps: Vec<String> = p(150.0)["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["step"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(steps.contains(&"tier1".to_owned()) && steps.contains(&"closing".to_owned()));
     assert_eq!(
-        p(150.0)["steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["step"] == "tier2")
-            .unwrap()["windows"],
-        5
+        names,
+        [
+            "preflight",
+            "stages",
+            "tier1",
+            "profile",
+            "tier4",
+            "tier2",
+            "drift-probes",
+            "closing"
+        ]
     );
-    // Tier 1 is never cut: at 122 min (20 + 32 + 46 + 4 + 20) it still runs; at 121 the comparison is NoData (exit 3),
-    // never one arm alone
-    assert!(p(122.0)["nodata"].is_null());
-    let (rc, out, _) = cli(&["plan", "--cap-min", "121"]);
+    assert_eq!(cuts(180.0), ["tier2-5w", "tier3"]);
+    assert_eq!(at180["steps"][5]["windows"], 5);
+    // 170: Tier 2 at 5 windows (177) no longer fits, so Tier 2 goes; the profile window comes back: 146
+    assert_eq!(p(170.0)["total_min"], 146);
+    assert_eq!(cuts(170.0), ["tier2", "tier3"]);
+    // Tier 1 and Tier 4 are never cut: at 142 min (20 + 32 + 46 + 20 + 4 + 20) both still run; at 141 the comparison is
+    // NoData (exit 3), never one arm alone
+    assert!(p(142.0)["nodata"].is_null());
+    assert_eq!(cuts(142.0), ["profile", "tier2", "tier3"]);
+    let (rc, out, _) = cli(&["plan", "--cap-min", "141"]);
     assert_eq!(rc, 3);
     assert!(out.contains("Tier 1 cannot complete for both arms"));
-    // A6.2's worked fallback examples, with the steps already run counted (A6.6): 20 min spent in preflight cuts
-    // exactly {tier4, tier3}, so the full H2 set runs; 29 min spent also cuts the profile window, so the pair only
+    // A6.2's fallback with the steps already run counted (A6.6): 20 min spent in preflight cuts {tier2-5w, tier3}, the
+    // set that still runs the full stage-A set (Addendum 11); 29 min spent cuts Tier 2 whole, so the pair only
     let pre = |spent: f64| {
         py(&format!(
             "from t1_bed import plan; print(json.dumps(plan(180, {spent}, {{'preflight'}})))"
@@ -132,21 +124,77 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
             .map(|c| c.as_str().unwrap().split(' ').next().unwrap().to_owned())
             .collect::<Vec<_>>()
     };
-    assert_eq!(pre(20.0), ["tier4", "tier3"]);
-    assert_eq!(pre(29.0), ["tier4", "profile", "tier3"]);
+    assert_eq!(pre(20.0), ["tier2-5w", "tier3"]);
+    assert_eq!(pre(29.0), ["tier2", "tier3"]);
+    // pilot review HIGH-1: with Tier 4 fixed the re-plan is not monotonic (5 min of preflight, r4's 5.2 at the stage
+    // step, cuts the profile window alone), so every preflight of 0-27 min must keep the full stage-A set
+    let full = py("import t1_bed_run as m; from t1_bed import plan; \
+         print(json.dumps([e / 10 for e in range(0, 400) \
+         if ({c.split(' ')[0] for c in plan(180, e / 10, {'preflight'})['cuts']} <= m.STAGE_A_PAIR_CUTS) \
+         != (e <= 270)]))");
+    assert_eq!(
+        full,
+        json!([]),
+        "the full stage-A set exactly up to 27.0 min"
+    );
+    assert_eq!(pre(5.0), ["profile", "tier3"]);
     // the closing reserve is never spent: every plan that runs ends with the 20 min closing step
-    for cap in [122.0, 150.0, 203.0, 220.0] {
+    for cap in [142.0, 170.0, 180.0, 220.0, 230.0] {
         let s = p(cap)["steps"].as_array().unwrap().clone();
         assert_eq!(s.last().unwrap()["step"], "closing");
         assert_eq!(s.last().unwrap()["min"], 20);
     }
 }
 
+/// Addendum 11 (c): evict.py, the storage host's page-cache evictor, run for real on a scratch directory. ALLOW: one
+/// pass counts every regular file under the directory and fdatasyncs it with --sync. DENY: a symlink inside is never
+/// followed (its target outside is not counted), and a --dirs that is a symlink is refused (exit 2). The loop mode stops
+/// on its stop file and reports its passes.
+#[test]
+fn evict_drops_every_regular_file_and_never_follows_a_symlink() {
+    let r = py(r#"
+import os, subprocess, tempfile, time
+t = tempfile.mkdtemp(prefix='t1-evict-')
+d, outside = os.path.join(t, 'drive'), os.path.join(t, 'outside')
+os.makedirs(os.path.join(d, 'nv-stx', 'seg')); os.makedirs(outside)
+for path, n in ((os.path.join(d, 'nv-stx', 'seg', 'a'), 4096), (os.path.join(d, 'b'), 1000), (os.path.join(outside, 'c'), 7)):
+    with open(path, 'wb') as f: f.write(b'x' * n)
+os.symlink(os.path.join(outside, 'c'), os.path.join(d, 'link'))
+os.symlink(d, os.path.join(t, 'drive-link'))
+tool = os.path.join(sys.path[0], 'evict.py')
+run = lambda *a: subprocess.run([sys.executable, '-I', tool, *a], capture_output=True, text=True)
+once = run('--dirs', d, '--once', '--sync')
+refused = run('--dirs', os.path.join(t, 'drive-link'), '--once')
+stop = os.path.join(t, 'stop')
+loop = subprocess.Popen([sys.executable, '-I', tool, '--dirs', d, '--stop-file', stop, '--period-s', '0.2'],
+                        stdout=subprocess.PIPE, text=True)
+time.sleep(0.7); open(stop, 'w').close()
+lo, _ = loop.communicate(timeout=10)
+import shutil; shutil.rmtree(t)
+print(json.dumps({'once': json.loads(once.stdout), 'refused': refused.returncode, 'loop': json.loads(lo),
+                  'loop_rc': loop.returncode}))
+"#);
+    assert_eq!(
+        r["once"],
+        json!({"files": 2, "bytes": 5096, "failed": 0, "sync": true}),
+        "{r}"
+    );
+    assert_eq!(r["refused"], 2, "{r}");
+    assert_eq!(r["loop_rc"], 0, "{r}");
+    assert_eq!(
+        r["loop"]["files"].as_u64().unwrap() % 2,
+        0,
+        "two files a pass: {r}"
+    );
+    assert!(r["loop"]["passes"].as_u64().unwrap() >= 1, "{r}");
+}
+
 /// At run time the procedure re-plans from what is left: Tier 3 runs when the session is ahead of the estimates and
 /// is cut, with A2.4's reason, when fewer than 35 min remain before the closing reserve.
 #[test]
 fn tier_3_needs_35_minutes_before_the_closing_reserve_at_run_time() {
-    let done = "{'preflight','stages','tier1','profile','tier2'}";
+    // Addendum 11 (c): Tier 4 runs straight after Tier 1, so it is done before Tier 2 and Tier 3
+    let done = "{'preflight','stages','tier1','profile','tier4','tier2'}";
     let ahead = py(&format!(
         "from t1_bed import plan; print(json.dumps(plan(180, 120, {done})))"
     ));
@@ -3227,10 +3275,12 @@ except RuntimeError:
     out['fault'] = s.session.get('owed')
 print(json.dumps(out))
 "#);
-    // with time to spare every tier runs and nothing is owed
-    assert_eq!(r["fast"]["ran"], json!([1, 2, 3, 4]), "{r}");
+    // with time to spare every tier runs, the uncached Tier 4 straight after Tier 1 (Addendum 11 (c)), and nothing is
+    // owed
+    assert_eq!(r["fast"]["ran"], json!([1, 4, 2, 3]), "{r}");
     assert!(r["fast"]["owed"].is_null(), "{r}");
-    // 150 min spent: Tiers 2-4 are cut by the order and Tier 4 is owed with A6.4's reason
+    // 150 min spent: 30 min left is less than Tier 4 (20) + probes (4) + closing (20), so only the closing steps are
+    // left; Tier 4 is not run and is owed with A6.4's reason
     assert_eq!(r["slow"]["ran"], json!([1]), "{r}");
     let owed = &r["slow"]["owed"][0];
     assert_eq!(owed["step"], "tier4");
@@ -3246,9 +3296,9 @@ print(json.dumps(out))
             .contains(&json!("tier4 owed")),
         "{r}"
     );
-    // the cap reached in Tier 2: closing is next, Tier 4 never ran, and it is owed
-    assert_eq!(r["cap"]["ran"], json!([1]), "{r}");
-    assert_eq!(r["cap"]["owed"][0]["step"], "tier4", "{r}");
+    // the cap reached in Tier 2: closing is next; Tier 4 ran before Tier 2 (Addendum 11 (c)), so nothing is owed
+    assert_eq!(r["cap"]["ran"], json!([1, 4]), "{r}");
+    assert!(r["cap"]["owed"].is_null(), "{r}");
     assert!(
         r["cap"]["steps"]
             .as_array()
@@ -3269,6 +3319,7 @@ fn tier_4_is_stopped_at_the_closing_reserve_and_the_session_still_closes() {
     let r = py(r#"
 import t1_bed_run as m
 class S:
+    mode = 'bed'
     def __init__(s, left): s.left, s.steps, s.session, s.stubs = left, [], {}, {}
     def remaining_min(s): return s.left
     def step(s, name, **kw): s.steps.append(dict(kw, name=name)); return name
@@ -3278,7 +3329,8 @@ def world(left, populate_min=5.0, get_min=2.0, overhead_s=0.0):
     R = m.Run.__new__(m.Run)
     R.s, R.p, R.ram, R.arms, R.rem, R.bin = s, {'tier4_set': None, 'warmup_s': 30, 'window_s': 60}, 1 << 30, ['minio'], '/r', '/b'
     R.cl, R.st_addr, R.port, R.s3_name = 'cl', '127.0.0.1', 9000, 't1-s3.nvstx.internal'
-    R.calls, R.stopped = [], []
+    R.st, R.cfg, R.py, R.tools = 'st', {'drives': ['/mnt/t1d0']}, 'python3', {'evict.py': '/r/tools/evict.py'}
+    R.calls, R.stopped, R.seq = [], [], []
     for name in ('pool_usage', 'arm_empty'):
         setattr(R, name, lambda *a: None)
     R.health = []
@@ -3286,8 +3338,16 @@ def world(left, populate_min=5.0, get_min=2.0, overhead_s=0.0):
     R.arm_health = lambda a: R.health.append(a) or True
     R.arm_stop = lambda a: R.stopped.append(a)
     def run(host, argv, timeout=None):
+        # Addendum 11 (c): the storage host's eviction and evidence commands, in the order they ran
+        if '--mode' not in argv:
+            text = ' '.join(argv)
+            tag = ('evict-once' if '--once' in argv else 'evictor-start' if 'evict.py' in text
+                   else 'evictor-stop' if argv[0] == 'touch' else argv[0])
+            R.seq.append(tag)
+            return 0, ('{"files": 3, "bytes": 3, "failed": 0, "sync": true}' if tag == 'evict-once' else ''), ''
         R.calls.append({'argv': argv, 'timeout': timeout})
         mode = argv[argv.index('--mode') + 1]
+        R.seq.append('s3load ' + mode)
         want = populate_min if mode == 'populate' else get_min
         dl = int(argv[3]) / 60 if argv[0] == 'timeout' else None
         # `timeout` stops the driver at its deadline; the transport adds its own overhead after the driver ends
@@ -3300,7 +3360,8 @@ out = {}
 R, s = world(100.0)
 R.tier4()
 out['ok'] = {'uncached': s.session.get('uncached_get'), 'pre': [c['argv'][:4] for c in R.calls],
-             'timeouts': [c['timeout'] for c in R.calls]}
+             'timeouts': [c['timeout'] for c in R.calls], 'seq': R.seq,
+             'evidence': s.session.get('uncached_evidence')}
 # the populate overruns: 30 min wanted with 26 min left = 6 min before the reserve; `timeout` stops it at 360 s,
 # CapReached, and the GET never starts
 R, s = world(26.0, populate_min=30.0)
@@ -3355,6 +3416,30 @@ print(json.dumps(out))
         r["ok"]["uncached"],
         json!({"minio": "minio-t4-get-uncached.jsonl"})
     );
+    // Addendum 11 (c): the set is fdatasynced and evicted after the populate and before the read, an evictor runs
+    // through the read and is stopped after it, and the evidence is recorded for the arm
+    let seq: Vec<&str> = r["ok"]["seq"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let at = |t: &str| seq.iter().position(|x| *x == t).unwrap_or(usize::MAX);
+    assert!(
+        at("s3load populate") < at("evict-once")
+            && at("evict-once") < at("evictor-start")
+            && at("evictor-start") < at("s3load get")
+            && at("s3load get") < at("evictor-stop")
+            && at("evictor-stop") != usize::MAX,
+        "{seq:?}"
+    );
+    let ev = &r["ok"]["evidence"]["minio"];
+    assert_eq!(
+        ev["set_bytes"],
+        1536 << 20,
+        "1.5 x 1 GiB of RAM in 64 MiB objects: {ev}"
+    );
+    assert_eq!(ev["evict_once"]["sync"], true, "{ev}");
     // the overrun is stopped at the reserve: one call, deadline 360 s, 20 min left (the reserve intact), cut recorded
     let o = &r["over"];
     assert_eq!(o["calls"], 1, "{r}");
